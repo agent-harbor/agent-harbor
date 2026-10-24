@@ -96,35 +96,47 @@ OpenAI Responses API.
 
 ### What Codex receives today
 
-Codex (`codex-rs`, Responses API only; `POST {base_url}/responses`) stops its
-turn with `ServerOverloaded` ("Selected model is at capacity. Please try a
-different model.") on either of two signals:
+Codex (`codex-rs`, Responses API only) stops its turn with `ServerOverloaded`
+("Selected model is at capacity. Please try a different model.") on either of
+two signals. It sends Responses requests as `POST {base_url}/responses`, or,
+with its built-in `openai` provider, over a Responses WebSocket on the same
+path; there each event is one text frame, and an error status arrives as a
+wrapped `{"type":"error","status":503,"error":{…}}` frame.
 
 | Signal                                                                     | Arrives                                           | Codex retries?                                                                                     |
 | -------------------------------------------------------------------------- | ------------------------------------------------- | -------------------------------------------------------------------------------------------------- |
 | HTTP 503 with body `{"error":{"code":"server_is_overloaded",…}}`           | before any stream                                 | 4 quick HTTP retries (200 ms doubling); then, at the turn level, only if a `Retry-After` was given |
 | SSE `response.failed` with `response.error.code == "server_is_overloaded"` | inside a 200 stream, possibly after output events | only if the event carries `error.headers` with a retry-after value                                 |
 
-Without a server-supplied retry delay, the turn ends. The proxy's current
-overload hold retries a 503 only when it carries `Retry-After`, and the MITM
-path does no retry at all, so neither covers this case.
+Without a server-supplied retry delay, the turn ends. Measured with the real
+CLI (`crates/llm-api-proxy/tests/codex_overload_absorption.rs`): six 503s end
+the turn after five requests, and a `response.failed` overload ends it after
+one request, before or after output. Codex `0.162.1` behaves as the table
+says; Codex `0.154.0` (the version this repository's development shell pins)
+ends the turn on `server_is_overloaded` even when a retry delay accompanies
+it. Both versions re-send a retryable server error (`code: server_error`), and
+`0.162.1` waits out its retry delay first.
 
 ### Required behaviour
 
 - **Recognise the signal.** A 503 whose body names `server_is_overloaded` is an
   overload whether or not it carries `Retry-After`. The proxy holds and retries
-  it with exponential backoff, within the existing overload-hold budget.
+  it with exponential backoff, within the existing overload-hold budget: a
+  request has one budget, which these retries and the 429/529 capacity hold
+  both draw on.
 - **Hold back the start of a stream.** The proxy withholds a Responses stream
   until the first event that carries model output (a text or reasoning delta,
   or a tool call), or a byte budget, whichever comes first. A
   `response.failed` overload that arrives while the stream is held back is
   retried transparently, exactly like the 503.
 - **After output has been forwarded,** a transparent retry is impossible. The
-  proxy rewrites the overload `response.failed` so its `error.headers` carry a
-  retry-after delay. Codex's turn loop then re-sends the request itself.
+  proxy rewrites the overload `response.failed` into a retryable server error
+  (`code: server_error`, the provider's message kept) whose `error.headers`
+  carry a retry-after delay. Codex's turn loop then re-sends the request
+  itself.
 - **When the proxy's own budget runs out,** it returns the overload to Codex
-  with a `Retry-After`, so Codex's bounded turn-level retries still apply
-  before the turn ends.
+  the same way, as a retryable server error with a `Retry-After`, so Codex's
+  bounded turn-level retries still apply before the turn ends.
 - **Never retry the non-transient classes:** `context_length_exceeded`; the
   quota codes (`insufficient_quota`, `credit_balance_exhausted`,
   `organization_spend_limit_exceeded`, `project_spend_limit_exceeded`);
@@ -132,10 +144,25 @@ path does no retry at all, so neither covers this case.
   `invalid_request`. Those go to Codex unchanged, or to credential switching
   where that already applies.
 - **Both proxy paths.** The request-rewriting path and the MITM path behave the
-  same.
+  same, and the MITM path does so on both Codex transports: HTTP, and the
+  Responses WebSocket, where a held-back overload is retried by re-sending the
+  turn's `response.create`.
 - **Count it.** Each absorbed overload is recorded as a prevented halt
   ([Prevented-Halts-Metric.md](Prevented-Halts-Metric.md), "Rate-limit
-  absorbed").
+  absorbed"): the proxy publishes one episode per request (or WebSocket turn)
+  on its notification socket, and the recorder writes it to the session's AHR
+  file as a `ProxyRateLimitAbsorbed` event. A transparent retry and a
+  rewrite after output each count; a hand-off at the end of the budget does
+  not, because the overload then reaches the agent, and neither do the
+  retries of a request (or WebSocket turn) that then fails or is abandoned.
+
+### Coverage notes
+
+- The MITM path absorbs overloads of Responses inference requests only
+  (`POST …/responses` and the Responses WebSocket); other Codex traffic passes
+  through as before.
+- The overload tests run on Linux. macOS is H5's
+  ([Halt-Discovery milestones](../milestones/2026-10-23-Halt-Discovery.milestones.org)).
 
 ## Session silence detection
 
@@ -277,6 +304,9 @@ uses.
     Codex sees one clean stream.
   - `response.failed` overload after output: rewritten with a retry delay,
     Codex re-sends, and the turn completes.
+  - The overload retry budget spent: the overload is handed to Codex as a
+    retryable error with `Retry-After`, and Codex's own retries complete the
+    turn that the same overloads end without the proxy.
   - Each non-transient class reaches Codex unchanged and is never retried.
 - **Silence classification**: scenario sessions end in each of the four
   classes with a short threshold, and each produces exactly one incident with
