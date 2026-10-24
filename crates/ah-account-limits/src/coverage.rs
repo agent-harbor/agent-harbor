@@ -163,15 +163,39 @@ pub struct SourceDecision {
 }
 
 impl SourceDecision {
-    /// Whether it serves an account of `agent` with a credential of `kind`.
-    pub fn serves(&self, agent: AgentSoftware, kind: Option<CredentialKindFact>) -> bool {
-        self.agents.is_none_or(|agents| agents.contains(&agent)) && self.kinds.admits(kind)
+    /// Whether it serves an account of `agent` whose credential resolved to
+    /// `provider` and is of `kind`.
+    ///
+    /// A `proxy_body` source also needs the proxy to attribute the body to
+    /// that provider. The proxy's passive recorder knows the session's agent
+    /// but not the stored credential's shape, so it attributes a usage body
+    /// to `limit_provider_for(agent, None)` and records nothing when that is
+    /// not the endpoint's provider (`AccountLimitRecorder::usage_body_observations`
+    /// in `llm-api-proxy`). An OpenCode account, whose provider needs the
+    /// shape, therefore has no `proxy_body` source.
+    pub fn serves(
+        &self,
+        agent: AgentSoftware,
+        provider: LimitProvider,
+        kind: Option<CredentialKindFact>,
+    ) -> bool {
+        self.agents.is_none_or(|agents| agents.contains(&agent))
+            && self.kinds.admits(kind)
+            && (self.source != CoverageSource::ProxyBody
+                || proxy_body_attribution(agent) == provider)
     }
 
     /// Whether this build has it.
     pub fn is_built(&self) -> bool {
         self.state == SourceState::Built
     }
+}
+
+/// The limit provider the proxy attributes an agent's own usage-call body
+/// to: the agent's provider without a credential shape, the one
+/// `llm-api-proxy`'s passive recorder computes.
+pub fn proxy_body_attribution(agent: AgentSoftware) -> LimitProvider {
+    limit_provider_for(agent, None)
 }
 
 /// The sources of one limit provider.
@@ -410,7 +434,10 @@ pub const PROVIDERS: &[ProviderCoverage] = &[
         // The endpoint is internal: its shape is the community `copilot-api`'s
         // reading until AL14's live step confirms it. No agent here is known
         // to make the call itself, so the proxy-body source is unconfirmed
-        // too. github.com/settings/copilot has no browser collector.
+        // too, and it serves only an agent the proxy attributes to Copilot without
+        // a credential shape (the Copilot CLI, which the registry cannot hold;
+        // `SourceDecision::serves`). github.com/settings/copilot has no
+        // browser collector.
         sources: &[
             source(
                 ProxyBody,
@@ -440,7 +467,9 @@ pub const PROVIDERS: &[ProviderCoverage] = &[
     ProviderCoverage {
         provider: LimitProvider::OpenRouter,
         // No agent here is known to call `/api/v1/key` itself (Cline does,
-        // and is not an agent of this registry).
+        // and is not an agent of this registry), and the proxy attributes no
+        // agent's body to OpenRouter (`SourceDecision::serves`), so the
+        // `proxy_body` source serves no account today.
         sources: &[
             source(ProxyBody, "openrouter.key", U, &[AgentOwnUsageCall]),
             source(ProviderApi, "openrouter.key", C, &[]),
@@ -595,7 +624,7 @@ pub fn decide(
     let provider_sources = provider_coverage(provider)?.sources;
     let sources: Vec<SourceDecision> = provider_sources
         .iter()
-        .filter(|source| source.serves(agent, kind))
+        .filter(|source| source.serves(agent, provider, kind))
         .copied()
         .collect();
     let decision = if !agent.supports_credentials() {
@@ -769,18 +798,31 @@ mod tests {
             auth: CredentialAuth::ApiKey,
         });
         let copilot = sources(AgentSoftware::Opencode, opencode_copilot, None);
-        assert!(copilot.contains(&(ProviderApi, "github_copilot.copilot_internal_user", BUILT)));
         let openrouter = Some(CredentialShape {
             family: CredentialFamily::OpenRouter,
             auth: CredentialAuth::ApiKey,
         });
-        assert!(
-            sources(AgentSoftware::Opencode, openrouter, None).contains(&(
-                ProviderApi,
-                "openrouter.key",
-                BUILT
-            ))
+        // The provider API only: the proxy attributes an OpenCode session's
+        // usage-call body to no provider (it does not know the stored
+        // credential's shape), so OpenCode has no `proxy_body` source.
+        assert_eq!(
+            copilot,
+            vec![(ProviderApi, "github_copilot.copilot_internal_user", BUILT)]
         );
+        assert_eq!(
+            sources(AgentSoftware::Opencode, openrouter, None),
+            vec![(ProviderApi, "openrouter.key", BUILT)]
+        );
+        assert_eq!(
+            proxy_body_attribution(AgentSoftware::Opencode),
+            LimitProvider::Unknown
+        );
+        // An agent the proxy attributes by agent alone keeps its body source.
+        assert!(sources(AgentSoftware::Claude, None, None).contains(&(
+            ProxyBody,
+            "anthropic.oauth_usage",
+            BUILT
+        )));
         // The registry holds no Copilot CLI or Goose account (their
         // credentials are not registry credentials), whatever the shape.
         let reason = |agent, shape, kind| decide(agent, shape, kind).expect("decided").decision;
@@ -906,7 +948,7 @@ mod tests {
                             .filter(|source| {
                                 source.source == path
                                     && source.is_built()
-                                    && source.serves(entry.agent, kind)
+                                    && source.serves(entry.agent, *provider, kind)
                             })
                             .map(|source| source.surface)
                             .collect()
