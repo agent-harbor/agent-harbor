@@ -51,6 +51,9 @@
 //!   whole life (the kernel releases it when the process ends, killed or
 //!   not) and record in the launch log whether it got it, so a test can see
 //!   that no two fixture agents ran at once.
+//! * `"helper_pid_file"`: start a long-lived helper process at start (as a
+//!   real agent starts MCP or language servers) and write its pid there, so
+//!   a test can see that a run leaves no process of the agent behind.
 //!
 //! Every value it shows comes from the provider's answer; nothing about a
 //! real account is built in.
@@ -74,6 +77,7 @@ struct Script {
     keylog: Option<PathBuf>,
     launch_log: Option<PathBuf>,
     alone_lock: Option<PathBuf>,
+    helper_pid_file: Option<PathBuf>,
 }
 
 impl Script {
@@ -130,6 +134,9 @@ fn run() -> Result<()> {
     if let Some(path) = &script.launch_log {
         write_launch_log(path, &rest, lock.as_ref().map(|(_, alone)| *alone))?;
     }
+    if let Some(path) = &script.helper_pid_file {
+        start_helper(path)?;
+    }
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
     let agent = Agent::new(flavor)?;
     runtime.block_on(async {
@@ -150,6 +157,25 @@ fn run() -> Result<()> {
         Flavor::Codex => Err(anyhow!("the codex fixture scripts only the app server")),
         Flavor::Claude | Flavor::Gemini => tui(&runtime, &agent, &script),
     }
+}
+
+/// Start a long-lived helper process (`sleep`) and write its pid, as a real
+/// agent starts helpers (MCP servers, language servers) of its own (module
+/// docs). It is never waited for: it must die with the run, not with this
+/// process.
+#[allow(clippy::zombie_processes)] // Deliberately not waited for (above).
+fn start_helper(path: &Path) -> Result<()> {
+    let helper = std::process::Command::new("sleep")
+        .arg("3600")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .context("start the helper")?;
+    let partial = path.with_extension("partial");
+    std::fs::write(&partial, helper.id().to_string())?;
+    std::fs::rename(&partial, path)?;
+    Ok(())
 }
 
 /// Where it was started, for the test (module docs).

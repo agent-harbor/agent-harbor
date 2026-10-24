@@ -234,6 +234,8 @@ struct AgentScript {
     screen: Option<&'static str>,
     prompt_at_startup: bool,
     refresh_at_startup: bool,
+    /// Start a helper process and write its pid to [`World::helper_pid`].
+    helper: bool,
 }
 
 /// One test's world: the provider, a registry of three invented accounts,
@@ -354,6 +356,10 @@ impl World {
         self.dir.path().join(format!("{agent}.launch.json"))
     }
 
+    fn helper_pid(&self, agent: &str) -> PathBuf {
+        self.dir.path().join(format!("{agent}.helper.pid"))
+    }
+
     /// (Re)write the front `agents/<agent>` that starts the fixture agent
     /// with `script`.
     fn script_agent(&self, agent: &str, script: AgentScript) {
@@ -368,6 +374,9 @@ impl World {
         if let Some(screen) = script.screen {
             body["screen"] = json!(screen);
         }
+        if script.helper {
+            body["helper_pid_file"] = json!(self.helper_pid(agent));
+        }
         std::fs::write(&script_path, body.to_string()).expect("write the agent script");
         let front = self.agents_dir.join(agent);
         let text = format!(
@@ -381,6 +390,7 @@ impl World {
             .expect("chmod the agent front");
         let _ = std::fs::remove_file(self.keylog(agent));
         let _ = std::fs::remove_file(self.launch_log(agent));
+        let _ = std::fs::remove_file(self.helper_pid(agent));
     }
 
     fn plan(&self) -> CollectionCapturePlan {
@@ -1045,6 +1055,76 @@ impl Daemon {
     }
 }
 
+/// Whether process `pid` still runs (a zombie counts as gone).
+fn process_runs(pid: i32) -> bool {
+    match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+        Ok(stat) => !stat
+            .rsplit_once(')')
+            .is_some_and(|(_, rest)| rest.trim_start().starts_with('Z')),
+        // Not Linux: ask the kernel.
+        Err(_) if !Path::new("/proc/self/stat").exists() => {
+            // SAFETY: signal 0 only checks that the process exists.
+            unsafe { libc::kill(pid, 0) == 0 }
+        }
+        Err(_) => false,
+    }
+}
+
+/// A run whose future is dropped (the daemon shutting down, a refresh task
+/// aborted) still kills the whole process group, the agent's own helper
+/// processes included, and removes the throwaway home with the projected
+/// credential (AL19 review). Without the group kill the helper outlived the
+/// run: the proxy died with its pipes and the agent with the proxy, but a
+/// process the agent had started did not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_agent_screen_cancelled_run_leaves_no_process_behind() {
+    let world = World::new().await;
+    let collector = world.collector();
+    let claude = world.reference(AgentSoftware::Claude, "work-a").await;
+    world.script_agent(
+        "claude",
+        AgentScript {
+            screen: Some("hang"),
+            helper: true,
+            ..AgentScript::default()
+        },
+    );
+    let run = {
+        let collector = collector.clone();
+        tokio::spawn(async move {
+            let ctx = CollectContext {
+                device_id: DEVICE.into(),
+                now_ms: now_ms(),
+            };
+            collector.collect(&claude, &ctx).await
+        })
+    };
+    let started = std::time::Instant::now();
+    let helper = loop {
+        if let Ok(text) = std::fs::read_to_string(world.helper_pid("claude")) {
+            break text.trim().parse::<i32>().expect("helper pid");
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(30),
+            "the fixture agent never started its helper"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    assert!(process_runs(helper), "the helper runs while the agent does");
+    run.abort();
+    assert!(run.await.is_err(), "the run was cancelled");
+    let killed = std::time::Instant::now();
+    while process_runs(helper) {
+        if killed.elapsed() > Duration::from_secs(10) {
+            // SAFETY: plain integers; cleans up after the failed assertion.
+            unsafe { libc::kill(helper, libc::SIGKILL) };
+            panic!("the agent's helper outlived the cancelled run");
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(world.scratch_left(), 0, "the throwaway home is gone");
+}
+
 /// Two manual refreshes of one account at once (a POST storm) run the agent
 /// once: both pass the pacing check before either has run, and the second,
 /// queued behind the first on the device's run lock, is held back by the
@@ -1074,6 +1154,38 @@ async fn test_agent_screen_concurrent_refreshes_run_the_agent_once() {
         }
     }
     assert_eq!(world.provider.usage_calls("anthropic"), 1, "one run");
+}
+
+/// A throwaway directory a killed daemon left behind (it holds a projected
+/// access token) is removed by the next run once it is older than any run
+/// can be; a recent one, possibly another daemon's live run, is kept (AL19
+/// review).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_agent_screen_run_removes_a_stale_throwaway_home() {
+    let world = World::new().await;
+    let collector = world.collector();
+    let ctx = CollectContext {
+        device_id: DEVICE.into(),
+        now_ms: now_ms(),
+    };
+    std::fs::create_dir_all(&world.scratch).expect("scratch root");
+    let stale = world.scratch.join("ah-agent-screen-left-behind");
+    let recent = world.scratch.join("ah-agent-screen-in-flight");
+    let other = world.scratch.join("not-a-run");
+    for dir in [&stale, &recent, &other] {
+        std::fs::create_dir_all(dir.join("home/.claude")).expect("seed a directory");
+    }
+    let old = std::time::SystemTime::now() - Duration::from_secs(20 * 60);
+    for dir in [&stale, &other] {
+        std::fs::File::open(dir)
+            .and_then(|file| file.set_modified(old))
+            .expect("age the directory");
+    }
+    let claude = world.reference(AgentSoftware::Claude, "work-a").await;
+    assert!(collector.collect(&claude, &ctx).await.is_ok());
+    assert!(!stale.exists(), "the stale throwaway home is removed");
+    assert!(recent.exists(), "a recent one is kept");
+    assert!(other.exists(), "only run directories are touched");
 }
 
 /// The real Claude Code, Codex and Gemini CLI, where the development shell

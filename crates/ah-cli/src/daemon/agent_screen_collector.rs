@@ -26,7 +26,8 @@
 //!    empty temporary working directory with `HOME` and the agent's
 //!    configuration directory pointing there. Nothing of the operator's own
 //!    agent home is read or written, and the whole directory is removed when
-//!    the run ends. Since the agent holds no refresh token and its token
+//!    the run ends, however it ends (the process group is killed first); a
+//!    directory a killed daemon left behind is removed by a later run. Since the agent holds no refresh token and its token
 //!    endpoint is off the allow-list, a rotation cannot happen, and there is
 //!    nothing to write back (a deviation from the spec's write-back, which
 //!    assumed the refresh token was projected).
@@ -245,16 +246,18 @@ impl AgentScreenCollector {
     fn scratch_dir(&self) -> std::io::Result<tempfile::TempDir> {
         let builder = {
             let mut builder = tempfile::Builder::new();
-            builder.prefix("ah-agent-screen-");
+            builder.prefix(SCRATCH_PREFIX);
             builder
         };
-        match &self.scratch_root {
+        let root = match &self.scratch_root {
             Some(root) => {
                 std::fs::create_dir_all(root)?;
-                builder.tempdir_in(root)
+                root.clone()
             }
-            None => builder.tempdir(),
-        }
+            None => std::env::temp_dir(),
+        };
+        sweep_stale_scratch(&root, std::time::SystemTime::now());
+        builder.tempdir_in(&root)
     }
 
     async fn run(
@@ -455,6 +458,59 @@ impl RunDirs {
             create_private_dir(dir)?;
         }
         Ok(dirs)
+    }
+}
+
+/// The name prefix of a run's throwaway directory.
+const SCRATCH_PREFIX: &str = "ah-agent-screen-";
+
+/// How old a throwaway directory must be before a later run removes it as
+/// left behind. A run is bounded at [`RUN_BOUND`], so a directory this old
+/// belongs to no live run of any daemon on the host.
+const SCRATCH_STALE_AFTER: Duration = Duration::from_secs(10 * 60);
+
+/// Remove the throwaway directories under `root` that a run could not
+/// remove itself: the daemon was killed (`SIGKILL`, a power loss) while an
+/// agent ran, so the directory, with the projected access token in it, was
+/// never dropped. Only this user's directories with the run prefix, older
+/// than [`SCRATCH_STALE_AFTER`], are touched; a failure is logged and
+/// ignored, since the run itself does not depend on it.
+fn sweep_stale_scratch(root: &Path, now: std::time::SystemTime) {
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if !entry.file_name().to_string_lossy().starts_with(SCRATCH_PREFIX) {
+            continue;
+        }
+        // `symlink_metadata`: a link is never followed out of the root.
+        let Ok(metadata) = std::fs::symlink_metadata(entry.path()) else {
+            continue;
+        };
+        if !metadata.is_dir() {
+            continue;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            // SAFETY: `getuid` takes no arguments and cannot fail.
+            if metadata.uid() != unsafe { libc::getuid() } {
+                continue;
+            }
+        }
+        let stale = metadata
+            .modified()
+            .ok()
+            .and_then(|modified| now.duration_since(modified).ok())
+            .is_some_and(|age| age >= SCRATCH_STALE_AFTER);
+        if stale {
+            match std::fs::remove_dir_all(entry.path()) {
+                Ok(()) => info!("account limits: removed a stale agent-screen directory"),
+                Err(error) => {
+                    warn!(%error, "account limits: a stale agent-screen directory was not removed");
+                }
+            }
+        }
     }
 }
 
@@ -695,6 +751,19 @@ fn kill_group(pid: Option<u32>) {
     let _ = pid;
 }
 
+/// Kills the run's process group when dropped: on every way out of a route,
+/// the collector's own future cancelled (a daemon shutdown, a dropped
+/// refresh) and a panic included, so neither the proxy nor the agent under it
+/// outlives the run with its projected credential. The explicit kills on the
+/// ordinary paths stay; a second `killpg` of a reaped group is harmless.
+struct GroupKill(Option<u32>);
+
+impl Drop for GroupKill {
+    fn drop(&mut self) {
+        kill_group(self.0);
+    }
+}
+
 fn pipe_command(launch: &Launch<'_>, args: &[String]) -> tokio::process::Command {
     let mut command = tokio::process::Command::new(&launch.plan.proxy);
     command
@@ -720,6 +789,7 @@ async fn print_route(route: ScreenRoute, launch: &Launch<'_>, args: &[&str]) -> 
         Err(_) => return RouteOutcome::Failed(CollectError::Transport { code: "spawn" }),
     };
     let pid = child.id();
+    let _group = GroupKill(pid);
     let output = match tokio::time::timeout(launch.remaining(), child.wait_with_output()).await {
         Ok(Ok(output)) => output,
         Ok(Err(_)) => return RouteOutcome::Failed(CollectError::Transport { code: "spawn" }),
@@ -762,6 +832,7 @@ async fn app_server_route(route: ScreenRoute, launch: &Launch<'_>) -> RouteOutco
         Err(_) => return RouteOutcome::Failed(CollectError::Transport { code: "spawn" }),
     };
     let pid = child.id();
+    let _group = GroupKill(pid);
     let (Some(mut stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
         kill_group(pid);
         return RouteOutcome::Failed(CollectError::Transport { code: "spawn" });
@@ -865,6 +936,7 @@ async fn screen_route(
     };
     drop(pty.slave);
     let pid = child.process_id();
+    let _group = GroupKill(pid);
     let (Ok(mut reader), Ok(mut writer)) =
         (pty.master.try_clone_reader(), pty.master.take_writer())
     else {
