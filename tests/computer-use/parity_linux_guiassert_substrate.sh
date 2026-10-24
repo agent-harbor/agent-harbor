@@ -711,14 +711,49 @@ scenario_record_async() {
   row "$SESSION_BACKEND" G5 e2e_linux_screenshot_recording_pipeline "record-stop"
 }
 
+SPACER_SCRIPT='
+import gi
+gi.require_version("Gtk", "3.0")
+from gi.repository import Gtk, GLib
+win = Gtk.Window(title="Parity Spacer")
+win.set_default_size(320, 240)
+# Something to see: capture-pass rejects a single-colour frame.
+win.add(Gtk.Label(label="Parity spacer: the second tile"))
+win.connect("destroy", Gtk.main_quit)
+win.show_all()
+GLib.timeout_add_seconds(120, Gtk.main_quit)
+Gtk.main()
+'
+
+# focused_window OUT: the focused window (windows --focused) into OUT; prints
+# its width and height.
+focused_window() {
+  ah_g "$1" windows --focused --json || return 1
+  jq -r '"\(.[0].bounds[2] // 0) \(.[0].bounds[3] // 0)"' "$1"
+}
+
 scenario_capture_pass() {
   # G6: the plan, settling, frame validation and manifest are Agent
   # Harbor's; the probe (windows), the steps and the capture are GuiAssert's.
-  local plan="$RUN_DIR/g6-plan.json" content="$RUN_DIR/g6-content" png ww wh
+  # It runs last on the fixture: it may add a window, which moves the focus.
+  local plan="$RUN_DIR/g6-plan.json" content="$RUN_DIR/g6-content" png ww wh spacer=""
   printf '%s' '{"settleMs":300,"routes":[{"name":"start","steps":[]}]}' >"$plan"
-  ah_g "$RUN_DIR/g6-win.json" windows --focused --json
-  ww=$(jq -r '.[0].bounds[2] // 0' "$RUN_DIR/g6-win.json")
-  wh=$(jq -r '.[0].bounds[3] // 0' "$RUN_DIR/g6-win.json")
+  read -r ww wh <<<"$(focused_window "$RUN_DIR/g6-win.json" || echo "0 0")"
+  # The size check below tells a window capture from a display capture only
+  # when the focused window is smaller than the display. A tiling compositor
+  # (linux-sway) gives a single window the whole output, so a second window
+  # is opened there: the two tiles are each smaller than the display.
+  if [[ "$ww" -ge 1280 && "$wh" -ge 800 ]] && launch -- python3 -c "$SPACER_SCRIPT"; then
+    spacer=$LAST_PID
+    for _ in $(seq 1 50); do
+      read -r ww wh <<<"$(focused_window "$RUN_DIR/g6-win.json" || echo "0 0")"
+      [[ "$(jq -r '.[0].title // ""' "$RUN_DIR/g6-win.json")" == "Parity Spacer" && "$ww" -lt 1280 ]] && break
+      sleep 0.1
+    done
+  fi
+  chk "the focused window is smaller than the display, so a display capture fails the size check (precondition)" \
+    "$(bool test "$ww" -gt 0 -a "$wh" -gt 0 -a "$((ww * wh))" -lt $((1280 * 800)))" \
+    "${ww}x${wh}$([[ -n "$spacer" ]] && echo ", beside a second window")"
   expect "capture-pass succeeds" ah_g "$RUN_DIR/g6.json" capture-pass --plan "$plan" --content-dir "$content" --json
   chk "one screen, titled as the focused window" \
     "$(jq --slurpfile w "$RUN_DIR/g6-win.json" '(.screens | length) == 1 and .screens[0].title == $w[0][0].title' "$RUN_DIR/g6.json" 2>/dev/null || echo false)" \
@@ -730,6 +765,7 @@ scenario_capture_pass() {
   ah_g "$RUN_DIR/g6-none.json" capture-pass --plan "$plan" --content-dir "$RUN_DIR/g6-none" --session "d-nosuch$$" --json
   chk "a session that does not exist is refused as display-gone, storing nothing (negative control)" \
     "$(jq '.reason == "display-gone"' "$RUN_DIR/g6-none.json" 2>/dev/null || echo false)$(test -e "$RUN_DIR/g6-none/data/captures.json" && echo -stored)"
+  [[ -n "$spacer" ]] && quit_pid "$spacer"
   row "$SESSION_BACKEND" G6 - "capture-pass"
 }
 
@@ -850,10 +886,10 @@ for SESSION_BACKEND in "${SESSION_LIST[@]}"; do
       scenario_capture
       scenario_fallback
       scenario_record_async
-      scenario_capture_pass
       scenario_run_script
       scenario_cadence
       scenario_motion
+      scenario_capture_pass
     fi
     quit_pid "${FIXTURE_PID:-0}"
   )
