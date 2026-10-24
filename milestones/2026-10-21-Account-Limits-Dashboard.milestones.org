@@ -3680,6 +3680,72 @@
     4. Repeat the secret grep of AL12: =ah credentials status --json | grep
        -ciE 'bearer|sk-|ya29|eyJ|gho_'= prints =0=.
 
+    Review (2026-10-24). Implementation committed as one commit; two defects
+    fixed, each with a test that fails without the fix:
+
+    - /Only OpenCode's GitHub credential is a Copilot login./ The new
+      =limit_provider_for= arm sent the GitHub credential family to
+      =github-copilot= for every agent fronting several providers (OpenCode
+      and Goose), so a non-Copilot GitHub token (a repository token) of such
+      an agent would have been presented to =/copilot_internal/user=. The arm
+      is now OpenCode-only (=provider_headers= reads that credential from the
+      =github-copilot= entry alone) and Goose's coverage entry drops
+      =github-copilot=. Test: =limit_provider_follows_agent_and_credential_shape=
+      (a Goose GitHub credential is =unknown=; red without the guard, as is
+      =test_every_agent_variant_has_a_limit_source_decision=).
+    - /The coverage table claimed a proxy body source the proxy drops./ The
+      MITM recorder attributes a usage body to =limit_provider_for(agent,
+      None)= (it knows no credential shape) and records nothing when that is
+      not the endpoint's provider; for OpenCode that is =unknown=, so its
+      Copilot and OpenRouter bodies are never recorded, yet the table and the
+      spec listed =proxy_body= for them. =SourceDecision::serves= now takes
+      the provider and admits =proxy_body= only where
+      =coverage::proxy_body_attribution= matches; spec rows and conditions
+      updated. Tests: =the_coverage_table_states_the_known_gaps= (OpenCode's
+      Copilot and OpenRouter decisions are =provider_api= only) and, in
+      =llm-api-proxy=, =coverage_proxy_body_sources_are_bodies_this_recorder_attributes=
+      (every listed =proxy_body= source checked against the recorder's own
+      attribution); both red without the rule.
+
+    Hardening (passing before and after, kept as guards):
+    =test_copilot_and_openrouter_collectors_follow_no_redirect= (each origin
+    answers 302 to a second listener, which is never contacted; red with a
+    following redirect policy); =test_credential_facts_never_store_secret_bytes=
+    seeds an OpenCode Copilot login and OpenRouter key and scans for =gho_=
+    and =sk-or-=; the CLI leak count also counts =gho_=;
+    =utc_boundaries_follow_the_calendar= covers month ends in leap and common
+    years, a week across a year end, daylight-saving dates and Copilot
+    reset dates on leap days. AL24's wording now names five body parsers.
+
+    Kept: the passive matcher matches only =api.github.com= and
+    =openrouter.ai= exactly (other hosts and the token exchange path are
+    tested negatives), and a matched body is decoded and parsed in memory
+    and dropped; the body parsers stay outside =variants= (AL24; an unknown
+    shape is =Drift= naming the surface only); Open Question 12 stays open
+    (fixing it needs the credential shape recorded beside the AL6 facts,
+    not one rule). Breakage registry: append-only, snapshot lines appended,
+    server-first deploy still applies.
+
+    Review runs (cargo nextest, AH_TEST_RESOURCE_GUARD=1, inside
+    =./scripts/nix-env.sh=, after merging origin/agents):
+    -p ah-account-limits -p ah-cred-test-server -p ah-breakage-report 181 of
+    181; ah-account-limits --features test-support 92 of 92;
+    ah-breakage-report --features test-registry 50 of 50; ah-rest-server +
+    ah-credentials selection 76 of 76 (the intermittent
+    =e2e_account_limits_responses_contain_no_secret_bytes= failed once in
+    the batch and passed twice alone); ah-cli + llm-api-proxy selection 53
+    of 54 (the known =cli_doc_flag_parity= fix-proxy-trust failure);
+    ah-local-db =account_limits_store= 11 of 11 under
+    =scripts/with-ephemeral-postgres.sh=. clippy -D warnings clean for
+    ah-account-limits, ah-cred-test-server, ah-breakage-report,
+    ah-credentials, ah-rest-server, llm-api-proxy, ah-local-db (lib and
+    =account_limits_store=) and ah-cli (lib, bins, =credentials_status=);
+    ah-cli =--all-targets= fails only in =tests/sandbox_repository_boundary.rs=,
+    which arrived from origin/agents and AL14 does not touch. cargo fmt
+    --check clean; cargo metadata --locked passes here and in platform.
+    =just test-rust-package ah-account-limits=: pending (not run: snapshot
+    daemon restart pending operator sudo).
+
 ** AL24: Variant recognition in the browser and body parsers
    :PROPERTIES:
    :status: planned
@@ -3692,8 +3758,9 @@
     refuses the rest (spec § "Variant recognition", AL-AREQ9). AL19 brought
     the shared =ah_account_limits::variants= framework for the agent
     screens; this milestone applies it to the browser collectors (the
-    in-page JSON and the DOM) and the three usage body parsers, and makes
-    the recognised variant visible. Providers run A/B tests and canaries,
+    in-page JSON and the DOM) and the five usage body parsers (AL8's
+    three, AL14's two), and makes the recognised variant visible.
+    Providers run A/B tests and canaries,
     so accounts on different arms must both parse, and an unknown shape
     must yield =Drift= rather than a guessed reading. Accepted when every
     known fixture matches exactly one recogniser, an unknown variant yields
@@ -3703,7 +3770,7 @@
 
 *** Deliverables
     - [ ] Browser runtime and adapters: a declared variant list per service, with recognisers over the collector's logical elements and the in-page JSON's members; an unrecognised page returns an unknown-variant error that the browser collector maps to =Drift= (=unknown_variant=) with no window. The DOM fallback is a variant of its own, never a guess after the JSON variant failed to match.
-    - [ ] The three body parsers (=ah_account_limits::bodies=) declare their one known variant =v1= with a structural recogniser; a body that matches none yields =Drift= (=unknown_variant=); a collection that ends in =Drift= records no window.
+    - [ ] The five body parsers (=ah_account_limits::bodies=, AL14's Copilot and OpenRouter ones included) declare their one known variant =v1= with a structural recogniser; a body that matches none yields =Drift= (=unknown_variant=); a collection that ends in =Drift= records no window.
     - [ ] =last_variant= in =account_limit_collector_state= (one additive migration, SQLite and Postgres), in =collectors[]= of the REST list and the TypeScript client's type, and in =ah credentials status <account>=; a change of variant for an account is logged at info level with the two ids only.
     - [ ] Every variant id of the AL13 browser surfaces and the AL8 body surfaces registered in =ah_breakage_report::registry= with the snapshot updated, server first.
 
