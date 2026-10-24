@@ -785,3 +785,45 @@ async fn test_api_collectors_map_401_429_and_drift_chatgpt_and_gemini() {
         fixture.state.usage_calls()
     );
 }
+
+/// Milestone AL13: a header-less reference (an account the registry reads
+/// only through its Agent Harbor browser profile) is refused by every
+/// provider API collector, which then sends nothing: no call reaches the
+/// fixture, so no request with an empty or missing bearer is ever made. The
+/// same references with their headers are served (the positive control).
+#[tokio::test]
+async fn test_api_collectors_refuse_a_header_less_browser_profile_reference() {
+    let fixture = Fixture::start().await;
+    let collectors: Vec<(Box<dyn AccountLimitCollector>, AccountRef)> = vec![
+        (
+            Box::new(AnthropicOauthUsageCollector::with_base_url(&fixture.url)),
+            account(CredentialKindFact::RotatingToken, None),
+        ),
+        (
+            Box::new(ChatgptWhamUsageCollector::with_base_url(&fixture.url)),
+            chatgpt_account(None),
+        ),
+        (
+            Box::new(GoogleCodeAssistQuotaCollector::with_base_url(&fixture.url)),
+            gemini_account(None, Some("invented-project-al13")),
+        ),
+    ];
+    for (collector, with_headers) in &collectors {
+        assert!(collector.supports(with_headers), "{}", collector.id());
+        let mut header_less = with_headers.clone();
+        header_less.headers = AccountHeaders::default();
+        header_less.browser_profile = Some("work-a-profile".to_string());
+        assert!(!collector.supports(&header_less), "{}", collector.id());
+        assert_eq!(
+            collector.collect(&header_less, &ctx()).await,
+            Err(CollectError::Unsupported),
+            "{}",
+            collector.id()
+        );
+    }
+    assert!(
+        fixture.state.usage_calls().is_empty(),
+        "no call at all: {:?}",
+        fixture.state.usage_calls()
+    );
+}

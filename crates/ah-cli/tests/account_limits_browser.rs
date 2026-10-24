@@ -57,8 +57,8 @@ use ah_cli::daemon::browser_page_collector::{
 };
 use ah_config_types::account_limits::{AccountLimitsCollectorKind, AccountLimitsSettings};
 use ah_cred_test_server::browser_usage::{
-    BROWSER_PAGE_MARKERS, BrowserSite, BrowserUsageReport, BrowserUsageScript, CURSOR_CYCLE_END,
-    FIVE_HOUR_RESET, PageMode, WEEK_RESET,
+    BROWSER_PAGE_MARKERS, BrowserSite, BrowserUsageReport, BrowserUsageScript,
+    CHATGPT_SESSION_ACCESS_TOKEN, CURSOR_CYCLE_END, FIVE_HOUR_RESET, PageMode, WEEK_RESET,
 };
 use ah_cred_test_server::{AppState, ServerConfig};
 use ah_credentials::types::AccountRegistry;
@@ -456,7 +456,13 @@ async fn e2e_browser_collector_reads_chatgpt_cursor_and_grok_usage() {
         (AgentSoftware::Claude, "work-e", "work-e-profile"),
     ])
     .await;
-    let daemon = Daemon::start(&world, world.collector(Arc::new(world.runner())), false);
+    // Every capture the real runner answers is kept, to show what leaves the
+    // page.
+    let runner = Arc::new(RecordingRunner {
+        inner: world.runner(),
+        payloads: std::sync::Mutex::new(Vec::new()),
+    });
+    let daemon = Daemon::start(&world, world.collector(runner.clone()), false);
     let chatgpt = vec![
         (
             WindowKind::Rolling5h,
@@ -513,6 +519,22 @@ async fn e2e_browser_collector_reads_chatgpt_cursor_and_grok_usage() {
         "the session, then the usage"
     );
     assert_eq!(report.json_calls.get("grok"), Some(&1));
+    // The ChatGPT web session's access token (the fixture's usage route
+    // accepted it as the bearer, so the page did fetch and use it) stays in
+    // the page: it is in no capture the daemon received, nor in the daemon
+    // database or the automation-session registry the runs wrote.
+    let payloads = runner.payloads.lock().expect("payloads").clone();
+    assert_eq!(payloads.len(), 3);
+    for payload in &payloads {
+        assert!(
+            !payload.to_string().contains(CHATGPT_SESSION_ACCESS_TOKEN),
+            "a capture carried the session token"
+        );
+    }
+    assert!(
+        !tree_contains(world.dir.path(), CHATGPT_SESSION_ACCESS_TOKEN.as_bytes()),
+        "the session token reached the daemon's files"
+    );
 
     // The JSON routes gone: the DOM, and Grok's absence of a source.
     world.script(
@@ -623,6 +645,53 @@ async fn e2e_browser_collector_reports_signed_out_without_touching_login_form() 
         report.page_loads,
         "the stop loads no page"
     );
+}
+
+/// Keeps every capture the real runner answers (a decorator: every run still
+/// goes through the real browser).
+struct RecordingRunner {
+    inner: AhBrowserRunner,
+    payloads: std::sync::Mutex<Vec<Value>>,
+}
+
+#[async_trait]
+impl BrowserRunner for RecordingRunner {
+    fn profile_dir(&self, profile: &str) -> Option<PathBuf> {
+        self.inner.profile_dir(profile)
+    }
+
+    async fn capture(
+        &self,
+        profile: &str,
+        service: BrowserService,
+    ) -> Result<Value, BrowserRunError> {
+        let result = self.inner.capture(profile, service).await;
+        if let Ok(payload) = &result {
+            self.payloads.lock().expect("payloads").push(payload.clone());
+        }
+        result
+    }
+}
+
+/// Whether any regular file under `dir`, except the browser profiles (where
+/// the page's session legitimately lives, in its browser data), contains
+/// `needle`.
+fn tree_contains(dir: &Path, needle: &[u8]) -> bool {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    entries.flatten().any(|entry| {
+        let path = entry.path();
+        match entry.file_type() {
+            Ok(kind) if kind.is_dir() => {
+                path.file_name().is_none_or(|name| name != "profiles")
+                    && tree_contains(&path, needle)
+            }
+            Ok(kind) if kind.is_file() => std::fs::read(&path)
+                .is_ok_and(|bytes| bytes.windows(needle.len()).any(|window| window == needle)),
+            _ => false,
+        }
+    })
 }
 
 /// Counts the runs of the real runner in flight.
