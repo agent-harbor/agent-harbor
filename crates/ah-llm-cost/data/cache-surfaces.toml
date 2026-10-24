@@ -1,0 +1,790 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# Agent Harbor prompt-cache SURFACE CATALOG (`specs/Inbox-Prioritization.md`
+# "Surface identification").
+#
+# VERSIONED DATA, beside `price-table.toml`. One `[[surface]]` per row of the
+# lifetime table in `specs/3rd-Party-Agents/Prompt-Caching.md` § "Cache Lifetime
+# by Surface"; `surface` is that row's first cell, verbatim, and a unit test
+# (`test_cache_surface_catalog_mirrors_lifetime_table`) keeps the two in step.
+# Change a row here and in the table together. The evidence behind every row is
+# in `docs/research/Prompt-Cache-Lifetimes/`.
+#
+# How a row is read (crates/ah-llm-cost/src/surfaces.rs):
+#   * `mechanism`: how the prefix gets cached — `explicit-breakpoints`
+#     (client-placed `cache_control` markers), `implicit-prefix` (the provider
+#     caches the leading prompt on its own), `cached-content` (a cache resource
+#     the client creates, Gemini `CachedContent`), `router` (a routing layer in
+#     front of other providers), `quota` (billing ignores the cache) or
+#     `local-kv` (a local inference server's KV cache).
+#   * `default_lifetime_secs`: the lifetime when the request states none (and,
+#     on a `learned` row, until enough samples exist to fit one). Absent on
+#     `neutral` and `capacity` rows, which have no time-based lifetime.
+#   * `max_lifetime_secs`: a cap on whatever lifetime the request asks for.
+#   * `expiry`: `sliding` (each read restarts the lifetime) or `fixed`.
+#   * `timer_class`: `exact`, `estimated`, `learned`, `capacity`, `neutral` —
+#     the table's Class column; it sets the estimate's confidence.
+#   * `cost`: what a cold resume costs — `tokens` (billed input), `latency`
+#     (prefill time only) or `none` (request-, task- or seat-billed).
+#   * `fork_keep_warm`: whether a fork's turn keeps the stopped parent warm
+#     (`docs/research/Prompt-Cache-Lifetimes/Fork-Keep-Warm.md` § "Verdict"):
+#     `confirmed` (measured), `expected` (from documentation), `unreliable`
+#     (measured, sometimes), `not-possible`, `unknown`, `not-applicable`.
+#   * `evidence`: repository paths, each with a `#heading` anchor, of the
+#     dossier sections and experiments behind the row. Required.
+#   * `idle_compaction`: an agent that compacts an idle conversation before its
+#     lifetime ends (Claude Code 2.1.286+); the compaction time is the deadline.
+#   * `[[surface.match]]`: the rules that identify the surface. Every dimension
+#     left out matches anything; the rules of different rows must not overlap
+#     (the loader refuses a catalog where one session could match two rows).
+#       - `hosts` / `models`: `*` globs, case-insensitive. Models are matched
+#         after the price table's normalisation (routing prefixes such as
+#         `anthropic.` or `openai/` and date snapshots removed).
+#       - `agents` / `not_agents`: `ah` agent spellings (`AgentSoftware`).
+#       - `min_agent_version` (inclusive) / `below_agent_version` (exclusive).
+#       - `auth`: `subscription` or `api-key`, the credentials account's mode.
+#       - `plans` / `not_plans`: the account's plan product, where a provider
+#         sells several (`premium-requests`, `legacy-prompts`).
+#       - `plan_states`: `unknown`, `within-plan`, `usage-credits`, from the
+#         account's rate-limit state.
+#       - `request_caching`: `explicit` or `implicit`, from the request's own
+#         cache directives.
+#       - `retention`: the request's OpenAI `prompt_cache_retention`
+#         (`none` when absent, `in_memory`, `24h`).
+#       - `request_ttl`: `honored` (default) or `ignored` — `ignored` when the
+#         account's plan, not the request, decides the lifetime.
+#
+# Hosts are the providers' documented API endpoints. A session on a host or
+# model no row names is `unknown`, never guessed into a neighbouring row.
+
+schema_version = 1
+version = "2026-10-24.1"
+
+# ---------------------------------------------------------------------------
+# Anthropic (docs/research/Prompt-Cache-Lifetimes/Anthropic.md)
+
+[[surface]]
+id = "claude-api"
+surface = "Claude API; Claude on Bedrock and Vertex"
+mechanism = "explicit-breakpoints"
+default_lifetime_secs = 300
+expiry = "sliding"
+timer_class = "exact"
+cost = "tokens"
+fork_keep_warm = "expected"
+evidence = [
+  "docs/research/Prompt-Cache-Lifetimes/Anthropic.md#1-claude-api-first-party-also-claude-platform-on-aws-foundry-hosted-on-anthropic",
+  "docs/research/Prompt-Cache-Lifetimes/Anthropic.md#2-amazon-bedrock-anthropic-models",
+  "docs/research/Prompt-Cache-Lifetimes/Anthropic.md#3-google-cloud-agent-platform--vertex-ai-anthropic-models",
+  "docs/research/Prompt-Cache-Lifetimes/Fork-Keep-Warm.md#anthropic-claude-api-bedrock-vertex",
+]
+[[surface.match]]
+hosts = [
+  "api.anthropic.com",
+  "bedrock-runtime.*.amazonaws.com",
+  "*aiplatform.googleapis.com",
+]
+models = [
+  "claude-*",
+  "us.anthropic.claude-*",
+  "eu.anthropic.claude-*",
+  "apac.anthropic.claude-*",
+  "global.anthropic.claude-*",
+]
+# Claude Code's own rows below decide its lifetime by plan and auth mode.
+not_agents = ["claude"]
+
+[[surface]]
+id = "claude-code-subscription"
+surface = "Claude Code, subscription within plan"
+mechanism = "explicit-breakpoints"
+# Main conversation 1 h on a subscription within plan usage. Claude Code puts
+# the TTL on the wire (`cache_control.ttl`), which wins over this default.
+default_lifetime_secs = 3600
+expiry = "sliding"
+timer_class = "exact"
+cost = "tokens"
+fork_keep_warm = "confirmed"
+evidence = [
+  "docs/research/Prompt-Cache-Lifetimes/Anthropic.md#41-which-ttl-each-request-gets-current-docs-v21242",
+  "docs/research/Prompt-Cache-Lifetimes/Anthropic.md#44-behaviors-around-expiry-that-change-the-timer",
+  "docs/research/Prompt-Cache-Lifetimes/Claude-Code-Fork-Keep-Warm-Experiment.md#verdict",
+]
+[surface.idle_compaction]
+# Claude Code 2.1.286+ compacts an idle main conversation of 200,000 tokens or
+# more at about 90% of a 1-hour lifetime (Anthropic.md § 4.4).
+min_agent_version = "2.1.286"
+min_prefix_tokens = 200000
+lifetime_secs = 3600
+fraction = 0.9
+[[surface.match]]
+hosts = ["api.anthropic.com"]
+agents = ["claude"]
+models = [
+  "claude-*",
+  "us.anthropic.claude-*",
+  "eu.anthropic.claude-*",
+  "apac.anthropic.claude-*",
+  "global.anthropic.claude-*",
+]
+auth = ["subscription"]
+# An account whose plan state is not known is assumed within plan: that is
+# the documented default, and the RateLimitInfo flip below moves it.
+plan_states = ["within-plan", "unknown"]
+
+[[surface]]
+id = "claude-code-short"
+surface = "Claude Code, API key, cloud provider, or plan usage credits"
+mechanism = "explicit-breakpoints"
+default_lifetime_secs = 300
+expiry = "sliding"
+timer_class = "exact"
+cost = "tokens"
+fork_keep_warm = "expected"
+evidence = [
+  "docs/research/Prompt-Cache-Lifetimes/Anthropic.md#41-which-ttl-each-request-gets-current-docs-v21242",
+  "docs/research/Prompt-Cache-Lifetimes/Anthropic.md#45-claude-code-field-summary",
+  "docs/research/Prompt-Cache-Lifetimes/Fork-Keep-Warm.md#verdict",
+]
+[surface.idle_compaction]
+# Applies when the user opted into a 1-hour cache (Anthropic.md § 4.4: "when
+# the main-conversation TTL is 1h").
+min_agent_version = "2.1.286"
+min_prefix_tokens = 200000
+lifetime_secs = 3600
+fraction = 0.9
+[[surface.match]]
+# API key, Bedrock or Vertex credentials: 5 minutes unless the request asks
+# for 1 hour.
+hosts = [
+  "api.anthropic.com",
+  "bedrock-runtime.*.amazonaws.com",
+  "*aiplatform.googleapis.com",
+]
+agents = ["claude"]
+models = [
+  "claude-*",
+  "us.anthropic.claude-*",
+  "eu.anthropic.claude-*",
+  "apac.anthropic.claude-*",
+  "global.anthropic.claude-*",
+]
+auth = ["api-key"]
+[[surface.match]]
+# A subscription drawing on usage credits: "Claude Code drops the main
+# conversation to the five-minute TTL" whatever the earlier requests asked for,
+# so the plan decides the lifetime, not the anchor request's directive.
+hosts = ["api.anthropic.com"]
+agents = ["claude"]
+models = [
+  "claude-*",
+  "us.anthropic.claude-*",
+  "eu.anthropic.claude-*",
+  "apac.anthropic.claude-*",
+  "global.anthropic.claude-*",
+]
+auth = ["subscription"]
+plan_states = ["usage-credits"]
+request_ttl = "ignored"
+
+# ---------------------------------------------------------------------------
+# OpenAI, Azure, xAI, Groq (docs/research/Prompt-Cache-Lifetimes/OpenAI-Azure-xAI-Groq.md)
+
+[[surface]]
+id = "openai-api-current"
+surface = "OpenAI API and Azure, GPT-5.6 and later"
+mechanism = "implicit-prefix"
+# "At least 30 min from the last write or reuse": a floor, so the deadline is safe.
+default_lifetime_secs = 1800
+expiry = "sliding"
+timer_class = "exact"
+cost = "tokens"
+fork_keep_warm = "unknown"
+evidence = [
+  "docs/research/Prompt-Cache-Lifetimes/OpenAI-Azure-xAI-Groq.md#lifetime-tiers-and-who-sets-them",
+  "docs/research/Prompt-Cache-Lifetimes/OpenAI-Azure-xAI-Groq.md#3-azure-openai--microsoft-foundry",
+  "docs/research/Prompt-Cache-Lifetimes/Fork-Keep-Warm.md#openai-api-and-azure",
+]
+[[surface.match]]
+hosts = [
+  "api.openai.com",
+  "*.openai.azure.com",
+  "*.services.ai.azure.com",
+  "*.cognitiveservices.azure.com",
+]
+models = ["gpt-5.6*", "gpt-5.7*", "gpt-5.8*", "gpt-5.9*", "gpt-6*", "gpt-7*"]
+
+[[surface]]
+id = "openai-api-24h"
+surface = "OpenAI API, older models with `24h` retention"
+mechanism = "implicit-prefix"
+# "Typically around 30 minutes, up to 24 hours"; `24h` is a maximum, not the lifetime.
+default_lifetime_secs = 1800
+expiry = "sliding"
+timer_class = "estimated"
+cost = "tokens"
+fork_keep_warm = "unknown"
+evidence = [
+  "docs/research/Prompt-Cache-Lifetimes/OpenAI-Azure-xAI-Groq.md#lifetime-tiers-and-who-sets-them",
+  "docs/research/Prompt-Cache-Lifetimes/OpenAI-Azure-xAI-Groq.md#how-a-traffic-observer-can-predict-expiry",
+]
+[[surface.match]]
+# GPT-5.5 accepts only `24h` retention.
+hosts = ["api.openai.com"]
+models = ["gpt-5.5*"]
+[[surface.match]]
+hosts = ["api.openai.com"]
+models = [
+  "gpt-5",
+  "gpt-5-*",
+  "gpt-5.1*",
+  "gpt-5.2*",
+  "gpt-5.3*",
+  "gpt-5.4*",
+  "gpt-4.1*",
+]
+retention = ["24h"]
+
+[[surface]]
+id = "openai-in-memory"
+surface = "OpenAI `in_memory` retention; Azure GPT-5.4 and older (default)"
+mechanism = "implicit-prefix"
+# "Around 5 to 10 minutes of inactivity, up to one hour": the short end.
+default_lifetime_secs = 300
+expiry = "sliding"
+timer_class = "estimated"
+cost = "tokens"
+fork_keep_warm = "unknown"
+evidence = [
+  "docs/research/Prompt-Cache-Lifetimes/OpenAI-Azure-xAI-Groq.md#lifetime-tiers-and-who-sets-them",
+  "docs/research/Prompt-Cache-Lifetimes/OpenAI-Azure-xAI-Groq.md#3-azure-openai--microsoft-foundry",
+]
+[[surface.match]]
+# Models that also offer `24h`: without a retention field the default depends
+# on the organisation's ZDR setting, which a session does not show, so the
+# shorter lifetime is assumed.
+hosts = ["api.openai.com"]
+models = [
+  "gpt-5",
+  "gpt-5-*",
+  "gpt-5.1*",
+  "gpt-5.2*",
+  "gpt-5.3*",
+  "gpt-5.4*",
+  "gpt-4.1*",
+]
+retention = ["in_memory", "none"]
+[[surface.match]]
+# Models with `in_memory` only.
+hosts = ["api.openai.com"]
+models = ["gpt-4o*", "o1*", "o3*", "o4*"]
+[[surface.match]]
+hosts = [
+  "*.openai.azure.com",
+  "*.services.ai.azure.com",
+  "*.cognitiveservices.azure.com",
+]
+models = [
+  "gpt-5",
+  "gpt-5-*",
+  "gpt-5.1*",
+  "gpt-5.2*",
+  "gpt-5.3*",
+  "gpt-5.4*",
+  "gpt-4.1*",
+  "gpt-4o*",
+  "o1*",
+  "o3*",
+  "o4*",
+]
+retention = ["in_memory", "none"]
+
+[[surface]]
+id = "codex-chatgpt-plan"
+surface = "Codex on a ChatGPT plan"
+mechanism = "implicit-prefix"
+# Observed 3 to 6 minutes (2026-10-14): the short end until a fit exists.
+default_lifetime_secs = 180
+expiry = "sliding"
+timer_class = "learned"
+cost = "tokens"
+fork_keep_warm = "unreliable"
+evidence = [
+  "docs/research/Prompt-Cache-Lifetimes/OpenAI-Azure-xAI-Groq.md#lifetime-on-the-subscription-backend",
+  "docs/research/Prompt-Cache-Lifetimes/Codex-Fork-Keep-Warm-Experiment.md#verdict",
+]
+[[surface.match]]
+hosts = ["chatgpt.com"]
+auth = ["subscription"]
+
+[[surface]]
+id = "xai"
+surface = "xAI"
+mechanism = "implicit-prefix"
+default_lifetime_secs = 300
+expiry = "sliding"
+timer_class = "learned"
+cost = "tokens"
+fork_keep_warm = "unknown"
+evidence = [
+  "docs/research/Prompt-Cache-Lifetimes/OpenAI-Azure-xAI-Groq.md#4-xai-grok-api",
+  "docs/research/Prompt-Cache-Lifetimes/Fork-Keep-Warm.md#xai-openrouter-mistral",
+]
+[[surface.match]]
+hosts = ["api.x.ai"]
+
+[[surface]]
+id = "groq"
+surface = "Groq (gpt-oss models only)"
+mechanism = "implicit-prefix"
+default_lifetime_secs = 7200
+expiry = "sliding"
+timer_class = "exact"
+cost = "tokens"
+fork_keep_warm = "unknown"
+evidence = [
+  "docs/research/Prompt-Cache-Lifetimes/OpenAI-Azure-xAI-Groq.md#5-groq",
+]
+[[surface.match]]
+hosts = ["api.groq.com"]
+models = ["gpt-oss-*"]
+
+# ---------------------------------------------------------------------------
+# Google and other model APIs (docs/research/Prompt-Cache-Lifetimes/Google-and-Other-Model-APIs.md)
+
+[[surface]]
+id = "gemini-implicit"
+surface = "Gemini API and Vertex, implicit caching"
+mechanism = "implicit-prefix"
+default_lifetime_secs = 300
+expiry = "sliding"
+timer_class = "learned"
+cost = "tokens"
+fork_keep_warm = "unknown"
+evidence = [
+  "docs/research/Prompt-Cache-Lifetimes/Google-and-Other-Model-APIs.md#1-google-gemini-developer-api-aigoogledev",
+  "docs/research/Prompt-Cache-Lifetimes/Google-and-Other-Model-APIs.md#2-google-vertex-ai--gemini-enterprise-agent-platform",
+]
+[[surface.match]]
+hosts = ["generativelanguage.googleapis.com", "*aiplatform.googleapis.com"]
+models = ["gemini-*"]
+request_caching = ["implicit"]
+
+[[surface]]
+id = "gemini-explicit"
+surface = "Gemini API and Vertex, explicit `CachedContent`"
+mechanism = "cached-content"
+# The client's TTL, default 1 hour; reads do not extend it. The resource's
+# `expireTime`, when reported, is the deadline.
+default_lifetime_secs = 3600
+expiry = "fixed"
+timer_class = "exact"
+cost = "tokens"
+fork_keep_warm = "not-possible"
+evidence = [
+  "docs/research/Prompt-Cache-Lifetimes/Google-and-Other-Model-APIs.md#1-google-gemini-developer-api-aigoogledev",
+  "docs/research/Prompt-Cache-Lifetimes/Google-and-Other-Model-APIs.md#2-google-vertex-ai--gemini-enterprise-agent-platform",
+  "docs/research/Prompt-Cache-Lifetimes/Fork-Keep-Warm.md#fixed-expiry-and-capacity-caches",
+]
+[[surface.match]]
+hosts = ["generativelanguage.googleapis.com", "*aiplatform.googleapis.com"]
+models = ["gemini-*"]
+request_caching = ["explicit"]
+
+[[surface]]
+id = "antigravity-gemini"
+surface = "Antigravity, Gemini models"
+mechanism = "implicit-prefix"
+# Gemini Flash resumes missed even seconds apart (1 hit in 19, 2026-10-14):
+# until a fit says otherwise the prefix is treated as cold at once.
+default_lifetime_secs = 0
+expiry = "sliding"
+timer_class = "learned"
+cost = "tokens"
+# The experiment's verdict 3: "not testable, and probably moot" — `agy` has no
+# fork in print mode, so nothing was measured; `unknown`, not `not-possible`.
+fork_keep_warm = "unknown"
+evidence = [
+  "docs/research/Prompt-Cache-Lifetimes/Antigravity-Cache-Experiment.md#verdict",
+  "docs/research/Prompt-Cache-Lifetimes/Google-and-Other-Model-APIs.md#3-gemini-cli-google-login--code-assist-and-google-antigravity",
+]
+[[surface.match]]
+hosts = ["*cloudcode-pa.googleapis.com"]
+models = ["gemini-*"]
+agents = ["antigravity", "agy"]
+
+[[surface]]
+id = "antigravity-claude"
+surface = "Antigravity, Claude models"
+mechanism = "explicit-breakpoints"
+default_lifetime_secs = 300
+expiry = "sliding"
+timer_class = "learned"
+cost = "tokens"
+fork_keep_warm = "unknown"
+evidence = [
+  "docs/research/Prompt-Cache-Lifetimes/Antigravity-Cache-Experiment.md#results",
+]
+[[surface.match]]
+hosts = ["*cloudcode-pa.googleapis.com"]
+models = ["claude-*"]
+agents = ["antigravity", "agy"]
+
+[[surface]]
+id = "gemini-cli-google-login"
+surface = "Gemini CLI on a Google login; Jules"
+mechanism = "quota"
+expiry = "sliding"
+timer_class = "neutral"
+cost = "none"
+fork_keep_warm = "not-applicable"
+# Jules: § 8's Jules (cloud) row, task-counted and cache-neutral.
+evidence = [
+  "docs/research/Prompt-Cache-Lifetimes/Google-and-Other-Model-APIs.md#3-gemini-cli-google-login--code-assist-and-google-antigravity",
+  "docs/research/Prompt-Cache-Lifetimes/Routers-Subscriptions-Local.md#8-agent--provider-coverage-check",
+]
+[[surface.match]]
+hosts = ["cloudcode-pa.googleapis.com"]
+agents = ["gemini"]
+auth = ["subscription"]
+[[surface.match]]
+hosts = ["jules.googleapis.com"]
+agents = ["cloud-jules"]
+
+[[surface]]
+id = "deepseek"
+surface = "DeepSeek"
+mechanism = "implicit-prefix"
+# Cleared "within a few hours to a few days" of disuse: the short end.
+default_lifetime_secs = 7200
+expiry = "sliding"
+timer_class = "estimated"
+cost = "tokens"
+fork_keep_warm = "unknown"
+evidence = [
+  "docs/research/Prompt-Cache-Lifetimes/Google-and-Other-Model-APIs.md#4-deepseek-api",
+]
+[[surface.match]]
+hosts = ["api.deepseek.com"]
+
+[[surface]]
+id = "alibaba-explicit"
+surface = "Alibaba Model Studio, explicit `cache_control` (Qwen Code)"
+mechanism = "explicit-breakpoints"
+default_lifetime_secs = 300
+expiry = "sliding"
+timer_class = "exact"
+cost = "tokens"
+fork_keep_warm = "expected"
+evidence = [
+  "docs/research/Prompt-Cache-Lifetimes/Google-and-Other-Model-APIs.md#5-alibaba-cloud-model-studio--dashscope-qwen-also-qwen-code",
+]
+[[surface.match]]
+hosts = ["dashscope*.aliyuncs.com"]
+auth = ["api-key"]
+request_caching = ["explicit"]
+
+[[surface]]
+id = "alibaba-implicit"
+surface = "Alibaba Model Studio, implicit"
+mechanism = "implicit-prefix"
+default_lifetime_secs = 300
+expiry = "sliding"
+timer_class = "learned"
+cost = "tokens"
+fork_keep_warm = "unknown"
+evidence = [
+  "docs/research/Prompt-Cache-Lifetimes/Google-and-Other-Model-APIs.md#5-alibaba-cloud-model-studio--dashscope-qwen-also-qwen-code",
+]
+[[surface.match]]
+hosts = ["dashscope*.aliyuncs.com"]
+auth = ["api-key"]
+request_caching = ["implicit"]
+
+[[surface]]
+id = "alibaba-coding-plan"
+surface = "Alibaba Coding Plan"
+mechanism = "quota"
+expiry = "sliding"
+timer_class = "neutral"
+cost = "none"
+fork_keep_warm = "not-applicable"
+evidence = [
+  "docs/research/Prompt-Cache-Lifetimes/Routers-Subscriptions-Local.md#qwen-code",
+]
+[[surface.match]]
+hosts = ["coding*.dashscope.aliyuncs.com", "dashscope*.aliyuncs.com"]
+auth = ["subscription"]
+
+[[surface]]
+id = "kimi-k3"
+surface = "Kimi K3"
+mechanism = "implicit-prefix"
+# 5 minutes by default, 1 hour when the request's `prompt_cache_options.ttl` asks.
+default_lifetime_secs = 300
+expiry = "sliding"
+timer_class = "exact"
+cost = "tokens"
+fork_keep_warm = "expected"
+evidence = [
+  "docs/research/Prompt-Cache-Lifetimes/Google-and-Other-Model-APIs.md#6-moonshot--kimi-api-platformkimiai-apimoonshotai",
+]
+[[surface.match]]
+hosts = ["api.moonshot.ai", "api.moonshot.cn"]
+models = ["kimi-k3*"]
+auth = ["api-key"]
+
+[[surface]]
+id = "kimi-k2-and-plans"
+surface = "Kimi K2; Kimi Code plans"
+mechanism = "implicit-prefix"
+default_lifetime_secs = 300
+expiry = "sliding"
+timer_class = "learned"
+cost = "tokens"
+fork_keep_warm = "unknown"
+evidence = [
+  "docs/research/Prompt-Cache-Lifetimes/Google-and-Other-Model-APIs.md#6-moonshot--kimi-api-platformkimiai-apimoonshotai",
+  "docs/research/Prompt-Cache-Lifetimes/Routers-Subscriptions-Local.md#kimi-code-moonshot-membership",
+]
+[[surface.match]]
+hosts = ["api.moonshot.ai", "api.moonshot.cn"]
+models = ["kimi-k2*"]
+auth = ["api-key"]
+[[surface.match]]
+hosts = ["api.kimi.com", "api.moonshot.ai", "api.moonshot.cn"]
+auth = ["subscription"]
+
+[[surface]]
+id = "zai-api-and-credits"
+surface = "Z.ai GLM API and credit plans"
+mechanism = "implicit-prefix"
+default_lifetime_secs = 300
+expiry = "sliding"
+timer_class = "learned"
+cost = "tokens"
+fork_keep_warm = "unknown"
+evidence = [
+  "docs/research/Prompt-Cache-Lifetimes/Google-and-Other-Model-APIs.md#7-zai--zhipu-glm-api",
+  "docs/research/Prompt-Cache-Lifetimes/Routers-Subscriptions-Local.md#zai-glm-coding-plan",
+]
+[[surface.match]]
+hosts = ["api.z.ai", "open.bigmodel.cn"]
+not_plans = ["legacy-prompts"]
+
+[[surface]]
+id = "zai-legacy-prompt-plans"
+surface = "Z.ai legacy prompt plans"
+mechanism = "quota"
+expiry = "sliding"
+timer_class = "neutral"
+cost = "none"
+fork_keep_warm = "not-applicable"
+evidence = [
+  "docs/research/Prompt-Cache-Lifetimes/Routers-Subscriptions-Local.md#zai-glm-coding-plan",
+]
+[[surface.match]]
+hosts = ["api.z.ai", "open.bigmodel.cn"]
+plans = ["legacy-prompts"]
+
+[[surface]]
+id = "minimax-explicit"
+surface = "MiniMax, explicit `cache_control`"
+mechanism = "explicit-breakpoints"
+default_lifetime_secs = 300
+expiry = "sliding"
+timer_class = "exact"
+cost = "tokens"
+fork_keep_warm = "expected"
+evidence = [
+  "docs/research/Prompt-Cache-Lifetimes/Google-and-Other-Model-APIs.md#8-minimax-api",
+]
+[[surface.match]]
+hosts = ["api.minimax.io", "api.minimaxi.com"]
+request_caching = ["explicit"]
+
+[[surface]]
+id = "minimax-passive"
+surface = "MiniMax, passive caching"
+mechanism = "implicit-prefix"
+default_lifetime_secs = 300
+expiry = "sliding"
+timer_class = "learned"
+cost = "tokens"
+fork_keep_warm = "unknown"
+evidence = [
+  "docs/research/Prompt-Cache-Lifetimes/Google-and-Other-Model-APIs.md#8-minimax-api",
+]
+[[surface.match]]
+hosts = ["api.minimax.io", "api.minimaxi.com"]
+request_caching = ["implicit"]
+
+[[surface]]
+id = "mistral"
+surface = "Mistral"
+mechanism = "implicit-prefix"
+default_lifetime_secs = 300
+expiry = "sliding"
+timer_class = "learned"
+cost = "tokens"
+fork_keep_warm = "unknown"
+evidence = [
+  "docs/research/Prompt-Cache-Lifetimes/Google-and-Other-Model-APIs.md#9-mistral-api-la-plateforme",
+  "docs/research/Prompt-Cache-Lifetimes/Fork-Keep-Warm.md#xai-openrouter-mistral",
+]
+[[surface.match]]
+hosts = ["api.mistral.ai"]
+
+# ---------------------------------------------------------------------------
+# Routers, bundled subscriptions, local inference
+# (docs/research/Prompt-Cache-Lifetimes/Routers-Subscriptions-Local.md)
+
+[[surface]]
+id = "openrouter"
+surface = "OpenRouter"
+mechanism = "router"
+# The upstream's lifetime, capped at 10 minutes of inactivity when several
+# upstreams serve the model: 5 minutes, the shortest common upstream default,
+# unless the request asks for more, and never more than the cap.
+default_lifetime_secs = 300
+max_lifetime_secs = 600
+expiry = "sliding"
+timer_class = "estimated"
+cost = "tokens"
+fork_keep_warm = "unknown"
+evidence = [
+  "docs/research/Prompt-Cache-Lifetimes/Routers-Subscriptions-Local.md#1-openrouter-routing-layer",
+  "docs/research/Prompt-Cache-Lifetimes/Fork-Keep-Warm.md#xai-openrouter-mistral",
+]
+[[surface.match]]
+hosts = ["openrouter.ai"]
+
+[[surface]]
+id = "copilot-ai-credits"
+surface = "GitHub Copilot, AI credits"
+mechanism = "router"
+# 1 hour of inactivity (24 hours for OpenAI models): the shorter one.
+default_lifetime_secs = 3600
+expiry = "sliding"
+timer_class = "exact"
+cost = "tokens"
+fork_keep_warm = "unknown"
+evidence = [
+  "docs/research/Prompt-Cache-Lifetimes/Routers-Subscriptions-Local.md#2-github-copilot-copilot-cli-copilot-cloudcoding-agent-ide-agent-mode",
+]
+[[surface.match]]
+hosts = ["api*.githubcopilot.com"]
+not_plans = ["premium-requests"]
+
+[[surface]]
+id = "copilot-premium-requests"
+surface = "GitHub Copilot, legacy premium requests"
+mechanism = "quota"
+expiry = "sliding"
+timer_class = "neutral"
+cost = "none"
+fork_keep_warm = "not-applicable"
+evidence = [
+  "docs/research/Prompt-Cache-Lifetimes/Routers-Subscriptions-Local.md#2-github-copilot-copilot-cli-copilot-cloudcoding-agent-ide-agent-mode",
+]
+[[surface.match]]
+hosts = ["api*.githubcopilot.com"]
+plans = ["premium-requests"]
+
+[[surface]]
+id = "cursor"
+surface = "Cursor"
+mechanism = "router"
+# Provider defaults (5 minutes on Claude, 30 on GPT-5.6): the shorter one.
+default_lifetime_secs = 300
+expiry = "sliding"
+timer_class = "exact"
+cost = "tokens"
+fork_keep_warm = "unknown"
+evidence = [
+  "docs/research/Prompt-Cache-Lifetimes/Routers-Subscriptions-Local.md#3-cursor-cursor-ide-agent-cursor-cli",
+]
+[[surface.match]]
+hosts = ["*.cursor.sh", "*.cursor.com"]
+
+[[surface]]
+id = "amp-openhands"
+surface = "Amp credits; OpenHands provider"
+mechanism = "router"
+default_lifetime_secs = 300
+expiry = "sliding"
+timer_class = "estimated"
+cost = "tokens"
+fork_keep_warm = "unknown"
+# The OpenHands provider: § 8's OpenHands row, a pass-through like Amp credits.
+evidence = [
+  "docs/research/Prompt-Cache-Lifetimes/Routers-Subscriptions-Local.md#4-sourcegraph-amp",
+  "docs/research/Prompt-Cache-Lifetimes/Routers-Subscriptions-Local.md#8-agent--provider-coverage-check",
+]
+[[surface.match]]
+hosts = ["ampcode.com", "*.ampcode.com"]
+[[surface.match]]
+hosts = ["llm-proxy.app.all-hands.dev"]
+
+[[surface]]
+id = "bedrock-nova"
+surface = "Bedrock, Amazon Nova"
+mechanism = "explicit-breakpoints"
+default_lifetime_secs = 300
+expiry = "sliding"
+timer_class = "exact"
+cost = "tokens"
+fork_keep_warm = "unknown"
+evidence = [
+  "docs/research/Prompt-Cache-Lifetimes/Routers-Subscriptions-Local.md#6-aws-bedrock-amazon-nova-and-other-non-anthropic-models",
+]
+[[surface.match]]
+hosts = ["bedrock-runtime.*.amazonaws.com"]
+models = [
+  "amazon.nova-*",
+  "us.amazon.nova-*",
+  "eu.amazon.nova-*",
+  "apac.amazon.nova-*",
+]
+
+[[surface]]
+id = "ollama"
+surface = "Ollama"
+mechanism = "local-kv"
+# `keep_alive`, 5 minutes after the last request by default.
+default_lifetime_secs = 300
+expiry = "sliding"
+timer_class = "exact"
+cost = "latency"
+fork_keep_warm = "expected"
+evidence = [
+  "docs/research/Prompt-Cache-Lifetimes/Routers-Subscriptions-Local.md#ollama-main-665f9e0-2026-10-13",
+  "docs/research/Prompt-Cache-Lifetimes/Fork-Keep-Warm.md#fixed-expiry-and-capacity-caches",
+]
+[[surface.match]]
+hosts = ["localhost:11434", "127.0.0.1:11434", "[::1]:11434"]
+
+[[surface]]
+id = "local-capacity"
+surface = "llama.cpp server, vLLM, LM Studio"
+mechanism = "local-kv"
+expiry = "sliding"
+timer_class = "capacity"
+cost = "latency"
+fork_keep_warm = "expected"
+evidence = [
+  "docs/research/Prompt-Cache-Lifetimes/Routers-Subscriptions-Local.md#llamacpp-llama-server-master-a17e94d-2026-10-13",
+  "docs/research/Prompt-Cache-Lifetimes/Routers-Subscriptions-Local.md#vllm-automatic-prefix-caching",
+  "docs/research/Prompt-Cache-Lifetimes/Routers-Subscriptions-Local.md#lm-studio",
+]
+[[surface.match]]
+# The servers' default ports: llama-server 8080, vLLM 8000, LM Studio 1234.
+hosts = [
+  "localhost:8080",
+  "127.0.0.1:8080",
+  "localhost:8000",
+  "127.0.0.1:8000",
+  "localhost:1234",
+  "127.0.0.1:1234",
+]

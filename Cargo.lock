@@ -2560,6 +2560,8 @@ dependencies = [
 name = "ah-llm-cost"
 version = "0.6.16"
 dependencies = [
+ "ah-account-limits",
+ "ah-credentials",
  "ah-domain-types",
  "chrono",
  "reqwest 0.12.28",

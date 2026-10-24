@@ -17,7 +17,10 @@
 //! * the proxy's cached reset fallback reads the window whose limit holds
 //!   longest ([`LimitSnapshotSource::exhausted_window`]);
 //! * the session cost report, the highest-limit strategy and
-//!   `ah credentials verify --json` read [`AccountLimits::usage_window`].
+//!   `ah credentials verify --json` read [`AccountLimits::usage_window`];
+//! * the cache-warmth estimate (`specs/Inbox-Prioritization.md` § Surface
+//!   identification) reads the `overage` window through
+//!   [`LimitSnapshotSource::draws_on_usage_credits`].
 //!
 //! [`RateLimitInfo`] stays the per-window value type, so the scoring code
 //! changes only where it chooses which window to read (AL-AREQ8).
@@ -30,7 +33,7 @@
 
 use std::collections::HashMap;
 
-use ah_account_limits::{WindowKind, WindowValues, account_id, latest_held_window};
+use ah_account_limits::{WindowKind, WindowStatus, WindowValues, account_id, latest_held_window};
 use ah_domain_types::AgentSoftware;
 use chrono::{DateTime, Utc};
 
@@ -69,6 +72,37 @@ pub trait LimitSnapshotSource: std::fmt::Debug + Send + Sync {
     /// among the windows reported limited with a reset still ahead, the one
     /// with the latest reset. `None` when no window is limited that way.
     fn exhausted_window(&self, account_id: &str, now_ms: i64) -> Option<RateLimitInfo>;
+
+    /// Whether `account_id` draws on usage credits (Anthropic "extra usage",
+    /// the `overage` window) at `now_ms`, or `None` when its `overage` window
+    /// was never observed, so nothing says either way.
+    ///
+    /// The rule is Claude Code's own (2.1.300 bundle, the quota status it
+    /// derives from every response): `isUsingOverage` is
+    /// `anthropic-ratelimit-unified-status == "rejected"` and
+    /// `anthropic-ratelimit-unified-overage-status` in `allowed` /
+    /// `allowed_warning`. Here: a plan window holds ([`Self::exhausted_window`],
+    /// the same rule the proxy's reset fallback reads) while the `overage`
+    /// window itself does not. Claude Code drops its main conversation to the
+    /// five-minute cache lifetime in exactly that state
+    /// (<https://code.claude.com/docs/en/prompt-caching>), which is why the
+    /// warmth estimate reads it.
+    ///
+    /// This default reads the [`RateLimitInfo`] values: the `overage` window
+    /// is spent by the [`InMemoryLimitSnapshots::exhausted_window`] rule
+    /// (nothing remaining, or 100 % used, with a reset ahead), so a source
+    /// whose `exhausted_window` applies that rule never returns the `overage`
+    /// window as the held one here. [`StoreLimitSnapshots`] overrides it to
+    /// read the stored statuses. The two can disagree in two cases: an
+    /// `overage` `rejected` that carries no share (open here, held in the
+    /// store), and an `other` window such as `slow-budget` at 100 % with a
+    /// reset ahead (a spent plan here; the store records its status as
+    /// `unknown`, which holds nothing, since a spent lower-priority allowance
+    /// refuses no request).
+    fn draws_on_usage_credits(&self, account_id: &str, now_ms: i64) -> Option<bool> {
+        let overage = self.window(account_id, WindowKind::Overage, "")?;
+        Some(!info_holds(&overage, now_ms) && self.exhausted_window(account_id, now_ms).is_some())
+    }
 
     /// The account-wide windows of `account` that selection reads.
     fn account_limits(&self, account: &Account) -> AccountLimits {
@@ -162,6 +196,23 @@ impl LimitSnapshotSource for StoreLimitSnapshots {
     fn exhausted_window(&self, account_id: &str, now_ms: i64) -> Option<RateLimitInfo> {
         latest_held_window(self.windows_of(account_id), now_ms).map(rate_limit_info_from_window)
     }
+
+    fn draws_on_usage_credits(&self, account_id: &str, now_ms: i64) -> Option<bool> {
+        let windows = self.windows_of(account_id);
+        let is_overage = |window: &WindowValues| {
+            window.window_kind == WindowKind::Overage && window.scope.is_empty()
+        };
+        let overage = windows.iter().find(|window| is_overage(window))?;
+        // Claude Code's `overageStatus` in `allowed` / `allowed_warning`: the
+        // header table stores those as `ok` / `warning`; `limited` is
+        // `rejected`, and `unknown` (a rolled-over or unstated window) is no
+        // evidence that credits are being drawn.
+        let overage_open = matches!(overage.status, WindowStatus::Ok | WindowStatus::Warning);
+        // The plan side: any other window held by the reset-fallback rule.
+        let plan: Vec<WindowValues> =
+            windows.iter().filter(|window| !is_overage(window)).cloned().collect();
+        Some(overage_open && latest_held_window(&plan, now_ms).is_some())
+    }
 }
 
 /// Per-window values seeded directly: test fixtures, and callers that
@@ -208,21 +259,24 @@ impl LimitSnapshotSource for InMemoryLimitSnapshots {
     }
 
     fn exhausted_window(&self, account_id: &str, now_ms: i64) -> Option<RateLimitInfo> {
-        // The same rule as the store: a window whose limit is reached (nothing
-        // remaining, or 100 % used) with a reset still ahead holds; the latest
-        // such reset wins.
+        // The latest reset among the windows that hold ([`info_holds`]).
         self.windows
             .iter()
             .filter(|((id, _, _), _)| id == account_id)
             .map(|(_, values)| values)
-            .filter(|values| {
-                values.requests_remaining == Some(0)
-                    || values.usage_percent.is_some_and(|percent| percent >= 100)
-            })
-            .filter(|values| values.reset_at.is_some_and(|reset| reset.timestamp_millis() > now_ms))
+            .filter(|values| info_holds(values, now_ms))
             .max_by_key(|values| values.reset_at)
             .cloned()
     }
+}
+
+/// Whether a per-window value holds at `now_ms`, the store's rule read from
+/// a [`RateLimitInfo`]: its limit is reached (nothing remaining, or 100 %
+/// used) and its reset is still ahead.
+fn info_holds(values: &RateLimitInfo, now_ms: i64) -> bool {
+    let reached = values.requests_remaining == Some(0)
+        || values.usage_percent.is_some_and(|percent| percent >= 100);
+    reached && values.reset_at.is_some_and(|reset| reset.timestamp_millis() > now_ms)
 }
 
 /// The per-window value of one store row, in the shape the selection policy
@@ -369,6 +423,144 @@ mod tests {
         assert_eq!(
             StoreLimitSnapshots::default().account_limits(&account),
             AccountLimits::default()
+        );
+    }
+
+    /// Response headers in the shape a Claude subscription returns them, as
+    /// the proxy records them: parsed by the one header table, stored as
+    /// observations of `claude:work-a` at `NOW`.
+    fn recorded(headers: &[(&str, String)]) -> Vec<WindowValues> {
+        let account = ah_account_limits::ObservedAccount {
+            account_id: "claude:work-a".into(),
+            agent: "claude".into(),
+            limit_provider: LimitProvider::Anthropic,
+        };
+        ah_account_limits::parse_limit_headers(
+            LimitProvider::Anthropic,
+            headers.iter().map(|(name, value)| (*name, value.as_str())),
+            NOW,
+        )
+        .into_iter()
+        .map(|window| window.into_observation(&account, "dev-a", NOW).values)
+        .collect()
+    }
+
+    /// Claude Code's `isUsingOverage` (unified status `rejected`, overage
+    /// status `allowed` or `allowed_warning`) read from recorded headers,
+    /// through both sources: drawing on credits while the 5-hour window is
+    /// rejected and the overage window allows, not when the overage window
+    /// rejects too or the plan window allows, and unknown without an overage
+    /// window.
+    ///
+    /// @tag inbox-prioritization
+    /// @spec specs/Inbox-Prioritization.md#surface-identification
+    #[test]
+    fn test_draws_on_usage_credits_from_the_overage_window() {
+        let secs = |offset_ms: i64| ((NOW + offset_ms) / 1000).to_string();
+        let five_hour_reset = secs(90 * MINUTE);
+        let overage_reset = secs(20 * 24 * 60 * MINUTE);
+        let headers = |plan_status: &str, plan_utilization: &str, overage_status: &str| {
+            vec![
+                (
+                    "anthropic-ratelimit-unified-status",
+                    plan_status.to_string(),
+                ),
+                ("anthropic-ratelimit-unified-reset", five_hour_reset.clone()),
+                (
+                    "anthropic-ratelimit-unified-representative-claim",
+                    "five_hour".to_string(),
+                ),
+                (
+                    "anthropic-ratelimit-unified-5h-status",
+                    plan_status.to_string(),
+                ),
+                (
+                    "anthropic-ratelimit-unified-5h-utilization",
+                    plan_utilization.to_string(),
+                ),
+                (
+                    "anthropic-ratelimit-unified-5h-reset",
+                    five_hour_reset.clone(),
+                ),
+                (
+                    "anthropic-ratelimit-unified-7d-status",
+                    "allowed".to_string(),
+                ),
+                (
+                    "anthropic-ratelimit-unified-7d-utilization",
+                    "0.41".to_string(),
+                ),
+                (
+                    "anthropic-ratelimit-unified-overage-status",
+                    overage_status.to_string(),
+                ),
+                (
+                    "anthropic-ratelimit-unified-overage-reset",
+                    overage_reset.clone(),
+                ),
+            ]
+        };
+        let store =
+            |headers: &[(&str, String)]| StoreLimitSnapshots::from_windows(recorded(headers));
+        // The same rows as `RateLimitInfo`s, the shape every other reader of
+        // a window gets.
+        let in_memory = |headers: &[(&str, String)]| {
+            let mut source = InMemoryLimitSnapshots::new();
+            for window in recorded(headers) {
+                source.insert(
+                    AgentSoftware::Claude,
+                    "work-a",
+                    window.window_kind,
+                    &window.scope,
+                    rate_limit_info_from_window(&window),
+                );
+            }
+            source
+        };
+        let both = |headers: &[(&str, String)], now_ms: i64| {
+            (
+                store(headers).draws_on_usage_credits("claude:work-a", now_ms),
+                in_memory(headers).draws_on_usage_credits("claude:work-a", now_ms),
+            )
+        };
+
+        let on_credits = headers("rejected", "1.0", "allowed");
+        assert_eq!(both(&on_credits, NOW), (Some(true), Some(true)));
+        let near_the_credit_limit = headers("rejected", "1.0", "allowed_warning");
+        assert_eq!(both(&near_the_credit_limit, NOW), (Some(true), Some(true)));
+        // Past the 5-hour reset the plan allows again.
+        assert_eq!(
+            both(&on_credits, NOW + 91 * MINUTE),
+            (Some(false), Some(false))
+        );
+        // Within plan, with credits enabled.
+        let within_plan = headers("allowed", "0.62", "allowed");
+        assert_eq!(both(&within_plan, NOW), (Some(false), Some(false)));
+        // The plan is spent and so are the credits (or none are enabled):
+        // requests are refused, nothing is drawn. A provider `rejected` with
+        // no share is a stored status the `RateLimitInfo` shape does not
+        // carry, so only the store reads it; with a share both do.
+        let refused = headers("rejected", "1.0", "rejected");
+        assert_eq!(
+            store(&refused).draws_on_usage_credits("claude:work-a", NOW),
+            Some(false)
+        );
+        let mut refused_with_share = refused.clone();
+        refused_with_share.push((
+            "anthropic-ratelimit-unified-overage-utilization",
+            "1.0".to_string(),
+        ));
+        assert_eq!(both(&refused_with_share, NOW), (Some(false), Some(false)));
+        // No overage window observed: nothing says either way.
+        let no_overage: Vec<_> = on_credits
+            .iter()
+            .filter(|(name, _)| !name.contains("-overage-"))
+            .cloned()
+            .collect();
+        assert_eq!(both(&no_overage, NOW), (None, None));
+        assert_eq!(
+            store(&on_credits).draws_on_usage_credits("claude:other", NOW),
+            None
         );
     }
 
