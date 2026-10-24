@@ -39,6 +39,7 @@ pub mod account_limits_scheduler;
 pub mod activate;
 #[cfg(unix)]
 pub mod agent_screen_collector;
+pub mod browser_page_collector;
 pub mod footprint;
 pub mod modes;
 pub mod runtime;

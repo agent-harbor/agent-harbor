@@ -237,12 +237,280 @@ const ahBrowserUsage = (() => {
     return error;
   }
 
+  // ---------------------------------------------------------------------
+  // capture(): the daemon's browser collector (specs/Account-Limits-
+  // Dashboard.md, "Rank 4: browser pages"; milestone AL13).
+  //
+  // capture() loads the service's usage page in the account's own Agent
+  // Harbor profile and answers what it sees, without reading a value: the
+  // daemon parses the answer (ah_account_limits::browser_pages, through its
+  // declared variants). In order:
+  //
+  // 1. Never log in. A page that landed on a login route or host, or shows
+  //    a login form or the provider's login controls (the selectors of the
+  //    Electron adapters' login checks, e.g. adapters/claude/selectors.ts
+  //    `loggedOut`), answers `signed_out`. Nothing is typed, clicked or
+  //    submitted: this runtime never calls browser.type or browser.click.
+  // 2. A navigation answered 429 (the provider's rate-limit page) answers
+  //    `throttled`.
+  // 3. Data over DOM. The JSON the web app itself loads is fetched from the
+  //    page, with the page's own session, as a declared plan of requests (a
+  //    session or account lookup, then the usage call). A 401 answers
+  //    `signed_out`, a 429 `throttled` with its Retry-After. A route that is
+  //    not there (403/404/405/410, or not JSON) falls back to the DOM. Only
+  //    the last response's body leaves the page: an access token a lookup
+  //    returns stays inside the in-page function.
+  // 4. The DOM fallback: the page's usage meters as logical elements, their
+  //    anchors' raw values and text. A service without a DOM fallback (Grok)
+  //    answers `no_source`.
+  //
+  // The endpoints are unconfirmed (the spec's provider table marks them U);
+  // the live step confirms them.
+  // ---------------------------------------------------------------------
+
+  const LOGIN_BUTTON_TEXTS = ['Log in', 'Sign in', 'Sign up', 'Continue with Google'];
+
+  // `page` is the usage page, relative to the base URL. `loginPaths` match
+  // the path relative to the base URL's path; `loginHosts` are the
+  // provider's sign-in hosts.
+  const CAPTURE_SERVICES = Object.freeze({
+    claude: {
+      page: 'settings/usage',
+      loginPaths: ['^login(?:[/?#]|$)'],
+      loginHosts: [],
+      loginSelectors: [
+        '[data-testid="login-with-google"]',
+        '[data-testid="email"]',
+        '[data-testid="continue"]',
+      ],
+      // claude.ai's Settings > Usage loads the organization's usage JSON.
+      json: [
+        { path: 'api/organizations', take: { org: [0, 'uuid'] } },
+        { path: 'api/organizations/{org}/usage' },
+      ],
+      dom: true,
+    },
+    chatgpt: {
+      page: 'codex/settings/usage',
+      loginPaths: ['^auth/login', '^log-in'],
+      loginHosts: ['auth.openai.com', 'auth0.openai.com'],
+      loginSelectors: ['[data-testid="login-button"]'],
+      // The web session's access token, then the usage endpoint Codex reads.
+      json: [
+        { path: 'api/auth/session', take: { token: ['accessToken'] }, missing: 'signed_out' },
+        { path: 'backend-api/wham/usage', bearer: 'token' },
+      ],
+      dom: true,
+    },
+    cursor: {
+      page: 'dashboard',
+      loginPaths: ['^login', '^sign-in'],
+      loginHosts: ['authenticator.cursor.sh'],
+      loginSelectors: [],
+      json: [
+        { path: 'api/auth/me', take: { user: ['sub'] }, missing: 'signed_out' },
+        { path: 'api/usage?user={user}' },
+      ],
+      dom: true,
+    },
+    grok: {
+      page: '',
+      loginPaths: ['^sign-in', '^sign-up'],
+      loginHosts: ['accounts.x.ai'],
+      loginSelectors: [
+        'a[href="/sign-in"]',
+        'a[href="/sign-up"]',
+        '[data-testid="sign-in-button"]',
+      ],
+      json: [
+        {
+          path: 'rest/rate-limits',
+          method: 'POST',
+          body: { requestKind: 'DEFAULT', modelName: 'grok-3' },
+        },
+      ],
+      dom: false,
+    },
+  });
+
+  // In-page: where the page landed, as far as a login is concerned.
+  // Self-contained (serialized into the page).
+  function inPageLoginState(base, loginPaths, loginHosts, loginSelectors, buttonTexts) {
+    const rendered = el => el.getClientRects().length > 0;
+    const baseUrl = new URL(base);
+    if (location.host !== baseUrl.host && loginHosts.includes(location.hostname)) {
+      return { signedOut: 'login_host' };
+    }
+    let relative = location.pathname;
+    if (relative.startsWith(baseUrl.pathname)) relative = relative.slice(baseUrl.pathname.length);
+    relative = relative.replace(/^\/+/, '');
+    if (loginPaths.some(pattern => new RegExp(pattern).test(relative))) {
+      return { signedOut: 'login_path' };
+    }
+    for (const selector of loginSelectors) {
+      for (const el of Array.from(document.querySelectorAll(selector))) {
+        if (rendered(el)) return { signedOut: 'login_control' };
+      }
+    }
+    for (const el of Array.from(document.querySelectorAll('input[type="password"]'))) {
+      if (rendered(el)) return { signedOut: 'login_form' };
+    }
+    for (const el of Array.from(document.querySelectorAll('button, a[role="button"]'))) {
+      const text = (el.textContent || '').replace(/\s+/g, ' ').trim();
+      if (rendered(el) && buttonTexts.includes(text)) return { signedOut: 'login_control' };
+    }
+    const navigation = performance.getEntriesByType('navigation')[0];
+    return { signedOut: null, status: navigation ? navigation.responseStatus || 0 : 0 };
+  }
+
+  // In-page: run the JSON plan with the page's own session. Self-contained.
+  async function inPageJson(base, plan) {
+    const vars = {};
+    const fill = template =>
+      template.replace(/\{(\w+)\}/g, (_, name) => encodeURIComponent(vars[name] ?? ''));
+    for (let index = 0; index < plan.length; index += 1) {
+      const step = plan[index];
+      const headers = { Accept: 'application/json' };
+      if (step.body) headers['Content-Type'] = 'application/json';
+      if (step.bearer) headers.Authorization = `Bearer ${vars[step.bearer]}`;
+      let response;
+      try {
+        response = await fetch(new URL(fill(step.path), base).toString(), {
+          method: step.method || 'GET',
+          headers,
+          body: step.body ? JSON.stringify(step.body) : undefined,
+          credentials: 'include',
+        });
+      } catch {
+        return { kind: 'transport', code: 'connect' };
+      }
+      if (response.status === 429) {
+        return { kind: 'throttled', retryAfter: response.headers.get('retry-after') };
+      }
+      if (response.status === 401) return { kind: 'signed_out', marker: 'json_401' };
+      if ([403, 404, 405, 410].includes(response.status)) return { kind: 'unavailable' };
+      if (response.status >= 500) return { kind: 'transport', code: 'status_5xx' };
+      if (!response.ok) return { kind: 'transport', code: 'status_other' };
+      if (!(response.headers.get('content-type') || '').includes('json')) {
+        return { kind: 'unavailable' };
+      }
+      let body;
+      try {
+        body = await response.json();
+      } catch {
+        return { kind: 'unavailable' };
+      }
+      if (index === plan.length - 1) return { kind: 'json', body };
+      for (const [name, path] of Object.entries(step.take || {})) {
+        let value = body;
+        for (const segment of path) value = value == null ? undefined : value[segment];
+        if (typeof value !== 'string' || value === '') {
+          return step.missing === 'signed_out'
+            ? { kind: 'signed_out', marker: `json_no_${name}` }
+            : { kind: 'unavailable' };
+        }
+        vars[name] = value;
+      }
+    }
+    return { kind: 'unavailable' };
+  }
+
+  // In-page: the usage meters, as logical elements. Self-contained.
+  function inPageMeters() {
+    const selector = '[data-testid="usage-meter"], [role="progressbar"], progress';
+    const all = Array.from(document.querySelectorAll(selector));
+    // A meter inside another meter (a progress bar inside its card) is the
+    // same window: keep the outer one.
+    const outer = all.filter(el => !all.some(other => other !== el && other.contains(el)));
+    const attr = (el, name) => el.getAttribute(name);
+    const inner = (el, query) => el.querySelector(query);
+    return outer.map(el => {
+      const bar = inner(el, '[role="progressbar"], progress') || el;
+      const labelledBy = attr(el, 'aria-labelledby');
+      const labelEl = labelledBy ? document.getElementById(labelledBy) : null;
+      const time = inner(el, 'time[datetime]');
+      const text = (el.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 200);
+      return {
+        label:
+          attr(el, 'data-model') ||
+          attr(el, 'aria-label') ||
+          (labelEl ? (labelEl.textContent || '').trim() : null) ||
+          attr(bar, 'aria-label'),
+        used:
+          attr(el, 'data-messages-used') ||
+          attr(bar, 'aria-valuenow') ||
+          (bar.tagName === 'PROGRESS' ? String(bar.value) : null),
+        limit:
+          attr(el, 'data-messages-limit') ||
+          attr(bar, 'aria-valuemax') ||
+          (bar.tagName === 'PROGRESS' ? String(bar.max) : null),
+        window_seconds: attr(el, 'data-window-seconds') || attr(el, 'data-usage-window'),
+        reset_at: attr(el, 'data-window-reset-at') || (time ? attr(time, 'datetime') : null),
+        text: text || null,
+      };
+    });
+  }
+
+  async function capture() {
+    const config = CAPTURE_SERVICES[service];
+    if (!config) {
+      if (service === 'gemini') throw geminiUsageUnavailable();
+      throw usageError(service || 'unknown', 'api', `unsupported usage service: ${service}`);
+    }
+    const base = baseUrl.endsWith('/') ? baseUrl : `${baseUrl}/`;
+    await browser.goto(new URL(config.page, base).toString(), {
+      waitUntil: 'domcontentloaded',
+      timeout: 30000,
+    });
+    const loginState = () =>
+      browser.evaluate(
+        inPageLoginState,
+        base,
+        config.loginPaths,
+        config.loginHosts,
+        config.loginSelectors,
+        LOGIN_BUTTON_TEXTS,
+      );
+    const landed = await loginState();
+    if (landed.signedOut) return { outcome: 'signed_out', marker: landed.signedOut };
+    if (landed.status === 429) return { outcome: 'throttled', retry_after: null };
+    if (landed.status >= 500) return { outcome: 'transport', code: 'status_5xx' };
+
+    const json = await browser.evaluate(inPageJson, base, config.json);
+    switch (json.kind) {
+      case 'json':
+        return { outcome: 'json', body: json.body };
+      case 'throttled':
+        return { outcome: 'throttled', retry_after: json.retryAfter || null };
+      case 'signed_out':
+        return { outcome: 'signed_out', marker: json.marker };
+      case 'transport':
+        return { outcome: 'transport', code: json.code };
+      default:
+        break;
+    }
+    if (!config.dom) return { outcome: 'no_source' };
+    // The page renders its meters after it loads; give it a few seconds.
+    try {
+      await browser.waitFor('[data-testid="usage-meter"], [role="progressbar"], progress', {
+        timeout: 5000,
+      });
+    } catch {
+      // No meter: the daemon's variants decide (an unknown page is drift).
+    }
+    // A login form the page rendered late is still a login form.
+    const settled = await loginState();
+    if (settled.signedOut) return { outcome: 'signed_out', marker: settled.signedOut };
+    return { outcome: 'dom', meters: await browser.evaluate(inPageMeters) };
+  }
+
   return Object.freeze({
     async getUsageInfo() {
       if (service === 'claude') return claudeUsage();
       if (service === 'gemini') throw geminiUsageUnavailable();
       throw usageError(service || 'unknown', 'api', `unsupported usage service: ${service}`);
     },
+    capture,
   });
 })();
 

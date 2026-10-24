@@ -52,6 +52,43 @@ pub async fn account_ref_for(
     config: &CredentialsConfig,
     account: &Account,
 ) -> Result<AccountRef, AccountRefUnavailable> {
+    match stored_account_ref(config, account).await {
+        // An account whose limits only its browser session can read (a
+        // Cursor or Grok login kept in an Agent Harbor browser profile, or
+        // a stored credential no collector can present) is handed to the
+        // collectors without headers: only the browser collector, which
+        // reads the profile the registry names, can serve it (milestone
+        // AL13). Nothing of the stored payload is read for it.
+        Err(AccountRefUnavailable::Missing | AccountRefUnavailable::NoPresentableCredential)
+            if account.browser_profile.is_some() =>
+        {
+            Ok(browser_only_account_ref(account))
+        }
+        other => other,
+    }
+}
+
+/// The header-less [`AccountRef`] of an account the registry gives a browser
+/// profile (see [`account_ref_for`]).
+fn browser_only_account_ref(account: &Account) -> AccountRef {
+    AccountRef {
+        account_id: account_id(account.agent, &account.name),
+        agent: account.agent,
+        account_name: account.name.clone(),
+        limit_provider: limit_provider_for(account.agent, None),
+        credential_kind: account.credential_kind.map(kind_fact),
+        headers: AccountHeaders::default(),
+        access_expires_at_ms: None,
+        oauth_scopes: None,
+        google_cloud_project: None,
+        browser_profile: account.browser_profile.clone(),
+    }
+}
+
+async fn stored_account_ref(
+    config: &CredentialsConfig,
+    account: &Account,
+) -> Result<AccountRef, AccountRefUnavailable> {
     if account.encrypted {
         return Err(AccountRefUnavailable::Sealed);
     }
@@ -106,6 +143,7 @@ pub async fn account_ref_for(
         access_expires_at_ms: stored.access_expires_at.map(|at| at.timestamp_millis()),
         oauth_scopes: oauth_scopes(&payload),
         google_cloud_project: google_cloud_project(account.agent, &payload),
+        browser_profile: account.browser_profile.clone(),
     })
 }
 
@@ -449,5 +487,45 @@ mod tests {
         assert_eq!(reference.limit_provider, LimitProvider::GoogleApi);
         assert_eq!(reference.headers.get("authorization"), None);
         assert!(reference.headers.get("x-goog-api-key").is_some());
+    }
+
+    /// Milestone AL13: an account the registry gives an Agent Harbor browser
+    /// profile, whose stored credential is missing, is handed over without
+    /// headers but with its profile (only the browser collector can serve
+    /// it); without a profile it stays unavailable. A stored, presentable
+    /// credential carries the profile beside its headers.
+    #[tokio::test]
+    async fn a_browser_profile_account_without_a_credential_is_header_less() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let config = config(root.path());
+        let mut grok = Account::new("work-g".to_string(), AgentSoftware::Grok);
+        assert_eq!(
+            account_ref_for(&config, &grok).await,
+            Err(AccountRefUnavailable::Missing)
+        );
+        grok.browser_profile = Some("work-g-profile".to_string());
+        let reference = account_ref_for(&config, &grok).await.expect("a header-less reference");
+        assert!(reference.headers.is_empty());
+        assert_eq!(reference.browser_profile.as_deref(), Some("work-g-profile"));
+        assert_eq!(reference.limit_provider, LimitProvider::Xai);
+        assert_eq!(reference.access_expires_at_ms, None);
+
+        let mut claude = Account::new("work-a".to_string(), AgentSoftware::Claude);
+        claude.browser_profile = Some("work-a-profile".to_string());
+        crate::storage::write_account_credentials(
+            &config,
+            &claude,
+            &serde_json::json!({"claudeAiOauth": {
+                "accessToken": ACCESS, "refreshToken": REFRESH,
+                "expiresAt": 4_102_444_800_000_i64, "scopes": ["user:profile"]
+            }}),
+            None,
+            None,
+        )
+        .await
+        .expect("write the credential");
+        let reference = account_ref_for(&config, &claude).await.expect("a reference");
+        assert!(reference.headers.get("authorization").is_some());
+        assert_eq!(reference.browser_profile.as_deref(), Some("work-a-profile"));
     }
 }

@@ -103,6 +103,7 @@ fn account(kind: CredentialKindFact, expires_at_ms: Option<i64>) -> AccountRef {
         access_expires_at_ms: expires_at_ms,
         oauth_scopes: None,
         google_cloud_project: None,
+        browser_profile: None,
     }
 }
 
@@ -363,6 +364,7 @@ fn chatgpt_account(expires_at_ms: Option<i64>) -> AccountRef {
         access_expires_at_ms: expires_at_ms,
         oauth_scopes: None,
         google_cloud_project: None,
+        browser_profile: None,
     }
 }
 
@@ -380,6 +382,7 @@ fn gemini_account(expires_at_ms: Option<i64>, project: Option<&str>) -> AccountR
         access_expires_at_ms: expires_at_ms,
         oauth_scopes: None,
         google_cloud_project: project.map(str::to_string),
+        browser_profile: None,
     }
 }
 

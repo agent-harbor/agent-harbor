@@ -1643,27 +1643,17 @@ impl EncryptedChatHistoryStore {
                 created_at               TEXT NOT NULL
             )
             "#,
-            r#"
-            CREATE TABLE IF NOT EXISTS chat_backfill_cursors (
-                provider                      TEXT NOT NULL,
-                profile_name                  TEXT NOT NULL,
-                high_watermark_conv_id        TEXT,
-                oldest_backfilled_conv_id     TEXT,
-                backfill_complete             INTEGER NOT NULL DEFAULT 0,
-                total_synced_conversations    INTEGER NOT NULL DEFAULT 0,
-                consecutive_failures          INTEGER NOT NULL DEFAULT 0,
-                last_error                    TEXT,
-                last_sync_started_at          TEXT,
-                last_sync_completed_at        TEXT,
-                next_eligible_sync_at         TEXT,
-                PRIMARY KEY (provider, profile_name)
-            )
-            "#,
         ];
 
         for stmt in statements {
             sqlx::query(stmt).execute(pool).await?;
         }
+        // `chat_backfill_cursors` and the columns later milestones added to
+        // it (HBR3's sweep outcome, HBR7's status columns), through the one
+        // key-free function the account limits browser collector's
+        // `BrowserProfileThrottle` also calls (AL13), so the table is the
+        // same whichever creates it first.
+        profile_throttle::ensure_backfill_cursor_schema(pool).await?;
 
         // Idempotent migration guards for databases created before `session_kind`,
         // `account_email`, `task_id` and the source-capture columns were added
@@ -1679,17 +1669,7 @@ impl EncryptedChatHistoryStore {
             "ALTER TABLE chat_sessions ADD COLUMN source_uncompressed_bytes INTEGER",
             "ALTER TABLE chat_sessions ADD COLUMN source_compressed_bytes INTEGER",
             "CREATE INDEX IF NOT EXISTS idx_chat_sessions_kind_updated ON chat_sessions (session_kind, updated_at DESC)",
-            // The last backfill sweep's outcome (`BackfillSweepState`, HBR3).
-            "ALTER TABLE chat_backfill_cursors ADD COLUMN throttled_until TEXT",
-            "ALTER TABLE chat_backfill_cursors ADD COLUMN last_outcome TEXT",
-            "ALTER TABLE chat_backfill_cursors ADD COLUMN deferred_count INTEGER NOT NULL DEFAULT 0",
         ] {
-            let _ = sqlx::query(alter).execute(pool).await;
-        }
-
-        // HBR7: the per-profile outcome `status` reads
-        // (`specs/Chat-History-Sync-State.md` §7.1), added the same way.
-        for alter in status::STATUS_COLUMN_ALTERS {
             let _ = sqlx::query(alter).execute(pool).await;
         }
 
@@ -3294,6 +3274,11 @@ pub use rekey::{
     AccountEmailChange, AccountRekeyOutcome, AccountRekeyRecord, AccountRekeyRequest,
     AccountRekeyResult, RekeyAmbiguity,
 };
+
+// The throttle window a browser profile shares with the account limits
+// browser collector (AL13), kept in its own file.
+mod profile_throttle;
+pub use profile_throttle::{BrowserProfileThrottle, ensure_backfill_cursor_schema};
 
 // `AHH1` export/import bundles (HBR4), kept in their own file.
 mod bundle;

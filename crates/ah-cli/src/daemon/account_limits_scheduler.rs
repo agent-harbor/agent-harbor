@@ -29,8 +29,11 @@
 //!   (milestones AL10/AL12), `openai_chatgpt.wham_usage` and
 //!   `google_code_assist.retrieve_user_quota` (AL12b), and the rank-3
 //!   `agent_screen` (AL19, on Unix; it runs only with
-//!   `credentials.account-limits.agent-screen-enabled`); AL13 adds the
-//!   browser collector;
+//!   `credentials.account-limits.agent-screen-enabled`), and the rank-4
+//!   `browser_page` (AL13; it runs only with
+//!   `credentials.account-limits.browser-enabled`, in the Agent Harbor
+//!   browser profile the registry names for the account, and shares the
+//!   chat-history backfill's throttle state in the daemon database);
 //! * the daemon database, this host's device id, the system clock and a
 //!   random jitter.
 //!
@@ -81,6 +84,7 @@ async fn build(database_path: &Path) -> Result<AccountLimitsScheduler> {
             .with_context(|| format!("open the daemon database {}", database_path.display()))?,
     );
     let org_id = ah_local_db::DEFAULT_TENANT_ID.to_string();
+    let collectors = collectors(&registry, &database);
     Ok(AccountLimitsScheduler::new(SchedulerDeps {
         database: database.clone(),
         org_id: org_id.clone(),
@@ -93,7 +97,7 @@ async fn build(database_path: &Path) -> Result<AccountLimitsScheduler> {
         }),
         accounts: Arc::new(RegistryAccountSource::new(registry.clone())),
         sessions: Arc::new(DatabaseSessionActivity::new(database, org_id)),
-        collectors: collectors(&registry),
+        collectors,
         clock: Arc::new(SystemClock),
         jitter: Arc::new(RandomJitter),
     }))
@@ -105,11 +109,14 @@ async fn build(database_path: &Path) -> Result<AccountLimitsScheduler> {
 /// provider's origin; only the `test-support` build the `ah-cli` tests spawn
 /// honours a loopback override (`ah_account_limits::api_collectors`). The
 /// agent-screen collector reads the stored credentials of `registry`, the
-/// registry the account source lists.
+/// registry the account source lists. The browser collector (AL13) keeps the
+/// throttle state it shares with the chat-history backfill in `database`,
+/// the daemon database; it is left out, with the reason logged, when the
+/// `ah` binary it runs cannot be found.
 fn collectors(
     registry: &ah_credentials::CredentialsConfig,
+    database: &Arc<ah_local_db::Database>,
 ) -> Vec<Arc<dyn ah_account_limits::AccountLimitCollector>> {
-    #[cfg_attr(not(unix), allow(unused_mut))]
     let mut collectors: Vec<Arc<dyn ah_account_limits::AccountLimitCollector>> = vec![
         Arc::new(ah_account_limits::AnthropicOauthUsageCollector::for_daemon()),
         Arc::new(ah_account_limits::ChatgptWhamUsageCollector::for_daemon()),
@@ -121,6 +128,11 @@ fn collectors(
     ));
     #[cfg(not(unix))]
     let _ = registry;
+    match crate::daemon::browser_page_collector::BrowserPageCollector::for_daemon(database.clone())
+    {
+        Some(collector) => collectors.push(Arc::new(collector)),
+        None => warn!("account limits: the browser collector cannot find the ah binary"),
+    }
     collectors
 }
 
@@ -129,12 +141,24 @@ mod tests {
     use super::*;
 
     /// Milestone AL12b: the daemon registers the three rank-2 collectors;
-    /// AL19 adds the agent-screen collector on Unix.
-    #[test]
-    fn the_daemon_registers_every_provider_api_collector() {
+    /// AL19 adds the agent-screen collector on Unix, AL13 the browser
+    /// collector, the costliest.
+    #[tokio::test]
+    async fn the_daemon_registers_every_provider_api_collector() {
         let registry = ah_credentials::CredentialsConfig::default();
-        let ids: Vec<&str> =
-            collectors(&registry).iter().map(|collector| collector.id().as_str()).collect();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let database = Arc::new(
+            ah_local_db::Database::open_sqlite_path(
+                &dir.path().join("daemon.sqlite"),
+                &Default::default(),
+            )
+            .await
+            .expect("database"),
+        );
+        let ids: Vec<&str> = collectors(&registry, &database)
+            .iter()
+            .map(|collector| collector.id().as_str())
+            .collect();
         let mut expected = vec![
             "anthropic.oauth_usage",
             "openai_chatgpt.wham_usage",
@@ -143,14 +167,15 @@ mod tests {
         if cfg!(unix) {
             expected.push("agent_screen");
         }
+        expected.push("browser_page");
         assert_eq!(ids, expected);
-        let ranks: Vec<_> =
-            collectors(&registry).iter().map(|collector| collector.rank()).collect();
-        if cfg!(unix) {
-            assert_eq!(
-                ranks.last(),
-                Some(&ah_account_limits::CollectorRank::AgentScreen)
-            );
-        }
+        let ranks: Vec<_> = collectors(&registry, &database)
+            .iter()
+            .map(|collector| collector.rank())
+            .collect();
+        assert_eq!(
+            ranks.last(),
+            Some(&ah_account_limits::CollectorRank::BrowserPage)
+        );
     }
 }

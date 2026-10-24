@@ -1770,6 +1770,7 @@ mod tests {
                 access_expires_at_ms: None,
                 oauth_scopes: None,
                 google_cloud_project: None,
+                browser_profile: None,
             },
             credential_generation: 1,
             credential_changed_at_ms: None,
