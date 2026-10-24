@@ -4,7 +4,7 @@
   :PROPERTIES:
   :status: open
   :recorded: 2026-10-24
-  :observed_in: agent-harbor agents @ 543c23c03 plus the macOS build fix; macOS 26 (Darwin 25.5, aarch64-darwin)
+  :observed_in: agent-harbor agents @ e0ee160af; macOS 26 (Darwin 25.5, aarch64-darwin)
   :area: crates/ah-cli/src/agent/launch_wait.rs (siginfo_origin, macOS)
   :END:
 
@@ -59,7 +59,9 @@
 
 * Related
 
-  - [[file:2026-10-24-ah-cli-does-not-build-on-macos-because-launch-wait-uses-libc-si-user.org][the macOS build break of the same comparison]], whose fix made this observable.
+  - e0ee160af, which fixed the macOS build break of the same comparison
+    (=libc= defines no =SI_USER= for Apple targets) and so made this
+    observable.
 
 * Owner
 
