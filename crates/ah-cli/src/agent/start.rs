@@ -10555,6 +10555,8 @@ impl AgentStartArgs {
             ProxyProviderKind::GitHub => &["copilot"],
             ProxyProviderKind::Cursor => &["cursor", "gpt"],
             ProxyProviderKind::OpenRouter => &["gpt"],
+            // Amp's model turns run on Amp's servers; no model maps to it.
+            ProxyProviderKind::Amp => &[],
         };
         patterns
             .iter()

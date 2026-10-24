@@ -1049,3 +1049,151 @@ fn held_codex_and_grok_logins_serve_opencode_sessions() {
     assert!(!account_serves_agent(&accounts[6], AgentSoftware::Opencode));
     assert!(!account_serves_agent(&accounts[5], AgentSoftware::Codex));
 }
+
+/// The review of G5: a new account must not shadow, or be shadowed by, an
+/// account of another agent serving the same sessions.
+#[test]
+fn family_name_conflicts_are_found_across_the_agents_serving_a_session() {
+    let account = |name: &str, agent: AgentSoftware, held: bool| {
+        let mut account = Account::new(name.to_string(), agent);
+        if held {
+            account.holder = Some(HolderRecord::new(DEVICE, ""));
+        }
+        account
+    };
+    let accounts = vec![
+        account("work-chatgpt", AgentSoftware::Opencode, false),
+        account("held-codex", AgentSoftware::Codex, true),
+        account("api-codex", AgentSoftware::Codex, false),
+    ];
+    let conflict = |name: &str, agent, held| {
+        family_name_conflict(&accounts, name, agent, held)
+            .map(|account| format!("{}:{}", account.agent.cli_arg(), account.name))
+    };
+    // A held Codex login named like an OpenCode account would be shadowed
+    // for OpenCode sessions.
+    assert_eq!(
+        conflict("work-chatgpt", AgentSoftware::Codex, true),
+        Some("opencode:work-chatgpt".into())
+    );
+    // An unheld Codex account serves Codex sessions only: no conflict.
+    assert_eq!(conflict("work-chatgpt", AgentSoftware::Codex, false), None);
+    // An OpenCode account named like a held Codex login would shadow it.
+    assert_eq!(
+        conflict("held-codex", AgentSoftware::Opencode, false),
+        Some("codex:held-codex".into())
+    );
+    // A held grok login named like a held Codex login: both serve OpenCode.
+    assert_eq!(
+        conflict("held-codex", AgentSoftware::Grok, true),
+        Some("codex:held-codex".into())
+    );
+    // An unheld Codex account never serves OpenCode sessions.
+    assert_eq!(conflict("api-codex", AgentSoftware::Opencode, false), None);
+    // The same agent is the registry's own check.
+    assert_eq!(conflict("held-codex", AgentSoftware::Codex, true), None);
+}
+
+fn amp_login(access_exp: DateTime<Utc>, refresh: &str) -> Value {
+    json!({
+        "auth_mode": "workos",
+        "server_url": "https://ampcode.com/",
+        "access_token": jwt(access_exp, "amp-access-0"),
+        "refresh_token": refresh,
+        "client_id": "client_fake01",
+        // The token host is redirected like the others; the stored API URL
+        // is the production origin.
+        "api_url": "https://authapi.ampcode.com",
+    })
+}
+
+/// G6: Amp's OAuth login is a held shape whose refresh is WorkOS's
+/// form-encoded grant to `{api_url}/user_management/authenticate`, due by
+/// the access token's JWT `exp`, and whose answer replaces both tokens.
+#[tokio::test]
+async fn amp_workos_login_is_refreshed_with_a_form_grant_and_rotates() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/user_management/authenticate"))
+        .and(body_string_contains("grant_type=refresh_token"))
+        .and(body_string_contains(format!("refresh_token={OLD_REFRESH}")))
+        .and(body_string_contains("client_id=client_fake01"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "user": { "id": "user_fake" },
+            "access_token": jwt(Utc::now() + chrono::Duration::minutes(10), NEW_ACCESS_MARKER),
+            "refresh_token": NEW_REFRESH,
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let login = amp_login(due(), OLD_REFRESH);
+    let shape = HeldLoginShape::of(AgentSoftware::Amp, &login).expect("amp shape");
+    assert_eq!(shape.name(), "amp-workos");
+    assert_eq!(shape.refresh_token(&login), Some(OLD_REFRESH));
+    assert!(shape.refresh_due(&login, Utc::now()));
+    assert!(!shape.refresh_due(&amp_login(fresh(), OLD_REFRESH), Utc::now()));
+    assert_eq!(
+        access_expires_at(AgentSoftware::Amp, &login).map(|at| at.timestamp()),
+        Some(due().timestamp())
+    );
+
+    let store = Store::new(AgentSoftware::Amp, &login).await;
+    let endpoints = RefreshEndpoints::new(None)
+        .expect("endpoints")
+        .with_override("authapi.ampcode.com", &server.uri())
+        .expect("amp override")
+        .with_exchange_timeout(Duration::from_secs(2));
+    let report = refresh_held_login(
+        &store.config,
+        &store.account,
+        &endpoints,
+        &RefreshRequest::default(),
+    )
+    .await
+    .expect("refresh");
+    assert_eq!(report.outcome, RefreshOutcome::Committed);
+    let stored = store.stored().await;
+    assert_eq!(stored["refresh_token"], NEW_REFRESH);
+    assert!(
+        stored["access_token"]
+            .as_str()
+            .is_some_and(|token| jwt_exp(token).is_some_and(|exp| exp > Utc::now()))
+    );
+    // The client and API URL are kept for the next refresh.
+    assert_eq!(stored["client_id"], "client_fake01");
+    assert_eq!(stored["api_url"], "https://authapi.ampcode.com");
+    assert_eq!(
+        store.entry().await.holder.expect("holder").handed_over_refresh_token_sha256,
+        sha256_hex(OLD_REFRESH),
+        "the holder record keeps the custody hash"
+    );
+    // A presented-again (rotated-away) token is WorkOS's `invalid_grant`:
+    // the login needs a new login on the proxy host.
+    let rejection = ResponseTemplate::new(400).set_body_json(json!({
+        "error": "invalid_grant",
+        "error_description": "Refresh token already exchanged.",
+    }));
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/user_management/authenticate"))
+        .respond_with(rejection)
+        .mount(&server)
+        .await;
+    let endpoints = RefreshEndpoints::new(None)
+        .expect("endpoints")
+        .with_override("authapi.ampcode.com", &server.uri())
+        .expect("amp override")
+        .with_exchange_timeout(Duration::from_secs(2));
+    let failure = refresh_held_login(
+        &store.config,
+        &store.account,
+        &endpoints,
+        &RefreshRequest {
+            expected_refresh_token_sha256: None,
+            force: true,
+        },
+    )
+    .await
+    .expect_err("rejected");
+    assert_eq!(failure.code(), NEEDS_LOGIN);
+}

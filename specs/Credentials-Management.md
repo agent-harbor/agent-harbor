@@ -164,9 +164,18 @@ XAI_API_KEY=xai-... ah credentials add grok metered-xai
   `opencode auth login`, then `ah credentials import opencode` stores one account per login
   OpenCode keeps in `auth.json` (or `OPENCODE_AUTH_CONTENT`): Zen and Go keys, the Copilot login
   and provider API keys as `opencode` accounts; the ChatGPT and SuperGrok logins, which rotate, as
-  held `codex` and `grok` logins, on the remote LLM proxy host only (decision Q39). See
+  held `codex` and `grok` logins, on the remote LLM proxy host only (decision Q39); custody
+  retires only those two entries of OpenCode's `auth.json`, keeping its other logins. See
   [CLI/credentials.md § add / import](CLI/credentials.md#ah-credentials-add--import) and
   [Remote-LLM-Proxy-Coverage.md](Remote-LLM-Proxy-Coverage.md) G5.
+- **Amp**: no login flow runs. `AMP_API_KEY=sgamp_… ah credentials add amp NAME` (or the key
+  typed on a terminal) stores an Amp API key: static and shareable, the recommended fleet
+  credential. `ah credentials import amp` reads Amp's `secrets.json` for its server
+  (`AMP_URL`, else `https://ampcode.com/`): an API key anywhere; the OAuth login (`amp login`,
+  WorkOS, rotating) only on the remote LLM proxy host, which takes it into custody and retires
+  that server's entries of `secrets.json`. Amp's linked subscriptions (ChatGPT, SuperGrok,
+  Claude, Cursor) live on Amp's servers and ride on the Amp account. See
+  [Remote-LLM-Proxy-Coverage.md](Remote-LLM-Proxy-Coverage.md) G6.
 
 ### `ah credentials list`
 
@@ -701,8 +710,8 @@ push` syncs it by default
    ([Remote-LLM-Proxy-Google-Logins.md § Google OAuth logins (agy)](Remote-LLM-Proxy-Google-Logins.md),
    decision Q32).
 
-   ✓ **Held logins.** A Codex ChatGPT or `grok login` OIDC login
-   that the proxy host has taken into custody (`ah credentials add` or `import`
+   ✓ **Held logins.** A Codex ChatGPT, `grok login` OIDC or Amp OAuth
+   (WorkOS) login that the proxy host has taken into custody (`ah credentials add` or `import`
    on the proxy's credential store, or `pull` of a login another device
    handed over with `push`) carries
    a **holder record** in its `accounts.toml` entry
@@ -714,7 +723,10 @@ push` syncs it by default
    refusal above stays for every rotating login the host does not hold.
    Every other copy is **retired**: an Agent-Harbor-owned copy is renamed
    and its entry gets `status = "retired"` until `ah credentials remove`; a
-   native copy is moved aside only on the operator's confirmation. A held
+   native copy is moved aside only on the operator's confirmation (in a file
+   holding several logins, such as OpenCode's `auth.json` or Amp's
+   `secrets.json`, only the held login's entries are retired; the original
+   file is kept under the retired name). A held
    login is never projected into an AH-managed agent home and a local launch
    that selects it is refused (`credential_held_by_llm_proxy`). The design,
    decisions Q17-Q27 and the tests are in
@@ -722,7 +734,8 @@ push` syncs it by default
 
 5. **A credential is presented only to its own provider's hosts.** An
    Anthropic key is never sent to an OpenAI host, even for an agent that talks
-   to both. OpenCode's own key belongs to `opencode.ai` only. A request to
+   to both. OpenCode's own key belongs to `opencode.ai` only, and an Amp
+   account's key or OAuth access token to `ampcode.com` only. A request to
    an intercepted host that no storable account's credential belongs to is
    refused with `remote_proxy_no_injection_rule`.
 

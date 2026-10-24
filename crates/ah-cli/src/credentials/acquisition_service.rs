@@ -32,11 +32,46 @@ impl AcquisitionService {
         let opts = options.unwrap_or_else(|| AcquisitionOptions::with_temp_root(temp_root));
 
         let acquisition = run_acquisition(acquirer, opts).await?;
-
-        let mut account = Account::new(
-            account_name.to_string(),
+        self.store_acquired(
+            account_name,
             map_agent_type(acquirer.agent_kind())?,
-        );
+            acquisition,
+            encrypted,
+            passphrase,
+        )
+        .await
+    }
+
+    /// Persist `credentials`, a login of `agent` obtained without running
+    /// the agent (an API key the operator supplied, `ah credentials add
+    /// amp`), exactly as an acquired login is persisted.
+    pub async fn store_supplied(
+        &self,
+        account_name: &str,
+        agent: AgentSoftware,
+        credentials: serde_json::Value,
+        encrypted: bool,
+        passphrase: Option<&str>,
+    ) -> Result<StoredAcquisition> {
+        let acquisition = AcquisitionResult {
+            credentials,
+            expires_at: None,
+            temp_home: std::path::PathBuf::new(),
+        };
+        self.store_acquired(account_name, agent, acquisition, encrypted, passphrase)
+            .await
+    }
+
+    /// Write the registry entry and the credential file of `acquisition`.
+    async fn store_acquired(
+        &self,
+        account_name: &str,
+        agent: AgentSoftware,
+        acquisition: AcquisitionResult,
+        encrypted: bool,
+        passphrase: Option<&str>,
+    ) -> Result<StoredAcquisition> {
+        let mut account = Account::new(account_name.to_string(), agent);
         account.encrypted = encrypted;
         account.status = if acquisition.is_expired() {
             AccountStatus::Expired

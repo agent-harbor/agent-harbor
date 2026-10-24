@@ -167,6 +167,10 @@ pub enum ProviderKind {
     Cursor,
     /// OpenRouter.
     OpenRouter,
+    /// Amp's own API (`ampcode.com`): the Amp account's API key or OAuth
+    /// access token, as `Authorization: Bearer`. Amp's servers choose the
+    /// model provider.
+    Amp,
 }
 
 impl ProviderKind {
@@ -180,6 +184,7 @@ impl ProviderKind {
             Self::GitHub => "github",
             Self::Cursor => "cursor",
             Self::OpenRouter => "openrouter",
+            Self::Amp => "amp",
         }
     }
 
@@ -187,6 +192,9 @@ impl ProviderKind {
     /// (`allowed-providers`). OpenRouter is an aggregator whose upstream is a
     /// per-model fact, so it is `Openrouter`, permitted only where the policy
     /// names it.
+    ///
+    /// Amp's servers pick the upstream per model, so an Amp account has
+    /// none a policy can name.
     pub fn upstream_provider(self) -> Option<crate::config::UpstreamLlmProvider> {
         use crate::config::UpstreamLlmProvider as P;
         Some(match self {
@@ -196,6 +204,7 @@ impl ProviderKind {
             Self::GitHub => P::Github,
             Self::Cursor => P::Cursor,
             Self::OpenRouter => P::Openrouter,
+            Self::Amp => return None,
         })
     }
 
@@ -208,6 +217,7 @@ impl ProviderKind {
             Self::GitHub => "https://api.github.com",
             Self::Cursor => "https://api2.cursor.sh",
             Self::OpenRouter => "https://openrouter.ai/api/v1",
+            Self::Amp => "https://ampcode.com",
         }
     }
 
@@ -225,6 +235,7 @@ impl ProviderKind {
             AgentSoftware::Gemini => Self::Google,
             AgentSoftware::Copilot => Self::GitHub,
             AgentSoftware::CursorCli | AgentSoftware::Cursor => Self::Cursor,
+            AgentSoftware::Amp => Self::Amp,
             _ => Self::OpenRouter,
         }
     }
@@ -302,8 +313,30 @@ pub fn credential_info_from_stored(
         }
         AgentSoftware::Copilot => copilot_credential_info(credentials)
             .map(|credential| (ProviderKind::GitHub, credential)),
+        AgentSoftware::Amp => {
+            amp_credential_info(credentials).map(|credential| (ProviderKind::Amp, credential))
+        }
         _ => None,
     }
+}
+
+/// An Amp account ([`crate::amp_login`]): its API key, or its OAuth login's
+/// current access token, presented as `Authorization: Bearer`. Only an
+/// account of Amp's production server is mapped: the proxy presents it on
+/// `ampcode.com`, so a self-hosted server's key (`server_url` another
+/// server) must never be sent there.
+pub fn amp_credential_info(credentials: &serde_json::Value) -> Option<CredentialInfo> {
+    if !crate::amp_login::is_production_server(&crate::amp_login::stored_server_url(credentials)) {
+        return None;
+    }
+    let bearer = crate::amp_login::stored_bearer(credentials)?;
+    Some(
+        if crate::amp_login::stored_workos_client(credentials).is_some() {
+            CredentialInfo::oauth_subscription(bearer)
+        } else {
+            CredentialInfo::api_key(bearer)
+        },
+    )
 }
 
 /// A Claude account: a Claude Code OAuth login, a minted setup token, or an
@@ -1392,13 +1425,55 @@ mod tests {
         );
 
         // Agents without a proxy mapping stay unmapped on both sides.
-        for agent in [AgentSoftware::AntiGravity, AgentSoftware::Amp] {
-            assert!(credential_info_from_stored(agent, &json!({"api_key": "x"})).is_none());
-            assert!(
-                legacy_proxy_credential_from_stored_credentials(agent, &json!({"api_key": "x"}))
-                    .is_none()
-            );
-        }
+        let agent = AgentSoftware::AntiGravity;
+        assert!(credential_info_from_stored(agent, &json!({"api_key": "x"})).is_none());
+        assert!(
+            legacy_proxy_credential_from_stored_credentials(agent, &json!({"api_key": "x"}))
+                .is_none()
+        );
+        // Amp is mapped for the remote proxy only (G6): its key or OAuth
+        // access token goes to Amp's own API, which the local capture proxy
+        // never served.
+        let (provider, info) =
+            credential_info_from_stored(AgentSoftware::Amp, &json!({"api_key": "sgamp_user_x"}))
+                .expect("amp api key");
+        assert_eq!(provider, ProviderKind::Amp);
+        assert_eq!(
+            provider_headers(provider.name(), &info)
+                .get("authorization")
+                .map(String::as_str),
+            Some("Bearer sgamp_user_x")
+        );
+        // A self-hosted server's key is never presented on `ampcode.com`.
+        assert!(
+            credential_info_from_stored(
+                AgentSoftware::Amp,
+                &json!({
+                    "auth_mode": "api-key",
+                    "server_url": "https://amp.example.test/",
+                    "api_key": "sgamp_user_x",
+                })
+            )
+            .is_none()
+        );
+        assert!(
+            credential_info_from_stored(
+                AgentSoftware::Amp,
+                &json!({
+                    "auth_mode": "api-key",
+                    "server_url": "https://ampcode.com",
+                    "api_key": "sgamp_user_x",
+                })
+            )
+            .is_some()
+        );
+        assert!(
+            legacy_proxy_credential_from_stored_credentials(
+                AgentSoftware::Amp,
+                &json!({"api_key": "x"})
+            )
+            .is_none()
+        );
     }
 
     #[test]

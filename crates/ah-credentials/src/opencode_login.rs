@@ -357,15 +357,17 @@ impl OpencodeLogin {
     }
 }
 
-/// The refresh tokens of the rotating logins in an OpenCode `auth.json`
-/// (`openai` and `xai` OAuth entries), for finding the copies of a held
-/// login that custody retires.
-pub fn rotating_refresh_tokens(auth: &Value) -> Vec<&str> {
+/// The rotating logins in an OpenCode `auth.json` (`openai` and `xai`
+/// OAuth entries) as `(provider id, refresh token)`, for finding the copies
+/// of a held login that custody retires: custody retires these entries
+/// alone and keeps the file's other logins
+/// ([`crate::custody::retire_entries`]).
+pub fn rotating_entries(auth: &Value) -> Vec<(&'static str, &str)> {
     [OPENAI_PROVIDER, XAI_PROVIDER]
         .into_iter()
-        .filter_map(|provider| auth.get(provider))
-        .filter(|entry| text(entry, "type") == Some("oauth"))
-        .filter_map(|entry| text(entry, "refresh"))
+        .filter_map(|provider| auth.get(provider).map(|entry| (provider, entry)))
+        .filter(|(_, entry)| text(entry, "type") == Some("oauth"))
+        .filter_map(|(provider, entry)| text(entry, "refresh").map(|refresh| (provider, refresh)))
         .collect()
 }
 
@@ -629,11 +631,14 @@ mod tests {
     }
 
     #[test]
-    fn rotating_refresh_tokens_and_debug_never_show_a_secret() {
+    fn rotating_entries_and_debug_never_show_a_secret() {
         let auth = auth_json();
         assert_eq!(
-            rotating_refresh_tokens(&auth),
-            vec!["fake-chatgpt-refresh", "fake-xai-refresh"]
+            rotating_entries(&auth),
+            vec![
+                ("openai", "fake-chatgpt-refresh"),
+                ("xai", "fake-xai-refresh")
+            ]
         );
         for entry in parse_auth_json(&auth) {
             let shown = format!("{entry:?}");

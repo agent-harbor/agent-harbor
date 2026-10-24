@@ -913,6 +913,10 @@ pub enum AgentKind {
     /// and stores one account per login it can serve; `add` is not
     /// supported (sign in with `opencode auth login`, then import).
     Opencode,
+    /// Amp: `add` stores an API key (`sgamp_…`, from `AMP_API_KEY` or typed
+    /// on a terminal); `import` reads Amp's `secrets.json` (an OAuth login
+    /// only on the remote LLM proxy host, which takes it into custody).
+    Amp,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -2666,6 +2670,19 @@ async fn add_account(
             "`ah credentials add opencode` is not supported: sign in with `opencode auth login` \
              (or `/connect` in OpenCode), then run `ah credentials import opencode`"
         ),
+        // An Amp API key, supplied by the operator (G6): no login flow runs.
+        AgentKind::Amp => {
+            let payload = crate::credentials::amp::api_key_payload_for_add()?;
+            crate::credentials::AcquisitionService::new(config.clone())
+                .store_supplied(
+                    &account_name,
+                    agent_software,
+                    payload,
+                    encrypted,
+                    passphrase,
+                )
+                .await?
+        }
         AgentKind::Codex => {
             acquire(
                 &CodexAgent::new(),
@@ -2836,6 +2853,7 @@ fn agent_kind_to_software(agent: &AgentKind) -> ah_credentials::AgentSoftware {
         AgentKind::Agy => ah_credentials::AgentSoftware::AntiGravity,
         AgentKind::Antigravity => ah_credentials::AgentSoftware::Antigravity,
         AgentKind::Opencode => ah_credentials::AgentSoftware::Opencode,
+        AgentKind::Amp => ah_credentials::AgentSoftware::Amp,
     }
 }
 
@@ -2967,6 +2985,12 @@ async fn import_account(
         }
         // Imported above, one account per login (`import_opencode`).
         AgentKind::Opencode => anyhow::bail!("OpenCode logins are imported per login"),
+        // Amp's login for its server; an OAuth login only on the proxy's
+        // store, which takes it into custody below (G6).
+        AgentKind::Amp => (
+            crate::credentials::amp::import_payload(proxy_device.is_some()).await?,
+            ah_credentials::AgentSoftware::Amp,
+        ),
     };
 
     // A remote-proxy placeholder login carries no credential: the proxy host
@@ -4492,6 +4516,27 @@ async fn finish_with_custody(
 ) -> Result<()> {
     use crate::credentials::custody;
     use anyhow::Context as _;
+    // A held Codex or grok login also serves OpenCode sessions, which name
+    // their account by name only: an account of another agent with this
+    // name serving the same sessions would shadow it (or be shadowed), so
+    // the name is refused before anything changes (the check
+    // `import opencode` makes, from this side).
+    let registry = AccountRegistry::new(config.clone());
+    registry.load().await?;
+    if let Some(other) = ah_credentials::held::family_name_conflict(
+        &registry.all_accounts().await,
+        &account.name,
+        account.agent,
+        true,
+    ) {
+        anyhow::bail!(
+            "Account '{}' already exists for {} agent, and both would serve {} sessions, which \
+             name their account by name only; pass another NAME (nothing was {action})",
+            account.name,
+            other.agent.cli_arg(),
+            ah_credentials::AgentSoftware::Opencode.cli_arg(),
+        );
+    }
     let sha = ah_credentials::custody::refresh_token_sha256(account.agent, &payload)
         .context("a holdable login has a refresh token")?;
     let copies = custody::find_local_copies(account.agent, &sha);

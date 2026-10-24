@@ -4,21 +4,23 @@
 //! Held rotating logins: the proxy host's side of single-holder ownership
 //! (`specs/Remote-LLM-Proxy-Held-Logins.md`, decisions Q17-Q27).
 //!
-//! A Codex ChatGPT login or a `grok login` OIDC login rotates its refresh
-//! token on every refresh, and the provider revokes the token family when a
+//! A Codex ChatGPT login, a `grok login` OIDC login or an Amp OAuth (WorkOS)
+//! login rotates its refresh token on every refresh, and the provider revokes the token family when a
 //! retired token is presented again (reuse detection,
 //! [RFC 9700 §4.14.2](https://www.rfc-editor.org/rfc/rfc9700#section-4.14.2)).
 //! Such a login can be shared across a fleet only when exactly one holder
 //! refreshes it. On the device that holds it (its registry entry carries a
 //! [`HolderRecord`] naming this device) this module refreshes the login:
 //!
-//! - [`HeldLoginShape`] recognises the two login shapes holding is defined
+//! - [`HeldLoginShape`] recognises the login shapes holding is defined
 //!   for, says when one is due for a refresh (the agents' own refresh
 //!   windows) and merges a token answer into the stored login exactly as the
 //!   agent itself stores it.
 //! - [`RefreshEndpoints`] is the HTTP side: Codex's JSON refresh grant to
-//!   `https://auth.openai.com/oauth/token`, and Grok's form-encoded grant to
-//!   the `token_endpoint` of the issuer's OpenID discovery document. Each
+//!   `https://auth.openai.com/oauth/token`, Grok's form-encoded grant to
+//!   the `token_endpoint` of the issuer's OpenID discovery document, and
+//!   Amp's form-encoded grant to WorkOS's
+//!   `{apiURL}/user_management/authenticate`. Each
 //!   provider host can be redirected (`--route HOST=URL` of `serve-remote`)
 //!   to a simulated provider; nothing here is hard-wired to the internet.
 //! - [`refresh_held_login`] is one refresh under the cross-process
@@ -76,11 +78,11 @@ pub const CODEX_CLIENT_ID: &str = "app_EMoamEEZ73f0CkXaXp7hrann";
 /// The issuer of `grok login` OIDC logins.
 pub const GROK_ISSUER: &str = "https://auth.x.ai";
 /// The token endpoint hosts of the logins the proxy refreshes: the held
-/// login shapes, and Google's for agy logins
+/// login shapes (Amp's WorkOS host among them), and Google's for agy logins
 /// ([`crate::google_login`]). `serve-remote --route` may point them at a
 /// simulated provider; one [`RefreshEndpoints`] carries those overrides for
 /// both.
-pub const HELD_LOGIN_AUTH_HOSTS: [&str; 3] = ah_domain_types::REMOTE_PROXY_AUTH_HOSTS;
+pub const HELD_LOGIN_AUTH_HOSTS: [&str; 4] = ah_domain_types::REMOTE_PROXY_AUTH_HOSTS;
 
 /// Codex refreshes when the access token's JWT `exp` is at most this far
 /// away (`CHATGPT_ACCESS_TOKEN_REFRESH_WINDOW_MINUTES`).
@@ -91,6 +93,9 @@ pub const CODEX_REFRESH_INTERVAL: Duration = Duration::from_secs(8 * 24 * 60 * 6
 /// Grok refreshes at `expires_at` minus this
 /// (`GROK_AUTH_EARLY_INVALIDATION_SECS`, default 300).
 pub const GROK_EARLY_INVALIDATION: Duration = Duration::from_secs(300);
+/// Amp's OAuth login is refreshed when its access token's JWT `exp` is at
+/// most this far away (as Codex's; WorkOS access tokens live minutes).
+pub const AMP_REFRESH_WINDOW: Duration = Duration::from_secs(5 * 60);
 /// A transient refresh failure is retried at most this often per account.
 pub const TRANSIENT_RETRY_INTERVAL: Duration = Duration::from_secs(30);
 /// The bound of one provider exchange (discovery plus token grant). It stays
@@ -162,6 +167,7 @@ pub fn access_expires_at(agent: AgentSoftware, payload: &Value) -> Option<DateTi
             .and_then(|entry| string_at(entry, &["expires_at"]))
             .and_then(|text| DateTime::parse_from_rfc3339(text).ok())
             .map(|at| at.with_timezone(&Utc)),
+        HeldLoginShape::AmpWorkos { .. } => string_at(payload, &["access_token"]).and_then(jwt_exp),
     }
 }
 
@@ -229,6 +235,32 @@ pub fn accounts_serving(accounts: &[Account], agent: AgentSoftware) -> Vec<Accou
     serving
 }
 
+/// An existing account among `accounts` that a new account `name` of
+/// `agent` (`held`: it will carry a holder record) would shadow or be
+/// shadowed by. A capture session names its account by name only, and
+/// [`accounts_serving`] keeps the first account of a name, so two accounts
+/// of one name that serve a session of the same agent (an OpenCode account
+/// `work-chatgpt` and a held Codex login `work-chatgpt` both serve OpenCode
+/// sessions) make one of them unreachable for that agent. An account of the
+/// same name and agent is not reported here (the registry refuses it
+/// anyway).
+pub fn family_name_conflict<'a>(
+    accounts: &'a [Account],
+    name: &str,
+    agent: AgentSoftware,
+    held: bool,
+) -> Option<&'a Account> {
+    let mut sessions = vec![agent];
+    if held && matches!(agent, AgentSoftware::Codex | AgentSoftware::Grok) {
+        sessions.push(AgentSoftware::Opencode);
+    }
+    accounts.iter().find(|existing| {
+        existing.name == name
+            && existing.agent != agent
+            && sessions.iter().any(|session| account_serves_agent(existing, *session))
+    })
+}
+
 // ---------------------------------------------------------------------------
 // Login shapes
 // ---------------------------------------------------------------------------
@@ -246,6 +278,16 @@ pub enum HeldLoginShape {
         /// The client id the login was issued to (the entry's
         /// `oidc_client_id`, else the key's suffix).
         client_id: String,
+    },
+    /// An Amp OAuth login (WorkOS User Management): `auth_mode` `workos`
+    /// with `access_token`, `refresh_token`, and the `client_id` and
+    /// `api_url` the server's `oauth-config` named at import
+    /// ([`crate::amp_login`]).
+    AmpWorkos {
+        /// The WorkOS client the login was issued to.
+        client_id: String,
+        /// The WorkOS API origin the refresh grant is sent to.
+        api_url: String,
     },
 }
 
@@ -304,6 +346,12 @@ impl HeldLoginShape {
                 }
                 found
             }
+            AgentSoftware::Amp => {
+                crate::amp_login::stored_workos_client(payload).map(|client| Self::AmpWorkos {
+                    client_id: client.client_id,
+                    api_url: client.api_url,
+                })
+            }
             _ => None,
         }
     }
@@ -313,6 +361,7 @@ impl HeldLoginShape {
         match self {
             Self::CodexChatgpt => "codex-chatgpt",
             Self::GrokOidc { .. } => "grok-oidc",
+            Self::AmpWorkos { .. } => "amp-workos",
         }
     }
 
@@ -323,14 +372,16 @@ impl HeldLoginShape {
             Self::GrokOidc { entry, .. } => {
                 payload.get(entry).and_then(|entry| string_at(entry, &["refresh_token"]))
             }
+            Self::AmpWorkos { .. } => string_at(payload, &["refresh_token"]),
         }
     }
 
     /// Whether the stored access token is inside the agent's own refresh
     /// window at `now` (Codex: the access token's JWT `exp` at most five
     /// minutes away, else `last_refresh` older than eight days; Grok:
-    /// `expires_at` minus 300 seconds has passed). A login whose expiry
-    /// cannot be read is due.
+    /// `expires_at` minus 300 seconds has passed; Amp: the access token's
+    /// JWT `exp` at most five minutes away). A login whose expiry cannot be
+    /// read is due.
     pub fn refresh_due(&self, payload: &Value, now: DateTime<Utc>) -> bool {
         match self {
             Self::CodexChatgpt => {
@@ -352,13 +403,18 @@ impl HeldLoginShape {
                 .is_none_or(|expires| {
                     expires.with_timezone(&Utc) - chrono_duration(GROK_EARLY_INVALIDATION) <= now
                 }),
+            Self::AmpWorkos { .. } => string_at(payload, &["access_token"])
+                .and_then(jwt_exp)
+                .is_none_or(|exp| exp - chrono_duration(AMP_REFRESH_WINDOW) <= now),
         }
     }
 
     /// `payload` with the token answer merged in, as the agent itself stores
     /// it: Codex keeps every field the answer omits and sets `last_refresh`
     /// (`persist_tokens`); Grok stores `key`, `refresh_token` and
-    /// `expires_at` (from `expires_in`, counted from `received_at`).
+    /// `expires_at` (from `expires_in`, counted from `received_at`); Amp
+    /// stores the new `access_token` and `refresh_token` (WorkOS answers no
+    /// `expires_in`: the access token's JWT `exp` is its deadline).
     pub fn merge(
         &self,
         payload: &Value,
@@ -408,6 +464,18 @@ impl HeldLoginShape {
                             "expires_at".to_string(),
                             Value::String(expires.to_rfc3339_opts(SecondsFormat::Millis, true)),
                         );
+                    }
+                }
+            }
+            Self::AmpWorkos { .. } => {
+                if let Some(object) = merged.as_object_mut() {
+                    for (field, value) in [
+                        ("access_token", &response.access_token),
+                        ("refresh_token", &response.refresh_token),
+                    ] {
+                        if let Some(value) = value {
+                            object.insert(field.to_string(), Value::String(value.clone()));
+                        }
                     }
                 }
             }
@@ -857,6 +925,10 @@ impl RefreshEndpoints {
                 })?;
                 self.resolve(endpoint)
             }
+            HeldLoginShape::AmpWorkos { api_url, .. } => self.resolve(&format!(
+                "{api_url}{}",
+                crate::amp_login::WORKOS_AUTHENTICATE_PATH
+            )),
         }
     }
 
@@ -912,7 +984,8 @@ impl RefreshEndpoints {
                 "grant_type": "refresh_token",
                 "refresh_token": refresh_token,
             })),
-            HeldLoginShape::GrokOidc { client_id, .. } => self.client.post(endpoint).form(&[
+            HeldLoginShape::GrokOidc { client_id, .. }
+            | HeldLoginShape::AmpWorkos { client_id, .. } => self.client.post(endpoint).form(&[
                 ("grant_type", "refresh_token"),
                 ("refresh_token", refresh_token),
                 ("client_id", client_id.as_str()),
