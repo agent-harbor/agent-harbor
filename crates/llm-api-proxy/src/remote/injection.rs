@@ -167,6 +167,10 @@ pub fn injection_hosts(agent: AgentSoftware, provider: ProviderKind) -> Vec<&'st
         // `api.github.com`.
         ProviderKind::GitHub => &[ah_domain_types::REMOTE_PROXY_GITHUB_COPILOT_HOST],
         ProviderKind::OpenRouter => &[],
+        // The Amp account's key or OAuth access token goes to Amp's API only
+        // (G6), never to `static.ampcode.com`. The thread gateway WebSocket
+        // is on `ampcode.com` too, so its upgrade carries the credential.
+        ProviderKind::Amp => &[ah_domain_types::REMOTE_PROXY_AMP_HOST],
     };
     let agent_hosts: BTreeSet<&str> = agent
         .provider_model()
@@ -198,13 +202,14 @@ pub enum CredentialAudience {
 
 impl CredentialAudience {
     /// Every audience, for the host-coverage check ([`has_injection_rule`]).
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::Provider(ProviderKind::OpenAi),
         Self::Provider(ProviderKind::Anthropic),
         Self::Provider(ProviderKind::Google),
         Self::Provider(ProviderKind::GitHub),
         Self::Provider(ProviderKind::Cursor),
         Self::Provider(ProviderKind::OpenRouter),
+        Self::Provider(ProviderKind::Amp),
         Self::OpenCodeGateway,
     ];
 
@@ -1377,8 +1382,23 @@ fn credential_from_payload(
         audience,
         &credential,
     )?;
-    upstream.placeholder = opencode_placeholder(account.agent, provider, audience, payload);
+    upstream.placeholder = opencode_placeholder(account.agent, provider, audience, payload)
+        .or_else(|| amp_placeholder(account.agent, payload));
     Ok(upstream)
+}
+
+/// The descriptor of an Amp account (`specs/Remote-LLM-Proxy-Coverage.md`
+/// G6): the device's Amp runs with the placeholder `AMP_API_KEY` whatever
+/// the account is, and the descriptor names the session-scoped hosts its
+/// relay forwards here. A held OAuth login's descriptor comes from its
+/// shape ([`HeldBinding::current`]); this is the API key's.
+fn amp_placeholder(
+    agent: AgentSoftware,
+    payload: &serde_json::Value,
+) -> Option<PlaceholderDescriptor> {
+    (agent == AgentSoftware::Amp).then(|| PlaceholderDescriptor::Amp {
+        oauth: ah_credentials::amp_login::stored_workos_client(payload).is_some(),
+    })
 }
 
 /// The placeholder a device's OpenCode runs with for an OpenCode account
@@ -2099,9 +2119,15 @@ mod tests {
                 // the Google login's rule (decision Q32).
                 "auth.openai.com",
                 "auth.x.ai",
+                "authapi.ampcode.com",
                 "oauth2.googleapis.com",
             ]
         );
+        // Amp accounts are storable (G6): Amp's API has the rule of an Amp
+        // account's key or access token.
+        assert!(AgentSoftware::Amp.supports_credentials());
+        assert!(has_injection_rule("ampcode.com"));
+        assert!(!has_injection_rule("static.ampcode.com"));
         // OpenCode accounts are storable (G5): its gateway and Copilot's API
         // have rules.
         assert!(AgentSoftware::Opencode.supports_credentials());

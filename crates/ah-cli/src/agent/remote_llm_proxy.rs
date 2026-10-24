@@ -821,7 +821,16 @@ pub async fn prepare_agent_command(
              refused",
         )?;
     }
-    let config = match &relay.placeholder {
+    // Amp (G6) needs no placeholder login: the remote-mode placeholder in
+    // `AMP_API_KEY`, which every launch sets ([`agent_environment_overrides`])
+    // and which Amp prefers to its saved accounts, keeps the device's Amp
+    // from refreshing anything. Its descriptor only names the session-scoped
+    // hosts the relay forwards.
+    let login_placeholder = relay
+        .placeholder
+        .as_ref()
+        .filter(|descriptor| !matches!(descriptor, PlaceholderDescriptor::Amp { .. }));
+    let config = match login_placeholder {
         Some(_) => held_placeholder::held_login_config(config),
         None => config,
     };
@@ -831,7 +840,7 @@ pub async fn prepare_agent_command(
     // OpenCode reads its placeholder from `OPENCODE_AUTH_CONTENT`, so it
     // needs no session-scoped directory (G5); the other agents read theirs
     // from one.
-    let (placeholder_home, placeholder_env) = match &relay.placeholder {
+    let (placeholder_home, placeholder_env) = match login_placeholder {
         Some(descriptor) if agent_software == AgentSoftware::Opencode => (
             None,
             held_placeholder::opencode_placeholder_env(descriptor, chrono::Utc::now())?,
@@ -1023,6 +1032,12 @@ fn agent_environment_overrides(agent: AgentSoftware) -> Vec<(&'static str, Optio
     // OpenCode's whole login store, when the operator exported it; an
     // OpenCode placeholder login (G5) sets it again afterwards.
     overrides.push((ah_credentials::opencode_login::AUTH_CONTENT_ENV, None));
+    // Amp's server: the proxy serves `ampcode.com` (G6), so an exported
+    // `AMP_URL` naming another server would take the device's Amp around
+    // it with the placeholder key.
+    if agent == AgentSoftware::Amp {
+        overrides.push((ah_credentials::amp_login::AMP_URL_ENV, None));
+    }
     for role in launch_credential_roles(agent.cli_arg()) {
         for var in role.vars {
             overrides.push((var, Some(PROXY_PLACEHOLDER_API_KEY)));

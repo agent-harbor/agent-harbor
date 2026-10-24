@@ -128,6 +128,20 @@ pub enum PlaceholderDescriptor {
         /// `github-copilot`.
         provider: String,
     },
+    /// An Amp account (`{"shape": "amp", "oauth": true}`;
+    /// `specs/Remote-LLM-Proxy-Coverage.md` G6): an API key, or an OAuth
+    /// (WorkOS) login this host holds. The device's Amp runs with the
+    /// remote-mode placeholder in `AMP_API_KEY`, which takes precedence over
+    /// its saved accounts, so it never refreshes and nothing is written for
+    /// it; the descriptor tells the device's relay to forward Amp's
+    /// session-scoped hosts.
+    #[serde(rename = "amp")]
+    Amp {
+        /// Whether the account is an OAuth login (held, refreshed by the
+        /// proxy on `authapi.ampcode.com`) rather than an API key.
+        #[serde(default)]
+        oauth: bool,
+    },
 }
 
 /// The OpenCode provider ids an [`PlaceholderDescriptor::OpencodeKey`] may
@@ -181,6 +195,7 @@ impl PlaceholderDescriptor {
                 issuer: GROK_ISSUER.to_string(),
                 client_id: client_id.clone(),
             },
+            HeldLoginShape::AmpWorkos { .. } => Self::Amp { oauth: true },
         }
     }
 
@@ -197,13 +212,17 @@ impl PlaceholderDescriptor {
     /// it must be among the hosts the proxy's CA permits (decision Q26 as
     /// amended by Q32).
     ///
-    /// `None` for an OpenCode key or Copilot login: it never refreshes.
+    /// `None` for an OpenCode key or Copilot login and an Amp API key: they
+    /// never refresh. Amp's OAuth login refreshes on WorkOS's host, although
+    /// the device's Amp runs with an API-key placeholder and is not expected
+    /// to.
     pub fn auth_host(&self) -> Option<&'static str> {
         match self {
             Self::CodexChatgpt { .. } => Some("auth.openai.com"),
             Self::GrokOidc { .. } => Some("auth.x.ai"),
             Self::AgyGoogle { .. } => Some(crate::google_login::GOOGLE_TOKEN_HOST),
-            Self::OpencodeKey { .. } => None,
+            Self::Amp { oauth: true } => Some(ah_domain_types::REMOTE_PROXY_AMP_AUTH_HOST),
+            Self::OpencodeKey { .. } | Self::Amp { oauth: false } => None,
         }
     }
 
@@ -212,7 +231,9 @@ impl PlaceholderDescriptor {
     /// identity host (`www.googleapis.com`, whose user info agy needs before
     /// it starts; [`ah_domain_types::REMOTE_PROXY_IDENTITY_HOSTS`]), and for
     /// OpenCode's Copilot login Copilot's API, which is session-scoped
-    /// ([`ah_domain_types::REMOTE_PROXY_GITHUB_COPILOT_HOST`]). The proxy
+    /// ([`ah_domain_types::REMOTE_PROXY_GITHUB_COPILOT_HOST`]), and for Amp
+    /// its API host ([`ah_domain_types::REMOTE_PROXY_AMP_HOST`], also
+    /// session-scoped). The proxy
     /// refuses the capture session when its CA does not permit one of them
     /// (decision Q26, per host).
     pub fn proxy_hosts(&self) -> Vec<&'static str> {
@@ -224,6 +245,7 @@ impl PlaceholderDescriptor {
             {
                 hosts.push(ah_domain_types::REMOTE_PROXY_GITHUB_COPILOT_HOST);
             }
+            Self::Amp { .. } => hosts.insert(0, ah_domain_types::REMOTE_PROXY_AMP_HOST),
             _ => {}
         }
         hosts
@@ -237,6 +259,7 @@ impl PlaceholderDescriptor {
             Self::GrokOidc { .. } => "grok-oidc",
             Self::AgyGoogle { .. } => "agy-google",
             Self::OpencodeKey { .. } => "opencode-key",
+            Self::Amp { .. } => "amp",
         }
     }
 
@@ -247,6 +270,7 @@ impl PlaceholderDescriptor {
             Self::GrokOidc { .. } => AgentSoftware::Grok,
             Self::AgyGoogle { .. } => AgentSoftware::AntiGravity,
             Self::OpencodeKey { .. } => AgentSoftware::Opencode,
+            Self::Amp { .. } => AgentSoftware::Amp,
         }
     }
 
@@ -305,6 +329,7 @@ impl PlaceholderDescriptor {
                     return Err(PlaceholderError::InvalidField { field: "provider" });
                 }
             }
+            Self::Amp { .. } => {}
         }
         Ok(())
     }
@@ -319,6 +344,7 @@ impl PlaceholderDescriptor {
                 "auth.json"
             }
             Self::AgyGoogle { .. } => "antigravity-oauth-token",
+            Self::Amp { .. } => "secrets.json",
         }
     }
 
@@ -388,7 +414,7 @@ impl PlaceholderDescriptor {
             Self::OpencodeKey { provider } => json!({
                 provider.as_str(): { "type": "api", "key": PLACEHOLDER_REFRESH_TOKEN }
             }),
-            Self::AgyGoogle { .. } => return None,
+            Self::AgyGoogle { .. } | Self::Amp { .. } => return None,
         })
     }
 
@@ -472,6 +498,9 @@ impl PlaceholderDescriptor {
             Self::OpencodeKey { .. } => {
                 self.opencode_auth_content_expiring(now, lifetime).unwrap_or(Value::Null)
             }
+            // Amp runs with the placeholder in `AMP_API_KEY`; no login file
+            // is written for it.
+            Self::Amp { .. } => json!({}),
         }
     }
 }
@@ -607,6 +636,11 @@ pub fn is_placeholder_login(agent: AgentSoftware, payload: &Value) -> bool {
                 is_placeholder(entry.get("refresh")) || is_placeholder(entry.get("key"))
             })
         }),
+        // Amp's `secrets.json` (any value) or a stored account (its key or
+        // tokens).
+        AgentSoftware::Amp => payload
+            .as_object()
+            .is_some_and(|entries| entries.values().any(|value| is_placeholder(Some(value)))),
         _ => false,
     }
 }
@@ -915,6 +949,52 @@ mod tests {
         assert!(!is_placeholder_login(
             AgentSoftware::Opencode,
             &json!({"opencode": {"type": "api", "key": "fake-zen"}})
+        ));
+    }
+
+    /// G6: an Amp account's descriptor names Amp's session-scoped hosts; the
+    /// held OAuth login's also its WorkOS token host. Nothing is written
+    /// for it on the device.
+    #[test]
+    fn amp_descriptor_names_the_session_scoped_hosts() {
+        let key = PlaceholderDescriptor::Amp { oauth: false };
+        assert_eq!(
+            serde_json::to_value(&key).expect("json"),
+            json!({ "shape": "amp", "oauth": false })
+        );
+        let parsed: PlaceholderDescriptor =
+            serde_json::from_value(json!({ "shape": "amp" })).expect("oauth defaults to false");
+        assert_eq!(parsed, key);
+        assert_eq!(key.proxy_hosts(), vec!["ampcode.com"]);
+        assert_eq!(key.auth_host(), None);
+        let held = PlaceholderDescriptor::of_held(
+            &HeldLoginShape::AmpWorkos {
+                client_id: "client_fake01".into(),
+                api_url: "https://authapi.ampcode.com".into(),
+            },
+            &json!({}),
+        );
+        assert_eq!(held, PlaceholderDescriptor::Amp { oauth: true });
+        assert_eq!(
+            held.proxy_hosts(),
+            vec!["ampcode.com", "authapi.ampcode.com"]
+        );
+        for host in held.proxy_hosts() {
+            assert!(ah_domain_types::REMOTE_PROXY_SESSION_SCOPED_HOSTS.contains(&host));
+        }
+        held.validate_for(AgentSoftware::Amp).expect("valid for amp");
+        assert!(held.validate_for(AgentSoftware::Opencode).is_err());
+        assert_eq!(
+            held.opencode_auth_content_expiring(now(), PLACEHOLDER_LIFETIME),
+            None
+        );
+        assert!(is_placeholder_login(
+            AgentSoftware::Amp,
+            &json!({ "apiKey@https://ampcode.com/": PLACEHOLDER_REFRESH_TOKEN })
+        ));
+        assert!(!is_placeholder_login(
+            AgentSoftware::Amp,
+            &json!({ "apiKey@https://ampcode.com/": "sgamp_user_fakekey0001" })
         ));
     }
 }

@@ -110,6 +110,10 @@ impl Host {
             .env_remove("CODEX_REFRESH_TOKEN_URL_OVERRIDE")
             .env_remove("CODEX_CA_CERTIFICATE")
             .env_remove("SSL_CERT_FILE")
+            .env_remove("OPENCODE_AUTH_CONTENT")
+            .env_remove("AMP_URL")
+            .env_remove("AMP_API_KEY")
+            .env_remove("NODE_EXTRA_CA_CERTS")
             .stdin(std::process::Stdio::null());
         for (name, value) in env {
             command.env(name, value);
@@ -740,4 +744,596 @@ async fn import_on_the_proxy_store_without_a_terminal_changes_nothing() {
     log.check(!proxy.key_file("work", "codex").exists(), "no key file");
     let kept: Value = serde_json::from_slice(&std::fs::read(&native).expect("read")).expect("json");
     log.check(kept == login, "the native file is untouched");
+}
+
+/// An OpenCode `auth.json` with the two rotating logins custody takes and
+/// two other logins it must keep (fake values).
+fn opencode_auth_json() -> Value {
+    json!({
+        "openai": {
+            "type": "oauth",
+            "refresh": "fake-opencode-chatgpt-refresh",
+            "access": "eyJhbGciOiJub25lIn0.eyJleHAiOjQxMDI0NDQ4MDB9.sig",
+            "expires": 4_102_444_800_000_i64,
+            "accountId": "fake-chatgpt-account-id"
+        },
+        "xai": {
+            "type": "oauth",
+            "refresh": "fake-opencode-xai-refresh",
+            "access": "fake-opencode-xai-access",
+            "expires": 4_102_444_800_000_i64
+        },
+        "openrouter": { "type": "api", "key": "fake-openrouter-key" },
+        "opencode": { "type": "api", "key": "fake-zen-key" }
+    })
+}
+
+/// The environment that points the custody's verification refreshes at a
+/// closed loopback port: the refresh is then a transient failure (a
+/// warning), and no request can leave the host.
+const UNREACHABLE_TOKEN_ENDPOINTS: [(&str, &str); 2] = [
+    (
+        "CODEX_REFRESH_TOKEN_URL_OVERRIDE",
+        "http://127.0.0.1:9/oauth/token",
+    ),
+    ("GROK_OIDC_ISSUER", "http://127.0.0.1:9"),
+];
+
+/// `import opencode` on the proxy store without a terminal: OpenCode's
+/// `auth.json` holds the ChatGPT and SuperGrok logins, so nothing is stored
+/// (not even the static Zen account) and the file is untouched, byte for
+/// byte; the refusal names the file and the entries custody would retire.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn import_opencode_on_the_proxy_store_without_a_terminal_changes_nothing() {
+    let mut log =
+        TestLog::new("import_opencode_on_the_proxy_store_without_a_terminal_changes_nothing");
+    let fleet = Fleet::new().await;
+    let proxy = &fleet.proxy;
+    let native = proxy.home.join(".local/share/opencode/auth.json");
+    std::fs::create_dir_all(native.parent().expect("parent")).expect("opencode dir");
+    let original = serde_json::to_vec_pretty(&opencode_auth_json()).expect("json");
+    std::fs::write(&native, &original).expect("native auth.json");
+
+    let (ok, _, stderr) = proxy.ah(
+        &mut log,
+        &["credentials", "import", "opencode", "work"],
+        &UNREACHABLE_TOKEN_ENDPOINTS,
+    );
+    log.check(!ok, "the import without a terminal fails");
+    log.check(
+        stderr.contains(&native.display().to_string()),
+        "naming the native file",
+    );
+    log.check(
+        stderr.contains("entries openai, xai"),
+        "naming the entries custody would retire",
+    );
+    for (name, agent) in [
+        ("work-chatgpt", AgentSoftware::Codex),
+        ("work-supergrok", AgentSoftware::Grok),
+        ("work-zen", AgentSoftware::Opencode),
+    ] {
+        log.check(
+            proxy.entry(name, agent).await.is_none(),
+            format!("nothing was stored ({name})"),
+        );
+    }
+    log.check(
+        std::fs::read(&native).expect("read") == original,
+        "auth.json is untouched",
+    );
+    let siblings = std::fs::read_dir(native.parent().expect("parent")).expect("dir").count();
+    log.check(siblings == 1, "no retired copy was written");
+}
+
+/// The review of G5: a held Codex (or grok) login also serves OpenCode
+/// sessions, which name their account by name only, so a held login and an
+/// OpenCode account of one name would shadow each other. Each side refuses
+/// the name the other already has, before anything is stored or retired:
+/// `import codex` next to an OpenCode account, and `import opencode` next to
+/// a held Codex login.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_held_login_and_an_opencode_account_may_not_share_a_name() {
+    let mut log = TestLog::new("a_held_login_and_an_opencode_account_may_not_share_a_name");
+    let fleet = Fleet::new().await;
+    let proxy = &fleet.proxy;
+    let opencode = proxy.home.join(".local/share/opencode/auth.json");
+    std::fs::create_dir_all(opencode.parent().expect("parent")).expect("opencode dir");
+    let zen_only = json!({ "opencode": { "type": "api", "key": "fake-zen-key" } });
+    std::fs::write(&opencode, zen_only.to_string()).expect("opencode auth.json");
+    let codex = proxy.home.join(".codex/auth.json");
+    std::fs::create_dir_all(codex.parent().expect("parent")).expect("codex dir");
+    let login = codex_login("fake-refresh-collision-0001");
+    std::fs::write(&codex, login.to_string()).expect("codex auth.json");
+
+    let (ok, _, _) = proxy.ah(
+        &mut log,
+        &["credentials", "import", "opencode", "shared"],
+        &UNREACHABLE_TOKEN_ENDPOINTS,
+    );
+    log.check(ok, "the Zen key is stored as the OpenCode account `shared`");
+    log.check(
+        proxy.entry("shared", AgentSoftware::Opencode).await.is_some(),
+        "the OpenCode account exists",
+    );
+
+    // A held Codex login named `shared` would serve OpenCode sessions too.
+    let run = run_ah_on_pty(
+        proxy,
+        &mut log,
+        &["credentials", "import", "codex", "shared"],
+        &UNREACHABLE_TOKEN_ENDPOINTS,
+    );
+    log.check(
+        !run.success && run.terminal.contains("both would serve"),
+        "import codex refuses the name of the OpenCode account",
+    );
+    log.check(run.prompts == 0, "before any confirmation");
+    log.check(
+        proxy.entry("shared", AgentSoftware::Codex).await.is_none(),
+        "no Codex account was stored",
+    );
+    let kept: Value = serde_json::from_slice(&std::fs::read(&codex).expect("read")).expect("json");
+    log.check(kept == login, "the native Codex login is untouched");
+
+    // The other direction: a held Codex login first, then an OpenCode
+    // account of its name.
+    let run = run_ah_on_pty(
+        proxy,
+        &mut log,
+        &["credentials", "import", "codex", "held"],
+        &UNREACHABLE_TOKEN_ENDPOINTS,
+    );
+    log.check(run.success, "the Codex login is held as `held`");
+    std::fs::write(&opencode, zen_only.to_string()).expect("opencode auth.json");
+    let (ok, _, stderr) = proxy.ah(
+        &mut log,
+        &["credentials", "import", "opencode", "held"],
+        &UNREACHABLE_TOKEN_ENDPOINTS,
+    );
+    log.check(
+        !ok && stderr.contains("both would serve"),
+        "import opencode refuses the name of the held login",
+    );
+    log.check(
+        proxy.entry("held", AgentSoftware::Opencode).await.is_none(),
+        "no OpenCode account was stored",
+    );
+}
+
+/// `import opencode` on the proxy store, confirmed on a terminal: custody
+/// retires only the `openai` and `xai` entries. `auth.json` keeps OpenCode's
+/// other logins (OpenRouter, Zen) with mode `0600`, the original file is
+/// kept whole under its retired name, and the ChatGPT and SuperGrok logins
+/// are held while the Zen key is a plain OpenCode account.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn import_opencode_retires_only_the_held_entries_of_auth_json() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let mut log = TestLog::new("import_opencode_retires_only_the_held_entries_of_auth_json");
+    let fleet = Fleet::new().await;
+    let proxy = &fleet.proxy;
+    let dir = proxy.home.join(".local/share/opencode");
+    let native = dir.join("auth.json");
+    std::fs::create_dir_all(&dir).expect("opencode dir");
+    let original = serde_json::to_vec_pretty(&opencode_auth_json()).expect("json");
+    std::fs::write(&native, &original).expect("native auth.json");
+    std::fs::set_permissions(&native, std::fs::Permissions::from_mode(0o600)).expect("chmod");
+
+    let run = run_ah_on_pty(
+        proxy,
+        &mut log,
+        &["credentials", "import", "opencode", "work"],
+        &UNREACHABLE_TOKEN_ENDPOINTS,
+    );
+    log.check(run.success, "the confirmed import succeeds");
+    log.check(
+        run.prompts == 1,
+        "one confirmation for the one file holding both logins",
+    );
+    log.check(
+        run.terminal.contains("entries openai, xai"),
+        "the prompt names the entries",
+    );
+
+    let kept: Value = serde_json::from_slice(&std::fs::read(&native).expect("read")).expect("json");
+    let mut keys: Vec<&str> =
+        kept.as_object().expect("object").keys().map(String::as_str).collect();
+    keys.sort_unstable();
+    log.check(
+        keys == ["opencode", "openrouter"],
+        "auth.json keeps exactly the logins custody did not take",
+    );
+    let all = opencode_auth_json();
+    log.check(
+        kept["openrouter"] == all["openrouter"] && kept["opencode"] == all["opencode"],
+        "the kept logins are unchanged",
+    );
+    let mode = std::fs::metadata(&native).expect("meta").permissions().mode() & 0o777;
+    log.check(mode == 0o600, "auth.json keeps mode 0600");
+
+    let retired: Vec<PathBuf> = std::fs::read_dir(&dir)
+        .expect("dir")
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.file_name().is_some_and(|name| {
+                name.to_string_lossy().starts_with("auth.json.retired-by-agent-harbor-")
+            })
+        })
+        .collect();
+    log.check(retired.len() == 1, "one retired original");
+    log.check(
+        std::fs::read(&retired[0]).expect("read") == original,
+        "the retired copy is the original file",
+    );
+    let mode = std::fs::metadata(&retired[0]).expect("meta").permissions().mode() & 0o777;
+    log.check(mode == 0o600, "the retired copy has mode 0600");
+
+    let chatgpt = proxy.entry("work-chatgpt", AgentSoftware::Codex).await;
+    log.check(
+        chatgpt.as_ref().is_some_and(|account| account.holder.is_some()),
+        "the ChatGPT login is held",
+    );
+    let supergrok = proxy.entry("work-supergrok", AgentSoftware::Grok).await;
+    log.check(
+        supergrok.as_ref().is_some_and(|account| account.holder.is_some()),
+        "the SuperGrok login is held",
+    );
+    let zen = proxy.entry("work-zen", AgentSoftware::Opencode).await;
+    log.check(
+        zen.as_ref().is_some_and(|account| account.holder.is_none()),
+        "the Zen key is a plain OpenCode account",
+    );
+    log.check(
+        !run.terminal.contains("fake-") && !run.stdout.contains("fake-"),
+        "no token is printed",
+    );
+}
+
+/// What `ah` run on a terminal did.
+#[cfg(unix)]
+struct PtyRun {
+    success: bool,
+    /// What it wrote to the terminal (stdin and stderr are the pty).
+    terminal: String,
+    stdout: String,
+    /// How many `[y/N]` prompts were answered `y`.
+    prompts: usize,
+}
+
+/// Run `ah <args>` on `host` with a new pty as its stdin and stderr (stdout
+/// piped), answering `y` to every `[y/N]` confirmation. Panics after 120
+/// seconds.
+#[cfg(unix)]
+fn run_ah_on_pty(host: &Host, log: &mut TestLog, args: &[&str], env: &[(&str, &str)]) -> PtyRun {
+    use std::io::{Read as _, Write as _};
+    use std::process::Stdio;
+
+    let pty = nix::pty::openpty(None, None).expect("openpty");
+    let slave = std::fs::File::from(pty.slave);
+    let mut command = std::process::Command::new(assert_cmd::cargo::cargo_bin("ah"));
+    command
+        .args(args)
+        .env("AH_HOME", &host.ah_home)
+        .env("HOME", &host.home)
+        .env("_AH_TEST_HOME", &host.home)
+        .env("XDG_CONFIG_HOME", host.home.join(".config"))
+        .env("XDG_STATE_HOME", host.home.join(".local/state"))
+        .env("XDG_DATA_HOME", host.home.join(".local/share"))
+        .env(
+            "AGENT_BROWSER_PROFILES_DIR",
+            host.ah_home.join("browser-profiles"),
+        )
+        .env("AH_VAULT_PASSPHRASE", PASSPHRASE)
+        .env_remove("CODEX_HOME")
+        .env_remove("GROK_HOME")
+        .env_remove("TMUX")
+        .env_remove("AH_REMOTE_SERVER")
+        .env_remove("AH_REST_BASE_URL")
+        .env_remove("CODEX_CA_CERTIFICATE")
+        .env_remove("SSL_CERT_FILE")
+        .env_remove("OPENCODE_AUTH_CONTENT")
+        .env_remove("AMP_URL")
+        .env_remove("AMP_API_KEY")
+        .env_remove("NODE_EXTRA_CA_CERTS")
+        .stdin(Stdio::from(slave.try_clone().expect("dup")))
+        .stderr(Stdio::from(slave.try_clone().expect("dup")))
+        .stdout(Stdio::piped());
+    for (name, value) in env {
+        command.env(name, value);
+    }
+    let mut child = command.spawn().expect("spawn ah on a pty");
+    drop(command);
+    drop(slave);
+    let mut master = std::fs::File::from(pty.master);
+    let collected = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let reader = {
+        let collected = collected.clone();
+        let mut master = master.try_clone().expect("dup");
+        std::thread::spawn(move || {
+            let mut buffer = [0u8; 4096];
+            // EIO once the last slave descriptor is closed.
+            while let Ok(n) = master.read(&mut buffer) {
+                if n == 0 {
+                    break;
+                }
+                collected.lock().expect("lock").extend_from_slice(&buffer[..n]);
+            }
+        })
+    };
+    let mut stdout_pipe = child.stdout.take().expect("stdout");
+    let stdout_reader = std::thread::spawn(move || {
+        let mut text = String::new();
+        let _ = stdout_pipe.read_to_string(&mut text);
+        text
+    });
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+    let mut prompts = 0;
+    let status = loop {
+        let seen = {
+            let bytes = collected.lock().expect("lock");
+            String::from_utf8_lossy(&bytes).matches("[y/N] ").count()
+        };
+        while prompts < seen {
+            master.write_all(b"y\n").expect("answer the prompt");
+            prompts += 1;
+        }
+        if let Some(status) = child.try_wait().expect("wait") {
+            break status;
+        }
+        assert!(std::time::Instant::now() < deadline, "ah did not finish");
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    };
+    let stdout = stdout_reader.join().expect("stdout");
+    drop(master);
+    reader.join().expect("reader");
+    let terminal = String::from_utf8_lossy(&collected.lock().expect("lock")).to_string();
+    log.line(format!(
+        "ah {} (on a pty): success={}\nstdout:\n{stdout}\nterminal:\n{terminal}",
+        args.join(" "),
+        status.success()
+    ));
+    PtyRun {
+        success: status.success(),
+        terminal,
+        stdout,
+        prompts,
+    }
+}
+
+/// Amp's `secrets.json` on `host` holding `secrets`; its path.
+fn write_amp_secrets(host: &Host, secrets: &Value) -> PathBuf {
+    let path = host.home.join(".local/share/amp/secrets.json");
+    std::fs::create_dir_all(path.parent().expect("parent")).expect("amp dir");
+    std::fs::write(&path, serde_json::to_vec_pretty(secrets).expect("json")).expect("secrets");
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).expect("chmod");
+    }
+    path
+}
+
+/// G6: `import amp` on the proxy's store, confirmed on a terminal, takes the
+/// Amp OAuth login into custody with the WorkOS client the server's
+/// `oauth-config` names, refreshes it once (a WorkOS grant at the simulated
+/// token host), and retires only that server's entries of `secrets.json`:
+/// another server's API key stays, and the original file is kept whole
+/// under its retired name. Without a terminal nothing changes.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn import_amp_takes_custody_of_the_oauth_login_and_retires_its_entries() {
+    let mut log = TestLog::new("import_amp_takes_custody_of_the_oauth_login");
+    let work = tempfile::tempdir().expect("work");
+    let sim = RotatingProviderSim::start(work.path(), std::time::Duration::from_secs(3600)).await;
+    let origin = format!("https://localhost:{}", sim.addr.port());
+    // The simulator is the Amp server and its WorkOS API: nothing reaches
+    // the real hosts.
+    sim.set_amp_api_url(&origin);
+    let server = format!("{origin}/");
+    let login = sim.new_login(Style::Amp);
+    let fleet = Fleet::new().await;
+    let proxy = &fleet.proxy;
+    let secrets = json!({
+        format!("apiKey@{server}"): login.access_token,
+        format!("oauth-refresh-token@{server}"): login.refresh_token,
+        "apiKey@https://amp.example.test/": "sgamp_user_fake_other_server_0001",
+    });
+    let original = serde_json::to_vec_pretty(&secrets).expect("json");
+    let native = write_amp_secrets(proxy, &secrets);
+    let ca = sim.ca_path.display().to_string();
+    // The server's `oauth-config` is fetched trusting Amp's own extra CA
+    // variable; the custody's verification refresh trusts `SSL_CERT_FILE`.
+    let env = [
+        ("AMP_URL", server.as_str()),
+        ("NODE_EXTRA_CA_CERTS", ca.as_str()),
+        ("SSL_CERT_FILE", ca.as_str()),
+    ];
+
+    let (ok, _, stderr) = proxy.ah(
+        &mut log,
+        &["credentials", "import", "amp", "work-amp"],
+        &env,
+    );
+    log.check(!ok, "without a terminal the import fails");
+    log.check(
+        stderr.contains("entries") && stderr.contains(&native.display().to_string()),
+        "naming the file and its entries",
+    );
+    log.check(
+        std::fs::read(&native).expect("read") == original,
+        "secrets.json is untouched",
+    );
+    log.check(
+        proxy.entry("work-amp", AgentSoftware::Amp).await.is_none(),
+        "nothing was stored",
+    );
+
+    // An `oauth-config` naming a WorkOS API on another host would receive
+    // the refresh token at every refresh: the import refuses it, changing
+    // nothing.
+    sim.set_amp_api_url("https://attacker.example.test");
+    let refused = run_ah_on_pty(
+        proxy,
+        &mut log,
+        &["credentials", "import", "amp", "work-amp"],
+        &env,
+    );
+    log.check(
+        !refused.success && refused.terminal.contains("attacker.example.test"),
+        "a foreign apiURL is refused, naming its host",
+    );
+    log.check(
+        std::fs::read(&native).expect("read") == original
+            && proxy.entry("work-amp", AgentSoftware::Amp).await.is_none()
+            && sim.grants().is_empty(),
+        "nothing was stored, retired or refreshed",
+    );
+    sim.set_amp_api_url(&origin);
+
+    let run = run_ah_on_pty(
+        proxy,
+        &mut log,
+        &["credentials", "import", "amp", "work-amp"],
+        &env,
+    );
+    log.check(run.success, "the confirmed import succeeds");
+    log.check(run.prompts == 1, "one confirmation for secrets.json");
+    let held = proxy.entry("work-amp", AgentSoftware::Amp).await;
+    log.check(
+        held.as_ref().is_some_and(|account| account.holder.is_some()),
+        "the Amp OAuth login is held",
+    );
+    let stored: Value = serde_json::from_slice(
+        &std::fs::read(proxy.key_file("work-amp", "amp")).expect("key file"),
+    )
+    .expect("json");
+    log.check(
+        stored["auth_mode"] == "workos"
+            && stored["client_id"] == rotating_provider::AMP_CLIENT_ID
+            && stored["api_url"] == origin.as_str(),
+        "the held login records the server's WorkOS client",
+    );
+    let grants = sim.grants();
+    log.check(
+        grants.len() == 1 && grants[0].style == Style::Amp && grants[0].outcome == "rotated",
+        format!(
+            "custody refreshed the login once at WorkOS: {:?}",
+            grants.iter().map(|grant| grant.outcome).collect::<Vec<_>>()
+        ),
+    );
+    log.check(
+        stored["refresh_token"] != login.refresh_token.as_str(),
+        "the held login carries the rotated refresh token",
+    );
+    let kept: Value = serde_json::from_slice(&std::fs::read(&native).expect("read")).expect("json");
+    log.check(
+        kept == json!({ "apiKey@https://amp.example.test/": "sgamp_user_fake_other_server_0001" }),
+        "secrets.json keeps the other server's key only",
+    );
+    let dir = native.parent().expect("dir");
+    let retired: Vec<PathBuf> = std::fs::read_dir(dir)
+        .expect("dir")
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.file_name().is_some_and(|name| {
+                name.to_string_lossy().starts_with("secrets.json.retired-by-agent-harbor-")
+            })
+        })
+        .collect();
+    log.check(
+        retired.len() == 1 && std::fs::read(&retired[0]).expect("read") == original,
+        "the retired copy is the original file",
+    );
+    for token in sim.issued_tokens() {
+        log.check(
+            !run.terminal.contains(&token) && !run.stdout.contains(&token),
+            "no token is printed",
+        );
+    }
+}
+
+/// G6: elsewhere than the proxy's store, `import amp` stores an API key
+/// (static, sealed like any key) and refuses an OAuth login, which rotates,
+/// changing nothing; `add amp` takes the key from `AMP_API_KEY` and refuses
+/// another shape.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn amp_api_keys_are_added_and_imported_and_an_oauth_login_only_on_the_proxy_host() {
+    let mut log = TestLog::new("amp_api_keys_are_added_and_imported");
+    let fleet = Fleet::new().await;
+    let device = fleet.device();
+    let secrets = json!({
+        "apiKey@https://ampcode.com/": "eyJhbGciOiJub25lIn0.eyJleHAiOjF9.sig",
+        "oauth-refresh-token@https://ampcode.com/": "fake-amp-device-refresh",
+        "apiKey@https://amp.example.test/": "sgamp_user_fake_device_key_0001",
+    });
+    let original = serde_json::to_vec_pretty(&secrets).expect("json");
+    let native = write_amp_secrets(&device, &secrets);
+
+    let (ok, _, stderr) = device.ah(&mut log, &["credentials", "import", "amp", "oauth"], &[]);
+    log.check(!ok, "an OAuth login is refused off the proxy host");
+    log.check(
+        stderr.contains("proxy host") && !stderr.contains("fake-amp-device-refresh"),
+        "naming why, without the token",
+    );
+    log.check(
+        std::fs::read(&native).expect("read") == original,
+        "secrets.json is untouched",
+    );
+
+    let (ok, stdout, _) = device.ah(
+        &mut log,
+        &["credentials", "import", "amp", "key", "--json"],
+        &[("AMP_URL", "https://amp.example.test")],
+    );
+    log.check(ok, "the other server's API key is imported");
+    log.check(
+        !stdout.contains("sgamp_user_fake_device_key_0001"),
+        "the key is not printed",
+    );
+    let stored: Value =
+        serde_json::from_slice(&std::fs::read(device.key_file("key", "amp")).expect("key file"))
+            .expect("json");
+    log.check(
+        stored["auth_mode"] == "api-key" && stored["api_key"] == "sgamp_user_fake_device_key_0001",
+        "stored as an Amp API key",
+    );
+    let entry = device.entry("key", AgentSoftware::Amp).await.expect("entry");
+    log.check(
+        entry.holder.is_none() && entry.credential_kind.is_none(),
+        "a static key: no holder record, no rotating kind",
+    );
+    log.check(
+        std::fs::read(&native).expect("read") == original,
+        "an API key import retires nothing",
+    );
+
+    let (ok, _, _) = device.ah(
+        &mut log,
+        &["credentials", "add", "amp", "added"],
+        &[("AMP_API_KEY", "sgamp_user_fake_added_key_0001")],
+    );
+    log.check(ok, "add amp stores the key from AMP_API_KEY");
+    let added: Value =
+        serde_json::from_slice(&std::fs::read(device.key_file("added", "amp")).expect("key file"))
+            .expect("json");
+    log.check(
+        added["api_key"] == "sgamp_user_fake_added_key_0001",
+        "the added key",
+    );
+    let (ok, _, stderr) = device.ah(
+        &mut log,
+        &["credentials", "add", "amp", "bad"],
+        &[("AMP_API_KEY", "not-an-amp-key")],
+    );
+    log.check(!ok && stderr.contains("sgamp_"), "another shape is refused");
+    let (ok, _, _) = device.ah(
+        &mut log,
+        &["credentials", "add", "amp", "placeholder"],
+        &[("AMP_API_KEY", "ah-proxy-managed")],
+    );
+    log.check(!ok, "the proxy's placeholder is refused");
 }

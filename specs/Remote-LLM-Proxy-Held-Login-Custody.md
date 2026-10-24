@@ -156,14 +156,24 @@ launch:
   (the renamed key file, and AH-managed home copies carrying the recorded
   refresh-token hash) and the entry.
 - **Copies in the agent's own native locations** (`$CODEX_HOME/auth.json`,
-  `~/.codex/auth.json`, `$GROK_HOME/auth.json`, `~/.grok/auth.json`): these
+  `~/.codex/auth.json`, `$GROK_HOME/auth.json`, `~/.grok/auth.json`;
+  OpenCode's `auth.json` for a ChatGPT or SuperGrok login, decision Q39;
+  Amp's `secrets.json` for an Amp OAuth login, G6 of
+  [Remote-LLM-Proxy-Coverage.md](Remote-LLM-Proxy-Coverage.md)): these
   are source-only for Agent Harbor
   ([Credentials-Management.md](Credentials-Management.md) § AH-Managed Agent
   Homes rule 4), so a native copy is retired only on the operator's
   confirmation. The command taking custody or handing the login over
   (`import` on the proxy host, `push` on a device) lists each file and asks
   on the terminal, per file, to move it to
-  `<file>.retired-by-agent-harbor-<UTC timestamp>`. Declining any file, or
+  `<file>.retired-by-agent-harbor-<UTC timestamp>`. A file that holds other
+  logins besides the held one (OpenCode's `auth.json`: `openai`, `xai`
+  beside Zen, Go, Copilot and provider keys; Amp's `secrets.json`: one pair
+  of entries per server) is not moved whole: the original is kept under
+  that name, unchanged, and the file is atomically rewritten (a private
+  temporary file renamed over it, mode `0600`) without the held login's
+  entries, so the agent keeps its other logins; a file left with no other
+  entry is renamed whole. The prompt names the entries. Declining any file, or
   running without a terminal, stops the command before anything is changed,
   stored or uploaded; it prints the files and exits non-zero, and the
   operator can move them away by hand and run it again. `import` reads its

@@ -342,8 +342,8 @@ EXIT STATUS
 ### ah credentials add / import
 
 ```text
-ah credentials add <codex|claude|cursor|gemini|grok|agy> [NAME] [--encrypted] [--passphrase <P>]
-ah credentials import <codex|claude|cursor|gemini|grok|agy|opencode> [NAME] [--encrypted] [--passphrase <P>]
+ah credentials add <codex|claude|cursor|gemini|grok|agy|amp> [NAME] [--encrypted] [--passphrase <P>]
+ah credentials import <codex|claude|cursor|gemini|grok|agy|opencode|amp> [NAME] [--encrypted] [--passphrase <P>]
 
 DESCRIPTION
   `add` launches agent-specific acquisition in an isolated temp HOME, extracts credentials,
@@ -401,10 +401,21 @@ DESCRIPTION
   - the ChatGPT login becomes a `codex` account and the SuperGrok login a `grok` account
     (OpenCode signs in with the Codex and grok CLIs' OAuth clients; decision Q39). Both rotate,
     so they are imported only on the remote LLM proxy's credential store, which takes them into
-    custody as a Codex or grok import does; OpenCode's own `auth.json` is a native copy, moved
-    aside only after the per-file confirmation. A held login of either family serves `codex`
-    (or `grok`) and `opencode` sessions alike. Elsewhere they are skipped with a note: a second
-    copy beside OpenCode's would be revoked by the provider's reuse detection.
+    custody as a Codex or grok import does. OpenCode's own `auth.json` is a native copy, and it
+    also holds OpenCode's other logins, so custody retires only the entries it takes (`openai`,
+    `xai`), after the per-file confirmation: the original file is kept, renamed
+    `auth.json.retired-by-agent-harbor-<timestamp>` (mode `0600`, never deleted), and
+    `auth.json` is atomically rewritten without those entries, keeping every other login and
+    mode `0600`. Without a terminal nothing is stored or changed and the command exits
+    non-zero. A held login of either family serves `codex` (or `grok`) and `opencode` sessions
+    alike. Elsewhere they are skipped with a note: a second copy beside OpenCode's would be
+    revoked by the provider's reuse detection.
+  - A name that is taken by an account of another agent serving the same sessions is refused
+    before anything is stored: an OpenCode session names its account by name only, so an
+    `opencode` account and a held `codex` or `grok` login of one name would shadow each other
+    (decision Q39); `import codex` and `import grok` on the proxy store refuse the name of an
+    `opencode` account the same way. The rotating logins are taken into custody before any
+    static account is written, so a failed custody leaves no account of the import behind.
 
   Every other entry (other providers' keys, other OAuth logins, well-known enterprise logins,
   a remote proxy placeholder) is skipped with its reason on stderr; with no servable entry the
@@ -414,6 +425,31 @@ DESCRIPTION
   sign in with `opencode auth login` (or `/connect` in OpenCode), then import. The OpenCode
   Console login (`opencode console login`) is not imported: it serves organisation
   configuration, not inference, and stays on the device.
+
+  `add amp` stores an Amp API key (`sgamp_user_…`, `sgamp_sa_…`): from `AMP_API_KEY`, else
+  typed on a terminal without echo; another shape and the remote proxy's placeholder are
+  refused. An API key is static and shareable, the recommended fleet credential: it is sealed
+  for sync like any static key, and the remote LLM proxy presents it on `ampcode.com`. No Amp
+  login flow runs.
+
+  `import amp` reads the login Amp holds for its server (`AMP_URL`, else
+  `https://ampcode.com/`) from `$XDG_DATA_HOME/amp/secrets.json` (default
+  `~/.local/share/amp/secrets.json`): `apiKey@<server>` and `oauth-refresh-token@<server>`.
+  An API key is stored as `add amp` stores it. An OAuth login (`amp login`, WorkOS) rotates
+  its refresh token, so, like OpenCode's ChatGPT login, it is imported only on the remote LLM
+  proxy's credential store, which takes it into custody with the WorkOS client id and API URL
+  the server's `GET <server>/api/auth/oauth-config` names (fetched trusting
+  `NODE_EXTRA_CA_CERTS`, else `SSL_CERT_FILE`, as Amp does; over TLS only). The API URL
+  receives the refresh token at every refresh, so it must be an `https` origin on the server's
+  own host or one of its subdomains (production: `authapi.ampcode.com`); an answer naming any
+  other host is refused, changing nothing. The remote LLM proxy presents only accounts of
+  `https://ampcode.com/` (another server's key is stored but never served). Custody retires
+  only that server's two entries of `secrets.json` (the original kept as
+  `secrets.json.retired-by-agent-harbor-<timestamp>`, the file rewritten atomically with its
+  other servers' entries) after the per-file confirmation. Elsewhere it is refused, changing
+  nothing, with a pointer to `add amp`. Amp's ChatGPT, SuperGrok, Claude and Cursor
+  subscriptions are linked to the Amp account on Amp's servers, so they need no import
+  ([3rd-Party-Agents/Amp.md § Credentials](../3rd-Party-Agents/Amp.md#credentials)).
 
 OPTIONS
   --encrypted                   Store the new account encrypted at rest.
@@ -426,6 +462,8 @@ EXAMPLES
   ah credentials import claude work-claude
   ah credentials import grok work-grok
   ah credentials import opencode work
+  AMP_API_KEY=sgamp_user_... ah credentials add amp fleet-amp
+  ah credentials import amp work-amp
 ```
 
 ### ah credentials list

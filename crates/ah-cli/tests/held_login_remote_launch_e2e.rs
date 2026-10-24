@@ -103,6 +103,12 @@ const AGY_GOOGLE: &str = "agy-google";
 const OPENCODE_ZEN: &str = "opencode-zen";
 /// The Zen key it stores (a fake test value the simulated gateway accepts).
 const ZEN_KEY: &str = "fake-opencode-zen-key-for-tests";
+/// An Amp API key account (static; no custody; G6).
+const AMP_KEY_ACCOUNT: &str = "amp-key";
+/// The Amp API key it stores (a fake test value the simulated Amp accepts).
+const AMP_KEY: &str = "sgamp_user_fake_proxy_host_key_for_tests";
+/// An Amp OAuth (WorkOS) login the proxy host holds (G6).
+const HELD_AMP: &str = "held-amp";
 /// Keys the operator exported on the device; a held-login launch removes
 /// every one of them.
 const OPERATOR_KEYS: &[(&str, &str)] = &[
@@ -278,6 +284,23 @@ impl Proxy {
                 OPENCODE_ZEN,
                 json!({ "opencode": { "type": "api", "key": ZEN_KEY } }),
             ),
+            // As `ah credentials add amp` stores an API key.
+            (
+                ah_credentials::AgentSoftware::Amp,
+                AMP_KEY_ACCOUNT,
+                json!({
+                    "auth_mode": "api-key",
+                    "server_url": "https://ampcode.com/",
+                    "api_key": AMP_KEY,
+                }),
+            ),
+            // As `ah credentials import amp` stores an OAuth login on the
+            // proxy host (held below).
+            (
+                ah_credentials::AgentSoftware::Amp,
+                HELD_AMP,
+                sim.new_login(Style::Amp).amp_stored_login(),
+            ),
         ] {
             let account = ah_credentials::Account::new(name.to_string(), agent);
             registry.add_account(account.clone()).await.expect("add account");
@@ -289,10 +312,13 @@ impl Proxy {
             .expect("write account credentials");
         }
         sim.add_gateway_key(ZEN_KEY);
+        sim.add_amp_key(AMP_KEY);
         let mut stored = ah_credentials::storage::load_registry(&config).await.expect("registry");
         for entry in &mut stored.accounts {
             entry.credential_kind = Some(ah_credentials::CredentialKind::RotatingToken);
-            if entry.agent == ah_credentials::AgentSoftware::Opencode {
+            if entry.agent == ah_credentials::AgentSoftware::Opencode
+                || entry.name == AMP_KEY_ACCOUNT
+            {
                 entry.credential_kind = None;
             } else if entry.agent != ah_credentials::AgentSoftware::AntiGravity {
                 entry.holder = Some(ah_credentials::HolderRecord::new(THIS_DEVICE, ""));
@@ -339,6 +365,7 @@ impl Proxy {
             .into_iter()
             .chain(sim.google_route_args())
             .chain(sim.gateway_route_args())
+            .chain(sim.amp_route_args())
             .chain([openai])
         {
             command.args(["--route", &route]);
@@ -564,6 +591,7 @@ async fn launch(
             "GROK_",
             "XAI_",
             "OPENCODE_",
+            "AMP_",
         ]
         .iter()
         .any(|prefix| name.starts_with(prefix))
@@ -577,6 +605,7 @@ async fn launch(
         "codex" => "AH_CODEX_BINARY",
         "agy" => "AH_AGY_BINARY",
         "opencode" => "AH_OPENCODE_BINARY",
+        "amp" => "AH_AMP_BINARY",
         _ => "AH_GROK_BINARY",
     };
     command
@@ -2132,4 +2161,162 @@ async fn e2e_real_opencode_runs_on_a_zen_key_account() {
         ],
         &format!("{}\n{}", launched.stdout, launched.stderr),
     );
+}
+
+// ---------------------------------------------------------------------------
+// Amp (`specs/Remote-LLM-Proxy-Coverage.md` G6)
+// ---------------------------------------------------------------------------
+
+/// The Amp variables of a hermetic run: the relay refuses every host the
+/// proxy does not intercept (`static.ampcode.com`'s update check,
+/// telemetry) instead of tunnelling it, and still logs it.
+const AMP_HERMETIC_ENV: &[(&str, &str)] = &[("_AH_TEST_RELAY_REFUSE_LOCAL_TUNNELS", "1")];
+
+/// The real Amp CLI (`AH_AMP_BINARY`, else `PATH`); `None` after skipping.
+fn real_amp() -> Option<(PathBuf, String)> {
+    match real_agent("AH_AMP_BINARY", "amp") {
+        Ok(found) => Some(found),
+        Err(reason) => {
+            missing_agent(&format!("the real Amp CLI is unavailable: {reason}"));
+            None
+        }
+    }
+}
+
+/// Hosts that carry Amp's credential: none may be tunnelled around the
+/// proxy.
+fn amp_login_host(host: &str) -> bool {
+    ["ampcode.com", "authapi.ampcode.com"].contains(&host)
+}
+
+/// Amp's requests on its API (`ampcode.com/api/...`) the simulator received.
+fn amp_api_requests(sim: &RotatingProviderSim) -> Vec<rotating_provider::InferenceRecord> {
+    sim.inferences()
+        .into_iter()
+        .filter(|record| record.style == Style::Amp)
+        .collect()
+}
+
+/// Run the real `amp -x` (through `ah agent start --agent amp`) on `account`
+/// and check what Amp's API saw and what the device holds.
+async fn run_real_amp(account: &str, run: &str) {
+    let Some((amp, version)) = real_amp() else {
+        return;
+    };
+    let mut log = TestLog::new(&format!("e2e_real_amp_{run}"));
+    log.line(format!("amp: {} ({version})", amp.display()));
+    let work = tempfile::tempdir().expect("work");
+    let server = Server::start().await;
+    let sim = RotatingProviderSim::start(work.path(), Duration::from_secs(600)).await;
+    let proxy = Proxy::start(&server, &sim, work.path(), &mut log).await;
+    let device = Device::new(&server, &proxy);
+    let mut env = AMP_HERMETIC_ENV.to_vec();
+    // An operator's own Amp key and server are not used in remote mode.
+    env.push(("AMP_API_KEY", "sgamp_user_fake_operator_exported_key"));
+    let launched = launch(&device, "amp", account, &amp, run, &env, &mut log).await;
+    let requests = amp_api_requests(&sim);
+    log.line(format!(
+        "amp API requests: {:?}",
+        requests
+            .iter()
+            .map(|record| format!(
+                "{} {} {} {:?}",
+                record.method, record.path, record.status, record.generation
+            ))
+            .collect::<Vec<_>>()
+    ));
+    log_records(&mut log, &sim, &proxy);
+    let tunnelled = locally_tunnelled_hosts(&launched);
+    log.line(format!("refused local tunnels: {tunnelled:?}"));
+    log.line(format!("amp's exit: {}", launched.status));
+    log.check(
+        !requests.is_empty() && requests.iter().all(|record| record.status == 200),
+        format!(
+            "amp's requests reached the simulated ampcode.com and were served ({})",
+            requests.len()
+        ),
+    );
+    // How far the run gets: Amp creates its thread on `ampcode.com`
+    // (`POST /api/thread-actors`) and then dials the thread gateway
+    // WebSocket on the same origin (`wss://ampcode.com/actors/gateway/...`,
+    // through the relay and the proxy). That leg is not simulated: the
+    // proxy's WebSocket upstream trusts the public web PKI only and the
+    // simulator refuses upgrades, and the thread actor behind the gateway
+    // (Amp's server-side agent loop) speaks a protocol the binary does not
+    // reveal. So no turn completes and Amp exits non-zero ("WebSocket
+    // connection failed"): the run verifies the credential up to the
+    // gateway, not a turn (`specs/Remote-LLM-Proxy-Coverage.md` G6).
+    log.check(
+        requests
+            .iter()
+            .any(|record| record.method == "POST" && record.path == "/api/thread-actors"),
+        "amp created its thread on the simulated ampcode.com",
+    );
+    let presented_ok = |record: &rotating_provider::InferenceRecord| {
+        if account == AMP_KEY_ACCOUNT {
+            record.authorization == format!("Bearer {AMP_KEY}")
+        } else {
+            record.generation.is_some_and(|(used, newest)| used == newest)
+        }
+    };
+    log.check(
+        requests.iter().all(presented_ok),
+        "every request carried the proxy host's credential",
+    );
+    log.check(
+        !requests.iter().any(|record| {
+            record.authorization.contains(PLACEHOLDER)
+                || record.authorization.contains("fake_operator_exported")
+        }),
+        "neither the placeholder nor the operator's exported key reached Amp's API",
+    );
+    log.check(
+        sim.grants().iter().all(|grant| grant.presented != PLACEHOLDER),
+        "no WorkOS grant carried the placeholder",
+    );
+    log.check(
+        !tunnelled.iter().any(|host| amp_login_host(host)),
+        "no host that carries Amp's credential was tunnelled around the proxy",
+    );
+    let dirs: [&Path; 4] = [
+        &device.relay_out,
+        &device.home,
+        &device.ah_home,
+        &device.state,
+    ];
+    let output = format!("{}\n{}", launched.stdout, launched.stderr);
+    if account == AMP_KEY_ACCOUNT {
+        assert_absent_on_device(&mut log, "the Amp API key", AMP_KEY, &dirs, &output);
+    } else {
+        assert_no_issued_token_on_device(&mut log, &sim, &dirs, &output);
+        let stored = proxy.stored_login(HELD_AMP).await;
+        log.check(
+            stored["refresh_token"].as_str() != Some(PLACEHOLDER),
+            "the proxy host's held login was never replaced by the placeholder",
+        );
+    }
+}
+
+/// G6: the real Amp CLI, launched in remote mode (`amp -x`) on an Amp API
+/// key account of the proxy host, runs with the placeholder `AMP_API_KEY`;
+/// every request on the simulated `ampcode.com` carries the proxy host's
+/// key, which never reaches the device, up to the thread gateway
+/// WebSocket (on `ampcode.com` itself, through the proxy). Neither that
+/// WebSocket leg nor the thread actor behind it (Amp's server-side agent
+/// loop) is simulated, so **no turn completes**: this verifies the
+/// credential path, not a turn (`specs/Remote-LLM-Proxy-Coverage.md` G6).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_real_amp_api_key_account_credential_reaches_ampcode_up_to_the_gateway() {
+    run_real_amp(AMP_KEY_ACCOUNT, "amp-key").await;
+}
+
+/// G6: the real Amp CLI on a held Amp OAuth login: every request on the
+/// simulated `ampcode.com` carries the proxy's current WorkOS access token,
+/// Amp never refreshes on the device (the placeholder `AMP_API_KEY`
+/// outranks its saved accounts), and no token WorkOS issued reaches the
+/// device, up to the thread gateway WebSocket. As above, **no turn
+/// completes**: the thread actor is not simulated.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_real_amp_held_oauth_login_credential_reaches_ampcode_up_to_the_gateway() {
+    run_real_amp(HELD_AMP, "amp-oauth").await;
 }

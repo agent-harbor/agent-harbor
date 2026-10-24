@@ -15,7 +15,13 @@
 //! - [`find_copies`] finds the files that hold the same refresh token (by its
 //!   SHA-256, never by comparing tokens in a message), among native files
 //!   ([`native_login_files`]) and AH-managed agent homes the caller names.
-//! - [`retire_file`] renames one copy (never deletes it); [`retire_account`]
+//!   In a file that holds several logins (OpenCode's `auth.json`, Amp's
+//!   `secrets.json`) the copy is the entries that hold the token.
+//! - [`retire_copy`] retires one copy, never deleting anything: a whole file
+//!   is renamed ([`retire_file`]); entries are retired by keeping the original
+//!   file under the retired name and atomically rewriting the file without
+//!   them ([`retire_entries`]), so the file's other logins stay.
+//!   [`retire_account`]
 //!   retires a registry entry: its key file renamed, `status = "retired"`,
 //!   the holder record of the device that now holds the login.
 //! - [`retired_key_files`] lists what `ah credentials remove` deletes for a
@@ -59,6 +65,48 @@ pub struct LoginCopy {
     pub path: PathBuf,
     /// Who owns it.
     pub owner: CopyOwner,
+    /// The top-level keys of a file holding several logins (OpenCode's
+    /// `auth.json`: `openai`, `xai`; Amp's `secrets.json`:
+    /// `apiKey@<server>`, `oauth-refresh-token@<server>`) that make up this
+    /// copy. Empty when the whole file is the login (a Codex or grok
+    /// `auth.json`).
+    pub entries: Vec<String>,
+}
+
+impl LoginCopy {
+    /// A copy that is the whole file.
+    pub fn whole_file(path: PathBuf, owner: CopyOwner) -> Self {
+        Self {
+            path,
+            owner,
+            entries: Vec::new(),
+        }
+    }
+}
+
+/// One copy per file of `copies`, in first-seen order: the entries of the
+/// copies of one file are united (the two held logins of one OpenCode
+/// `auth.json` are retired in one rewrite, so the retired original holds
+/// both), and a whole-file copy covers any entries of the same file.
+pub fn merge_copies(copies: impl IntoIterator<Item = LoginCopy>) -> Vec<LoginCopy> {
+    let mut merged: Vec<LoginCopy> = Vec::new();
+    for copy in copies {
+        match merged.iter_mut().find(|known| known.path == copy.path) {
+            Some(known) => {
+                if known.entries.is_empty() || copy.entries.is_empty() {
+                    known.entries.clear();
+                } else {
+                    for entry in copy.entries {
+                        if !known.entries.contains(&entry) {
+                            known.entries.push(entry);
+                        }
+                    }
+                }
+            }
+            None => merged.push(copy),
+        }
+    }
+    merged
 }
 
 /// SHA-256 of the refresh token of `payload`, a stored `agent` login whose
@@ -78,7 +126,14 @@ pub fn refresh_token_sha256(agent: AgentSoftware, payload: &Value) -> Option<Str
 /// `auth.json` (`$XDG_DATA_HOME/opencode`, `~/.local/share/opencode`;
 /// [`crate::opencode_login::native_auth_files`]) is then another native copy
 /// of it, so it is listed for both agents too.
+///
+/// Amp keeps its logins in `secrets.json` (`$XDG_DATA_HOME/amp`,
+/// `~/.local/share/amp`; [`crate::amp_login::native_secret_files`]), one
+/// pair of entries per server.
 pub fn native_login_files(agent: AgentSoftware, home: Option<&Path>) -> Vec<PathBuf> {
+    if agent == AgentSoftware::Amp {
+        return crate::amp_login::native_secret_files(home);
+    }
     let (variable, dir) = match agent {
         AgentSoftware::Codex => ("CODEX_HOME", ".codex"),
         AgentSoftware::Grok => ("GROK_HOME", ".grok"),
@@ -96,7 +151,8 @@ pub fn native_login_files(agent: AgentSoftware, home: Option<&Path>) -> Vec<Path
 }
 
 /// The files among `candidates` that exist and hold the refresh token whose
-/// SHA-256 is `refresh_token_sha256`, each once (by canonical path).
+/// SHA-256 is `refresh_token_sha256`, each once (by canonical path), with
+/// the entries holding it when the file holds several logins.
 pub fn find_copies(
     agent: AgentSoftware,
     refresh_token_sha256: &str,
@@ -118,31 +174,36 @@ pub fn find_copies(
         let Ok(payload) = serde_json::from_slice::<Value>(&bytes) else {
             continue;
         };
-        if refresh_token_sha256s_of_any(agent, &payload)
-            .iter()
-            .any(|sha| sha == refresh_token_sha256)
-        {
+        if let Some(entries) = entries_holding(agent, &payload, refresh_token_sha256) {
             copies.push(LoginCopy {
                 path: path.clone(),
                 owner: *owner,
+                entries,
             });
         }
     }
     copies
 }
 
-/// The refresh-token hashes of a native or managed-home login file. A Codex
-/// `auth.json` is the stored shape itself; so is a Grok `auth.json`. An
-/// OpenCode `auth.json` holds a ChatGPT (`openai`) and a SuperGrok (`xai`)
-/// login at most ([`crate::opencode_login::rotating_refresh_tokens`]).
-fn refresh_token_sha256s_of_any(agent: AgentSoftware, payload: &Value) -> Vec<String> {
-    let mut hashes: Vec<String> = refresh_token_sha256(agent, payload).into_iter().collect();
-    hashes.extend(
-        crate::opencode_login::rotating_refresh_tokens(payload)
-            .into_iter()
-            .map(sha256_hex),
-    );
-    hashes
+/// Where a native or managed-home login file holds the refresh token whose
+/// SHA-256 is `sha`: `Some(vec![])` when the file is the stored shape itself
+/// (a Codex or grok `auth.json`), `Some(keys)` for the entries of a file
+/// holding several logins (OpenCode's `auth.json`, which holds a ChatGPT
+/// `openai` and a SuperGrok `xai` login at most,
+/// [`crate::opencode_login::rotating_entries`]; Amp's `secrets.json`,
+/// [`crate::amp_login::secret_entries_holding`]), `None` when it does not
+/// hold it.
+fn entries_holding(agent: AgentSoftware, payload: &Value, sha: &str) -> Option<Vec<String>> {
+    if refresh_token_sha256(agent, payload).as_deref() == Some(sha) {
+        return Some(Vec::new());
+    }
+    let mut entries: Vec<String> = crate::opencode_login::rotating_entries(payload)
+        .into_iter()
+        .filter(|(_, refresh)| sha256_hex(refresh) == sha)
+        .map(|(provider, _)| provider.to_string())
+        .collect();
+    entries.extend(crate::amp_login::secret_entries_holding(payload, sha));
+    (!entries.is_empty()).then_some(entries)
 }
 
 /// The UTC timestamp retired names carry (`20261022T090000Z`).
@@ -150,11 +211,11 @@ fn stamp(now: DateTime<Utc>) -> String {
     now.format("%Y%m%dT%H%M%SZ").to_string()
 }
 
-/// Retire one copy: rename `path` to `<path>.<suffix><UTC timestamp>` with
-/// mode `0600` (`retired-` for a copy Agent Harbor owns,
-/// `retired-by-agent-harbor-` for a native one). Never deletes. A name that
-/// is taken gets a counter, so nothing is overwritten.
-pub fn retire_file(path: &Path, owner: CopyOwner) -> std::io::Result<PathBuf> {
+/// The name a retired copy of `path` gets: `<path>.<suffix><UTC timestamp>`
+/// (`retired-` for a copy Agent Harbor owns, `retired-by-agent-harbor-` for
+/// a native one), with a counter when that name is taken, so nothing is
+/// overwritten.
+fn retired_name(path: &Path, owner: CopyOwner) -> std::io::Result<PathBuf> {
     let suffix = match owner {
         CopyOwner::Native => RETIRED_BY_AH_SUFFIX,
         CopyOwner::AgentHarbor => RETIRED_SUFFIX,
@@ -171,11 +232,111 @@ pub fn retire_file(path: &Path, owner: CopyOwner) -> std::io::Result<PathBuf> {
         target = path.with_file_name(format!("{base}-{counter}"));
         counter += 1;
     }
-    std::fs::rename(path, &target)?;
+    Ok(target)
+}
+
+/// Restrict `path` to its owner (mode `0600`).
+fn make_private(path: &Path) -> std::io::Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
-        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o600))?;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
+}
+
+/// Retire one copy: rename `path` to its retired name ([`retired_name`])
+/// with mode `0600`. Never deletes.
+pub fn retire_file(path: &Path, owner: CopyOwner) -> std::io::Result<PathBuf> {
+    let target = retired_name(path, owner)?;
+    std::fs::rename(path, &target)?;
+    make_private(&target)?;
+    Ok(target)
+}
+
+/// Retire `copy`: the whole file ([`retire_file`]) or its entries
+/// ([`retire_entries`]). Returns where the retired original now is.
+pub fn retire_copy(copy: &LoginCopy) -> std::io::Result<PathBuf> {
+    if copy.entries.is_empty() {
+        retire_file(&copy.path, copy.owner)
+    } else {
+        retire_entries(&copy.path, &copy.entries, copy.owner)
+    }
+}
+
+/// Retire the top-level `entries` of the JSON-object file `path` (a file
+/// holding several logins), keeping its other entries in place. The
+/// original file is kept, unchanged, under its retired name
+/// ([`retired_name`], mode `0600`; a hard link to it, else a copy); `path`
+/// is then atomically replaced (a private temporary file in the same
+/// directory, renamed over it) by the object without `entries`, with mode
+/// `0600`. When no other entry would remain, the file is renamed whole
+/// ([`retire_file`]). Never deletes. Fails with `path` unchanged when the
+/// file is not a JSON object or changes while being retired (the retired
+/// original then stays beside it).
+pub fn retire_entries(
+    path: &Path,
+    entries: &[String],
+    owner: CopyOwner,
+) -> std::io::Result<PathBuf> {
+    let original = std::fs::read(path)?;
+    // The parse error is dropped on purpose: it can quote the file.
+    let mut object = match serde_json::from_slice::<Value>(&original) {
+        Ok(Value::Object(object)) => object,
+        _ => {
+            return Err(std::io::Error::other(
+                "the login file to retire entries from is not a JSON object",
+            ));
+        }
+    };
+    for entry in entries {
+        object.remove(entry);
+    }
+    if object.is_empty() {
+        return retire_file(path, owner);
+    }
+    let rewritten = serde_json::to_vec_pretty(&Value::Object(object))
+        .map_err(|_| std::io::Error::other("serialize the remaining logins"))?;
+
+    let target = retired_name(path, owner)?;
+    if std::fs::hard_link(path, &target).is_err() {
+        std::fs::copy(path, &target)?;
+    }
+    make_private(&target)?;
+
+    let temp = path.with_file_name(format!(
+        ".{}.{}.{:016x}.tmp",
+        path.file_name().unwrap_or_default().to_string_lossy(),
+        std::process::id(),
+        rand::random::<u64>()
+    ));
+    let written = (|| -> std::io::Result<()> {
+        use std::io::Write as _;
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&temp)?;
+        file.write_all(&rewritten)?;
+        file.sync_all()?;
+        // The agent may have rewritten its file since it was read; its new
+        // logins must not be lost to this rewrite.
+        if std::fs::read(path)? != original {
+            return Err(std::io::Error::other(
+                "the login file changed while its entries were being retired; run the command \
+                 again",
+            ));
+        }
+        std::fs::rename(&temp, path)
+    })();
+    if let Err(error) = written {
+        let _ = std::fs::remove_file(&temp);
+        return Err(error);
     }
     Ok(target)
 }
@@ -389,10 +550,7 @@ mod tests {
         let copies = find_copies(AgentSoftware::Codex, &sha256_hex("fake-rt-1"), &candidates);
         assert_eq!(
             copies,
-            vec![LoginCopy {
-                path: same.clone(),
-                owner: CopyOwner::Native
-            }]
+            vec![LoginCopy::whole_file(same.clone(), CopyOwner::Native)]
         );
         let moved = retire_file(&same, CopyOwner::Native).unwrap();
         assert!(!same.exists());
@@ -402,6 +560,130 @@ mod tests {
         assert_ne!(
             moved, moved_again,
             "an existing retired name is never overwritten"
+        );
+    }
+
+    /// The review of G5: custody of OpenCode's ChatGPT and SuperGrok logins
+    /// retires their entries only; OpenCode's other logins stay in
+    /// `auth.json` (mode `0600`), and the original file is kept whole under
+    /// the retired name.
+    #[test]
+    fn entries_of_a_multi_login_file_are_retired_keeping_the_other_logins() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("auth.json");
+        let original = serde_json::to_vec_pretty(&json!({
+            "openai": { "type": "oauth", "refresh": "fake-chatgpt-rt", "access": "a", "expires": 1 },
+            "xai": { "type": "oauth", "refresh": "fake-xai-rt", "access": "a", "expires": 1 },
+            "openrouter": { "type": "api", "key": "fake-openrouter" },
+            "opencode": { "type": "api", "key": "fake-zen" },
+        }))
+        .unwrap();
+        std::fs::write(&file, &original).unwrap();
+        let candidates = vec![(file.clone(), CopyOwner::Native)];
+
+        // Each held login is found as its own entry of the file.
+        let chatgpt = find_copies(
+            AgentSoftware::Codex,
+            &sha256_hex("fake-chatgpt-rt"),
+            &candidates,
+        );
+        let xai = find_copies(AgentSoftware::Grok, &sha256_hex("fake-xai-rt"), &candidates);
+        assert_eq!(chatgpt[0].entries, vec!["openai".to_string()]);
+        assert_eq!(xai[0].entries, vec!["xai".to_string()]);
+        // One file, one rewrite.
+        let merged = merge_copies(chatgpt.into_iter().chain(xai));
+        assert_eq!(merged.len(), 1);
+        assert_eq!(
+            merged[0].entries,
+            vec!["openai".to_string(), "xai".to_string()]
+        );
+
+        let retired = retire_copy(&merged[0]).unwrap();
+        assert!(
+            retired.to_string_lossy().contains(".retired-by-agent-harbor-"),
+            "{}",
+            retired.display()
+        );
+        assert_eq!(
+            std::fs::read(&retired).unwrap(),
+            original,
+            "the original is kept"
+        );
+        let kept: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        let mut keys: Vec<&String> = kept.as_object().unwrap().keys().collect();
+        keys.sort();
+        assert_eq!(keys, ["opencode", "openrouter"]);
+        assert_eq!(kept["opencode"]["key"], "fake-zen");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            for path in [&file, &retired] {
+                let mode = std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+                assert_eq!(mode, 0o600, "{}", path.display());
+            }
+        }
+        // No temporary file is left behind.
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
+
+        // A file left with no other entry is renamed whole.
+        let only = dir.path().join("only.json");
+        std::fs::write(
+            &only,
+            json!({ "xai": { "type": "oauth", "refresh": "r" } }).to_string(),
+        )
+        .unwrap();
+        let moved = retire_entries(&only, &["xai".to_string()], CopyOwner::AgentHarbor).unwrap();
+        assert!(!only.exists());
+        assert!(moved.to_string_lossy().contains(".retired-"));
+        // A file that is not a JSON object is left alone.
+        let broken = dir.path().join("broken.json");
+        std::fs::write(&broken, b"fake-secret not json").unwrap();
+        assert!(retire_entries(&broken, &["xai".to_string()], CopyOwner::Native).is_err());
+        assert_eq!(std::fs::read(&broken).unwrap(), b"fake-secret not json");
+    }
+
+    /// G6: Amp's `secrets.json` holds one pair of entries per server; the
+    /// held login's pair is found by its refresh token and retired alone.
+    #[test]
+    fn the_held_amp_login_is_retired_from_secrets_json_by_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("secrets.json");
+        std::fs::write(
+            &file,
+            json!({
+                "apiKey@https://ampcode.com/": "fake-access",
+                "oauth-refresh-token@https://ampcode.com/": "fake-amp-rt",
+                "apiKey@https://amp.example.test/": "sgamp_user_fakekey0001",
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let copies = find_copies(
+            AgentSoftware::Amp,
+            &sha256_hex("fake-amp-rt"),
+            &[(file.clone(), CopyOwner::Native)],
+        );
+        assert_eq!(copies.len(), 1);
+        let mut entries = copies[0].entries.clone();
+        entries.sort();
+        assert_eq!(
+            entries,
+            vec![
+                "apiKey@https://ampcode.com/".to_string(),
+                "oauth-refresh-token@https://ampcode.com/".to_string()
+            ]
+        );
+        retire_copy(&copies[0]).unwrap();
+        let kept: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        assert_eq!(
+            kept,
+            json!({ "apiKey@https://amp.example.test/": "sgamp_user_fakekey0001" })
+        );
+        assert_eq!(
+            native_login_files(AgentSoftware::Amp, Some(Path::new("/home/fake")))
+                .last()
+                .map(|path| path.ends_with(".local/share/amp/secrets.json")),
+            Some(true)
         );
     }
 }

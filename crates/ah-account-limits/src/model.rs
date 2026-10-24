@@ -367,6 +367,8 @@ stored_enum! {
         Cursor => "cursor",
         /// OpenRouter.
         OpenRouter => "openrouter",
+        /// Amp's own API (`ampcode.com`): the Amp account's key or login.
+        Amp => "amp",
     }
 }
 

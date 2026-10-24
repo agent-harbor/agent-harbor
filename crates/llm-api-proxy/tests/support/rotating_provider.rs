@@ -31,6 +31,17 @@
 //!   header carries a static key the test accepted
 //!   ([`RotatingProviderSim::add_gateway_key`]) is served like a model
 //!   request; the header and key are recorded.
+//! - **Amp style** (`specs/Remote-LLM-Proxy-Coverage.md` G6): `GET
+//!   /api/auth/oauth-config` answers the simulated WorkOS client
+//!   ([`AMP_CLIENT_ID`]) and API URL, as `ampcode.com` does; `POST
+//!   /user_management/authenticate` takes WorkOS's form-encoded refresh
+//!   grant, as `authapi.ampcode.com` does, and answers WorkOS's shape (a
+//!   `user`, a JWT access token and a new refresh token, no `expires_in`). A
+//!   retired refresh token answers `400 {"error": "invalid_grant"}`. Every
+//!   other `/api/...` request is Amp's HTTP API: it is served for a current
+//!   Amp access token or an accepted static API key
+//!   ([`RotatingProviderSim::add_amp_key`]), with the answers the real
+//!   `amp -x` needs to start a thread ([`amp_api_answer`]).
 //! - **Inference**: every other path is a model request (`/backend-api/...`
 //!   is Codex's ChatGPT backend, anything else Grok's API). It answers `200`
 //!   only for an access token the simulator issued, whose family is not
@@ -72,6 +83,12 @@ pub const CODEX_CLIENT_ID: &str = "app_EMoamEEZ73f0CkXaXp7hrann";
 pub const GROK_CLIENT_ID: &str = "b1a00492-073a-47ea-816f-4c329264a828";
 /// The ChatGPT account id of the simulated Codex logins.
 pub const CHATGPT_ACCOUNT_ID: &str = "fake-chatgpt-account-id";
+/// The WorkOS client id of the simulated Amp logins (a fake value; the
+/// simulated `oauth-config` answers it).
+pub const AMP_CLIENT_ID: &str = "client_sim_amp_test";
+/// The WorkOS API URL the simulated `oauth-config` answers by default:
+/// production's origin, which a proxy `--route` sends here.
+pub const AMP_API_URL: &str = "https://authapi.ampcode.com";
 
 /// Which login shape a family or request belongs to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -80,6 +97,8 @@ pub enum Style {
     Grok,
     /// agy's Google login (non-rotating refresh tokens).
     Google,
+    /// Amp's OAuth login (WorkOS; rotating).
+    Amp,
 }
 
 /// The e-mail of the simulated Google account: an address at the reserved
@@ -207,7 +226,34 @@ impl IssuedLogin {
                 "refresh_token": self.refresh_token,
                 "expires_in": self.expires_in,
             }),
+            // WorkOS User Management's `authenticate` answer.
+            Style::Amp => serde_json::json!({
+                "user": { "id": "user_sim_amp", "object": "user" },
+                "access_token": self.access_token,
+                "refresh_token": self.refresh_token,
+            }),
         }
+    }
+
+    /// The stored payload of an `amp` account holding this login
+    /// (`ah_credentials::amp_login`), with the simulated client.
+    pub fn amp_stored_login(&self) -> serde_json::Value {
+        serde_json::json!({
+            "auth_mode": "workos",
+            "server_url": "https://ampcode.com/",
+            "access_token": self.access_token,
+            "refresh_token": self.refresh_token,
+            "client_id": AMP_CLIENT_ID,
+            "api_url": AMP_API_URL,
+        })
+    }
+
+    /// Amp's `secrets.json` holding this login for `https://ampcode.com/`.
+    pub fn amp_secrets_json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "apiKey@https://ampcode.com/": self.access_token,
+            "oauth-refresh-token@https://ampcode.com/": self.refresh_token,
+        })
     }
 }
 
@@ -246,6 +292,11 @@ struct State {
     gateway_keys: HashSet<String>,
     /// Every gateway request received so far.
     gateway_requests: Vec<GatewayRecord>,
+    /// The static Amp API keys Amp's API accepts.
+    amp_keys: HashSet<String>,
+    /// The `apiURL` the simulated `oauth-config` answers (default
+    /// [`AMP_API_URL`]).
+    amp_api_url: Option<String>,
 }
 
 /// One request to the simulated OpenCode gateway (`opencode.ai/zen/...`).
@@ -294,6 +345,20 @@ impl State {
         entry.generation += 1;
         let generation = entry.generation;
         let (access_token, id_token, refresh_token) = match entry.style {
+            Style::Amp => {
+                let header = b64(&serde_json::json!({ "alg": "none" }));
+                (
+                    format!(
+                        "{header}.{}.sim-signature",
+                        b64(&serde_json::json!({
+                            "exp": exp,
+                            "jti": format!("amp-at-{family}-{generation}-{serial}"),
+                        }))
+                    ),
+                    String::new(),
+                    format!("amp-rt-{family}-{generation}-{serial}"),
+                )
+            }
             Style::Codex => {
                 let header = b64(&serde_json::json!({ "alg": "none" }));
                 let access = format!(
@@ -381,7 +446,7 @@ impl State {
                     }}),
                     "reuse",
                 ),
-                Style::Grok | Style::Google => (400, invalid_grant(), "reuse"),
+                Style::Grok | Style::Google | Style::Amp => (400, invalid_grant(), "reuse"),
             };
         }
         entry.retired.insert(presented.to_string());
@@ -563,6 +628,25 @@ impl RotatingProviderSim {
         State::lock(&self.state).answers_released = true;
     }
 
+    /// The `--route` arguments sending Amp's API and WorkOS token host here.
+    pub fn amp_route_args(&self) -> Vec<String> {
+        ["ampcode.com", "authapi.ampcode.com"]
+            .iter()
+            .map(|host| format!("{host}=https://localhost:{}", self.addr.port()))
+            .collect()
+    }
+
+    /// Accept `key` on Amp's API: a static API key (`sgamp_…`).
+    pub fn add_amp_key(&self, key: &str) {
+        State::lock(&self.state).amp_keys.insert(key.to_string());
+    }
+
+    /// Make the simulated `oauth-config` answer `api_url` (this simulator's
+    /// own origin, for an import that must not reach the real host).
+    pub fn set_amp_api_url(&self, api_url: &str) {
+        State::lock(&self.state).amp_api_url = Some(api_url.trim_end_matches('/').to_string());
+    }
+
     /// The `--route` arguments sending OpenCode's gateway here.
     pub fn gateway_route_args(&self) -> Vec<String> {
         vec![format!(
@@ -713,6 +797,34 @@ impl RotatingProviderSim {
                     }
                 }
             }
+            ("GET", "/api/auth/oauth-config") => {
+                let api_url = State::lock(state)
+                    .amp_api_url
+                    .clone()
+                    .unwrap_or_else(|| AMP_API_URL.to_string());
+                (
+                    200,
+                    serde_json::json!({
+                        "clientID": AMP_CLIENT_ID,
+                        "apiURL": api_url,
+                        "defaultLoginMethod": "oauth",
+                    }),
+                )
+            }
+            ("POST", "/user_management/authenticate") => {
+                let form: HashMap<String, String> = url_form(&body);
+                if form.get("client_id").map(String::as_str) != Some(AMP_CLIENT_ID)
+                    || form.get("grant_type").map(String::as_str) != Some("refresh_token")
+                {
+                    (400, serde_json::json!({ "error": "invalid_request" }))
+                } else {
+                    let presented = form.get("refresh_token").cloned().unwrap_or_default();
+                    match Self::grant(state, Style::Amp, &presented).await {
+                        Some(answer) => answer,
+                        None => return,
+                    }
+                }
+            }
             ("POST", "/oauth2/token") => {
                 let form: HashMap<String, String> = url_form(&body);
                 if form.get("client_id").map(String::as_str) != Some(GROK_CLIENT_ID)
@@ -850,7 +962,9 @@ impl RotatingProviderSim {
         if path.starts_with("/zen/") {
             return Self::gateway(state, request, path);
         }
-        let style = if path.starts_with("/backend-api/") {
+        let style = if path.starts_with("/api/") {
+            Style::Amp
+        } else if path.starts_with("/backend-api/") {
             Style::Codex
         } else if path.starts_with("/v1internal:") || path.starts_with("/oauth2/") {
             Style::Google
@@ -867,7 +981,8 @@ impl RotatingProviderSim {
         let mut state = State::lock(state);
         let now = chrono::Utc::now().timestamp();
         let mut generation = None;
-        let mut valid = false;
+        // An Amp API key is static: valid while the test accepts it.
+        let mut valid = style == Style::Amp && state.amp_keys.contains(&token);
         for family in state.families.iter().filter(|family| family.style == style) {
             if let Some((issued_generation, exp)) = family.access.get(&token) {
                 generation = Some((*issued_generation, family.generation));
@@ -881,7 +996,8 @@ impl RotatingProviderSim {
             && !upgrade
             && (path.ends_with("/responses")
                 || path.ends_with("/chat/completions")
-                || path.starts_with("/v1internal:"));
+                || path.starts_with("/v1internal:")
+                || path.starts_with("/api/"));
         let forced = model_request
             .then(|| {
                 state.force_401.get_mut(&style).filter(|count| **count > 0).map(|count| {
@@ -906,6 +1022,15 @@ impl RotatingProviderSim {
             path: path.to_string(),
         });
         match status {
+            200 if style == Style::Amp => {
+                state.serial += 1;
+                let query = request.target().split_once('?').map(|(_, query)| query.to_string());
+                (
+                    200,
+                    "application/json",
+                    amp_api_answer(&method, path, query.as_deref(), state.serial).to_string(),
+                )
+            }
             200 if method == "POST" && path.ends_with("/responses") => {
                 state.serial += 1;
                 (200, "text/event-stream", responses_sse(state.serial))
@@ -965,6 +1090,55 @@ impl RotatingProviderSim {
                 serde_json::json!({ "error": { "code": "token_expired" } }).to_string(),
             ),
         }
+    }
+}
+
+/// The `rivetEndpoint` the simulated Amp API answers: a reserved (RFC 2606)
+/// host. Amp 0.0.1792022479 reads the field but, observed against a local
+/// fake server, dials the thread gateway on its own server's origin
+/// instead (`{AMP_URL}/actors/gateway/threadActor/websocket/?rvt-namespace=default&rvt-method=get&rvt-key=<threadId>&rvt-skip-ready-wait=true`,
+/// the answer's `wsToken` in the `rivet_conn_params.` subprotocol), so this
+/// host is never contacted (`specs/3rd-Party-Agents/Amp.md` § Credentials).
+pub const AMP_SIM_GATEWAY: &str = "https://rivet-gateway.example.test";
+
+/// The answer of Amp's HTTP API to an authenticated request: for the calls
+/// `amp -x` makes before its thread's gateway WebSocket, the shape the CLI
+/// reads (`specs/3rd-Party-Agents/Amp-Recording-Notes.md`); anything else a
+/// small JSON object. The thread actor's gateway is never answered: the
+/// test only needs Amp's credential-bearing HTTP requests.
+pub fn amp_api_answer(
+    method: &str,
+    path: &str,
+    query: Option<&str>,
+    serial: usize,
+) -> serde_json::Value {
+    let call = query.unwrap_or("").split('&').next().unwrap_or("");
+    match (method, path, call) {
+        (_, "/api/internal", "getUserInfo") => serde_json::json!({
+            "ok": true,
+            "result": {
+                "id": "user_sim_amp",
+                "email": concat!("amp-test-user", "@", "example.com"),
+                "username": "amp-test-user",
+                "features": [],
+            },
+        }),
+        (_, "/api/internal", _) => serde_json::json!({ "ok": true, "result": [] }),
+        ("POST", "/api/thread-actors", _) => serde_json::json!({
+            "threadId": format!("T-sim-{serial}"),
+            "wsToken": format!("sim-ws-token-{serial}"),
+            "ownerUserId": "user_sim_amp",
+            "threadVersion": 1,
+            "rivetEndpoint": AMP_SIM_GATEWAY,
+            "poolName": "sim-pool",
+        }),
+        (_, "/api/user-actor-credentials", _) => serde_json::json!({
+            "userId": "user_sim_amp",
+            "wsToken": format!("sim-ws-token-{serial}"),
+            "poolName": "sim-pool",
+            "rivetEndpoint": AMP_SIM_GATEWAY,
+        }),
+        _ => serde_json::json!({ "ok": true, "source": "rotating-provider" }),
     }
 }
 
