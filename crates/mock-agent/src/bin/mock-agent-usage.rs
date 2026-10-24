@@ -38,8 +38,10 @@
 //!
 //! * `"screen"`: `"usage"` (the default), `"login"` (a sign-in screen at
 //!   start), `"login_after_command"` (a sign-in screen in place of the usage
-//!   screen), `"unknown"` (a usage screen of a layout no parser knows) or
-//!   `"hang"` (nothing after the command, forever);
+//!   screen), `"unknown"` (a usage screen of a layout no parser knows),
+//!   `"hang"` (nothing after the command, forever) or `"usage_as_prompt"`
+//!   (`claude -p /usage` only: a version that no longer knows the command
+//!   and sends `/usage` to the model as a prompt);
 //! * `"prompt_at_startup"`: send one inference request at start, as an agent
 //!   version that warms a cache or names a session might;
 //! * `"refresh_at_startup"`: try to refresh its token at start;
@@ -373,8 +375,42 @@ fn claude_windows(body: &Value) -> Vec<(&'static str, f64, Option<DateTime<Utc>>
     .collect()
 }
 
-async fn claude_print(agent: &Agent, script: &Script, _args: &[String]) -> Result<()> {
+async fn claude_print(agent: &Agent, script: &Script, args: &[String]) -> Result<()> {
     match script.screen() {
+        // A Claude Code version that no longer knows `/usage`: `-p` sends its
+        // argument to the model as a prompt, and prints the API error the
+        // way Claude Code prints one.
+        "usage_as_prompt" => {
+            let prompt = args
+                .iter()
+                .skip_while(|arg| arg.as_str() != "-p")
+                .nth(1)
+                .cloned()
+                .unwrap_or_default();
+            let body = json!({"model": "claude-fixture", "max_tokens": 32000,
+                "messages": [{"role": "user", "content": prompt}]});
+            match agent
+                .request(
+                    reqwest::Method::POST,
+                    "https://api.anthropic.com/v1/messages?beta=true",
+                )
+                .json(&body)
+                .send()
+                .await
+            {
+                Ok(response) if response.status().is_success() => {
+                    println!("Usage is shown in the /usage command of the interactive mode.");
+                    return Ok(());
+                }
+                Ok(response) => {
+                    let status = response.status().as_u16();
+                    let text = response.text().await.unwrap_or_default();
+                    println!("API Error: {status} {text}");
+                }
+                Err(error) => println!("API Error: {error}"),
+            }
+            std::process::exit(1);
+        }
         "login" | "login_after_command" => {
             println!("Not logged in · Please run /login");
             std::process::exit(1);

@@ -1055,6 +1055,48 @@ impl Daemon {
     }
 }
 
+/// A Claude Code version that no longer knows `/usage` would send it to the
+/// model as a prompt under `claude -p /usage` (AL19 review): collection mode
+/// refuses that inference request, the provider counts no inference call,
+/// the refusal is recorded, and the run is drift rather than a reading.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_claude_print_usage_sent_as_a_prompt_reaches_no_model() {
+    let world = World::new().await;
+    let collector = world.collector();
+    let ctx = CollectContext {
+        device_id: DEVICE.into(),
+        now_ms: now_ms(),
+    };
+    let claude = world.reference(AgentSoftware::Claude, "work-a").await;
+    world.script_agent(
+        "claude",
+        AgentScript {
+            screen: Some("usage_as_prompt"),
+            ..AgentScript::default()
+        },
+    );
+    let result = collector.collect(&claude, &ctx).await;
+    assert!(
+        matches!(result, Err(CollectError::Drift { .. })),
+        "an API error is not a reading: {result:?}"
+    );
+    assert_eq!(
+        world.provider.inference_calls(),
+        0,
+        "the prompt reached no model"
+    );
+    assert_eq!(
+        collector.take_refused_requests(&claude),
+        Some(vec![RefusedRequest {
+            host: "api.anthropic.com".into(),
+            path: "/v1/messages".into(),
+            count: 1,
+        }])
+    );
+    assert_eq!(world.provider.usage_calls("anthropic"), 0);
+    assert_eq!(world.scratch_left(), 0);
+}
+
 /// Whether process `pid` still runs (a zombie counts as gone).
 fn process_runs(pid: i32) -> bool {
     match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
