@@ -504,6 +504,109 @@ fn e2e_ah_desktop_records_by_id_via_guiassert() {
     env.ok("record-stop a", &["record-stop", "--session", &id]);
 }
 
+/// The recordings GuiAssert lists for `session`, as `(id, state)` pairs,
+/// read by GuiAssert itself.
+fn recordings_of(env: &mut Env, session: &str) -> Vec<(String, String)> {
+    let (code, listed) = env.guiassert(
+        &format!("recordings of {session}"),
+        &["--session", session, "recordings"],
+    );
+    assert_eq!(code, Some(0), "{listed}");
+    listed["data"]["recordings"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|r| {
+            (
+                r["id"].as_str().unwrap_or_default().to_string(),
+                r["state"].as_str().unwrap_or_default().to_string(),
+            )
+        })
+        .collect()
+}
+
+/// A session's recordings are its own: with one recording in progress in
+/// each of two sessions, `record-stop --session A` (no id) stops A's only,
+/// and naming B's recording while targeting A is refused and stops nothing.
+#[test]
+fn e2e_ah_desktop_record_stop_is_scoped_to_its_session_via_guiassert() {
+    let test = "e2e_ah_desktop_record_stop_is_scoped_to_its_session_via_guiassert";
+    let Some(mut env) = Env::new(test) else {
+        return;
+    };
+    let a = new_session(&mut env, &["--name", "take-a", "--idle-timeout", "0"]);
+    let b = new_session(&mut env, &["--name", "take-b", "--idle-timeout", "0"]);
+    let (sa, sb) = (
+        a["id"].as_str().expect("id").to_string(),
+        b["id"].as_str().expect("id").to_string(),
+    );
+    let start = |env: &mut Env, session: &str, file: &str| -> String {
+        let out = env.root().join(file).display().to_string();
+        let started = json(&env.ok(
+            &format!("record-start in {session}"),
+            &["record-start", "--session", session, "-o", &out, "--json"],
+        ));
+        assert_eq!(started["sessionId"], session, "{started}");
+        started["recordingId"].as_str().expect("recording id").to_string()
+    };
+    let ra = start(&mut env, &sa, "scoped-a.mp4");
+    let rb = start(&mut env, &sb, "scoped-b.mp4");
+    let state = |listed: &[(String, String)], rid: &str| {
+        listed.iter().find(|(id, _)| id == rid).map(|(_, s)| s.clone())
+    };
+    let all = |env: &mut Env| {
+        let mut both = recordings_of(env, &sa);
+        both.extend(recordings_of(env, &sb));
+        both
+    };
+    let listed = all(&mut env);
+    assert_eq!(state(&listed, &ra).as_deref(), Some("recording"));
+    assert_eq!(state(&listed, &rb).as_deref(), Some("recording"));
+
+    // Cross-session: B's recording named while targeting A (by friendly
+    // name) is refused, and B's recording keeps running.
+    let cmd = env.ah(&["record-stop", &rb, "--session", "take-a"]);
+    let foreign = env.run("record-stop of B's recording in A", cmd);
+    assert!(
+        !foreign.status.success(),
+        "another session's recording is not this session's to stop"
+    );
+    let listed = all(&mut env);
+    assert_eq!(
+        state(&listed, &rb).as_deref(),
+        Some("recording"),
+        "B is untouched: {listed:?}"
+    );
+    assert_eq!(state(&listed, &ra).as_deref(), Some("recording"));
+
+    // No id: A's only recording, and only A's.
+    let manifest = json(&env.ok(
+        "record-stop in A",
+        &["record-stop", "--session", "take-a", "--json"],
+    ));
+    assert_eq!(manifest["sessionId"], sa.as_str(), "{manifest}");
+    assert_eq!(
+        manifest["artifacts"][0]["path"],
+        env.root().join("scoped-a.mp4").display().to_string()
+    );
+    let listed = all(&mut env);
+    assert_eq!(state(&listed, &ra).as_deref(), Some("stopped"));
+    assert_eq!(
+        state(&listed, &rb).as_deref(),
+        Some("recording"),
+        "{listed:?}"
+    );
+
+    // And B's own stop, by session, takes B's.
+    let manifest = json(&env.ok(
+        "record-stop in B",
+        &["record-stop", "--session", "take-b", "--json"],
+    ));
+    assert_eq!(manifest["sessionId"], sb.as_str(), "{manifest}");
+    let listed = all(&mut env);
+    assert_eq!(state(&listed, &rb).as_deref(), Some("stopped"));
+}
+
 // ---------------------------------------------------------------------------
 // capture-pass
 // ---------------------------------------------------------------------------
