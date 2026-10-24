@@ -111,6 +111,13 @@ impl Env {
     /// `ah desktop ARGS` on the GuiAssert substrate, with a private session
     /// registry, metadata and GuiAssert state directory.
     fn ah(&self, args: &[&str]) -> Command {
+        let mut cmd = self.ah_top();
+        cmd.arg("desktop").args(args);
+        cmd
+    }
+
+    /// `ah` (any top-level command) with the environment of [`Env::ah`].
+    fn ah_top(&self) -> Command {
         let mut cmd = Command::new(&self.ah);
         let root = self.root();
         cmd.env("AH_AUTOMATION_SESSIONS_DIR", root.join("runtime"))
@@ -125,9 +132,7 @@ impl Env {
             .env_remove("AH_GUIASSERT_TRANSPORT")
             .env_remove("AH_GUIASSERT_SOCKET")
             .env_remove("AH_DESKTOP_SESSION")
-            .current_dir(root)
-            .arg("desktop")
-            .args(args);
+            .current_dir(root);
         cmd
     }
 
@@ -1006,4 +1011,145 @@ fn e2e_ah_desktop_human_cadence_via_guiassert() {
         "{argv:?}"
     );
     assert_eq!(flag("--duration-ms").as_deref(), Some("200"), "{argv:?}");
+}
+
+// ---------------------------------------------------------------------------
+// Refusals instead of native fallbacks
+// ---------------------------------------------------------------------------
+
+/// The ids of GuiAssert's sessions, read by GuiAssert.
+fn guiassert_session_ids(env: &mut Env) -> Vec<String> {
+    let (code, listed) = env.guiassert("session-list", &["session-list"]);
+    assert_eq!(code, Some(0), "{listed}");
+    listed["data"]["sessions"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|s| s["id"].as_str().map(str::to_string))
+        .collect()
+}
+
+/// `--new` asks the native lifecycle for a fresh session; on the GuiAssert
+/// substrate it is refused with a clear error by every verb that has it, and
+/// nothing is started or typed. Positive control: the same verbs without
+/// `--new` run in the named session.
+#[test]
+fn e2e_ah_desktop_new_flag_is_refused_via_guiassert() {
+    let test = "e2e_ah_desktop_new_flag_is_refused_via_guiassert";
+    let Some(mut env) = Env::new(test) else {
+        return;
+    };
+    let record = new_session(&mut env, &["--idle-timeout", "0"]);
+    let id = record["id"].as_str().expect("id").to_string();
+    let sessions_before = guiassert_session_ids(&mut env);
+    let field_before = name_field_value(&mut env, &id);
+    let shot = env.root().join("new-shot.png").display().to_string();
+    let script = env.root().join("noop.js");
+    fs::write(&script, "return 1;").unwrap();
+    let script = script.display().to_string();
+    let refused_verbs: Vec<Vec<&str>> = vec![
+        vec!["type", "--new", "Fennick"],
+        vec!["tree", "--new", "--json"],
+        vec!["find", "--new", "--role", "text"],
+        vec!["focus", "--new", NAME_FIELD],
+        vec!["click", "--new", "10", "10"],
+        vec!["screenshot", "--new", "--output", &shot],
+        vec!["run-script", &script, "--new"],
+    ];
+    for args in &refused_verbs {
+        let mut cmd = env.ah(args);
+        cmd.env("AH_DESKTOP_SESSION", &id);
+        let out = env.run(&format!("{} --new", args[0]), cmd);
+        assert!(!out.status.success(), "{args:?} must be refused");
+        let stderr = text(&out.stderr);
+        assert!(
+            stderr.contains("--new is not supported on the GuiAssert desktop substrate"),
+            "{args:?}: {stderr}"
+        );
+    }
+    assert_eq!(
+        guiassert_session_ids(&mut env),
+        sessions_before,
+        "no session was started"
+    );
+    assert_eq!(
+        name_field_value(&mut env, &id),
+        field_before,
+        "nothing typed"
+    );
+    assert!(!Path::new(&shot).exists(), "nothing captured");
+    let list = json(&env.ok("session list", &["session", "list", "--json"]));
+    assert_eq!(list["sessions"].as_array().map(Vec::len), Some(1), "{list}");
+
+    // Positive control: without --new the verb runs in the named session.
+    env.ok("type without --new", &["type", "--session", &id, "Fennick"]);
+    assert_eq!(
+        name_field_value(&mut env, &id),
+        format!("{field_before}Fennick")
+    );
+}
+
+/// `ah agent start --with-desktop` needs an agent-owned (`--lifetime owner`)
+/// GuiAssert session, which is not routed yet: with the GuiAssert substrate
+/// selected it is refused before anything starts. With the substrate not
+/// selected (the native default) the same command still creates its native
+/// session (Agent Harbor's `mock` backend, as the native desktop-session
+/// tests run it), so the refusal is the GuiAssert selection's alone.
+#[test]
+fn e2e_ah_agent_start_with_desktop_refused_only_under_guiassert() {
+    let test = "e2e_ah_agent_start_with_desktop_refused_only_under_guiassert";
+    let Some(mut env) = Env::new(test) else {
+        return;
+    };
+    let args = [
+        "agent",
+        "start",
+        "--agent",
+        "acp",
+        "--non-interactive",
+        "--prompt",
+        "probe desktop session",
+        "--with-desktop",
+    ];
+    let probe = |env: &Env| {
+        let mut cmd = env.ah_top();
+        cmd.args(args)
+            .env("AH_AGENT_START_WITH_DESKTOP_PROBE", "1")
+            .env("AH_AGENT_START_WITH_DESKTOP_PROBE_HOLD_MS", "0");
+        cmd
+    };
+
+    let refused = env.run("agent start --with-desktop under guiassert", probe(&env));
+    assert!(!refused.status.success());
+    let stderr = text(&refused.stderr);
+    assert!(
+        stderr.contains("not routed through the GuiAssert desktop substrate"),
+        "{stderr}"
+    );
+    assert_eq!(
+        guiassert_session_ids(&mut env),
+        vec!["host".to_string()],
+        "no GuiAssert session was started"
+    );
+    let list = json(&env.ok("session list", &["session", "list", "--json"]));
+    assert_eq!(
+        list["sessions"].as_array().map(Vec::len),
+        Some(0),
+        "no Agent Harbor session was registered: {list}"
+    );
+
+    // The native default: the substrate is not selected, so the probe
+    // creates its (mock) native session and prints its id.
+    let mut native = probe(&env);
+    native
+        .env_remove("AH_DESKTOP_SUBSTRATE")
+        .env("AH_DESKTOP_SESSION_BACKEND", "mock");
+    let created = env.run("agent start --with-desktop, native default", native);
+    assert!(created.status.success(), "{}", text(&created.stderr));
+    let session = text(&created.stdout);
+    assert!(
+        session.trim().starts_with("d-"),
+        "the native session id: {session}"
+    );
+    assert_eq!(guiassert_session_ids(&mut env), vec!["host".to_string()]);
 }

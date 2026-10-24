@@ -161,7 +161,42 @@ pub fn prepare(args: &DesktopArgs) -> Result<()> {
              the native backends"
         );
     }
+    if requests_new_session(&args.subcommand) {
+        anyhow::bail!(
+            "--new is not supported on the GuiAssert desktop substrate: start the session with \
+             `ah desktop session new` and pass it with --session (or AH_DESKTOP_SESSION)"
+        );
+    }
     Ok(())
+}
+
+/// Whether a verb asks for a fresh session with `--new`. The native verbs
+/// create one through the native lifecycle host; on the GuiAssert substrate a
+/// session is started only by `session new` (spec § "Sessions"), so `--new`
+/// is refused up front rather than silently ignored.
+fn requests_new_session(command: &DesktopCommands) -> bool {
+    match command {
+        DesktopCommands::Tree(args) => args.new_session,
+        DesktopCommands::Find(args) => args.new_session,
+        DesktopCommands::Element(args) => args.new_session,
+        DesktopCommands::Text(args) => args.new_session,
+        DesktopCommands::Wait(args) => args.new_session,
+        DesktopCommands::Action(args) => args.new_session,
+        DesktopCommands::Focus(args) => args.new_session,
+        DesktopCommands::Type(args) => args.new_session,
+        DesktopCommands::Key(args) => args.new_session,
+        DesktopCommands::Click(args) => args.new_session,
+        DesktopCommands::Scroll(args) => args.new_session,
+        DesktopCommands::Drag(args) => args.new_session,
+        DesktopCommands::RunScript(args) => args.new_session,
+        DesktopCommands::Launch(args) => args.new_session,
+        DesktopCommands::ListApps(args) => args.new_session,
+        DesktopCommands::Screenshot(args) => args.new_session,
+        DesktopCommands::Ocr(args) => args.new_session,
+        DesktopCommands::SrNavigate(args) => args.new_session,
+        DesktopCommands::SrSpeakElement(args) => args.new_session,
+        _ => false,
+    }
 }
 
 /// Whether a command is a long-running or multi-step user of GuiAssert, which

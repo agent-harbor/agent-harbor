@@ -246,12 +246,7 @@ pub(crate) async fn run_script(
     use super::script_runner::{
         assemble_with_wrapper, detect_lang, execute_and_report, read_script, script_runtime,
     };
-    if args.new_session {
-        anyhow::bail!(
-            "run-script --new is not supported on the GuiAssert desktop substrate: start the \
-             session with `ah desktop session new` and pass it with --session"
-        );
-    }
+    // `--new` was refused up front (`substrate::prepare`).
     let bound = in_session(ga, args.session.as_deref());
     let user_code = read_script(args.script_path.as_deref())?;
     if user_code.trim().is_empty() {
