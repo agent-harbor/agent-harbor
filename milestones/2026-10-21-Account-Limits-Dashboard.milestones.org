@@ -3905,6 +3905,71 @@
       Chromium load, not variant logic, left for the browser campaign. The
       proxy's passive body recording keeps no collector state, so
       =last_variant= is a scheduled collector's only.
+    - *Review (2026-10-24).* The critical review found no defect that needed
+      a code change. Checked:
+      - *Behaviour preservation.* A differential harness built the parsers at
+        the pre-AL24 commit (=898538c286=) beside the new ones and ran both
+        on the same inputs: 737 distinct JSON bodies taken from every =json!= and
+        raw-string literal of the account-limits, proxy, cred-test-server,
+        REST, CLI and breakage-report sources and tests (AL8's proxy_body
+        fixtures and AL12/AL12b/AL14's collector fixtures among them), the
+        new =usage_bodies= fixtures, the spec's samples and the Codex, Gemini
+        CLI, opencode and Cline sources' usage samples, plus every
+        single-member mutation of each (member removed, set to =null=, to
+        each other JSON type, to edge numbers and date strings). Each input
+        went through the five endpoints at two clocks, the two plan readers,
+        =loadCodeAssist= and the four page services' JSON variants: 1.38
+        million comparisons, 0 differences (8,894 non-empty body readings,
+        4,404 page readings; drift compared as drift, a page drift by its
+        variant id). No recogniser is stricter than the old parser.
+      - *Mutations re-run by the review.* (c) and (f) above, applied alone:
+        =test_recognisers_read_no_values= and
+        =e2e_browser_collector_refuses_an_unknown_page_variant= (real
+        Chromium) fail, and pass once restored. The browser e2e really ran
+        (no SKIP line; 6 of 6 parallel and 54 of 54 serial).
+      - *Runtime.* A 403/404/405/410, a non-JSON answer or an unparsable
+        body still answers =unavailable= (DOM fallback, covered by the
+        =NoJson= legs of both browser e2e); only a lookup that answers JSON
+        without the member the plan takes answers =unknown_variant=, which
+        carries no page data.
+      - *Privacy.* =VariantError=, =CollectError::Drift= and the info logs
+        carry the surface, variant and class ids only (the variant-change
+        log adds the account id, as the scheduler's other logs do); the
+        store refuses a =last_variant= outside the registry's variant
+        grammar.
+      - *WebUI.* Rule 6 and the deliverable name REST and the CLI; no text of
+        the spec or this milestone says the dashboard shows the variant. The
+        card stays unchanged and rule 6 now says so; the column's
+        description says a =signed_out= or =unsupported= answer leaves the
+        value (deviation 4).
+      - *Registry.* Additions only, snapshot lines appended, consistent with
+        Breakage-Ingestion-API.md § Registry. That spec's AL handoff note
+        ("=CollectError::Drift { surface }= carries no detail today") is now
+        stale: the variant and class are there, =changed_fields= is still
+        AL22's; left to its owner.
+      - *Migration.* =20261024000400= sorts after every migration on
+        origin/agents (=5ee384bded=, merged without conflict, no new
+        migration there); manifest and hash updated in the same commit.
+      - *Automation host.* The host exit under parallel Chromium load was
+        appended to the existing
+        issues/2026-10-22-the-m23-real-browser-forwarding-tests-fail-when-the-electron-automation-host-exits-under-load.org.
+      - *Review test runs* (after the merge of origin/agents, fresh build,
+        =AH_TEST_RESOURCE_GUARD=1 cargo nextest run= in =scripts/nix-env.sh=):
+        ah-account-limits, ah-breakage-report, ah-cred-test-server and
+        ah-rest-api-contract 492 of 492; ah-account-limits =test-support= 98
+        of 98; ah-breakage-report =test-registry= 50 of 50; ah-rest-server
+        =account_limits_api= + =account_limits_scheduler= 36 of 36, lib
+        =account_limits= 14 of 14; llm-api-proxy =account_limits_recording=
+        8 of 8, lib =account_limits= 13 of 13; ah-cli =credentials_status=,
+        =account_limits_agent_screen=, =account_limits_browser=,
+        =account_limits_scheduler_spawn=, =browser_instance= 54 of 54, lib
+        selection 110 of 110; ah-local-db lib 474 of 478 and
+        =migration_policy= 3 of 4, the failures being the PostgreSQL tests
+        without =DATABASE_URL=; rest-client vitest 196 of 196 and typecheck.
+        Clippy =-D warnings= clean on the implementer's selection. The
+        PostgreSQL legs (=account_limits_store=, the PostgreSQL migration
+        test) were not re-run: /home had 50-53 GB free, below the 60 GB the
+        run rule requires; they stand on the implementer's run.
 
 *** Deliverables
     - [-] Browser runtime and adapters: a declared variant list per service, with recognisers over the collector's logical elements and the in-page JSON's members; an unrecognised page returns an unknown-variant error that the browser collector maps to =Drift= (=unknown_variant=) with no window. The DOM fallback is a variant of its own, never a guess after the JSON variant failed to match. (Runtime and daemon parsers done; the Electron adapters not changed, see Status.)

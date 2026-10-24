@@ -587,7 +587,9 @@ never synchronized. Columns:
 - `last_error_code` (a typed code, never a provider response body)
 - `last_variant` (AL24, see [Collector health](#collector-health)): the
   variant id the last parsed answer matched, or `unknown`; `NULL` until a
-  run parsed an answer
+  run parsed an answer. Set by a success and by a drift; an answer that ends
+  in `signed_out` or `unsupported` (an agent's sign-in or no-usage screen)
+  carries no variant and leaves it as it was
 - planned, see [Collector health](#collector-health):
   `last_exercise_outcome` (`agree`, `disagree`) and
   `last_exercise_at_ms` (AL23); `refused_requests`, the agent-screen
@@ -1659,8 +1661,9 @@ The rules:
 6. **Visible.** The collector state gains `last_variant` (the id, or
    `unknown`). REST lists it in `collectors[]`, and
    `ah credentials status <account>` prints it beside the collector's
-   outcome. A change of variant for an account is logged at info level,
-   with the two ids only.
+   outcome. The WebUI dashboard card does not show it: it is a collector
+   diagnostic, read through REST and the CLI. A change of variant for an
+   account is logged at info level, with the two ids only.
 7. **A/B tests and canaries.** Each shape a provider serves to some
    accounts becomes a known variant once it is added, so accounts on
    different arms both parse. An unknown variant on one account affects
