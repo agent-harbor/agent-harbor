@@ -27,13 +27,23 @@ All behavior follows standard configuration layering (CLI flags > env > project�
 
 ## DB Locations
 
-- Local SQLite DB:
+- Local SQLite DB, for a `release`-channel build:
   - Linux: `${XDG_STATE_HOME:-~/.local/state}/agent-harbor/state.db`
   - macOS: `~/Library/Application Support/agent-harbor/state.db`
   - Windows: `%LOCALAPPDATA%\agent-harbor\state.db`
   - Custom (when `AH_HOME` is set): `$AH_HOME/state.db`
 
-SQLite is opened in WAL mode. The CLI manages `PRAGMA user_version` for migrations (see Schema Versioning).
+Development, test and CI builds never use these paths by default: each build
+has a compile-time **build channel**, and a `dev`-channel build resolves its
+own state root (`agent-harbor-dev/<checkout>/` beside the release one), as do
+the daemon database, the PID file and the sockets. Test processes have no
+default at all. The full path table, the opt-in for sharing release state and
+the behaviour when a database carries another build's migrations are in
+[Local-State-Isolation.md](Local-State-Isolation.md) (DBISO-AREQ1 to
+DBISO-AREQ13).
+
+SQLite is opened in WAL mode. Migrations are applied by the shared runner
+([Database-Migrations.md](../docs/Database-Migrations.md)).
 
 The `AH_HOME` environment variable can override the default database location. When set, the database file is located at `$AH_HOME/state.db` instead of the platform-specific default path (see [Configuration.md](Configuration.md)).
 
@@ -376,7 +386,7 @@ This dual-layer design ensures reliability (persistent data survives restarts) w
 
 ### Schema Versioning
 
-- The database uses `PRAGMA user_version` for migrations. Increment the version for any backwards‑incompatible change. A simple `migrations/` folder with `N__description.sql` files can be applied in order.
+- Migrations are versioned files applied by the shared runner and recorded in its tracking table, not `PRAGMA user_version`; the rules are in [Database-Migrations.md](../docs/Database-Migrations.md). What a build does when a database carries migrations it does not recognise (another channel's, another release's, renumbered or back-dated ones) is defined in [Local-State-Isolation.md § Store identity and classification](Local-State-Isolation.md#store-identity-and-classification).
 
 ### Concurrency and Locking
 
