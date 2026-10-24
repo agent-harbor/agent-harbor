@@ -23,6 +23,7 @@
 //!   MCP surface does not route, and every primitive is a GuiAssert verb.
 
 #![allow(clippy::disallowed_methods)] // CLI commands intentionally print to stdout
+#![cfg_attr(not(unix), allow(unused_imports, dead_code))] // the run-script bridge is Unix-only
 
 use std::path::{Path, PathBuf};
 
@@ -238,7 +239,21 @@ pub(crate) async fn run_capture_pass(
 /// is at most GuiAssert's 1 MiB `type --stdin` input).
 const MAX_BRIDGE_LINE: usize = 2 * 1024 * 1024;
 
+/// `ah desktop run-script` on the GuiAssert substrate. The script reaches
+/// this process over a Unix socket, so it is Unix-only for now.
+#[cfg(not(unix))]
+pub(crate) async fn run_script(
+    _ga: &GuiAssert,
+    _args: &super::script_runner::RunScriptArgs,
+) -> Result<()> {
+    anyhow::bail!(
+        "run-script on the GuiAssert desktop substrate needs a Unix socket bridge and is not \
+         available on this platform yet"
+    )
+}
+
 /// `ah desktop run-script` on the GuiAssert substrate.
+#[cfg(unix)]
 pub(crate) async fn run_script(
     ga: &GuiAssert,
     args: &super::script_runner::RunScriptArgs,
@@ -263,7 +278,8 @@ pub(crate) async fn run_script(
     })?;
 
     // The bridge socket lives in a private (0700) directory, so only this
-    // user can connect to it; it is removed with the directory.
+    // user can connect to it (and each connection's peer is checked too,
+    // `peer_is_this_user`); it is removed with the directory.
     let bridge_dir = tempfile::Builder::new()
         .prefix("ah-desktop-script-")
         .tempdir()
@@ -302,9 +318,24 @@ pub(crate) async fn run_script(
     Ok(())
 }
 
+/// Whether a bridge connection comes from this user. The private directory
+/// already keeps other users out; the peer check is the second, independent
+/// guard (`SO_PEERCRED`, see unix(7)), so a socket that ends up reachable
+/// (a directory whose mode was changed) still answers only this user.
+#[cfg(unix)]
+fn peer_is_this_user(stream: &tokio::net::UnixStream) -> bool {
+    stream
+        .peer_cred()
+        .is_ok_and(|cred| cred.uid() == nix::unistd::geteuid().as_raw())
+}
+
 /// Accept the script's connections and answer each request line.
+#[cfg(unix)]
 async fn serve_bridge(listener: tokio::net::UnixListener, ga: GuiAssert, output_dir: PathBuf) {
     while let Ok((stream, _)) = listener.accept().await {
+        if !peer_is_this_user(&stream) {
+            continue;
+        }
         let ga = ga.clone();
         let output_dir = output_dir.clone();
         tokio::spawn(async move {
@@ -315,6 +346,7 @@ async fn serve_bridge(listener: tokio::net::UnixListener, ga: GuiAssert, output_
 
 /// One connection: NDJSON requests `{"id", "op", "args"}`, one reply line
 /// `{"id", "ok", "result" | "error"}` each, in order.
+#[cfg(unix)]
 async fn serve_connection(
     stream: tokio::net::UnixStream,
     ga: &GuiAssert,
@@ -359,6 +391,7 @@ async fn serve_connection(
 
 /// One `desktop` API call of the script: `screenshot` into the artifact
 /// directory, or an MCP desktop tool through the routed executor.
+#[cfg(unix)]
 async fn bridge_call(
     ga: &GuiAssert,
     output_dir: &Path,
