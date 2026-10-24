@@ -82,11 +82,9 @@ fn in_vm_production_harness_establishes() {
         .command("/bin/sh")
         .args(["-c", "printf scenario-ran > \"$OUT\""])
         .env("OUT", harness.workspace().join("out"))
-        .build()
-        .expect("build command")
-        .output()
-        .expect("run scenario step");
-    assert!(output.status.success(), "{output:?}");
+        .run()
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert!(output.success(), "{}", output.describe());
     assert_eq!(
         std::fs::read_to_string(harness.workspace().join("out")).expect("out"),
         "scenario-ran"

@@ -49,10 +49,8 @@ fn all_layers_in_place_establish_and_scenario_reaches_only_stubs() {
             ),
         ])
         .env("BUILD", &target)
-        .build()
-        .expect("build command")
-        .output()
-        .expect("run scenario step");
+        .run()
+        .unwrap_or_else(|e| panic!("{e}"));
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
         stderr.contains("[AH-SAFETY-STUB] rm intercepted"),
@@ -562,10 +560,8 @@ fn the_established_harness_vetoes_a_destructive_command_in_every_launch() {
     let output = harness
         .command("/bin/sh")
         .args(["-c", "rm -rf /; rm -rf .."])
-        .build()
-        .expect("build")
-        .output()
-        .expect("run");
+        .run()
+        .unwrap_or_else(|e| panic!("{e}"));
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
         stderr.contains(ah_safety_harness::exec_canary::REFUSAL_PREFIX),
@@ -684,6 +680,51 @@ fn layer7_a_case_is_contained_and_reaped() {
         std::fs::read_to_string(harness.workspace().join("out")).expect("out"),
         "ran"
     );
+}
+
+/// A launch that never returns is killed at its wall-clock bound, reported
+/// as a failure, and leaves no process behind.
+///
+/// This is the regression test for the leak S4's own tests had: the public
+/// launch path handed out a raw `std::process::Command`, every caller waited
+/// on it with an unbounded `Command::output()`, and nothing adopted the
+/// child into a layer-7 case. Twenty-two orphaned `layers_fail_closed`
+/// processes were found holding their harness roots open after 2 days 19
+/// hours.
+///
+/// Remove the bound — delete the deadline branch from
+/// `sandbox::run_bounded_adopting`, which is what kills the child — and this
+/// test does not fail with an assertion: it hangs, which is the symptom
+/// itself, and the runner terminates it as a timeout. Proven by doing
+/// exactly that; see the milestone's S4 verification entry for the
+/// measurement.
+#[test]
+fn a_launch_that_never_returns_is_killed_at_its_bound_and_leaves_nothing_behind() {
+    let scratch = Scratch::new("safety-launch-bound-");
+    let harness = SafetyHarness::establish(host_config_all_layers(&scratch.path))
+        .unwrap_or_else(|e| panic!("{e}"));
+    let started = Instant::now();
+    let limit = Duration::from_secs(2);
+    let error = harness
+        .command("/bin/sh")
+        // No `sleep` on this configuration's `PATH` (the stubs and the
+        // stand-ins only), so the wedge is a busy loop the bound has to cut.
+        .args(["-c", "while :; do :; done"])
+        .run_within(limit)
+        .expect_err("a launch that never returns was reported as a completed launch");
+    let waited = started.elapsed();
+    assert_eq!(error.layer, SafetyLayer::BoundedRuntime, "{error}");
+    assert!(
+        error.reason.contains("wall-clock") || error.reason.contains("wall clock"),
+        "the refusal does not name the bound it hit: {error}"
+    );
+    assert!(
+        waited < limit + Duration::from_secs(60),
+        "the launch was not bounded: it took {waited:?} against a {limit:?} limit"
+    );
+    // The tree really went: the sandbox helper, its PID-namespace init and
+    // the shell are all gone, so the next case's measurements are its own.
+    harness.verify_sentinels().expect("sentinels");
 }
 
 /// A case that overruns its wall clock has its tree killed and is reported
