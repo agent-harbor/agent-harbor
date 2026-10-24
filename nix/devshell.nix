@@ -190,8 +190,8 @@
           inputs'.vm-harness.packages.default
 
           # GuiAssert — the desktop substrate the Rust binding
-          # `crates/ah-desktop-guiassert` drives (opt-in via
-          # `ah desktop --substrate guiassert`). `guiassert` is the
+          # `crates/ah-desktop-guiassert` drives (the `ah desktop` default on
+          # Linux; `--substrate guiassert` elsewhere). `guiassert` is the
           # production CLI; `guiassert-fixture` is the same CLI on GuiAssert's
           # deterministic fixture backend, which `just test-guiassert-binding`
           # runs against. Pinned by the `guiassert` flake input.

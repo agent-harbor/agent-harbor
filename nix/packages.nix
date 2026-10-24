@@ -1066,14 +1066,17 @@
           # on PATH"), so a stock host cannot run a sandboxed session at all.
           sandboxHardDeps = pkgs.lib.optionals isLinux [ pkgs.slirp4netns ];
 
-          # GuiAssert — the desktop substrate `ah desktop --substrate
-          # guiassert` drives through `crates/ah-desktop-guiassert`
+          # GuiAssert — the desktop substrate `ah desktop` drives through
+          # `crates/ah-desktop-guiassert` (the default on Linux since GA5a,
+          # `--substrate guiassert` elsewhere)
           # (specs/Computer-Use/GuiAssert-Substrate.md § Packaging). Linking
           # it into `$out/bin` puts the pinned `guiassert` on the `ah`
           # wrapper's PATH, so the bare name the binding resolves by default
           # (`ah_desktop_guiassert::config::DEFAULT_BINARY`) needs no host
-          # install. Additive only: the native substrate stays the default,
-          # and `AH_GUIASSERT_BIN` still overrides. GuiAssert builds for every
+          # install: on Linux a missing `guiassert` is the default failing
+          # (an error naming this package, the dev shell, `AH_GUIASSERT_BIN`
+          # and `--substrate native`, never a native fallback), so the
+          # package must carry it. `AH_GUIASSERT_BIN` still overrides. GuiAssert builds for every
           # system this flake declares, so unlike `vmSessionHardDeps` this is
           # not Linux-gated. The fixture build is a test tool and stays in the
           # dev shell only.

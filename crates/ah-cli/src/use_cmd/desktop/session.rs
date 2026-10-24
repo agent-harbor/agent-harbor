@@ -1832,6 +1832,35 @@ pub(crate) fn register_current_process_session(
         .map_err(Into::into)
 }
 
+/// Register Agent Harbor session `id`, whose desktop is GuiAssert session
+/// `guiassert_id`, as owned by this process (an agent-owned session, `ah
+/// agent start --with-desktop`): the entry lives exactly as long as this
+/// process, is never idle-reaped, and resolves to the GuiAssert session like
+/// one `session new` registered (`profile` [`GUIASSERT_PROFILE`],
+/// `rpc_endpoint` `guiassert:<id>`).
+pub(crate) fn register_current_process_guiassert_session(
+    id: &str,
+    name: Option<String>,
+    guiassert_id: &str,
+) -> Result<Entity> {
+    let registry = Registry::open(EntityKind::Desktop)?;
+    let self_ref = self_process_ref()?;
+    let owner = owner_process_ref().unwrap_or(self_ref);
+    registry
+        .register(NewEntity {
+            id: id.to_string(),
+            name,
+            profile: GUIASSERT_PROFILE.to_string(),
+            pid: self_ref.pid,
+            pid_start_time: self_ref.start_time,
+            owner_pid: owner.pid,
+            owner_pid_start_time: owner.start_time,
+            rpc_endpoint: Some(format!("{GUIASSERT_ENDPOINT_PREFIX}{guiassert_id}")),
+            idle_timeout: Duration::ZERO,
+        })
+        .map_err(Into::into)
+}
+
 pub(crate) fn unregister_session(id: &str) {
     if let Ok(registry) = Registry::open(EntityKind::Desktop) {
         let _ = registry.remove(id);

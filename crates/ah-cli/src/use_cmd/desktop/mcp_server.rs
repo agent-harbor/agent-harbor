@@ -304,6 +304,9 @@ mod tests {
 
     #[tokio::test]
     async fn test_handle_tools_call() {
+        // The native describe-only answer (GuiAssert, the Linux default,
+        // runs the tool instead).
+        super::super::substrate::select_native_for_tests();
         let args = McpServerArgs {
             session: None,
             endpoint: "http://127.0.0.1:4723".to_string(),
