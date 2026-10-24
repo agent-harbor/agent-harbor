@@ -668,17 +668,17 @@ the R1 fix for O18 skipped only sessions with a placement mark or a
 
 ### Paths
 
-| Path                                                      | Candidates                                                                                    | Preferred executor                                 | Nothing qualifies                                     |
-| --------------------------------------------------------- | --------------------------------------------------------------------------------------------- | -------------------------------------------------- | ----------------------------------------------------- |
-| `POST /api/v1/tasks`, engine `native`                     | The org's live executors serving the active team, matching the task's `requires`              | `agentHarbor.executorId` pins (the only candidate) | `503` (nothing connected), `409` (unmet)              |
-| `POST /api/v1/tasks`, engine `manager-harness`            | As `native`                                                                                   | As `native`                                        | As `native`                                           |
-| `POST /api/v1/tasks`, engine `agent-harbor`               | Refused with `400`                                                                            | —                                                  | —                                                     |
-| `POST /api/v1/sessions`                                   | The org's live executors serving the active team                                              | The executor the named task already runs on        | `503`                                                 |
-| `POST /api/v1/tasks/{id}/sub-sessions`                    | The task team's executors, matching `requires` of the task AND the work                       | The executor the task already runs on              | `409 no_matching_executor`                            |
-| `POST /api/v1/tasks/{id}/operations`, `script`/`workflow` | Not offered: `400 unsupported_operation_kind`; an execution sub-session is refused with `501` | —                                                  | — (the executor protocol runs only agents; see below) |
-| Task-graph nodes (`GET`/`PUT .../graph`)                  | As `POST .../sub-sessions`: a node is admitted as a sub-session                               | The executor the task already runs on              | The node fails, naming `unmet`                        |
-| `POST /api/v1/sessions/{id}/branch`, `/session-branch`    | The parent's executor only, forked from the parent's snapshot there; see below                | —                                                  | `503 executor_unavailable`                            |
-| ACP `session/new`                                         | The org's live executors serving the caller's active team                                     | —                                                  | `503`                                                 |
+| Path                                                      | Candidates                                                                                                                   | Preferred executor                                 | Nothing qualifies                                                             |
+| --------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------- | ----------------------------------------------------------------------------- |
+| `POST /api/v1/tasks`, engine `native`                     | The org's live executors serving the active team, matching the task's `requires`                                             | `agentHarbor.executorId` pins (the only candidate) | `503` (nothing connected), `409` (unmet)                                      |
+| `POST /api/v1/tasks`, engine `manager-harness`            | As `native`                                                                                                                  | As `native`                                        | As `native`                                                                   |
+| `POST /api/v1/tasks`, engine `agent-harbor`               | Refused with `400`                                                                                                           | —                                                  | —                                                                             |
+| `POST /api/v1/sessions`                                   | The org's live executors serving the active team                                                                             | The executor the named task already runs on        | `503`                                                                         |
+| `POST /api/v1/tasks/{id}/sub-sessions`                    | The task team's executors, matching `requires` of the task AND the work                                                      | The executor the task already runs on              | `409 no_matching_executor`                                                    |
+| `POST /api/v1/tasks/{id}/operations`, `script`/`workflow` | The task team's executors advertising `operations.program` (a `workflow`: its pinned `<name>@<digest>`), matching `requires` | The executor the task already runs on              | `400 unsupported_operation_kind` (none reachable), `409 no_matching_executor` |
+| Task-graph nodes (`GET`/`PUT .../graph`)                  | As `POST .../sub-sessions`: a node is admitted as a sub-session                                                              | The executor the task already runs on              | The node fails, naming `unmet`                                                |
+| `POST /api/v1/sessions/{id}/branch`, `/session-branch`    | The parent's executor only, forked from the parent's snapshot there; see below                                               | —                                                  | `503 executor_unavailable`                                                    |
+| ACP `session/new`                                         | The org's live executors serving the caller's active team                                                                    | —                                                  | `503`                                                                         |
 
 The candidate set is read in the organization's signed transaction: the
 gateway presence resolver returns only the organization's own leases bound to
@@ -953,6 +953,13 @@ reach the state only through the SDK routes). The implementation is
   path there. Sessions of the task on the same executor and in the same
   directory share one replica. A session on the task's own executor in
   another directory (a fork, a linked worktree) is not synced, as locally.
+  Nor is a `script`/`workflow` operation's execution session
+  ([Operation executions on an organization's executor](#operation-executions-on-an-organizations-executor)):
+  it runs no agent, its program runs in the workspace on the executor it was
+  placed on as that workspace is, and an interrupted run is retried on any
+  capable executor of the fleet, which a copy-in waiting for the task's
+  executor would hold back (`execute_agent_cwd` names no replica for an
+  `ExecuteOperation`).
 - **What is synced** is the task state: everything below `.ah/memory/`,
   `.ah/graph/` and `.ah/loop-state/` (to the listing depth limit of
   [Executor-Enrollment.md §6.9](Executor-Enrollment.md#69-hosted-workspace-operations)),
@@ -1259,20 +1266,34 @@ materialized copy; the parent's snapshot is kept. Once the row exists, the
 fork is the child's workspace and goes with the child. The regression is
 `a_hosted_branch_whose_placement_fails_leaves_no_fork_behind`.
 
-### Operation executions: not offered
+### Operation executions on an organization's executor
 
 A `script` or `workflow` task operation
 ([Graph-Workflows.md](Graph-Workflows.md#shared-operation-api)) runs as an
 execution sub-session whose program is the operation's pinned script or
-registered command, not an agent. `ExecuteAgent` is the only work the server
-can hand an executor, so an execution placed on one would run as an agent. A
-hosted deployment therefore does not advertise the two kinds
-(`contracts.operations.kinds` lists `session` and `wait`) and refuses them
-with `400 unsupported_operation_kind` before anything is recorded; the
-sub-session path also refuses an execution session there with `501` before
-any record. `session` and `wait` operations are offered: a `session`
-operation's sub-session is placed like any other. This is tracked in
-`issues/2026-10-14-hosted-operations-cannot-run-scripts-or-workflows-on-an-executor.org`.
+registered command, not an agent. A hosted deployment places it like any
+sub-session, on the task's fleet, but only on an executor that advertises
+`operations.program`, and hands that executor an `ExecuteOperation` command
+rather than `ExecuteAgent`
+([Graph-Workflows.md, Operation executions on an organization's executor](Graph-Workflows.md#operation-executions-on-an-organizations-executor)).
+The two kinds are offered for a task only while such an executor is
+reachable; otherwise `GET /sdk` lists `session` and `wait` and a request for
+either kind is `400 unsupported_operation_kind` before anything is recorded.
+An execution sub-session that cannot be placed is `409 no_matching_executor`
+before any record, which the operation records as `blocked`.
+
+The rules of this section hold for it. The command carries no credential and
+the program's environment is built from nothing. Registered workflow commands
+are the organization's own: its executors register and advertise them, the
+operation pins the advertised digest, and a hosted server refuses to start
+with a server-side `[operations.workflow-commands]` (its programs would be
+files on the server, and its registry the operator's). The run's outcome
+reaches the operation's row only through the dispatching replica's request
+authority, signed for the operation's organization; the executor never
+touches the database. The regressions are
+`hosted_operations_run_scripts_and_workflows_on_the_orgs_executor` and
+`hosted_operation_executor_crash_blocks_or_retries_like_a_local_executor`
+(`crates/ah-rest-server/tests/hosted_boot_pg.rs`).
 
 ## Resolved spec conflicts
 

@@ -3435,6 +3435,7 @@ dependencies = [
  "ah-device-id",
  "ah-domain-types",
  "ah-egress-broker",
+ "ah-enroll-config",
  "ah-execution-profiles",
  "ah-executor-control-proto",
  "ah-extensions",

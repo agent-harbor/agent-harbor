@@ -63,7 +63,7 @@
 //!
 //! # Catalog shape
 //!
-//! `GET /api/v1/executor-features/catalog` returns the 25 canonical
+//! `GET /api/v1/executor-features/catalog` returns the 26 canonical
 //! names from
 //! [`ah_domain_types::executor_features::canonical::all`]. We
 //! deliberately ship just the `{ "name": "..." }` shape rather than
@@ -518,7 +518,8 @@ pub struct CatalogBody {
 ///
 /// Returns the canonical feature catalog from
 /// [`canonical::all`]. Always 200; the response is a static
-/// enumeration of the 25 canonical names defined in M8.a.
+/// enumeration of the 26 canonical names (the 25 of M8.a and
+/// `operations.program`).
 pub async fn get_catalog(
     Extension(_tenant_ctx): Extension<TenantContext>,
     State(_state): State<AppState>,

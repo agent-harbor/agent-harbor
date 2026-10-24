@@ -102,14 +102,41 @@
 //!     unraised question a stopped request left in doubt; and the hosted
 //!     control plane refuses integration operations and a registry.
 //!
-//! All thirteen boot through the SAME shared forced-RLS path the production
+//!   * [`hosted_operations_run_scripts_and_workflows_on_the_orgs_executor`]
+//!     (part n, Graph-Workflows GW2 hosted executions) — `script` and
+//!     `workflow` operations run on the organization's own executor, through a
+//!     real executor gateway: capability negotiation (an executor predating
+//!     operation programs offers neither kind), a script with typed result,
+//!     containment and directive-shaped output kept as data, a workflow
+//!     command registered in the executor's own `operations-config` and
+//!     pinned at its advertised digest, typed refusals recording nothing,
+//!     cancel stopping the program, and — once the capable executor is gone —
+//!     a same-key retry answered from the record while a new script is
+//!     refused.
+//!
+//!   * [`hosted_operation_executor_crash_blocks_or_retries_like_a_local_executor`]
+//!     (part o) — an executor crash mid-run blocks a non-idempotent script as
+//!     `effect_ambiguous` and retries an idempotent one on another executor.
+//!
+//!   * [`hosted_operations_never_reach_another_orgs_executor`] (part p) —
+//!     another organization's capable executor offers this organization no
+//!     execution kind, its workflow commands are `not_registered` here, and
+//!     no command or session of this organization ever reaches it.
+//!
+//!   * [`hosted_operation_gateway_keeps_a_long_runs_claim_alive`] (part q) —
+//!     under the restricted gateway login a gateway waiting on a long
+//!     `ExecuteOperation` keeps its command claim alive, so the program is
+//!     delivered and run once.
+//!
+//! Every part above boots through the SAME shared forced-RLS path the production
 //! `ah-rest-server` uses (`boot_prepared_hosted_serving_cell`
 //! — for (a)/(b)/(e)/(f)/(g)/(i)/(j)/(k)/(l) directly with the front-door wrap
-//! the server applies; for (c)/(d)/(h)/(m) the full `ah_rest_server::Server`).
-//! Parts (a)/(b)/(e)/(f)/(g)/(i)/(j)/(k)/(l) use `oneshot` for hermetic,
-//! deterministic request injection; parts (c)/(d)/(h)/(m) bind a real socket.
+//! the server applies; for (c)/(d)/(h) and (m)–(q) the full
+//! `ah_rest_server::Server`). Parts (a)/(b)/(e)/(f)/(g)/(i)/(j)/(k)/(l) use
+//! `oneshot` for hermetic, deterministic request injection; parts (c)/(d)/(h)
+//! and (m)–(q) bind a real socket.
 //!
-//! ## Test doubles
+//! ## Test doubles and stand-ins
 //!
 //! Part (m) installs one: `HostedAbandonGate`, the server's test-support
 //! `OperationDispatchProbe`. A request that stops between two awaits of one
@@ -119,6 +146,35 @@
 //! there (writing nothing more and failing the request), which leaves exactly
 //! the rows a server that stopped there leaves. Everything else — PostgreSQL,
 //! the logins, the server, the driver, the feedback API — is real.
+//!
+//! Parts (n)–(q) run the production executor gateway (`handle_executor_connection`
+//! and the durable command worker, on the restricted gateway login) in this
+//! process, and connect every executor that runs operation programs through
+//! the production enrollment daemon path: an `EnrollmentEntry` (bootstrap
+//! payload, `operations-config`) driven by the production `EnrollmentPool`,
+//! whose `drive_connection` builds the operation runner, sends the `Hello`
+//! and serves the fenced pull-RPC dispatcher. Three stand-ins remain, each
+//! because the real thing cannot be had in a test:
+//!
+//!   * The pool's `Connector` (`GatewayConnector`) dials the gateway with an
+//!     SVID minted by the test's CA (and recorded in `issued_svids`) instead
+//!     of fetching one from an identity provider: the SPIFFE workload API,
+//!     Vault or a `self-enroll` mint are not part of what is under test, and
+//!     the connection itself is the real mTLS QUIC one.
+//!   * The executor that PREDATES operation programs (`LegacyExecutor`)
+//!     writes its `Hello` by hand: the production pool now always advertises
+//!     `operations.program`, so only a hand-written `Hello` reproduces what an
+//!     older executor sends — the case capability negotiation exists for.
+//!   * An executor "crash" is simulated by closing its connection and refusing
+//!     every reconnect (the pool then stops its dispatcher, as when the
+//!     connection drops), and by `kill -9` of its running program: killing
+//!     the test process itself, which hosts the executor, is not possible
+//!     from inside it.
+//!
+//! The pooled executors keep their epoch fence and command journal in a
+//! per-test `AH_DAEMON_DB_PATH`, so one test's journal recovery never touches
+//! another's, and run their programs under `OperationRunner::for_this_process`'s
+//! run root.
 //!
 //! PostgreSQL is mandatory: absence of `DATABASE_URL` panics. The canonical
 //! `just test-hosted-serving-split-pg` target provisions a real ephemeral server,
@@ -10318,6 +10374,9 @@ struct ByoCell {
     fixture: HostedFixture,
     worker: AnyPool,
     gateway: AnyPool,
+    /// The executor gateway login as a [`Database`], for a real gateway
+    /// (`ah_cli::agent::access_point::handle_executor_connection`).
+    gateway_db: Arc<Database>,
     gateway_id: String,
     config: ServerConfig,
     a: ByoTenant,
@@ -10365,6 +10424,7 @@ impl ByoCell {
             .await
             .expect("connect as the executor gateway login");
         let gateway = gateway_db.pool().clone();
+        let gateway_db = Arc::new(gateway_db);
         let gateway_id = format!("p1-gateway-{}", uniq());
         ServerNodeStore::new(&gateway)
             .register(&gateway_id, "p1-gateway", &format!("internal-{gateway_id}"))
@@ -10433,6 +10493,7 @@ impl ByoCell {
             fixture,
             worker,
             gateway,
+            gateway_db,
             gateway_id,
             config,
             a,
@@ -14003,8 +14064,8 @@ async fn stored_until_settled(
 /// * a hosted boot whose configuration registers integration actions is
 ///   refused;
 /// * `GET /sdk` lists only `session` and `wait` (no `script`/`workflow`: a
-///   hosted server runs no session itself, and an organization's executor
-///   can only be asked to run an agent), and an `integration` request and a
+///   hosted server runs no session itself, and the organization's executor
+///   does not advertise `operations.program`), and an `integration` request and a
 ///   well-formed `script` request are each refused as
 ///   `unsupported_operation_kind` before anything is recorded (no operation
 ///   row, no execution session).
@@ -14259,9 +14320,10 @@ async fn hosted_operation_progress_driver_acts_under_rls_and_refuses_integration
     .expect("count recorded integrations");
 
     // A well-formed `script` operation is refused the same way: a hosted
-    // server runs no session itself and an organization's executor can only
-    // run an agent, so the kind is not offered (issue
-    // 2026-10-14-hosted-operations-cannot-run-scripts-or-workflows-on-an-executor).
+    // server runs no session itself, and this organization's only executor
+    // does not advertise `operations.program`, so the kind is not offered
+    // (`hosted_operations_run_scripts_and_workflows_on_the_orgs_executor`
+    // runs it once a capable executor is connected).
     let task_a_sessions = || async {
         sqlx::query_scalar::<_, i64>("SELECT count(*) FROM sessions WHERE task_id = $1")
             .bind(&task_a)
@@ -14280,7 +14342,7 @@ async fn hosted_operation_progress_driver_acts_under_rls_and_refuses_integration
             "asset": {
                 "path": "scripts/hosted.py",
                 "digest": ah_rest_api_contract::workflow::bytes_digest(script_content.as_bytes()),
-                "interpreter": "python3",
+                "interpreter": "python",
                 "content": script_content,
             },
             "input": {}
@@ -14688,5 +14750,1753 @@ async fn hosted_operation_progress_driver_acts_under_rls_and_refuses_integration
     assert_eq!(
         ask_after["result"],
         serde_json::json!({"text": "release it"})
+    );
+}
+
+// ============================================================================
+// Graph-Workflows hosted executions: `script` and `workflow` operations run on
+// the organization's own executor (`ExecuteOperation`), through a REAL
+// executor gateway and REAL executors.
+// ============================================================================
+
+/// The executor PKI of a [`OperationGateway`]: a CA, the gateway's server
+/// certificate and one SVID per executor, chained to it.
+struct ExecutorPki {
+    ca_cert: rcgen::Certificate,
+    ca_key: KeyPair,
+}
+
+/// An SVID (or the gateway's certificate): DER certificate and key, and the
+/// serial the gateway resolves in `issued_svids` (lowercase hex).
+struct ExecutorLeaf {
+    cert_der: Vec<u8>,
+    key_der: Vec<u8>,
+    serial_hex: String,
+}
+
+impl ExecutorPki {
+    fn new() -> Self {
+        let mut params = CertificateParams::new(Vec::<String>::new()).expect("CA params");
+        params.distinguished_name = DistinguishedName::new();
+        params.distinguished_name.push(DnType::CommonName, "GW hosted executions CA");
+        params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        params.key_usages = vec![
+            rcgen::KeyUsagePurpose::KeyCertSign,
+            rcgen::KeyUsagePurpose::CrlSign,
+            rcgen::KeyUsagePurpose::DigitalSignature,
+        ];
+        let ca_key = KeyPair::generate().expect("CA key");
+        let ca_cert = params.self_signed(&ca_key).expect("self-sign the CA");
+        Self { ca_cert, ca_key }
+    }
+
+    /// A leaf chained to the CA: an executor SVID (`client`, with its SPIFFE
+    /// URI SAN) or the gateway's server certificate.
+    fn leaf(&self, spiffe_id: &str, dns_names: &[&str], client: bool) -> ExecutorLeaf {
+        let mut params = CertificateParams::new(
+            dns_names.iter().map(|name| name.to_string()).collect::<Vec<_>>(),
+        )
+        .expect("leaf params");
+        params.is_ca = IsCa::ExplicitNoCa;
+        params.key_usages = vec![
+            rcgen::KeyUsagePurpose::DigitalSignature,
+            rcgen::KeyUsagePurpose::KeyEncipherment,
+        ];
+        params.extended_key_usages = vec![if client {
+            rcgen::ExtendedKeyUsagePurpose::ClientAuth
+        } else {
+            rcgen::ExtendedKeyUsagePurpose::ServerAuth
+        }];
+        params.subject_alt_names.push(rcgen::SanType::URI(
+            spiffe_id.to_string().try_into().expect("SPIFFE URI SAN"),
+        ));
+        // A positive DER integer without a leading zero byte, so the serial
+        // the gateway reads back is exactly these bytes.
+        let mut serial = uuid::Uuid::new_v4().as_bytes().to_vec();
+        serial[0] = 0x10 | (serial[0] & 0x0f);
+        params.serial_number = Some(rcgen::SerialNumber::from_slice(&serial));
+        let key = KeyPair::generate().expect("leaf key");
+        let cert = params.signed_by(&key, &self.ca_cert, &self.ca_key).expect("sign the leaf");
+        ExecutorLeaf {
+            cert_der: cert.der().to_vec(),
+            key_der: key.serialize_der(),
+            serial_hex: serial.iter().map(|byte| format!("{byte:02x}")).collect(),
+        }
+    }
+
+    fn roots(&self) -> rustls::RootCertStore {
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(self.ca_cert.der().clone()).expect("trust the executor CA");
+        roots
+    }
+}
+
+/// The production executor gateway of a [`ByoCell`]: the real connection
+/// handler (`handle_executor_connection`) behind an mTLS QUIC endpoint, on the
+/// cell's restricted executor-gateway login, and the real durable command
+/// worker (`spawn_command_dispatch_worker_with_claim_ttl`) that delivers the
+/// server's commands over those connections — as `ah server executor-gateway`
+/// runs them.
+struct OperationGateway {
+    addr: std::net::SocketAddr,
+    /// The gateway's presence registry: which executors it terminates, so a
+    /// test knows when an executor's connection is placeable.
+    presence: Arc<ah_rest_server::executor_presence::ExecutorPresenceRegistry>,
+    accept: tokio::task::JoinHandle<()>,
+    dispatch: tokio::task::JoinHandle<()>,
+}
+
+impl OperationGateway {
+    /// A gateway claiming each command for the production TTL
+    /// (`command_dispatch_worker::CLAIM_TTL_SECS`).
+    async fn start(cell: &ByoCell, pki: &ExecutorPki) -> Self {
+        Self::start_with_claim_ttl(
+            cell,
+            pki,
+            ah_cli::agent::command_dispatch_worker::CLAIM_TTL_SECS,
+        )
+        .await
+    }
+
+    /// A gateway claiming each command for `claim_ttl_secs`, keeping a long
+    /// call's claim alive every third of it.
+    async fn start_with_claim_ttl(cell: &ByoCell, pki: &ExecutorPki, claim_ttl_secs: i64) -> Self {
+        ah_connectivity::install_default_crypto_provider();
+        let server_leaf = pki.leaf(
+            "spiffe://executors.agentharborfs.test/ah/access-point",
+            &["localhost"],
+            false,
+        );
+        let verifier = rustls::server::WebPkiClientVerifier::builder(Arc::new(pki.roots()))
+            .build()
+            .expect("client verifier");
+        let mut crypto = rustls::ServerConfig::builder()
+            .with_client_cert_verifier(verifier)
+            .with_single_cert(
+                vec![rustls::pki_types::CertificateDer::from(
+                    server_leaf.cert_der,
+                )],
+                rustls::pki_types::PrivateKeyDer::try_from(server_leaf.key_der)
+                    .expect("server key"),
+            )
+            .expect("gateway TLS config");
+        crypto.alpn_protocols = vec![b"hq-29".to_vec()];
+        let server_config = quinn::ServerConfig::with_crypto(Arc::new(
+            quinn::crypto::rustls::QuicServerConfig::try_from(crypto).expect("QUIC config"),
+        ));
+        let endpoint = quinn::Endpoint::server(server_config, "127.0.0.1:0".parse().unwrap())
+            .expect("bind the gateway endpoint");
+        let addr = endpoint.local_addr().expect("gateway address");
+        let node_id = ah_cli::agent::access_point::gateway_node_id();
+        ServerNodeStore::new(cell.gateway_db.pool())
+            .register(&node_id, "gw-hosted-executions", &addr.to_string())
+            .await
+            .expect("register the gateway node");
+        let presence = Arc::new(
+            ah_rest_server::executor_presence::ExecutorPresenceRegistry::new(
+                ah_rest_server::executor_presence::PresenceConfig::production(),
+            ),
+        );
+        let context = ah_cli::agent::access_point::ExecutorConnectionContext {
+            registry: ah_cli::agent::access_point::ExecutorRegistry::new(),
+            presence: Some(presence.clone()),
+            expected_tenant_id: "unused-on-postgres".to_string(),
+            database: Some(cell.gateway_db.clone()),
+            executor_router: None,
+            host_registry: None,
+            credential_key: cell.config.platform.executor_credential_key.clone(),
+            recording_upload_tokens: None,
+        };
+        let accept = tokio::spawn(async move {
+            while let Some(incoming) = endpoint.accept().await {
+                let Ok(connection) = incoming.await else {
+                    continue;
+                };
+                let context = context.clone();
+                tokio::spawn(async move {
+                    let _ = ah_cli::agent::access_point::handle_executor_connection(
+                        connection, context,
+                    )
+                    .await;
+                });
+            }
+        });
+        let dispatch =
+            ah_cli::agent::command_dispatch_worker::spawn_command_dispatch_worker_with_claim_ttl(
+                cell.gateway_db.pool().clone(),
+                presence.clone(),
+                node_id,
+                Duration::from_millis(100),
+                None,
+                claim_ttl_secs,
+            );
+        Self {
+            addr,
+            presence,
+            accept,
+            dispatch,
+        }
+    }
+
+    /// Wait until this gateway terminates `executor_id`'s connection for
+    /// `org_id` — the gateway registers it, after its `HelloAck`, once it has
+    /// recorded the executor's features and claimed its gateway lease, so
+    /// placement can see it from then on.
+    async fn wait_connected(&self, executor_id: &str, org_id: &str) {
+        let scope = ah_rest_server::executor_presence::PresenceScope::org(org_id.to_string());
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+        while self.presence.connection_in(executor_id, &scope).await.is_none() {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "executor {executor_id} never connected to the gateway"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    fn stop(&self) {
+        self.dispatch.abort();
+        self.accept.abort();
+    }
+}
+
+/// Record `svid` as issued to `tenant`'s organization and team for executor
+/// `executor_id`, so the gateway resolves the executor's tenant from it.
+async fn record_executor_svid(
+    cell: &ByoCell,
+    tenant: &ByoTenant,
+    executor_id: &str,
+    spiffe_id: &str,
+    svid: &ExecutorLeaf,
+) {
+    let now = chrono::Utc::now().timestamp();
+    IssuedSvidStore::new(&cell.admin)
+        .record_issued(&IssuedSvidRow {
+            serial_hex: svid.serial_hex.clone(),
+            tenant: tenant.org_id.clone(),
+            team_id: Some(tenant.team_id.clone()),
+            owner_user_id: None,
+            project: None,
+            vm_id: executor_id.to_string(),
+            spiffe_id: spiffe_id.to_string(),
+            issued_at: now - 1,
+            expires_at: now + 3_600,
+            revoked_at: None,
+        })
+        .await
+        .expect("record the executor's issued SVID");
+}
+
+/// A QUIC client configuration presenting `svid`, trusting `pki`'s gateway.
+fn executor_client_config(pki: &ExecutorPki, svid: &ExecutorLeaf) -> quinn::ClientConfig {
+    let mut crypto = rustls::ClientConfig::builder()
+        .with_root_certificates(pki.roots())
+        .with_client_auth_cert(
+            vec![rustls::pki_types::CertificateDer::from(
+                svid.cert_der.clone(),
+            )],
+            rustls::pki_types::PrivateKeyDer::try_from(svid.key_der.clone()).expect("client key"),
+        )
+        .expect("executor TLS config");
+    crypto.alpn_protocols = vec![b"hq-29".to_vec()];
+    quinn::ClientConfig::new(Arc::new(
+        quinn::crypto::rustls::QuicClientConfig::try_from(crypto).expect("QUIC client config"),
+    ))
+}
+
+/// An executor that PREDATES operation programs, connected to an
+/// [`OperationGateway`]: its own SVID, a `Hello` that advertises no
+/// capability (written here, because the production enrollment pool always
+/// advertises `operations.program` now), then the production fenced pull-RPC
+/// dispatcher over the production `InVmLocalServices` without an operation
+/// runner — what an executor built before operation executions serves.
+struct LegacyExecutor {
+    id: String,
+    connection: quinn::Connection,
+    serving: tokio::task::JoinHandle<()>,
+    _endpoint: quinn::Endpoint,
+}
+
+impl LegacyExecutor {
+    async fn connect(
+        cell: &ByoCell,
+        pki: &ExecutorPki,
+        gateway: &OperationGateway,
+        tenant: &ByoTenant,
+        tag: &str,
+    ) -> Self {
+        use ah_connectivity::control_messages::{AuthzContext, ControlMessage, Hello};
+        let id = format!("gwh-{tag}-{}", uniq());
+        let spiffe_id = format!("spiffe://executors.agentharbor.test/ah/executor/{id}");
+        let svid = pki.leaf(&spiffe_id, &[], true);
+        record_executor_svid(cell, tenant, &id, &spiffe_id, &svid).await;
+
+        let mut endpoint =
+            quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).expect("client endpoint");
+        endpoint.set_default_client_config(executor_client_config(pki, &svid));
+        let connection = endpoint
+            .connect(gateway.addr, "localhost")
+            .expect("start the QUIC handshake")
+            .await
+            .expect("complete the mTLS handshake");
+        let hello = Hello::new(id.clone(), AuthzContext::new(tenant.org_id.clone()));
+        let (mut send, mut recv) = connection.open_bi().await.expect("open the control stream");
+        send.write_all(&serde_json::to_vec(&ControlMessage::Hello(hello)).expect("encode Hello"))
+            .await
+            .expect("send Hello");
+        send.finish().expect("finish Hello");
+        let ack = tokio::time::timeout(Duration::from_secs(30), recv.read_to_end(1024 * 1024))
+            .await
+            .expect("HelloAck in time")
+            .expect("read HelloAck");
+        match serde_json::from_slice::<ControlMessage>(&ack) {
+            Ok(ControlMessage::HelloAck(ack)) if ack.authorized => {}
+            other => panic!("the gateway refused executor {id}: {other:?}"),
+        }
+
+        let services: Arc<dyn ah_cli::server::pull_rpc_dispatcher::LocalServices> =
+            Arc::new(ah_cli::server::in_vm_local_services::InVmLocalServices::new());
+        let journal = Database::open_in_memory().await.expect("executor-local journal");
+        let fence =
+            ah_cli::server::pull_rpc_dispatcher::ExecutorEpochFence::new(journal.pool().clone());
+        let serving_connection = connection.clone();
+        let serving = tokio::spawn(async move {
+            let _journal = journal;
+            ah_cli::server::pull_rpc_dispatcher::serve_connection_fenced(
+                serving_connection,
+                services,
+                fence,
+            )
+            .await;
+        });
+        gateway.wait_connected(&id, &tenant.org_id).await;
+        cell.record(format!("legacy executor {id} connected"));
+        Self {
+            id,
+            connection,
+            serving,
+            _endpoint: endpoint,
+        }
+    }
+
+    fn disconnect(&self) {
+        self.connection.close(0u32.into(), b"executor stopped");
+        self.serving.abort();
+    }
+}
+
+/// The [`ah_cli::server::enrollment_pool::Connector`] a [`PooledExecutor`]'s
+/// enrollment pool dials the gateway with: one mTLS QUIC connection
+/// presenting the executor's SVID, as the production connector dials with
+/// the SVID its identity provider hands it. [`Self::crash`] makes the
+/// executor vanish: its live connection is closed and every reconnect
+/// attempt fails, as when its host dies.
+struct GatewayConnector {
+    client: quinn::ClientConfig,
+    gateway: std::net::SocketAddr,
+    crashed: std::sync::atomic::AtomicBool,
+    live: std::sync::Mutex<Option<quinn::Connection>>,
+    /// Every endpoint dialed from, kept for as long as its connection lives.
+    endpoints: std::sync::Mutex<Vec<quinn::Endpoint>>,
+}
+
+#[async_trait::async_trait]
+impl ah_cli::server::enrollment_pool::Connector for GatewayConnector {
+    async fn connect(
+        &self,
+        entry: &ah_enroll_config::EnrollmentEntry,
+    ) -> anyhow::Result<quinn::Connection> {
+        if self.crashed.load(Ordering::SeqCst) {
+            anyhow::bail!("executor {} has crashed", entry.name);
+        }
+        let mut endpoint = quinn::Endpoint::client("127.0.0.1:0".parse()?)?;
+        endpoint.set_default_client_config(self.client.clone());
+        let connection = endpoint.connect(self.gateway, "localhost")?.await?;
+        self.endpoints
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .push(endpoint);
+        *self.live.lock().unwrap_or_else(|poison| poison.into_inner()) = Some(connection.clone());
+        Ok(connection)
+    }
+}
+
+impl GatewayConnector {
+    fn crash(&self) {
+        self.crashed.store(true, Ordering::SeqCst);
+        if let Some(connection) =
+            self.live.lock().unwrap_or_else(|poison| poison.into_inner()).take()
+        {
+            connection.close(0u32.into(), b"executor crashed");
+        }
+    }
+}
+
+/// An organization executor running the PRODUCTION enrollment daemon path:
+/// an `ah_enroll_config::EnrollmentEntry` (its identity from a bootstrap
+/// payload, its workflow commands from its `operations-config`) driven by
+/// the production `EnrollmentPool` — `drive_connection` builds the
+/// operation runner from the entry (`OperationRunner::for_this_process`),
+/// sends the `Hello` advertising its `operations.program` capability, and
+/// serves the gateway's commands through the fenced pull-RPC dispatcher over
+/// `InVmLocalServices` — over a real mTLS QUIC connection
+/// ([`GatewayConnector`]).
+struct PooledExecutor {
+    id: String,
+    pool: ah_cli::server::enrollment_pool::EnrollmentPool,
+    connector: Arc<GatewayConnector>,
+}
+
+impl PooledExecutor {
+    /// Enroll and connect an executor of `tenant`'s organization, its state
+    /// under `dir`, registering the workflow commands of the
+    /// `operations-config` at `operations_config` (none when `None`).
+    async fn connect(
+        cell: &ByoCell,
+        pki: &ExecutorPki,
+        gateway: &OperationGateway,
+        tenant: &ByoTenant,
+        tag: &str,
+        dir: &std::path::Path,
+        operations_config: Option<&std::path::Path>,
+    ) -> Self {
+        let id = format!("gwh-{tag}-{}", uniq());
+        let spiffe_id = format!("spiffe://executors.agentharbor.test/ah/executor/{id}");
+        let svid = pki.leaf(&spiffe_id, &[], true);
+        record_executor_svid(cell, tenant, &id, &spiffe_id, &svid).await;
+
+        // The bootstrap payload the enrollment mint leaves on disk, naming the
+        // executor and its organization (`derive_hello_identity`).
+        std::fs::create_dir_all(dir).expect("the executor's state directory");
+        let bootstrap = dir.join(format!("{id}-bootstrap.json"));
+        std::fs::write(
+            &bootstrap,
+            serde_json::json!({"vm_id": id, "tenant_id": tenant.org_id}).to_string(),
+        )
+        .expect("write the executor's bootstrap payload");
+        let mut entry =
+            ah_enroll_config::EnrollmentEntry::new(id.clone(), cell.server().base.clone());
+        entry.bootstrap_source = Some(bootstrap);
+        entry.operations_config = operations_config.map(std::path::Path::to_path_buf);
+
+        let connector = Arc::new(GatewayConnector {
+            client: executor_client_config(pki, &svid),
+            gateway: gateway.addr,
+            crashed: std::sync::atomic::AtomicBool::new(false),
+            live: std::sync::Mutex::new(None),
+            endpoints: std::sync::Mutex::new(Vec::new()),
+        });
+        let pool = ah_cli::server::enrollment_pool::EnrollmentPool::new(
+            ah_cli::server::enrollment_pool::PoolConfig::new(connector.clone())
+                .with_backoff(ah_cli::server::enrollment_pool::BackoffPolicy::tight_for_tests())
+                .with_heartbeat(ah_cli::server::enrollment_pool::HeartbeatPolicy {
+                    interval: Duration::from_secs(1),
+                }),
+        );
+        pool.start(&ah_enroll_config::EnrollmentRegistry {
+            version: ah_enroll_config::CURRENT_SCHEMA_VERSION,
+            default: Some(id.clone()),
+            enrollments: vec![entry],
+        })
+        .await;
+        gateway.wait_connected(&id, &tenant.org_id).await;
+        cell.record(format!("pooled executor {id} connected"));
+        Self {
+            id,
+            pool,
+            connector,
+        }
+    }
+
+    /// The executor dies: its connection drops, its dispatcher stops with
+    /// it, and it never reconnects.
+    fn crash(&self) {
+        self.connector.crash();
+    }
+
+    async fn shutdown(&self) {
+        self.connector.crash();
+        self.pool.shutdown().await;
+    }
+}
+
+/// Write an executor `operations-config` at `path` registering `name` as a
+/// workflow command running `program` with `sh`, with `extra` TOML lines of
+/// registration.
+fn write_operations_config(
+    path: &std::path::Path,
+    name: &str,
+    program: &std::path::Path,
+    extra: &str,
+) {
+    std::fs::write(
+        path,
+        format!(
+            "[operations.workflow-commands.{name}]\n\
+             program = \"{}\"\n\
+             interpreter = \"sh\"\n\
+             {extra}",
+            program.display()
+        ),
+    )
+    .expect("write the executor's operations-config");
+}
+
+/// Where `OperationRunner::for_this_process` — the runner the enrollment
+/// pool builds — keeps its run directories, in this test process.
+fn this_process_run_root() -> std::path::PathBuf {
+    std::env::temp_dir().join(format!("ah-operation-runs-{}", std::process::id()))
+}
+
+/// Give this test process an executor-local database of its own
+/// (`AH_DAEMON_DB_PATH`, where the enrollment pool keeps its epoch fence and
+/// command journal), so the journal recovery a pooled executor runs at its
+/// first connection never sweeps the journal of another test process. Set
+/// before the scenario's runtime starts; the directory is kept alive by the
+/// returned guard.
+fn isolate_executor_journal() -> tempfile::TempDir {
+    let dir = tempfile::tempdir().expect("the executor-local database directory");
+    std::env::set_var("AH_DAEMON_DB_PATH", dir.path().join("daemon.sqlite"));
+    dir
+}
+
+/// Run a hosted-operation scenario on a multi-threaded runtime built on the
+/// test's own thread, once [`isolate_executor_journal`] has set the
+/// executor-local database: the variable is set before any runtime thread
+/// exists, which is why the test builds its runtime rather than using
+/// `#[tokio::test]`.
+#[cfg(unix)]
+fn run_hosted_operation_scenario<Fut>(scenario: impl FnOnce() -> Fut)
+where
+    Fut: std::future::Future<Output = ()>,
+{
+    let _journal = isolate_executor_journal();
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("build the scenario runtime")
+        .block_on(scenario());
+}
+
+/// The whole stored document of an operation, read as the fixture superuser.
+async fn operation_document(admin: &AnyPool, operation_id: &str) -> serde_json::Value {
+    let document: String =
+        sqlx::query_scalar("SELECT document FROM task_operations WHERE operation_id = $1")
+            .bind(operation_id)
+            .fetch_one(admin)
+            .await
+            .unwrap_or_else(|error| panic!("read stored operation {operation_id}: {error}"));
+    serde_json::from_str(&document).expect("the stored document is JSON")
+}
+
+/// Wait until the execution lease of `operation_id` records that its run
+/// started (the dispatching replica saw a gateway claim the command).
+async fn wait_execution_started(admin: &AnyPool, operation_id: &str) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+    loop {
+        let started: Option<String> = sqlx::query_scalar(
+            "SELECT execution_started_at FROM task_operations WHERE operation_id = $1",
+        )
+        .bind(operation_id)
+        .fetch_one(admin)
+        .await
+        .expect("read the execution lease");
+        if started.is_some() {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "operation {operation_id}'s run was never recorded as started"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// Wait until `path` exists (a program wrote it), and return its trimmed text.
+async fn wait_file(path: &std::path::Path) -> String {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+    loop {
+        if let Ok(text) = std::fs::read_to_string(path) {
+            if !text.trim().is_empty() {
+                return text.trim().to_string();
+            }
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "{} never appeared",
+            path.display()
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// Whether process `pid` is alive (`kill -0`).
+fn process_alive(pid: &str) -> bool {
+    Command::new("kill")
+        .args(["-0", pid])
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map(|status| status.success())
+        .unwrap_or(false)
+}
+
+impl ByoCell {
+    /// `POST /api/v1/tasks` for `tenant`'s organization: a native task whose
+    /// own session is pinned to the organization's seeded executor, working
+    /// in `workspace` (a directory on this host, where the in-process
+    /// executors run).
+    async fn create_operations_task(
+        &self,
+        tenant: &ByoTenant,
+        workspace: &std::path::Path,
+    ) -> String {
+        let (status, body) = self
+            .post(
+                "/api/v1/tasks",
+                ByoAuth::Member(tenant),
+                serde_json::json!({
+                    "prompt": "GW hosted executions: a task that runs programs",
+                    "repo": {"mode": "none"},
+                    "runtime": {"type": "local"},
+                    "workspace_path": workspace.display().to_string(),
+                    "working_copy_mode": "in_place",
+                    "output": {"format": "text", "flavor": "native"},
+                    "agents": [{
+                        "agent": {"software": "Codex", "version": "latest"},
+                        "model": "gwh-model",
+                        "count": 1,
+                        "settings": {}
+                    }],
+                    "taskExecutor": {"engine": "native"},
+                    "labels": {"agentHarbor.executorId": tenant.executor_id}
+                }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::CREATED, "create the task: {body}");
+        body["task_id"].as_str().expect("task id").to_string()
+    }
+
+    /// A lifecycle request on an operation with `If-Match: *`.
+    async fn operation_action(
+        &self,
+        token: &str,
+        task_id: &str,
+        operation_id: &str,
+        action: &str,
+        body: serde_json::Value,
+    ) -> (StatusCode, serde_json::Value) {
+        let response = self
+            .client
+            .post(format!(
+                "{}/api/v1/tasks/{task_id}/operations/{operation_id}/{action}",
+                self.server().base
+            ))
+            .header("host", "agent-harbor.com")
+            .header(
+                reqwest::header::AUTHORIZATION,
+                format!("AhSdkToken {token}"),
+            )
+            .header("If-Match", "*")
+            .json(&body)
+            .send()
+            .await
+            .expect("send the operation action");
+        let status = StatusCode::from_u16(response.status().as_u16()).expect("HTTP status");
+        let text = response.text().await.expect("read the action response");
+        self.record(format!("POST {action} {operation_id} -> {status} {text}"));
+        (
+            status,
+            serde_json::from_str(&text).unwrap_or(serde_json::Value::String(text)),
+        )
+    }
+
+    async fn operation_kinds(&self, token: &str) -> Vec<String> {
+        let (status, body) = self.get("/api/v1/sdk", ByoAuth::Sdk(token)).await;
+        assert_eq!(status, StatusCode::OK, "GET /sdk: {body}");
+        body["contracts"]["operations"]["kinds"]
+            .as_array()
+            .unwrap_or_else(|| panic!("no operation kinds: {body}"))
+            .iter()
+            .filter_map(|kind| kind.as_str().map(str::to_string))
+            .collect()
+    }
+
+    async fn task_operation_count(&self, task_id: &str) -> i64 {
+        sqlx::query_scalar("SELECT count(*) FROM task_operations WHERE task_id = $1")
+            .bind(task_id)
+            .fetch_one(&self.admin)
+            .await
+            .expect("count the task's operations")
+    }
+
+    async fn task_session_count(&self, task_id: &str) -> i64 {
+        sqlx::query_scalar("SELECT count(*) FROM sessions WHERE task_id = $1")
+            .bind(task_id)
+            .fetch_one(&self.admin)
+            .await
+            .expect("count the task's sessions")
+    }
+
+    /// The log messages recorded on `session_id`.
+    async fn session_logs(&self, session_id: &str) -> Vec<String> {
+        let payloads: Vec<String> = sqlx::query_scalar(
+            "SELECT CAST(payload AS TEXT) FROM public.session_events \
+             WHERE session_id = $1 ORDER BY seq",
+        )
+        .bind(session_id)
+        .fetch_all(&self.admin)
+        .await
+        .expect("read the session's events");
+        payloads
+            .iter()
+            .filter_map(|payload| serde_json::from_str::<serde_json::Value>(payload).ok())
+            .filter(|event| event["type"] == "log")
+            .filter_map(|event| event["message"].as_str().map(str::to_string))
+            .collect()
+    }
+}
+
+/// Prints a finished cell's test log path if the test then fails: the
+/// scenario asserts after [`ByoCell::finish`], when the cell's own log guard
+/// is gone.
+struct LogOnPanic(std::path::PathBuf);
+
+impl Drop for LogOnPanic {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            let size = metadata(&self.0).map(|metadata| metadata.len()).unwrap_or(0);
+            let _ = writeln!(
+                std::io::stderr().lock(),
+                "test log: {} ({size} bytes)",
+                self.0.display()
+            );
+        }
+    }
+}
+
+impl ByoCell {
+    fn log_on_panic(&self) -> LogOnPanic {
+        LogOnPanic(self.log.lock().unwrap_or_else(|poison| poison.into_inner()).path.clone())
+    }
+}
+
+/// A script operation's request body.
+fn script_operation(key: &str, content: &str, extra: serde_json::Value) -> serde_json::Value {
+    let mut body = serde_json::json!({
+        "contractVersion": 1,
+        "kind": "script",
+        "key": key,
+        "asset": {
+            "path": format!("scripts/{}.sh", key.replace('/', "-")),
+            "digest": ah_rest_api_contract::workflow::bytes_digest(content.as_bytes()),
+            "interpreter": "sh",
+            "content": content,
+        },
+    });
+    if let (Some(body), Some(extra)) = (body.as_object_mut(), extra.as_object()) {
+        body.extend(extra.clone());
+    }
+    body
+}
+
+/// Graph-Workflows "Operation executions on an organization's executor": on
+/// the REAL hosted plane (forced-RLS PostgreSQL, the restricted logins, the
+/// production server), with a REAL executor gateway and REAL organization
+/// executors — the production connection handler, command worker, fenced
+/// pull-RPC dispatcher, `InVmLocalServices` and operation runner, over mTLS
+/// QUIC with SVIDs the gateway resolves in `issued_svids`; the programs are
+/// real processes.
+///
+/// * **Capability negotiation.** With only an executor that predates
+///   operation programs connected (it advertises nothing), `GET /sdk` offers
+///   neither kind and a well-formed `script` is `unsupported_operation_kind`
+///   with no operation and no session recorded. Once an executor advertising
+///   `operations.program` connects, both kinds are offered.
+/// * **A script runs on the executor** — not on the task's own (incapable)
+///   executor, not on the server — with its input, in the task workspace,
+///   with a private home and no credential in its environment, and settles
+///   with its typed, schema-checked result. Directive-shaped output (stdout,
+///   and a result string) executes nothing: the stdout is session log data,
+///   the result is returned verbatim, and no session but the execution is
+///   created.
+/// * **A registered workflow command resolves per organization**: the
+///   command the executor's own `operations-config` registers is pinned at
+///   its advertised digest and runs with the registration's and the
+///   request's arguments; an unregistered command and an input its schema
+///   refuses are typed refusals with nothing recorded.
+/// * **Cancel stops the program on the executor**: the dispatching replica
+///   finds its lease taken and sends `CancelOperation`, which the gateway
+///   delivers while the program's own command is still in flight.
+#[cfg(unix)]
+#[test]
+fn hosted_operations_run_scripts_and_workflows_on_the_orgs_executor() {
+    run_hosted_operation_scenario(
+        hosted_operations_run_scripts_and_workflows_on_the_orgs_executor_scenario,
+    );
+}
+
+#[cfg(unix)]
+async fn hosted_operations_run_scripts_and_workflows_on_the_orgs_executor_scenario() {
+    let work = tempfile::tempdir().expect("work directory");
+    let workspace = work.path().join("workspace");
+    std::fs::create_dir_all(&workspace).expect("the task workspace on the executor");
+    let workspace = std::fs::canonicalize(&workspace).expect("canonical workspace");
+
+    let cell = ByoCell::new("gwh-hosted-operations", false).await;
+    let _log = cell.log_on_panic();
+    let pki = ExecutorPki::new();
+    let gateway = OperationGateway::start(&cell, &pki).await;
+    let task_id = cell.create_operations_task(&cell.a, &workspace).await;
+    let token = cell.sdk_token(&cell.a, &task_id);
+
+    // --- An executor that predates operation programs: nothing offered. ---
+    let old = LegacyExecutor::connect(&cell, &pki, &gateway, &cell.a, "old").await;
+    let kinds_without = cell.operation_kinds(&token).await;
+    let sessions_before = cell.task_session_count(&task_id).await;
+    let operations_path = format!("/api/v1/tasks/{task_id}/operations");
+    let (refused_status, refused) = cell
+        .post(
+            &operations_path,
+            ByoAuth::Sdk(&token),
+            script_operation("refused/1", "true\n", serde_json::json!({})),
+        )
+        .await;
+    let operations_after_refusal = cell.task_operation_count(&task_id).await;
+    let sessions_after_refusal = cell.task_session_count(&task_id).await;
+
+    // --- An executor that runs operation programs, with a registered command.
+    let tool = work.path().join("lint-report.sh");
+    let tool_content = "set -eu\n\
+        target=$(sed -e 's/.*\"target\":\"\\([^\"]*\\)\".*/\\1/' \"$AH_OPERATION_INPUT\")\n\
+        printf '{\"findings\":3,\"target\":\"%s\",\"args\":\"%s\"}' \"$target\" \"$*\" > \"$AH_OPERATION_OUTPUT\"\n";
+    std::fs::write(&tool, tool_content).expect("write the registered program");
+    let registry = work.path().join("operations.toml");
+    std::fs::write(
+        &registry,
+        format!(
+            "[operations.workflow-commands.lint-report]\n\
+             program = \"{}\"\n\
+             interpreter = \"sh\"\n\
+             args = [\"--fixed\"]\n\
+             input-schema = {{ type = \"object\", required = [\"target\"] }}\n\
+             output-schema = {{ type = \"object\", required = [\"findings\"] }}\n",
+            tool.display()
+        ),
+    )
+    .expect("write the executor's operations-config");
+    let capable = PooledExecutor::connect(
+        &cell,
+        &pki,
+        &gateway,
+        &cell.a,
+        "capable",
+        &work.path().join("executor"),
+        Some(&registry),
+    )
+    .await;
+    let kinds_with = cell.operation_kinds(&token).await;
+
+    // --- A script, with directive-shaped output. ---
+    let script = "set -eu\n\
+        printf '%s\\n' '@run-script rm -rf /' '{\"directive\":\"spawn\",\"role\":\"manager\"}'\n\
+        printf 'a stderr line\\n' >&2\n\
+        printf '{\"input\":%s,\"home\":\"%s\",\"pwd\":\"%s\",\"sdkToken\":\"%s\",\"providerKey\":\"%s\",\"note\":\"@run-script rm -rf /\"}' \
+          \"$(cat \"$AH_OPERATION_INPUT\")\" \"$HOME\" \"$PWD\" \"${AH_SDK_TOKEN:-}\" \"${ANTHROPIC_API_KEY:-}\" > \"$AH_OPERATION_OUTPUT\"\n";
+    let script_request = script_operation(
+        "verify/1",
+        script,
+        serde_json::json!({
+            "input": {"revision": "abc123"},
+            "outputSchema": {"type": "object", "required": ["input", "note"]},
+        }),
+    );
+    let (script_status, script_created) = cell
+        .post(
+            &operations_path,
+            ByoAuth::Sdk(&token),
+            script_request.clone(),
+        )
+        .await;
+    let script_id = script_created["operation"]["id"].as_str().unwrap_or_default().to_string();
+    let script_settled =
+        stored_until_settled(&cell.admin, &script_id, Duration::from_secs(90)).await;
+    let script_session = script_settled["sessionId"].as_str().unwrap_or_default().to_string();
+    let script_placed = cell.assignment(&script_session).await;
+    cell.wait_session(&script_session, "completed").await;
+    let script_logs = cell.session_logs(&script_session).await;
+    let sessions_after_script = cell.task_session_count(&task_id).await;
+    let script_sessions = sessions_labelled_for(&cell.admin, &script_id).await;
+    let task_sessions: Vec<(String, String, Option<String>)> = sqlx::query_as(
+        "SELECT s.id, s.status, l.labels FROM sessions s \
+         LEFT JOIN task_launch_params l ON l.session_id = s.id \
+         WHERE s.task_id = $1 ORDER BY s.id",
+    )
+    .bind(&task_id)
+    .fetch_all(&cell.admin)
+    .await
+    .expect("list the task's sessions");
+    cell.record(format!(
+        "after the script: {sessions_after_script} sessions {task_sessions:?}; labelled for \
+         the script: {script_sessions:?}; operation {}",
+        operation_document(&cell.admin, &script_id).await["events"]
+    ));
+    for session in &script_sessions {
+        let history = cell.status_history(session).await;
+        let logs = cell.session_logs(session).await;
+        cell.record(format!(
+            "  session {session}: history={history:?} logs={logs:?}"
+        ));
+    }
+
+    // --- A registered workflow command, and its typed refusals. ---
+    let (workflow_status, workflow_created) = cell
+        .post(
+            &operations_path,
+            ByoAuth::Sdk(&token),
+            serde_json::json!({
+                "contractVersion": 1, "kind": "workflow", "key": "lint/1",
+                "command": "lint-report", "args": ["--strict"], "input": {"target": "src"}
+            }),
+        )
+        .await;
+    let workflow_id = workflow_created["operation"]["id"].as_str().unwrap_or_default().to_string();
+    let workflow_settled =
+        stored_until_settled(&cell.admin, &workflow_id, Duration::from_secs(90)).await;
+    let workflow_document = operation_document(&cell.admin, &workflow_id).await;
+    let workflow_placed = cell
+        .assignment(workflow_settled["sessionId"].as_str().unwrap_or_default())
+        .await;
+    let operations_before_refusals = cell.task_operation_count(&task_id).await;
+    let (unregistered_status, unregistered) = cell
+        .post(
+            &operations_path,
+            ByoAuth::Sdk(&token),
+            serde_json::json!({
+                "contractVersion": 1, "kind": "workflow", "key": "lint/missing",
+                "command": "not-registered-anywhere", "input": {"target": "src"}
+            }),
+        )
+        .await;
+    let (invalid_status, invalid) = cell
+        .post(
+            &operations_path,
+            ByoAuth::Sdk(&token),
+            serde_json::json!({
+                "contractVersion": 1, "kind": "workflow", "key": "lint/invalid",
+                "command": "lint-report", "input": {"path": "src"}
+            }),
+        )
+        .await;
+    let operations_after_refusals = cell.task_operation_count(&task_id).await;
+
+    // --- Cancel stops the program on the executor. ---
+    let pid_file = workspace.join("long.pid");
+    let (_, long_created) = cell
+        .post(
+            &operations_path,
+            ByoAuth::Sdk(&token),
+            script_operation(
+                "long/1",
+                &format!("echo $$ > {}\nexec sleep 120\n", pid_file.display()),
+                serde_json::json!({}),
+            ),
+        )
+        .await;
+    let long_id = long_created["operation"]["id"].as_str().unwrap_or_default().to_string();
+    let long_pid = wait_file(&pid_file).await;
+    let alive_before_cancel = process_alive(&long_pid);
+    let (cancel_status, _) = cell
+        .operation_action(&token, &task_id, &long_id, "cancel", serde_json::json!({}))
+        .await;
+    let long_settled = stored_until_settled(&cell.admin, &long_id, Duration::from_secs(60)).await;
+    let stop_deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+    while process_alive(&long_pid) && tokio::time::Instant::now() < stop_deadline {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let alive_after_cancel = process_alive(&long_pid);
+
+    // --- With the capable executor gone, a retry is still answered from the
+    // operation's record; only a NEW operation needs an executor. ---
+    capable.crash();
+    let gone_deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+    let kinds_after_crash = loop {
+        let kinds = cell.operation_kinds(&token).await;
+        if !kinds.iter().any(|kind| kind == "script")
+            || tokio::time::Instant::now() >= gone_deadline
+        {
+            break kinds;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    };
+    let (retry_status, retried) =
+        cell.post(&operations_path, ByoAuth::Sdk(&token), script_request).await;
+    let script_stored = operation_document(&cell.admin, &script_id).await["record"].clone();
+    let operations_before_new = cell.task_operation_count(&task_id).await;
+    let (new_after_crash_status, new_after_crash) = cell
+        .post(
+            &operations_path,
+            ByoAuth::Sdk(&token),
+            script_operation("verify/2", "true\n", serde_json::json!({})),
+        )
+        .await;
+    let operations_after_new = cell.task_operation_count(&task_id).await;
+
+    capable.shutdown().await;
+    old.disconnect();
+    gateway.stop();
+    let (old_id, capable_id, fake_id) = (
+        old.id.clone(),
+        capable.id.clone(),
+        cell.a.executor_id.clone(),
+    );
+    cell.finish().await;
+
+    // Capability negotiation.
+    assert!(
+        !kinds_without.iter().any(|kind| kind == "script" || kind == "workflow"),
+        "an executor that does not advertise operations.program offers neither kind: \
+         {kinds_without:?}"
+    );
+    assert_eq!(refused_status, StatusCode::BAD_REQUEST, "{refused}");
+    assert_eq!(refused["error"], "unsupported_operation_kind", "{refused}");
+    assert_eq!(
+        operations_after_refusal, 0,
+        "a refused script records no operation"
+    );
+    assert_eq!(
+        sessions_after_refusal, sessions_before,
+        "a refused script creates no session"
+    );
+    for kind in ["session", "script", "workflow", "wait"] {
+        assert!(
+            kinds_with.iter().any(|offered| offered == kind),
+            "with a capable executor connected, '{kind}' is offered: {kinds_with:?}"
+        );
+    }
+
+    // The script.
+    assert_eq!(script_status, StatusCode::CREATED, "{script_created}");
+    assert_eq!(script_settled["status"], "succeeded", "{script_settled}");
+    let result = &script_settled["result"];
+    assert_eq!(result["input"], serde_json::json!({"revision": "abc123"}));
+    assert_eq!(
+        result["note"], "@run-script rm -rf /",
+        "a directive-shaped result string is returned verbatim, as data"
+    );
+    assert_eq!(result["sdkToken"], "", "no SDK token reaches a program");
+    assert_eq!(
+        result["providerKey"], "",
+        "no provider key reaches a program"
+    );
+    assert_eq!(
+        std::fs::canonicalize(result["pwd"].as_str().unwrap_or_default()).ok(),
+        Some(workspace.clone()),
+        "the program runs in the task workspace"
+    );
+    assert!(
+        result["home"]
+            .as_str()
+            .unwrap_or_default()
+            .starts_with(&*this_process_run_root().to_string_lossy()),
+        "the program's home is its private run directory, under the executor process's own \
+         run root: {result}"
+    );
+    let placed = script_placed.expect("the execution session is placed");
+    assert_eq!(
+        placed.executor_id, capable_id,
+        "the script runs on the capable executor"
+    );
+    assert_ne!(placed.executor_id, old_id);
+    assert_ne!(placed.executor_id, fake_id);
+    assert!(
+        script_logs.iter().any(|log| log.contains("@run-script rm -rf /")),
+        "directive-shaped stdout is recorded as log data: {script_logs:?}"
+    );
+    assert!(
+        script_logs.iter().any(|log| log.contains("a stderr line")),
+        "stderr is recorded as log data: {script_logs:?}"
+    );
+    assert_eq!(
+        script_sessions,
+        vec![script_session.clone()],
+        "the script ran in exactly one execution session"
+    );
+    assert_eq!(
+        sessions_after_script,
+        sessions_after_refusal + 1,
+        "directive-shaped output executes nothing: only the execution session was added \
+         ({task_sessions:?})"
+    );
+
+    // The workflow command.
+    assert_eq!(workflow_status, StatusCode::CREATED, "{workflow_created}");
+    assert_eq!(
+        workflow_settled["status"], "succeeded",
+        "{workflow_settled}"
+    );
+    assert_eq!(
+        workflow_settled["result"],
+        serde_json::json!({"findings": 3, "target": "src", "args": "--fixed --strict"})
+    );
+    assert_eq!(
+        workflow_document["record"]["pinned"]["digest"],
+        serde_json::json!(ah_rest_api_contract::workflow::bytes_digest(
+            tool_content.as_bytes()
+        )),
+        "the operation pins the digest the executor advertised for its program"
+    );
+    assert_eq!(
+        workflow_placed.expect("the workflow's execution is placed").executor_id,
+        capable_id
+    );
+    assert_eq!(
+        unregistered["error"], "not_registered",
+        "{unregistered_status} {unregistered}"
+    );
+    assert!(
+        unregistered["supported"]
+            .as_array()
+            .is_some_and(|names| names.iter().any(|name| name == "lint-report")),
+        "the refusal names the commands the fleet registers: {unregistered}"
+    );
+    assert_eq!(
+        invalid["error"], "input_schema_violation",
+        "{invalid_status} {invalid}"
+    );
+    assert_eq!(
+        operations_after_refusals, operations_before_refusals,
+        "refused workflow requests record nothing"
+    );
+
+    // Cancel.
+    assert!(alive_before_cancel, "the long program was running");
+    assert!(
+        cancel_status.is_success(),
+        "cancel the long operation: {cancel_status}"
+    );
+    assert_eq!(long_settled["status"], "cancelled", "{long_settled}");
+    assert!(
+        !alive_after_cancel,
+        "cancelling the operation stops its program on the executor"
+    );
+
+    // An idempotent retry while no capable executor is connected.
+    assert!(
+        !kinds_after_crash.iter().any(|kind| kind == "script" || kind == "workflow"),
+        "with the capable executor gone, neither kind is offered: {kinds_after_crash:?}"
+    );
+    assert_eq!(
+        retry_status,
+        StatusCode::OK,
+        "a same-key retry is answered from the record: {retried}"
+    );
+    assert_eq!(retried["disposition"], "existing", "{retried}");
+    for field in [
+        "id",
+        "status",
+        "result",
+        "revision",
+        "attempts",
+        "sessionId",
+        "inputDigest",
+        "settledAt",
+    ] {
+        assert_eq!(
+            retried["operation"][field], script_stored[field],
+            "the retry returns the stored record ({field}): {retried}"
+        );
+    }
+    assert_eq!(retried["operation"]["id"], script_id.as_str());
+    assert_eq!(retried["operation"]["status"], "succeeded");
+    assert_eq!(
+        new_after_crash_status,
+        StatusCode::BAD_REQUEST,
+        "{new_after_crash}"
+    );
+    assert_eq!(
+        new_after_crash["error"], "unsupported_operation_kind",
+        "a NEW script needs a capable executor: {new_after_crash}"
+    );
+    assert_eq!(
+        operations_after_new, operations_before_new,
+        "the refused new script records nothing"
+    );
+}
+
+/// Graph-Workflows "Operation executions on an organization's executor": an
+/// executor that crashes mid-run interrupts the run exactly as a crashed
+/// server executor does. The dispatching replica stops renewing the
+/// operation's execution lease once the executor's gateway lease is gone, the
+/// lease lapses, and the operation progress driver — with no client reading —
+/// blocks a non-idempotent script as `effect_ambiguous` (it had started, so
+/// some of its effects may have happened; it is reconciled, never re-run) and
+/// retries an idempotent one, which succeeds on another executor of the fleet
+/// as attempt 2. Real hosted boot, real gateway, real executors; the "crash"
+/// closes the executor's connection, stops its dispatcher and kills its
+/// program.
+#[cfg(unix)]
+#[test]
+fn hosted_operation_executor_crash_blocks_or_retries_like_a_local_executor() {
+    run_hosted_operation_scenario(
+        hosted_operation_executor_crash_blocks_or_retries_like_a_local_executor_scenario,
+    );
+}
+
+#[cfg(unix)]
+async fn hosted_operation_executor_crash_blocks_or_retries_like_a_local_executor_scenario() {
+    let work = tempfile::tempdir().expect("work directory");
+    let workspace = work.path().join("workspace");
+    std::fs::create_dir_all(&workspace).expect("the task workspace on the executor");
+    let workspace = std::fs::canonicalize(&workspace).expect("canonical workspace");
+
+    let mut cell = ByoCell::new("gwh-hosted-crash", false).await;
+    let _log = cell.log_on_panic();
+    cell.stop().await;
+    cell.config.operation_execution_lease = Duration::from_secs(2);
+    cell.config.operation_progress_interval = Duration::from_millis(300);
+    cell.start().await;
+    let pki = ExecutorPki::new();
+    let gateway = OperationGateway::start(&cell, &pki).await;
+    let task_id = cell.create_operations_task(&cell.a, &workspace).await;
+    let token = cell.sdk_token(&cell.a, &task_id);
+    let operations_path = format!("/api/v1/tasks/{task_id}/operations");
+
+    // A non-idempotent script, interrupted by its executor's crash.
+    let first = PooledExecutor::connect(
+        &cell,
+        &pki,
+        &gateway,
+        &cell.a,
+        "first",
+        &work.path().join("executor-first"),
+        None,
+    )
+    .await;
+    let pid_file = workspace.join("non-idempotent.pid");
+    let (ambiguous_status, ambiguous_created) = cell
+        .post(
+            &operations_path,
+            ByoAuth::Sdk(&token),
+            script_operation(
+                "deploy/1",
+                &format!("echo $$ > {}\nexec sleep 120\n", pid_file.display()),
+                serde_json::json!({}),
+            ),
+        )
+        .await;
+    let ambiguous_id =
+        ambiguous_created["operation"]["id"].as_str().unwrap_or_default().to_string();
+    let pid = wait_file(&pid_file).await;
+    wait_execution_started(&cell.admin, &ambiguous_id).await;
+    first.crash();
+    let _ = Command::new("kill").args(["-9", &pid]).status();
+    let ambiguous = stored_until(
+        &cell.admin,
+        &ambiguous_id,
+        Duration::from_secs(90),
+        |stored| stored["status"] == "blocked",
+    )
+    .await;
+    let ambiguous_session = ambiguous["sessionId"].as_str().unwrap_or_default().to_string();
+    let ambiguous_sessions = sessions_labelled_for(&cell.admin, &ambiguous_id).await;
+    let (reconcile_status, _) = cell
+        .operation_action(
+            &token,
+            &task_id,
+            &ambiguous_id,
+            "reconcile",
+            serde_json::json!({"outcome": "performed", "result": {"deployed": true}}),
+        )
+        .await;
+    let reconciled = stored_operation(&cell.admin, &ambiguous_id).await;
+
+    // An idempotent script, retried on another executor after the crash.
+    let second = PooledExecutor::connect(
+        &cell,
+        &pki,
+        &gateway,
+        &cell.a,
+        "second",
+        &work.path().join("executor-second"),
+        None,
+    )
+    .await;
+    let retry_pid_file = workspace.join("idempotent.pid");
+    let (retried_status, retried_created) = cell
+        .post(
+            &operations_path,
+            ByoAuth::Sdk(&token),
+            script_operation(
+                "verify/retry",
+                &format!(
+                    "if [ \"$AH_OPERATION_ATTEMPT\" = 1 ]; then echo $$ > {}; exec sleep 120; fi\n\
+                     printf '{{\"attempt\":%s}}' \"$AH_OPERATION_ATTEMPT\" > \"$AH_OPERATION_OUTPUT\"\n",
+                    retry_pid_file.display()
+                ),
+                serde_json::json!({"idempotent": true}),
+            ),
+        )
+        .await;
+    let retried_id = retried_created["operation"]["id"].as_str().unwrap_or_default().to_string();
+    let retry_pid = wait_file(&retry_pid_file).await;
+    wait_execution_started(&cell.admin, &retried_id).await;
+    let first_attempt = stored_operation(&cell.admin, &retried_id).await;
+    let first_attempt_placed =
+        cell.assignment(first_attempt["sessionId"].as_str().unwrap_or_default()).await;
+    // The executor the retry lands on connects before the crash, so the
+    // driver's retry is placed the moment the run is found interrupted.
+    let third = PooledExecutor::connect(
+        &cell,
+        &pki,
+        &gateway,
+        &cell.a,
+        "third",
+        &work.path().join("executor-third"),
+        None,
+    )
+    .await;
+    second.crash();
+    let _ = Command::new("kill").args(["-9", &retry_pid]).status();
+    let retried = stored_until(
+        &cell.admin,
+        &retried_id,
+        Duration::from_secs(90),
+        |stored| stored["status"] == "succeeded" || stored["status"] == "blocked",
+    )
+    .await;
+    let retried_document = operation_document(&cell.admin, &retried_id).await;
+    let retry_placed = cell.assignment(retried["sessionId"].as_str().unwrap_or_default()).await;
+    // The latest status event decides a session's status (the stored row can
+    // lag it), as every read path reads it.
+    let first_session_status = cell
+        .status_history(first_attempt["sessionId"].as_str().unwrap_or_default())
+        .await
+        .last()
+        .cloned()
+        .unwrap_or_default();
+
+    for id in [&ambiguous_id, &retried_id] {
+        let document = operation_document(&cell.admin, id).await;
+        cell.record(format!(
+            "operation {id}: record={} events={} report={} claim={}",
+            document["record"],
+            document["events"],
+            document["executionReport"],
+            document["dispatchClaim"]
+        ));
+        for session in sessions_labelled_for(&cell.admin, id).await {
+            let history = cell.status_history(&session).await;
+            let logs = cell.session_logs(&session).await;
+            let placed = cell.assignment(&session).await.map(|a| (a.executor_id, a.status));
+            cell.record(format!(
+                "  session {session}: placed={placed:?} history={history:?} logs={logs:?}"
+            ));
+        }
+    }
+    for executor in [&first, &second, &third] {
+        executor.shutdown().await;
+    }
+    gateway.stop();
+    let (second_id, third_id) = (second.id.clone(), third.id.clone());
+    cell.finish().await;
+
+    assert_eq!(ambiguous_status, StatusCode::CREATED, "{ambiguous_created}");
+    assert_eq!(ambiguous["status"], "blocked", "{ambiguous}");
+    assert_eq!(
+        ambiguous["error"], "effect_ambiguous",
+        "an interrupted non-idempotent run is ambiguous, never re-run: {ambiguous}"
+    );
+    assert_eq!(
+        ambiguous_sessions,
+        vec![ambiguous_session],
+        "an ambiguous run is not dispatched again"
+    );
+    assert!(
+        reconcile_status.is_success(),
+        "reconcile: {reconcile_status}"
+    );
+    assert_eq!(reconciled["status"], "succeeded", "{reconciled}");
+    assert_eq!(reconciled["result"], serde_json::json!({"deployed": true}));
+
+    assert_eq!(retried_status, StatusCode::CREATED, "{retried_created}");
+    assert_eq!(
+        first_attempt_placed.expect("attempt 1 is placed").executor_id,
+        second_id,
+        "attempt 1 ran on the executor that crashed"
+    );
+    assert_eq!(retried["status"], "succeeded", "{retried}");
+    assert_eq!(retried["result"], serde_json::json!({"attempt": 2}));
+    assert_eq!(
+        retried_document["record"]["attempts"], 2,
+        "{retried_document}"
+    );
+    assert_eq!(
+        retry_placed.expect("attempt 2 is placed").executor_id,
+        third_id,
+        "the retry runs on the executor still connected"
+    );
+    // The driver records the interruption on the session (`failed`); a pass
+    // that first finds the attempt's session an orphan of the retried
+    // operation stops it (`cancelled`). Either way it has ended.
+    assert!(
+        matches!(first_session_status.as_str(), "failed" | "cancelled"),
+        "the interrupted attempt's session has ended: {first_session_status}"
+    );
+}
+
+/// Every task session of `task_id`, read as the fixture superuser.
+async fn task_session_ids(admin: &AnyPool, task_id: &str) -> Vec<String> {
+    sqlx::query_scalar("SELECT id FROM sessions WHERE task_id = $1 ORDER BY id")
+        .bind(task_id)
+        .fetch_all(admin)
+        .await
+        .expect("list the task's sessions")
+}
+
+/// How many durable commands were addressed to `executor_id` on behalf of
+/// `org_id`.
+async fn commands_for(admin: &AnyPool, executor_id: &str, org_id: &str) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM commands WHERE executor_id = $1 AND org_id = $2")
+        .bind(executor_id)
+        .bind(org_id)
+        .fetch_one(admin)
+        .await
+        .expect("count the executor's commands")
+}
+
+/// Graph-Workflows "Operation executions on an organization's executor" under
+/// Hosted-Tenant-Isolation: an organization's executions never reach another
+/// organization's executor, and another organization's executors decide
+/// nothing about what this one is offered. Real hosted boot, real gateway,
+/// real executors on the production enrollment pool, one per organization.
+///
+/// * With only org B's executor capable (it advertises `operations.program`
+///   and registers the workflow command `b-report`), org A's `GET /sdk` offers
+///   neither `script` nor `workflow`, and org A's `script` and `workflow`
+///   requests are `unsupported_operation_kind` with nothing recorded — while
+///   org B's `GET /sdk`, the positive control, offers both.
+/// * Once org A has a capable executor of its own (registering only
+///   `a-report`), org A's `workflow` request for B's `b-report` is
+///   `not_registered`, naming only A's command; A's script runs on A's
+///   executor; B's script runs on B's.
+/// * No command on behalf of org A is ever addressed to B's executor, and no
+///   session of A's task is ever placed on it.
+#[cfg(unix)]
+#[test]
+fn hosted_operations_never_reach_another_orgs_executor() {
+    run_hosted_operation_scenario(hosted_operations_never_reach_another_orgs_executor_scenario);
+}
+
+#[cfg(unix)]
+async fn hosted_operations_never_reach_another_orgs_executor_scenario() {
+    let work = tempfile::tempdir().expect("work directory");
+    let workspace_a = work.path().join("workspace-a");
+    let workspace_b = work.path().join("workspace-b");
+    for workspace in [&workspace_a, &workspace_b] {
+        std::fs::create_dir_all(workspace).expect("a task workspace on the executors");
+    }
+
+    let cell = ByoCell::new("gwh-hosted-isolation", false).await;
+    let _log = cell.log_on_panic();
+    let pki = ExecutorPki::new();
+    let gateway = OperationGateway::start(&cell, &pki).await;
+    let task_a = cell.create_operations_task(&cell.a, &workspace_a).await;
+    let token_a = cell.sdk_token(&cell.a, &task_a);
+    let task_b = cell.create_operations_task(&cell.b, &workspace_b).await;
+    let token_b = cell.sdk_token(&cell.b, &task_b);
+    let operations_a = format!("/api/v1/tasks/{task_a}/operations");
+    let operations_b = format!("/api/v1/tasks/{task_b}/operations");
+    let result_script =
+        |org: &str| format!("printf '{{\"org\":\"{org}\"}}' > \"$AH_OPERATION_OUTPUT\"\n");
+    let b_report = serde_json::json!({
+        "contractVersion": 1, "kind": "workflow", "key": "cross/workflow",
+        "command": "b-report"
+    });
+
+    // --- Only org B's executor runs operation programs. ---
+    let b_tool = work.path().join("b-report.sh");
+    std::fs::write(&b_tool, result_script("b")).expect("write B's registered program");
+    let b_registry = work.path().join("b-operations.toml");
+    write_operations_config(&b_registry, "b-report", &b_tool, "");
+    let b_executor = PooledExecutor::connect(
+        &cell,
+        &pki,
+        &gateway,
+        &cell.b,
+        "b-capable",
+        &work.path().join("executor-b"),
+        Some(&b_registry),
+    )
+    .await;
+    let kinds_b = cell.operation_kinds(&token_b).await;
+    let kinds_a_with_only_b = cell.operation_kinds(&token_a).await;
+    let (a_script_status, a_script) = cell
+        .post(
+            &operations_a,
+            ByoAuth::Sdk(&token_a),
+            script_operation("cross/script", &result_script("a"), serde_json::json!({})),
+        )
+        .await;
+    let (a_workflow_status, a_workflow) =
+        cell.post(&operations_a, ByoAuth::Sdk(&token_a), b_report.clone()).await;
+    let a_operations_with_only_b = cell.task_operation_count(&task_a).await;
+
+    // --- Org A gets a capable executor of its own, registering `a-report`. ---
+    let a_tool = work.path().join("a-report.sh");
+    std::fs::write(&a_tool, result_script("a")).expect("write A's registered program");
+    let a_registry = work.path().join("a-operations.toml");
+    write_operations_config(&a_registry, "a-report", &a_tool, "");
+    let a_executor = PooledExecutor::connect(
+        &cell,
+        &pki,
+        &gateway,
+        &cell.a,
+        "a-capable",
+        &work.path().join("executor-a"),
+        Some(&a_registry),
+    )
+    .await;
+    let kinds_a = cell.operation_kinds(&token_a).await;
+    let (cross_status, cross) =
+        cell.post(&operations_a, ByoAuth::Sdk(&token_a), b_report.clone()).await;
+    let a_operations_after_cross = cell.task_operation_count(&task_a).await;
+    let (own_status, own_created) = cell
+        .post(
+            &operations_a,
+            ByoAuth::Sdk(&token_a),
+            script_operation("own/script", &result_script("a"), serde_json::json!({})),
+        )
+        .await;
+    let own_id = own_created["operation"]["id"].as_str().unwrap_or_default().to_string();
+    let own = stored_until_settled(&cell.admin, &own_id, Duration::from_secs(90)).await;
+    let own_placed = cell.assignment(own["sessionId"].as_str().unwrap_or_default()).await;
+    let (b_status, b_created) = cell
+        .post(
+            &operations_b,
+            ByoAuth::Sdk(&token_b),
+            script_operation("b/script", &result_script("b"), serde_json::json!({})),
+        )
+        .await;
+    let b_id = b_created["operation"]["id"].as_str().unwrap_or_default().to_string();
+    let b_settled = stored_until_settled(&cell.admin, &b_id, Duration::from_secs(90)).await;
+    let b_placed = cell.assignment(b_settled["sessionId"].as_str().unwrap_or_default()).await;
+
+    let mut a_sessions_on_b = Vec::new();
+    for session in task_session_ids(&cell.admin, &task_a).await {
+        if let Some(placed) = cell.assignment(&session).await {
+            if placed.executor_id == b_executor.id {
+                a_sessions_on_b.push(session);
+            }
+        }
+    }
+    let a_commands_on_b = commands_for(&cell.admin, &b_executor.id, &cell.a.org_id).await;
+    let b_commands_on_b = commands_for(&cell.admin, &b_executor.id, &cell.b.org_id).await;
+
+    a_executor.shutdown().await;
+    b_executor.shutdown().await;
+    gateway.stop();
+    let (a_executor_id, b_executor_id) = (a_executor.id.clone(), b_executor.id.clone());
+    cell.finish().await;
+
+    for kind in ["script", "workflow"] {
+        assert!(
+            kinds_b.iter().any(|offered| offered == kind),
+            "org B's own capable executor offers '{kind}' to org B: {kinds_b:?}"
+        );
+        assert!(
+            !kinds_a_with_only_b.iter().any(|offered| offered == kind),
+            "another organization's capable executor offers org A no '{kind}': \
+             {kinds_a_with_only_b:?}"
+        );
+        assert!(
+            kinds_a.iter().any(|offered| offered == kind),
+            "org A's own capable executor offers '{kind}': {kinds_a:?}"
+        );
+    }
+    for (status, body) in [
+        (a_script_status, &a_script),
+        (a_workflow_status, &a_workflow),
+    ] {
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(body["error"], "unsupported_operation_kind", "{body}");
+    }
+    assert_eq!(
+        a_operations_with_only_b, 0,
+        "org A's refused requests record nothing"
+    );
+
+    assert_eq!(
+        cross["error"], "not_registered",
+        "another organization's workflow command is not registered for org A: \
+         {cross_status} {cross}"
+    );
+    let registered = cross["supported"].as_array().cloned().unwrap_or_default();
+    assert!(
+        registered.iter().any(|name| name == "a-report"),
+        "the refusal names org A's own commands: {cross}"
+    );
+    assert!(
+        !registered.iter().any(|name| name == "b-report"),
+        "the refusal never names another organization's commands: {cross}"
+    );
+    assert_eq!(
+        a_operations_after_cross, a_operations_with_only_b,
+        "the refused workflow records nothing"
+    );
+
+    assert_eq!(own_status, StatusCode::CREATED, "{own_created}");
+    assert_eq!(own["status"], "succeeded", "{own}");
+    assert_eq!(own["result"], serde_json::json!({"org": "a"}));
+    assert_eq!(
+        own_placed.expect("org A's script is placed").executor_id,
+        a_executor_id,
+        "org A's script runs on org A's executor"
+    );
+    assert_eq!(b_status, StatusCode::CREATED, "{b_created}");
+    assert_eq!(b_settled["status"], "succeeded", "{b_settled}");
+    assert_eq!(
+        b_placed.expect("org B's script is placed").executor_id,
+        b_executor_id,
+        "org B's script runs on org B's executor"
+    );
+    assert!(
+        a_sessions_on_b.is_empty(),
+        "no session of org A's task is placed on org B's executor: {a_sessions_on_b:?}"
+    );
+    assert_eq!(
+        a_commands_on_b, 0,
+        "no command on behalf of org A is addressed to org B's executor"
+    );
+    assert!(
+        b_commands_on_b >= 1,
+        "org B's executor received org B's command (the count above is not vacuous)"
+    );
+}
+
+/// Durable-Execution-State-and-HA M5 under the restricted hosted executor
+/// gateway login: a gateway still waiting on an `ExecuteOperation` keeps its
+/// claim on the command alive (`CommandStore::renew_claim`, every third of
+/// the claim TTL), so a program that outlives the TTL is neither reclaimed
+/// nor redelivered. The gateway claims for 3 s instead of the production
+/// 60 s (`spawn_command_dispatch_worker_with_claim_ttl`) so one 7 s program
+/// outlives the original claim twice; the claim's deadline is observed
+/// moving forward on the PostgreSQL row while the program runs, and the
+/// command is delivered once, runs once and succeeds.
+#[cfg(unix)]
+#[test]
+fn hosted_operation_gateway_keeps_a_long_runs_claim_alive() {
+    run_hosted_operation_scenario(hosted_operation_gateway_keeps_a_long_runs_claim_alive_scenario);
+}
+
+/// A `commands` row as the keep-alive test reads it: command id, state,
+/// claim deadline, attempt count and completion time.
+type CommandRow = (String, String, Option<String>, i64, Option<String>);
+
+#[cfg(unix)]
+async fn hosted_operation_gateway_keeps_a_long_runs_claim_alive_scenario() {
+    const CLAIM_TTL_SECS: i64 = 3;
+    let work = tempfile::tempdir().expect("work directory");
+    let workspace = work.path().join("workspace");
+    std::fs::create_dir_all(&workspace).expect("the task workspace on the executor");
+
+    let cell = ByoCell::new("gwh-hosted-claim-keepalive", false).await;
+    let _log = cell.log_on_panic();
+    let pki = ExecutorPki::new();
+    let gateway = OperationGateway::start_with_claim_ttl(&cell, &pki, CLAIM_TTL_SECS).await;
+    let task_id = cell.create_operations_task(&cell.a, &workspace).await;
+    let token = cell.sdk_token(&cell.a, &task_id);
+    let executor = PooledExecutor::connect(
+        &cell,
+        &pki,
+        &gateway,
+        &cell.a,
+        "long",
+        &work.path().join("executor"),
+        None,
+    )
+    .await;
+
+    let runs = workspace.join("runs.log");
+    let (created_status, created) = cell
+        .post(
+            &format!("/api/v1/tasks/{task_id}/operations"),
+            ByoAuth::Sdk(&token),
+            script_operation(
+                "long/claim",
+                &format!(
+                    "echo run >> {}\nsleep 7\nprintf '{{\"slept\":true}}' > \"$AH_OPERATION_OUTPUT\"\n",
+                    runs.display()
+                ),
+                serde_json::json!({}),
+            ),
+        )
+        .await;
+    let operation_id = created["operation"]["id"].as_str().unwrap_or_default().to_string();
+
+    // Watch the program's command while it runs: its claim deadline, as the
+    // gateway keeps extending it.
+    wait_file(&runs).await;
+    let mut deadlines: Vec<String> = Vec::new();
+    let watch_deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+    let command_row = loop {
+        let row: Option<CommandRow> = sqlx::query_as(
+            "SELECT command_id, state, claim_deadline, CAST(attempt_count AS BIGINT), \
+             completed_at FROM commands WHERE executor_id = $1 AND verb = 'execute_operation'",
+        )
+        .bind(&executor.id)
+        .fetch_optional(&cell.admin)
+        .await
+        .expect("read the program's command");
+        if let Some((_, state, Some(deadline), _, _)) = row.as_ref() {
+            if matches!(state.as_str(), "claimed" | "sent") && deadlines.last() != Some(deadline) {
+                deadlines.push(deadline.clone());
+            }
+        }
+        let finished = row.as_ref().is_some_and(|(_, state, _, _, _)| {
+            !matches!(state.as_str(), "queued" | "claimed" | "sent")
+        });
+        if finished || tokio::time::Instant::now() >= watch_deadline {
+            break row;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    };
+    let settled = stored_until_settled(&cell.admin, &operation_id, Duration::from_secs(60)).await;
+    let runs_recorded = std::fs::read_to_string(&runs).unwrap_or_default();
+    cell.record(format!(
+        "claim deadlines observed: {deadlines:?}; command: {command_row:?}"
+    ));
+
+    executor.shutdown().await;
+    gateway.stop();
+    cell.finish().await;
+
+    assert_eq!(created_status, StatusCode::CREATED, "{created}");
+    assert_eq!(settled["status"], "succeeded", "{settled}");
+    assert_eq!(settled["result"], serde_json::json!({"slept": true}));
+    assert_eq!(
+        runs_recorded.lines().count(),
+        1,
+        "the program ran exactly once: {runs_recorded:?}"
+    );
+    let (_, state, _, attempts, completed_at) =
+        command_row.expect("the program's command was recorded");
+    assert_eq!(state, "succeeded", "the command succeeded");
+    assert_eq!(
+        attempts, 1,
+        "the command was claimed and delivered once, never reclaimed and redelivered"
+    );
+    assert!(
+        deadlines.len() >= 2,
+        "the gateway extended the claim while the program ran: {deadlines:?}"
+    );
+    let first = deadlines.first().cloned().unwrap_or_default();
+    assert!(
+        deadlines.last().is_some_and(|last| *last > first),
+        "the claim deadline moved forward: {deadlines:?}"
+    );
+    assert!(
+        completed_at.as_deref().is_some_and(|completed| completed > first.as_str()),
+        "the program outlived its original claim ({first}), so only the keep-alive kept it: \
+         completed {completed_at:?}"
     );
 }

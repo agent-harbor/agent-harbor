@@ -3607,6 +3607,32 @@ fn validate_security_config(config: &ServerConfig) -> ServerResult<()> {
                 .join(", ")
         )));
     }
+    // `[operations.workflow-commands]` names programs on THIS server. A
+    // deployment that places sessions on the organizations' executors runs
+    // no tenant work here, and its registry would be the operator's, not an
+    // organization's: an organization registers workflow commands on its own
+    // executors, which advertise them (`handlers::operations::pin_execution`;
+    // specs/Graph-Workflows.md §"Operation executions on an organization's
+    // executor").
+    if crate::hosted_placement::session_execution(config)
+        != crate::hosted_placement::SessionExecution::Local
+        && !config.operations.workflow_commands.is_empty()
+    {
+        return Err(ServerError::Internal(format!(
+            "this deployment runs sessions on the organizations' own executors, so the \
+             configured [operations.workflow-commands] ({}) would name programs on the server, \
+             which runs no tenant work; an organization registers workflow commands in its \
+             executors' operations-config instead. Remove them from this deployment's \
+             configuration",
+            config
+                .operations
+                .workflow_commands
+                .keys()
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(", ")
+        )));
+    }
     if config.deployment_mode == crate::config::DeploymentMode::MultiTenant
         && config.platform.enabled
         && !config.platform.local_identity_fixtures_enabled
@@ -4878,6 +4904,53 @@ mod tests {
         };
         validate_security_config(&single)
             .expect("a single-tenant server keeps its integration registry");
+    }
+
+    /// `[operations.workflow-commands]` names programs on the server: a
+    /// deployment that places sessions on the organizations' executors
+    /// (real-hosted, with or without its executor gateway) refuses to start
+    /// with one, while a deployment whose own executor runs executions —
+    /// single-tenant, or the hosted shape's local identity fixtures — keeps
+    /// it.
+    #[test]
+    fn hosted_configs_refuse_a_server_side_workflow_command_registry() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let path = temp.path().join("operations.toml");
+        std::fs::write(
+            &path,
+            "[operations.workflow-commands.lint-report]\nprogram = \"/opt/tools/lint.sh\"\n",
+        )
+        .expect("write registry");
+        let registry = ServerConfig::default()
+            .load_toml_file(&path.to_string_lossy())
+            .expect("load registry")
+            .operations;
+        assert_eq!(registry.workflow_commands.len(), 1);
+
+        for byo in [false, true] {
+            let mut hosted = valid_real_hosted_config();
+            hosted.platform.byo_executor_enabled = byo;
+            hosted.operations = registry.clone();
+            let error = validate_security_config(&hosted)
+                .expect_err("a hosted config with workflow commands must be refused")
+                .to_string();
+            assert!(
+                error.contains("operations-config") && error.contains("lint-report"),
+                "byo={byo}: {error}"
+            );
+        }
+
+        let mut fixtures = valid_real_hosted_config();
+        fixtures.platform.local_identity_fixtures_enabled = true;
+        fixtures.operations = registry.clone();
+        validate_security_config(&fixtures)
+            .expect("the hosted shape's local fixtures run executions on the server's executor");
+        let single = ServerConfig {
+            operations: registry,
+            ..ServerConfig::default()
+        };
+        validate_security_config(&single)
+            .expect("a single-tenant server keeps its workflow-command registry");
     }
 
     #[test]

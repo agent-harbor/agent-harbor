@@ -383,6 +383,7 @@ async fn run_install(paths: &paths::EnrollmentPaths, args: InstallArgs) -> Resul
         // An operator install is an assertion, not a reconciliation outcome;
         // clear any diagnostic a previous auto row left behind.
         last_error: None,
+        operations_config: None,
     };
 
     let replaced = registry.upsert(entry);

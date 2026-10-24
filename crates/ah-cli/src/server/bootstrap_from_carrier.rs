@@ -1500,6 +1500,7 @@ fn seed_enrollment(
         // daemon, so the row is operator-owned.
         source: EnrollmentSource::Operator,
         last_error: None,
+        operations_config: None,
     };
     let mut changed = match registry.get(&name) {
         Some(existing) if existing == &entry => false,
