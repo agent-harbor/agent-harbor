@@ -12112,6 +12112,20 @@ optional = false
         );
     }
 
+    /// Whether `runtime_bin` (`docker` or `podman`) can reach its daemon:
+    /// `<runtime> info` succeeds. `Err` carries what it printed.
+    fn container_runtime_reachable(runtime_bin: &str) -> Result<(), String> {
+        match std::process::Command::new(runtime_bin).arg("info").output() {
+            Ok(output) if output.status.success() => Ok(()),
+            Ok(output) => Err(format!(
+                "`{runtime_bin} info` failed ({}): {}",
+                output.status,
+                String::from_utf8_lossy(&output.stderr).trim()
+            )),
+            Err(error) => Err(format!("`{runtime_bin} info` could not run: {error}")),
+        }
+    }
+
     #[tokio::test]
     #[serial_test::serial(env)]
     async fn e2e_image_backed_starting_points_devcontainer() {
@@ -12119,6 +12133,26 @@ optional = false
             ProviderNativeArtifactRef, StartingPointArtifactKind,
             StartingPointExecutionEnvironment, StartingPointExecutionEnvironmentKind,
         };
+
+        // The live image build needs a container runtime this user can
+        // reach. Where there is none (no daemon, or a socket the user may not
+        // open) the test records a skip naming the runtime's own error, so the
+        // skipped-tests report shows it; a job that provisions a runtime sets
+        // `AH_RUN_CI_SKIPPED_TESTS`, and there the same condition fails.
+        let runtime_bin = ah_vm::backends::docker::DockerOrchestrator::detect()
+            .map(|orchestrator| orchestrator.runtime_bin().to_string())
+            .unwrap_or_else(|| "docker".to_string());
+        if let Err(reason) = container_runtime_reachable(&runtime_bin) {
+            if std::env::var_os(ci_skip_tracker::RUN_CI_SKIPPED_TESTS_ENV).is_some() {
+                panic!("no usable container runtime ({reason})");
+            }
+            ci_skip_tracker::record_skipped_test(
+                "vm::recipe::tests::e2e_image_backed_starting_points_devcontainer",
+                &format!("no usable container runtime: {reason}"),
+            );
+            tracing::warn!(%reason, "skipping: no usable container runtime");
+            return;
+        }
 
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
@@ -12161,9 +12195,7 @@ optional = false
         // first-build assertion a unique cache identity and remove every tag
         // produced by the test so repeated suite runs remain independent.
         let _image_guard = DockerTestImageGuard {
-            runtime_bin: ah_vm::backends::docker::DockerOrchestrator::detect()
-                .map(|orchestrator| orchestrator.runtime_bin().to_string())
-                .unwrap_or_else(|| "docker".to_string()),
+            runtime_bin,
             repository_marker: unique_recipe_name,
             log_path: log_path.clone(),
         };
