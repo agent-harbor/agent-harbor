@@ -1250,8 +1250,9 @@ profile_name)` in the daemon database
   missing on a daemon that has never run chat history. The accessor
   therefore runs the same key-free schema statements (one shared function),
   and reads no throttle where the table is missing.
-  The provider names are the backfill's (`claude`, `chatgpt`); Cursor and
-  Grok have no backfill and use the same table under their own names.
+  The provider names are the backfill's (`claude`, `chatgpt`, `grok`: the
+  backfill also sweeps grok.com, so its pair is shared too); Cursor has no
+  backfill and uses the same table under its own name.
 
 As built (AL13):
 
@@ -1270,12 +1271,31 @@ As built (AL13):
   transport outcome the scheduler backs off from, no page loaded), then the
   idle pacing helper's gap after the device's last browser collection (at
   least 20 s, waiting at most 45 s). The run creates a fresh headless
-  instance of the profile (`ah browser instance new --profile <p> --name
-ah-limits-<id> --idle-timeout 180`), runs `ah browser run-script
---instance … --service <svc>` with `return await ahBrowserUsage.capture()`,
-  and kills the instance, whatever the outcome; the whole run is bounded at
-  120 s. Only the script's result is read from the envelope, never its
-  messages or events.
+  instance of the profile
+  (`ah browser instance new --profile <p> --name ah-limits-<id> --idle-timeout 180`),
+  runs `ah browser run-script --instance … --service <svc>` with
+  `return await ahBrowserUsage.capture()`, and kills the instance, whatever
+  the outcome; the whole run is bounded at 120 s. Only the script's result
+  is read from the envelope, never its messages or events. The run's `ah`
+  processes always use the Electron host (`AH_BROWSER_SCRIPT_BACKEND` is
+  pinned) and never inherit `AH_BROWSER_USAGE_BASE_URL` from the daemon, so
+  the page is always the provider's own origin (only the tests set it, on
+  the runner). The pacing records a collection's start after its own wait.
+- **Agent Harbor's profiles only.** The profile is opened only when it is a
+  real directory directly inside the Agent Harbor profile root (a valid
+  profile name, not a symbolic link, canonically a child of the root);
+  anything else is `Unsupported` and no browser starts. The user's own
+  browser profiles, cookie stores and password stores are never read.
+- **Signed out.** The stop lifts, as for any collector, when the account's
+  credential files change, and also when the account's profile
+  `metadata.json` changes (size or modification time): Agent Harbor rewrites
+  it when it signs the profile in again, and the collector's runs never
+  write it. The browser's own files are not examined, because every run
+  changes them.
+- **Not blocking the other collectors.** A tick keeps up to eight account
+  turns running and starts the next as soon as one ends, so a browser
+  collection (pacing and run, up to about 165 s) delays only its own
+  account; the per-host lock still keeps browser collections one at a time.
 - **The runtime's `capture()`.** It loads the service's usage page, answers
   `signed_out` for a login route or host, the providers' login controls
   (the Electron adapters' `loggedOut` selectors) or a password field, and

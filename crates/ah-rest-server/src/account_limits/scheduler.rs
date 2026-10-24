@@ -383,8 +383,8 @@ pub fn credential_files_fingerprint(
 /// symbolic link is not followed).
 ///
 /// Only `metadata.json`: Agent Harbor rewrites it when it signs the profile in
-/// again (`ah browser-profiles` login and cookie import record the signed-in
-/// origins there), and a collector's own headless run never writes it. The
+/// again (its sign-in drivers, such as the email-login driver, and the cookie
+/// imports record the signed-in origin there), and a collector's own headless run never writes it. The
 /// browser's own files, its cookie database among them, change on every run,
 /// so fingerprinting them would lift the very stop a run just recorded; they
 /// are neither read nor examined.

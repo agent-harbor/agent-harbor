@@ -73,8 +73,8 @@ const BACKFILL_CURSOR_ALTERS: [&str; 3] = [
 ];
 
 /// The shared throttle window of `(provider, profile_name)` pairs (module
-/// docs). The provider names are the backfill's (`claude`, `chatgpt`);
-/// providers without a backfill (`cursor`, `grok`) use their own.
+/// docs). The provider names are the backfill's (`claude`, `chatgpt`,
+/// `grok`); `cursor`, which has no backfill, uses its own.
 #[derive(Debug, Clone, Copy)]
 pub struct BrowserProfileThrottle<'a> {
     pool: &'a AnyPool,
