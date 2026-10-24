@@ -1,0 +1,1225 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! GA5a steps 1–3: the `ah desktop` verbs routed through the GuiAssert
+//! desktop substrate in this step (specs/Computer-Use/GuiAssert-Substrate.md
+//! § "Sessions", the `session …`, `record-start` and `capture-pass` rows of §
+//! "Verb mapping", and § "Inputs that differ between transports"), driven as
+//! a user drives them: the built `ah` binary, one process per command.
+//!
+//! * the session lifecycle: `session new` / `list` / `info` / `kill`, the
+//!   idle reaper, friendly-name targeting, a used name refused, `mock`
+//!   refused;
+//! * recordings by id: `record-start` / `record-stop`;
+//! * `capture-pass` with GuiAssert's probe, steps and captures;
+//! * `run-script`, whose `desktop` API reaches the routed verbs;
+//! * human cadence and motion (`type --cadence`, `click --motion`,
+//!   `drag --motion`), composed from per-step serve requests.
+//!
+//! Every effect is read back through **GuiAssert itself** (a separate
+//! `guiassert-fixture` process on the same state directory: `session-info`,
+//! `session-list`, `recordings`, `tree`), never only through Agent Harbor's
+//! own report, and every scenario has a negative control.
+//!
+//! # Stand-ins (mock justification)
+//!
+//! GuiAssert's own sanctioned fixture backend (`guiassert-fixture`, spec
+//! §9.2) is the desktop: a deterministic, file-backed desktop below
+//! GuiAssert's CLI, `serve` and contract, whose state composes across
+//! processes; it is what the binding's contract tests use too. It is required
+//! under `AH_REQUIRE_GUIASSERT_FIXTURE=1` and a recorded skip otherwise.
+//!
+//! The cadence test puts a `#!/bin/sh` **tee** in front of the fixture's
+//! `serve --stdio` daemon: it copies the daemon's standard input (the
+//! binding's requests) to a log file and changes nothing, because the order
+//! and number of per-step requests is the property under test and is
+//! observable nowhere else. The text it types is invented test data in the
+//! test's private directory.
+
+#![cfg(unix)]
+#![allow(clippy::disallowed_methods)] // test diagnostics go to the console
+
+use std::fs;
+use std::io::Write;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+use std::time::{Duration, Instant};
+
+use serde_json::Value;
+
+/// The built-in fixture form (GuiAssert spec §9.2).
+const NAME_FIELD: &str = "/app[4242]/window[0]/text-field[0]";
+
+struct Env {
+    tmp: tempfile::TempDir,
+    ah: PathBuf,
+    fixture: PathBuf,
+    /// What `AH_GUIASSERT_BIN` names (the fixture, or a shim in front of it).
+    guiassert: PathBuf,
+    log: fs::File,
+    log_path: PathBuf,
+}
+
+fn locate_fixture() -> Option<PathBuf> {
+    let fixture = std::env::var_os("AH_GUIASSERT_FIXTURE_BIN")
+        .map(PathBuf::from)
+        .or_else(|| which::which("guiassert-fixture").ok())?;
+    fs::canonicalize(fixture).ok().filter(|p| p.is_file())
+}
+
+/// The fixture, or `None` after recording a skip; required under
+/// `AH_REQUIRE_GUIASSERT_FIXTURE=1`.
+fn require_fixture(test: &str) -> Option<PathBuf> {
+    if let Some(fixture) = locate_fixture() {
+        return Some(fixture);
+    }
+    let reason = "GuiAssert `guiassert-fixture` not found (enter the Nix dev shell)";
+    if std::env::var("AH_REQUIRE_GUIASSERT_FIXTURE").as_deref() == Ok("1") {
+        panic!("AH_REQUIRE_GUIASSERT_FIXTURE=1 but {reason}");
+    }
+    ci_skip_tracker::record_skipped_test(test, reason);
+    eprintln!("SKIP {test}: {reason}");
+    None
+}
+
+impl Env {
+    fn new(test: &str) -> Option<Self> {
+        let fixture = require_fixture(test)?;
+        let tmp = tempfile::Builder::new().prefix("ah-ga-route-").tempdir().expect("tempdir");
+        fs::set_permissions(tmp.path(), fs::Permissions::from_mode(0o700)).expect("chmod");
+        let log_path = std::env::temp_dir().join(format!("ah-test-{test}.log"));
+        let log = fs::File::create(&log_path).expect("log");
+        Some(Self {
+            tmp,
+            ah: assert_cmd::cargo::cargo_bin("ah"),
+            guiassert: fixture.clone(),
+            fixture,
+            log,
+            log_path,
+        })
+    }
+
+    fn root(&self) -> &Path {
+        self.tmp.path()
+    }
+
+    fn state_dir(&self) -> PathBuf {
+        self.root().join("guiassert-state")
+    }
+
+    /// `ah desktop ARGS` on the GuiAssert substrate, with a private session
+    /// registry, metadata and GuiAssert state directory.
+    fn ah(&self, args: &[&str]) -> Command {
+        let mut cmd = self.ah_top();
+        cmd.arg("desktop").args(args);
+        cmd
+    }
+
+    /// `ah` (any top-level command) with the environment of [`Env::ah`].
+    fn ah_top(&self) -> Command {
+        let mut cmd = Command::new(&self.ah);
+        let root = self.root();
+        cmd.env("AH_AUTOMATION_SESSIONS_DIR", root.join("runtime"))
+            .env("AH_HOME", root.join("ah-home"))
+            .env("AH_DAEMON_DB_PATH", root.join("ah-home/daemon.sqlite"))
+            .env("AH_DESKTOP_SESSION_METADATA_DIR", root.join("metadata"))
+            .env("AH_DESKTOP_SUBSTRATE", "guiassert")
+            .env("AH_GUIASSERT_BIN", &self.guiassert)
+            .env("AH_GUIASSERT_STATE_DIR", self.state_dir())
+            .env("GUIASSERT_BACKEND", "fixture")
+            .env_remove("AH_DESKTOP_SESSION_BACKEND")
+            .env_remove("AH_GUIASSERT_TRANSPORT")
+            .env_remove("AH_GUIASSERT_SOCKET")
+            .env_remove("AH_DESKTOP_SESSION")
+            .current_dir(root);
+        cmd
+    }
+
+    fn run(&mut self, label: &str, mut cmd: Command) -> Output {
+        let output = cmd.output().expect("spawn");
+        let _ = writeln!(
+            self.log,
+            "== {label}: {cmd:?}\nstatus={}\n-- stdout --\n{}\n-- stderr --\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        output
+    }
+
+    /// Run `ah desktop ARGS`, asserting success, and return stdout.
+    fn ok(&mut self, label: &str, args: &[&str]) -> String {
+        let cmd = self.ah(args);
+        let output = self.run(label, cmd);
+        assert!(
+            output.status.success(),
+            "{label} failed: {}",
+            text(&output.stderr)
+        );
+        text(&output.stdout)
+    }
+
+    /// GuiAssert's own answer (the fixture CLI on the same state
+    /// directory): the independent read-back of every effect.
+    fn guiassert(&mut self, label: &str, args: &[&str]) -> (Option<i32>, Value) {
+        let mut cmd = Command::new(&self.fixture);
+        cmd.env("GUIASSERT_BACKEND", "fixture")
+            .arg("--state-dir")
+            .arg(self.state_dir())
+            .args(args);
+        let output = self.run(label, cmd);
+        let envelope = serde_json::from_slice(&output.stdout).unwrap_or(Value::Null);
+        (output.status.code(), envelope)
+    }
+}
+
+impl Drop for Env {
+    fn drop(&mut self) {
+        // Stop whatever this test left running, through GuiAssert and the
+        // registry, so no lifecycle host outlives it.
+        let _ = Command::new(&self.ah)
+            .env("AH_AUTOMATION_SESSIONS_DIR", self.root().join("runtime"))
+            .env(
+                "AH_DESKTOP_SESSION_METADATA_DIR",
+                self.root().join("metadata"),
+            )
+            .env("AH_DESKTOP_SUBSTRATE", "guiassert")
+            .env("AH_GUIASSERT_BIN", &self.fixture)
+            .env("AH_GUIASSERT_STATE_DIR", self.state_dir())
+            .env("GUIASSERT_BACKEND", "fixture")
+            .args(["desktop", "session", "kill", "--all"])
+            .output();
+        if std::thread::panicking() {
+            let size = fs::metadata(&self.log_path).map(|m| m.len()).unwrap_or(0);
+            eprintln!("test log: {} ({size} bytes)", self.log_path.display());
+        }
+    }
+}
+
+fn text(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+fn json(text: &str) -> Value {
+    serde_json::from_str(text).unwrap_or_else(|e| panic!("not JSON ({e}): {text}"))
+}
+
+fn pid_alive(pid: u64) -> bool {
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
+    !stat.is_empty() && !stat.rsplit(") ").next().unwrap_or("").starts_with('Z')
+}
+
+fn wait_for(what: &str, timeout: Duration, mut done: impl FnMut() -> bool) {
+    let deadline = Instant::now() + timeout;
+    while !done() {
+        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// Every node of a GuiAssert tree, depth first.
+fn nodes(node: &Value) -> Vec<&Value> {
+    let mut out = vec![node];
+    for child in node["children"].as_array().into_iter().flatten() {
+        out.extend(nodes(child));
+    }
+    out
+}
+
+/// The name field's value in `session`, read by GuiAssert.
+fn name_field_value(env: &mut Env, session: &str) -> String {
+    let (code, tree) = env.guiassert(
+        "read the name field",
+        &["--session", session, "element", NAME_FIELD],
+    );
+    assert_eq!(code, Some(0), "{tree}");
+    tree["data"]["element"]["value"].as_str().unwrap_or_default().to_string()
+}
+
+/// Whether GuiAssert's tree of `session` has a label named `name`.
+fn has_label(env: &mut Env, session: &str, name: &str) -> bool {
+    let (code, tree) = env.guiassert(
+        "read the tree",
+        &["--session", session, "tree", "--focused", "--depth", "8"],
+    );
+    assert_eq!(code, Some(0), "{tree}");
+    nodes(&tree["data"]["root"])
+        .iter()
+        .any(|n| n["role"] == "label" && n["name"] == name)
+}
+
+/// `ah desktop session new` with `extra`; returns the session record.
+fn new_session(env: &mut Env, extra: &[&str]) -> Value {
+    let mut args = vec!["session", "new", "--json"];
+    args.extend_from_slice(extra);
+    json(&env.ok("session new", &args))
+}
+
+// ---------------------------------------------------------------------------
+// Session lifecycle
+// ---------------------------------------------------------------------------
+
+#[test]
+fn e2e_ah_desktop_session_lifecycle_via_guiassert() {
+    let test = "e2e_ah_desktop_session_lifecycle_via_guiassert";
+    let Some(mut env) = Env::new(test) else {
+        return;
+    };
+
+    // Negative control first: before `session new`, GuiAssert knows no
+    // session but `host`.
+    let (_, before) = env.guiassert("session-list before", &["session-list"]);
+    let ids = |v: &Value| -> Vec<String> {
+        v["data"]["sessions"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|s| s["id"].as_str().map(str::to_string))
+            .collect()
+    };
+    assert_eq!(ids(&before), vec!["host".to_string()], "{before}");
+
+    let record = new_session(
+        &mut env,
+        &[
+            "--name",
+            "ledger-desk",
+            "--width",
+            "900",
+            "--height",
+            "700",
+            "--idle-timeout",
+            "0",
+        ],
+    );
+    let id = record["id"].as_str().expect("id").to_string();
+    assert!(id.starts_with("d-"), "{record}");
+    assert_eq!(record["name"], "ledger-desk");
+    assert_eq!(record["backend"], "guiassert");
+    assert_eq!(record["state"], "ready");
+    // The GuiAssert session's id is the Agent Harbor session id (`--name`).
+    assert_eq!(record["guiassertSession"], id.as_str());
+    assert_eq!(record["guiassert"]["id"], id.as_str());
+    assert_eq!(record["guiassert"]["kind"], "headless");
+    assert!(record["guiassert"]["envUnset"].is_array(), "{record}");
+    let host_pid = record["pid"].as_u64().expect("lifecycle host pid");
+    assert!(pid_alive(host_pid), "the lifecycle host runs");
+
+    // GuiAssert started it, with the requested display size.
+    let (code, info) = env.guiassert("session-info", &["session-info", &id]);
+    assert_eq!(code, Some(0), "{info}");
+    assert_eq!(info["data"]["session"]["state"], "running");
+    assert_eq!(
+        info["data"]["session"]["displays"][0]["bounds"],
+        serde_json::json!([0, 0, 900, 700])
+    );
+
+    // A used name is refused, and starts no second GuiAssert session.
+    let cmd = env.ah(&["session", "new", "--name", "ledger-desk"]);
+    let refused = env.run("session new, name in use", cmd);
+    assert!(!refused.status.success());
+    assert!(
+        text(&refused.stderr).contains("already in use"),
+        "{}",
+        text(&refused.stderr)
+    );
+    let (_, listed) = env.guiassert("session-list after refusal", &["session-list"]);
+    assert_eq!(ids(&listed).len(), 2, "host and the one session: {listed}");
+
+    // list and info join the registry with GuiAssert's state.
+    let list = json(&env.ok("session list", &["session", "list", "--json"]));
+    let rows = list["sessions"].as_array().expect("sessions");
+    assert_eq!(rows.len(), 1, "{list}");
+    assert_eq!(rows[0]["id"], id.as_str());
+    assert_eq!(rows[0]["state"], "ready");
+    let info = json(&env.ok(
+        "session info",
+        &["session", "info", "ledger-desk", "--json"],
+    ));
+    assert_eq!(info["id"], id.as_str());
+    assert_eq!(info["state"], "ready");
+    assert!(info["displayHandle"].is_string(), "{info}");
+
+    // A verb targets the session by its friendly name: the typed text lands
+    // in that session's desktop, not in `host` (negative control).
+    let host_before = name_field_value(&mut env, "host");
+    env.ok(
+        "type into the session",
+        &["type", "--session", "ledger-desk", "Brannock"],
+    );
+    assert_eq!(name_field_value(&mut env, &id), "Brannock");
+    assert_eq!(name_field_value(&mut env, "host"), host_before);
+
+    // kill stops the desktop through GuiAssert, removes the registry entry,
+    // and ends the lifecycle host.
+    env.ok("session kill", &["session", "kill", "ledger-desk"]);
+    let (code, gone) = env.guiassert("session-info after kill", &["session-info", &id]);
+    assert_eq!(code, Some(3), "the session is gone: {gone}");
+    let list = json(&env.ok("session list after kill", &["session", "list", "--json"]));
+    assert_eq!(list["sessions"].as_array().map(Vec::len), Some(0), "{list}");
+    wait_for(
+        "the lifecycle host to exit",
+        Duration::from_secs(10),
+        || !pid_alive(host_pid),
+    );
+    let cmd = env.ah(&["session", "info", "ledger-desk"]);
+    let missing = env.run("session info after kill", cmd);
+    assert_eq!(missing.status.code(), Some(69), "{}", text(&missing.stderr));
+
+    // The idle reaper (Agent Harbor policy) ends a GuiAssert session too.
+    let reaped = new_session(&mut env, &["--idle-timeout", "1"]);
+    let reaped_id = reaped["id"].as_str().expect("id").to_string();
+    wait_for(
+        "the idle reaper to stop the session",
+        Duration::from_secs(20),
+        || env.guiassert("session-info while reaping", &["session-info", &reaped_id]).0 == Some(3),
+    );
+
+    // `mock` is Agent Harbor's native fixture: refused, nothing started.
+    let mut cmd = env.ah(&["session", "new"]);
+    cmd.env("AH_DESKTOP_SESSION_BACKEND", "mock");
+    let mock = env.run("session new, mock backend", cmd);
+    assert!(!mock.status.success());
+    assert!(
+        text(&mock.stderr).contains("mock"),
+        "{}",
+        text(&mock.stderr)
+    );
+    let (_, last) = env.guiassert("session-list at the end", &["session-list"]);
+    assert_eq!(ids(&last), vec!["host".to_string()], "{last}");
+}
+
+/// A lifecycle host killed with SIGKILL runs none of its teardown, and the
+/// registry drops its entry silently; the GuiAssert session it owned is an
+/// orphan until Agent Harbor's next sweep (`session list` here) stops it.
+/// Another session, whose host is alive, is untouched.
+#[test]
+fn e2e_ah_desktop_orphan_of_a_killed_host_is_stopped_via_guiassert() {
+    let test = "e2e_ah_desktop_orphan_of_a_killed_host_is_stopped_via_guiassert";
+    let Some(mut env) = Env::new(test) else {
+        return;
+    };
+    let kept = new_session(&mut env, &["--name", "kept-desk", "--idle-timeout", "0"]);
+    let doomed = new_session(&mut env, &["--name", "doomed-desk", "--idle-timeout", "0"]);
+    let (kept_id, doomed_id) = (
+        kept["id"].as_str().expect("id").to_string(),
+        doomed["id"].as_str().expect("id").to_string(),
+    );
+    let private = env.root().join("metadata/guiassert-ah");
+    let owner_record = |id: &str| private.join(format!("owner-{id}.json"));
+    assert!(owner_record(&kept_id).exists() && owner_record(&doomed_id).exists());
+    let host_pid = doomed["pid"].as_u64().expect("host pid");
+    assert!(pid_alive(host_pid));
+    let killed = Command::new("kill")
+        .args(["-KILL", &host_pid.to_string()])
+        .status()
+        .expect("kill");
+    assert!(killed.success());
+    wait_for("the host to die", Duration::from_secs(10), || {
+        !pid_alive(host_pid)
+    });
+
+    // Negative control: nothing has stopped the desktop yet.
+    let (code, info) = env.guiassert("orphan before the sweep", &["session-info", &doomed_id]);
+    assert_eq!(code, Some(0), "{info}");
+    assert_eq!(info["data"]["session"]["state"], "running", "{info}");
+
+    // The sweep: the orphan is stopped and forgotten; the live one is kept.
+    let list = json(&env.ok("session list (sweep)", &["session", "list", "--json"]));
+    let listed: Vec<&str> = list["sessions"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|s| s["id"].as_str())
+        .collect();
+    assert_eq!(listed, vec![kept_id.as_str()], "{list}");
+    let (code, gone) = env.guiassert("orphan after the sweep", &["session-info", &doomed_id]);
+    assert_eq!(code, Some(3), "the orphan is stopped: {gone}");
+    assert!(!owner_record(&doomed_id).exists());
+    let (code, info) = env.guiassert("kept after the sweep", &["session-info", &kept_id]);
+    assert_eq!(code, Some(0), "{info}");
+    assert_eq!(info["data"]["session"]["state"], "running");
+    assert!(owner_record(&kept_id).exists());
+    assert!(pid_alive(kept["pid"].as_u64().unwrap()));
+
+    // An orderly kill leaves no record behind either.
+    env.ok("session kill kept", &["session", "kill", "kept-desk"]);
+    assert!(!owner_record(&kept_id).exists());
+    assert_eq!(guiassert_session_ids(&mut env), vec!["host".to_string()]);
+}
+
+// ---------------------------------------------------------------------------
+// Recordings
+// ---------------------------------------------------------------------------
+
+#[test]
+fn e2e_ah_desktop_records_by_id_via_guiassert() {
+    let test = "e2e_ah_desktop_records_by_id_via_guiassert";
+    let Some(mut env) = Env::new(test) else {
+        return;
+    };
+    let record = new_session(&mut env, &["--idle-timeout", "0"]);
+    let id = record["id"].as_str().expect("id").to_string();
+    let out = env.root().join("take-one.mp4");
+    let out_arg = out.display().to_string();
+
+    // Negative control: nothing to stop before a recording starts.
+    let cmd = env.ah(&["record-stop", "--session", &id]);
+    let nothing = env.run("record-stop with nothing recording", cmd);
+    assert!(!nothing.status.success());
+    assert!(
+        text(&nothing.stderr).contains("no recording in progress"),
+        "{}",
+        text(&nothing.stderr)
+    );
+
+    let started = json(&env.ok(
+        "record-start",
+        &[
+            "record-start",
+            "--session",
+            &id,
+            "--output",
+            &out_arg,
+            "--json",
+        ],
+    ));
+    assert_eq!(started["status"], "recording");
+    assert_eq!(started["sessionId"], id.as_str());
+    let recording_id = started["recordingId"].as_str().expect("recording id").to_string();
+    let (_, listed) = env.guiassert("recordings", &["--session", &id, "recordings"]);
+    let state_of = |v: &Value, rid: &str| {
+        v["data"]["recordings"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|r| r["id"] == rid)
+            .map(|r| r["state"].clone())
+    };
+    assert_eq!(
+        state_of(&listed, &recording_id),
+        Some(Value::from("recording"))
+    );
+
+    std::thread::sleep(Duration::from_millis(700));
+    let manifest = json(&env.ok("record-stop", &["record-stop", "--session", &id, "--json"]));
+    assert_eq!(manifest["sessionId"], id.as_str());
+    let artifact = &manifest["artifacts"][0];
+    assert_eq!(artifact["path"], out_arg.as_str());
+    assert!(out.exists(), "the recording is where Agent Harbor said");
+    let (_, listed) = env.guiassert("recordings after stop", &["--session", &id, "recordings"]);
+    assert_eq!(
+        state_of(&listed, &recording_id),
+        Some(Value::from("stopped"))
+    );
+    let measured = listed["data"]["recordings"]
+        .as_array()
+        .and_then(|rs| rs.iter().find(|r| r["id"] == recording_id.as_str()))
+        .map(|r| {
+            (
+                r["durationMs"].as_f64().unwrap_or(-1.0),
+                r["frames"].as_i64(),
+            )
+        })
+        .expect("the stopped recording");
+    let reported = artifact["durationSecs"]
+        .as_f64()
+        .or_else(|| artifact["duration_secs"].as_f64())
+        .expect("duration");
+    assert!(
+        (reported - measured.0 / 1000.0).abs() < 1e-6,
+        "the manifest carries GuiAssert's measured duration: {manifest}"
+    );
+    assert_eq!(
+        artifact["frameCount"].as_i64().or_else(|| artifact["frame_count"].as_i64()),
+        measured.1,
+        "{manifest}"
+    );
+
+    // Two at once: without an id record-stop refuses and names both; with
+    // an id it stops exactly that one.
+    let a = env.root().join("take-a.mp4").display().to_string();
+    let b = env.root().join("take-b.mp4").display().to_string();
+    let first = json(&env.ok(
+        "record-start a",
+        &["record-start", "--session", &id, "-o", &a, "--json"],
+    ));
+    let second = json(&env.ok(
+        "record-start b",
+        &["record-start", "--session", &id, "-o", &b, "--json"],
+    ));
+    let (ra, rb) = (
+        first["recordingId"].as_str().unwrap().to_string(),
+        second["recordingId"].as_str().unwrap().to_string(),
+    );
+    let cmd = env.ah(&["record-stop", "--session", &id]);
+    let ambiguous = env.run("record-stop with two recording", cmd);
+    assert!(!ambiguous.status.success());
+    let stderr = text(&ambiguous.stderr);
+    assert!(stderr.contains(&ra) && stderr.contains(&rb), "{stderr}");
+    env.ok("record-stop b", &["record-stop", &rb, "--session", &id]);
+    let (_, listed) = env.guiassert(
+        "recordings after stopping b",
+        &["--session", &id, "recordings"],
+    );
+    assert_eq!(state_of(&listed, &rb), Some(Value::from("stopped")));
+    assert_eq!(state_of(&listed, &ra), Some(Value::from("recording")));
+    env.ok("record-stop a", &["record-stop", "--session", &id]);
+}
+
+/// The recordings GuiAssert lists for `session`, as `(id, state)` pairs,
+/// read by GuiAssert itself.
+fn recordings_of(env: &mut Env, session: &str) -> Vec<(String, String)> {
+    let (code, listed) = env.guiassert(
+        &format!("recordings of {session}"),
+        &["--session", session, "recordings"],
+    );
+    assert_eq!(code, Some(0), "{listed}");
+    listed["data"]["recordings"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|r| {
+            (
+                r["id"].as_str().unwrap_or_default().to_string(),
+                r["state"].as_str().unwrap_or_default().to_string(),
+            )
+        })
+        .collect()
+}
+
+/// A session's recordings are its own: with one recording in progress in
+/// each of two sessions, `record-stop --session A` (no id) stops A's only,
+/// and naming B's recording while targeting A is refused and stops nothing.
+#[test]
+fn e2e_ah_desktop_record_stop_is_scoped_to_its_session_via_guiassert() {
+    let test = "e2e_ah_desktop_record_stop_is_scoped_to_its_session_via_guiassert";
+    let Some(mut env) = Env::new(test) else {
+        return;
+    };
+    let a = new_session(&mut env, &["--name", "take-a", "--idle-timeout", "0"]);
+    let b = new_session(&mut env, &["--name", "take-b", "--idle-timeout", "0"]);
+    let (sa, sb) = (
+        a["id"].as_str().expect("id").to_string(),
+        b["id"].as_str().expect("id").to_string(),
+    );
+    let start = |env: &mut Env, session: &str, file: &str| -> String {
+        let out = env.root().join(file).display().to_string();
+        let started = json(&env.ok(
+            &format!("record-start in {session}"),
+            &["record-start", "--session", session, "-o", &out, "--json"],
+        ));
+        assert_eq!(started["sessionId"], session, "{started}");
+        started["recordingId"].as_str().expect("recording id").to_string()
+    };
+    let ra = start(&mut env, &sa, "scoped-a.mp4");
+    let rb = start(&mut env, &sb, "scoped-b.mp4");
+    let state = |listed: &[(String, String)], rid: &str| {
+        listed.iter().find(|(id, _)| id == rid).map(|(_, s)| s.clone())
+    };
+    let all = |env: &mut Env| {
+        let mut both = recordings_of(env, &sa);
+        both.extend(recordings_of(env, &sb));
+        both
+    };
+    let listed = all(&mut env);
+    assert_eq!(state(&listed, &ra).as_deref(), Some("recording"));
+    assert_eq!(state(&listed, &rb).as_deref(), Some("recording"));
+
+    // Cross-session: B's recording named while targeting A (by friendly
+    // name) is refused, and B's recording keeps running.
+    let cmd = env.ah(&["record-stop", &rb, "--session", "take-a"]);
+    let foreign = env.run("record-stop of B's recording in A", cmd);
+    assert!(
+        !foreign.status.success(),
+        "another session's recording is not this session's to stop"
+    );
+    let listed = all(&mut env);
+    assert_eq!(
+        state(&listed, &rb).as_deref(),
+        Some("recording"),
+        "B is untouched: {listed:?}"
+    );
+    assert_eq!(state(&listed, &ra).as_deref(), Some("recording"));
+
+    // No id: A's only recording, and only A's.
+    let manifest = json(&env.ok(
+        "record-stop in A",
+        &["record-stop", "--session", "take-a", "--json"],
+    ));
+    assert_eq!(manifest["sessionId"], sa.as_str(), "{manifest}");
+    assert_eq!(
+        manifest["artifacts"][0]["path"],
+        env.root().join("scoped-a.mp4").display().to_string()
+    );
+    let listed = all(&mut env);
+    assert_eq!(state(&listed, &ra).as_deref(), Some("stopped"));
+    assert_eq!(
+        state(&listed, &rb).as_deref(),
+        Some("recording"),
+        "{listed:?}"
+    );
+
+    // And B's own stop, by session, takes B's.
+    let manifest = json(&env.ok(
+        "record-stop in B",
+        &["record-stop", "--session", "take-b", "--json"],
+    ));
+    assert_eq!(manifest["sessionId"], sb.as_str(), "{manifest}");
+    let listed = all(&mut env);
+    assert_eq!(state(&listed, &rb).as_deref(), Some("stopped"));
+}
+
+// ---------------------------------------------------------------------------
+// capture-pass
+// ---------------------------------------------------------------------------
+
+#[test]
+fn e2e_ah_desktop_capture_pass_via_guiassert() {
+    let test = "e2e_ah_desktop_capture_pass_via_guiassert";
+    let Some(mut env) = Env::new(test) else {
+        return;
+    };
+    let record = new_session(&mut env, &["--idle-timeout", "0"]);
+    let id = record["id"].as_str().expect("id").to_string();
+    let plan = env.root().join("plan.json");
+    // One route types into the form's field: the step is a routed verb,
+    // and the capture is of the focused window, identified by its title.
+    fs::write(
+        &plan,
+        serde_json::json!({
+            "reset": [],
+            "settleMs": 50,
+            "routes": [
+                {"name": "fill-name", "steps": [{"type": "Corvina"}]},
+                {"name": "again", "steps": []}
+            ]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let content = env.root().join("content");
+    let manifest = json(&env.ok(
+        "capture-pass",
+        &[
+            "capture-pass",
+            "--plan",
+            &plan.display().to_string(),
+            "--content-dir",
+            &content.display().to_string(),
+            "--session",
+            &id,
+            "--json",
+        ],
+    ));
+    let screens = manifest["screens"].as_array().expect("screens");
+    assert_eq!(
+        screens.len(),
+        1,
+        "both routes reach the one form window: {manifest}"
+    );
+    assert_eq!(screens[0]["title"], "Fixture Form");
+    let routes: Vec<&str> = screens[0]["routes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|r| r["name"].as_str())
+        .collect();
+    assert_eq!(routes, vec!["fill-name", "again"]);
+    // The window was captured, at its size (the fixture window is 600x400).
+    assert_eq!(screens[0]["width"], 600, "{manifest}");
+    assert_eq!(screens[0]["height"], 400, "{manifest}");
+    let src = screens[0]["src"].as_str().unwrap();
+    let png = fs::read(content.join(src)).expect("the capture file");
+    assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n");
+    assert!(content.join("data/captures.json").exists());
+    // The step really ran in the session (GuiAssert's own reading).
+    assert_eq!(name_field_value(&mut env, &id), "Corvina");
+
+    // Negative control: a session that does not exist is refused before any
+    // step, with the capture pass's stable reason, and nothing is stored.
+    let empty = env.root().join("content-none");
+    let cmd = env.ah(&[
+        "capture-pass",
+        "--plan",
+        &plan.display().to_string(),
+        "--content-dir",
+        &empty.display().to_string(),
+        "--session",
+        "d-nosuchsession",
+        "--json",
+    ]);
+    let refused = env.run("capture-pass, no session", cmd);
+    assert!(!refused.status.success());
+    let answer = json(&text(&refused.stdout));
+    assert_eq!(answer["reason"], "display-gone", "{answer}");
+    assert!(!empty.join("data/captures.json").exists());
+}
+
+// ---------------------------------------------------------------------------
+// run-script
+// ---------------------------------------------------------------------------
+
+#[test]
+fn e2e_ah_desktop_run_script_via_guiassert() {
+    let test = "e2e_ah_desktop_run_script_via_guiassert";
+    let Some(mut env) = Env::new(test) else {
+        return;
+    };
+    if which::which("node").is_err() {
+        panic!("node is not on PATH (enter the Nix dev shell)");
+    }
+    let record = new_session(&mut env, &["--idle-timeout", "0"]);
+    let id = record["id"].as_str().expect("id").to_string();
+    let script = env.root().join("fill.js");
+    fs::write(
+        &script,
+        r#"
+const fields = await desktop.findElements({ role: 'text' });
+await desktop.focus(fields[0].path);
+const typed = await desktop.type('Ysolde Marrow');
+const buttons = await desktop.findElements({ role: 'push button', name: 'submit' });
+await desktop.doAction(buttons[0].path, 'click');
+const shot = await desktop.screenshot('after-submit.png');
+return { typed: typed.typed, buttons: buttons.length, shot: shot.path.endsWith('after-submit.png') };
+"#,
+    )
+    .unwrap();
+    let out_dir = env.root().join("artifacts");
+    assert!(
+        !has_label(&mut env, &id, "Submitted Ysolde Marrow"),
+        "negative control"
+    );
+    let result = json(&env.ok(
+        "run-script",
+        &[
+            "run-script",
+            &script.display().to_string(),
+            "--session",
+            &id,
+            "--output-dir",
+            &out_dir.display().to_string(),
+            "--json",
+        ],
+    ));
+    assert_eq!(result["success"], true, "{result}");
+    assert_eq!(result["output"]["typed"], 13, "{result}");
+    assert_eq!(result["output"]["buttons"], 1, "{result}");
+    assert_eq!(result["output"]["shot"], true, "{result}");
+    // GuiAssert's own reading: the script's verbs ran in the session.
+    assert_eq!(name_field_value(&mut env, &id), "Ysolde Marrow");
+    assert!(has_label(&mut env, &id, "Submitted Ysolde Marrow"));
+    let png = fs::read(out_dir.join("after-submit.png")).expect("the screenshot artifact");
+    assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n");
+    assert!(
+        result["artifacts"]["artifacts"].as_array().is_some_and(|a| a
+            .iter()
+            .any(|e| e["path"].as_str().is_some_and(|p| p.ends_with("after-submit.png")))),
+        "{result}"
+    );
+
+    // Negative controls: XPath is the native API's and is refused here with
+    // a clear error; a screenshot name cannot leave the artifact directory.
+    let bad = env.root().join("bad.js");
+    fs::write(&bad, "await desktop.findElements({ xpath: '//button' });").unwrap();
+    let cmd = env.ah(&["run-script", &bad.display().to_string(), "--session", &id]);
+    let refused = env.run("run-script with xpath", cmd);
+    assert!(!refused.status.success());
+    assert!(
+        text(&refused.stderr).contains("XPath is not supported"),
+        "{}",
+        text(&refused.stderr)
+    );
+    let escape = env.root().join("escape.js");
+    fs::write(&escape, "await desktop.screenshot('../outside.png');").unwrap();
+    let cmd = env.ah(&[
+        "run-script",
+        &escape.display().to_string(),
+        "--session",
+        &id,
+    ]);
+    let escaped = env.run("run-script screenshot outside", cmd);
+    assert!(!escaped.status.success());
+    assert!(!env.root().join("outside.png").exists());
+}
+
+// ---------------------------------------------------------------------------
+// Human cadence and motion
+// ---------------------------------------------------------------------------
+
+/// Put a tee in front of the fixture's `serve --stdio` (see the module
+/// docs): every request line the binding sends is appended to `requests`.
+fn tee_serve_requests(env: &mut Env) -> PathBuf {
+    let requests = env.root().join("serve-requests.ndjson");
+    let shim = env.root().join("guiassert-tee");
+    let quote = |p: &Path| format!("'{}'", p.display().to_string().replace('\'', r"'\''"));
+    fs::write(
+        &shim,
+        format!(
+            "#!/bin/sh\ncase \" $* \" in\n  *' serve '*) tee -a {log} | {fixture} \"$@\" ;;\n  *) exec {fixture} \"$@\" ;;\nesac\n",
+            log = quote(&requests),
+            fixture = quote(&env.fixture),
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&shim, fs::Permissions::from_mode(0o755)).unwrap();
+    env.guiassert = shim;
+    requests
+}
+
+/// The verbs of the `run` requests logged so far, in order (`type`, `key`,
+/// `move`, …), and their argv.
+fn logged_runs(requests: &Path) -> Vec<(String, Vec<String>)> {
+    fs::read_to_string(requests)
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter(|r| r["op"] == "run")
+        .filter_map(|r| {
+            let argv: Vec<String> = r["argv"]
+                .as_array()?
+                .iter()
+                .filter_map(|a| a.as_str().map(str::to_string))
+                .collect();
+            // The verb follows the global flags (`--contract 1`, …).
+            let verb = argv
+                .iter()
+                .enumerate()
+                .find(|(i, a)| !a.starts_with("--") && (*i == 0 || !argv[i - 1].starts_with("--")))
+                .map(|(_, a)| a.clone())?;
+            Some((verb, argv))
+        })
+        .collect()
+}
+
+#[test]
+fn e2e_ah_desktop_human_cadence_via_guiassert() {
+    let test = "e2e_ah_desktop_human_cadence_via_guiassert";
+    let Some(mut env) = Env::new(test) else {
+        return;
+    };
+    let record = new_session(&mut env, &["--idle-timeout", "0"]);
+    let id = record["id"].as_str().expect("id").to_string();
+    let requests = tee_serve_requests(&mut env);
+    let count = |verb: &str| logged_runs(&requests).iter().filter(|(v, _)| v == verb).count();
+
+    // Typing: one `type` per character, 200 ms apart (60 wpm, no jitter, no
+    // typos), over serve (chosen automatically for a cadenced verb).
+    env.ok("focus the field", &["focus", "--session", &id, NAME_FIELD]);
+    let started = Instant::now();
+    let typed = json(&env.ok(
+        "type --cadence",
+        &[
+            "type",
+            "--session",
+            &id,
+            "--json",
+            "--cadence",
+            r#"{"target_wpm":60,"jitter":0,"typo_rate":0}"#,
+            "Tamsin",
+        ],
+    ));
+    let elapsed = started.elapsed();
+    assert_eq!(typed["data"]["cadence"]["keystrokes"], 6, "{typed}");
+    assert!(
+        !typed.to_string().contains("Tamsin"),
+        "the text is never echoed"
+    );
+    assert_eq!(count("type"), 6, "one serve request per character");
+    // The characters travel on the request's standard input, never in its
+    // argv (spec "Secrets are not echoed").
+    for (verb, argv) in logged_runs(&requests) {
+        if verb == "type" {
+            assert!(argv.iter().any(|a| a == "--stdin"), "{argv:?}");
+            assert!(
+                !argv.iter().any(|a| a.len() == 1 && "Tamsin".contains(a.as_str())),
+                "a typed character in argv: {argv:?}"
+            );
+        }
+    }
+    assert!(
+        elapsed >= Duration::from_millis(5 * 190),
+        "five inter-keystroke delays of 200 ms: {elapsed:?}"
+    );
+    assert_eq!(name_field_value(&mut env, &id), "Tamsin");
+
+    // Every alphanumeric gets a typo, each corrected with BackSpace: the
+    // field still holds exactly the text.
+    env.ok(
+        "clear the field",
+        &["action", "--session", &id, NAME_FIELD, "clear"],
+    );
+    let before = count("key");
+    let typos = json(&env.ok(
+        "type --cadence with typos",
+        &[
+            "type",
+            "--session",
+            &id,
+            "--json",
+            "--cadence",
+            r#"{"target_wpm":600,"jitter":0,"typo_rate":1}"#,
+            "Oriel",
+        ],
+    ));
+    assert_eq!(typos["data"]["cadence"]["typos"], 5, "{typos}");
+    assert_eq!(count("key") - before, 5, "a BackSpace per typo");
+    assert_eq!(name_field_value(&mut env, &id), "Oriel");
+
+    // Negative control: without --cadence the text is one `type` request.
+    env.ok(
+        "clear the field again",
+        &["action", "--session", &id, NAME_FIELD, "clear"],
+    );
+    let types_before = count("type");
+    env.ok("type without cadence", &["type", "--session", &id, "Quill"]);
+    assert_eq!(
+        count("type"),
+        types_before,
+        "a one-shot verb uses the CLI transport"
+    );
+    assert_eq!(name_field_value(&mut env, &id), "Quill");
+
+    // On the CLI transport, `strict` is refused and best-effort is unpaced.
+    let mut cmd = env.ah(&[
+        "type",
+        "--session",
+        &id,
+        "--cadence",
+        r#"{"backend":"strict"}"#,
+        "x",
+    ]);
+    cmd.env("AH_GUIASSERT_TRANSPORT", "cli");
+    let strict = env.run("strict cadence on the CLI transport", cmd);
+    assert!(!strict.status.success());
+    assert!(
+        text(&strict.stderr).contains("strict"),
+        "{}",
+        text(&strict.stderr)
+    );
+    assert_eq!(
+        name_field_value(&mut env, &id),
+        "Quill",
+        "nothing was typed"
+    );
+    let mut cmd = env.ah(&["type", "--session", &id, "--cadence", "{}", "!"]);
+    cmd.env("AH_GUIASSERT_TRANSPORT", "cli");
+    let best = env.run("best-effort cadence on the CLI transport", cmd);
+    assert!(best.status.success(), "{}", text(&best.stderr));
+    assert!(
+        text(&best.stderr).contains("unpaced"),
+        "{}",
+        text(&best.stderr)
+    );
+    assert_eq!(name_field_value(&mut env, &id), "Quill!");
+    let cmd = env.ah(&["type", "--session", &id, "--cadence", "human", "x"]);
+    let invalid = env.run("invalid cadence", cmd);
+    assert!(!invalid.status.success());
+    assert!(text(&invalid.stderr).contains("invalid --cadence"));
+
+    // Click motion: a curved approach of `move` requests, then the click,
+    // which presses Submit (GuiAssert's tree shows the status label).
+    let found = json(&env.ok(
+        "find Submit",
+        &["find", "--session", &id, "--role", "push button", "--json"],
+    ));
+    let bounds = found[0]["bounds"].as_array().expect("bounds").clone();
+    let cx = (bounds[0].as_f64().unwrap() + bounds[2].as_f64().unwrap() / 2.0).round() as i64;
+    let cy = (bounds[1].as_f64().unwrap() + bounds[3].as_f64().unwrap() / 2.0).round() as i64;
+    assert!(
+        !has_label(&mut env, &id, "Submitted Quill!"),
+        "negative control"
+    );
+    let moves_before = count("move");
+    env.ok(
+        "click --motion",
+        &[
+            "click",
+            "--session",
+            &id,
+            "--motion",
+            r#"{"curve":"linear","duration_ms":[150,150],"overshoot_rate":0,"endpoint_jitter_px":0}"#,
+            &cx.to_string(),
+            &cy.to_string(),
+        ],
+    );
+    let runs = logged_runs(&requests);
+    assert!(
+        count("move") - moves_before >= 5,
+        "a path of moves: {runs:?}"
+    );
+    assert_eq!(
+        runs.last().map(|(v, _)| v.as_str()),
+        Some("click"),
+        "then the click"
+    );
+    assert!(has_label(&mut env, &id, "Submitted Quill!"));
+
+    // Drag motion: one `drag --path` with the path's duration.
+    env.ok(
+        "drag --motion",
+        &[
+            "drag",
+            "--session",
+            &id,
+            "--from",
+            "150,300",
+            "--to",
+            "450,320",
+            "--motion",
+            r#"{"duration_ms":[200,200],"overshoot_rate":0}"#,
+        ],
+    );
+    let runs = logged_runs(&requests);
+    let (_, argv) = runs.last().expect("the drag");
+    assert!(argv.contains(&"drag".to_string()), "{argv:?}");
+    let flag =
+        |name: &str| argv.iter().position(|a| a == name).and_then(|i| argv.get(i + 1)).cloned();
+    assert!(
+        flag("--path").is_some_and(|p| p.split(';').count() >= 3),
+        "{argv:?}"
+    );
+    assert_eq!(flag("--duration-ms").as_deref(), Some("200"), "{argv:?}");
+}
+
+// ---------------------------------------------------------------------------
+// Refusals instead of native fallbacks
+// ---------------------------------------------------------------------------
+
+/// The ids of GuiAssert's sessions, read by GuiAssert.
+fn guiassert_session_ids(env: &mut Env) -> Vec<String> {
+    let (code, listed) = env.guiassert("session-list", &["session-list"]);
+    assert_eq!(code, Some(0), "{listed}");
+    listed["data"]["sessions"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|s| s["id"].as_str().map(str::to_string))
+        .collect()
+}
+
+/// `--new` asks the native lifecycle for a fresh session; on the GuiAssert
+/// substrate it is refused with a clear error by every verb that has it, and
+/// nothing is started or typed. Positive control: the same verbs without
+/// `--new` run in the named session.
+#[test]
+fn e2e_ah_desktop_new_flag_is_refused_via_guiassert() {
+    let test = "e2e_ah_desktop_new_flag_is_refused_via_guiassert";
+    let Some(mut env) = Env::new(test) else {
+        return;
+    };
+    let record = new_session(&mut env, &["--idle-timeout", "0"]);
+    let id = record["id"].as_str().expect("id").to_string();
+    let sessions_before = guiassert_session_ids(&mut env);
+    let field_before = name_field_value(&mut env, &id);
+    let shot = env.root().join("new-shot.png").display().to_string();
+    let script = env.root().join("noop.js");
+    fs::write(&script, "return 1;").unwrap();
+    let script = script.display().to_string();
+    let refused_verbs: Vec<Vec<&str>> = vec![
+        vec!["type", "--new", "Fennick"],
+        vec!["tree", "--new", "--json"],
+        vec!["find", "--new", "--role", "text"],
+        vec!["focus", "--new", NAME_FIELD],
+        vec!["click", "--new", "10", "10"],
+        vec!["screenshot", "--new", "--output", &shot],
+        vec!["run-script", &script, "--new"],
+    ];
+    for args in &refused_verbs {
+        let mut cmd = env.ah(args);
+        cmd.env("AH_DESKTOP_SESSION", &id);
+        let out = env.run(&format!("{} --new", args[0]), cmd);
+        assert!(!out.status.success(), "{args:?} must be refused");
+        let stderr = text(&out.stderr);
+        assert!(
+            stderr.contains("--new is not supported on the GuiAssert desktop substrate"),
+            "{args:?}: {stderr}"
+        );
+    }
+    assert_eq!(
+        guiassert_session_ids(&mut env),
+        sessions_before,
+        "no session was started"
+    );
+    assert_eq!(
+        name_field_value(&mut env, &id),
+        field_before,
+        "nothing typed"
+    );
+    assert!(!Path::new(&shot).exists(), "nothing captured");
+    let list = json(&env.ok("session list", &["session", "list", "--json"]));
+    assert_eq!(list["sessions"].as_array().map(Vec::len), Some(1), "{list}");
+
+    // Positive control: without --new the verb runs in the named session.
+    env.ok("type without --new", &["type", "--session", &id, "Fennick"]);
+    assert_eq!(
+        name_field_value(&mut env, &id),
+        format!("{field_before}Fennick")
+    );
+}
+
+/// `ah agent start --with-desktop` needs an agent-owned (`--lifetime owner`)
+/// GuiAssert session, which is not routed yet: with the GuiAssert substrate
+/// selected it is refused before anything starts. With the substrate not
+/// selected (the native default) the same command still creates its native
+/// session (Agent Harbor's `mock` backend, as the native desktop-session
+/// tests run it), so the refusal is the GuiAssert selection's alone.
+#[test]
+fn e2e_ah_agent_start_with_desktop_refused_only_under_guiassert() {
+    let test = "e2e_ah_agent_start_with_desktop_refused_only_under_guiassert";
+    let Some(mut env) = Env::new(test) else {
+        return;
+    };
+    let args = [
+        "agent",
+        "start",
+        "--agent",
+        "acp",
+        "--non-interactive",
+        "--prompt",
+        "probe desktop session",
+        "--with-desktop",
+    ];
+    let probe = |env: &Env| {
+        let mut cmd = env.ah_top();
+        cmd.args(args)
+            .env("AH_AGENT_START_WITH_DESKTOP_PROBE", "1")
+            .env("AH_AGENT_START_WITH_DESKTOP_PROBE_HOLD_MS", "0");
+        cmd
+    };
+
+    let refused = env.run("agent start --with-desktop under guiassert", probe(&env));
+    assert!(!refused.status.success());
+    let stderr = text(&refused.stderr);
+    assert!(
+        stderr.contains("not routed through the GuiAssert desktop substrate"),
+        "{stderr}"
+    );
+    assert_eq!(
+        guiassert_session_ids(&mut env),
+        vec!["host".to_string()],
+        "no GuiAssert session was started"
+    );
+    let list = json(&env.ok("session list", &["session", "list", "--json"]));
+    assert_eq!(
+        list["sessions"].as_array().map(Vec::len),
+        Some(0),
+        "no Agent Harbor session was registered: {list}"
+    );
+
+    // The native default: the substrate is not selected, so the probe
+    // creates its (mock) native session and prints its id.
+    let mut native = probe(&env);
+    native
+        .env_remove("AH_DESKTOP_SUBSTRATE")
+        .env("AH_DESKTOP_SESSION_BACKEND", "mock");
+    let created = env.run("agent start --with-desktop, native default", native);
+    assert!(created.status.success(), "{}", text(&created.stderr));
+    let session = text(&created.stdout);
+    assert!(
+        session.trim().starts_with("d-"),
+        "the native session id: {session}"
+    );
+    assert_eq!(guiassert_session_ids(&mut env), vec!["host".to_string()]);
+}

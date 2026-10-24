@@ -54,6 +54,17 @@ impl DesktopSessionLifecycle {
     }
 
     fn new_with_idle_timeout(session_name: Option<&str>, idle_timeout: Duration) -> Result<Self> {
+        // An agent-owned session on the GuiAssert substrate is a serve
+        // `--lifetime owner` session (specs/Computer-Use/GuiAssert-Substrate.md
+        // § "Sessions"), which is not routed yet; never boot the native
+        // desktop when GuiAssert was selected.
+        if super::substrate::selected()? == super::substrate::DesktopSubstrate::Guiassert {
+            anyhow::bail!(
+                "agent-owned desktop sessions (`--with-desktop`) are not routed through the \
+                 GuiAssert desktop substrate yet; unset AH_DESKTOP_SUBSTRATE, or start the \
+                 session with `ah desktop session new` and pass it by name"
+            );
+        }
         let backend = super::session::DesktopSessionBackend::from_env();
         let substrate = if backend == super::session::DesktopSessionBackend::Mock {
             None
