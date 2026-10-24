@@ -17,12 +17,14 @@
 //!   <agent>-<account key>/                        0700, one per (agent, account)
 //!     .agent-harbor/credential-projection.json    marker: which account this is
 //!     .agent-harbor/sessions/<pid>                one per launch using it
-//!     .claude/.credentials.json | .codex/auth.json | .grok/auth.json   0600
+//!     .claude/.credentials.json | .codex/auth.json | .grok/auth.json
+//!     | .local/share/opencode/auth.json | .local/share/amp/secrets.json   0600
 //! ```
 //!
-//! The agent reaches the credential through its environment (Claude) or a
-//! config-directory variable naming the agent's directory in the projection
-//! home (`CODEX_HOME`, `GROK_HOME`). Concurrent launches of the same account
+//! The agent reaches the credential through its environment (Claude,
+//! `OPENCODE_AUTH_CONTENT`, `AMP_API_KEY`) or a config-directory variable
+//! naming the agent's directory in the projection home (`CODEX_HOME`,
+//! `GROK_HOME`). Concurrent launches of the same account
 //! share one projection home, as concurrent isolated sessions share one
 //! managed home, so a token one of them refreshes is the token the other
 //! reads next rather than a rotated-away copy.
@@ -45,14 +47,83 @@ use ah_domain_types::AgentSoftware;
 use super::{AgentHomeCredentialCandidate, AgentStartArgs, StoredAccountProjection};
 
 /// Whether Agent Harbor can project a stored account of `agent` into a
-/// host-home launch: claude, codex and grok (HL5). Other agents have no
-/// carrier that leaves the real HOME untouched yet (HL6).
+/// host-home launch: claude, codex and grok (HL5), opencode and amp (HL6).
+/// Other agents have no carrier that leaves the real HOME untouched; see
+/// [`no_carrier_reason`].
 pub(super) fn has_host_home_carrier(agent: AgentSoftware) -> bool {
     matches!(
         agent,
-        AgentSoftware::Claude | AgentSoftware::Codex | AgentSoftware::Grok
+        AgentSoftware::Claude
+            | AgentSoftware::Codex
+            | AgentSoftware::Grok
+            | AgentSoftware::Opencode
+            | AgentSoftware::Amp
     )
 }
+
+/// Why `agent` has no host-home carrier, for the refusal.
+fn no_carrier_reason(agent: AgentSoftware) -> &'static str {
+    match agent {
+        AgentSoftware::AntiGravity => {
+            "agy's login and language-server stack reads \
+             $HOME/.gemini/jetski-standalone-oauth-token whatever GEMINI_DIR says, and agy \
+             prefers the OS keyring to a token file unless marker files under $HOME/.gemini \
+             say otherwise, so no environment or config-directory carrier reaches it without \
+             writing the real HOME"
+        }
+        _ => {
+            "Agent Harbor has no credential carrier for that agent that leaves the real HOME \
+             untouched"
+        }
+    }
+}
+
+/// A host-home `--account` projection Agent Harbor refuses because it would
+/// have to write the caller's real HOME (`specs/Credentials-Management.md` §
+/// "Stored accounts with the host HOME"). Typed, so an account the launch
+/// chose itself can fall back to the host login instead of failing.
+#[derive(Debug)]
+pub(super) struct HostHomeProjectionRefusal {
+    pub(super) agent: AgentSoftware,
+    pub(super) account: String,
+    pub(super) reason: &'static str,
+}
+
+impl HostHomeProjectionRefusal {
+    /// The refusal for an agent without a carrier.
+    pub(super) fn no_carrier(agent: AgentSoftware, account: &str) -> Self {
+        Self {
+            agent,
+            account: account.to_string(),
+            reason: no_carrier_reason(agent),
+        }
+    }
+
+    /// The refusal for an OpenCode account holding an OAuth login.
+    pub(super) fn opencode_oauth(account: &str) -> Self {
+        Self {
+            agent: AgentSoftware::Opencode,
+            account: account.to_string(),
+            reason: "the account holds an OpenCode OAuth login, and OpenCode refreshes it by \
+                     rewriting auth.json in its data directory under the real HOME",
+        }
+    }
+}
+
+impl std::fmt::Display for HostHomeProjectionRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "--home-isolation host cannot project stored account '{}' for {}: {}; omit \
+             --account or use --home-isolation isolated",
+            self.account,
+            self.agent.display_name(),
+            self.reason
+        )
+    }
+}
+
+impl std::error::Error for HostHomeProjectionRefusal {}
 
 /// The projection root's name under the AH state root.
 pub(super) const HOST_HOME_PROJECTIONS_DIR: &str = "host-home-credentials";
