@@ -53,3 +53,11 @@ subsystem account-limits surface google_code_assist.gemini_cli_stats collection_
 subsystem account-limits surface google_code_assist.gemini_cli_stats variant tui_model_usage_v1
 subsystem account-limits surface google_code_assist.gemini_cli_stats variant tui_model_no_usage_v1
 subsystem account-limits surface google_code_assist.gemini_cli_stats variant tui_auth_v1
+subsystem account-limits surface github_copilot.copilot_internal_user provider github-copilot
+subsystem account-limits surface github_copilot.copilot_internal_user collection_path proxy_body
+subsystem account-limits surface github_copilot.copilot_internal_user collection_path provider_api
+subsystem account-limits surface github_copilot.copilot_internal_user variant v1
+subsystem account-limits surface openrouter.key provider openrouter
+subsystem account-limits surface openrouter.key collection_path proxy_body
+subsystem account-limits surface openrouter.key collection_path provider_api
+subsystem account-limits surface openrouter.key variant v1

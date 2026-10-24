@@ -432,6 +432,17 @@ pub fn limit_provider_for(agent: AgentSoftware, shape: Option<CredentialShape>) 
                 family: F::OpenRouter,
                 ..
             }) => LimitProvider::OpenRouter,
+            // OpenCode's GitHub Copilot login (a GitHub OAuth token sent to
+            // Copilot's API; `opencode_provider_key_info` in
+            // `ah_credentials::provider_headers` reads it from the
+            // `github-copilot` entry only): Copilot's limits (milestone
+            // AL14). OpenCode only: a GitHub credential of any other agent
+            // fronting several providers is not known to be a Copilot login
+            // (it may be a repository token), and resolving it to
+            // `github-copilot` would send it to `/copilot_internal/user`.
+            Some(CredentialShape {
+                family: F::GitHub, ..
+            }) if agent == AgentSoftware::Opencode => LimitProvider::GithubCopilot,
             Some(CredentialShape {
                 family: F::Anthropic,
                 auth: ApiKey,
@@ -788,6 +799,17 @@ mod tests {
             limit_provider_for(A::Opencode, Some(api_key(F::OpenRouter))),
             LimitProvider::OpenRouter
         );
+        assert_eq!(
+            limit_provider_for(A::Opencode, Some(api_key(F::GitHub))),
+            LimitProvider::GithubCopilot
+        );
+        // Only OpenCode's GitHub credential is a Copilot login (AL14 review).
+        for auth in [api_key(F::GitHub), oauth(F::GitHub)] {
+            assert_eq!(
+                limit_provider_for(A::Goose, Some(auth)),
+                LimitProvider::Unknown
+            );
+        }
         assert_eq!(limit_provider_for(A::Goose, None), LimitProvider::Unknown);
         assert_eq!(limit_provider_for(A::Amp, None), LimitProvider::Unknown);
         assert_eq!(

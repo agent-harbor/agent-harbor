@@ -146,6 +146,20 @@ pub const ACCOUNT_LIMITS: SubsystemSpec = SubsystemSpec {
             collection_paths: USAGE_BODY_PATHS,
             variants: &["v1"],
         },
+        // Milestone AL14: GitHub Copilot's quota snapshot and OpenRouter's key
+        // endpoint (`UsageEndpoint::CopilotInternalUser`, `OpenRouterKey`).
+        SurfaceSpec {
+            id: "github_copilot.copilot_internal_user",
+            provider: "github-copilot",
+            collection_paths: USAGE_BODY_PATHS,
+            variants: &["v1"],
+        },
+        SurfaceSpec {
+            id: "openrouter.key",
+            provider: "openrouter",
+            collection_paths: USAGE_BODY_PATHS,
+            variants: &["v1"],
+        },
         // The agents' own usage screens, read by the agent-screen collector
         // (milestone AL19; `ah_account_limits::screens`, whose
         // `surface_variant_ids` lists the same ids per surface). Each

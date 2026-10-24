@@ -27,7 +27,9 @@
 //!   builds (never a refresh token);
 //! * the collectors (`collectors()`): the rank-2 `anthropic.oauth_usage`
 //!   (milestones AL10/AL12), `openai_chatgpt.wham_usage` and
-//!   `google_code_assist.retrieve_user_quota` (AL12b), and the rank-3
+//!   `google_code_assist.retrieve_user_quota` (AL12b),
+//!   `github_copilot.copilot_internal_user` and `openrouter.key` (AL14), and
+//!   the rank-3
 //!   `agent_screen` (AL19, on Unix; it runs only with
 //!   `credentials.account-limits.agent-screen-enabled`), and the rank-4
 //!   `browser_page` (AL13; it runs only with
@@ -134,6 +136,8 @@ fn collectors(
         Arc::new(ah_account_limits::AnthropicOauthUsageCollector::for_daemon()),
         Arc::new(ah_account_limits::ChatgptWhamUsageCollector::for_daemon()),
         Arc::new(ah_account_limits::GoogleCodeAssistQuotaCollector::for_daemon()),
+        Arc::new(ah_account_limits::GithubCopilotUserCollector::for_daemon()),
+        Arc::new(ah_account_limits::OpenRouterKeyCollector::for_daemon()),
     ];
     #[cfg(unix)]
     collectors.push(Arc::new(
@@ -153,7 +157,8 @@ fn collectors(
 mod tests {
     use super::*;
 
-    /// Milestone AL12b: the daemon registers the three rank-2 collectors;
+    /// Milestone AL12b: the daemon registers the rank-2 collectors (AL14 adds
+    /// Copilot and OpenRouter);
     /// AL19 adds the agent-screen collector on Unix, AL13 the browser
     /// collector, the costliest.
     #[tokio::test]
@@ -176,6 +181,8 @@ mod tests {
             "anthropic.oauth_usage",
             "openai_chatgpt.wham_usage",
             "google_code_assist.retrieve_user_quota",
+            "github_copilot.copilot_internal_user",
+            "openrouter.key",
         ];
         if cfg!(unix) {
             expected.push("agent_screen");

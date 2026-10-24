@@ -18,8 +18,9 @@ repository.workspace = true
 # dependency closure.
 
 [features]
-# Honours `AH_ACCOUNT_LIMITS_TEST_ANTHROPIC_BASE_URL` (a loopback fixture in
-# place of `api.anthropic.com`) in `AnthropicOauthUsageCollector::for_daemon`.
+# Honours the `AH_ACCOUNT_LIMITS_TEST_*_BASE_URL` overrides (a loopback fixture
+# in place of each provider origin; `api_collectors::BASE_URL_OVERRIDE_ENVS`) in
+# the collectors' `for_daemon` constructors.
 # Only test builds enable it (`ah-cli`'s dev-dependency): a shipped daemon
 # sends an account's OAuth token to the provider's origin and nowhere else.
 test-support = []

@@ -419,6 +419,9 @@ pub fn build_router(state: AppState) -> Router {
         // (Account Limits Dashboard AL8).
         .route("/api/oauth/usage", get(usage::anthropic_usage))
         .route("/backend-api/wham/usage", get(usage::chatgpt_usage))
+        // GitHub Copilot and OpenRouter (Account Limits Dashboard AL14).
+        .route("/copilot_internal/user", get(usage::copilot_user))
+        .route("/api/v1/key", get(usage::openrouter_key))
         // The Code Assist RPCs (`/v1internal:<method>`). The router reads a
         // `:` in a path as the start of a parameter, so one route takes every
         // `/v1internal…` path and `usage::code_assist_rpc` dispatches on the
@@ -435,6 +438,13 @@ pub fn build_router(state: AppState) -> Router {
         .route("/v1/oauth/token", post(usage::anthropic_oauth_token))
         .route("/oauth/token", post(usage::openai_oauth_token))
         .route("/token", post(usage::google_oauth_token))
+        // Copilot's token exchange and GitHub's OAuth token endpoint, which
+        // only count their calls (AL14).
+        .route(
+            "/copilot_internal/v2/token",
+            get(usage::github_copilot_token).post(usage::github_copilot_token),
+        )
+        .route("/login/oauth/access_token", post(usage::github_oauth_token))
         // Soft-credential warm-start probe + login-ceremony witness
         // (Credential-Automation M15 Tier 2a hermetic counterpart).
         .route(
