@@ -31,7 +31,9 @@
 # real check with its effect read back through GuiAssert itself (a separate
 # `guiassert` process on the same state directory), the tree, the file or
 # ffprobe, and a negative control. With --with-native, the native e2e scripts
-# also run unchanged (each in its own private XDG_RUNTIME_DIR) for comparison.
+# also run with AH_DESKTOP_SUBSTRATE=native (GuiAssert is the Linux default
+# since GA5a), each in its own private XDG_RUNTIME_DIR, for comparison. The
+# Linux suite on the default substrate is run_linux_computer_use_suite.sh.
 #
 # Usage: tests/computer-use/parity_linux_guiassert_substrate.sh
 #          [--sessions linux-sway,linux-xvfb] [--with-native] [--evidence PATH]
@@ -971,8 +973,9 @@ if ((WITH_NATIVE)); then
     chmod 700 "$xdg"
     out="$RUN_DIR/native-$t.log"
     status=0
+    # The native substrate, selected: GuiAssert is the Linux default.
     env -u WAYLAND_DISPLAY -u DISPLAY -u DBUS_SESSION_BUS_ADDRESS -u AT_SPI_BUS_ADDRESS -u SWAYSOCK \
-      -u AH_DESKTOP_SUBSTRATE XDG_RUNTIME_DIR="$xdg" \
+      AH_DESKTOP_SUBSTRATE=native XDG_RUNTIME_DIR="$xdg" \
       timeout 300 "$SCRIPT_DIR/e2e_linux_$t.sh" >"$out" 2>&1 || status=$?
     leaked=$(reap_runtime "$xdg")
     if ((status != 0)); then
