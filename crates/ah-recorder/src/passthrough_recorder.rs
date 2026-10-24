@@ -1789,6 +1789,9 @@ impl PassthroughRecorder {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        // `Command` inherits this process's environment: withhold the vault
+        // unlock secret as the PTY backend does (Self-Hosted-Fleet.md § 3.6.5).
+        crate::pty::withhold_vault_secret_env(&mut cmd, &env);
         if let Some(cwd) = &config.cwd {
             // cwd and `$PWD` together: the recorded child is frequently a
             // Node/Bun agent CLI, which can resolve its project root from `$PWD`

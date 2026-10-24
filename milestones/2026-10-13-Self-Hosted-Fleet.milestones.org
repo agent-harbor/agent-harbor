@@ -893,6 +893,16 @@
       locked pull-only, tombstone, idempotence), of --vault-fingerprint failing closed,
       of removal edges (never-sealed, locked vault), of the enrollment relay
       (vault_enrollments_relay.rs) and of the label being stripped by the hub.
+    - Review (2026-10-23): the Windows piped recorder backend spawned the agent through
+      std::process::Command and so inherited AH_VAULT_PASSPHRASE; it now withholds the vault
+      unlock variables like the PTY backend (ah-recorder pty::withhold_vault_secret_env, test
+      a_std_command_spawn_withholds_the_vault_unlock_secret). The limits are accepted and
+      specified normatively: setup-token-only projection (Self-Hosted-Fleet.md 3.6.5),
+      tombstone retention without GC and clock-based ordering (Credential-Minting-and-Sync.md
+      "Retention", "Clocks"), and replay within the lifetime (3.6.5 now says the envelope is
+      bound to the device and launch context but not the session id, why, and that the
+      lifetime is judged by the executor's clock; it also states that withholding the
+      passphrase relies on the agent running under another OS account).
 
 *** NEEDS-LIVE (FLEET-M7)
     The manager runs on a real fleet: (1) =ah credentials device enroll= on a second machine,
