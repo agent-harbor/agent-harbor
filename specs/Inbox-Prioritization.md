@@ -96,7 +96,19 @@ warm") and so that the cache boost can be defined as one step.
   `SessionEvent::PriorityChanged { from, to, by }` timeline event and broadcast over
   SSE, so every open view updates.
 - Priority is stored on the session record and survives daemon restarts and session
-  resumes.
+  resumes. A local launch writes that record before its agent starts — a detached
+  launch before its child, a recorded foreground launch before its recorder — so
+  every session a session list or the inbox shows has one. A launch that is not
+  recorded (`--no-record`, or `ah agent start`) runs inside a session record
+  something else holds, when one exists: its launcher's or a remote server's,
+  created with the level, or that of the task manager its recorder reports to.
+  Under a recorder that reports to the local daemon, with no row yet, the launch
+  registers the row with its own level and settles it when its agent exits or a
+  stop signal ends the run
+  ([CLI/server.md](CLI/server.md#signals-and-exit-status)). Run on its own it
+  creates no session anything can list, so it cannot store a level: it validates
+  the level and warns that it is not stored
+  ([CLI/session.md](CLI/session.md#ah-session-new)).
 
 ### Surfaces
 
@@ -126,12 +138,13 @@ pub struct CacheWarmth {
     pub state: WarmthState,              // warm | expiring | cold | neutral | unknown
     pub deadline: Option<DateTime<Utc>>, // when the cached prefix is expected to expire
     pub confidence: WarmthConfidence,    // exact | estimated | learned
-    pub surface: SurfaceId,              // row of the surface catalog (below)
+    pub surface: Option<SurfaceId>,      // catalog row (below); None: no row matches
     pub ttl_secs: Option<u64>,
     pub anchor: Option<DateTime<Utc>>,   // start of the last session-tied request
     pub prefix_tokens: Option<u64>,
     pub stake: Option<Stake>,            // what expiry adds to the next turn (internal)
-    pub source: WarmthSource,            // agent | provider | capture | learned | activity
+    pub source: Option<WarmthSource>,    // agent | provider | capture | learned | activity
+                                         // (None: nothing to estimate from)
 }
 
 pub enum Stake {
@@ -190,15 +203,27 @@ Claude Code subagents and forks, which run on their own 5-minute prefixes.
 
 The surface is identified from the provider host, the model, the agent and its
 version, and the authentication mode of the session's credentials account
-(subscription or API key). The catalog is versioned data,
+(subscription or API key), together with the account's plan and plan state and what
+the anchor request itself asked of the cache (explicit markers or implicit caching,
+OpenAI retention). The catalog is versioned data,
 `crates/ah-llm-cost/data/cache-surfaces.toml`, beside the price table. Each row
 names its match rules, mechanism, default lifetime, expiry semantics (sliding or
-fixed), timer class and evidence. Its rows mirror the lifetime table and are updated
-with it.
+fixed), timer class, what a cold resume costs (tokens, latency or nothing), fork
+keep-warm status and evidence. The loader refuses a row without evidence, an unknown
+timer class, and match rules of two rows that one session could both match, so a
+session is on at most one surface; a session no row describes is `unknown`. Its
+rows mirror the lifetime table and are updated with it; a unit test keeps the two
+in step.
 
 Plan state can change the surface. A Claude Code subscription that starts drawing
 on usage credits drops the main conversation to a 5-minute lifetime; Agent Harbor
-reads that from the account's `RateLimitInfo` and re-evaluates the estimate.
+reads that from the account's `RateLimitInfo` windows and re-evaluates the
+estimate. The account draws on credits while a plan window is spent and its
+`overage` window (`anthropic-ratelimit-unified-overage-*`, see
+[Account Limits Dashboard](Account-Limits-Dashboard.md)) still allows requests.
+That is the rule observed in the Claude Code 2.1.300 bundle: unified status
+`rejected` with overage status `allowed` or `allowed_warning`. It has not yet been
+checked against a live response.
 
 ### Invalidation
 

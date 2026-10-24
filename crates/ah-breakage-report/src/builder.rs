@@ -261,7 +261,153 @@ impl BreakageEvent {
             occurrences,
         }
     }
+
+    /// The event's wire form, which a process that is not the daemon posts to
+    /// the daemon's outbox (`POST /api/v1/breakage-reports/outbox`, spec
+    /// § Client, "Events, not reports, cross process boundaries"): compact
+    /// JSON with the report's members except `client`, `window_start` and
+    /// `occurrences`, plus the optional `component_version` and
+    /// `changed_fields_truncated` (written only when `true`):
+    ///
+    /// ```json
+    /// {"schema_version":1,"subsystem":"account-limits","provider":"anthropic",
+    ///  "collection_path":"provider_api","surface":"anthropic.oauth_usage",
+    ///  "variant":"v1","error_class":"type_mismatch",
+    ///  "changed_fields":[{"path":"five_hour.utilization","expected":"number","observed":"string"}]}
+    /// ```
+    ///
+    /// [`BreakageEvent::from_json_bytes`] reads it back.
+    pub fn to_json_bytes(&self) -> Result<Vec<u8>, serde_json::Error> {
+        #[derive(serde::Serialize)]
+        struct Wire<'a> {
+            schema_version: u32,
+            subsystem: &'a str,
+            provider: &'a str,
+            collection_path: &'a str,
+            surface: &'a str,
+            variant: &'a str,
+            error_class: ErrorClass,
+            changed_fields: &'a [ChangedField],
+            #[serde(skip_serializing_if = "Option::is_none")]
+            component_version: Option<&'a str>,
+            #[serde(skip_serializing_if = "std::ops::Not::not")]
+            changed_fields_truncated: bool,
+        }
+        serde_json::to_vec(&Wire {
+            schema_version: SCHEMA_VERSION,
+            subsystem: &self.subsystem,
+            provider: &self.provider,
+            collection_path: &self.collection_path,
+            surface: &self.surface,
+            variant: &self.variant,
+            error_class: self.error_class,
+            changed_fields: &self.changed_fields,
+            component_version: self.component_version.as_deref(),
+            changed_fields_truncated: self.changed_fields_truncated,
+        })
+    }
+
+    /// Read an event from its wire form ([`BreakageEvent::to_json_bytes`]),
+    /// as the daemon's outbox route does with what another process posted.
+    ///
+    /// The bytes come from outside this process, so they get exactly the
+    /// treatment a report gets from the service: at most
+    /// [`crate::MAX_REPORT_BYTES`], strict JSON (a repeated member is
+    /// refused), a closed member set, then the real validator over a probe
+    /// report made of the event and the builder's fixed envelope. Unlike
+    /// [`BreakageEventBuilder::build`], nothing is repaired: unsorted or
+    /// duplicate changed fields, more than 16 of them, and a
+    /// `component_version` that the builder would have dropped are refused.
+    ///
+    /// The [`Rejection`]'s pointer is into the event (`/component_version`,
+    /// `/changed_fields/0/path`, `""` for an unknown member) and, as for a
+    /// report, never holds any part of the refused value.
+    pub fn from_json_bytes(bytes: &[u8]) -> Result<BreakageEvent, Rejection> {
+        use crate::validate::{RejectionReason, parse_strict_json};
+        use serde_json::Value;
+
+        // The probe adds the envelope, so the event itself must leave room.
+        if bytes.len() > crate::schema::MAX_REPORT_BYTES {
+            return Err(Rejection::new(RejectionReason::BodyTooLarge, ""));
+        }
+        let mut value = parse_strict_json(bytes)?;
+        let Some(object) = value.as_object_mut() else {
+            return Err(Rejection::new(RejectionReason::InvalidType, ""));
+        };
+        if object.keys().any(|key| !EVENT_MEMBERS.contains(&key.as_str())) {
+            // The enclosing object, never the unknown member's name.
+            return Err(Rejection::new(RejectionReason::UnknownField, ""));
+        }
+        let changed_fields_truncated = match object.remove(TRUNCATED_MEMBER) {
+            None => false,
+            Some(Value::Bool(flag)) => flag,
+            Some(_) => {
+                return Err(Rejection::new(
+                    RejectionReason::InvalidType,
+                    format!("/{TRUNCATED_MEMBER}"),
+                ));
+            }
+        };
+        let mut client = serde_json::Map::new();
+        client.insert("app_version".into(), PROBE_APP_VERSION.into());
+        client.insert("component".into(), Component::Daemon.as_str().into());
+        client.insert("os_family".into(), OsFamily::Other.as_str().into());
+        if let Some(version) = object.remove(COMPONENT_VERSION_MEMBER) {
+            client.insert(COMPONENT_VERSION_MEMBER.into(), version);
+        }
+        object.insert("client".into(), Value::Object(client));
+        object.insert("window_start".into(), PROBE_WINDOW_START.into());
+        object.insert("occurrences".into(), 1.into());
+
+        let probe = serde_json::to_vec(&value)
+            .map_err(|_| Rejection::new(RejectionReason::MalformedJson, ""))?;
+        let validated = validate_report_at(&probe, PROBE_NOW_UNIX).map_err(|rejection| {
+            // The only `client` member that came from the event.
+            let pointer = match rejection.pointer() {
+                "/client/component_version" => "/component_version".to_string(),
+                // The probe's own envelope is valid by construction, so any
+                // other pointer below it would be a bug; name the event.
+                other if other.starts_with("/client") => String::new(),
+                other => other.to_string(),
+            };
+            Rejection::new(rejection.reason(), pointer)
+        })?;
+        let report = validated.report();
+        Ok(BreakageEvent {
+            subsystem: report.subsystem.clone(),
+            provider: report.provider.clone(),
+            collection_path: report.collection_path.clone(),
+            surface: report.surface.clone(),
+            variant: report.variant.clone(),
+            error_class: report.error_class,
+            changed_fields: report.changed_fields.clone(),
+            component_version: report.client.component_version.clone(),
+            changed_fields_truncated,
+        })
+    }
 }
+
+/// The event wire form's optional member saying that the parser saw more
+/// than [`MAX_CHANGED_FIELDS`] distinct paths.
+const TRUNCATED_MEMBER: &str = "changed_fields_truncated";
+
+/// The event wire form's optional member carrying the parsed program's
+/// version (`client.component_version` in a report).
+const COMPONENT_VERSION_MEMBER: &str = "component_version";
+
+/// Every member of the event wire form, in wire order.
+const EVENT_MEMBERS: &[&str] = &[
+    "schema_version",
+    "subsystem",
+    "provider",
+    "collection_path",
+    "surface",
+    "variant",
+    "error_class",
+    "changed_fields",
+    COMPONENT_VERSION_MEMBER,
+    TRUNCATED_MEMBER,
+];
 
 /// The builder of a [`BreakageEvent`]; see [`BreakageEvent::builder`].
 #[derive(Debug, Clone)]
@@ -524,5 +670,81 @@ mod tests {
             .build()
             .expect("valid");
         assert_eq!(event.component_version(), None, "not agent_output");
+    }
+
+    #[test]
+    fn wire_form_round_trips_and_refuses_what_build_would_repair() {
+        let event = usage()
+            .variant("v1")
+            .error_class(ErrorClass::TypeMismatch)
+            .changed_field(
+                ChangedField::expected(at(&["five_hour", "utilization"]), Expected::Number)
+                    .observed(Observed::String),
+            )
+            .build()
+            .expect("valid");
+        let bytes = event.to_json_bytes().expect("serializes");
+        assert_eq!(
+            String::from_utf8(bytes.clone()).expect("utf-8"),
+            "{\"schema_version\":1,\"subsystem\":\"account-limits\",\"provider\":\"anthropic\",\
+             \"collection_path\":\"provider_api\",\"surface\":\"anthropic.oauth_usage\",\
+             \"variant\":\"v1\",\"error_class\":\"type_mismatch\",\"changed_fields\":[{\"path\":\
+             \"five_hour.utilization\",\"expected\":\"number\",\"observed\":\"string\"}]}"
+        );
+        assert_eq!(BreakageEvent::from_json_bytes(&bytes), Ok(event));
+
+        let refused = |text: &str| {
+            BreakageEvent::from_json_bytes(text.as_bytes())
+                .map(|_| ())
+                .map_err(|rejection| (rejection.reason(), rejection.pointer().to_string()))
+        };
+        let base = String::from_utf8(bytes).expect("utf-8");
+        let with = |extra: &str| format!("{},{extra}}}", &base[..base.len() - 1]);
+        // A report's envelope is not part of an event.
+        assert_eq!(
+            refused(&with("\"occurrences\":1")),
+            Err((RejectionReason::UnknownField, String::new()))
+        );
+        assert_eq!(
+            refused(&with("\"changed_fields_truncated\":\"yes\"")),
+            Err((
+                RejectionReason::InvalidType,
+                "/changed_fields_truncated".into()
+            ))
+        );
+        assert!(refused(&with("\"changed_fields_truncated\":true")).is_ok());
+        // Not agent_output: the builder drops it, the wire form refuses it.
+        assert_eq!(
+            refused(&with("\"component_version\":\"1.2.3\"")).map_err(|(_, pointer)| pointer),
+            Err("/component_version".to_string())
+        );
+        assert_eq!(
+            refused(&with("\"variant\":\"v1\"")),
+            Err((RejectionReason::MalformedJson, String::new())),
+            "a repeated member"
+        );
+        assert_eq!(
+            refused("[]"),
+            Err((RejectionReason::InvalidType, String::new()))
+        );
+        // A synthetic Anthropic-shaped key, assembled at run time.
+        const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+        let mut state: u64 = 0x5b1_2026;
+        let filler: String = (0..32)
+            .map(|_| {
+                state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+                char::from(ALPHABET[((state >> 33) % ALPHABET.len() as u64) as usize])
+            })
+            .collect();
+        let key = ["sk-", "ant-", "api03-", &filler].concat();
+        let secret = base.replace("five_hour.utilization", &key);
+        assert_eq!(
+            refused(&secret),
+            Err((
+                RejectionReason::SecretDetected,
+                "/changed_fields/0/path".into()
+            )),
+            "the detectors run"
+        );
     }
 }

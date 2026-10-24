@@ -343,7 +343,7 @@ EXIT STATUS
 
 ```text
 ah credentials add <codex|claude|cursor|gemini|grok|agy> [NAME] [--encrypted] [--passphrase <P>]
-ah credentials import <codex|claude|cursor|gemini|grok|agy> [NAME] [--encrypted] [--passphrase <P>]
+ah credentials import <codex|claude|cursor|gemini|grok|agy|opencode> [NAME] [--encrypted] [--passphrase <P>]
 
 DESCRIPTION
   `add` launches agent-specific acquisition in an isolated temp HOME, extracts credentials,
@@ -389,6 +389,32 @@ DESCRIPTION
   it revokes the login at the provider
   ([Remote-LLM-Proxy-Held-Login-Custody.md § How a login reaches the proxy host](../Remote-LLM-Proxy-Held-Login-Custody.md#how-a-login-reaches-the-proxy-host)).
 
+  `import opencode` reads OpenCode's logins as OpenCode does: `OPENCODE_AUTH_CONTENT` when it
+  holds JSON, else `$XDG_DATA_HOME/opencode/auth.json` (default
+  `~/.local/share/opencode/auth.json`). It stores **one account per login it can serve**,
+  named `<NAME>-<kind>` (`zen`, `go`, `copilot`, `chatgpt`, `supergrok`, or the provider id of
+  a provider key), or `<NAME>` alone when there is exactly one; `NAME` defaults to
+  `opencode-<timestamp>`. Every name is checked before anything is stored:
+  - an OpenCode Zen or Go key, the GitHub Copilot login (a static `gho_` token; a GitHub
+    Enterprise login is skipped) and an OpenAI, Anthropic or Google API key become `opencode`
+    accounts, stored as OpenCode stores the entry and sealed like any static key;
+  - the ChatGPT login becomes a `codex` account and the SuperGrok login a `grok` account
+    (OpenCode signs in with the Codex and grok CLIs' OAuth clients; decision Q39). Both rotate,
+    so they are imported only on the remote LLM proxy's credential store, which takes them into
+    custody as a Codex or grok import does; OpenCode's own `auth.json` is a native copy, moved
+    aside only after the per-file confirmation. A held login of either family serves `codex`
+    (or `grok`) and `opencode` sessions alike. Elsewhere they are skipped with a note: a second
+    copy beside OpenCode's would be revoked by the provider's reuse detection.
+
+  Every other entry (other providers' keys, other OAuth logins, well-known enterprise logins,
+  a remote proxy placeholder) is skipped with its reason on stderr; with no servable entry the
+  command fails. With `--json`, `import opencode` prints one document: `action`, `agent`,
+  `source`, `accounts` (each with `account`, `agent`, `opencode_provider`, `credential_file`,
+  `held`, `vault_object`) and `skipped` (`provider`, `reason`). `add opencode` is refused:
+  sign in with `opencode auth login` (or `/connect` in OpenCode), then import. The OpenCode
+  Console login (`opencode console login`) is not imported: it serves organisation
+  configuration, not inference, and stays on the device.
+
 OPTIONS
   --encrypted                   Store the new account encrypted at rest.
   --passphrase <P>              Passphrase to use when `--encrypted` is set (prompts if omitted).
@@ -399,6 +425,7 @@ EXAMPLES
   ah credentials add cursor --encrypted --passphrase "s3cr3t"
   ah credentials import claude work-claude
   ah credentials import grok work-grok
+  ah credentials import opencode work
 ```
 
 ### ah credentials list

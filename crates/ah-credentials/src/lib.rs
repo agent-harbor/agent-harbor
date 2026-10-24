@@ -38,6 +38,7 @@ pub mod login_mail_channel;
 pub mod login_mailboxes;
 pub mod login_posture;
 pub mod login_sender_profiles;
+pub mod opencode_login;
 pub mod profile_safe;
 pub mod projection;
 pub mod provider_headers;

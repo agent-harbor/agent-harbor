@@ -825,6 +825,8 @@ impl LocalTaskHarness {
             SessionEvent::AgentQuestion { .. } => None,
             // Account-affinity lifecycle events carry no scenario-visible output.
             SessionEvent::SessionAccount { .. } => None,
+            // A user-set priority change is not agent activity.
+            SessionEvent::PriorityChanged { .. } => None,
         }
     }
 

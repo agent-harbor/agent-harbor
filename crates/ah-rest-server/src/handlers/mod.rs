@@ -9,6 +9,7 @@ pub mod analytics;
 pub mod api_key_session;
 pub mod bindings;
 pub mod branches;
+pub mod breakage_reports;
 pub mod capabilities;
 pub mod chat_history;
 mod chat_install_access;

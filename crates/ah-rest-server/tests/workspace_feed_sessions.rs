@@ -74,6 +74,7 @@ impl TaskController for RecordingController {
 
 fn task_request(workspace: &str) -> CreateTaskRequest {
     CreateTaskRequest {
+        priority: None,
         execution_profile: None,
         budget: None,
         org_id: None,

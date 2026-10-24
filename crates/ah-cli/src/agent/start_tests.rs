@@ -7577,6 +7577,8 @@ async fn test_mcp_config_tilde_expansion() {
 
     // Manually construct AgentStartArgs with minimal fields
     let args = AgentStartArgs {
+        sandbox_mode: crate::sandbox::SandboxModeArg::Dynamic,
+        session_state_dir: None,
         agent: AgentSoftware::Claude,
         account: None,
         accounts_strategy: None,
@@ -7647,6 +7649,8 @@ async fn test_mcp_config_tilde_expansion() {
         monitor_bootstrap: None,
         launch_affinity: Default::default(),
         proxy_note: None,
+        adopted_session_row: None,
+        launch_stop_signals: None,
         remote_llm_proxy: None,
         passthrough_args: Vec::new(),
         no_record: true,
@@ -7657,6 +7661,7 @@ async fn test_mcp_config_tilde_expansion() {
         sudo_run_as: None,
         no_sudo_daemon: false,
         allow_dynamic_domains: false,
+        priority: None,
     };
 
     let result = args
@@ -7711,6 +7716,8 @@ async fn test_mcp_config_absolute_path() {
 
     // Manually construct AgentStartArgs with minimal fields
     let args = AgentStartArgs {
+        sandbox_mode: crate::sandbox::SandboxModeArg::Dynamic,
+        session_state_dir: None,
         agent: AgentSoftware::Claude,
         account: None,
         accounts_strategy: None,
@@ -7781,6 +7788,8 @@ async fn test_mcp_config_absolute_path() {
         monitor_bootstrap: None,
         launch_affinity: Default::default(),
         proxy_note: None,
+        adopted_session_row: None,
+        launch_stop_signals: None,
         remote_llm_proxy: None,
         passthrough_args: Vec::new(),
         no_record: true,
@@ -7791,6 +7800,7 @@ async fn test_mcp_config_absolute_path() {
         sudo_run_as: None,
         no_sudo_daemon: false,
         allow_dynamic_domains: false,
+        priority: None,
     };
 
     let result = args
@@ -8285,6 +8295,88 @@ fn test_nodejs_interpreter_helpers() {
         Some(std::path::Path::new("/usr/bin/node"))
     );
     assert_eq!(NodejsInterpreter::Auto.as_path(), None);
+}
+
+/// A launch whose session-row registration **failed** still installed its
+/// stop-signal handling before it tried, and that handling acts on a stop
+/// signal by itself (ending the launch by it) until it is taken over. A
+/// launch that re-runs itself — the `--sandbox` relaunch, a branch-view
+/// re-run — takes it over first (`AgentStartArgs::take_launch_stop_signals`),
+/// so that its own handling stops the scope or tears down the view before the
+/// launch ends. It used to reach the handling only through the row, so with
+/// no row the watcher kept acting and a `SIGTERM` killed the launch halfway.
+///
+/// Through the real handoff (`LaunchAdoption::after_registration` with no
+/// row, `hand_to`), a real `SIGTERM` to this process: the re-run site gets the
+/// handling, the signal arrives in its receiver, and this process lives.
+///
+/// @tag inbox-prioritization
+/// @tag unit
+/// @spec specs/CLI/server.md#signals-and-exit-status
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[tokio::test]
+async fn test_a_launch_whose_row_registration_failed_hands_its_stop_signals_to_its_re_run() {
+    #[derive(Parser)]
+    struct Wrapper {
+        #[command(flatten)]
+        args: AgentStartArgs,
+    }
+    let mut args = Wrapper::parse_from(["cmd", "--agent", "claude"]).args;
+    let pending = crate::agent::launch_wait::PendingStopSignals::install().expect("install");
+    let adoption = crate::session_priority::LaunchAdoption::after_registration(Some(pending), None);
+    adoption.hand_to(&mut args);
+    assert!(
+        args.adopted_session_row.is_none(),
+        "vacuity: the registration failed, so there is no row"
+    );
+    let mut taken = args
+        .take_launch_stop_signals()
+        .await
+        .expect("the re-run site takes the handling over with no row");
+    assert!(
+        args.take_launch_stop_signals().await.is_none(),
+        "handed over once"
+    );
+    // SAFETY: a plain signal to this process (nextest runs each test in one
+    // of its own), whose stop signals are handled.
+    unsafe { libc::kill(libc::getpid(), libc::SIGTERM) };
+    let received = tokio::time::timeout(std::time::Duration::from_secs(10), taken.signals.recv())
+        .await
+        .expect("a record in time")
+        .expect("the listener runs");
+    assert_eq!(
+        received.signal,
+        libc::SIGTERM,
+        "the re-run site has the signal; the watcher did not end the launch"
+    );
+}
+
+/// The command supervisor's pid a launch is named on macOS
+/// (`ah_proc_contain::walk::TREE_SIGNAL_SENDER_ENV`) is read when the launch
+/// installs its stop-signal handling and scrubbed before the agent starts: an
+/// agent, its tools, or an `ah` launch the agent makes that inherited it would
+/// read every `kill(2)` from that pid as a tree-wide stop and swallow it.
+/// Through the production scrub, with the value the supervisor exports.
+///
+/// @tag inbox-prioritization
+/// @tag unit
+/// @spec specs/CLI/server.md#signals-and-exit-status
+#[cfg(unix)]
+#[test]
+#[serial_test::serial]
+fn test_the_tree_signal_sender_is_scrubbed_before_the_agent_starts() {
+    let _sender = EnvVarGuard::set(ah_proc_contain::walk::TREE_SIGNAL_SENDER_ENV, "4242");
+    assert_eq!(
+        ah_proc_contain::walk::tree_signal_sender(),
+        Some(4242),
+        "vacuity: the launch reads the supervisor it runs under"
+    );
+    scrub_internal_env_vars();
+    assert_eq!(
+        std::env::var_os(ah_proc_contain::walk::TREE_SIGNAL_SENDER_ENV),
+        None,
+        "the supervisor's pid does not reach the agent"
+    );
 }
 
 /// DS-159: `run()` scrubs AH-internal environment variables so they don't
@@ -10796,6 +10888,8 @@ fn vm_orch_test_args(
     vm_guest_os: &str,
 ) -> AgentStartArgs {
     AgentStartArgs {
+        sandbox_mode: crate::sandbox::SandboxModeArg::Dynamic,
+        session_state_dir: None,
         agent: AgentSoftware::Claude,
         account: None,
         accounts_strategy: None,
@@ -10866,6 +10960,8 @@ fn vm_orch_test_args(
         monitor_bootstrap: None,
         launch_affinity: Default::default(),
         proxy_note: None,
+        adopted_session_row: None,
+        launch_stop_signals: None,
         remote_llm_proxy: None,
         passthrough_args: Vec::new(),
         no_record: true,
@@ -10876,6 +10972,7 @@ fn vm_orch_test_args(
         sudo_run_as: None,
         no_sudo_daemon: false,
         allow_dynamic_domains: false,
+        priority: None,
     }
 }
 
@@ -15271,4 +15368,190 @@ async fn host_home_auto_selection_skips_accounts_that_need_a_passphrase() {
         panic!("an explicit account is resolved as given");
     };
     assert_eq!(chosen.name, "hl5-locked");
+}
+
+/// Milestone S4 of `specs/Agent-Safety-Prompts.md`: the exec-time veto's own
+/// switches reach a sandboxed agent, and the session's state directory does
+/// not.
+///
+/// The two halves are one test because they are one decision. The veto is
+/// useless inside the sandbox unless `AH_SAFETY_EXEC_VETO` crosses — the shim
+/// arms itself from that variable alone — and the gate is meaningless if
+/// `AH_SESSION_STATE_DIR` crosses, because the agent would then be able to
+/// write the evidence the gate reads (`specs/Agent-Safety-Prompts.md`
+/// § "Who may write the evidence"). A change that admitted the second while
+/// admitting the first would look like a fix and be a fail-open.
+#[test]
+fn the_exec_veto_switches_cross_into_the_sandbox_and_the_state_directory_does_not() {
+    let parent = vec![
+        (
+            ah_command_trace_proto::exec_veto::EXEC_VETO_ENV.to_string(),
+            "1".to_string(),
+        ),
+        (
+            ah_command_trace_proto::exec_veto::EXEC_VETO_TIMEOUT_ENV.to_string(),
+            "15000".to_string(),
+        ),
+        (
+            "AH_CMDTRACE_SOCKET".to_string(),
+            "/run/user/1000/ah/trace-abc/cmdtrace.sock".to_string(),
+        ),
+        (
+            ah_tui::session_safety::SESSION_STATE_DIR_ENV.to_string(),
+            "/home/u/.ah/sessions/ses_1.safety".to_string(),
+        ),
+        // The daemon's safety-action controller shares the `AH_SAFETY_`
+        // prefix and this one is a FLEET SECRET (the descriptor sealing
+        // root, `crate::daemon::runtime`). It must not cross, which is why
+        // the allowlist names the safety path's four variables instead of
+        // matching the prefix.
+        (
+            "AH_SAFETY_DESCRIPTOR_KEY".to_string(),
+            "a-fleet-secret".to_string(),
+        ),
+        (
+            "AH_SAFETY_ACTION_STORE_DIR".to_string(),
+            "/var/lib/ah/safety-action-store".to_string(),
+        ),
+        ("PATH".to_string(), "/usr/bin".to_string()),
+    ];
+    let environment: BTreeMap<_, _> = build_sandbox_process_environment(parent, std::iter::empty())
+        .into_iter()
+        .collect();
+
+    for carried in [
+        ah_command_trace_proto::exec_veto::EXEC_VETO_ENV,
+        ah_command_trace_proto::exec_veto::EXEC_VETO_TIMEOUT_ENV,
+        "AH_CMDTRACE_SOCKET",
+    ] {
+        assert!(
+            environment.contains_key(carried),
+            "{carried} must reach a sandboxed agent, or the shim inside the sandbox never asks \
+             the veto anything and an accepted safety prompt runs unprotected",
+        );
+    }
+    assert!(
+        !environment.contains_key(ah_tui::session_safety::SESSION_STATE_DIR_ENV),
+        "{} must NOT reach a sandboxed agent: the gate's third condition rests on the agent \
+         never learning the path it would have to forge",
+        ah_tui::session_safety::SESSION_STATE_DIR_ENV,
+    );
+    for leaked in ["AH_SAFETY_DESCRIPTOR_KEY", "AH_SAFETY_ACTION_STORE_DIR"] {
+        assert!(
+            !environment.contains_key(leaked),
+            "{leaked} belongs to the daemon's safety-action controller, not to this path, and \
+             the first is a fleet secret: an agent can read its own environment, so the \
+             sandbox's allowlist must name the safety path's variables rather than match the \
+             `AH_SAFETY_` prefix"
+        );
+    }
+}
+
+/// Milestone S4 of `specs/Agent-Safety-Prompts.md`, deliverables (a) and (b):
+/// **a positive sandbox record is never written for a session whose veto is
+/// inert inside the sandbox.**
+///
+/// Both directions over one report and one probe, so the only thing that
+/// changes between them is the in-sandbox veto measurement. Without this rule,
+/// the launcher-side probe landing on its own would be a fail-open: the gate
+/// would see "sandboxed" and accept, and the command it accepted would run
+/// with the sandbox as its only check, because the recorder's own self-test
+/// measures the veto on the agent's ENVIRONMENT and not in its mount
+/// namespace.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_positive_sandbox_record_needs_the_veto_live_inside_the_sandbox() {
+    use ah_recorder::enforcement_self_test::{EnforcementSelfTest, REFUSAL_PREFIX};
+    use ah_recorder::filesystem_sandbox::FilesystemSandboxProbe;
+
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let host_home = dir.path().join("home");
+    let scratch = dir.path().join("scratch");
+    std::fs::create_dir_all(&host_home).expect("home");
+    let probe = FilesystemSandboxProbe::prepare(&scratch, &host_home, "/bin/sh")
+        .expect("prepare the probe");
+    // A report a genuinely sealed sandbox produces: the probe's directory was
+    // visible, its one write was refused as read-only, and both `/` and the
+    // mount covering the host's home carry `ro`.
+    let report = format!(
+        "home_probe_visible\tyes\nhome_write\tdenied\nhome_write_error\tRead-only file \
+         system\nmount\t/\tro\nmount\t{}\tro,noatime\ndone\tyes\n",
+        host_home.display()
+    );
+
+    let canary = EnforcementSelfTest::prepare(&scratch, "/bin/sh").expect("prepare the canary");
+    // Veto live: a refusal line came back and the canary survived.
+    let live = canary.judge(
+        &format!("{REFUSAL_PREFIX}rm -f -- x — refused by the session's removal policy"),
+        Some(1),
+        false,
+    );
+    assert!(live.veto_live, "{}", live.summary());
+    let accepted = sandbox_verdict_to_record(&probe, &report, false, None, &live);
+    assert!(
+        accepted.sandboxed,
+        "a sealed sandbox with the veto live inside it must be recorded as sandboxed: {}",
+        accepted.summary()
+    );
+
+    // Veto NOT live: nothing refused the canary, and it survived anyway —
+    // which says something other than the veto stopped it, or nothing did.
+    let inert = canary.judge("", Some(0), false);
+    assert!(!inert.veto_live, "{}", inert.summary());
+    let refused = sandbox_verdict_to_record(&probe, &report, false, None, &inert);
+    assert!(
+        !refused.sandboxed,
+        "the SAME sealed-sandbox report must NOT be recorded as sandboxed when the veto is \
+         inert inside it: {}",
+        refused.summary()
+    );
+    assert!(
+        refused.reason.contains("NOT live inside this sandbox"),
+        "the refusal must say why, so a reader of the record can tell it from a probe that \
+         failed outright: {}",
+        refused.reason
+    );
+    probe.clean_up();
+}
+
+/// Milestone S4 of `specs/Agent-Safety-Prompts.md`: `--sandbox-mode` defaults
+/// to `dynamic`, so adding the flag changed no existing launch.
+///
+/// The default is the whole reason the flag could land at all. The static
+/// posture seals `$HOME`, which an interactive agent keeping state under it
+/// cannot work with, so the posture had to become a choice rather than a new
+/// default — and auto-acceptance being reachable on a static-posture launch
+/// and nowhere else stays visible as a property of the posture (see the
+/// spec's § on the posture). A change of this default would silently reseal
+/// every `ah agent start --sandbox`, which is why it is pinned here rather
+/// than left to the `default_value` attribute.
+#[test]
+fn the_sandbox_posture_flag_defaults_to_dynamic_and_takes_static_by_name() {
+    #[derive(Parser)]
+    struct Wrapper {
+        #[command(flatten)]
+        args: AgentStartArgs,
+    }
+
+    let default = Wrapper::parse_from(["cmd", "--agent", "claude"]);
+    assert_eq!(
+        default.args.sandbox_mode,
+        crate::sandbox::SandboxModeArg::Dynamic,
+        "`ah agent start` must still build the dynamic posture when nothing asks for another, \
+         or every existing sandboxed launch changes behaviour"
+    );
+    assert_ne!(
+        ah_config_types::sandbox::SandboxMode::from(default.args.sandbox_mode),
+        ah_config_types::sandbox::SandboxMode::Static,
+        "the posture the default converts to must not be the sealed one: \
+         `create_sandbox_from_args_with_cgroup_root` takes `static_mode` from this conversion"
+    );
+
+    let chosen = Wrapper::parse_from(["cmd", "--agent", "claude", "--sandbox-mode", "static"]);
+    assert_eq!(
+        chosen.args.sandbox_mode,
+        crate::sandbox::SandboxModeArg::Static,
+        "the sealed posture the safety-prompt gate's sandbox condition needs has to be \
+         reachable by name"
+    );
 }

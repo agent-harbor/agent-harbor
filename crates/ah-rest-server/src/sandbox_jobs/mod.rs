@@ -22,10 +22,17 @@
 //! - R3 TTL / idle: the sweeper ([`SandboxJobManager::sweep`]).
 //! - R4 resume-or-free: [`SandboxJobManager::open`] always FREEs.
 //! - R5/R7 orphan + idempotent teardown: [`SandboxJobManager::cleanup_token`].
+//!
+//! AH5: a launch may name a starting point; the job's workspace is then a
+//! writable branch of it (see [`starting_points`]). The branch is an owned
+//! resource of the job exactly like the empty per-job directory: created after
+//! the ledger entry, dropped on exit, destroy, TTL, startup reconcile and
+//! cleanup-token teardown.
 
 pub mod capabilities;
 pub mod ledger;
 pub mod process_backend;
+pub mod starting_points;
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
@@ -34,9 +41,10 @@ use std::time::{Duration, Instant};
 
 use ah_rest_api_contract::sandbox_jobs::{
     CAPABILITY_MANIFEST_SCHEMA, CapabilityLimits, CapabilityManifest, CreateSandboxJobRequest,
-    SANDBOX_JOB_ID_PREFIX, SandboxCleanupOutcome, SandboxHostInfo, SandboxJob, SandboxJobLinks,
-    SandboxJobOptions, SandboxJobState, SandboxSubstrate, SandboxTerminationReason,
-    SignedCapabilityManifest, SubstrateCapability, derive_capability_labels,
+    ResolvedStartingPoint, SANDBOX_JOB_ID_PREFIX, SandboxCleanupOutcome, SandboxHostInfo,
+    SandboxJob, SandboxJobLinks, SandboxJobOptions, SandboxJobState, SandboxSubstrate,
+    SandboxTerminationReason, SignedCapabilityManifest, StartingPointCapability,
+    StartingPointRequest, SubstrateCapability, derive_capability_labels,
 };
 use anyhow::{Context, Result};
 use async_trait::async_trait;
@@ -45,8 +53,38 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
 use chrono::Utc;
 
 pub use capabilities::{CapabilitySigner, verify_signed_manifest};
+pub use ledger::starting_points_in_use;
 use ledger::{Ledger, LedgerRecord, remove_dir_all_if_exists};
 pub use process_backend::{JOB_ID_ENV, JOB_NAME_ENV, ProcessSubstrateBackend};
+pub use starting_points::{
+    JobBranch, ProviderStartingPointSource, ResolveError, StartingPointSource,
+    provider_kind_can_branch,
+};
+
+/// Cleanup-payload member carrying the job's workspace branch, so a cleanup
+/// token alone can drop it (spec § cleanupToken, "Self-sufficient").
+const WORKSPACE_BRANCH_PAYLOAD_KEY: &str = "workspaceBranch";
+
+/// How often a branch that failed to drop is retried by the sweeper.
+const BRANCH_DROP_RETRY: Duration = Duration::from_secs(60);
+
+/// Whether, and through what, jobs may start from a starting point.
+#[derive(Clone)]
+pub enum JobStartingPoints {
+    /// Launches may name a starting point; branches are made by this source.
+    Supported(Arc<dyn StartingPointSource>),
+    /// They may not; the reason is advertised in the capability manifest.
+    Unsupported(String),
+}
+
+impl JobStartingPoints {
+    fn source(&self) -> Option<&Arc<dyn StartingPointSource>> {
+        match self {
+            Self::Supported(source) => Some(source),
+            Self::Unsupported(_) => None,
+        }
+    }
+}
 
 /// Everything a backend needs to start one job.
 #[derive(Debug, Clone)]
@@ -253,6 +291,11 @@ pub enum SandboxJobError {
         field: String,
         detail: String,
     },
+    /// `startingPoint` resolved to nothing usable; `key` is what was looked up.
+    StartingPointUnavailable {
+        key: String,
+        detail: String,
+    },
     SubstrateUnavailable {
         substrate: SandboxSubstrate,
         reason: String,
@@ -270,7 +313,7 @@ impl SandboxJobError {
             Self::Forbidden(_) => 403,
             Self::NotFound(_) => 404,
             Self::NameConflict { .. } => 409,
-            Self::InvalidSandboxOption { .. } => 422,
+            Self::InvalidSandboxOption { .. } | Self::StartingPointUnavailable { .. } => 422,
             Self::SubstrateUnavailable { .. } => 501,
             Self::CapacityExhausted(_) | Self::AdmissionShed => 503,
             Self::Internal(_) => 500,
@@ -285,6 +328,7 @@ impl SandboxJobError {
             Self::NotFound(_) => "not-found",
             Self::NameConflict { .. } => "name-conflict",
             Self::InvalidSandboxOption { .. } => "invalid-sandbox-option",
+            Self::StartingPointUnavailable { .. } => "starting-point-unavailable",
             Self::SubstrateUnavailable { .. } => "substrate-unavailable",
             Self::CapacityExhausted(_) => "capacity-exhausted",
             Self::AdmissionShed => "admission-shed",
@@ -302,6 +346,9 @@ impl SandboxJobError {
             Self::AdmissionShed => {
                 "control plane is saturated; new sandbox jobs are temporarily shed (retry later)"
                     .into()
+            }
+            Self::StartingPointUnavailable { key, detail } => {
+                format!("no usable starting point for {key}: {detail}")
             }
             Self::NameConflict { existing_job_id } => {
                 format!("name is in use by live job {existing_job_id}")
@@ -328,6 +375,8 @@ struct JobEntry {
     last_output: (u64, Instant),
     /// Signals teardown completion to concurrent destroyers.
     done: tokio::sync::watch::Sender<bool>,
+    /// Last failed attempt to drop the job's workspace branch.
+    branch_drop_failed_at: Option<Instant>,
 }
 
 #[derive(Default)]
@@ -344,6 +393,7 @@ pub struct SandboxJobManager {
     backends: HashMap<SandboxSubstrate, Arc<dyn SubstrateBackend>>,
     unavailable: HashMap<SandboxSubstrate, String>,
     signer: CapabilitySigner,
+    starting_points: JobStartingPoints,
     inner: Mutex<Inner>,
 }
 
@@ -391,6 +441,24 @@ impl SandboxJobManager {
         unavailable: HashMap<SandboxSubstrate, String>,
         signer: CapabilitySigner,
     ) -> Result<Arc<Self>> {
+        Self::open_with_starting_points(
+            config,
+            backends,
+            unavailable,
+            signer,
+            JobStartingPoints::Unsupported("no starting-point source is configured".into()),
+        )
+        .await
+    }
+
+    /// [`Self::open`] with starting-point support (AH5).
+    pub async fn open_with_starting_points(
+        config: SandboxJobConfig,
+        backends: Vec<Arc<dyn SubstrateBackend>>,
+        unavailable: HashMap<SandboxSubstrate, String>,
+        signer: CapabilitySigner,
+        starting_points: JobStartingPoints,
+    ) -> Result<Arc<Self>> {
         let ledger = Ledger::open(&config.ledger_dir)?;
         let backends: HashMap<_, _> = backends.into_iter().map(|b| (b.substrate(), b)).collect();
         let manager = Arc::new(Self {
@@ -399,6 +467,7 @@ impl SandboxJobManager {
             backends,
             unavailable,
             signer,
+            starting_points,
             inner: Mutex::new(Inner::default()),
         });
         manager.reconcile_on_startup().await?;
@@ -472,6 +541,12 @@ impl SandboxJobManager {
             if record.owns_working_directory {
                 let _ = remove_dir_all_if_exists(&record.working_directory);
             }
+            if let Some(branch) = record.workspace_branch.take() {
+                if let Err(e) = self.drop_branch_now(&branch).await {
+                    tracing::warn!(job_id = %record.job.id, error = %format!("{e:#}"), "startup reconcile could not drop the job's workspace branch; the sweeper retries");
+                    record.workspace_branch = Some(branch);
+                }
+            }
             record.job.state = SandboxJobState::Destroyed;
             record.job.termination_reason = Some(SandboxTerminationReason::ServerRestart);
             record.job.ended_at.get_or_insert(now);
@@ -494,10 +569,115 @@ impl SandboxJobManager {
                     control: None,
                     last_output: (0, Instant::now()),
                     done,
+                    branch_drop_failed_at: None,
                 },
             );
         }
         Ok(())
+    }
+
+    /// Drop a workspace branch through the configured source.
+    async fn drop_branch_now(&self, branch: &JobBranch) -> Result<()> {
+        match self.starting_points.source() {
+            Some(source) => source.drop_branch(branch).await,
+            None => anyhow::bail!(
+                "a workspace branch is recorded but this server has no starting-point source to drop it"
+            ),
+        }
+    }
+
+    /// Free a job's owned workspace (R2): its per-job directory or its
+    /// starting-point branch. A branch that cannot be dropped stays recorded
+    /// (so the starting point stays in use) and the sweeper retries it.
+    async fn free_workspace(&self, job_id: &str) {
+        let (dir, branch) = {
+            let inner = self.inner.lock().expect("sandbox job lock poisoned");
+            match inner.jobs.get(job_id) {
+                Some(e) => (
+                    e.record.owns_working_directory.then(|| e.record.working_directory.clone()),
+                    e.record.workspace_branch.clone(),
+                ),
+                None => return,
+            }
+        };
+        if let Some(dir) = dir {
+            let _ = remove_dir_all_if_exists(&dir);
+        }
+        let Some(branch) = branch else {
+            return;
+        };
+        let dropped = self.drop_branch_now(&branch).await;
+        let mut inner = self.inner.lock().expect("sandbox job lock poisoned");
+        let Some(entry) = inner.jobs.get_mut(job_id) else {
+            return;
+        };
+        match dropped {
+            Ok(()) => {
+                entry.record.workspace_branch = None;
+                entry.branch_drop_failed_at = None;
+                self.persist(&entry.record);
+            }
+            Err(e) => {
+                entry.branch_drop_failed_at = Some(Instant::now());
+                tracing::warn!(job_id, error = %format!("{e:#}"), "failed to drop the job's workspace branch; the sweeper retries");
+            }
+        }
+    }
+
+    /// Whether a starting point is in use by a job of this server: a live job
+    /// starts (or runs) from it, or a branch of it has not been dropped yet.
+    /// Such a starting point must never be evicted (spec § Starting a job
+    /// from a starting point, "Cleanup").
+    pub fn starting_point_in_use(&self, starting_point_id: &str) -> bool {
+        let inner = self.inner.lock().expect("sandbox job lock poisoned");
+        inner
+            .jobs
+            .values()
+            .any(|e| ledger::holds_starting_point(&e.record, starting_point_id))
+    }
+
+    /// Resolve a launch's `startingPoint` (nothing is created here).
+    async fn resolve_starting_point(
+        &self,
+        tenant: &str,
+        substrate: SandboxSubstrate,
+        request: &StartingPointRequest,
+    ) -> Result<ResolvedStartingPoint, SandboxJobError> {
+        if substrate != SandboxSubstrate::LocalSandbox {
+            return Err(SandboxJobError::InvalidSandboxOption {
+                field: "startingPoint".into(),
+                detail: format!("not supported by the {substrate} substrate"),
+            });
+        }
+        let source = match &self.starting_points {
+            JobStartingPoints::Supported(source) => source,
+            JobStartingPoints::Unsupported(reason) => {
+                return Err(SandboxJobError::InvalidSandboxOption {
+                    field: "startingPoint".into(),
+                    detail: format!("this server cannot start jobs from starting points: {reason}"),
+                });
+            }
+        };
+        let unavailable = |detail: String| SandboxJobError::StartingPointUnavailable {
+            key: request.key(),
+            detail,
+        };
+        let resolved = source.resolve(tenant, request).await.map_err(|e| match e {
+            ResolveError::Unavailable(detail) => unavailable(detail),
+            ResolveError::Internal(e) => {
+                SandboxJobError::Internal(format!("resolving starting point: {e:#}"))
+            }
+        })?;
+        if let Some(max_age) = request.max_age_seconds {
+            let age = (Utc::now() - resolved.created_at).num_seconds().max(0) as u64;
+            if age > max_age {
+                return Err(unavailable(format!(
+                    "the newest match ({}) is {age}s old, older than maxAgeSeconds",
+                    resolved.snapshot_id
+                )));
+            }
+        }
+        Ok(resolved)
     }
 
     fn tombstone_retention_chrono(&self) -> chrono::Duration {
@@ -597,6 +777,8 @@ impl SandboxJobManager {
         req.sandbox
             .validate()
             .map_err(|(field, detail)| SandboxJobError::InvalidSandboxOption { field, detail })?;
+        req.validate_option_combinations()
+            .map_err(|(field, detail)| SandboxJobError::InvalidSandboxOption { field, detail })?;
         let ttl = req.ttl_seconds.unwrap_or(self.config.default_ttl_seconds);
         if ttl > self.config.max_ttl_seconds {
             return Err(SandboxJobError::InvalidSandboxOption {
@@ -639,13 +821,33 @@ impl SandboxJobManager {
                 });
             }
         }
+        // A replayed Idempotency-Key returns the original job even when its
+        // starting point has since become unavailable.
+        if let Some(job) = idempotency_key.as_ref().and_then(|key| {
+            let inner = self.inner.lock().expect("sandbox job lock poisoned");
+            let (existing, _) = inner.idempotency.get(&(tenant.to_string(), key.clone()))?;
+            inner.jobs.get(existing).map(|e| e.record.job.clone())
+        }) {
+            return Ok(CreateOutcome {
+                job,
+                replayed: true,
+            });
+        }
+        // AH5: resolve before anything is recorded. A launch never builds a
+        // starting point, and an unresolvable one leaves no trace (like 501).
+        let starting_point = match &req.starting_point {
+            Some(sp) => Some(self.resolve_starting_point(tenant, req.substrate, sp).await?),
+            None => None,
+        };
 
         let job_id = new_job_id();
         let now = Utc::now();
         let job_dir = self.ledger.job_dir(&job_id);
-        let (owns_wd, working_directory) = match &req.working_directory {
-            Some(dir) => (false, PathBuf::from(dir)),
-            None => (true, job_dir.join("work")),
+        // A starting-point job's workspace is its branch, known once created.
+        let (owns_wd, mut working_directory) = match (&req.working_directory, &starting_point) {
+            (Some(dir), _) => (false, PathBuf::from(dir)),
+            (None, Some(_)) => (false, PathBuf::new()),
+            (None, None) => (true, job_dir.join("work")),
         };
 
         // ---- R1: admission + record, atomically w.r.t. other creates ----
@@ -692,6 +894,7 @@ impl SandboxJobManager {
                 idempotency_key: idempotency_key.clone(),
                 owns_working_directory: owns_wd,
                 working_directory: working_directory.clone(),
+                workspace_branch: None,
                 cleanup_payload: pre_spawn_payload.clone(),
                 job: SandboxJob {
                     id: job_id.clone(),
@@ -719,6 +922,7 @@ impl SandboxJobManager {
                         self_link: format!("/api/v1/sandbox-jobs/{job_id}"),
                         logs: format!("/api/v1/sandbox-jobs/{job_id}/logs"),
                     },
+                    starting_point: starting_point.clone(),
                 },
             };
             // Durable BEFORE the resource exists. If this fails, nothing was
@@ -740,6 +944,7 @@ impl SandboxJobManager {
                     control: None,
                     last_output: (0, Instant::now()),
                     done,
+                    branch_drop_failed_at: None,
                 },
             );
             record
@@ -751,7 +956,31 @@ impl SandboxJobManager {
                 r.job.state = SandboxJobState::Starting;
             }
         });
-        let prepared = (|| -> Result<SpawnSpec> {
+        // AH5: the job's branch, created after the ledger entry (R1) and
+        // recorded (with the cleanup token) as soon as it exists.
+        let branched = match (&starting_point, self.starting_points.source()) {
+            (Some(sp), Some(source)) => match source.branch(tenant, sp).await {
+                Ok(branch) => {
+                    working_directory = branch.exec_path.clone();
+                    self.update(&job_id, |r| {
+                        r.working_directory = branch.exec_path.clone();
+                        if let Some(obj) = r.cleanup_payload.as_object_mut() {
+                            obj.insert(
+                                WORKSPACE_BRANCH_PAYLOAD_KEY.into(),
+                                serde_json::to_value(&branch).unwrap_or_default(),
+                            );
+                        }
+                        r.job.cleanup_token = token_for(r.job.substrate, &r.cleanup_payload);
+                        r.workspace_branch = Some(branch.clone());
+                    });
+                    Ok(())
+                }
+                Err(e) => Err(e.context("creating the job's starting-point branch")),
+            },
+            (Some(_), None) => Err(anyhow::anyhow!("starting points are not supported")),
+            (None, _) => Ok(()),
+        };
+        let prepared = branched.and_then(|()| -> Result<SpawnSpec> {
             std::fs::create_dir_all(&job_dir)?;
             if owns_wd {
                 std::fs::create_dir_all(&working_directory)?;
@@ -780,7 +1009,7 @@ impl SandboxJobManager {
                 stderr_path: job_dir.join("stderr.log"),
                 command_status_path: job_dir.join("command-status.json"),
             })
-        })();
+        });
         let spawned = match prepared {
             Ok(spec) => backend.spawn(spec).await,
             Err(e) => Err(e),
@@ -789,9 +1018,7 @@ impl SandboxJobManager {
             Ok(s) => s,
             Err(e) => {
                 tracing::warn!(job_id = %job_id, error = %format!("{e:#}"), "sandbox job launch failed");
-                if record.owns_working_directory {
-                    let _ = remove_dir_all_if_exists(&working_directory);
-                }
+                self.free_workspace(&job_id).await;
                 let job = self.finish(&job_id, |r| {
                     r.job.state = SandboxJobState::Failed;
                     r.job.termination_reason = Some(SandboxTerminationReason::LaunchFailed);
@@ -811,6 +1038,16 @@ impl SandboxJobManager {
         if let Some(obj) = cleanup_payload.as_object_mut() {
             obj.insert("tenant".into(), tenant.into());
             obj.insert("serverId".into(), self.server_id().into());
+        }
+        let branch = {
+            let inner = self.inner.lock().expect("sandbox job lock poisoned");
+            inner.jobs.get(&job_id).and_then(|e| e.record.workspace_branch.clone())
+        };
+        if let (Some(branch), Some(obj)) = (branch, cleanup_payload.as_object_mut()) {
+            obj.insert(
+                WORKSPACE_BRANCH_PAYLOAD_KEY.into(),
+                serde_json::to_value(&branch).unwrap_or_default(),
+            );
         }
         let token = token_for(req.substrate, &cleanup_payload);
         let destroy_raced = {
@@ -875,26 +1112,19 @@ impl SandboxJobManager {
             let Some(manager) = weak.upgrade() else {
                 return;
             };
-            let owned_wd = {
+            let exited_by_itself = {
                 let inner = manager.inner.lock().expect("sandbox job lock poisoned");
-                inner.jobs.get(&job_id).and_then(|e| {
-                    // A job being destroyed is finished by the teardown path.
-                    (e.record.job.state == SandboxJobState::Running
-                        || e.record.job.state == SandboxJobState::Starting)
-                        .then(|| {
-                            e.record
-                                .owns_working_directory
-                                .then(|| e.record.working_directory.clone())
-                        })
+                // A job being destroyed is finished by the teardown path.
+                inner.jobs.get(&job_id).is_some_and(|e| {
+                    e.record.job.state == SandboxJobState::Running
+                        || e.record.job.state == SandboxJobState::Starting
                 })
             };
-            let Some(owned_wd) = owned_wd else {
+            if !exited_by_itself {
                 return;
-            };
-            // R2: free the substrate on completion.
-            if let Some(dir) = owned_wd {
-                let _ = remove_dir_all_if_exists(&dir);
             }
+            // R2: free the substrate on completion.
+            manager.free_workspace(&job_id).await;
             manager.finish(&job_id, |r| {
                 r.job.state = SandboxJobState::Exited;
                 r.job.termination_reason = Some(SandboxTerminationReason::Completed);
@@ -976,7 +1206,7 @@ impl SandboxJobManager {
                 match control {
                     Some(control) => self.kill_and_finish(job_id, control).await,
                     None => {
-                        self.finish_destroyed(job_id);
+                        self.finish_destroyed(job_id).await;
                     }
                 }
                 self.get_by_id(job_id)
@@ -986,20 +1216,12 @@ impl SandboxJobManager {
 
     async fn kill_and_finish(&self, job_id: &str, control: Arc<dyn JobControl>) {
         control.terminate(self.config.destroy_grace).await;
-        self.finish_destroyed(job_id);
+        self.finish_destroyed(job_id).await;
     }
 
-    fn finish_destroyed(&self, job_id: &str) {
+    async fn finish_destroyed(&self, job_id: &str) {
         let retention = self.tombstone_retention_chrono();
-        let owned = {
-            let inner = self.inner.lock().expect("sandbox job lock poisoned");
-            inner.jobs.get(job_id).and_then(|e| {
-                e.record.owns_working_directory.then(|| e.record.working_directory.clone())
-            })
-        };
-        if let Some(dir) = owned {
-            let _ = remove_dir_all_if_exists(&dir);
-        }
+        self.free_workspace(job_id).await;
         self.finish(job_id, |r| {
             if r.job.state != SandboxJobState::Destroyed {
                 r.job.state = SandboxJobState::Destroyed;
@@ -1098,10 +1320,28 @@ impl SandboxJobManager {
                         reason: "no backend is configured".into(),
                     }
                 })?;
-                backend
+                let outcome = backend
                     .cleanup_from_token(&payload, self.config.destroy_grace)
                     .await
-                    .map_err(|e| SandboxJobError::Internal(format!("{e:#}")))
+                    .map_err(|e| SandboxJobError::Internal(format!("{e:#}")))?;
+                // The job's starting-point branch, when it had one.
+                let Some(branch) = payload.get(WORKSPACE_BRANCH_PAYLOAD_KEY) else {
+                    return Ok(outcome);
+                };
+                let branch: JobBranch = serde_json::from_value(branch.clone()).map_err(|_| {
+                    SandboxJobError::InvalidRequest {
+                        field: "cleanupToken".into(),
+                        detail: "malformed workspace branch in cleanup token".into(),
+                    }
+                })?;
+                match self.drop_branch_now(&branch).await {
+                    Ok(()) => Ok(SandboxCleanupOutcome::Freed),
+                    Err(e) => {
+                        // An already-dropped branch is the idempotent case.
+                        tracing::info!(job_id = %job_id, error = %format!("{e:#}"), "cleanup token's workspace branch was not dropped (already gone?)");
+                        Ok(outcome)
+                    }
+                }
             }
         }
     }
@@ -1113,12 +1353,21 @@ impl SandboxJobManager {
         let mut idle = Vec::new();
         let mut drop_tombstones = Vec::new();
         let mut tombstone_expired_exits = Vec::new();
+        let mut retry_branches = Vec::new();
         {
             let mut inner = self.inner.lock().expect("sandbox job lock poisoned");
             let window = self.config.idempotency_window;
             inner.idempotency.retain(|_, (_, seen)| seen.elapsed() < window);
             for (id, entry) in inner.jobs.iter_mut() {
                 let job = &entry.record.job;
+                // A terminal job whose branch could not be dropped yet.
+                if job.state.is_terminal()
+                    && entry.record.workspace_branch.is_some()
+                    && entry.branch_drop_failed_at.is_none_or(|t| t.elapsed() >= BRANCH_DROP_RETRY)
+                {
+                    entry.branch_drop_failed_at = Some(Instant::now());
+                    retry_branches.push(id.clone());
+                }
                 match job.state {
                     SandboxJobState::Running => {
                         if now >= job.expires_at {
@@ -1145,7 +1394,10 @@ impl SandboxJobManager {
                         }
                     }
                     SandboxJobState::Destroyed => {
-                        if job.tombstone_expires_at.is_some_and(|t| now >= t) {
+                        // A tombstone keeps recording a branch not yet dropped.
+                        if job.tombstone_expires_at.is_some_and(|t| now >= t)
+                            && entry.record.workspace_branch.is_none()
+                        {
                             drop_tombstones.push(id.clone());
                         }
                     }
@@ -1159,6 +1411,9 @@ impl SandboxJobManager {
                     }
                 }
             }
+        }
+        for id in retry_branches {
+            self.free_workspace(&id).await;
         }
         for id in drop_tombstones {
             if let Err(e) = self.ledger.remove(&id) {
@@ -1211,6 +1466,22 @@ impl SandboxJobManager {
         let os = std::env::consts::OS.to_string();
         let arch = std::env::consts::ARCH.to_string();
         let labels = derive_capability_labels(&os, &arch, &substrates, &self.config.extra_labels);
+        let starting_points = match (
+            self.backends.contains_key(&SandboxSubstrate::LocalSandbox),
+            &self.starting_points,
+        ) {
+            (true, JobStartingPoints::Supported(source)) => source.capability(),
+            (true, JobStartingPoints::Unsupported(reason)) => StartingPointCapability {
+                supported: false,
+                kinds: Vec::new(),
+                reason: Some(reason.clone()),
+            },
+            (false, _) => StartingPointCapability {
+                supported: false,
+                kinds: Vec::new(),
+                reason: Some("the local-sandbox substrate is not available".into()),
+            },
+        };
         let manifest = CapabilityManifest {
             schema: CAPABILITY_MANIFEST_SCHEMA.into(),
             server_id: self.server_id(),
@@ -1226,6 +1497,7 @@ impl SandboxJobManager {
                 default_ttl_seconds: self.config.default_ttl_seconds,
             },
             labels,
+            starting_points,
         };
         self.signer.sign(&manifest).context("signing capability manifest")
     }

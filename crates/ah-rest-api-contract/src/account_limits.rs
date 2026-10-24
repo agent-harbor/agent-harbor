@@ -208,6 +208,26 @@ pub struct AccountLimitCollector {
     pub next_due_at_ms: Option<i64>,
     /// No run before this time.
     pub backoff_until_ms: Option<i64>,
+    /// What the collector's last run refused locally instead of sending to
+    /// the provider, by host and path template (the agent-screen collector's
+    /// collection mode, milestone AL19); empty for every other collector.
+    /// Never a body, a header or a query string.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub refused_requests: Vec<AccountLimitRefusedRequest>,
+}
+
+/// One request a collection refused locally (spec § Collectors, "Rank 3,
+/// active: the agents' own usage screens").
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct AccountLimitRefusedRequest {
+    /// The origin host.
+    pub host: String,
+    /// The path template: the path without its query, identifiers replaced
+    /// by `{id}`.
+    pub path: String,
+    /// How many requests to it the run refused.
+    pub count: u64,
 }
 
 /// One account's limits, as of the response.
@@ -509,8 +529,11 @@ pub mod refresh_reason {
     /// This device already made its calls to the provider host this minute;
     /// retry at `until_ms`.
     pub const HOST_CAP: &str = "host_cap";
-    /// No collector supports the account yet: a Claude setup token, a Codex
-    /// or Gemini account until their collectors land, an API key.
+    /// No collector supports the account: a Claude setup token, an API key,
+    /// a ChatGPT login without its account id, a Gemini login with no Code
+    /// Assist setup. With the `detail` `collectors_disabled`, a collector
+    /// would support it but this device's configuration
+    /// (`credentials.account-limits.collectors`) does not allow its class.
     pub const NO_COLLECTOR: &str = "no_collector";
     /// The account's access token has expired; the agent refreshes it the
     /// next time it runs (collectors never refresh a credential).

@@ -4,6 +4,7 @@
 use crate::common::AgentStatus;
 /// Claude Code agent implementation
 use crate::credential_acquisition::{CredentialAcquirer, apply_login_env_overrides};
+use crate::safety_permission_prompt;
 use crate::session::{export_directory, import_directory};
 use crate::traits::{
     AgentError, AgentEvent, AgentExecutor, AgentLaunchConfig, AgentResult, AgentVersion, AuthMode,
@@ -1327,27 +1328,97 @@ impl AgentExecutor for ClaudeAgent {
             }
         }
 
+        // Milestone S4 of specs/Agent-Safety-Prompts.md: the HEADLESS half of
+        // the safety-prompt gate.
+        //
+        // A `--print` session has no screen, so a destructive-command
+        // confirmation that survives bypass mode goes to the
+        // permission-prompt host (`--permission-prompt-tool`) and is denied
+        // when there is none. The host cannot be a server inside the sandbox:
+        // the spec's § "The headless surface cannot be a server inside the
+        // sandbox" works out that a stdio server Claude Code spawns is a child
+        // of the agent, and the gate's evidence lives at a path that agent
+        // must never learn. So what is wired here is the *relay* — a byte pump
+        // with no authority — pointed at the host-side gate's socket.
+        //
+        // Three conditions, all of them necessary and none of them this
+        // function's to decide:
+        //
+        // - the session is headless. An interactive session's host is the
+        //   recorder's native-TUI driver, and naming a permission-prompt tool
+        //   there would put a second host on the same question.
+        // - the session named a host-side gate (`AH_SAFETY_PROMPT_SOCKET`).
+        //   The party that holds the evidence is the one that starts that
+        //   gate; a launch that was given no socket has no host, and Claude
+        //   Code denies rather than parks, which is the safe direction.
+        // - the relay binary is findable. If it is not, the launch gets no
+        //   host for the same reason, and says so in the log.
+        let mut mcp_servers = config.mcp_servers.clone();
+        let mut relay_socket = None;
+        if uses_print_mode {
+            if let Some(socket) = config
+                .env_vars
+                .iter()
+                .find(|(key, _)| key == safety_permission_prompt::PERMISSION_PROMPT_SOCKET_ENV)
+                .map(|(_, value)| value.clone())
+                .or_else(|| {
+                    std::env::var(safety_permission_prompt::PERMISSION_PROMPT_SOCKET_ENV).ok()
+                })
+                .filter(|value| !value.trim().is_empty())
+            {
+                let configured_relay = config
+                    .env_vars
+                    .iter()
+                    .find(|(key, _)| {
+                        key == safety_permission_prompt::PERMISSION_PROMPT_RELAY_BIN_ENV
+                    })
+                    .map(|(_, value)| value.clone());
+                match safety_permission_prompt::permission_prompt_relay_binary_with(
+                    configured_relay.as_deref(),
+                ) {
+                    Ok(relay) => {
+                        mcp_servers.push(
+                            safety_permission_prompt::permission_prompt_relay_mcp_server(
+                                &relay, &socket,
+                            ),
+                        );
+                        cmd.arg("--permission-prompt-tool");
+                        cmd.arg(safety_permission_prompt::PERMISSION_PROMPT_TOOL_REFERENCE);
+                        relay_socket = Some(socket);
+                    }
+                    Err(reason) => {
+                        tracing::warn!(
+                            %reason,
+                            "Claude Code: headless session gets NO permission-prompt host, so a \
+                             surviving safety prompt will be denied rather than answered"
+                        );
+                    }
+                }
+            }
+        }
+
         // Configure MCP servers if specified
-        if !config.mcp_servers.is_empty() {
+        if !mcp_servers.is_empty() {
             let mcp_config_path = config.home_dir.join("mcp-config.json");
 
-            crate::mcp_config::write_mcp_config_file(&config.mcp_servers, &mcp_config_path)
-                .map_err(|e| {
-                    AgentError::ConfigCreationFailed(format!("Failed to write MCP config: {}", e))
-                })?;
+            crate::mcp_config::write_mcp_config_file(&mcp_servers, &mcp_config_path).map_err(
+                |e| AgentError::ConfigCreationFailed(format!("Failed to write MCP config: {}", e)),
+            )?;
 
             cmd.arg("--mcp-config");
             cmd.arg(&mcp_config_path);
 
             info!(
-                "Claude Code: Using MCP config with {} server{} at {:?}",
-                config.mcp_servers.len(),
-                if config.mcp_servers.len() == 1 {
-                    ""
-                } else {
-                    "s"
-                },
-                mcp_config_path
+                "Claude Code: Using MCP config with {} server{} at {:?}{}",
+                mcp_servers.len(),
+                if mcp_servers.len() == 1 { "" } else { "s" },
+                mcp_config_path,
+                match &relay_socket {
+                    Some(socket) => format!(
+                        " (including the safety-prompt relay to the host-side gate at {socket})"
+                    ),
+                    None => String::new(),
+                }
             );
         }
 
@@ -2338,6 +2409,213 @@ mod tests {
                 .mode()
                 & 0o777;
             assert_eq!(mode, 0o600, "prompt file should be owner-only");
+        }
+    }
+
+    /// Milestone S4 of `specs/Agent-Safety-Prompts.md`: a **headless** launch
+    /// that was given a host-side safety-prompt gate is wired to it, and the
+    /// thing it is wired to is the authority-free relay.
+    ///
+    /// Four things have to be in the argv and the config together, and all
+    /// four are what the spec's § "The headless surface cannot be a server
+    /// inside the sandbox" requires:
+    ///
+    /// - `--permission-prompt-tool mcp__ah-safety__permission_prompt`, the
+    ///   name Claude Code resolves against its connected MCP tools and exits
+    ///   rather than falls back on if it cannot find;
+    /// - an `--mcp-config` whose `ah-safety` server is the **relay** binary,
+    ///   not the gate — the gate runs on the host;
+    /// - the relay's environment carrying the socket and nothing else, so no
+    ///   input of the gate reaches a process inside the sandbox;
+    /// - and the session's own `--mcp-config` servers still there, because
+    ///   this must add a host rather than replace a configuration.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_headless_launch_is_wired_to_the_host_side_safety_prompt_gate() {
+        use crate::safety_permission_prompt as spp;
+        use tempfile::TempDir;
+
+        let agent = ClaudeAgent {
+            binary_path: "true".to_string(),
+        };
+        let temp_home = TempDir::new().unwrap();
+        let temp_work = TempDir::new().unwrap();
+        let claude_dir = temp_home.path().join(".claude");
+        tokio::fs::create_dir_all(&claude_dir).await.unwrap();
+        tokio::fs::write(
+            claude_dir.join(".credentials.json"),
+            r#"{"claudeAiOauth":{"accessToken":"sk-ant-oat01-test","refreshToken":"refresh","expiresAt":1792443506258,"scopes":["user:inference"],"subscriptionType":null}}"#,
+        )
+        .await
+        .unwrap();
+
+        // Any existing file stands in for the relay binary: what is under test
+        // is the wiring, and `permission_prompt_relay_binary_with` only asks
+        // whether the override names a file. Stating it through `env_vars`
+        // rather than through this process's environment keeps the test free
+        // of process-global state.
+        let relay = temp_work.path().join("relay-stand-in");
+        tokio::fs::write(&relay, b"").await.unwrap();
+        let socket = temp_work.path().join("safety-prompt.sock");
+
+        let mut config = headless_launch_config(temp_home.path(), temp_work.path());
+        config.env_vars = vec![
+            (
+                spp::PERMISSION_PROMPT_SOCKET_ENV.to_string(),
+                socket.display().to_string(),
+            ),
+            (
+                spp::PERMISSION_PROMPT_RELAY_BIN_ENV.to_string(),
+                relay.display().to_string(),
+            ),
+        ];
+        config.mcp_servers = vec![ah_domain_types::McpServerConfig {
+            name: "the-session-own-server".to_string(),
+            transport_type: ah_domain_types::McpTransportType::Stdio,
+            command: Some("true".to_string()),
+            args: None,
+            url: None,
+            env: None,
+            headers: None,
+            timeout: None,
+            tools: None,
+        }];
+
+        let cmd = agent.prepare_launch(config).await.unwrap();
+        let args: Vec<String> =
+            cmd.as_std().get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+
+        let flag = args
+            .iter()
+            .position(|arg| arg == "--permission-prompt-tool")
+            .unwrap_or_else(|| panic!("no --permission-prompt-tool in {args:?}"));
+        assert_eq!(
+            args.get(flag + 1).map(String::as_str),
+            Some(spp::PERMISSION_PROMPT_TOOL_REFERENCE),
+            "the flag must name the tool exactly, because Claude Code EXITS on a name it \
+             cannot resolve rather than falling back: {args:?}"
+        );
+
+        let config_flag = args
+            .iter()
+            .position(|arg| arg == "--mcp-config")
+            .unwrap_or_else(|| panic!("no --mcp-config in {args:?}"));
+        let document: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(args.get(config_flag + 1).expect("the config path"))
+                .expect("read the MCP config"),
+        )
+        .expect("parse the MCP config");
+        let servers = document
+            .get("mcpServers")
+            .and_then(serde_json::Value::as_object)
+            .expect("mcpServers");
+        assert!(
+            servers.contains_key("the-session-own-server"),
+            "the session's own MCP servers must survive: {document:#}"
+        );
+        let entry = servers.get(spp::PERMISSION_PROMPT_SERVER_NAME).unwrap_or_else(|| {
+            panic!(
+                "no `{}` server: {document:#}",
+                spp::PERMISSION_PROMPT_SERVER_NAME
+            )
+        });
+        assert_eq!(
+            entry.get("command").and_then(serde_json::Value::as_str),
+            Some(relay.display().to_string().as_str()),
+            "the thing Claude Code spawns must be the RELAY; the gate runs on the host, \
+             because the evidence it reads is at a path the agent must never learn: {entry:#}"
+        );
+        let env = entry.get("env").and_then(serde_json::Value::as_object).expect("env");
+        assert_eq!(
+            env.get(spp::PERMISSION_PROMPT_SOCKET_ENV).and_then(serde_json::Value::as_str),
+            Some(socket.display().to_string().as_str())
+        );
+        assert_eq!(
+            env.len(),
+            1,
+            "the relay is told where to ask and NOTHING else; anything more would be an input \
+             of the gate inside the sandbox: {env:#?}"
+        );
+        for forbidden in [
+            spp::SESSION_STATE_DIR_ENV,
+            spp::SESSION_ID_ENV,
+            spp::AUTO_ANSWER_ENV,
+            spp::TRACE_SOCKET_ENV,
+        ] {
+            assert!(
+                !env.contains_key(forbidden),
+                "{forbidden} is one of the gate's own inputs and must never be handed to the \
+                 in-sandbox relay"
+            );
+        }
+    }
+
+    /// The same launch without a socket gets no permission-prompt host at all.
+    ///
+    /// This is the control for the test above and the shipped default: a
+    /// session that was not given a host-side gate must not name a
+    /// permission-prompt tool, because Claude Code resolves that name against
+    /// its connected MCP tools and **exits** when it cannot
+    /// (`"Error: MCP tool … (passed via --permission-prompt-tool) not
+    /// found"`). A launch that named a tool it had not configured would turn
+    /// every headless session into a failed one.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_headless_launch_with_no_host_side_gate_names_no_permission_prompt_tool() {
+        use tempfile::TempDir;
+
+        let agent = ClaudeAgent {
+            binary_path: "true".to_string(),
+        };
+        let temp_home = TempDir::new().unwrap();
+        let temp_work = TempDir::new().unwrap();
+        let claude_dir = temp_home.path().join(".claude");
+        tokio::fs::create_dir_all(&claude_dir).await.unwrap();
+        tokio::fs::write(
+            claude_dir.join(".credentials.json"),
+            r#"{"claudeAiOauth":{"accessToken":"sk-ant-oat01-test","refreshToken":"refresh","expiresAt":1792443506258,"scopes":["user:inference"],"subscriptionType":null}}"#,
+        )
+        .await
+        .unwrap();
+
+        let config = headless_launch_config(temp_home.path(), temp_work.path());
+        let cmd = agent.prepare_launch(config).await.unwrap();
+        let args: Vec<String> =
+            cmd.as_std().get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+        assert!(
+            !args.iter().any(|arg| arg == "--permission-prompt-tool"),
+            "a session with no host-side gate must not name a tool Claude Code would exit \
+             over: {args:?}"
+        );
+    }
+
+    /// A headless `AgentLaunchConfig` with nothing of the safety path set.
+    fn headless_launch_config(home: &std::path::Path, work: &std::path::Path) -> AgentLaunchConfig {
+        AgentLaunchConfig {
+            home_dir: home.to_path_buf(),
+            working_dir: work.to_path_buf(),
+            prompt: None,
+            api_key: None,
+            api_key_is_placeholder: false,
+            api_server: None,
+            model: None,
+            interactive: false,
+            unrestricted: true,
+            web_search: false,
+            copy_credentials: false,
+            env_vars: vec![],
+            snapshot_cmd: None,
+            mcp_servers: vec![],
+            acp_binary: None,
+            acp_stdio_command: None,
+            output_config: ah_domain_types::AgentOutputConfig::default(),
+            task_manager_socket: None,
+            skill_files: vec![],
+            system_prompt: None,
+            compaction: None,
+            notification_hook: None,
+            turn_hooks: None,
+            monitor_bootstrap: None,
+            passthrough_args: Vec::new(),
+            resumed_session_file: None,
         }
     }
 

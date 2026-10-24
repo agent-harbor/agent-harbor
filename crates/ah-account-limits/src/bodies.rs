@@ -441,7 +441,7 @@ fn major_units(amount_minor: f64, currency: &str) -> f64 {
 /// A scope spelling from a provider's display name: lowercase, with runs of
 /// anything but letters and digits as one `_` (`Opus` → `opus`,
 /// `Sonnet 4.5` → `sonnet_4_5`).
-fn scope_from_display_name(name: &str) -> String {
+pub(crate) fn scope_from_display_name(name: &str) -> String {
     let mut scope = String::new();
     for ch in name.trim().chars() {
         if ch.is_alphanumeric() {
@@ -666,7 +666,7 @@ fn chatgpt_rate_limit(
 
 /// A Codex limit id as Codex normalizes one (lowercase, `_` for `-`), which
 /// is how the `x-<limit_id>-*` headers name the same limit.
-fn codex_limit_id(raw: &str) -> String {
+pub(crate) fn codex_limit_id(raw: &str) -> String {
     raw.trim().to_ascii_lowercase().replace('-', "_")
 }
 
@@ -736,6 +736,17 @@ pub fn parse_chatgpt_wham_usage(
         });
     }
     Ok(windows)
+}
+
+/// The plan a `GET /backend-api/wham/usage` body names (`plan_type`, a
+/// required string of `RateLimitStatusPayload`: `free`, `plus`, `pro`,
+/// `team`, …), trimmed; `None` when the body is not that shape or names an
+/// empty plan. The caller decides whether the value is a plausible plan name
+/// before storing it (`crate::api_collectors::plan_tier_name`).
+pub fn parse_chatgpt_wham_plan_type(body: &[u8]) -> Option<String> {
+    let value: Value = serde_json::from_slice(body).ok()?;
+    let plan = value.get("plan_type")?.as_str()?.trim();
+    (!plan.is_empty()).then(|| plan.to_string())
 }
 
 // ---------------------------------------------------------------------------

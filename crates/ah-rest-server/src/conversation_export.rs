@@ -463,6 +463,7 @@ mod tests {
                 events: "/api/v1/sessions/session-m5-html/events".to_string(),
                 logs: "/api/v1/sessions/session-m5-html/logs".to_string(),
             },
+            priority: Default::default(),
         }
     }
 

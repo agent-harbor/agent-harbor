@@ -204,6 +204,48 @@ impl InUseChecker for DefaultInUseChecker {
     }
 }
 
+/// In-use checker that adds the starting points held by the daemon's sandbox
+/// jobs (Direct-Sandbox-Launch.md § Starting a job from a starting point,
+/// "Cleanup": a starting point a live job's branch descends from is in use
+/// and never evicted) to another checker.
+///
+/// The held set is read once from the durable sandbox-job ledger when the
+/// checker is built. When the ledger cannot be read, every starting point is
+/// treated as in use (fail closed).
+pub struct SandboxJobsInUseChecker<C> {
+    inner: C,
+    held: Option<std::collections::BTreeSet<String>>,
+}
+
+impl<C: InUseChecker> SandboxJobsInUseChecker<C> {
+    /// Read the ledger at `ledger_dir` (a missing ledger holds nothing).
+    pub fn new(inner: C, ledger_dir: &std::path::Path) -> Self {
+        let held = match ah_rest_server::sandbox_jobs::starting_points_in_use(ledger_dir) {
+            Ok(held) => Some(held),
+            Err(err) => {
+                warn!(
+                    error = %format!("{err:#}"),
+                    ledger = %ledger_dir.display(),
+                    "cannot read the sandbox-job ledger; treating every starting point as in use"
+                );
+                None
+            }
+        };
+        Self { inner, held }
+    }
+}
+
+#[async_trait::async_trait]
+impl<C: InUseChecker> InUseChecker for SandboxJobsInUseChecker<C> {
+    async fn is_in_use(&self, id: &str) -> bool {
+        self.held.as_ref().is_none_or(|held| held.contains(id)) || self.inner.is_in_use(id).await
+    }
+
+    async fn is_artifact_in_use(&self, artifact_identity: &str) -> bool {
+        self.inner.is_artifact_in_use(artifact_identity).await
+    }
+}
+
 /// Production in-use checker backed by the local session store.
 pub struct SessionStoreInUseChecker {
     sessions: SessionStore,
@@ -1713,7 +1755,10 @@ impl GcStartingPointsArgs {
     pub async fn run_with_db(&self, db: &Database) -> Result<()> {
         let verifier = ProviderSnapshotVerifier;
         let tenant = TenantContext::default();
-        let checker = SessionStoreInUseChecker::new(db, &tenant);
+        let checker = SandboxJobsInUseChecker::new(
+            SessionStoreInUseChecker::new(db, &tenant),
+            &crate::sandbox_jobs::daemon_sandbox_ledger_dir(),
+        );
         let image_backend =
             ProductionImageGcBackend::with_default_backends_async(db, &tenant).await?;
         self.run_with_db_and_deps(db, &verifier, &checker, &image_backend).await
@@ -5287,5 +5332,74 @@ exit 1
         assert!(report.candidates.is_empty(), "log={}", log.display());
         assert_eq!(report.protected.len(), 3, "log={}", log.display());
         assert!(runner.commands().is_empty(), "log={}", log.display());
+    }
+}
+
+#[cfg(test)]
+mod sandbox_job_in_use_tests {
+    //! The sandbox-job half of the in-use check reads a real ledger directory
+    //! written in the server's on-disk record format; no doubles.
+    use super::*;
+
+    fn record(id: &str, state: &str, starting_point: &str, branch: bool) -> serde_json::Value {
+        serde_json::json!({
+            "version": 1,
+            "tenant": "t",
+            "idempotencyKey": null,
+            "ownsWorkingDirectory": false,
+            "workingDirectory": "/w",
+            "cleanupPayload": {},
+            "workspaceBranch": branch.then(|| serde_json::json!({
+                "execPath": "/w", "workingCopy": "isolated", "provider": "zfs",
+                "cleanupToken": "tok"
+            })),
+            "job": {
+                "id": id, "name": id, "substrate": "local-sandbox", "state": state,
+                "terminationReason": null, "exitCode": null, "error": null, "labels": {},
+                "command": ["true"], "createdAt": "2026-09-24T12:00:00Z", "startedAt": null,
+                "endedAt": null, "expiresAt": "2026-09-24T18:00:00Z",
+                "tombstoneExpiresAt": null, "ttlSeconds": 21600, "idleTimeoutSeconds": null,
+                "cleanupToken": "t",
+                "host": { "serverId": "s", "os": "linux", "arch": "x86_64" },
+                "links": { "self": "/a", "logs": "/b" },
+                "startingPoint": {
+                    "snapshotId": starting_point, "repo": "r", "ref": null,
+                    "kind": "clean-build", "sourceCommit": "c",
+                    "createdAt": "2026-09-24T11:00:00Z"
+                }
+            }
+        })
+    }
+
+    #[tokio::test]
+    async fn starting_points_held_by_sandbox_jobs_are_in_use() {
+        let dir = tempfile::tempdir().unwrap();
+        for (id, state, sp, branch) in [
+            ("sbj_live", "running", "sp-live", true),
+            ("sbj_pending_drop", "destroyed", "sp-pending-drop", true),
+            ("sbj_done", "exited", "sp-done", false),
+        ] {
+            std::fs::write(
+                dir.path().join(format!("{id}.json")),
+                serde_json::to_vec(&record(id, state, sp, branch)).unwrap(),
+            )
+            .unwrap();
+        }
+        let checker = SandboxJobsInUseChecker::new(DefaultInUseChecker, dir.path());
+        assert!(checker.is_in_use("sp-live").await);
+        assert!(
+            checker.is_in_use("sp-pending-drop").await,
+            "its branch still exists"
+        );
+        assert!(!checker.is_in_use("sp-done").await);
+        assert!(!checker.is_in_use("sp-other").await);
+
+        // No ledger: nothing held.
+        let none = SandboxJobsInUseChecker::new(DefaultInUseChecker, &dir.path().join("missing"));
+        assert!(!none.is_in_use("sp-live").await);
+        // An unreadable ledger fails closed.
+        let file = dir.path().join("sbj_live.json");
+        let closed = SandboxJobsInUseChecker::new(DefaultInUseChecker, &file);
+        assert!(closed.is_in_use("anything").await);
     }
 }

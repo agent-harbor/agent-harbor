@@ -1736,10 +1736,15 @@ mod tests {
                 "child preload must carry the command-trace shim; got:\n{contents}"
             );
         } else {
-            assert!(
-                cfg!(target_os = "macos"),
-                "only macOS dyld scrubs the preload variable from /bin/sh"
-            );
+            // Semantically `assert!(cfg!(target_os = "macos"), ..)`, written as
+            // an `if` because the macro argument const-folds to `false` off
+            // macOS and `clippy::assertions_on_constants` rejects it under
+            // `-D warnings`. Behaviour is identical: reaching this branch is a
+            // failure everywhere except macOS, where dyld is what removes the
+            // variable.
+            if !cfg!(target_os = "macos") {
+                panic!("only macOS dyld scrubs the preload variable from /bin/sh");
+            }
         }
         // The redirect's command-exec socket reached the child.
         assert!(

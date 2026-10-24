@@ -818,6 +818,64 @@ fn test_in_vm_dry_run_shows_safety_nonce_closures_and_artifacts() {
     );
 }
 
+/// `--stage-timeout-mins` is the per-stage budget, and the default stays 30
+/// minutes when it is not passed.
+///
+/// The budget covers the guest's cold-cache `cargo test --no-run` as well as
+/// the tests themselves, so a large test target needs more than the default
+/// and the harness otherwise reports `ssh command timed out` — a message that
+/// reads like a test failure and is not one. The default is pinned here so
+/// raising it stays an explicit, per-run decision.
+#[test]
+fn test_in_vm_stage_timeout_is_thirty_minutes_by_default_and_overridable() {
+    let ws = tempfile::tempdir().expect("workspace");
+    let base = [
+        OsStr::new("test-in-vm"),
+        OsStr::new("--workspace"),
+        ws.path().as_os_str(),
+        OsStr::new("--dry-run"),
+    ];
+
+    let output = run_harness(base);
+    let log_path = write_command_log("dry-run-default-stage-timeout", &output);
+    assert_status(&output, 0, &log_path);
+    assert!(
+        stdout(&output).contains("stage-timeout: 1800s"),
+        "the default per-stage timeout must stay 30 minutes; full command log: {}",
+        log_path.display()
+    );
+
+    let mut raised: Vec<&OsStr> = base.to_vec();
+    raised.push(OsStr::new("--stage-timeout-mins"));
+    raised.push(OsStr::new("90"));
+    let output = run_harness(raised);
+    let log_path = write_command_log("dry-run-raised-stage-timeout", &output);
+    assert_status(&output, 0, &log_path);
+    assert!(
+        stdout(&output).contains("stage-timeout: 5400s"),
+        "--stage-timeout-mins 90 must be 5400 seconds; full command log: {}",
+        log_path.display()
+    );
+
+    for (label, value, expected) in [
+        ("zero", "0", "must be at least 1"),
+        ("not-an-integer", "soon", "not an integer"),
+    ] {
+        let mut bad: Vec<&OsStr> = base.to_vec();
+        bad.push(OsStr::new("--stage-timeout-mins"));
+        bad.push(OsStr::new(value));
+        let output = run_harness(bad);
+        let log_path = write_command_log(&format!("stage-timeout-{label}"), &output);
+        assert_status(&output, 2, &log_path);
+        assert!(
+            stderr(&output).contains(expected),
+            "--stage-timeout-mins {value} must be rejected with {expected:?}; full command \
+             log: {}",
+            log_path.display()
+        );
+    }
+}
+
 /// Invalid safety options are rejected at validation, before any VM work.
 #[test]
 fn test_in_vm_rejects_invalid_safety_and_artifact_options() {

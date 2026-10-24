@@ -123,6 +123,10 @@ pub struct TaskLaunchInput {
     pub allow_desktop_sharing: bool,
     /// The session events fan out to.
     pub parent_session_id: Option<String>,
+    /// The priority the task's sessions start at
+    /// (`specs/Inbox-Prioritization.md`, Session Priority): how the caller
+    /// ranks the work, not how it executes.
+    pub priority: Option<ah_domain_types::SessionPriority>,
     /// The supervisor of the sub-session envelope: bound at launch.
     pub sub_session_supervisor: Option<SubSessionSupervisor>,
     /// The execution profile the launch names and its explicit overrides: the
@@ -228,6 +232,7 @@ pub fn normalize_create_task_request(
         allow_desktop_sharing,
         parent_session_id,
         execution_profile,
+        priority,
     } = request;
 
     let mut diagnostics = Vec::new();
@@ -413,6 +418,7 @@ pub fn normalize_create_task_request(
             with_desktop: with_desktop.clone(),
             allow_desktop_sharing: *allow_desktop_sharing,
             parent_session_id: parent_session_id.clone(),
+            priority: *priority,
             sub_session_supervisor: supervisor,
             execution_profile: execution_profile.clone(),
         },
@@ -637,6 +643,7 @@ pub fn launch_request(
         allow_desktop_sharing: input.allow_desktop_sharing,
         parent_session_id: input.parent_session_id.clone(),
         execution_profile: input.execution_profile.clone(),
+        priority: input.priority,
     };
     if diagnostics.is_empty() {
         Ok(request)

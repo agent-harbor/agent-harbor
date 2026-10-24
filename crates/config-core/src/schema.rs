@@ -103,6 +103,11 @@ pub struct SchemaRoot {
     #[serde(default, rename = "inbound-email")]
     pub inbound_email: Option<ah_config_types::inbound_email::InboundEmailConfig>,
 
+    /// Inbox ordering (`[inbox]`): `default-priority`, the level of a session
+    /// created without one. See `specs/Inbox-Prioritization.md` §Configuration.
+    #[serde(default)]
+    pub inbox: Option<ah_config_types::inbox::InboxConfig>,
+
     /// Chat and session history: where its master key may be kept
     /// (`[history] key-storage`). See
     /// `specs/Encrypted-Chat-History-Database.md` § "Key storage".
@@ -146,6 +151,16 @@ pub struct SchemaRoot {
     #[serde(default, rename = "llm-proxy")]
     #[schemars(with = "ah_config_types::llm_proxy::LlmProxyConfig")]
     pub llm_proxy: Option<ah_config_types::llm_proxy::LlmProxyConfig>,
+
+    /// `[breakage-reports]`: opt-in breakage reports to the Agent Harbor
+    /// maintainers. Every key is security-critical; see
+    /// `ah_config_types::breakage_reports` and
+    /// `specs/Breakage-Ingestion-API.md` § Configuration keys. The section's own
+    /// schema (not `anyOf [section, null]`), so a misspelled key is reported by
+    /// name.
+    #[serde(default, rename = "breakage-reports")]
+    #[schemars(with = "ah_config_types::breakage_reports::BreakageReportsConfig")]
+    pub breakage_reports: Option<ah_config_types::breakage_reports::BreakageReportsConfig>,
 
     /// Experimental, off-by-default feature gates.
     /// `experimental.plugins` is the master gate for the Plugin Framework.

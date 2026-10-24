@@ -13,8 +13,9 @@
 //! base-interval = "30m"
 //! min-interval = "2m"
 //! max-interval = "4h"
-//! collectors = ["provider_api", "browser_page"]
+//! collectors = ["provider_api", "agent_screen", "browser_page"]
 //! browser-enabled = false
+//! agent-screen-enabled = false   # starts agent processes (milestone AL19)
 //! sync-server = ""               # empty = no sync (milestone AL16)
 //! ```
 //!
@@ -96,6 +97,9 @@ impl ConfigDurationValue {
 pub enum AccountLimitsCollectorKind {
     /// Rank 2: the provider usage APIs.
     ProviderApi,
+    /// Rank 3: the agents' own usage screens, read from a headless agent
+    /// process (also needs `agent-screen-enabled`; milestone AL19).
+    AgentScreen,
     /// Rank 4: headless browser pages (also needs `browser-enabled`).
     BrowserPage,
 }
@@ -141,6 +145,15 @@ pub struct AccountLimitsConfig {
     /// Key: `credentials.account-limits.browser-enabled`
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub browser_enabled: Option<ConfigFlag>,
+
+    /// Whether the agent-screen collector may run: it starts the agents'
+    /// own processes on this device (headless, behind the capture proxy in
+    /// collection mode) to read their usage screens. Off by default
+    /// (`specs/Account-Limits-Dashboard.md`, Open Question 10).
+    ///
+    /// Key: `credentials.account-limits.agent-screen-enabled`
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_screen_enabled: Option<ConfigFlag>,
 
     /// The `[servers.<name>]` this device synchronizes with; empty is none.
     ///
@@ -189,13 +202,15 @@ pub struct AccountLimitsSettings {
     pub collectors: Vec<AccountLimitsCollectorKind>,
     /// The browser collector may run.
     pub browser_enabled: bool,
+    /// The agent-screen collector may run.
+    pub agent_screen_enabled: bool,
     /// The sync server, if any.
     pub sync_server: Option<String>,
 }
 
 impl Default for AccountLimitsSettings {
-    /// The spec's defaults: off, 30m within 2m..4h, both collector classes
-    /// allowed, the browser off, no sync.
+    /// The spec's defaults: off, 30m within 2m..4h, every collector class
+    /// listed, the browser and the agent screens off, no sync.
     fn default() -> Self {
         Self {
             refresh_enabled: false,
@@ -204,9 +219,11 @@ impl Default for AccountLimitsSettings {
             max_interval: Duration::from_secs(4 * 60 * 60),
             collectors: vec![
                 AccountLimitsCollectorKind::ProviderApi,
+                AccountLimitsCollectorKind::AgentScreen,
                 AccountLimitsCollectorKind::BrowserPage,
             ],
             browser_enabled: false,
+            agent_screen_enabled: false,
             sync_server: None,
         }
     }
@@ -259,6 +276,9 @@ impl AccountLimitsSettings {
             )?,
             collectors: table.collectors.unwrap_or(defaults.collectors),
             browser_enabled: table.browser_enabled.is_some_and(ConfigFlag::value),
+            agent_screen_enabled: table
+                .agent_screen_enabled
+                .map_or(defaults.agent_screen_enabled, ConfigFlag::value),
             sync_server: table.sync_server.filter(|server| !server.trim().is_empty()),
         };
         if settings.min_interval > settings.max_interval {
@@ -270,10 +290,15 @@ impl AccountLimitsSettings {
     }
 
     /// Whether this device may run the collector class `kind` unattended or
-    /// on request: listed in `collectors`, and, for the browser, enabled.
+    /// on request: listed in `collectors`, and, for the browser and the agent
+    /// screens, enabled by their own key.
     pub fn allows(&self, kind: AccountLimitsCollectorKind) -> bool {
         self.collectors.contains(&kind)
-            && (kind != AccountLimitsCollectorKind::BrowserPage || self.browser_enabled)
+            && match kind {
+                AccountLimitsCollectorKind::ProviderApi => true,
+                AccountLimitsCollectorKind::AgentScreen => self.agent_screen_enabled,
+                AccountLimitsCollectorKind::BrowserPage => self.browser_enabled,
+            }
     }
 }
 
@@ -292,6 +317,29 @@ mod tests {
         assert!(!settings.refresh_enabled);
         assert!(settings.allows(AccountLimitsCollectorKind::ProviderApi));
         assert!(!settings.allows(AccountLimitsCollectorKind::BrowserPage));
+        assert!(!settings.allows(AccountLimitsCollectorKind::AgentScreen));
+    }
+
+    /// Milestone AL19: the agent-screen collector needs both its class in
+    /// `collectors` and `agent-screen-enabled`.
+    #[test]
+    fn agent_screens_need_their_own_switch() {
+        let on: AccountLimitsConfig = parse("agent-screen-enabled = \"true\"\n");
+        let settings = AccountLimitsSettings::resolve(Some(&on), None).expect("valid");
+        assert!(settings.agent_screen_enabled);
+        assert!(settings.allows(AccountLimitsCollectorKind::AgentScreen));
+        let not_listed: AccountLimitsConfig =
+            parse("agent-screen-enabled = true\ncollectors = [\"provider_api\"]\n");
+        let settings = AccountLimitsSettings::resolve(Some(&not_listed), None).expect("valid");
+        assert!(!settings.allows(AccountLimitsCollectorKind::AgentScreen));
+        let only: AccountLimitsConfig = parse("collectors = [\"agent_screen\"]\n");
+        let settings = AccountLimitsSettings::resolve(Some(&only), None).expect("valid");
+        assert!(
+            !settings.allows(AccountLimitsCollectorKind::AgentScreen),
+            "off by default"
+        );
+        assert!(!settings.allows(AccountLimitsCollectorKind::ProviderApi));
+        assert!(toml::from_str::<AccountLimitsConfig>("agent-screen-enabled = \"yes\"\n").is_err());
     }
 
     #[test]

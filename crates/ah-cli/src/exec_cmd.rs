@@ -865,6 +865,7 @@ fn workflow_task_request(
             ah_rest_api_contract::builtin_channel::CLI,
         )),
         sub_session_launch,
+        priority: None,
     }
 }
 

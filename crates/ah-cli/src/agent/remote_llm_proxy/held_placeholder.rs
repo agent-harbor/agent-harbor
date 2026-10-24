@@ -103,6 +103,35 @@ fn config_dir_of(agent: AgentSoftware) -> Option<(&'static str, &'static str)> {
 /// `specs/3rd-Party-Agents/AntiGravity.md` § Where `agy` keeps its login).
 const AGY_JETSKI_TOKEN_FILE: &str = "jetski-standalone-oauth-token";
 
+/// The environment of a device's OpenCode running with `descriptor`, at
+/// `now`: `OPENCODE_AUTH_CONTENT` holding the placeholder in OpenCode's
+/// `auth.json` layout
+/// ([`PlaceholderDescriptor::opencode_auth_content_expiring`];
+/// `specs/Remote-LLM-Proxy-Coverage.md` G5). OpenCode reads its logins from
+/// that variable instead of `auth.json`, so nothing is written to the
+/// agent's home, and the device's own OpenCode logins there are not read.
+/// Fails when the descriptor does not serve OpenCode.
+pub(crate) fn opencode_placeholder_env(
+    descriptor: &PlaceholderDescriptor,
+    now: chrono::DateTime<chrono::Utc>,
+) -> anyhow::Result<Vec<(&'static str, String)>> {
+    descriptor.validate_for(AgentSoftware::Opencode).context(
+        "the remote LLM proxy described a login OpenCode cannot use; the launch is refused",
+    )?;
+    let lifetime = placeholder_lifetime_override()
+        .unwrap_or(ah_credentials::held_placeholder::PLACEHOLDER_LIFETIME);
+    let content = descriptor.opencode_auth_content_expiring(now, lifetime).ok_or_else(|| {
+        anyhow::anyhow!(
+            "the remote LLM proxy described a {} login, which OpenCode cannot use",
+            descriptor.shape()
+        )
+    })?;
+    Ok(vec![(
+        ah_credentials::opencode_login::AUTH_CONTENT_ENV,
+        content.to_string(),
+    )])
+}
+
 /// The adapter configuration for a held login: no API key of any kind (not
 /// the remote-mode placeholder key either) and no credential copying, so the
 /// agent starts from the placeholder login alone.
@@ -676,5 +705,33 @@ mod tests {
         ] {
             assert!(held_login_environment_removals().contains(&name), "{name}");
         }
+    }
+
+    /// G5: OpenCode receives its placeholder in `OPENCODE_AUTH_CONTENT`, in
+    /// its own `auth.json` layout; an agy descriptor is refused for it.
+    #[test]
+    fn opencode_placeholder_is_delivered_in_opencode_auth_content() {
+        let descriptor = PlaceholderDescriptor::CodexChatgpt {
+            account_id: Some("workspace-1".into()),
+            plan_type: None,
+        };
+        let env = opencode_placeholder_env(&descriptor, now()).expect("env");
+        assert_eq!(env.len(), 1);
+        assert_eq!(env[0].0, "OPENCODE_AUTH_CONTENT");
+        let content: serde_json::Value = serde_json::from_str(&env[0].1).expect("json");
+        assert_eq!(content["openai"]["refresh"], PLACEHOLDER_REFRESH_TOKEN);
+        assert_eq!(content["openai"]["accountId"], "workspace-1");
+        assert!(
+            content["openai"]["expires"].as_i64().expect("expires")
+                > (now() + chrono::Duration::days(300)).timestamp_millis()
+        );
+        assert!(is_placeholder_login(AgentSoftware::Opencode, &content));
+        let zen = PlaceholderDescriptor::OpencodeKey {
+            provider: "opencode".into(),
+        };
+        let env = opencode_placeholder_env(&zen, now()).expect("zen");
+        let content: serde_json::Value = serde_json::from_str(&env[0].1).expect("json");
+        assert_eq!(content["opencode"]["key"], PLACEHOLDER_REFRESH_TOKEN);
+        assert!(opencode_placeholder_env(&PlaceholderDescriptor::agy_google(), now()).is_err());
     }
 }

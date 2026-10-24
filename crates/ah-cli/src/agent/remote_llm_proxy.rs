@@ -828,15 +828,25 @@ pub async fn prepare_agent_command(
     let mut prepared = agent.prepare_launch(config).await?;
     ah_agents::prompt_stdin::mark_agent_launch(prepared.as_std_mut());
     let out_dir = crate::agent_launchers::request_capture_out_dir(agent_software, &session_id);
-    let placeholder_home = match &relay.placeholder {
-        Some(descriptor) => Some(held_placeholder::write_placeholder_home(
-            prepared.as_std(),
-            agent_software,
-            descriptor,
-            &out_dir,
-            chrono::Utc::now(),
-        )?),
-        None => None,
+    // OpenCode reads its placeholder from `OPENCODE_AUTH_CONTENT`, so it
+    // needs no session-scoped directory (G5); the other agents read theirs
+    // from one.
+    let (placeholder_home, placeholder_env) = match &relay.placeholder {
+        Some(descriptor) if agent_software == AgentSoftware::Opencode => (
+            None,
+            held_placeholder::opencode_placeholder_env(descriptor, chrono::Utc::now())?,
+        ),
+        Some(descriptor) => (
+            Some(held_placeholder::write_placeholder_home(
+                prepared.as_std(),
+                agent_software,
+                descriptor,
+                &out_dir,
+                chrono::Utc::now(),
+            )?),
+            Vec::new(),
+        ),
+        None => (None, Vec::new()),
     };
     #[cfg(target_os = "linux")]
     let dial = in_linux_namespace_sandbox.then(|| launch.linux_sandbox_route().dial).flatten();
@@ -852,8 +862,19 @@ pub async fn prepare_agent_command(
         &proxy_bin,
         &out_dir,
         dial,
-        placeholder_home.as_ref(),
+        PlaceholderLaunch {
+            home: placeholder_home.as_ref(),
+            env: &placeholder_env,
+        },
     )
+}
+
+/// How the agent of a session with a placeholder login is given it: a
+/// session-scoped configuration directory (Codex, grok, agy) or variables
+/// (OpenCode's `OPENCODE_AUTH_CONTENT`). Both empty without one.
+struct PlaceholderLaunch<'a> {
+    home: Option<&'a held_placeholder::PlaceholderHome>,
+    env: &'a [(&'static str, String)],
 }
 
 /// The session-scoped hosts ([`ah_domain_types::REMOTE_PROXY_SESSION_SCOPED_HOSTS`])
@@ -879,8 +900,12 @@ fn wrap_in_relay(
     proxy_bin: &str,
     out_dir: &Path,
     dial: Option<std::net::SocketAddr>,
-    placeholder_home: Option<&held_placeholder::PlaceholderHome>,
+    placeholder: PlaceholderLaunch<'_>,
 ) -> anyhow::Result<tokio::process::Command> {
+    let PlaceholderLaunch {
+        home: placeholder_home,
+        env: placeholder_env,
+    } = placeholder;
     std::fs::create_dir_all(out_dir)
         .with_context(|| format!("create the relay's directory {}", out_dir.display()))?;
     // The relay and the agent read the CA from the launch's directory, which
@@ -968,14 +993,20 @@ fn wrap_in_relay(
     }
     // A held login: no credential variable at all (Codex would prefer an
     // API key over the placeholder login), and the agent reads its
-    // configuration from the session-scoped directory holding it.
-    if let Some(home) = placeholder_home {
+    // configuration from the session-scoped directory holding it, or, for
+    // OpenCode, its logins from the placeholder variables.
+    if placeholder_home.is_some() || !placeholder_env.is_empty() {
         for key in held_placeholder::held_login_environment_removals() {
             relay_command.env_remove(key);
         }
+    }
+    if let Some(home) = placeholder_home {
         for (var, value) in &home.vars {
             relay_command.env(var, value);
         }
+    }
+    for (var, value) in placeholder_env {
+        relay_command.env(var, value);
     }
     Ok(relay_command)
 }
@@ -989,6 +1020,9 @@ fn wrap_in_relay(
 fn agent_environment_overrides(agent: AgentSoftware) -> Vec<(&'static str, Option<&'static str>)> {
     let mut overrides: Vec<(&'static str, Option<&'static str>)> =
         AGENT_CREDENTIAL_ENV_VARS.iter().map(|name| (*name, None)).collect();
+    // OpenCode's whole login store, when the operator exported it; an
+    // OpenCode placeholder login (G5) sets it again afterwards.
+    overrides.push((ah_credentials::opencode_login::AUTH_CONTENT_ENV, None));
     for role in launch_credential_roles(agent.cli_arg()) {
         for var in role.vars {
             overrides.push((var, Some(PROXY_PLACEHOLDER_API_KEY)));

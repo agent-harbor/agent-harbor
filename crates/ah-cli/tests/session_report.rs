@@ -1554,6 +1554,7 @@ async fn test_cli_launch_terminal_task_status() {
                 workspace_provider: None,
                 agent: None,
                 workers: &[],
+                priority: ah_domain_types::SessionPriority::default(),
             })
             .await;
         std::env::set_var("AH_DETACHED_SESSION_ID", &id);
@@ -1659,6 +1660,7 @@ async fn test_cli_launch_terminal_task_status_and_git_boundaries() {
         workspace_provider: None,
         agent: None,
         workers: &[],
+        priority: ah_domain_types::SessionPriority::default(),
     };
     let first_id = uuid::Uuid::new_v4().to_string();
     let first = RunSessions::with_database_path(&fixture.database, &first_id).await.unwrap();

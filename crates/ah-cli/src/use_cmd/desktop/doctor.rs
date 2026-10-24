@@ -215,7 +215,6 @@ fn build_linux_report() -> CapabilityReport {
     let has_screenshot_capture =
         has_grim || (has_ffmpeg && ffmpeg_supports_input_format("x11grab"));
     let has_tesseract = has_binary("tesseract");
-    let has_rustdesk = has_binary("rustdesk");
     let has_wf_recorder = has_binary("wf-recorder");
 
     let compositor_ok = has_sway
@@ -248,18 +247,13 @@ fn build_linux_report() -> CapabilityReport {
         managed_appium_server_running,
     );
 
-    let caps = vec![
+    let mut caps = vec![
         // tree.read — requires AT-SPI + Appium
         tree_read,
         // tree.write — same service requirements as tree.read, plus a managed
         // sway session must expose input-capable seats for keyboard/pointer
         // commands.
         tree_write,
-        // script — requires compositor + node
-        build_entry(
-            "script",
-            &[("compositor", compositor_ok), ("node", has_node)],
-        ),
         // screenshot — requires compositor plus a capture backend implemented
         // by `ah desktop screenshot`.
         build_entry(
@@ -285,22 +279,57 @@ fn build_linux_report() -> CapabilityReport {
                 ("grim-or-ffmpeg-x11grab", has_screenshot_capture),
             ],
         ),
-        // screen_reader — requires AT-SPI
-        build_entry("screen_reader", &[("atspi-2", has_atspi)]),
-        // remote_view — requires rustdesk
-        build_entry("remote_view", &[("rustdesk", has_rustdesk)]),
-        // browser_profile_login — requires compositor + node
-        build_entry(
-            "browser_profile_login",
-            &[("compositor", compositor_ok), ("node", has_node)],
-        ),
     ];
+    // script, screen_reader, remote_view, browser_profile_login.
+    caps.extend(agent_harbor_policy_entries());
 
     CapabilityReport {
         host,
         execution_mode,
         capabilities: caps,
     }
+}
+
+/// The capabilities of the features Agent Harbor implements itself on every
+/// desktop substrate (`specs/Computer-Use/GuiAssert-Substrate.md` § "What
+/// Agent Harbor delegates and what it keeps"): `script` (Agent Harbor's script
+/// runner), `screen_reader` (Orca and speech capture), `remote_view` (the
+/// RustDesk provider) and `browser_profile_login` (agent-owned browser
+/// profiles). Shared by the native report and the GuiAssert substrate's
+/// doctor, so both report them the same way.
+#[cfg(target_os = "linux")]
+pub(crate) fn agent_harbor_policy_entries() -> Vec<CapabilityEntry> {
+    let has_node = has_binary("node");
+    let has_atspi = Command::new("pkg-config")
+        .args(["--exists", "atspi-2"])
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    let compositor_ok = has_binary("sway")
+        || std::env::var_os("WAYLAND_DISPLAY").is_some()
+        || std::env::var_os("DISPLAY").is_some();
+    vec![
+        // script — requires compositor + node
+        build_entry(
+            "script",
+            &[("compositor", compositor_ok), ("node", has_node)],
+        ),
+        // screen_reader — requires AT-SPI
+        build_entry("screen_reader", &[("atspi-2", has_atspi)]),
+        // remote_view — requires rustdesk
+        build_entry("remote_view", &[("rustdesk", has_binary("rustdesk"))]),
+        // browser_profile_login — requires compositor + node
+        build_entry(
+            "browser_profile_login",
+            &[("compositor", compositor_ok), ("node", has_node)],
+        ),
+    ]
+}
+
+/// No Agent Harbor policy probes off Linux yet (the macOS report has none).
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn agent_harbor_policy_entries() -> Vec<CapabilityEntry> {
+    Vec::new()
 }
 
 #[cfg(target_os = "linux")]

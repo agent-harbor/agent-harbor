@@ -48,6 +48,9 @@ fn problem(err: &SandboxJobError) -> Response {
     if let SandboxJobError::NameConflict { existing_job_id } = err {
         body["existingJobId"] = existing_job_id.clone().into();
     }
+    if let SandboxJobError::StartingPointUnavailable { key, .. } = err {
+        body["startingPointKey"] = key.clone().into();
+    }
     let mut resp = (status, Json(body)).into_response();
     resp.headers_mut().insert(
         header::CONTENT_TYPE,

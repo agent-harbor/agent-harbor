@@ -308,6 +308,13 @@
             ],
             "format": "int64",
             "description": "Next scheduled run."
+          },
+          "refused_requests": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/AccountLimitRefusedRequest"
+            },
+            "description": "What the collector's last run refused locally instead of sending to\nthe provider, by host and path template (the agent-screen collector's\ncollection mode, milestone AL19); empty for every other collector.\nNever a body, a header or a query string."
           }
         }
       },
@@ -475,6 +482,31 @@
             "type": "integer",
             "format": "int64",
             "description": "The sender's clock when it sent the batch (Unix milliseconds); the\nserver estimates the sender's clock skew from it."
+          }
+        }
+      },
+      "AccountLimitRefusedRequest": {
+        "type": "object",
+        "description": "One request a collection refused locally (spec § Collectors, \"Rank 3,\nactive: the agents' own usage screens\").",
+        "required": [
+          "host",
+          "path",
+          "count"
+        ],
+        "properties": {
+          "count": {
+            "type": "integer",
+            "format": "int64",
+            "description": "How many requests to it the run refused.",
+            "minimum": 0
+          },
+          "host": {
+            "type": "string",
+            "description": "The origin host."
+          },
+          "path": {
+            "type": "string",
+            "description": "The path template: the path without its query, identifiers replaced\nby `{id}`."
           }
         }
       },
@@ -4922,6 +4954,17 @@
               "null"
             ],
             "description": "Parent session ID for event fan-out.\nWhen set, events from sessions created for this task are automatically\nwrapped in SubAgent events and broadcast to the parent session."
+          },
+          "priority": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/SessionPriority",
+                "description": "The priority of the sessions this task creates\n(`specs/Inbox-Prioritization.md`, Session Priority).\n\n`None` means the caller did not choose one: a session started by\nanother session (`parentSessionId`) then inherits its parent's level,\nand any other session starts at `normal`. The CLI always sends the level\nit resolved from `--priority`, `AH_PRIORITY` and `[inbox]\ndefault-priority`. An unknown level is rejected when the body is parsed."
+              }
+            ]
           },
           "project_id": {
             "type": [
@@ -12870,6 +12913,10 @@
                 },
                 "description": "Parent session IDs for DAG topology.\n\nSessions form a directed acyclic graph (DAG):\n- Empty for root sessions or parallel-start sessions\n- Single entry for simple branching (e.g., manager spawns implementation)\n- Multiple entries for merge nodes (e.g., supervisor merges impl + reviews)"
               },
+              "priority": {
+                "$ref": "#/components/schemas/SessionPriority",
+                "description": "The session's user-set priority (`specs/Inbox-Prioritization.md`,\nSession Priority). Always serialized; a payload from an older server\nthat omits it reads as `normal`."
+              },
               "project_id": {
                 "type": [
                   "string",
@@ -14962,6 +15009,29 @@
               }
             ],
             "description": "Session-lifecycle: the session was re-bound to another account\n(`RAR4` resume/migration fallbacks, `RAR5` runtime switching)."
+          },
+          {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/SessionPriorityChangedEvent",
+                "description": "The session's user-set priority changed. Appended last so the SSZ\nunion indices of every earlier variant are unchanged. See\n`specs/Inbox-Prioritization.md`."
+              },
+              {
+                "type": "object",
+                "required": [
+                  "type"
+                ],
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "enum": [
+                      "priority_changed"
+                    ]
+                  }
+                }
+              }
+            ],
+            "description": "The session's user-set priority changed. Appended last so the SSZ\nunion indices of every earlier variant are unchanged. See\n`specs/Inbox-Prioritization.md`."
           }
         ]
       },
@@ -16328,6 +16398,51 @@
             "format": "int64",
             "description": "Unix timestamp",
             "minimum": 0
+          }
+        }
+      },
+      "SessionPriority": {
+        "type": "string",
+        "description": "How soon the user wants a session handled.\n\nThe variants are declared **most urgent first**, and the ordering is derived\nfrom that declaration: `Urgent > High > Normal > Low`. Sorting a list in\ndescending order therefore puts `Urgent` first, which is the order the inbox\nshows. The declaration order is load-bearing (the ordering and the SSZ tag\nboth read it), so a new level must be inserted at its rank.",
+        "enum": [
+          "urgent",
+          "high",
+          "normal",
+          "low"
+        ]
+      },
+      "SessionPriorityChangedEvent": {
+        "type": "object",
+        "description": "Session event: the session's user-set priority changed\n(`specs/Inbox-Prioritization.md`, Session Priority → Lifecycle).\n\nPersisted on the timeline and broadcast over SSE so every open view\n(dashboard, inbox, TUI) re-sorts without polling. Emitted only for an\nactual change: setting a session to the level it already has records\nnothing.",
+        "required": [
+          "from",
+          "to",
+          "by",
+          "timestamp"
+        ],
+        "properties": {
+          "by": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "Who changed it: the authenticated user id, or the surface (`user`)\nwhen the request carried no user identity. UTF-8 encoded for SSZ\ncompatibility."
+          },
+          "from": {
+            "$ref": "#/components/schemas/SessionPriority",
+            "description": "The level before the change."
+          },
+          "timestamp": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Unix timestamp in milliseconds.",
+            "minimum": 0
+          },
+          "to": {
+            "$ref": "#/components/schemas/SessionPriority",
+            "description": "The level after the change."
           }
         }
       },
@@ -19765,6 +19880,24 @@
           }
         ],
         "description": "Request body for `PUT /api/v1/user/preferences`.\n\nThe struct is flattened so the JSON body is the same shape as\n`UserPreferences` itself (no wrapper key)."
+      },
+      "UpdateSessionRequest": {
+        "type": "object",
+        "description": "Body of `PATCH /api/v1/sessions/{id}`: the session fields a client may\nchange. Today that is only the priority.\n\nUnknown fields are refused rather than ignored, so a client that believes\nit changed something the server does not support is told so.",
+        "properties": {
+          "priority": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/SessionPriority",
+                "description": "The new priority. Recorded as a `priority_changed` timeline event and\nbroadcast over SSE when it differs from the current level."
+              }
+            ]
+          }
+        },
+        "additionalProperties": false
       },
       "UserPreferences": {
         "type": "object",

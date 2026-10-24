@@ -667,6 +667,7 @@ async fn advertise_feature(fleet: &Fleet, executor: &str, name: &str) -> anyhow:
 async fn create_task(replica: &Replica, workspace: &Path) -> anyhow::Result<String> {
     fs::create_dir_all(workspace)?;
     let request = CreateTaskRequest {
+        priority: None,
         execution_profile: None,
         budget: None,
         org_id: None,

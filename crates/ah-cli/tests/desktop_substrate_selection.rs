@@ -261,9 +261,17 @@ fn test_ah_desktop_substrate_defaults_to_native() {
         "no native fallback"
     );
 
-    // 5. A verb not routed through GuiAssert yet is refused, not run natively.
+    // 5. A verb not routed through GuiAssert is refused, not run natively
+    //    (`session restart-appium` restarts the native session's Appium
+    //    server, which a GuiAssert session does not have).
     let mut cmd = env.ah();
-    cmd.args(["desktop", "session", "list", "--substrate", "guiassert"]);
+    cmd.args([
+        "desktop",
+        "session",
+        "restart-appium",
+        "--substrate",
+        "guiassert",
+    ]);
     let output = env.run("unrouted verb", cmd);
     assert!(!output.status.success());
     assert!(

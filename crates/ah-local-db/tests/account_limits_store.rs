@@ -496,6 +496,7 @@ async fn exercise_round_trip(log: &mut TestLog, db: &Database) {
         last_outcome: Some(CollectorOutcome::Throttled),
         last_error_code: Some("http_429".into()),
         updated_at_ms: NOW,
+        refused_requests: Vec::new(),
     };
     store.upsert_collector_state(&org, &state).await.expect("collector state");
     assert_eq!(
@@ -512,7 +513,45 @@ async fn exercise_round_trip(log: &mut TestLog, db: &Database) {
     store.upsert_collector_state(&org, &recovered).await.expect("collector state");
     assert_eq!(
         store.collector_states(&org).await.expect("states"),
-        vec![recovered]
+        vec![recovered.clone()]
+    );
+
+    // Milestone AL19: what a run refused round-trips, most frequent first,
+    // and an empty list is stored as none.
+    let refused = |host: &str, path: &str, count: u64| ah_account_limits::RefusedRequest {
+        host: host.into(),
+        path: path.into(),
+        count,
+    };
+    let mut screen = recovered.clone();
+    screen.collector = "agent_screen".into();
+    screen.refused_requests = vec![
+        refused("statsig.example", "CONNECT", 1),
+        refused("api.anthropic.com", "/v1/messages", 3),
+    ];
+    store.upsert_collector_state(&org, &screen).await.expect("agent screen state");
+    let stored = store
+        .collector_state(&org, account, "agent_screen")
+        .await
+        .expect("read state")
+        .expect("a row");
+    assert_eq!(
+        stored.refused_requests,
+        vec![
+            refused("api.anthropic.com", "/v1/messages", 3),
+            refused("statsig.example", "CONNECT", 1),
+        ]
+    );
+    screen.refused_requests.clear();
+    store.upsert_collector_state(&org, &screen).await.expect("agent screen state");
+    assert_eq!(
+        store
+            .collector_state(&org, account, "agent_screen")
+            .await
+            .expect("read state")
+            .expect("a row")
+            .refused_requests,
+        Vec::new()
     );
 }
 
@@ -1504,4 +1543,104 @@ async fn test_store_batch_is_one_transaction_on_both_backends() {
     exercise_batch_atomicity(&mut log, &sqlite).await;
     let postgres = open_postgres().await;
     exercise_batch_atomicity(&mut log, &postgres).await;
+}
+
+/// Milestone AL13: the browser collector's shared throttle accessor works on
+/// a daemon database where the chat-history store was never opened. The
+/// read finds no table and no window; an extension creates the table (the
+/// same key-free schema the store creates) and the row; a later
+/// `EncryptedChatHistoryStore` open succeeds over it, and the backfill's own
+/// read (`get_backfill_sweep_state`) returns the extended window with the
+/// sweep columns untouched. A shorter extension never shortens a window, and
+/// a later one moves it.
+#[tokio::test]
+async fn test_browser_profile_throttle_works_before_chat_history_is_opened() {
+    use ah_local_db::chat_history::{BrowserProfileThrottle, EncryptedChatHistoryStore};
+    use chrono::{TimeZone as _, Utc};
+
+    let mut log = TestLog::new("account-limits-profile-throttle");
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db = open_sqlite(&dir.path().join("daemon.sqlite")).await;
+    let table_count = || async {
+        sqlx::query(
+            "SELECT COUNT(*) AS n FROM sqlite_master \
+             WHERE type = 'table' AND name = 'chat_backfill_cursors'",
+        )
+        .fetch_one(db.pool())
+        .await
+        .expect("sqlite_master")
+        .try_get::<i64, _>("n")
+        .expect("count")
+    };
+    assert_eq!(
+        table_count().await,
+        0,
+        "a fresh daemon database has no cursor table"
+    );
+
+    let throttle = BrowserProfileThrottle::new(db.pool());
+    assert_eq!(
+        throttle.throttled_until("cursor", "work-a-profile").await.expect("read"),
+        None,
+        "no table: no throttle"
+    );
+    assert_eq!(table_count().await, 0, "a read creates nothing");
+
+    let until = Utc.with_ymd_and_hms(2026, 10, 24, 9, 30, 0).single().expect("time");
+    let stored = throttle.extend("cursor", "work-a-profile", until).await.expect("extend");
+    assert_eq!(stored, until);
+    assert_eq!(table_count().await, 1, "the extension created the table");
+    assert_eq!(
+        throttle.throttled_until("cursor", "work-a-profile").await.expect("read"),
+        Some(until)
+    );
+    // A shorter window never shortens the stored one.
+    let earlier = until - chrono::Duration::minutes(10);
+    assert_eq!(
+        throttle.extend("cursor", "work-a-profile", earlier).await.expect("extend"),
+        until
+    );
+    log.record("the extension created the table and the row");
+
+    // The chat-history store opens over the table the accessor made.
+    let store = EncryptedChatHistoryStore::open_with_master_key(
+        db.pool().clone(),
+        ah_local_db::chat_history::SymmetricKey::generate(),
+    )
+    .await
+    .expect("the chat-history store opens over the accessor's table");
+    let state = store.get_backfill_sweep_state("cursor", "work-a-profile").await.expect("state");
+    assert_eq!(
+        state.throttled_until.as_deref(),
+        Some("2026-10-24T09:30:00Z")
+    );
+    assert_eq!(state.last_outcome, None);
+    assert_eq!(state.deferred_count, 0);
+
+    // A later window moves it, and the sweep columns a backfill wrote stay.
+    store
+        .record_backfill_sweep_outcome(
+            "cursor",
+            "work-a-profile",
+            &ah_local_db::chat_history::BackfillSweepState {
+                throttled_until: Some("2026-10-24T09:30:00Z".to_string()),
+                last_outcome: Some("throttled".to_string()),
+                deferred_count: 7,
+            },
+        )
+        .await
+        .expect("a sweep outcome");
+    let later = until + chrono::Duration::hours(1);
+    assert_eq!(
+        throttle.extend("cursor", "work-a-profile", later).await.expect("extend"),
+        later
+    );
+    let state = store.get_backfill_sweep_state("cursor", "work-a-profile").await.expect("state");
+    assert_eq!(
+        state.throttled_until.as_deref(),
+        Some("2026-10-24T10:30:00Z")
+    );
+    assert_eq!(state.last_outcome.as_deref(), Some("throttled"));
+    assert_eq!(state.deferred_count, 7);
+    log.record("the store reads the window and keeps its sweep columns");
 }

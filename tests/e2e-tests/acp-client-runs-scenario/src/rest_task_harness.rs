@@ -1245,6 +1245,7 @@ impl RestTaskHarness {
             requires: Vec::new(),
             origin: None,
             sub_session_launch: None,
+            priority: None,
         };
 
         // Create task via REST API
@@ -1648,6 +1649,8 @@ impl RestTaskHarness {
             SessionEvent::AgentQuestion { .. } => None,
             // Account-affinity lifecycle events carry no scenario-visible output.
             SessionEvent::SessionAccount { .. } => None,
+            // A user-set priority change is not agent activity.
+            SessionEvent::PriorityChanged { .. } => None,
         }
     }
 }

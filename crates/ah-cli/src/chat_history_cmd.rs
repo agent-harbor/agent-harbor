@@ -452,7 +452,11 @@ pub(crate) fn report_open_maintenance(store: &EncryptedChatHistoryStore) {
 }
 
 /// The throttle window of `state` that is still open at `now`, if any.
-fn open_throttle_window(
+///
+/// Public so the account limits browser collector's tests can show that a
+/// window the collector extended stops the next sweep (milestone AL13: the
+/// two jobs share `chat_backfill_cursors.throttled_until`).
+pub fn open_throttle_window(
     state: &ah_local_db::chat_history::BackfillSweepState,
     now: DateTime<Utc>,
 ) -> Option<String> {

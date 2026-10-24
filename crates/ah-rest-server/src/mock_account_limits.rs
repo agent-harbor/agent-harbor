@@ -438,6 +438,7 @@ async fn seed_account_limits(
             last_outcome: collector.last_outcome,
             last_error_code: None,
             updated_at_ms: now_ms,
+            refused_requests: Vec::new(),
         };
         if let Err(error) = store.upsert_collector_state(&org_id, &row).await {
             return internal(format!("store the collector state: {error:#}"));
@@ -659,6 +660,8 @@ mod tests {
             headers: ah_account_limits::AccountHeaders::default(),
             access_expires_at_ms: None,
             oauth_scopes: None,
+            google_cloud_project: None,
+            browser_profile: None,
         }
     }
 

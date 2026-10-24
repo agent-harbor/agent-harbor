@@ -14,9 +14,14 @@ jobs:
   # only CI_RUNNER_MODE == 'github-hosted' selects a hosted runner; unset or
   # any other value resolves to the self-hosted labels (fail-safe). No
   # preflight job, so a saturated fleet does not queue a job twice.
+  #
+  # Self-hosted case: the agent-harbor ah-sandbox pool (AH8 W3 trusted
+  # tenant). This workflow only runs on push to `dev`, so it never carries
+  # PR content into a sandbox. The selector is `[ah-sandbox]` alone: the
+  # sandbox runner advertises that label and not `self-hosted`/`linux`/`x64`.
   status:
     name: CI Status
-    runs-on: ${{ vars.CI_RUNNER_MODE == 'github-hosted' && 'ubuntu-latest' || fromJSON('["self-hosted","linux","x64"]') }}
+    runs-on: ${{ vars.CI_RUNNER_MODE == 'github-hosted' && 'ubuntu-latest' || fromJSON('["ah-sandbox"]') }}
     timeout-minutes: 5
     steps:
       - name: CI Status

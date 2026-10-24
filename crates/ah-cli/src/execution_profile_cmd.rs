@@ -654,6 +654,8 @@ mod tests {
                     "withDesktop": "auto",
                     "allowDesktopSharing": true,
                     "parentSessionId": "sess-parent",
+                    // Caller-owned: how the caller ranks the work.
+                    "priority": "high",
                     // The launch's selection: not a profile field, carried
                     // through as launch input so the request round-trips.
                     "executionProfile": {
@@ -735,6 +737,7 @@ mod tests {
             &workspace,
             &agents,
             &[("owner".to_string(), "cli".to_string())],
+            ah_domain_types::SessionPriority::default(),
         )
     }
 

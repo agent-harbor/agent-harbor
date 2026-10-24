@@ -24,6 +24,9 @@ pub mod followers;
 pub mod fs;
 pub mod fuzzy_select;
 pub mod issue;
+/// How `ah agent start` waits for an agent it spawned instead of `exec`ing:
+/// signal forwarding, exit status and the adopted row's settlement.
+pub(crate) mod launch_wait;
 pub mod managed_home_env;
 pub mod models;
 pub mod monitor;

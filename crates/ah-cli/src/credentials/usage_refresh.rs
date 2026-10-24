@@ -189,7 +189,7 @@ where
                 service: None,
                 status: UsageRefreshStatus::Skipped,
                 usage: None,
-                error: Some("agent has no browser usage adapter".to_string()),
+                error: Some(no_browser_usage_reason(&account.agent).to_string()),
             });
             continue;
         };
@@ -298,16 +298,32 @@ fn print_refresh_report(report: &UsageRefreshReport, json_output: bool) -> Resul
 fn usage_source_detail(service: &str) -> &'static str {
     match service {
         "claude" => "/settings/usage",
-        "gemini" => "/v1internal:retrieveUserQuota",
         _ => "browser",
     }
 }
 
+/// The browser usage adapter of `agent`'s accounts. Claude only: Gemini has
+/// no browser usage source. Its former one, a cookie-authenticated `GET` of
+/// `/v1internal:retrieveUserQuota` on gemini.google.com, is not an API
+/// Google serves (the RPC is a `POST` to cloudcode-pa.googleapis.com with
+/// the Gemini CLI OAuth token), so it never produced a reading; the daemon's
+/// `google_code_assist.retrieve_user_quota` collector makes the real call
+/// (`specs/Account-Limits-Dashboard.md`, milestone AL12b).
 fn usage_service_for_agent(agent: &AgentSoftware) -> Option<&'static str> {
     match agent {
         AgentSoftware::Claude => Some("claude"),
-        AgentSoftware::Gemini => Some("gemini"),
         _ => None,
+    }
+}
+
+/// Why an account of `agent` is skipped by the browser usage refresh.
+fn no_browser_usage_reason(agent: &AgentSoftware) -> &'static str {
+    match agent {
+        AgentSoftware::Gemini => {
+            "Gemini has no browser usage source; the google-code-assist provider API collector \
+             reads its quota (ah credentials status --refresh --provider google-code-assist)"
+        }
+        _ => "agent has no browser usage adapter",
     }
 }
 
@@ -355,5 +371,47 @@ impl UsageRecordRunner for FixtureUsageRunner {
                 })
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Milestone AL12b (the Gemini quota issue): only Claude accounts have a
+    /// browser usage adapter. A Gemini account is skipped with the reason
+    /// and the command that reads its quota, never sent to the retired
+    /// cookie `GET` (`browser_usage_runtime.js` refuses the service too).
+    #[test]
+    fn gemini_accounts_have_no_browser_usage_source() {
+        assert_eq!(
+            usage_service_for_agent(&AgentSoftware::Claude),
+            Some("claude")
+        );
+        assert_eq!(usage_service_for_agent(&AgentSoftware::Gemini), None);
+        assert!(
+            no_browser_usage_reason(&AgentSoftware::Gemini)
+                .contains("--refresh --provider google-code-assist")
+        );
+        assert_eq!(
+            no_browser_usage_reason(&AgentSoftware::Codex),
+            "agent has no browser usage adapter"
+        );
+        assert_eq!(usage_source_detail("gemini"), "browser");
+    }
+
+    /// The runtime injected into `ah browser run-script --service gemini`
+    /// refuses the service before any request, with a typed error, and no
+    /// longer names the quota path at all.
+    #[test]
+    fn the_browser_usage_runtime_makes_no_gemini_quota_request() {
+        let runtime = include_str!("../browser_usage_runtime.js");
+        assert!(
+            !runtime.contains("retrieveUserQuota'"),
+            "no quota path literal"
+        );
+        assert!(!runtime.contains("async function geminiUsage"));
+        assert!(runtime.contains("if (service === 'gemini') throw geminiUsageUnavailable();"));
+        assert!(runtime.contains("USAGE_SOURCE_UNAVAILABLE"));
     }
 }

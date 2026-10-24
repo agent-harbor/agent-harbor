@@ -114,7 +114,7 @@ pub fn parse_ttl_secs(ttl: &str) -> Option<u64> {
 
 /// The request body a dialect's fields live in: Cloud Code's `v1internal`
 /// wraps the Gemini request in `{"request": …}`.
-fn request_root(dialect: UsageDialect, request: &Value) -> &Value {
+pub(crate) fn request_root(dialect: UsageDialect, request: &Value) -> &Value {
     match dialect {
         UsageDialect::GeminiGenerateContent => {
             request.get("request").filter(|inner| inner.is_object()).unwrap_or(request)
@@ -206,6 +206,26 @@ pub fn flatten_request(dialect: UsageDialect, request: &Value) -> FlatPrompt {
                 push(&mut flat, PromptSection::Tools, tool.clone());
             }
             for message in array(root, "messages") {
+                // OpenAI-compatible providers with explicit caching (Alibaba
+                // Model Studio for Qwen, MiniMax) put `cache_control` on a
+                // content PART, not on the message, so `push` would not see
+                // it. The marker caches the prefix through this message.
+                // https://www.alibabacloud.com/help/en/model-studio/context-cache
+                let part_marker = message
+                    .get("cache_control")
+                    .is_none()
+                    .then(|| message.get("content").and_then(Value::as_array))
+                    .flatten()
+                    .and_then(|parts| {
+                        parts.iter().rev().find_map(|part| part.get("cache_control"))
+                    });
+                if let Some(control) = part_marker {
+                    flat.directives.breakpoints.push(CacheBreakpoint {
+                        section: PromptSection::Messages,
+                        block_index: flat.blocks.len(),
+                        ttl: control.get("ttl").and_then(Value::as_str).map(str::to_string),
+                    });
+                }
                 push(&mut flat, PromptSection::Messages, message.clone());
             }
         }
@@ -265,7 +285,7 @@ pub fn flatten_request(dialect: UsageDialect, request: &Value) -> FlatPrompt {
 
 /// Serialise a JSON value with sorted object keys and every `cache_control`
 /// key removed, so the bytes depend only on the content.
-fn canonical(value: &Value, out: &mut Vec<u8>) {
+pub(crate) fn canonical(value: &Value, out: &mut Vec<u8>) {
     match value {
         Value::Object(map) => {
             let mut keys: Vec<&String> = map.keys().filter(|key| *key != "cache_control").collect();
@@ -469,6 +489,34 @@ mod tests {
         assert_eq!(flat.directives.prompt_cache_ttl.as_deref(), Some("30m"));
         let points = cache_points(UsageDialect::OpenAiResponses, &flat);
         assert_eq!(points[0].lifetime_secs, 1800);
+    }
+
+    #[test]
+    fn a_cache_control_on_an_openai_compatible_content_part_is_a_breakpoint() {
+        // Alibaba Model Studio's explicit cache marks a content part of an
+        // OpenAI-compatible message; the marker must be recorded, and the
+        // prefix fingerprint must not depend on it.
+        let marked = json!({"messages": [
+            {"role": "system", "content": "sys"},
+            {"role": "user", "content": [{"type": "text", "text": "long", "cache_control": {"type": "ephemeral"}}]}
+        ]});
+        let unmarked = json!({"messages": [
+            {"role": "system", "content": "sys"},
+            {"role": "user", "content": [{"type": "text", "text": "long"}]}
+        ]});
+        let flat = flatten_request(UsageDialect::OpenAiChatCompletions, &marked);
+        assert_eq!(flat.directives.breakpoints.len(), 1);
+        assert_eq!(flat.directives.breakpoints[0].block_index, 1);
+        assert_eq!(
+            flat.directives.breakpoints[0].section,
+            PromptSection::Messages
+        );
+        let plain = flatten_request(UsageDialect::OpenAiChatCompletions, &unmarked);
+        assert!(plain.directives.breakpoints.is_empty());
+        assert_eq!(
+            fingerprint_chain(UsageDialect::OpenAiChatCompletions, "m", &flat.blocks),
+            fingerprint_chain(UsageDialect::OpenAiChatCompletions, "m", &plain.blocks)
+        );
     }
 
     #[test]

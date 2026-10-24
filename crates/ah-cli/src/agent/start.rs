@@ -3,6 +3,7 @@
 
 //! Agent start command implementation
 
+use crate::agent::launch_wait::LaunchWait;
 use clap::Args;
 use serde_json::json;
 use std::collections::{BTreeMap, HashSet};
@@ -2990,6 +2991,42 @@ pub struct AgentStartArgs {
     #[arg(long, default_value = "local")]
     pub sandbox_type: String,
 
+    /// Where this session's safety measurements live
+    /// (`specs/Agent-Safety-Prompts.md`).
+    ///
+    /// The recorder one level up chooses it and exports it as
+    /// `AH_SESSION_STATE_DIR`, because the party that BUILDS the sandbox is
+    /// this launcher and it is the only one that can measure the sandbox from
+    /// inside it. It is deliberately NOT forwarded into the sandbox's own
+    /// environment (`sandbox_parent_env_is_allowed` admits no `AH_SESSION_*`):
+    /// the gate's § "Who may write the evidence" rests on the sandboxed agent
+    /// never learning this path.
+    #[arg(
+        long = "session-state-dir",
+        value_name = "DIR",
+        hide = true,
+        env = "AH_SESSION_STATE_DIR"
+    )]
+    pub session_state_dir: Option<PathBuf>,
+
+    /// The posture a `--sandbox --sandbox-type local` launch builds.
+    ///
+    /// `dynamic` (the default, and the behaviour before this flag existed)
+    /// keeps the host's tree writable and gates reads interactively, which is
+    /// what an interactive agent keeping state under `$HOME` needs.
+    ///
+    /// `static` seals the whole mount tree read-only and re-opens only the
+    /// workspace, the private `/tmp` and the directories the launch binds
+    /// read-write. It is the posture the safety-prompt gate's third condition
+    /// is *satisfiable* in: the dynamic posture does not remount the host's
+    /// root read-only, so `ah_recorder::filesystem_sandbox`'s probe correctly
+    /// reports a writable host view there and every destructive-command prompt
+    /// parks (`specs/Agent-Safety-Prompts.md`, milestone S4). Choosing it
+    /// means the agent's `$HOME` is read-only unless the launch also isolates
+    /// it (`--home-isolation`), which binds the managed home read-write.
+    #[arg(long = "sandbox-mode", value_enum, default_value = "dynamic")]
+    pub sandbox_mode: crate::sandbox::SandboxModeArg,
+
     /// VM orchestrator backend to use when --sandbox-type vm is specified.
     ///
     /// Controls which hypervisor or VM management tool is used for VM-based
@@ -3168,6 +3205,13 @@ pub struct AgentStartArgs {
     )]
     pub auto_answer: Option<Vec<ah_domain_types::AutoAnswerCategory>>,
 
+    /// Priority of the session this launch creates: urgent, high, normal or
+    /// low. Precedence-participating (no clap default): `--priority` >
+    /// `AH_PRIORITY` > `[inbox] default-priority`; `normal` when none is set.
+    /// See `specs/Inbox-Prioritization.md`.
+    #[arg(long = "priority", value_enum, value_name = "LEVEL")]
+    pub priority: Option<ah_domain_types::SessionPriority>,
+
     /// Node.js interpreter for the TypeScript loop driver
     ///
     /// When using the agent-harbor task executor, a Node.js runtime is required
@@ -3285,6 +3329,34 @@ pub struct AgentStartArgs {
     /// scrub, not a flag.
     #[arg(skip)]
     pub proxy_note: Option<ah_domain_types::proxy_note::ProxyNoteSpec>,
+
+    /// The session row this launch registered for itself and must settle when
+    /// its agent exits: under a bare recorder that reports to the local daemon,
+    /// an unrecorded launch registers the row with its level
+    /// (`crate::session_priority::settle_unrecorded_launch_priority`). Set by
+    /// the dispatcher, not a CLI flag.
+    ///
+    /// While it is set the agent is spawned and waited for instead of
+    /// `exec`ed, and the row is settled before this process exits: a process
+    /// the agent replaced, or one that `process::exit`s, never returns to the
+    /// caller that would otherwise settle it, and the row stayed `running`
+    /// (read back as `stopped` by the next daemon's startup sweep).
+    #[arg(skip)]
+    pub adopted_session_row: Option<crate::session_priority::AdoptedRowLocation>,
+
+    /// The stop-signal handling a launch about to register its own session
+    /// row installed before the registration (`crate::agent::launch_wait::
+    /// AdoptedStopSignals`) — set whether or not the registration then
+    /// succeeded, by the dispatcher, not a CLI flag
+    /// (`crate::session_priority::LaunchAdoption::hand_to`).
+    ///
+    /// Until it is taken over, the handling acts on a stop signal by itself
+    /// and ends this process by it. A launch that re-runs itself — into a
+    /// delegated scope (`--sandbox`) or inside a branch view — takes it over
+    /// first ([`Self::take_launch_stop_signals`]), row or no row, so that its
+    /// own handling stops the scope or tears down the view instead.
+    #[arg(skip)]
+    pub(crate) launch_stop_signals: Option<crate::agent::launch_wait::AdoptedStopSignals>,
 
     /// The remote LLM proxy this launch routes its agent through
     /// (`specs/Remote-LLM-Proxy.md`, milestone M5), decided by `run` through
@@ -3412,6 +3484,19 @@ const INTERNAL_ENV_VARS: &[&str] = &[
     crate::supervisor_notify::ENV_SUPERVISOR_NOTIFY_SOCKET,
     "AH_TASK_MANAGER_PIPE",
     "AH_TASK_MANAGER_SOCKET",
+    // Says the launch that re-exec'd this process registered its session row
+    // (so its priority is stored); true of this hop only, never of a launch
+    // the agent makes of its own.
+    crate::session_priority::LAUNCH_SESSION_REGISTERED_ENV,
+    // The command supervisor that started this launch, named to it on macOS
+    // so that a stop the supervisor sent the whole tree is not forwarded to
+    // the agent a second time (`ah_proc_contain::walk::tree_signal_sender`).
+    // Read when the launch installs its stop-signal handling, before this
+    // scrub; true of this hop only — an agent's own launches run under no
+    // such supervisor, and one that inherited the pid would read that
+    // process's every `kill(2)` as tree-wide and swallow it. Spelled out
+    // because the constant's module is Unix-only; a test pins the two.
+    "AH_TREE_SIGNAL_SENDER",
     // Consumed by the re-run they were meant for; never the agent's.
     RERUN_PREPARED_WORKSPACE_ENV,
     // SDS7: the daemon's data-source grant for this launch, read before the
@@ -3545,6 +3630,205 @@ const SANDBOX_RUNTIME_PARENT_ENV_VARS: &[&str] = &[
     "AH_STATIC_SYSCALL_INTERCEPTION_METHOD",
 ];
 
+// ---------------------------------------------------------------------------
+// The launcher-side safety preflight (milestone S4 of
+// specs/Agent-Safety-Prompts.md, deliverables (a) and (b))
+// ---------------------------------------------------------------------------
+
+/// Decide what sandbox verdict to record, given both measurements.
+///
+/// This is the one rule the S3 review demanded land together with the probe,
+/// and it is a pure function so it can be driven in both directions without
+/// building a sandbox: **a positive sandbox record must never coexist with a
+/// veto that is inert inside the sandbox.**
+///
+/// The recorder measures the veto from its own process, outside the sandbox.
+/// That proves the veto is live on the agent's *environment* — the shim is
+/// loaded, the socket answers, the policy refuses — and not that it is live in
+/// the agent's mount namespace, where the socket is reached across a
+/// read-only bind. If those two came apart, a session could be recorded as
+/// sandboxed while every destructive command the gate accepted ran with the
+/// sandbox as its only check. So when the in-sandbox measurement says the
+/// veto is not live, the probe's verdict is overridden to NEGATIVE with that
+/// reason, and the gate parks — which is the correct answer for a session
+/// whose veto does not reach inside it.
+///
+/// The override goes through `judge`'s own `launch_error` channel rather than
+/// through a second code path, so a negative recorded this way is
+/// indistinguishable, to every reader, from a probe that failed outright.
+#[cfg(target_os = "linux")]
+pub(crate) fn sandbox_verdict_to_record(
+    probe: &ah_recorder::filesystem_sandbox::FilesystemSandboxProbe,
+    report: &str,
+    timed_out: bool,
+    launch_error: Option<&str>,
+    veto: &ah_recorder::enforcement_self_test::SelfTestOutcome,
+) -> ah_recorder::filesystem_sandbox::SandboxProbeOutcome {
+    if veto.veto_live {
+        return probe.judge(report, timed_out, launch_error);
+    }
+    let reason = format!(
+        "the exec-time veto is NOT live inside this sandbox ({}), so a positive sandbox \
+         measurement must not be recorded: a safety prompt the gate accepted on it would run \
+         with the sandbox as its only check",
+        veto.reason
+    );
+    probe.judge(report, timed_out, Some(&reason))
+}
+
+/// Run the safety preflight **inside** `sandbox`, before the agent's own
+/// process configuration is installed, and record both verdicts on the
+/// session (milestone S4 of `specs/Agent-Safety-Prompts.md`, deliverables (a)
+/// and (b)).
+///
+/// Two measurements, one sandbox exec, because they have to be about the same
+/// sandbox:
+///
+/// 1. `ah_recorder::filesystem_sandbox`'s probe — the gate's third condition.
+///    It is run by whoever BUILDS the sandbox, which is this function and
+///    nobody else: `ah agent record` owns the PTY and the sockets the
+///    sandboxed agent connects back to, so it runs outside and cannot launch
+///    a command inside.
+/// 2. `ah_recorder::enforcement_self_test`'s canary, in the agent's own mount
+///    namespace. The recorder runs the same canary from its own process,
+///    which proves the veto is live on the agent's *environment*; this proves
+///    it is live where the agent will actually run, across the read-only bind
+///    the socket is reached over.
+///
+/// [`sandbox_verdict_to_record`] is what ties them together: a positive
+/// sandbox record is never written for a session whose veto is inert inside
+/// the sandbox.
+///
+/// Returns the sandbox, so the caller carries on with the agent's own launch.
+/// Nothing here is fatal: a preflight that could not run leaves no record,
+/// and a session with no record is not sandboxed as far as the gate is
+/// concerned — which is the same answer it gives today.
+#[cfg(target_os = "linux")]
+async fn record_safety_preflight(
+    mut sandbox: sandbox_core::Sandbox,
+    agent_process: &sandbox_core::ProcessConfig,
+    state_dir: &Path,
+    scratch: &Path,
+    host_home: &Path,
+    shell: &Path,
+) -> sandbox_core::Sandbox {
+    use ah_recorder::enforcement_self_test::EnforcementSelfTest;
+    use ah_recorder::filesystem_sandbox::FilesystemSandboxProbe;
+
+    if let Err(e) = fs::create_dir_all(scratch) {
+        tracing::warn!(
+            scratch = %scratch.display(),
+            error = %e,
+            "safety preflight: cannot create its scratch directory; no sandbox record will be \
+             written and every destructive-command prompt will park"
+        );
+        return sandbox;
+    }
+    let probe = match FilesystemSandboxProbe::prepare(scratch, host_home, shell) {
+        Ok(probe) => probe,
+        Err(e) => {
+            tracing::warn!(error = %e, "safety preflight: cannot prepare the sandbox probe");
+            return sandbox;
+        }
+    };
+    let canary = match EnforcementSelfTest::prepare(scratch, shell) {
+        Ok(canary) => canary,
+        Err(e) => {
+            tracing::warn!(error = %e, "safety preflight: cannot prepare the veto canary");
+            probe.clean_up();
+            return sandbox;
+        }
+    };
+    let canary_stderr = scratch.join("veto-canary.stderr");
+    let canary_status = scratch.join("veto-canary.status");
+    let _ = fs::remove_file(&canary_stderr);
+    let _ = fs::remove_file(&canary_status);
+    let (probe_script, canary_script) = match (probe.script(), canary.script()) {
+        (Ok(probe_script), Ok(canary_script)) => (probe_script, canary_script),
+        (probe_script, canary_script) => {
+            tracing::warn!(
+                probe = ?probe_script.err(),
+                canary = ?canary_script.err(),
+                "safety preflight: its own paths cannot be spelled in a shell script"
+            );
+            probe.clean_up();
+            return sandbox;
+        }
+    };
+    // The canary's stderr is captured to a file because this process execs the
+    // preflight as the sandbox's PID 1 with the launcher's own stdio: the
+    // refusal line has to be read back, not printed on the agent's terminal.
+    let script = format!(
+        "{probe_script}\n{{ {canary_script}; }} 2> '{stderr}'\nprintf '%s\\n' \"$?\" > \
+         '{status}'\n",
+        stderr = canary_stderr.display(),
+        status = canary_status.display(),
+    );
+
+    let mut preflight_process = agent_process.clone();
+    preflight_process.command = vec![
+        shell.to_string_lossy().into_owned(),
+        "-c".to_string(),
+        script,
+    ];
+    sandbox = sandbox
+        .with_process_config(preflight_process)
+        .with_process_environment_policy(sandbox_core::ProcessEnvironmentPolicy::Clear);
+    let launch_error = match sandbox.exec_process_status().await {
+        Ok(status) => {
+            tracing::debug!(?status, "safety preflight: the in-sandbox run finished");
+            None
+        }
+        Err(e) => Some(e.to_string()),
+    };
+
+    let report = fs::read_to_string(probe.report_path()).unwrap_or_default();
+    let stderr = fs::read_to_string(&canary_stderr).unwrap_or_default();
+    let exit_code = fs::read_to_string(&canary_status)
+        .ok()
+        .and_then(|text| text.trim().parse::<i32>().ok());
+    // `judge` is given `timed_out = false`: the sandbox exec has no bound of
+    // its own here, and a launch that failed is reported through
+    // `launch_error` instead, which `judge` already treats as "not
+    // sandboxed".
+    let veto = canary.judge(&stderr, exit_code, false);
+    let outcome = sandbox_verdict_to_record(&probe, &report, false, launch_error.as_deref(), &veto);
+    tracing::info!(
+        sandbox = %outcome.summary(),
+        veto = %veto.summary(),
+        state_dir = %state_dir.display(),
+        "safety preflight: measured this sandbox from inside it"
+    );
+    if let Err(e) = FilesystemSandboxProbe::record_on_session(state_dir, &outcome) {
+        tracing::warn!(error = %e, "safety preflight: cannot record the sandbox verdict");
+    }
+    if let Err(e) = EnforcementSelfTest::record_on_session(state_dir, &veto) {
+        tracing::warn!(error = %e, "safety preflight: cannot record the in-sandbox veto verdict");
+    }
+    probe.clean_up();
+    let _ = fs::remove_file(&canary_stderr);
+    let _ = fs::remove_file(&canary_status);
+    sandbox
+}
+
+/// The safety path's own variables that a sandboxed agent must be given, and
+/// the complete set of them (milestone S4 of
+/// `specs/Agent-Safety-Prompts.md`).
+///
+/// Two are what the command-trace shim inside the sandbox arms itself from;
+/// two are the headless surface's, and they cost nothing inside because the
+/// relay they point at holds no authority. Every other `AH_SAFETY_` variable
+/// in this repository belongs to the daemon's safety-action controller, not to
+/// this path, and one of those is a fleet secret — see
+/// [`sandbox_parent_env_is_allowed`] for why that makes this a list.
+#[cfg(target_os = "linux")]
+const SANDBOX_SAFETY_PATH_ENV_VARS: &[&str] = &[
+    ah_command_trace_proto::exec_veto::EXEC_VETO_ENV,
+    ah_command_trace_proto::exec_veto::EXEC_VETO_TIMEOUT_ENV,
+    ah_agents::safety_permission_prompt::PERMISSION_PROMPT_SOCKET_ENV,
+    ah_agents::safety_permission_prompt::PERMISSION_PROMPT_RELAY_BIN_ENV,
+];
+
 #[cfg(target_os = "linux")]
 fn sandbox_parent_env_is_allowed(key: &str) -> bool {
     SANDBOX_RUNTIME_PARENT_ENV_VARS.contains(&key)
@@ -3554,6 +3838,35 @@ fn sandbox_parent_env_is_allowed(key: &str) -> bool {
         || crate::agent::managed_home_env::is_tool_cache_env_var(key)
         || key.starts_with("LC_")
         || key.starts_with("AH_CMDTRACE_")
+        // The exec-time veto's own switches (`AH_SAFETY_EXEC_VETO` and its
+        // timeout), so the command-trace shim inside the sandbox asks at all.
+        //
+        // Milestone S4 of specs/Agent-Safety-Prompts.md added this, and it had
+        // to be measured before it could be added rather than guessed at. The
+        // shim arms itself from `AH_SAFETY_EXEC_VETO` alone and fails CLOSED
+        // when it cannot get a verdict, so letting the variable cross while
+        // the socket was unreachable from inside would have refused every
+        // destructive-class command in every opt-in session — safe, and
+        // useless. The socket is reachable: its directory already crosses as
+        // one of the sandbox's IPC endpoint directories, and `connect(2)` to a
+        // socket inode is not turned into `EROFS` by a read-only mount, which
+        // `the_vetos_socket_is_reachable_from_inside_a_read_only_mount`
+        // (crates/ah-command-trace-shim/tests/exec_check.rs) measures with the
+        // real shim, the real server and a control write that IS refused.
+        //
+        // `AH_SESSION_STATE_DIR` is deliberately NOT here and must not be
+        // added: the gate's § "Who may write the evidence" rests on the
+        // sandboxed agent never learning that path.
+        //
+        // This is a LIST and not an `AH_SAFETY_` prefix rule, which is what it
+        // first was. The prefix is not this initiative's alone: the daemon's
+        // safety-action controller reads `AH_SAFETY_ACTION_STORE_DIR` and
+        // `AH_SAFETY_DESCRIPTOR_KEY` from its own environment
+        // (`crate::daemon::runtime`), and the second is a fleet secret — the
+        // descriptor sealing root. A prefix rule would hand it to any agent
+        // launched from a process that has it, and an agent can read its own
+        // environment. So the safety path names the four variables it needs.
+        || SANDBOX_SAFETY_PATH_ENV_VARS.contains(&key)
         || key.starts_with("AH_H5_FS_INTERPOSE_")
         || key.starts_with("AGENTHARBORFS_INTERPOSE_")
 }
@@ -4052,6 +4365,7 @@ impl AgentStartArgs {
         context: &'static str,
         agent_home_cleanup: Option<(AgentSoftware, PathBuf)>,
         mut extras_teardown_guard: Option<crate::agent::extras_launch::ExtrasTeardownGuard>,
+        adopted_session_row: Option<&crate::session_priority::AdoptedRowLocation>,
     ) -> anyhow::Result<()> {
         if let Some(log_path) = ah_logging::get_current_log_file_path() {
             cmd.env(ah_logging::AH_LOG_FILE_ENV, log_path);
@@ -4081,6 +4395,27 @@ impl AgentStartArgs {
         ) {
             cmd.stdin(Stdio::inherit());
         }
+        // A launch with an adopted row waits through `LaunchWait`, prepared
+        // before the spawn: no stop signal may be lost (or end this process)
+        // while the agent starts, and it forwards the launch's stop signals to
+        // the agent itself and makes the agent die with it. Any other launch
+        // runs the command as its stand-in (below).
+        let waited = if adopted_session_row.is_some() {
+            let mut wait = LaunchWait::prepare(adopted_session_row)
+                .await
+                .with_context(|| format!("Failed to prepare to wait for {context}"))?;
+            let mut child = wait
+                .spawn(&mut cmd)
+                .await
+                .with_context(|| format!("Failed to execute {context}"))?;
+            Some(
+                wait.wait(&mut child)
+                    .await
+                    .with_context(|| format!("Failed to wait for {context}"))?,
+            )
+        } else {
+            None
+        };
         // This process is the launcher its callers know: a session stop, a
         // closed terminal or a killed launcher addresses its PID. On Linux the
         // command runs as its stand-in, so those signals reach the command
@@ -4089,23 +4424,29 @@ impl AgentStartArgs {
         // command's, as it would have been had the agent replaced this
         // process. See `ah_proc_contain::forward_signals`.
         #[cfg(target_os = "linux")]
-        let code = {
-            let mut std_cmd = cmd.into_std();
-            let status = tokio::task::spawn_blocking(move || {
-                ah_proc_contain::forward_signals::run_as_stand_in(&mut std_cmd)
-            })
-            .await
-            .context("the launch thread panicked")?
-            .with_context(|| format!("Failed to execute {context}"))?;
-            ah_proc_contain::forward_signals::stand_in_exit_code(status)
+        let code = match &waited {
+            Some(waited) => waited.exit_code(),
+            None => {
+                let mut std_cmd = cmd.into_std();
+                let status = tokio::task::spawn_blocking(move || {
+                    ah_proc_contain::forward_signals::run_as_stand_in(&mut std_cmd)
+                })
+                .await
+                .context("the launch thread panicked")?
+                .with_context(|| format!("Failed to execute {context}"))?;
+                ah_proc_contain::forward_signals::stand_in_exit_code(status)
+            }
         };
         #[cfg(not(target_os = "linux"))]
-        let code = cmd
-            .status()
-            .await
-            .with_context(|| format!("Failed to execute {context}"))?
-            .code()
-            .unwrap_or(1);
+        let code = match &waited {
+            Some(waited) => waited.exit_code(),
+            None => cmd
+                .status()
+                .await
+                .with_context(|| format!("Failed to execute {context}"))?
+                .code()
+                .unwrap_or(1),
+        };
         if let Some((agent, home_dir)) = agent_home_cleanup {
             Self::prune_agent_home_session_artifacts(agent, &home_dir).await;
         }
@@ -4118,6 +4459,12 @@ impl AgentStartArgs {
         // spawn-wait-exit launch leaves no materialized Extra artifacts behind.
         if let Some(guard) = extras_teardown_guard.as_mut() {
             guard.teardown_now();
+        }
+        if let Some(waited) = waited {
+            // The row this launch registered is settled here because nothing
+            // after `process::exit` runs (see `Self::adopted_session_row`).
+            waited.settle(adopted_session_row).await;
+            waited.exit()
         }
         std::process::exit(code);
     }
@@ -4366,12 +4713,14 @@ impl AgentStartArgs {
         // A host-home launch with a projected account must outlive its agent:
         // the agent's token refreshes are re-imported and the projection
         // home released once it exits (`host_home_projection`), so it never
-        // takes the `exec` path below.
+        // takes the `exec` path below. Nor does a launch that registered its
+        // own session row: it must outlive the agent to settle it.
         let holds_host_home_projection =
             !host_home_projection::homes_held_by_this_process().is_empty();
         if !self.request_capture_should_wrap_agent(agent_software)
             && self.remote_llm_proxy.is_none()
             && !holds_host_home_projection
+            && self.adopted_session_row.is_none()
         {
             // Raw `exec` replaces the process image, so the materialized Extra
             // artifacts must remain on disk for the agent to read them for the
@@ -4402,6 +4751,7 @@ impl AgentStartArgs {
             },
             agent_home_cleanup,
             extras_teardown_guard,
+            self.adopted_session_row.as_ref(),
         )
         .await
     }
@@ -4586,7 +4936,8 @@ impl AgentStartArgs {
     ///    launch re-runs itself inside the clone's path-preserving view —
     ///    `specs/FS-Snapshots/FS-Snapshots-Overview.md`: "Cow‑overlay:
     ///    mount/bind so the agent sees the workspace at the original repo path"
-    ///    — then removes the clone and exits with the re-run's status. Other
+    ///    — then settles a session row it registered from how the re-run
+    ///    ended, removes the clone and exits with the re-run's status. Other
     ///    providers' workspaces are returned and used where they are, as before.
     ///
     /// The second value is a workspace an *outer* launch prepared and re-ran
@@ -4684,17 +5035,30 @@ impl AgentStartArgs {
         hand_prepared_workspace_to_rerun(&workspace);
         // Held until this process exits: a second termination signal while the
         // leftovers are stopped or the clone is removed must not kill it
-        // halfway (which would leave the clone held, or half removed).
+        // halfway (which would leave the clone held, or half removed). The
+        // hold, not the stop-signal handling installed for a session row this
+        // launch registers, acts on them — so that handling is taken over
+        // first, whether or not the row was registered.
+        let _launch_stop_signals = self.take_launch_stop_signals().await;
         let hold = crate::branch_context::hold_termination_signals();
         let rerun = self
             .rerun_in_bound_view(&branch_id, exec_path, source_path, delegated_scope, &hold)
             .await;
+        // The re-run finds the row this launch registered already written and
+        // adopts nothing, and this process ends below without returning to the
+        // dispatch that would settle it: settled here, as soon as the run is
+        // over. A re-run that never produced a status is an error the dispatch
+        // settles `failed`.
+        if let Ok(outcome) = &rerun {
+            outcome.settle(self.adopted_session_row.as_ref()).await;
+        }
         // This process prepared the clone, so it removes it, however the re-run
         // ended — a launch that could not start must not leave a dataset behind.
         // The re-run has returned only once nothing is left running in the
         // view, so the clone is no longer held by it.
         let cleanup = cleanup_prepared_workspace_after_session(&workspace).await;
-        let ended = launch_status_after_workspace_cleanup(rerun, cleanup)?;
+        let ended =
+            launch_status_after_workspace_cleanup(rerun.map(|outcome| outcome.status), cleanup)?;
         if let Some(cleanup_error) = &ended.unremoved_workspace {
             // The clone's ZFS intent was moved to `terminating` before the
             // delete was attempted, which is the resource reaper's authority
@@ -4715,11 +5079,13 @@ impl AgentStartArgs {
                 );
             }
         }
-        crate::branch_context::exit_like(ended.status)
+        crate::agent::launch_wait::exit_like(ended.status)
     }
 
     /// Make sure this process runs inside `view`, re-running the launch inside
-    /// it when it does not.
+    /// it when it does not — and then ending as the re-run did, with the
+    /// session row this launch registered settled from how it ended
+    /// ([`crate::agent::launch_wait::RerunOutcome`]).
     ///
     /// Whether this process is inside is decided by
     /// `crate::branch_context::claim_presence` — the repository path and the
@@ -4754,11 +5120,14 @@ impl AgentStartArgs {
                 else {
                     unreachable!("a branch at its provider path is never reported outside");
                 };
+                let _launch_stop_signals = self.take_launch_stop_signals().await;
                 let hold = crate::branch_context::hold_termination_signals();
-                let status = self
+                let outcome = self
                     .rerun_in_bound_view(branch_id, exec_path, source_path, delegated_scope, &hold)
                     .await?;
-                crate::branch_context::exit_like(status)
+                // The re-run finds the row already written and adopts nothing.
+                outcome.settle(self.adopted_session_row.as_ref()).await;
+                crate::agent::launch_wait::exit_like(outcome.status)
             }
             ViewPresence::Unverifiable(reason) => anyhow::bail!(
                 "refusing to launch in branch {branch_id}: cannot confirm that {} is the \
@@ -4772,7 +5141,7 @@ impl AgentStartArgs {
     }
 
     /// Re-run this launch inside the branch's path-preserving view and
-    /// return the re-run's status
+    /// return how the re-run ended
     /// (`crate::branch_context::reexec_in_bound_view`).
     ///
     /// Three things are settled for the re-run first:
@@ -4794,7 +5163,7 @@ impl AgentStartArgs {
         source_path: &Path,
         delegated_scope: Option<&Path>,
         hold: &crate::branch_context::TerminationHold,
-    ) -> anyhow::Result<std::process::ExitStatus> {
+    ) -> anyhow::Result<crate::agent::launch_wait::RerunOutcome> {
         #[cfg(target_os = "linux")]
         if let Some(root) = delegated_scope {
             crate::sandbox::hand_delegated_scope_to_rerun(root)?;
@@ -4811,6 +5180,51 @@ impl AgentStartArgs {
 
     fn skips_host_workspace_prep_for_remote_sandbox(&self) -> bool {
         self.sandbox && matches!(self.sandbox_type.as_str(), "vm" | "devcontainer")
+    }
+
+    /// Take over the stop-signal handling this launch installed before it
+    /// registered its own session row ([`Self::launch_stop_signals`]), whether
+    /// or not the registration succeeded, before this process re-runs itself:
+    /// the re-run's handling (a branch view's termination hold, the sandbox
+    /// relaunch's scope stop) acts on stop signals from then on. Held, the
+    /// handling only keeps this process from dying by them. `None` when there
+    /// is none, or it was taken already.
+    pub(crate) async fn take_launch_stop_signals(
+        &self,
+    ) -> Option<crate::agent::launch_wait::TakenStopSignals> {
+        match self.launch_stop_signals.as_ref() {
+            Some(stop_signals) => stop_signals.take().await,
+            None => None,
+        }
+    }
+
+    /// The delegated cgroup root a local sandbox runs under
+    /// (`crate::sandbox::acquire_delegated_scope`). Outside a delegated scope
+    /// this process relaunches itself into one and ends as the relaunch did
+    /// — so a launch that registered its own session row settles it here
+    /// first: the relaunched process finds the row already written and does
+    /// not adopt it, and nothing after this process's exit would settle it
+    /// (it used to be left `running`). The launch's stop signals, handled
+    /// since before the row was written, are taken over for the relaunch
+    /// (row or no row: [`Self::take_launch_stop_signals`]): one stops the
+    /// whole scope and settles the row `stopped`.
+    #[cfg(target_os = "linux")]
+    async fn acquire_delegated_cgroup_root(&self) -> anyhow::Result<PathBuf> {
+        let mut taken = if crate::sandbox::relaunches_into_delegated_scope() {
+            self.take_launch_stop_signals().await
+        } else {
+            None
+        };
+        match crate::sandbox::acquire_delegated_scope(
+            taken.as_mut().map(|taken| &mut taken.signals),
+        )? {
+            crate::sandbox::DelegatedScope::Entered(root) => Ok(root),
+            crate::sandbox::DelegatedScope::Relaunched(end) => {
+                tracing::info!(ended = ?end.ended, "the launch relaunched into a delegated scope ended");
+                end.outcome().settle(self.adopted_session_row.as_ref()).await;
+                end.exit()
+            }
+        }
     }
 
     /// The execution target this invocation dispatches to.
@@ -6289,6 +6703,67 @@ impl AgentStartArgs {
             .or_else(|| self.server.clone().filter(|server| !server.trim().is_empty()))
     }
 
+    /// `--priority` for the **`ah agent start` command** run locally: resolve
+    /// and validate the level (`--priority` > `AH_PRIORITY` >
+    /// `[inbox] default-priority`), store it where this launch's session record
+    /// is, and say so when nothing can store it.
+    ///
+    /// Called by the command's dispatch, not by [`Self::run`], because `run` is
+    /// also how the launchers (`ah <agent>`, `ah session new`) run their agent
+    /// in-process, and they resolve the level — and register the session row
+    /// that stores it — themselves (`crate::agent_launchers`).
+    ///
+    /// * A Direct API launch resolves and sends the level on its request
+    ///   ([`Self::build_direct_remote_task_request`]); nothing to do here.
+    /// * Otherwise the launch acts on the same answer the launchers' unrecorded
+    ///   launches do (`crate::session_priority::settle_unrecorded_launch_priority`):
+    ///   with a task-manager socket the record belongs to the socket's owner (a
+    ///   local task manager, the daemon's executor), except that under a bare
+    ///   `ah agent record` reporting to the local daemon, with no row yet, this
+    ///   launch registers the row with its level; without a socket nothing can
+    ///   list the session and a level some layer set is reported as not stored.
+    ///
+    /// Returns the row this launch registered, for the dispatch to settle when
+    /// the launch returns, with the stop-signal handling installed for it
+    /// ([`crate::session_priority::LaunchAdoption::hand_to`]). An invalid
+    /// level in any layer is an error either way, before any side effect.
+    pub async fn settle_local_session_priority(
+        &self,
+    ) -> anyhow::Result<crate::session_priority::LaunchAdoption> {
+        if self.direct_remote_base_url().is_some() {
+            return Ok(crate::session_priority::LaunchAdoption::default());
+        }
+        let resolved = crate::session_priority::resolve_session_priority_with_source_from_config(
+            self.priority,
+            &crate::config::load_config(
+                self.cwd.as_ref().and_then(|cwd| cwd.to_str()),
+                None,
+                None,
+            )?,
+        )?;
+        let launch = || crate::detach::LaunchSession {
+            unit: "agent start",
+            summary: crate::agent_launchers::detach_summary(
+                self.prompt.as_deref(),
+                None,
+                self.agent.cli_arg(),
+            ),
+            repo_root: self.cwd.clone().or_else(|| std::env::current_dir().ok()),
+            agent: Some(self.agent),
+            branch: self.branch.clone(),
+            priority: resolved.level,
+        };
+        Ok(crate::session_priority::settle_unrecorded_launch_priority(
+            &resolved,
+            self.task_manager_socket.as_deref(),
+            launch,
+            "`ah agent start` without a task manager creates no session record that a session \
+             list, the inbox or `ah session priority` can see; launch with `ah session new`, \
+             `ah <agent>` or `ah task` to give the session a priority",
+        )
+        .await)
+    }
+
     // ---------------------------------------------------------------------
     // `--role <name>` (M8)
     // ---------------------------------------------------------------------
@@ -6483,6 +6958,17 @@ impl AgentStartArgs {
             }
         });
 
+        // `--priority` > `AH_PRIORITY` > `[inbox] default-priority` > normal,
+        // resolved against the same configuration layers as every other launch.
+        let priority = crate::session_priority::resolve_session_priority_from_config(
+            self.priority,
+            &crate::config::load_config(
+                self.cwd.as_ref().and_then(|cwd| cwd.to_str()),
+                None,
+                None,
+            )?,
+        )?;
+
         Ok(CreateTaskRequest {
             execution_profile: None,
             budget: None,
@@ -6549,6 +7035,7 @@ impl AgentStartArgs {
                 ah_rest_api_contract::builtin_channel::CLI,
             )),
             sub_session_launch: None,
+            priority: Some(priority),
         })
     }
 
@@ -7035,7 +7522,7 @@ impl AgentStartArgs {
 
         #[cfg(target_os = "linux")]
         let delegated_cgroup_root = if self.sandbox && self.sandbox_type == "local" {
-            Some(crate::sandbox::acquire_delegated_cgroup_root()?)
+            Some(self.acquire_delegated_cgroup_root().await?)
         } else {
             None
         };
@@ -8631,6 +9118,38 @@ impl AgentStartArgs {
                 // SDS7: a directory data source granted read-write is a writable
                 // area; the read-only ones and the hidden ones are passed below.
                 extended_mount_rw.extend(self.directory_exposure.read_write.iter().cloned());
+
+                // M-S4 (a)+(b): the safety preflight measures this sandbox
+                // from inside it, before the agent starts, and its probe
+                // writes a transient report that the host then reads. That
+                // report needs a directory writable INSIDE the sandbox, so it
+                // is bound here, before the mount plan is fixed.
+                //
+                // It is NOT the session's state directory and must not be:
+                // the state directory holds the verdicts the gate reads, and
+                // `specs/Agent-Safety-Prompts.md` § "Who may write the
+                // evidence" rests on the agent not being able to write those.
+                // This directory holds only the probe's own transient report,
+                // which the host consumes before the agent exists.
+                //
+                // Both are `None` on every launch that has not asked for
+                // this, and then no preflight runs and no record is written —
+                // which is exactly today's behaviour, and the gate parks.
+                let safety_preflight = self
+                    .session_state_dir
+                    .clone()
+                    .filter(|_| self.sandbox_mode == crate::sandbox::SandboxModeArg::Static)
+                    .and_then(|state_dir| {
+                        let scratch = ah_managed_state_root()
+                            .ok()?
+                            .join("safety-preflight")
+                            .join(self.session_id.as_deref().unwrap_or("session"));
+                        Some((state_dir, scratch))
+                    });
+                if let Some((_, scratch)) = &safety_preflight {
+                    extended_mount_rw.push(scratch.clone());
+                }
+
                 let mut sandbox = crate::sandbox::create_sandbox_from_args_with_cgroup_root(
                     extras_effective_allow_network,
                     self.allow_containers.unwrap_or(true),
@@ -8644,6 +9163,7 @@ impl AgentStartArgs {
                     &self.directory_exposure.hidden,
                     &self.directory_exposure.read_only,
                     delegated_cgroup_root,
+                    self.sandbox_mode.into(),
                     agent_harbor_daemon_dir.as_deref(),
                 )?;
 
@@ -8900,6 +9420,31 @@ impl AgentStartArgs {
                     dns_min_ttl_secs: None,
                     resolver_control_fd,
                 };
+
+                // M-S4 (a)+(b): measure this sandbox from inside it, with the
+                // agent's own final environment, before the agent runs in it.
+                if let Some((state_dir, scratch)) = &safety_preflight {
+                    let host_home =
+                        ah_core::resolve_real_user_home().unwrap_or_else(|| PathBuf::from("/"));
+                    let shell = PathBuf::from(
+                        process_config
+                            .env
+                            .iter()
+                            .find(|(key, _)| key == "SHELL")
+                            .map(|(_, value)| value.clone())
+                            .filter(|shell| Path::new(shell).is_absolute())
+                            .unwrap_or_else(|| "/bin/sh".to_string()),
+                    );
+                    sandbox = record_safety_preflight(
+                        sandbox,
+                        &process_config,
+                        state_dir,
+                        scratch,
+                        &host_home,
+                        &shell,
+                    )
+                    .await;
+                }
 
                 sandbox = sandbox
                     .with_process_config(process_config)
@@ -9236,9 +9781,10 @@ impl AgentStartArgs {
                         config,
                     )
                     .await?;
-                let mut child = command.spawn()?;
+                let mut wait = LaunchWait::prepare(self.adopted_session_row.as_ref()).await?;
+                let mut child = wait.spawn(&mut command).await?;
                 launch_preparation.handoff();
-                let status = child.wait().await?;
+                let waited = wait.wait(&mut child).await?;
                 // desktop_lifecycle drops here, killing sway
                 drop(_desktop_lifecycle);
                 // Clean up workspace if needed
@@ -9261,14 +9807,20 @@ impl AgentStartArgs {
                 if let Some(guard) = extras_teardown_guard.as_mut() {
                     guard.teardown_now();
                 }
-                let exit_code = match workspace_cleanup {
-                    Ok(()) => status.code().unwrap_or(1),
+                let cleaned = match workspace_cleanup {
+                    Ok(()) => true,
                     Err(error) => {
                         tracing::error!(%error, "workspace cleanup remains retryable");
-                        1
+                        false
                     }
                 };
-                std::process::exit(exit_code);
+                // Nothing after `process::exit` settles the row this launch
+                // registered (see `Self::adopted_session_row`).
+                waited.settle(self.adopted_session_row.as_ref()).await;
+                if !cleaned {
+                    std::process::exit(1);
+                }
+                waited.exit()
             }
 
             // When running inside a recorder (socket inherited via env var),
@@ -16639,6 +17191,9 @@ fn task_event_to_session_event(
         )),
         CoreSessionEvent::SessionAccount { event, ts } => Some(
             ApiSessionEvent::from_account_event(event, ts.timestamp_millis() as u64),
+        ),
+        CoreSessionEvent::PriorityChanged { from, to, by, ts } => Some(
+            ApiSessionEvent::priority_changed(*from, *to, by, ts.timestamp_millis() as u64),
         ),
     }
 }

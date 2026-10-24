@@ -151,6 +151,13 @@ pub const ACP_AGENT_FORBIDDEN_ENV_KEYS: &[&str] = &[
     crate::task_manager_wire::TASK_MANAGER_DIRECT_SOCKET_DAEMON_PID_FILE_ENV,
     "AH_TASK_MANAGER_PIPE",
     "AH_TASK_MANAGER_SOCKET",
+    // The command supervisor a launch runs under (macOS), named for that one
+    // hop (`ah_proc_contain::walk::tree_signal_sender`): a vendor agent, its
+    // tools or a launch it makes that inherited it would read every
+    // `kill(2)` from that pid as a tree-wide stop and not pass it on.
+    // `ah_proc_contain::walk::TREE_SIGNAL_SENDER_ENV`, spelled out because
+    // that module is Unix-only; a test pins the two.
+    "AH_TREE_SIGNAL_SENDER",
 ];
 
 /// Spell `project_path` exactly the way Gemini CLI keys its project registry
@@ -637,6 +644,28 @@ pub fn opencode_data_dir_candidates_for_current_env(home: &Path) -> Vec<PathBuf>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The command supervisor's pid, named to the launch it starts on macOS
+    /// (`ah_proc_contain::walk::TREE_SIGNAL_SENDER_ENV`), is control-plane
+    /// state of that one hop: an ACP vendor agent that inherited it would
+    /// make every `ah` launch it runs read a `kill(2)` from that pid as a
+    /// tree-wide stop and not pass it on. Both the ACP client's override
+    /// filter and the vendor spawn strip the keys listed here
+    /// (`ah_agents::agent_init`'s vendor-environment regression iterates
+    /// them), so the key must be listed, spelled as the supervisor exports it.
+    ///
+    /// @tag inbox-prioritization
+    /// @tag unit
+    /// @spec specs/CLI/server.md#signals-and-exit-status
+    #[cfg(unix)]
+    #[test]
+    fn the_tree_signal_sender_never_reaches_an_acp_agent() {
+        assert!(
+            ACP_AGENT_FORBIDDEN_ENV_KEYS.contains(&ah_proc_contain::walk::TREE_SIGNAL_SENDER_ENV),
+            "{} must be stripped from ACP agents",
+            ah_proc_contain::walk::TREE_SIGNAL_SENDER_ENV
+        );
+    }
 
     /// Normalize to `/` so one expectation can describe both separators.
     fn norm(path: &Path) -> String {

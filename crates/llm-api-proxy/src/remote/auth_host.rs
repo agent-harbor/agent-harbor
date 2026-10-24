@@ -343,7 +343,7 @@ impl AuthHostHooks {
         let host = crate::mitm::normalize_host(origin_host);
         let refreshes_here = credential
             .placeholder()
-            .is_some_and(|placeholder| placeholder.auth_host() == host);
+            .is_some_and(|placeholder| placeholder.auth_host() == Some(host.as_str()));
         if !refreshes_here {
             tracing::info!(
                 device_id = %self.device_id,

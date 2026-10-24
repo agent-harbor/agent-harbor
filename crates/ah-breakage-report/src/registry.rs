@@ -146,8 +146,48 @@ pub const ACCOUNT_LIMITS: SubsystemSpec = SubsystemSpec {
             collection_paths: USAGE_BODY_PATHS,
             variants: &["v1"],
         },
+        // The agents' own usage screens, read by the agent-screen collector
+        // (milestone AL19; `ah_account_limits::screens`, whose
+        // `surface_variant_ids` lists the same ids per surface). Each
+        // surface's variants span its routes: the structured answer and the
+        // TUI screen, sign-in screens included.
+        SurfaceSpec {
+            id: "anthropic.claude_code_usage",
+            provider: "anthropic",
+            collection_paths: AGENT_SCREEN_PATHS,
+            variants: &[
+                "p_usage_v1",
+                "p_no_usage_v1",
+                "p_cost_only_v1",
+                "p_signed_out_v1",
+                "tui_usage_wide_v1",
+                "tui_login_v1",
+            ],
+        },
+        SurfaceSpec {
+            id: "openai_chatgpt.codex_status",
+            provider: "openai-chatgpt",
+            collection_paths: AGENT_SCREEN_PATHS,
+            variants: &[
+                "app_server_v2",
+                "app_server_no_login",
+                "app_server_api_key",
+                "tui_status_v1",
+                "tui_sign_in_v1",
+            ],
+        },
+        SurfaceSpec {
+            id: "google_code_assist.gemini_cli_stats",
+            provider: "google-code-assist",
+            collection_paths: AGENT_SCREEN_PATHS,
+            variants: &["tui_model_usage_v1", "tui_model_no_usage_v1", "tui_auth_v1"],
+        },
     ],
 };
+
+/// The agent-screen surfaces' collection path: the observations they yield
+/// carry `source = agent_output` (milestone AL19).
+const AGENT_SCREEN_PATHS: &[&str] = &["agent_output"];
 
 /// A test-only second subsystem, which proves that the contract is not
 /// specific to account limits (BI-AREQ6). Every id is invented.

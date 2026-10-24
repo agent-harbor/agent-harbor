@@ -893,6 +893,16 @@
       locked pull-only, tombstone, idempotence), of --vault-fingerprint failing closed,
       of removal edges (never-sealed, locked vault), of the enrollment relay
       (vault_enrollments_relay.rs) and of the label being stripped by the hub.
+    - Review (2026-10-23): the Windows piped recorder backend spawned the agent through
+      std::process::Command and so inherited AH_VAULT_PASSPHRASE; it now withholds the vault
+      unlock variables like the PTY backend (ah-recorder pty::withhold_vault_secret_env, test
+      a_std_command_spawn_withholds_the_vault_unlock_secret). The limits are accepted and
+      specified normatively: setup-token-only projection (Self-Hosted-Fleet.md 3.6.5),
+      tombstone retention without GC and clock-based ordering (Credential-Minting-and-Sync.md
+      "Retention", "Clocks"), and replay within the lifetime (3.6.5 now says the envelope is
+      bound to the device and launch context but not the session id, why, and that the
+      lifetime is judged by the executor's clock; it also states that withholding the
+      passphrase relies on the agent running under another OS account).
 
 *** NEEDS-LIVE (FLEET-M7)
     The manager runs on a real fleet: (1) =ah credentials device enroll= on a second machine,
@@ -959,8 +969,8 @@
       under <local data>/agent-harbor/notices.
     - The Settings dialog saves as a patch of the keys it owns (set or, for a cleared MCP path or
       an empty default-agent list, removed); the User scope commits through commit_patch_cas.
-    - ah config set at user scope commits through write_config_key_cas; the other writers still
-      use the non-CAS atomic writer (tracked under M9).
+    - ah config set at user scope commits through write_config_key_cas; since the M9 review every
+      other writer does too (see M9).
 
 *** Key Source Files
     - crates/config-core/src/paths.rs - resolve_user_config_path_with_reason, UserConfigLocationReason, stranded_platform_user_config
@@ -991,6 +1001,7 @@
 
 *** Deliverables
     - [X] The config writer commits through renameat2(RENAME_EXCHANGE) with swap-back and patch re-application on conflict, a check-then-rename fallback and an advisory sidecar lock, as specified in Configuration.md (Writing configuration files).
+    - [X] Every configuration writer, at every scope, commits a comment- and format-preserving patch through that commit (Configuration.md, "Compare-and-swap: never overwrite a concurrent change").
 
 *** Verification
     - test_name: test_config_cas_detects_concurrent_writer
@@ -1002,8 +1013,40 @@
       description: On a filesystem without RENAME_EXCHANGE the check-then-rename path is used and recorded
       status: passing
 
-*** Outstanding Tasks
-    - [ ] Route the remaining writers through the compare-and-swap commit, as Configuration.md (Writing configuration files) requires of every writer: only ah config set at user scope and the TUI Settings dialog's User scope use it; ah servers add/remove, onboarding (persist_selections and the ah onboard keys), ah server remote-tasks, the always-on toggle, ah extras, ah config --delete and the non-user scopes still use the non-CAS atomic writer. The patch is a toml::Value round-trip, so comments and formatting are not preserved yet either.
+*** Implementation Details
+    - Review (2026-10-23) closed the Outstanding Task "route the remaining writers through the
+      compare-and-swap commit; patches must preserve comments". Patches now edit the file's
+      toml_edit document (config_core::writer::parse_config_document, set_dotted_item /
+      set_item_at, remove_dotted_item, edit_config_cas, remove_config_key_cas); a key that is
+      replaced keeps its comment lines and trailing comment; a patch that changes nothing
+      publishes nothing (CommitMethod::Unchanged); a parse error names the file and byte offset,
+      never the source text. write_config_key is write_config_key_cas with default options.
+    - Writer inventory, every one CAS + format-preserving, at every scope it writes:
+      ah config set (user, repo, repo-user, cli-config) and ah config --delete
+      (config_commands.rs); ah servers add/remove (server_catalog.rs, edit_config_cas with the
+      0600/private options); ah server remote-tasks (daemon/modes.rs) and the always-on voice
+      toggle (ah-background always_on.rs) through write_config_key; onboarding daemon.autostart,
+      general.sign-in-skipped and remote-server (onboard/mod.rs; the "already set?" check is part
+      of the patch) and persist_selections (ah-core onboard/config.rs; the header only on a new
+      file); ah extensions enable/disable --clear (extras/enablement.rs, clear_enabled_key); the
+      Extras store default list (ah-extensions manage.rs write_extras_default); the TUI Settings
+      dialog at User, Project and RepoUser scope (settings_dialog.rs); ah workspace
+      import-legacy-config (workspace_cmd.rs apply_legacy_import). Not configuration layers, left
+      as they are: the .ah-workspace marker (written whole by workspace create/enroll), the
+      enrollment daemon's state file, enrollments.toml and the credential registry.
+    - config_core::writer::test_hooks::with_external_edit_before_publish plays an outside writer in
+      the race window; each writer's test uses it to show the edit is kept and the patch
+      re-applied, with a comment and an unrelated key surviving: writer.rs
+      test_config_patch_write_preserves_comments_and_unrelated_keys,
+      test_config_cas_hook_external_edit_is_kept_with_comments; config_commands.rs
+      test_config_set_and_delete_keep_comments_and_a_concurrent_edit; server_catalog.rs
+      test_servers_add_remove_keep_a_concurrent_edit_and_comments; onboard/mod.rs
+      test_onboard_writes_keep_comments_and_a_concurrent_remote_server; ah-core onboard/config.rs
+      test_persist_keeps_comments_and_a_concurrent_edit; extras/enablement.rs
+      test_extensions_clear_keeps_comments_and_a_concurrent_edit; ah-extensions manage.rs
+      test_extras_default_write_keeps_comments_and_a_concurrent_edit; settings_dialog_tests.rs
+      test_settings_dialog_save_keeps_comments_and_a_concurrent_edit; workspace_cmd.rs
+      test_legacy_import_keeps_comments_and_a_concurrent_edit.
 
 ** M10: macOS: compare-and-swap commit and system configuration path
    :PROPERTIES:

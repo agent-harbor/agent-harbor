@@ -8,9 +8,8 @@
 //! existing configuration keys via read-modify-write.
 
 use super::types::UserSelections;
-use std::fmt::Write as FmtWrite;
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use tracing::{debug, info};
 
 /// Read existing selections from the user config if available.
@@ -64,14 +63,21 @@ pub fn read_existing_selections() -> (Option<String>, Vec<String>) {
     (multiplexer, agents)
 }
 
+/// The header a new user config file starts with.
+const NEW_FILE_HEADER: &str =
+    "# Agent Harbor Configuration\n# Updated by `ah onboard` — feel free to edit manually\n\n";
+
 /// Persist onboarding selections to the user-scoped config file.
 ///
-/// Uses read-modify-write strategy:
-/// 1. Read and parse existing TOML (if any)
-/// 2. Update only `[general].multiplexer` and `[general].agents` keys
-/// 3. Write back atomically via temp-file + rename
-///
-/// This ensures other configuration is not clobbered.
+/// A **patch** of `[general].multiplexer` and `[general].agents`, committed
+/// through the shared compare-and-swap writer (`specs/Configuration.md`,
+/// "Writing configuration files"):
+/// 1. the existing file is read as a format-preserving document, so every other
+///    key, comment and blank line survives;
+/// 2. only the two onboarding keys are set (a new file also gets a header
+///    comment);
+/// 3. the result is swapped into place atomically, and re-applied on top of a
+///    change another writer made in the meantime instead of overwriting it.
 pub fn persist_selections(selections: &UserSelections) -> Result<(), OnboardConfigError> {
     let config_path = user_config_path();
 
@@ -90,76 +96,47 @@ pub fn persist_selections(selections: &UserSelections) -> Result<(), OnboardConf
         })?;
     }
 
-    // Read existing content (or start from empty)
-    let mut table: toml::Table = if config_path.exists() {
-        let content =
-            std::fs::read_to_string(&config_path).map_err(|e| OnboardConfigError::Io {
-                path: config_path.clone(),
-                source: e,
-            })?;
-        content.parse().map_err(|e| OnboardConfigError::TomlParse {
-            path: config_path.clone(),
-            source: Box::new(e),
-        })?
-    } else {
-        toml::Table::new()
+    let agents = toml::Value::Array(
+        selections.agents.iter().map(|a| toml::Value::String(a.clone())).collect(),
+    );
+    let multiplexer = toml::Value::String(selections.multiplexer.clone());
+    // Set by the patch when `[general]` is not a table, to report it as such.
+    let general_not_a_table = std::cell::Cell::new(false);
+    let patch = |base: &str| -> anyhow::Result<String> {
+        let mut document = config_core::writer::parse_config_document(base, &config_path)?;
+        if document.get("general").is_some_and(|general| general.as_table_like().is_none()) {
+            general_not_a_table.set(true);
+            anyhow::bail!("[general] key exists but is not a table");
+        }
+        config_core::writer::set_dotted_item(&mut document, "general.multiplexer", &multiplexer)?;
+        config_core::writer::set_dotted_item(&mut document, "general.agents", &agents)?;
+        let rendered = document.to_string();
+        Ok(if base.trim().is_empty() {
+            format!("{NEW_FILE_HEADER}{rendered}")
+        } else {
+            rendered
+        })
     };
-
-    // Ensure [general] section exists
-    let general = table
-        .entry("general")
-        .or_insert_with(|| toml::Value::Table(toml::Table::new()))
-        .as_table_mut()
-        .ok_or_else(|| OnboardConfigError::InvalidStructure {
-            detail: "[general] key exists but is not a table".to_string(),
-        })?;
-
-    // Update onboard-managed keys
-    general.insert(
-        "multiplexer".to_string(),
-        toml::Value::String(selections.multiplexer.clone()),
-    );
-    general.insert(
-        "agents".to_string(),
-        toml::Value::Array(
-            selections.agents.iter().map(|a| toml::Value::String(a.clone())).collect(),
-        ),
-    );
-
-    // Serialize back to TOML with header
-    let serialized =
-        toml::to_string_pretty(&table).map_err(|e| OnboardConfigError::TomlSerialize {
-            source: Box::new(e),
-        })?;
-
-    let mut output = String::new();
-    writeln!(&mut output, "# Agent Harbor Configuration").unwrap();
-    writeln!(
-        &mut output,
-        "# Updated by `ah onboard` — feel free to edit manually\n"
+    config_core::writer::commit_patch_cas(
+        &config_path,
+        &patch,
+        &config_core::writer::CasOptions::default(),
     )
-    .unwrap();
-    output.push_str(&serialized);
-
-    // Atomic write: temp file then rename
-    atomic_write(&config_path, &output).map_err(|e| OnboardConfigError::Io {
-        path: config_path.clone(),
-        source: e,
+    .map_err(|err| {
+        if general_not_a_table.get() {
+            OnboardConfigError::InvalidStructure {
+                detail: "[general] key exists but is not a table".to_string(),
+            }
+        } else {
+            OnboardConfigError::Io {
+                path: config_path.clone(),
+                source: io::Error::other(format!("{err:#}")),
+            }
+        }
     })?;
 
     info!("Onboard selections persisted successfully");
     Ok(())
-}
-
-/// Write content to path atomically using temp file + rename.
-///
-/// Delegates to the shared config writer so a dotfiles-managed symlink at
-/// `path` is written through (its target is updated, the link survives) and a
-/// link into a read-only location fails with an actionable error instead of
-/// being replaced by a regular file.
-fn atomic_write(path: &Path, content: &str) -> io::Result<()> {
-    config_core::writer::write_text_atomically(path, content)
-        .map_err(|err| io::Error::other(format!("{err:#}")))
 }
 
 /// Return user-scoped configuration file path.
@@ -286,6 +263,52 @@ mod tests {
         assert!(content.contains("multiplexer = \"zellij\""));
         assert!(content.contains("\"gemini\""));
 
+        std::env::remove_var("AH_HOME");
+    }
+
+    /// Self-Hosted-Fleet M9: persisting the selections is a patch committed
+    /// through the compare-and-swap writer. Comments and unrelated keys survive
+    /// (also inside `[general]`), the header is not added to an existing file,
+    /// and an edit an editor makes inside the race window is kept.
+    #[test]
+    fn test_persist_keeps_comments_and_a_concurrent_edit() {
+        let dir = TempDir::new().unwrap();
+        std::env::set_var("AH_HOME", dir.path());
+        let config_path = user_config_path();
+        std::fs::write(
+            &config_path,
+            "# my settings\nui = \"tui\" # keep\n\n[general]\n# dark is easier\ntheme = \"dark\"\n",
+        )
+        .unwrap();
+
+        let selections = UserSelections {
+            multiplexer: "zellij".to_string(),
+            agents: vec!["gemini".to_string()],
+        };
+        config_core::writer::test_hooks::with_external_edit_before_publish(
+            |target| {
+                let mut text = std::fs::read_to_string(target).unwrap();
+                text.push_str("\n# from an editor\n[editor]\ntheirs = true\n");
+                std::fs::write(target, text).unwrap();
+            },
+            || persist_selections(&selections),
+        )
+        .expect("persist");
+
+        let content = std::fs::read_to_string(&config_path).unwrap();
+        for kept in [
+            "# my settings",
+            "ui = \"tui\" # keep",
+            "# dark is easier",
+            "theme = \"dark\"",
+            "# from an editor",
+            "theirs = true",
+        ] {
+            assert!(content.contains(kept), "lost `{kept}`:\n{content}");
+        }
+        assert!(!content.contains("Updated by `ah onboard`"), "{content}");
+        let parsed: toml::Value = content.parse().unwrap();
+        assert_eq!(parsed["general"]["multiplexer"].as_str(), Some("zellij"));
         std::env::remove_var("AH_HOME");
     }
 

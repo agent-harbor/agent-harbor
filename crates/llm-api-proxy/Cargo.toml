@@ -176,6 +176,9 @@ which = { workspace = true }
 # addressed to the wrapper reach it, and it dies with the wrapper.
 [target.'cfg(target_os = "linux")'.dependencies]
 ah-proc-contain = { workspace = true }
+# Account Limits AL19: collection mode confines the collected agent's TCP
+# egress to the collection listener with a Landlock ruleset.
+sandbox-landlock = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]
 ah-credential-broker = { workspace = true }

@@ -260,21 +260,7 @@ impl EnablementArgs {
             }
             None => {
                 if path.exists() {
-                    let remove = |base: &str| -> Result<String> {
-                        let mut document = if base.trim().is_empty() {
-                            toml::Value::Table(Default::default())
-                        } else {
-                            base.parse::<toml::Value>().with_context(|| {
-                                format!("failed to parse config '{}'", path.display())
-                            })?
-                        };
-                        config_core::writer::remove_toml_dotted(&mut document, &key)?;
-                        prune_empty_extension_table(&mut document, name);
-                        toml::to_string_pretty(&document).with_context(|| {
-                            format!("failed to serialize config '{}'", path.display())
-                        })
-                    };
-                    config_core::writer::commit_patch_cas(&path, &remove, &options)
+                    clear_enabled_key(&path, &key, name, &options)
                         .with_context(|| format!("clear {key} in {}", path.display()))?;
                 }
             }
@@ -292,20 +278,43 @@ impl EnablementArgs {
     }
 }
 
+/// Remove `key` (`extensions.<name>.enabled`) from the file at `path` through
+/// the compare-and-swap writer, as a format-preserving patch: every comment and
+/// other key survive, and so does a concurrent edit of the file.
+fn clear_enabled_key(
+    path: &std::path::Path,
+    key: &str,
+    name: &str,
+    options: &config_core::writer::CasOptions,
+) -> Result<()> {
+    let edit = |document: &mut config_core::writer::toml_edit::Document| -> Result<()> {
+        config_core::writer::remove_dotted_item(document, key)?;
+        prune_empty_extension_table(document, name);
+        Ok(())
+    };
+    config_core::writer::edit_config_cas(path, &edit, options).map(|_| ())
+}
+
 /// Drop `[extensions.<name>]` when clearing its last key left it empty, and
 /// `[extensions]` when that left it empty too, so `--clear` restores the file's
 /// shape rather than leaving empty tables behind.
-fn prune_empty_extension_table(document: &mut toml::Value, name: &str) {
-    let Some(section) = document.get_mut("extensions").and_then(toml::Value::as_table_mut) else {
+fn prune_empty_extension_table(
+    document: &mut config_core::writer::toml_edit::Document,
+    name: &str,
+) {
+    let Some(section) = document.get_mut("extensions").and_then(|item| item.as_table_like_mut())
+    else {
         return;
     };
-    if section.get(name).and_then(toml::Value::as_table).is_some_and(|t| t.is_empty()) {
+    if section
+        .get(name)
+        .and_then(|item| item.as_table_like())
+        .is_some_and(|t| t.is_empty())
+    {
         section.remove(name);
     }
     if section.is_empty() {
-        if let Some(root) = document.as_table_mut() {
-            root.remove("extensions");
-        }
+        document.remove("extensions");
     }
 }
 
@@ -360,4 +369,60 @@ fn simulate_enabled_write(
         }
     }
     (merged, provenance)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Self-Hosted-Fleet M9: `ah extensions disable --clear` commits a
+    /// format-preserving patch through the compare-and-swap writer. Comments and
+    /// unrelated keys survive, the emptied tables are pruned, and an edit made
+    /// in an editor inside the race window is kept.
+    #[test]
+    fn test_extensions_clear_keeps_comments_and_a_concurrent_edit() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("config.toml");
+        std::fs::write(
+            &path,
+            "# mine\nui = \"tui\" # keep\n\n[extensions.alpha]\nenabled = true\n\n\
+             # beta stays\n[extensions.beta]\nenabled = false\n",
+        )
+        .unwrap();
+        config_core::writer::test_hooks::with_external_edit_before_publish(
+            |target| {
+                let mut text = std::fs::read_to_string(target).unwrap();
+                text.push_str("\n# from an editor\n[editor]\ntheirs = true\n");
+                std::fs::write(target, text).unwrap();
+            },
+            || {
+                clear_enabled_key(
+                    &path,
+                    "extensions.alpha.enabled",
+                    "alpha",
+                    &config_core::writer::CasOptions::default(),
+                )
+            },
+        )
+        .expect("clear");
+        let text = std::fs::read_to_string(&path).unwrap();
+        for kept in [
+            "# mine",
+            "ui = \"tui\" # keep",
+            "# beta stays",
+            "# from an editor",
+            "theirs = true",
+        ] {
+            assert!(text.contains(kept), "lost `{kept}`:\n{text}");
+        }
+        assert!(
+            !text.contains("[extensions.alpha]"),
+            "the emptied table is pruned:\n{text}"
+        );
+        let parsed: toml::Value = text.parse().unwrap();
+        assert_eq!(
+            parsed["extensions"]["beta"]["enabled"].as_bool(),
+            Some(false)
+        );
+    }
 }

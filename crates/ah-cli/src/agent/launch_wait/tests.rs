@@ -1,0 +1,1223 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! The lowest layer of the launch's wait: the forwarding rule as a table,
+//! the exit-code and run-end mapping, [`StopSignalListener`] reading real
+//! signals this test process sends itself, and [`wait_for_adopted_agent`]
+//! against a real child process.
+//!
+//! No mocks. The child is a real `/bin/sh` that notes every signal it
+//! receives; what the waiter receives is fed through its channel, in the
+//! form [`StopSignalListener`] produces from a real signal (which
+//! `test_the_listener_reads_each_signal_s_origin` checks, and the
+//! launcher-commands e2e tests exercise against a real `ah agent start`).
+
+use super::*;
+use std::os::unix::process::ExitStatusExt as _;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+const GROUP: libc::pid_t = 999_000;
+const OTHER_GROUP: libc::pid_t = 999_100;
+
+/// Where this test process sits: the position the waiter forwards from.
+fn here() -> LaunchPosition {
+    LaunchPosition::current()
+}
+
+fn sent(signal: libc::c_int) -> ReceivedSignal {
+    from(signal, SignalOrigin::Sent)
+}
+
+fn from(signal: libc::c_int, origin: SignalOrigin) -> ReceivedSignal {
+    ReceivedSignal {
+        signal,
+        origin,
+        sender: 0,
+    }
+}
+
+/// The forwarding rule, case by case: anything sent with `kill(2)` is
+/// forwarded; a tree-wide stop (the supervisor's retirement) is not; a
+/// terminal's signal is not when the agent shares the launch's
+/// foreground group, and is when it left it — and a hangup always is from
+/// a launch that leads its session (the kernel sends it the leader
+/// alone); with no origin (macOS) only `SIGINT` follows the group rule.
+///
+/// @tag inbox-prioritization
+/// @tag unit
+/// @spec specs/CLI/server.md#signals-and-exit-status
+#[test]
+fn test_a_signal_the_agent_received_by_itself_is_not_forwarded() {
+    for signal in [libc::SIGTERM, libc::SIGHUP, libc::SIGINT] {
+        for leads in [false, true] {
+            assert!(
+                !agent_already_received(sent(signal), GROUP, GROUP, leads),
+                "kill(2) of the launch: forwarded"
+            );
+        }
+        // A tree-wide stop: queued with the mark on Linux, a kill(2) by the
+        // supervisor on macOS; either way it reached the agent too.
+        for group in [GROUP, OTHER_GROUP] {
+            assert!(
+                agent_already_received(from(signal, SignalOrigin::TreeWide), group, GROUP, false),
+                "a tree-wide stop reaches the agent wherever its group is"
+            );
+        }
+        #[cfg(target_os = "linux")]
+        {
+            assert!(
+                agent_already_received(from(signal, SignalOrigin::Kernel), GROUP, GROUP, false),
+                "the terminal's: the agent shares the foreground group"
+            );
+            assert!(
+                !agent_already_received(
+                    from(signal, SignalOrigin::Kernel),
+                    OTHER_GROUP,
+                    GROUP,
+                    false
+                ),
+                "the terminal's, to an agent that left the group: forwarded"
+            );
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        assert!(
+            !agent_already_received(from(libc::SIGHUP, SignalOrigin::Kernel), GROUP, GROUP, true),
+            "a hangup reaches only the session leader: forwarded by a leading launch"
+        );
+        assert!(
+            agent_already_received(from(libc::SIGINT, SignalOrigin::Kernel), GROUP, GROUP, true),
+            "a Ctrl-C reaches the whole foreground group, leader or not"
+        );
+    }
+    assert!(agent_already_received(
+        from(libc::SIGINT, SignalOrigin::Unknown),
+        GROUP,
+        GROUP,
+        false
+    ));
+    assert!(!agent_already_received(
+        from(libc::SIGINT, SignalOrigin::Unknown),
+        OTHER_GROUP,
+        GROUP,
+        false
+    ));
+    for signal in [libc::SIGTERM, libc::SIGHUP] {
+        assert!(!agent_already_received(
+            from(signal, SignalOrigin::Unknown),
+            GROUP,
+            GROUP,
+            false
+        ));
+    }
+}
+
+/// A `siginfo_t` as `rt_sigqueueinfo` takes it: header, `si_pid`,
+/// `si_uid`, `si_value` (64-bit layout).
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+#[repr(C)]
+struct Queued {
+    signo: libc::c_int,
+    errno: libc::c_int,
+    code: libc::c_int,
+    pad: libc::c_int,
+    pid: libc::pid_t,
+    uid: libc::uid_t,
+    value: usize,
+    rest: [u8; 96],
+}
+
+/// Send this thread `signal` with the given `si_code` and `si_value`
+/// (`rt_tgsigqueueinfo(2)` lets a thread give a signal it sends itself
+/// any `si_code`, `SI_KERNEL` included).
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+fn queue_to_self(signal: libc::c_int, code: libc::c_int, value: usize) {
+    let mut info = Queued {
+        signo: signal,
+        errno: 0,
+        code,
+        pad: 0,
+        // SAFETY: plain syscalls.
+        pid: unsafe { libc::getpid() },
+        uid: unsafe { libc::getuid() },
+        value,
+        rest: [0; 96],
+    };
+    // SAFETY: a siginfo-sized buffer, sent to the calling thread.
+    let sent = unsafe {
+        libc::syscall(
+            libc::SYS_rt_tgsigqueueinfo,
+            libc::getpid(),
+            libc::gettid(),
+            signal,
+            &mut info as *mut Queued,
+        )
+    };
+    assert_eq!(sent, 0, "{}", std::io::Error::last_os_error());
+}
+
+/// Through the real handler: a `kill(2)` of this process reads as sent
+/// (with its sender), a terminal's signal as the kernel's, a tree-wide
+/// stop as marked and an unmarked queued signal as sent — one record per
+/// delivery, and the process does not die by any of them.
+///
+/// @tag inbox-prioritization
+/// @tag unit
+/// @spec specs/CLI/server.md#signals-and-exit-status
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+#[tokio::test]
+async fn test_the_listener_reads_each_signal_s_origin() {
+    assert_eq!(
+        std::mem::size_of::<Queued>(),
+        std::mem::size_of::<libc::siginfo_t>()
+    );
+    let (listener, mut signals) = StopSignalListener::install().expect("install");
+    // SAFETY: plain syscalls; the actions are installed.
+    let me = unsafe { libc::getpid() };
+    unsafe { libc::kill(me, libc::SIGTERM) };
+    let received = tokio::time::timeout(Duration::from_secs(10), signals.recv())
+        .await
+        .expect("a record in time")
+        .expect("the listener runs");
+    assert_eq!(
+        received,
+        ReceivedSignal {
+            signal: libc::SIGTERM,
+            origin: SignalOrigin::Sent,
+            sender: me
+        }
+    );
+    for (signal, code, value, origin) in [
+        (libc::SIGINT, libc::SI_KERNEL, 0, SignalOrigin::Kernel),
+        (
+            libc::SIGTERM,
+            libc::SI_QUEUE,
+            ah_proc_contain::walk::TREE_SIGNAL,
+            SignalOrigin::TreeWide,
+        ),
+        (libc::SIGHUP, libc::SI_QUEUE, 7, SignalOrigin::Sent),
+    ] {
+        queue_to_self(signal, code, value);
+        let received = tokio::time::timeout(Duration::from_secs(10), signals.recv())
+            .await
+            .expect("a record in time")
+            .expect("the listener runs");
+        assert_eq!(
+            (received.signal, received.origin),
+            (signal, origin),
+            "si_code {code}, si_value {value:#x}"
+        );
+    }
+    drop(listener);
+}
+
+/// The launch's exit code is the agent's own: its code, or `128 +
+/// signal` when it died by one — never the signal the launch received —
+/// and the run ends `stopped` exactly when a stop signal ended it.
+///
+/// @tag inbox-prioritization
+/// @tag unit
+/// @spec specs/CLI/server.md#signals-and-exit-status
+#[test]
+fn test_waited_agent_exit_code_is_the_agents_own() {
+    use crate::session_priority::AdoptedRunEnd;
+    let waited = |raw: i32, stop_signal: Option<libc::c_int>| WaitedAgent {
+        status: ExitStatus::from_raw(raw),
+        stop_signal,
+        settled: false,
+        exec_equivalent: true,
+    };
+    // `from_raw` takes a wait(2) status: `code << 8`, or the signal.
+    let exited_3 = waited(3 << 8, Some(libc::SIGINT));
+    assert_eq!(exited_3.exit_code(), 3, "the agent's code after SIGINT");
+    assert_eq!(exited_3.end(), AdoptedRunEnd::Stopped);
+    let killed_by_term = waited(libc::SIGTERM, Some(libc::SIGTERM));
+    assert_eq!(killed_by_term.exit_code(), 128 + libc::SIGTERM);
+    let killed_by_int = waited(libc::SIGINT, Some(libc::SIGINT));
+    assert_eq!(killed_by_int.exit_code(), 128 + libc::SIGINT);
+    let exited_0_after_term = waited(0, Some(libc::SIGTERM));
+    assert_eq!(exited_0_after_term.exit_code(), 0);
+    assert_eq!(exited_0_after_term.end(), AdoptedRunEnd::Stopped);
+    assert_eq!(waited(0, None).end(), AdoptedRunEnd::Succeeded);
+    assert_eq!(waited(0, None).exit_code(), 0);
+    assert_eq!(waited(7 << 8, None).end(), AdoptedRunEnd::Failed);
+    assert_eq!(waited(7 << 8, None).exit_code(), 7);
+}
+
+/// A real child that notes each signal it receives in `<dir>/signals`
+/// and exits on the first `SIGTERM` / `SIGHUP` / `SIGINT` with
+/// `exit_code` after `linger` seconds (so a second delivery would still be
+/// noted), or after 30 s on its own with 0.
+struct NotingChild {
+    dir: tempfile::TempDir,
+    child: tokio::process::Child,
+}
+
+impl NotingChild {
+    async fn spawn(on_signal: &str, linger: &str) -> Self {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let signals = dir.path().join("signals");
+        let ready = dir.path().join("ready");
+        let note = |name: &str| {
+            format!(
+                "trap 'echo {name} >> \"{signals}\"; got=1' {name}",
+                signals = signals.display()
+            )
+        };
+        let script = [
+            note("TERM"),
+            note("HUP"),
+            note("INT"),
+            "got=0".to_string(),
+            format!("touch \"{}\"", ready.display()),
+            // Short sleeps in the foreground keep the shell responsive: a
+            // trap runs once the current sleep ends.
+            "i=0; while [ $got = 0 ] && [ $i -lt 300 ]; do sleep 0.1; i=$((i+1)); done".to_string(),
+            format!("[ $got = 1 ] && {{ sleep {linger}; {on_signal}; }}"),
+            "exit 0".to_string(),
+        ]
+        .join("\n");
+        let child = tokio::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg(script)
+            .kill_on_drop(true)
+            .spawn()
+            .expect("spawn the noting child");
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !ready.exists() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the child did not start"
+            );
+            // Waiting on the child's traps to be installed.
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        Self { dir, child }
+    }
+
+    fn signals(&self) -> Vec<String> {
+        read_lines(&self.dir.path().join("signals"))
+    }
+
+    /// Wait until the child has noted `count` signals: its traps have
+    /// run, so a further delivery of the same signal is a separate one
+    /// (a standard signal sent while another is still pending merges
+    /// with it and could not be counted).
+    async fn wait_noted(&self, count: usize) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while self.signals().len() < count {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the child noted no signal"
+            );
+            // Waiting on the child's trap to run.
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+}
+
+fn read_lines(path: &Path) -> Vec<String> {
+    std::fs::read_to_string(path)
+        .unwrap_or_default()
+        .lines()
+        .map(str::to_string)
+        .collect()
+}
+
+/// A settle callback that counts its calls.
+fn counting_settle() -> (Arc<AtomicUsize>, impl FnOnce() -> std::future::Ready<()>) {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&calls);
+    (calls, move || {
+        counted.fetch_add(1, Ordering::SeqCst);
+        std::future::ready(())
+    })
+}
+
+const FAST: StopGrace = StopGrace {
+    settle: Duration::from_millis(300),
+    exit: Duration::from_secs(3),
+};
+
+fn log_path(name: &str) -> PathBuf {
+    std::env::temp_dir().join(format!("{name}-{}.log", uuid::Uuid::new_v4()))
+}
+
+/// A `SIGTERM` sent to the launch alone (`kill(2)`) is forwarded to the
+/// agent exactly once; the agent's own status
+/// (here `exit 143` from its trap) is the launch's; the row is settled
+/// `stopped` once.
+///
+/// @tag inbox-prioritization
+/// @tag unit
+/// @spec specs/CLI/server.md#signals-and-exit-status
+#[tokio::test]
+async fn test_wait_forwards_a_sigterm_sent_to_the_launch_alone_once() {
+    let log = log_path("test_wait_forwards_a_sigterm_sent_to_the_launch_alone_once");
+    let mut agent = NotingChild::spawn("exit 143", "0.5").await;
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    tx.send(sent(libc::SIGTERM)).expect("queue");
+    let (calls, settle) = counting_settle();
+    let waited = wait_for_adopted_agent(&mut agent.child, &mut rx, FAST, here(), settle)
+        .await
+        .expect("wait");
+    std::fs::write(&log, format!("{waited:?} {:?}", agent.signals())).ok();
+    assert_eq!(agent.signals(), vec!["TERM"], "see {}", log.display());
+    assert_eq!(waited.exit_code(), 143);
+    assert_eq!(waited.stop_signal, Some(libc::SIGTERM));
+    assert!(waited.settled);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+}
+
+/// A tree-wide `SIGTERM` — the recorder's supervisor retiring the whole
+/// tree, which signals the agent itself — is not forwarded: the agent
+/// receives it once, from the sender. Here the test signals the agent
+/// directly, as the supervisor does, and hands the waiter the copy the
+/// launch would have received.
+///
+/// @tag inbox-prioritization
+/// @tag unit
+/// @spec specs/CLI/server.md#signals-and-exit-status
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn test_wait_does_not_forward_a_tree_wide_sigterm() {
+    let log = log_path("test_wait_does_not_forward_a_tree_wide_sigterm");
+    let mut agent = NotingChild::spawn("exit 143", "0.5").await;
+    let agent_pid = agent.child.id().expect("pid") as libc::pid_t;
+    // SAFETY: a plain signal to this test's own child.
+    unsafe { libc::kill(agent_pid, libc::SIGTERM) };
+    agent.wait_noted(1).await;
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    tx.send(from(libc::SIGTERM, SignalOrigin::TreeWide)).expect("queue");
+    let (calls, settle) = counting_settle();
+    let waited = wait_for_adopted_agent(&mut agent.child, &mut rx, FAST, here(), settle)
+        .await
+        .expect("wait");
+    std::fs::write(&log, format!("{waited:?} {:?}", agent.signals())).ok();
+    assert_eq!(agent.signals(), vec!["TERM"], "see {}", log.display());
+    assert_eq!(waited.exit_code(), 143);
+    assert_eq!(
+        waited.end(),
+        crate::session_priority::AdoptedRunEnd::Stopped
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+}
+
+/// An agent that ignores a stop signal is settled `stopped` after the
+/// settle grace while it still runs, then killed after the exit grace;
+/// the launch exits `128 + SIGKILL`, as the agent's own status says.
+///
+/// @tag inbox-prioritization
+/// @tag unit
+/// @spec specs/CLI/server.md#signals-and-exit-status
+#[tokio::test]
+async fn test_wait_settles_then_kills_an_agent_that_outlives_the_grace() {
+    let log = log_path("test_wait_settles_then_kills_an_agent_that_outlives_the_grace");
+    // Notes the signal, then keeps running for 30 s.
+    let mut agent = NotingChild::spawn("exec sleep 30", "0").await;
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    tx.send(sent(libc::SIGHUP)).expect("queue");
+    let settled_after = Arc::new(std::sync::Mutex::new(None));
+    let observed = Arc::clone(&settled_after);
+    let started = std::time::Instant::now();
+    let waited = wait_for_adopted_agent(&mut agent.child, &mut rx, FAST, here(), move || {
+        *observed.lock().expect("lock") = Some(started.elapsed());
+        std::future::ready(())
+    })
+    .await
+    .expect("wait");
+    let elapsed = started.elapsed();
+    std::fs::write(
+        &log,
+        format!(
+            "{waited:?} {:?} {elapsed:?} {:?}",
+            agent.signals(),
+            settled_after
+        ),
+    )
+    .ok();
+    assert_eq!(agent.signals(), vec!["HUP"], "see {}", log.display());
+    let settled_after = settled_after.lock().expect("lock").expect("settled");
+    assert!(
+        settled_after >= FAST.settle && settled_after < FAST.exit,
+        "settled while the agent ran, after the settle grace: {settled_after:?}; see {}",
+        log.display()
+    );
+    assert!(
+        elapsed >= FAST.exit,
+        "killed only after the exit grace: {elapsed:?}"
+    );
+    assert_eq!(waited.exit_code(), 128 + libc::SIGKILL);
+    assert_eq!(waited.stop_signal, Some(libc::SIGHUP));
+    assert!(waited.settled);
+}
+
+/// `SIGINT`: sent to the launch alone it is forwarded once, and an agent
+/// that exits non-zero on it gives the launch its own code (3, not 130)
+/// and a `stopped` run; a terminal Ctrl-C (kernel-generated, reaching the
+/// agent's group) is not forwarded, and an agent that carries on and then
+/// succeeds leaves the run `completed`, unsettled by the waiter.
+///
+/// @tag inbox-prioritization
+/// @tag unit
+/// @spec specs/CLI/server.md#signals-and-exit-status
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn test_wait_forwards_sigint_only_when_the_agent_did_not_get_it() {
+    let log = log_path("test_wait_forwards_sigint_only_when_the_agent_did_not_get_it");
+    let mut agent = NotingChild::spawn("exit 3", "0.5").await;
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    tx.send(sent(libc::SIGINT)).expect("queue");
+    let (calls, settle) = counting_settle();
+    let waited = wait_for_adopted_agent(&mut agent.child, &mut rx, FAST, here(), settle)
+        .await
+        .expect("wait");
+    std::fs::write(&log, format!("{waited:?} {:?}\n", agent.signals())).ok();
+    assert_eq!(agent.signals(), vec!["INT"], "see {}", log.display());
+    assert_eq!(waited.exit_code(), 3);
+    assert_eq!(waited.stop_signal, Some(libc::SIGINT));
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+    // A terminal Ctrl-C: the agent shares the launch's (this test's)
+    // group, so it got its own copy — delivered here by the test, as the
+    // terminal would — and the waiter does not add one.
+    let mut agent = NotingChild::spawn("exit 0", "0.5").await;
+    // SAFETY: a plain signal to this test's own child.
+    unsafe { libc::kill(agent.child.id().expect("pid") as libc::pid_t, libc::SIGINT) };
+    agent.wait_noted(1).await;
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    tx.send(from(libc::SIGINT, SignalOrigin::Kernel)).expect("queue");
+    let (calls, settle) = counting_settle();
+    let waited = wait_for_adopted_agent(&mut agent.child, &mut rx, FAST, here(), settle)
+        .await
+        .expect("wait");
+    std::fs::write(&log, format!("{waited:?} {:?}\n", agent.signals())).ok();
+    assert_eq!(agent.signals(), vec!["INT"], "see {}", log.display());
+    assert_eq!(waited.exit_code(), 0);
+    assert_eq!(
+        waited.stop_signal, None,
+        "a turn cancelled by Ctrl-C that then succeeds"
+    );
+    assert_eq!(
+        waited.end(),
+        crate::session_priority::AdoptedRunEnd::Succeeded
+    );
+    assert!(!waited.settled);
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+}
+
+/// With no signal the agent is waited for and its code returned; nothing
+/// is settled by the waiter (the caller settles the outcome).
+///
+/// @tag inbox-prioritization
+/// @tag unit
+/// @spec specs/CLI/server.md#signals-and-exit-status
+#[tokio::test]
+async fn test_wait_without_a_signal_returns_the_agents_status() {
+    let mut child = tokio::process::Command::new("/bin/sh")
+        .arg("-c")
+        .arg("exit 5")
+        .spawn()
+        .expect("spawn");
+    let (_tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let (calls, settle) = counting_settle();
+    let waited = wait_for_adopted_agent(&mut child, &mut rx, FAST, here(), settle)
+        .await
+        .expect("wait");
+    assert_eq!(waited.exit_code(), 5);
+    assert_eq!(waited.end(), crate::session_priority::AdoptedRunEnd::Failed);
+    assert!(!waited.settled);
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+}
+
+/// On macOS a tree-wide stop is a `kill(2)` from the command supervisor the
+/// launch was started under (Darwin has no queued signals to mark it with):
+/// one from that pid reads as tree-wide, one from any other process — or with
+/// no supervisor named — as sent to the launch alone.
+///
+/// @tag inbox-prioritization
+/// @tag unit
+/// @spec specs/CLI/server.md#signals-and-exit-status
+#[test]
+fn test_a_kill_from_the_supervisor_reads_as_tree_wide() {
+    assert_eq!(killed_by(4242, 4242), SignalOrigin::TreeWide);
+    assert_eq!(killed_by(4243, 4242), SignalOrigin::Sent);
+    assert_eq!(killed_by(4242, 0), SignalOrigin::Sent);
+    assert_eq!(killed_by(0, 0), SignalOrigin::Sent);
+}
+
+/// Re-run this test binary for the single test `test` (of this module), with
+/// `env`: how a test observes what ends a process — a signal death, a
+/// parent-death signal — without ending its own.
+fn rerun(test: &str, env: &[(&str, String)]) -> std::process::Child {
+    let module = module_path!().split_once("::").map_or(module_path!(), |(_, path)| path);
+    std::process::Command::new(std::env::current_exe().expect("this test binary"))
+        .args([
+            "--exact",
+            &format!("{module}::{test}"),
+            "--nocapture",
+            "--test-threads",
+            "1",
+        ])
+        .envs(env.iter().map(|(key, value)| (key, value)))
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("re-run this test binary")
+}
+
+/// Set in a re-run of [`test_a_launch_ends_as_its_agent_did`]: the wait(2)
+/// status of the agent the re-run ends like.
+const EXIT_LIKE_ENV: &str = "AH_LAUNCH_WAIT_TEST_EXIT_LIKE";
+
+/// Raise this process's soft `RLIMIT_CORE` to its hard limit, so that a
+/// core-dumping signal it dies by *would* dump a core unless the launch rules
+/// that out itself (a test run often starts with the soft limit at 0, which
+/// would make "no core" vacuous).
+fn allow_core_dumps() {
+    // SAFETY: `getrlimit` / `setrlimit` on this process, with valid pointers.
+    unsafe {
+        let mut limit: libc::rlimit = std::mem::zeroed();
+        assert_eq!(libc::getrlimit(libc::RLIMIT_CORE, &mut limit), 0);
+        limit.rlim_cur = limit.rlim_max;
+        assert_eq!(libc::setrlimit(libc::RLIMIT_CORE, &limit), 0);
+    }
+}
+
+/// A launch ends the way its agent ended, as it did when it `exec`ed the
+/// agent: an agent that exited with a code gives the launch that code, and
+/// one that died by a signal makes the launch die by the same signal — its
+/// parent sees a signal death, not `128 + signal` — a core-dumping one
+/// (`SIGSEGV`, `SIGABRT`, `SIGQUIT`) included. The launch leaves no core of
+/// its own: its parent sees no core flag, though the re-run standing for the
+/// launch was started with core dumps allowed.
+///
+/// @tag inbox-prioritization
+/// @tag unit
+/// @spec specs/CLI/server.md#signals-and-exit-status
+#[test]
+fn test_a_launch_ends_as_its_agent_did() {
+    if let Ok(raw) = std::env::var(EXIT_LIKE_ENV) {
+        // The re-run: end as an agent whose wait(2) status is `raw` ended.
+        allow_core_dumps();
+        exit_like(ExitStatus::from_raw(raw.parse().expect("a wait status")));
+    }
+    let log = log_path("test_a_launch_ends_as_its_agent_did");
+    // `from_raw` takes a wait(2) status: `code << 8`, or the signal (with
+    // 0x80 when it dumped core).
+    for (raw, signal, code) in [
+        (libc::SIGTERM, Some(libc::SIGTERM), None),
+        (libc::SIGHUP, Some(libc::SIGHUP), None),
+        (libc::SIGINT, Some(libc::SIGINT), None),
+        (libc::SIGKILL, Some(libc::SIGKILL), None),
+        (libc::SIGSEGV | 0x80, Some(libc::SIGSEGV), None),
+        (libc::SIGABRT, Some(libc::SIGABRT), None),
+        (libc::SIGQUIT | 0x80, Some(libc::SIGQUIT), None),
+        (7 << 8, None, Some(7)),
+        (0, None, Some(0)),
+    ] {
+        let ended = rerun(
+            "test_a_launch_ends_as_its_agent_did",
+            &[(EXIT_LIKE_ENV, raw.to_string())],
+        )
+        .wait_with_output()
+        .expect("wait for the re-run");
+        std::fs::write(
+            &log,
+            format!(
+                "{raw:#x}: {:?}\n{}",
+                ended.status,
+                String::from_utf8_lossy(&ended.stderr)
+            ),
+        )
+        .ok();
+        assert_eq!(
+            (ended.status.signal(), ended.status.code()),
+            (signal, code),
+            "an agent ended with wait status {raw:#x}; see {}",
+            log.display()
+        );
+        assert!(
+            !ended.status.core_dumped(),
+            "the launch leaves no core of its own ({raw:#x}); see {}",
+            log.display()
+        );
+    }
+}
+
+/// Set in a re-run of
+/// [`test_a_launch_whose_agent_crashed_dies_by_its_signal_without_a_core`]:
+/// the signal its agent kills itself with, and where it notes what it saw.
+const CRASHED_AGENT_ENV: &str = "AH_LAUNCH_WAIT_TEST_CRASHED_AGENT";
+
+/// A launch whose agent **crashed** — a real process killed by `SIGSEGV` or
+/// `SIGABRT` — dies by the same signal, with no core of its own, while the
+/// agent's own core dump is what it would have been without the launch: the
+/// re-run standing for the launch (core dumps allowed) spawns the agent as a
+/// launch with an adopted row does ([`die_with_launch`]) and a control copy
+/// directly, and both report the same core flag; then it ends as its agent
+/// did ([`exit_like`]).
+///
+/// @tag inbox-prioritization
+/// @tag unit
+/// @spec specs/CLI/server.md#signals-and-exit-status
+#[test]
+fn test_a_launch_whose_agent_crashed_dies_by_its_signal_without_a_core() {
+    if let Ok(probe) = std::env::var(CRASHED_AGENT_ENV) {
+        let (signal, noted) = probe.split_once(':').expect("signal:path");
+        allow_core_dumps();
+        let crash = format!("kill -{signal} $$");
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("a runtime");
+        let (agent, control) = runtime.block_on(async {
+            let mut agent = tokio::process::Command::new("/bin/sh");
+            agent.args(["-c", &crash]);
+            die_with_launch(&mut agent);
+            let agent = agent.status().await.expect("run the agent");
+            let control = tokio::process::Command::new("/bin/sh")
+                .args(["-c", &crash])
+                .status()
+                .await
+                .expect("run the control agent");
+            (agent, control)
+        });
+        std::fs::write(
+            noted,
+            format!("{} {}", agent.into_raw(), control.into_raw()),
+        )
+        .expect("note the agent's status");
+        exit_like(agent);
+    }
+    for (name, signal) in [("SEGV", libc::SIGSEGV), ("ABRT", libc::SIGABRT)] {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let noted = dir.path().join("agent-status");
+        let ended = rerun(
+            "test_a_launch_whose_agent_crashed_dies_by_its_signal_without_a_core",
+            &[(CRASHED_AGENT_ENV, format!("{name}:{}", noted.display()))],
+        )
+        .wait_with_output()
+        .expect("wait for the re-run");
+        let log = log_path("test_a_launch_whose_agent_crashed_dies_by_its_signal_without_a_core");
+        let seen = std::fs::read_to_string(&noted).unwrap_or_default();
+        std::fs::write(
+            &log,
+            format!(
+                "{name}: launch {:?}; agent and control {seen}\n{}",
+                ended.status,
+                String::from_utf8_lossy(&ended.stderr)
+            ),
+        )
+        .ok();
+        let (agent, control) = seen
+            .split_once(' ')
+            .map(|(agent, control)| {
+                (
+                    ExitStatus::from_raw(agent.parse().expect("a status")),
+                    ExitStatus::from_raw(control.parse().expect("a status")),
+                )
+            })
+            .unwrap_or_else(|| panic!("the re-run noted its agent; see {}", log.display()));
+        assert_eq!(agent.signal(), Some(signal), "vacuity: the agent crashed");
+        assert_eq!(
+            agent.core_dumped(),
+            control.core_dumped(),
+            "the agent dumps core as it would without the launch; see {}",
+            log.display()
+        );
+        assert_eq!(
+            (ended.status.signal(), ended.status.core_dumped()),
+            (Some(signal), false),
+            "the launch dies by its agent's {name} without a core of its own; see {}",
+            log.display()
+        );
+    }
+}
+
+/// Set in a re-run of
+/// [`test_an_agent_whose_launch_died_before_its_prctl_kills_itself`]: where
+/// the agent notes its pid, before it sets its parent-death signal.
+#[cfg(target_os = "linux")]
+const LATE_PRCTL_ENV: &str = "AH_LAUNCH_WAIT_TEST_LATE_PRCTL";
+
+/// The race [`die_with_launch`] closes: the launch is killed outright
+/// **before** its agent's `prctl(PR_SET_PDEATHSIG)` takes effect, so the
+/// parent-death signal is never sent. The agent (a re-run's `sleep 60`, held
+/// between `fork` and its `prctl` by an earlier `pre_exec` step that notes its
+/// pid and waits until its launch is gone) finds that its parent is no longer
+/// the launch and kills itself, as the setting would have killed it; it is not
+/// left running, orphaned.
+///
+/// @tag inbox-prioritization
+/// @tag unit
+/// @spec specs/CLI/server.md#signals-and-exit-status
+#[cfg(target_os = "linux")]
+#[test]
+fn test_an_agent_whose_launch_died_before_its_prctl_kills_itself() {
+    if let Ok(noted) = std::env::var(LATE_PRCTL_ENV) {
+        // The re-run stands for the launch. Its agent's first `pre_exec` step
+        // notes the agent's pid and waits (up to 30 s) for the launch to be
+        // gone; `die_with_launch`'s step runs after it. Only
+        // async-signal-safe calls in the forked child.
+        let noted = std::ffi::CString::new(noted).expect("a path");
+        let launch = std::process::id() as libc::pid_t;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("a runtime");
+        runtime.block_on(async {
+            let mut agent = tokio::process::Command::new("sleep");
+            agent.arg("60");
+            // SAFETY: the step makes only async-signal-safe calls (`open`,
+            // `write`, `close`, `getpid`, `getppid`, `nanosleep`).
+            unsafe {
+                agent.pre_exec(move || {
+                    let pid = libc::getpid();
+                    let mut digits = [0u8; 12];
+                    let mut at = digits.len();
+                    let mut rest = pid;
+                    loop {
+                        at -= 1;
+                        digits[at] = b'0' + (rest % 10) as u8;
+                        rest /= 10;
+                        if rest == 0 {
+                            break;
+                        }
+                    }
+                    let fd = libc::open(
+                        noted.as_ptr(),
+                        libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC,
+                        0o600,
+                    );
+                    if fd >= 0 {
+                        libc::write(fd, digits[at..].as_ptr().cast(), digits.len() - at);
+                        libc::close(fd);
+                    }
+                    let pause = libc::timespec {
+                        tv_sec: 0,
+                        tv_nsec: 20_000_000,
+                    };
+                    for _ in 0..1500 {
+                        if libc::getppid() != launch {
+                            break;
+                        }
+                        libc::nanosleep(&pause, std::ptr::null_mut());
+                    }
+                    Ok(())
+                });
+            }
+            die_with_launch(&mut agent);
+            // Blocks until the agent `exec`s, which it does only once the
+            // launch is gone — so this process is killed in here.
+            let _ = agent.spawn();
+            tokio::time::sleep(Duration::from_secs(60)).await;
+        });
+        return;
+    }
+    let dir = tempfile::tempdir().expect("tempdir");
+    let noted = dir.path().join("agent.pid");
+    let mut launch = rerun(
+        "test_an_agent_whose_launch_died_before_its_prctl_kills_itself",
+        &[(LATE_PRCTL_ENV, noted.to_string_lossy().into_owned())],
+    );
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    let agent: libc::pid_t = loop {
+        if let Some(pid) =
+            std::fs::read_to_string(&noted).ok().and_then(|raw| raw.trim().parse().ok())
+        {
+            break pid;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the re-run did not start its agent"
+        );
+        // Waiting on the re-run to fork its agent.
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    // The launch dies with its agent still before its `prctl`.
+    launch.kill().expect("SIGKILL the launch");
+    launch.wait().expect("reap the launch");
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let mut state = proc_state(agent);
+    while matches!(state, Some(running) if running != 'Z') && std::time::Instant::now() < deadline {
+        // Waiting on the agent to notice and end itself.
+        std::thread::sleep(Duration::from_millis(20));
+        state = proc_state(agent);
+    }
+    let survived = matches!(state, Some(running) if running != 'Z');
+    let command = std::fs::read_to_string(format!("/proc/{agent}/cmdline")).unwrap_or_default();
+    if survived {
+        // SAFETY: a plain signal to the orphan this test made.
+        unsafe { libc::kill(agent, libc::SIGKILL) };
+    }
+    assert!(
+        !survived,
+        "an agent whose launch died before its prctl kills itself (state {state:?}, \
+         command {command:?})"
+    );
+}
+
+/// The rule every re-run site settles a session row by
+/// ([`RerunOutcome::run_end`] / [`RerunOutcome::settle`]): the Linux
+/// `--sandbox` relaunch into a delegated scope and both branch-view re-runs
+/// (a fresh clone's, and `--branch` / an inherited branch) call this one
+/// function, so each case here holds for all three. Real SQLite rows,
+/// registered as a launch registers them and read back through a second
+/// connection: a re-run that exits 0 is `completed`; one that exits
+/// non-zero, **dies by a signal** (the relaunched copy killed outright), or
+/// dumps core is `failed`; one this launch was told to stop is `stopped`,
+/// whatever code its agent then chose — except a `SIGINT` after which the run
+/// succeeded anyway, which is `completed`. Without a row nothing is written.
+///
+/// @tag inbox-prioritization
+/// @tag unit
+/// @spec specs/CLI/server.md#signals-and-exit-status
+#[tokio::test]
+async fn test_a_rerun_settles_the_row_from_how_it_ended() {
+    let code = |code: i32| ExitStatus::from_raw(code << 8);
+    let died = ExitStatus::from_raw;
+    let cases = [
+        (code(0), None, "completed"),
+        (code(3), None, "failed"),
+        (died(libc::SIGKILL), None, "failed"),
+        (died(libc::SIGTERM), None, "failed"),
+        (died(libc::SIGSEGV | 0x80), None, "failed"),
+        (code(7), Some(libc::SIGTERM), "stopped"),
+        (died(libc::SIGTERM), Some(libc::SIGTERM), "stopped"),
+        (code(0), Some(libc::SIGHUP), "stopped"),
+        (died(libc::SIGQUIT), Some(libc::SIGQUIT), "stopped"),
+        (code(130), Some(libc::SIGINT), "stopped"),
+        (code(0), Some(libc::SIGINT), "completed"),
+    ];
+    let directory = tempfile::tempdir().expect("tempdir");
+    let path = directory.path().join("daemon.sqlite");
+    for (index, (status, stop_signal, expected)) in cases.into_iter().enumerate() {
+        let session_id = format!("6f1e5b0e-0000-4000-8000-0000000001{index:02}");
+        let sessions = crate::run_sessions::RunSessions::with_database_path(&path, &session_id)
+            .await
+            .expect("open the daemon database");
+        sessions
+            .register_launch(&crate::run_sessions::LaunchRunDescriptor {
+                unit: "agent start",
+                role: crate::detach::FOREGROUND_LAUNCH_ROLE,
+                worker_noun: "workers",
+                prompt: "a re-run launch".to_string(),
+                workspace_path: directory.path(),
+                workspace_provider: None,
+                agent: None,
+                workers: &[],
+                priority: ah_domain_types::SessionPriority::High,
+            })
+            .await;
+        let row = crate::session_priority::AdoptedRowLocation::for_tests(&session_id, &path);
+        let outcome = RerunOutcome {
+            status,
+            stop_signal,
+        };
+        outcome.settle(None).await;
+        assert_eq!(
+            row_status(&path, &session_id).await,
+            "running",
+            "no row, no write"
+        );
+        outcome.settle(Some(&row)).await;
+        assert_eq!(
+            row_status(&path, &session_id).await,
+            expected,
+            "a re-run that ended {status:?} after stop signal {stop_signal:?}"
+        );
+    }
+}
+
+/// The status of `session_id`'s row in the database at `path`.
+async fn row_status(path: &Path, session_id: &str) -> String {
+    let database =
+        ah_local_db::Database::open_sqlite_path(path, &ah_local_db::PoolConfig::default())
+            .await
+            .expect("reopen the daemon database");
+    ah_local_db::SessionStore::new(database.pool(), &ah_local_db::TenantContext::default())
+        .get(session_id)
+        .await
+        .expect("read the row")
+        .expect("the row is registered")
+        .status
+}
+
+/// Set in a re-run of [`test_the_agent_dies_with_its_launch`]: where the
+/// re-run, standing for the launch, writes its agent's pid.
+#[cfg(target_os = "linux")]
+const ORPHAN_PROBE_ENV: &str = "AH_LAUNCH_WAIT_TEST_ORPHAN_PROBE";
+
+/// The state letter of `pid` from `/proc/<pid>/stat`, `None` once it is gone.
+#[cfg(target_os = "linux")]
+fn proc_state(pid: libc::pid_t) -> Option<char> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    stat[stat.rfind(')')? + 1..].split_whitespace().next()?.chars().next()
+}
+
+/// An agent spawned the way a launch with an adopted row spawns it
+/// ([`die_with_launch`]) dies when the launch is killed outright
+/// (`SIGKILL`, which the launch cannot handle), as it did when the launch
+/// `exec`ed it and so *was* it: it is not left running, orphaned.
+///
+/// @tag inbox-prioritization
+/// @tag unit
+/// @spec specs/CLI/server.md#signals-and-exit-status
+#[cfg(target_os = "linux")]
+#[test]
+fn test_the_agent_dies_with_its_launch() {
+    if let Ok(dir) = std::env::var(ORPHAN_PROBE_ENV) {
+        // The re-run stands for the launch: it spawns its agent (a long
+        // sleep), notes the agent's pid, and waits to be killed.
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("a runtime");
+        runtime.block_on(async {
+            let mut agent = tokio::process::Command::new("sleep");
+            agent.arg("60");
+            die_with_launch(&mut agent);
+            let agent = agent.spawn().expect("spawn the agent");
+            let noted = Path::new(&dir).join("agent.pid");
+            let staged = noted.with_extension("tmp");
+            std::fs::write(&staged, agent.id().expect("its pid").to_string()).expect("note");
+            std::fs::rename(&staged, &noted).expect("note");
+            tokio::time::sleep(Duration::from_secs(60)).await;
+        });
+        return;
+    }
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut launch = rerun(
+        "test_the_agent_dies_with_its_launch",
+        &[(ORPHAN_PROBE_ENV, dir.path().to_string_lossy().into_owned())],
+    );
+    let noted = dir.path().join("agent.pid");
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    let agent: libc::pid_t = loop {
+        if let Some(pid) = std::fs::read_to_string(&noted).ok().and_then(|raw| raw.parse().ok()) {
+            break pid;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the re-run did not spawn its agent"
+        );
+        // Waiting on the re-run to start its agent.
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert_eq!(
+        proc_state(agent).map(|state| state != 'Z'),
+        Some(true),
+        "the agent runs"
+    );
+    launch.kill().expect("SIGKILL the launch");
+    launch.wait().expect("reap the launch");
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let mut state = proc_state(agent);
+    while matches!(state, Some(running) if running != 'Z') && std::time::Instant::now() < deadline {
+        // Waiting on the kernel to deliver the parent-death signal.
+        std::thread::sleep(Duration::from_millis(20));
+        state = proc_state(agent);
+    }
+    let survived = matches!(state, Some(running) if running != 'Z');
+    if survived {
+        // SAFETY: a plain signal to the orphan this test made.
+        unsafe { libc::kill(agent, libc::SIGKILL) };
+    }
+    assert!(
+        !survived,
+        "the agent of a launch killed outright dies with it (state {state:?})"
+    );
+}
+
+/// A stop signal the launch inherited ignored (`nohup`'s `SIGHUP`) stays
+/// ignored once the launch handles its stop signals: for the launch, which
+/// records no delivery of it, and for an agent it spawns, which inherits it
+/// ignored as it would have through `exec` (a shell cannot trap or reset a
+/// signal ignored on entry, so it survives its own `SIGHUP`). The other stop
+/// signals are handled as before.
+///
+/// @tag inbox-prioritization
+/// @tag unit
+/// @spec specs/CLI/server.md#signals-and-exit-status
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[tokio::test]
+async fn test_a_signal_inherited_ignored_stays_ignored() {
+    // SAFETY: this test process (nextest runs each test in one of its own)
+    // starts as `nohup` would have started it.
+    unsafe { libc::signal(libc::SIGHUP, libc::SIG_IGN) };
+    let (listener, mut signals) = StopSignalListener::install().expect("install");
+    assert!(
+        is_ignored(libc::SIGHUP).expect("query"),
+        "SIGHUP is still ignored"
+    );
+    let agent = tokio::process::Command::new("/bin/sh")
+        .arg("-c")
+        .arg("kill -HUP $$; echo survived")
+        .output()
+        .await
+        .expect("run the agent");
+    assert_eq!(
+        (
+            agent.status.code(),
+            String::from_utf8_lossy(&agent.stdout).trim()
+        ),
+        (Some(0), "survived"),
+        "the agent inherits SIGHUP ignored: {:?}",
+        agent.status
+    );
+    // SAFETY: plain signals to this process, whose actions are installed.
+    let me = unsafe { libc::getpid() };
+    unsafe { libc::kill(me, libc::SIGHUP) };
+    unsafe { libc::kill(me, libc::SIGTERM) };
+    let received = tokio::time::timeout(Duration::from_secs(10), signals.recv())
+        .await
+        .expect("a record in time")
+        .expect("the listener runs");
+    assert_eq!(
+        received.signal,
+        libc::SIGTERM,
+        "the ignored SIGHUP leaves no record; SIGTERM is handled"
+    );
+    drop(listener);
+    // SAFETY: as above; the registry holds no action for SIGHUP.
+    unsafe { libc::signal(libc::SIGHUP, libc::SIG_DFL) };
+}
+
+/// A terminal hangup to a launch that leads its session is forwarded with
+/// the `SIGCONT` the kernel pairs it with, which under `exec` the agent (the
+/// session leader then) would have received: an agent stopped with its group
+/// wakes up, handles the hangup and exits, instead of staying stopped until
+/// the launch kills it after the stop grace.
+///
+/// @tag inbox-prioritization
+/// @tag unit
+/// @spec specs/CLI/server.md#signals-and-exit-status
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn test_a_terminal_hangup_is_forwarded_with_its_sigcont() {
+    let log = log_path("test_a_terminal_hangup_is_forwarded_with_its_sigcont");
+    let mut agent = NotingChild::spawn("exit 129", "0").await;
+    let pid = agent.child.id().expect("pid") as libc::pid_t;
+    // SAFETY: a plain signal to this test's own child.
+    unsafe { libc::kill(pid, libc::SIGSTOP) };
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while proc_state(pid) != Some('T') {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the agent did not stop"
+        );
+        // Waiting on the kernel to stop the child.
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    tx.send(from(libc::SIGHUP, SignalOrigin::Kernel)).expect("queue");
+    let leading = LaunchPosition {
+        leads_session: true,
+        ..here()
+    };
+    let (calls, settle) = counting_settle();
+    let started = std::time::Instant::now();
+    let waited = wait_for_adopted_agent(&mut agent.child, &mut rx, FAST, leading, settle)
+        .await
+        .expect("wait");
+    let took = started.elapsed();
+    std::fs::write(&log, format!("{waited:?} {:?} {took:?}", agent.signals())).ok();
+    assert_eq!(agent.signals(), vec!["HUP"], "see {}", log.display());
+    assert_eq!(
+        waited.exit_code(),
+        129,
+        "the woken agent exits on the hangup itself (not killed after the grace); see {}",
+        log.display()
+    );
+    assert!(took < FAST.exit, "it did not wait out the grace: {took:?}");
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+}
+
+/// The handler-to-listener records arrive whole: a damaged record (here a
+/// short write, which is what a record cut off by a full buffer would be on
+/// a byte stream) is dropped by itself, and the record after it reads
+/// exactly as it was sent rather than shifted by the damaged one's bytes.
+///
+/// @tag inbox-prioritization
+/// @tag unit
+/// @spec specs/CLI/server.md#signals-and-exit-status
+#[tokio::test]
+async fn test_a_damaged_record_is_dropped_whole() {
+    use std::os::fd::AsRawFd as _;
+    let (writer, mut reader) = record_channel().expect("the record channel");
+    writer.send([libc::SIGTERM, 2, 4242]);
+    let short = [0x5au8; 5];
+    // SAFETY: a valid buffer on the channel's own socket.
+    let sent = unsafe {
+        libc::send(
+            writer.0.as_raw_fd(),
+            short.as_ptr().cast::<libc::c_void>(),
+            short.len(),
+            0,
+        )
+    };
+    assert_eq!(sent, 5, "{}", std::io::Error::last_os_error());
+    writer.send([libc::SIGHUP, 1, 4343]);
+    for expected in [[libc::SIGTERM, 2, 4242], [libc::SIGHUP, 1, 4343]] {
+        let record = tokio::time::timeout(Duration::from_secs(10), reader.next())
+            .await
+            .expect("a record in time");
+        assert_eq!(record, Some(expected));
+    }
+}
+
+/// Set in a re-run of [`test_a_stop_signal_before_the_spawn_ends_the_launch`].
+const EARLY_STOP_ENV: &str = "AH_LAUNCH_WAIT_TEST_EARLY_STOP";
+
+/// Between registering its row and spawning its agent, a launch's stop
+/// signals are watched ([`PendingStopSignals::watch`]): a `SIGTERM` then ends
+/// the launch by `SIGTERM` (there is no agent to forward it to), as it ended
+/// the launch before it handled stop signals at all. Once the launch takes
+/// the handling over to spawn its agent ([`AdoptedStopSignals::take`]), the
+/// watcher no longer acts: the signal is the taker's, and the launch lives.
+///
+/// @tag inbox-prioritization
+/// @tag unit
+/// @spec specs/CLI/server.md#signals-and-exit-status
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[tokio::test]
+async fn test_a_stop_signal_before_the_spawn_ends_the_launch() {
+    // SAFETY (both branches): plain signals to this process, whose stop
+    // signals are handled.
+    let me = unsafe { libc::getpid() };
+    if std::env::var_os(EARLY_STOP_ENV).is_some() {
+        // The re-run: watched, never taken over, then signalled.
+        let _watched = PendingStopSignals::install().expect("install").watch(None);
+        unsafe { libc::kill(me, libc::SIGTERM) };
+        tokio::time::sleep(Duration::from_secs(30)).await;
+        return;
+    }
+    let ended = rerun(
+        "test_a_stop_signal_before_the_spawn_ends_the_launch",
+        &[(EARLY_STOP_ENV, "1".to_string())],
+    )
+    .wait_with_output()
+    .expect("wait for the re-run");
+    assert_eq!(
+        ended.status.signal(),
+        Some(libc::SIGTERM),
+        "a watched launch ends by the stop signal: {:?}\n{}",
+        ended.status,
+        String::from_utf8_lossy(&ended.stderr)
+    );
+
+    let watched = PendingStopSignals::install().expect("install").watch(None);
+    let mut handed = watched.take().await.expect("handed over");
+    assert!(watched.take().await.is_none(), "handed over once");
+    unsafe { libc::kill(me, libc::SIGTERM) };
+    let received = tokio::time::timeout(Duration::from_secs(10), handed.signals.recv())
+        .await
+        .expect("a record in time")
+        .expect("the listener runs");
+    assert_eq!(received.signal, libc::SIGTERM, "the taker has the signal");
+}

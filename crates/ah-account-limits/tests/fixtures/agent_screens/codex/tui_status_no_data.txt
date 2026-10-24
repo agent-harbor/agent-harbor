@@ -1,0 +1,8 @@
+╭──────────────────────────────────────────────────────────────────────╮
+│  >_ OpenAI Codex (v0.0.0)                                            │
+│                                                                      │
+│  Account:         screen-fixture-al19@example.com (Pro)              │
+│                                                                      │
+│  Context window:  100% left (0 used / 272K)                          │
+│  Limits:          data not available yet                             │
+╰──────────────────────────────────────────────────────────────────────╯

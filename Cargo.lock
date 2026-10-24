@@ -486,6 +486,7 @@ name = "agentharborfs-e2e-tests"
 version = "0.6.16"
 dependencies = [
  "agentharborfs",
+ "agentharborfs-client",
  "agentharborfs-core",
  "agentharborfs-daemon",
  "agentharborfs-proto",
@@ -507,6 +508,7 @@ dependencies = [
  "libc",
  "once_cell",
  "rstest",
+ "rusqlite",
  "tempfile",
  "tokio",
  "tracing",
@@ -1199,12 +1201,19 @@ name = "ah-breakage-report"
 version = "0.6.16"
 dependencies = [
  "ah-account-limits",
+ "ah-config-types",
  "ah-domain-types",
+ "axum 0.7.9",
+ "config-core",
+ "rand 0.8.6",
  "regex",
+ "reqwest 0.12.28",
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "tempfile",
  "thiserror 1.0.69",
+ "tokio",
  "utoipa",
 ]
 
@@ -1245,9 +1254,11 @@ dependencies = [
  "ah-ampa-ui-adapter-sdk",
  "ah-analytics",
  "ah-authenticator",
+ "ah-automation-pacing",
  "ah-automation-sessions",
  "ah-background-proc",
  "ah-bot-manager",
+ "ah-breakage-report",
  "ah-browser-detect",
  "ah-cloud-bootstrap",
  "ah-cloud-vm",
@@ -1351,6 +1362,7 @@ dependencies = [
  "cbc",
  "cfdkim",
  "chrono",
+ "chrono-tz",
  "ci-skip-tracker",
  "clap",
  "clap_complete",
@@ -1392,9 +1404,11 @@ dependencies = [
  "pbkdf2",
  "pem",
  "png 0.18.1",
+ "portable-pty",
  "prost",
  "prost-types",
  "quinn",
+ "rand 0.8.6",
  "rand_core 0.6.4",
  "ratatui 0.29.0",
  "rcgen",
@@ -1419,6 +1433,7 @@ dependencies = [
  "sha2 0.10.9",
  "shell-words",
  "signal-hook",
+ "signal-hook-registry",
  "slog",
  "spiffe",
  "sqlx",
@@ -2552,6 +2567,8 @@ dependencies = [
 name = "ah-llm-cost"
 version = "0.6.16"
 dependencies = [
+ "ah-account-limits",
+ "ah-credentials",
  "ah-domain-types",
  "chrono",
  "reqwest 0.12.28",
@@ -3401,6 +3418,7 @@ dependencies = [
  "ah-analytics",
  "ah-auth",
  "ah-bot-manager",
+ "ah-breakage-report",
  "ah-cli",
  "ah-command-trace-proto",
  "ah-config-types",
@@ -3565,7 +3583,11 @@ name = "ah-safety-harness"
 version = "0.6.16"
 dependencies = [
  "ah-command-trace-proto",
+ "ah-command-trace-server",
+ "ah-proc-contain",
+ "ah-recorder",
  "libc",
+ "sha2 0.10.9",
  "tempfile",
  "uuid",
 ]
@@ -6974,6 +6996,7 @@ dependencies = [
  "tempfile",
  "thiserror 1.0.69",
  "toml 0.8.2",
+ "toml_edit 0.20.2",
  "windows-sys 0.60.2",
 ]
 
@@ -11650,6 +11673,9 @@ dependencies = [
  "ah-agents",
  "ah-core",
  "ah-fs-snapshots-traits",
+ "ah-local-db",
+ "ah-rest-api-contract",
+ "ah-rest-server",
  "ah-test-paths",
  "anyhow",
  "assert_cmd",
@@ -11661,6 +11687,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "tracing",
+ "tracing-subscriber",
  "which 7.0.3",
 ]
 
@@ -12028,6 +12055,7 @@ dependencies = [
  "regex",
  "reqwest 0.12.28",
  "rustls-pemfile 2.2.0",
+ "sandbox-landlock",
  "serde",
  "serde_json",
  "serde_yaml",
@@ -12453,9 +12481,11 @@ dependencies = [
  "chrono",
  "ci-skip-tracker",
  "clap",
+ "crossterm 0.28.1",
  "futures",
  "piper",
  "portable-pty",
+ "reqwest 0.12.28",
  "serde",
  "serde_json",
  "serde_yaml",
@@ -13786,7 +13816,7 @@ checksum = "7c87def4c32ab89d880effc9e097653c8da5d6ef28e6b539d313baaacfbafcbe"
 [[package]]
 name = "openssl-src"
 version = "300.6.1+3.6.3"
-source = "git+https://github.com/agent-harbor/openssl-src-no-apps-windows-patch?rev=c506342c65ad0c77722627347cf707f7d1f522c8#c506342c65ad0c77722627347cf707f7d1f522c8"
+source = "git+https://github.com/agent-harbor/openssl-src-no-apps-windows-patch?rev=9c8c9216e3341085a5337b6faea4e960ff4af9ca#9c8c9216e3341085a5337b6faea4e960ff4af9ca"
 dependencies = [
  "cc",
 ]

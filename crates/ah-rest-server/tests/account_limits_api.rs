@@ -299,6 +299,7 @@ async fn seed_removed_account_facts_and_collector(db: &Database, now: i64) {
                 last_outcome: Some(CollectorOutcome::Ok),
                 last_error_code: None,
                 updated_at_ms: now,
+                refused_requests: Vec::new(),
             },
         )
         .await
@@ -431,6 +432,7 @@ async fn seed_store(db: &Database, now: i64) {
                 last_outcome: Some(CollectorOutcome::Ok),
                 last_error_code: None,
                 updated_at_ms: now,
+                refused_requests: Vec::new(),
             },
         )
         .await
@@ -1726,6 +1728,7 @@ fn sample_task_request() -> CreateTaskRequest {
         requires: Vec::new(),
         origin: None,
         sub_session_launch: None,
+        priority: None,
     }
 }
 

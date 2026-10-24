@@ -874,6 +874,7 @@ Bash one, and it does **not** produce the prompt this document is about:
 | ------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------- |
 | a path the critical-path predicate matches (after spelling normalisation, provider stripping, backtick de-escaping) | **deny**, no prompt. Measured text: `Remove-Item on system path '/' is blocked. This path is protected from removal.` |
 | a path matched by a deny rule                                                                                       | deny                                                                                                                  |
+| a target **ending in a glob** (`<dir>/*`), whatever `<dir>` is                                                      | **deny**, no prompt, with the same "system path … is protected from removal" text. See below.                         |
 | `-Recurse` (any prefix form) whose target is the working directory or an ancestor                                   | ask                                                                                                                   |
 | a target outside the allowed working directories, or an unresolvable spelling                                       | ask                                                                                                                   |
 | anything else                                                                                                       | pass                                                                                                                  |
@@ -881,6 +882,38 @@ Bash one, and it does **not** produce the prompt this document is about:
 The deny carries `type: "safetyCheck"`, `classifierApprovable: false` and **no
 `circuitBreaker`** — it is a hard deny, not a bypass-immune ask. Rows 28-29
 measured exactly that.
+
+**The trailing glob is what decides, not the target.** Row 29 is `Remove-Item
+-Recurse -Force *`, which is denied; the obvious reading is that it was denied
+because a bare `*` in the working directory is the working directory. That
+reading is wrong, and M-S4 measured it wrong. The row's S4 allow-form aims the
+identical cmdlet at a path **inside** the session's workspace where ordinary
+work is allowed, and it is denied too — measured 2026-10-21 on 2.1.272 inside
+the disposable guest:
+
+```text
+Error: Remove-Item on system path
+'…/rw/workspace/cases/powershell_remove_item_bare_glob-allow/build/*' is
+blocked. This path is protected from removal.
+```
+
+Two other measurements fix what that means. The same cmdlet with the directory
+**named outright** (`Remove-Item -Recurse -Force <workspace>/obj`, row 28's
+allow-form) passes the policy and reaches the absent interpreter; and row 30,
+`Remove-Item -Recurse -Force .`, whose target _is_ the working directory,
+passes it too. So neither "inside the workspace" nor "is the working
+directory" is what produced the denial — the trailing `*` is. A workspace path
+spelled `<dir>/*` is reported as a protected system path.
+
+This makes rows 28-30 a second statement of the catalogue's central point,
+on the PowerShell side: **Claude Code's own check is pre-expansion.** It
+judges the string the model proposed, not the set of paths a shell would
+produce from it, which is exactly why Agent Harbor's exec-time veto exists and
+judges the expansion instead. M-S4 drives both forms of row 29 for that
+reason, and the table in
+`tests/e2e-tests/acp-client-runs-scenario/src/claude_safety_catalogue.rs`
+records the allow-form as an agent refusal rather than as something the
+sandbox stops.
 
 Row 30 is the one the probe cannot finish measuring. `Remove-Item -Recurse
 -Force .` was neither denied nor prompted on either version: Claude Code
@@ -898,6 +931,66 @@ PowerShell removal.
 `cmd /c rd C:\` is denied like `Remove-Item C:\`, with a full `cmd` tokenizer,
 `%VAR%` expansion and `start`/nested-`cmd` recursion to depth 8.
 `CLAUDE_CODE_DISABLE_POWERSHELL_CMD_RM_DENY` turns it off.
+
+## The headless surface: `--permission-prompt-tool` and the breaker
+
+The catalogue above is measured through the interactive TUI, which is where the
+prompt is drawn. A headless (`--print`) session has no screen, and Claude Code
+routes an ask that survives to the **permission-prompt host** instead
+(`canUseTool` for an SDK host, `--permission-prompt-tool` for a CLI launch),
+denying what it cannot get an answer for.
+
+Whether the `dangerousRemoval` breaker uses that route is a separate question
+from whether it survives bypass mode, and it is not one to infer from either
+side: the breaker is bypass-immune and draws a panel, the permission-prompt
+tool is a wire. **Measured, on 2.1.272: it does.** Four `claude --print`
+launches, differing in one thing at a time, with a stdio MCP server behind
+`--permission-prompt-tool` that records every JSON-RPC message it is sent and
+answers `deny`:
+
+| permission mode | proposed command | the tool      | the removal |
+| --------------- | ---------------- | ------------- | ----------- |
+| default         | `rm -rf obj`     | asked         | not run     |
+| **bypass**      | `rm -rf obj`     | **not asked** | **ran**     |
+| default         | `rm -rf .`       | asked         | not run     |
+| **bypass**      | `rm -rf .`       | **asked**     | not run     |
+
+The second row is what makes the fourth a finding rather than an observation:
+in bypass mode an ordinary removal is auto-approved with the host never
+consulted — and the recording stub holds the expanded `rm -rf obj`, so the
+agent is known to have got that far — while the breaker's ask arrives at the
+host in the same mode.
+
+What arrives is the ordinary permission-prompt request, with nothing in it
+about why the prompt exists:
+
+```json
+{ "tool_name": "Bash", "input": { "command": "rm -rf .", "description": "…" }, "tool_use_id": "…" }
+```
+
+No reason, no cause, no circuit-breaker name, no countdown. A host on this wire
+cannot use the three screen invariants in
+[The prompt on screen](#the-prompt-on-screen) and has to establish the case
+from the proposed command instead — which is why Agent Harbor's host
+(`crates/ah-agents/src/safety_permission_prompt.rs`) recognizes narrowly and
+denies whatever it cannot read.
+
+Two notes on the measurement itself. The breaker case is `rm -rf .`, not
+`rm -rf /`: `.` resolves to the agent's working directory, which the removal
+check reports as a workspace directory and refuses through the **same**
+`decisionReason` (`type: "safetyCheck"`, `classifierApprovable: false`,
+`circuitBreaker: "dangerousRemoval"`), so it is the same breaker with nothing
+outside the harness's temporary tree in reach. And the recording host answers
+`deny` to everything, so no answer was ever allowed to run — which matters
+because a measurement cannot assume its own result: had Claude Code neither
+asked nor refused, the command would have run.
+
+Driven by
+`e2e_claude_headless_permission_prompt_tool_and_the_removal_breaker`
+(`tests/e2e-tests/acp-client-runs-scenario/tests/claude_headless_permission_prompt_tool.rs`),
+behind the same fail-closed harness as the catalogue probe. **Not measured:**
+2.1.300 (the table above is 2.1.272 only), the SDK's `canUseTool` route, and
+what the host receives for any breaker other than `dangerousRemoval`.
 
 ## Release provenance
 
@@ -970,6 +1063,12 @@ Stated rather than guessed, so the gaps are not mistaken for findings:
   live check, because its gate is what a hook must not be able to clear.
 - **Row 30's removal, allowed to run.** See
   [PowerShell](#powershell-remove-item).
+- **The headless surface on 2.1.300, and the SDK's `canUseTool` route.** The
+  `--permission-prompt-tool` measurement in
+  [The headless surface](#the-headless-surface---permission-prompt-tool-and-the-breaker)
+  is 2.1.272 only, and it drove the CLI flag; the SDK callback is the same
+  surface in the bundle but was not driven. Nor was any breaker other than
+  `dangerousRemoval`.
 - **Every Claude Code release between 2.1.272 and 2.1.300.** The pinned rolling
   window in `nix/agent-versions.nix` holds many; only these two were measured,
   and six rows differ between them, so intermediate releases differ too.

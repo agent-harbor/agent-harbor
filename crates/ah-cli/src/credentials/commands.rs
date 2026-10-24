@@ -909,6 +909,10 @@ pub enum AgentKind {
     Agy,
     #[value(name = "antigravity")]
     Antigravity,
+    /// OpenCode: `import` reads its `auth.json` (or `OPENCODE_AUTH_CONTENT`)
+    /// and stores one account per login it can serve; `add` is not
+    /// supported (sign in with `opencode auth login`, then import).
+    Opencode,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -2655,6 +2659,13 @@ async fn add_account(
     refuse_encrypted_on_proxy_store(proxy_device.as_deref(), encrypted, agent_software)?;
 
     let acquisition = match agent {
+        // OpenCode has no login flow Agent Harbor drives: its logins are made
+        // with OpenCode's own `opencode auth login` and imported
+        // (`specs/Remote-LLM-Proxy-Coverage.md` G5).
+        AgentKind::Opencode => anyhow::bail!(
+            "`ah credentials add opencode` is not supported: sign in with `opencode auth login` \
+             (or `/connect` in OpenCode), then run `ah credentials import opencode`"
+        ),
         AgentKind::Codex => {
             acquire(
                 &CodexAgent::new(),
@@ -2824,6 +2835,7 @@ fn agent_kind_to_software(agent: &AgentKind) -> ah_credentials::AgentSoftware {
         AgentKind::Grok => ah_credentials::AgentSoftware::Grok,
         AgentKind::Agy => ah_credentials::AgentSoftware::AntiGravity,
         AgentKind::Antigravity => ah_credentials::AgentSoftware::Antigravity,
+        AgentKind::Opencode => ah_credentials::AgentSoftware::Opencode,
     }
 }
 
@@ -2842,6 +2854,18 @@ async fn import_account(
     json_output: bool,
 ) -> Result<()> {
     use ah_credentials::{Account, storage::write_account_credentials};
+
+    if matches!(agent, AgentKind::Opencode) {
+        return crate::credentials::import_opencode::import_opencode(
+            name,
+            encrypted,
+            passphrase,
+            vault_passphrase,
+            config,
+            json_output,
+        )
+        .await;
+    }
 
     let registry = AccountRegistry::new(config.clone());
     registry.load().await?;
@@ -2941,6 +2965,8 @@ async fn import_account(
             })?;
             (creds, agent_software)
         }
+        // Imported above, one account per login (`import_opencode`).
+        AgentKind::Opencode => anyhow::bail!("OpenCode logins are imported per login"),
     };
 
     // A remote-proxy placeholder login carries no credential: the proxy host
@@ -3439,7 +3465,7 @@ async fn verify_account(
     registry.add_account(account.clone()).await?;
     registry.save().await?;
 
-    let usage = verify_usage(&account, &health).await?;
+    let usage = verify_usage(config, &account, &health).await?;
     if json {
         println!(
             "{}",
@@ -3878,11 +3904,12 @@ fn list_status_label(account: &ah_credentials::Account, compact: bool) -> String
 /// else the API-key requests window a probe reports. `None` when the store
 /// has neither (or does not exist yet and the probe reported nothing).
 async fn verify_usage(
+    config: &CredentialsConfig,
     account: &ah_credentials::Account,
     health: &AccountHealthResult,
 ) -> Result<Option<ah_credentials::RateLimitInfo>> {
     use ah_credentials::LimitSnapshotSource as _;
-    let path = ah_local_db::Database::default_daemon_path()?;
+    let path = verify_database_path(config)?;
     if health.limit_windows.is_empty() && !path.is_file() {
         return Ok(None);
     }
@@ -3923,6 +3950,19 @@ async fn verify_usage(
     .await;
     database.close().await;
     read
+}
+
+/// The daemon database `verify` records the probe's windows in and reads the
+/// usage back from: `daemon.sqlite` under the credentials configuration's
+/// Agent Harbor home when it names one (the layout `AH_HOME` selects; tests
+/// point it at a temporary directory), else the daemon's default database.
+/// Without the first arm a test run of `verify` opened, and migrated, the
+/// developer's own daemon database.
+fn verify_database_path(config: &CredentialsConfig) -> Result<std::path::PathBuf> {
+    match &config.ah_home_override {
+        Some(home) => Ok(home.join("daemon.sqlite")),
+        None => Ok(ah_local_db::Database::default_daemon_path()?),
+    }
 }
 
 fn usage_observation_json(usage: Option<&ah_credentials::RateLimitInfo>) -> serde_json::Value {
@@ -3996,8 +4036,67 @@ mod tests {
             selection_strategy: Default::default(),
             proxy_auto_switch: false,
             base_config_dir: None,
-            ah_home_override: None,
+            // Isolates the daemon database `verify` records in
+            // ([`verify_database_path`]) from the developer's own.
+            ah_home_override: Some(temp_dir.path().join("ah-home")),
         }
+    }
+
+    /// `verify` reads the usage back from the daemon database under the
+    /// configured Agent Harbor home, never the default one (AL19 review: a
+    /// test run used to open, and migrate, the developer's own database).
+    #[tokio::test]
+    async fn verify_usage_uses_the_configured_home_database() -> Result<()> {
+        let temp_dir = tempfile::TempDir::new().expect("temp credentials dir");
+        let config = test_credentials_config(&temp_dir);
+        let account = Account::new("work-al19".to_string(), AgentSoftware::Claude);
+        let home = config.ah_home_override.clone().expect("a home");
+        std::fs::create_dir_all(&home)?;
+        let database = ah_local_db::Database::open_sqlite_path(
+            &home.join("daemon.sqlite"),
+            &ah_local_db::PoolConfig::default(),
+        )
+        .await?;
+        let now_ms = Utc::now().timestamp_millis();
+        let windows = ah_account_limits::parse_limit_headers(
+            ah_account_limits::LimitProvider::AnthropicApi,
+            [
+                ("anthropic-ratelimit-requests-limit", "100"),
+                ("anthropic-ratelimit-requests-remaining", "42"),
+            ],
+            now_ms,
+        );
+        let store = ah_local_db::AccountLimitStore::for_database(&database);
+        for observation in ah_credentials::account_limits::probe_observations(
+            &account,
+            &windows,
+            "device-fixture-al19",
+            now_ms,
+        ) {
+            store
+                .record_observation(ah_local_db::DEFAULT_TENANT_ID, &observation, None, now_ms)
+                .await?;
+        }
+        database.close().await;
+
+        let health = AccountHealthResult {
+            name: account.name.clone(),
+            agent: account.agent,
+            credential_readable: true,
+            credential_valid: true,
+            api_verified: None,
+            new_status: AccountStatus::Active,
+            telemetry: Default::default(),
+            error: None,
+            skipped: false,
+            skip_reason: None,
+            limit_windows: Vec::new(),
+        };
+        let usage = verify_usage(&config, &account, &health)
+            .await?
+            .expect("the usage recorded in the configured home");
+        assert_eq!(usage.requests_used(), Some(58));
+        Ok(())
     }
 
     async fn store_account(
