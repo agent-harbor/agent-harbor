@@ -3722,3 +3722,64 @@ fn test_save_to_scope_writes_through_symlinked_config() {
         "the link target must be updated"
     );
 }
+
+/// Self-Hosted-Fleet M9: a Settings save at the Project and RepoUser scopes
+/// (not only User) is a format-preserving patch committed through the
+/// compare-and-swap writer. Comments and foreign keys survive, and an edit an
+/// editor makes inside the race window is kept and the dialog's keys
+/// re-applied on top of it.
+#[test]
+fn test_settings_dialog_save_keeps_comments_and_a_concurrent_edit() {
+    let (mut log, log_path) = common::create_test_log("save_keeps_comments_concurrent_edit");
+    let log_hint = log_path.display().to_string();
+    let settings = create_test_settings();
+    let temp_dir = tempdir().expect("create temp dir");
+    let project_root = temp_dir.path().to_path_buf();
+
+    for scope in [ConfigurationScope::Project, ConfigurationScope::RepoUser] {
+        let config_path =
+            scope.config_path(Some(&project_root)).expect("config path should resolve");
+        std::fs::create_dir_all(config_path.parent().unwrap()).expect("mkdir .agents");
+        std::fs::write(
+            &config_path,
+            "# project settings\ntop-level-foreign = \"keep-me\" # trailing\n\n\
+             [general]\n# my own key\ncustom-foreign = \"survives\"\n",
+        )
+        .expect("seed config");
+
+        let mut state = SettingsDialogState::new(&settings, Some(project_root.clone()));
+        state.config_scope = scope;
+        state.general.theme = "owned-theme".to_string();
+        config_core::writer::test_hooks::with_external_edit_before_publish(
+            |target| {
+                let mut text = std::fs::read_to_string(target).unwrap();
+                text.push_str("\n# from an editor\n[editor]\ntheirs = true\n");
+                std::fs::write(target, text).unwrap();
+            },
+            || state.save_to_scope(&settings),
+        )
+        .expect("save_to_scope should succeed");
+
+        let contents = std::fs::read_to_string(&config_path).expect("read saved config");
+        writeln!(log, "{scope:?}:\n{contents}").expect("write log");
+        for kept in [
+            "# project settings",
+            "top-level-foreign = \"keep-me\" # trailing",
+            "# my own key",
+            "custom-foreign = \"survives\"",
+            "# from an editor",
+            "theirs = true",
+        ] {
+            assert!(
+                contents.contains(kept),
+                "{scope:?} save lost `{kept}` (log: {log_hint})"
+            );
+        }
+        let doc: toml::Value = contents.parse().expect("saved config parses");
+        assert_eq!(
+            doc.get("general").and_then(|g| g.get("theme")).and_then(|v| v.as_str()),
+            Some("owned-theme"),
+            "{scope:?}: the dialog's own key is written (log: {log_hint})"
+        );
+    }
+}

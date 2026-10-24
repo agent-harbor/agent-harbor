@@ -220,6 +220,18 @@ publish the result if the file changed after the base was read — otherwise an
 edit made in an editor, a `git pull` in the linked repository, or another AH
 process would be silently lost.
 
+The edit operates on the file's format-preserving document model
+(`toml_edit`): comments, blank lines, key order and the formatting of every key
+it does not touch are kept, and a key it replaces keeps its own comment lines
+and trailing comment. A patch that leaves the file byte-for-byte unchanged
+publishes nothing. This applies to every writer of a configuration layer and
+the workspace file, at every scope: `ah config set` and `ah config --delete`,
+`ah servers add/remove`, onboarding, the TUI Settings dialog, `ah server
+remote-tasks`, the always-on voice toggle, `ah extensions enable/disable`, the
+Extras store (`ah extras add/remove/install`) and `ah workspace
+import-legacy-config`. (The `.ah-workspace` marker is a declaration written
+whole by `ah workspace create/enroll`, not a configuration layer.)
+
 No mainstream filesystem offers a content-conditional rename, so AH builds
 compare-and-swap from an **atomic swap** where the platform provides one:
 
