@@ -670,15 +670,9 @@ impl AccountLimitsScheduler {
             .deps
             .collectors
             .iter()
-            .filter(|collector| match collector.rank() {
-                CollectorRank::ProviderApi => {
-                    settings.allows(AccountLimitsCollectorKind::ProviderApi)
-                }
-                CollectorRank::BrowserPage => {
-                    settings.allows(AccountLimitsCollectorKind::BrowserPage)
-                }
-                // Passive ranks are never scheduled.
-                CollectorRank::Passive | CollectorRank::AgentOutput => false,
+            // Passive ranks have no class and are never scheduled.
+            .filter(|collector| {
+                collector_kind(collector.rank()).is_some_and(|kind| settings.allows(kind))
             })
             .cloned()
             .collect();
@@ -823,6 +817,17 @@ impl AccountLimitsScheduler {
         }
         if let Some(until) = state.backoff_until_ms.filter(|until| *until > now_ms) {
             return Standing::BackingOff(until);
+        }
+        // A collector's own pacing (the agent-screen collector's 15 minutes
+        // per account, spec § Rank 3, active, "Paced"): no run, scheduled or
+        // manual, before it has passed since the last one.
+        if let (Some(spacing), Some(last_attempt_ms)) =
+            (collector.min_spacing(), state.last_attempt_at_ms)
+        {
+            let until = last_attempt_ms.saturating_add(duration_ms(spacing));
+            if until > now_ms {
+                return Standing::BackingOff(until);
+            }
         }
         let cannot_serve = matches!(state.last_outcome, Some(CollectorOutcome::Unsupported))
             || state.last_error_code.as_deref()
@@ -1052,6 +1057,13 @@ impl AccountLimitsScheduler {
         };
         let result = collector.collect(reference, &ctx).await;
         let finished_ms = self.deps.clock.now_ms();
+        // Whatever the outcome, what the run had refused locally (collection
+        // mode) replaces the previous run's list.
+        let mut state = state;
+        if let Some(refused) = collector.take_refused_requests(reference) {
+            state.get_or_insert_with(|| empty_state(reference, collector)).refused_requests =
+                refused;
+        }
         self.record(
             account,
             collector,
@@ -1324,11 +1336,14 @@ impl AccountLimitsScheduler {
             // Say whether the configuration, not the credential, is why.
             // Only the ranks a refresh ever runs count (passive ranks are
             // never scheduled, whatever the settings).
+            // A class that is listed but switched off by its own key (the
+            // browser and agent-screen collectors, opt-in fallbacks) is not
+            // what `collectors_disabled` names: the account simply has no
+            // collector, and the CLI then gives the credential's reason.
             let disabled = self.deps.collectors.iter().any(|collector| {
-                matches!(
-                    collector.rank(),
-                    CollectorRank::ProviderApi | CollectorRank::BrowserPage
-                ) && serves(collector)
+                collector_kind(collector.rank())
+                    .is_some_and(|kind| !settings.collectors.contains(&kind))
+                    && serves(collector)
             });
             return Err(if disabled {
                 RefreshRefusal::CollectorsDisabled
@@ -1482,6 +1497,17 @@ fn merge_collected_facts(
     Some(facts)
 }
 
+/// The configuration class of a scheduled collector rank; `None` for the
+/// passive ranks, which are never scheduled.
+fn collector_kind(rank: CollectorRank) -> Option<AccountLimitsCollectorKind> {
+    match rank {
+        CollectorRank::ProviderApi => Some(AccountLimitsCollectorKind::ProviderApi),
+        CollectorRank::AgentScreen => Some(AccountLimitsCollectorKind::AgentScreen),
+        CollectorRank::BrowserPage => Some(AccountLimitsCollectorKind::BrowserPage),
+        CollectorRank::Passive | CollectorRank::AgentOutput => None,
+    }
+}
+
 fn empty_state(account: &AccountRef, collector: &dyn AccountLimitCollector) -> CollectorStateRow {
     CollectorStateRow {
         account_id: account.account_id.clone(),
@@ -1494,6 +1520,7 @@ fn empty_state(account: &AccountRef, collector: &dyn AccountLimitCollector) -> C
         last_outcome: None,
         last_error_code: None,
         updated_at_ms: 0,
+        refused_requests: Vec::new(),
     }
 }
 

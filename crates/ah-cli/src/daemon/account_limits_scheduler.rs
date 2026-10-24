@@ -25,10 +25,12 @@
 //! * the accounts of the registry this daemon's configuration names, each
 //!   with the `AccountRef` `ah_credentials::account_limits::account_ref_for`
 //!   builds (never a refresh token);
-//! * the rank-2 collectors (`collectors()`): `anthropic.oauth_usage`
+//! * the collectors (`collectors()`): the rank-2 `anthropic.oauth_usage`
 //!   (milestones AL10/AL12), `openai_chatgpt.wham_usage` and
-//!   `google_code_assist.retrieve_user_quota` (AL12b); AL13 adds the browser
-//!   collector;
+//!   `google_code_assist.retrieve_user_quota` (AL12b), and the rank-3
+//!   `agent_screen` (AL19, on Unix; it runs only with
+//!   `credentials.account-limits.agent-screen-enabled`); AL13 adds the
+//!   browser collector;
 //! * the daemon database, this host's device id, the system clock and a
 //!   random jitter.
 //!
@@ -89,9 +91,9 @@ async fn build(database_path: &Path) -> Result<AccountLimitsScheduler> {
                 .map_err(|_| "the configuration could not be loaded".to_string())?;
             settings_from_resolved_json(&config.resolved_json)
         }),
-        accounts: Arc::new(RegistryAccountSource::new(registry)),
+        accounts: Arc::new(RegistryAccountSource::new(registry.clone())),
         sessions: Arc::new(DatabaseSessionActivity::new(database, org_id)),
-        collectors: collectors(),
+        collectors: collectors(&registry),
         clock: Arc::new(SystemClock),
         jitter: Arc::new(RandomJitter),
     }))
@@ -101,30 +103,54 @@ async fn build(database_path: &Path) -> Result<AccountLimitsScheduler> {
 /// manual refresh alike (REST, `ah credentials status --refresh` and the
 /// WebUI's Refresh button all reach this scheduler). Each calls its
 /// provider's origin; only the `test-support` build the `ah-cli` tests spawn
-/// honours a loopback override (`ah_account_limits::api_collectors`).
-fn collectors() -> Vec<Arc<dyn ah_account_limits::AccountLimitCollector>> {
-    vec![
+/// honours a loopback override (`ah_account_limits::api_collectors`). The
+/// agent-screen collector reads the stored credentials of `registry`, the
+/// registry the account source lists.
+fn collectors(
+    registry: &ah_credentials::CredentialsConfig,
+) -> Vec<Arc<dyn ah_account_limits::AccountLimitCollector>> {
+    #[cfg_attr(not(unix), allow(unused_mut))]
+    let mut collectors: Vec<Arc<dyn ah_account_limits::AccountLimitCollector>> = vec![
         Arc::new(ah_account_limits::AnthropicOauthUsageCollector::for_daemon()),
         Arc::new(ah_account_limits::ChatgptWhamUsageCollector::for_daemon()),
         Arc::new(ah_account_limits::GoogleCodeAssistQuotaCollector::for_daemon()),
-    ]
+    ];
+    #[cfg(unix)]
+    collectors.push(Arc::new(
+        crate::daemon::agent_screen_collector::AgentScreenCollector::for_daemon(registry.clone()),
+    ));
+    #[cfg(not(unix))]
+    let _ = registry;
+    collectors
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// Milestone AL12b: the daemon registers the three rank-2 collectors.
+    /// Milestone AL12b: the daemon registers the three rank-2 collectors;
+    /// AL19 adds the agent-screen collector on Unix.
     #[test]
     fn the_daemon_registers_every_provider_api_collector() {
-        let ids: Vec<&str> = collectors().iter().map(|collector| collector.id().as_str()).collect();
-        assert_eq!(
-            ids,
-            [
-                "anthropic.oauth_usage",
-                "openai_chatgpt.wham_usage",
-                "google_code_assist.retrieve_user_quota",
-            ]
-        );
+        let registry = ah_credentials::CredentialsConfig::default();
+        let ids: Vec<&str> =
+            collectors(&registry).iter().map(|collector| collector.id().as_str()).collect();
+        let mut expected = vec![
+            "anthropic.oauth_usage",
+            "openai_chatgpt.wham_usage",
+            "google_code_assist.retrieve_user_quota",
+        ];
+        if cfg!(unix) {
+            expected.push("agent_screen");
+        }
+        assert_eq!(ids, expected);
+        let ranks: Vec<_> =
+            collectors(&registry).iter().map(|collector| collector.rank()).collect();
+        if cfg!(unix) {
+            assert_eq!(
+                ranks.last(),
+                Some(&ah_account_limits::CollectorRank::AgentScreen)
+            );
+        }
     }
 }

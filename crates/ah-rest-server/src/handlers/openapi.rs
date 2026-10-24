@@ -184,6 +184,7 @@ use utoipa::OpenApi;
             ah_rest_api_contract::AccountCredentialFactor,
             ah_rest_api_contract::AccountCredentialFacts,
             ah_rest_api_contract::AccountLimitCollector,
+            ah_rest_api_contract::AccountLimitRefusedRequest,
             ah_rest_api_contract::AccountLimits,
             ah_rest_api_contract::AccountLimitsList,
             ah_rest_api_contract::AccountLimitWindowUpdated,

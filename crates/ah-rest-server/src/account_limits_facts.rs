@@ -376,6 +376,7 @@ mod tests {
             last_outcome: Some(outcome),
             last_error_code: None,
             updated_at_ms: at,
+            refused_requests: Vec::new(),
         }
     }
 

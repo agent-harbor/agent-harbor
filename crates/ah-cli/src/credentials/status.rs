@@ -870,6 +870,8 @@ enum RefreshResult {
         until_ms: Option<i64>,
         detail: Option<String>,
         windows: u32,
+        /// The collector that ran, when one did.
+        collector: Option<String>,
     },
     /// Accepted, but no `refresh_finished` arrived within the timeout.
     StillRunning,
@@ -884,6 +886,7 @@ impl RefreshResult {
             until_ms: refused.until_ms,
             detail: refused.detail,
             windows: 0,
+            collector: None,
         }
     }
 }
@@ -1015,6 +1018,7 @@ async fn refresh_accounts(
                         until_ms: finished.until_ms,
                         detail: finished.detail,
                         windows: finished.windows,
+                        collector: finished.collector,
                     },
                 ));
             }
@@ -1067,8 +1071,9 @@ fn is_setup_token(account: Option<&AccountLimits>) -> bool {
 fn no_refresh_source(account: Option<&AccountLimits>) -> &'static str {
     if is_setup_token(account) {
         return "no refresh source: a Claude setup token cannot read the usage API (Claude Code \
-                itself never calls it with one); its limits appear when the proxy carries the \
-                account's traffic";
+                itself never calls it with one), and Claude Code's own /usage reads through the \
+                same scope, so the agent-screen collector does not start it either; its limits \
+                appear when the proxy carries the account's traffic";
     }
     let Some(account) = account else {
         return "no refresh source yet for this account";
@@ -1104,7 +1109,7 @@ fn no_refresh_source(account: Option<&AccountLimits>) -> &'static str {
 /// How one account's refresh went.
 fn refresh_phrase(account: Option<&AccountLimits>, result: &RefreshResult, now_ms: i64) -> String {
     use ah_rest_api_contract::refresh_reason as reason;
-    let (outcome, until_ms, detail, windows) = match result {
+    let (outcome, until_ms, detail, windows, collector) = match result {
         RefreshResult::StillRunning => {
             return "still running when the timeout passed; the table shows what is stored so \
                     far (raise --timeout-seconds to wait longer)"
@@ -1116,7 +1121,14 @@ fn refresh_phrase(account: Option<&AccountLimits>, result: &RefreshResult, now_m
             until_ms,
             detail,
             windows,
-        } => (outcome.as_str(), *until_ms, detail.as_deref(), *windows),
+            collector,
+        } => (
+            outcome.as_str(),
+            *until_ms,
+            detail.as_deref(),
+            *windows,
+            collector.as_deref(),
+        ),
     };
     let until = || {
         until_ms.map_or_else(String::new, |at| {
@@ -1124,6 +1136,10 @@ fn refresh_phrase(account: Option<&AccountLimits>, result: &RefreshResult, now_m
         })
     };
     match outcome {
+        // Milestone AL19: the rank-3 fallback read the agent's own screen.
+        reason::OK if collector == Some("agent_screen") => {
+            format!("refreshed from the agent's own usage screen ({windows} windows)")
+        }
         reason::OK => format!("refreshed from the provider API ({windows} windows)"),
         // A collector would serve the account, but this device's
         // configuration leaves its class out: the credential is not why.
@@ -2080,6 +2096,28 @@ fn render_account_details(
             detail_line(text, 4, &name, &value);
         }
     }
+    // The collectors this device ran for the account, and what the
+    // agent-screen collector's collection mode refused (milestone AL19).
+    for collector in &account.collectors {
+        let outcome = collector.last_outcome.as_deref().unwrap_or("not run yet");
+        detail_line(
+            text,
+            2,
+            &format!("Collector {}", collector.collector),
+            outcome,
+        );
+        if !collector.refused_requests.is_empty() {
+            detail_line(text, 4, "refused requests", "");
+            for refused in &collector.refused_requests {
+                detail_line(
+                    text,
+                    6,
+                    &format!("{}{}", refused.host, refused.path),
+                    &format!("x{}", refused.count),
+                );
+            }
+        }
+    }
     if account.credentials.len() > 1 {
         detail_line(
             text,
@@ -2281,6 +2319,7 @@ mod tests {
             until_ms: None,
             detail: detail.map(str::to_string),
             windows: 0,
+            collector: None,
         };
         let disabled = refresh_phrase(Some(&account), &ended(Some("collectors_disabled")), 0);
         assert!(

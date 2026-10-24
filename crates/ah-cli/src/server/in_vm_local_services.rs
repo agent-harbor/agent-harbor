@@ -6690,6 +6690,7 @@ pub(crate) async fn spawn_session_mitm_proxy(
         monitor_bootstrap: None,
         notification_injector: None,
         task_tracker: Some(tracker.clone()),
+        collection_mode: None,
     };
 
     let proxy = TlsMitmProxy::bind(config).await.context("SC21 A1: bind TlsMitmProxy")?;

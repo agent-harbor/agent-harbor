@@ -496,6 +496,7 @@ async fn exercise_round_trip(log: &mut TestLog, db: &Database) {
         last_outcome: Some(CollectorOutcome::Throttled),
         last_error_code: Some("http_429".into()),
         updated_at_ms: NOW,
+        refused_requests: Vec::new(),
     };
     store.upsert_collector_state(&org, &state).await.expect("collector state");
     assert_eq!(
@@ -512,7 +513,45 @@ async fn exercise_round_trip(log: &mut TestLog, db: &Database) {
     store.upsert_collector_state(&org, &recovered).await.expect("collector state");
     assert_eq!(
         store.collector_states(&org).await.expect("states"),
-        vec![recovered]
+        vec![recovered.clone()]
+    );
+
+    // Milestone AL19: what a run refused round-trips, most frequent first,
+    // and an empty list is stored as none.
+    let refused = |host: &str, path: &str, count: u64| ah_account_limits::RefusedRequest {
+        host: host.into(),
+        path: path.into(),
+        count,
+    };
+    let mut screen = recovered.clone();
+    screen.collector = "agent_screen".into();
+    screen.refused_requests = vec![
+        refused("statsig.example", "CONNECT", 1),
+        refused("api.anthropic.com", "/v1/messages", 3),
+    ];
+    store.upsert_collector_state(&org, &screen).await.expect("agent screen state");
+    let stored = store
+        .collector_state(&org, account, "agent_screen")
+        .await
+        .expect("read state")
+        .expect("a row");
+    assert_eq!(
+        stored.refused_requests,
+        vec![
+            refused("api.anthropic.com", "/v1/messages", 3),
+            refused("statsig.example", "CONNECT", 1),
+        ]
+    );
+    screen.refused_requests.clear();
+    store.upsert_collector_state(&org, &screen).await.expect("agent screen state");
+    assert_eq!(
+        store
+            .collector_state(&org, account, "agent_screen")
+            .await
+            .expect("read state")
+            .expect("a row")
+            .refused_requests,
+        Vec::new()
     );
 }
 

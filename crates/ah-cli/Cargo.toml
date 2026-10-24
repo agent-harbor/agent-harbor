@@ -571,6 +571,9 @@ once_cell = "1.19"
 orgize = "=0.10.0-alpha.10"
 # Decoding desktop captures to refuse blank frames (Design-First M3).
 png = "0.18"
+# The account-limits agent-screen collector runs an agent's TUI in a
+# pseudo-terminal (milestone AL19); the version `ah-recorder` already uses.
+portable-pty = "0.8"
 quinn = { workspace = true }
 # PKCE (RFC 7636) verifier entropy for `ah login --browser`. Pinned to match
 # `ah-vault`'s existing dependency so no new lockfile entry is introduced.

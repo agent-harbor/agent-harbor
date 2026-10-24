@@ -1853,6 +1853,120 @@ pub(crate) fn wrap_command_with_transparent_request_capture_backend(
     ))
 }
 
+/// What an agent-screen collection (Account Limits Dashboard AL19) needs to
+/// wrap an agent in the capture proxy: the proxy, the routes and origins the
+/// transparent-capture launch uses for that agent, and the connect
+/// redirector (the Node shim for Node agents, else the native shim).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CollectionCapturePlan {
+    /// The `llm-api-proxy` executable.
+    pub proxy: PathBuf,
+    /// `HOST=UPSTREAM` routes, as `--route` takes them.
+    pub routes: Vec<String>,
+    /// The origin addresses the redirector sends to the listener.
+    pub origins: Vec<SocketAddr>,
+    /// The Node connect-redirect preload, for Node agents.
+    pub node_connect_shim: Option<PathBuf>,
+    /// The native command-trace shim, for every other agent.
+    pub native_shim: Option<PathBuf>,
+}
+
+impl CollectionCapturePlan {
+    /// The plan of a transparent-capture launch of `agent` on this host
+    /// (the same routes, origins, proxy and shims as
+    /// [`wrap_command_with_transparent_request_capture_backend`], with its
+    /// environment overrides), or `None` when the host cannot provide one.
+    pub fn for_agent(agent: AgentSoftware) -> Option<Self> {
+        let routes = request_capture_routes(agent);
+        if routes.is_empty() {
+            return None;
+        }
+        let origins = request_capture_origins(&routes);
+        if origins.is_empty() {
+            return None;
+        }
+        let proxy = find_llm_api_proxy_bin()?;
+        let node_connect_shim = request_capture_node_connect_shim(agent);
+        let native_shim = match node_connect_shim {
+            Some(_) => None,
+            None => Some(find_native_command_trace_shim_for_proxy(&proxy)?),
+        };
+        Some(Self {
+            proxy: PathBuf::from(proxy),
+            routes,
+            origins,
+            node_connect_shim,
+            native_shim,
+        })
+    }
+
+    /// The `raw-tls-mitm-launch` arguments that run `program args` in
+    /// collection mode (`--collection-mode <agent>`, spec § Rank 3, active,
+    /// "No model quota"): only the agent's allow-list is forwarded, every
+    /// other request is refused locally and counted in `out_dir`. The child
+    /// inherits the caller's stdio (the collector's pseudo-terminal or
+    /// pipes), trusts the per-run CA through every injected variable, and is
+    /// told to use the listener as its HTTP(S) proxy as well as being
+    /// connect-redirected, so a host without a route reaches the listener
+    /// too and is refused rather than dialled. No plaintext artifact, request
+    /// log, session attribution or notification socket is asked for: a
+    /// collection is not a session.
+    pub fn wrapper_args(
+        &self,
+        agent: AgentSoftware,
+        out_dir: &Path,
+        program: &Path,
+        args: &[String],
+    ) -> Vec<String> {
+        let mut wrapper = vec![
+            "raw-tls-mitm-launch".to_string(),
+            "--out-dir".to_string(),
+            out_dir.to_string_lossy().to_string(),
+            "--inherit-child-stdio".to_string(),
+            "--collection-mode".to_string(),
+            agent.cli_arg().to_string(),
+            "--inject-node-extra-ca".to_string(),
+            "--inject-curl-ca".to_string(),
+            "--inject-codex-ca".to_string(),
+        ];
+        append_raw_mitm_proxy_child_env(&mut wrapper);
+        for route in &self.routes {
+            wrapper.push("--route".to_string());
+            wrapper.push(route.clone());
+        }
+        for origin in &self.origins {
+            wrapper.push("--origin".to_string());
+            wrapper.push(origin.to_string());
+        }
+        if let Some(path) = &self.node_connect_shim {
+            wrapper.push("--node-connect-shim".to_string());
+            wrapper.push(path.to_string_lossy().to_string());
+        } else if let Some(path) = &self.native_shim {
+            if matches!(agent, AgentSoftware::Claude | AgentSoftware::Codex) {
+                wrapper.push("--native-hide-preload-skip-count".to_string());
+                wrapper.push("2".to_string());
+            }
+            wrapper.push("--shim".to_string());
+            wrapper.push(path.to_string_lossy().to_string());
+        }
+        for key in ["AH_CMDTRACE_LOG", "STACKABLE_HOOKS_LOG"] {
+            wrapper.push("--child-env-template".to_string());
+            wrapper.push(format!("{key}=0"));
+        }
+        if let Some(upstream_ca_cert) = std::env::var_os("AH_REQUEST_CAPTURE_UPSTREAM_CA_CERT")
+            .map(PathBuf::from)
+            .filter(|path| path.is_file())
+        {
+            wrapper.push("--upstream-ca-cert".to_string());
+            wrapper.push(upstream_ca_cert.to_string_lossy().to_string());
+        }
+        wrapper.push("--".to_string());
+        wrapper.push(program.to_string_lossy().to_string());
+        wrapper.extend(args.iter().cloned());
+        wrapper
+    }
+}
+
 /// Add the session's first-response `ah agent monitor` bootstrap (Agent
 /// Notification Channel M9) to a transparent-capture wrapper command line
 /// built by [`wrap_command_with_transparent_request_capture_backend`]: the

@@ -30,7 +30,12 @@
 //!   jittered interval, the backoff and `Retry-After` (AL10);
 //! * [`api_collectors`]: the rank-2 provider API collectors (AL10 brings
 //!   `anthropic.oauth_usage`; AL12b `openai_chatgpt.wham_usage` and
-//!   `google_code_assist.retrieve_user_quota`).
+//!   `google_code_assist.retrieve_user_quota`);
+//! * [`variants`]: variant recognition, the declared known shapes of a
+//!   surface and the exactly-one rule (AL19; AL24 applies it to the bodies
+//!   and pages);
+//! * [`screens`]: the agents' own usage screens, their pure parsers and the
+//!   collection-mode allow-lists the capture proxy enforces (AL19).
 //!
 //! The storage is `ah_local_db::AccountLimitStore`, which depends on this
 //! crate. This crate depends on neither `ah-local-db` nor `ah-credentials`:
@@ -46,6 +51,8 @@ pub mod headers;
 pub mod merge;
 pub mod model;
 pub mod schedule;
+pub mod screens;
+pub mod variants;
 
 pub use api_collectors::{
     ANTHROPIC_OAUTH_USAGE, AnthropicOauthUsageCollector, ChatgptWhamUsageCollector,
@@ -54,7 +61,7 @@ pub use api_collectors::{
 };
 pub use collector::{
     AccountHeaders, AccountLimitCollector, AccountRef, CollectContext, CollectError,
-    CollectedLimits, CollectorId, CollectorRank,
+    CollectedLimits, CollectorId, CollectorRank, RefusedRequest,
 };
 pub use schedule::{
     IntervalBounds, IntervalReason, NextCollection, exponential_backoff_ms, next_collection,

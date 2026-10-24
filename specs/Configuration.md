@@ -1515,8 +1515,9 @@ refresh-enabled = false        # unattended refresh by this device's daemon
 base-interval = "30m"          # the adaptive interval starts here
 min-interval = "2m"            # and is clamped to [min-interval, max-interval]
 max-interval = "4h"
-collectors = ["provider_api", "browser_page"]   # collector classes this device may run
+collectors = ["provider_api", "agent_screen", "browser_page"]   # collector classes this device may run
 browser-enabled = false        # the browser collector also needs this
+agent-screen-enabled = false   # the agent-screen collector also needs this
 sync-server = ""               # a [servers.<name>] to sync with (empty = none)
 ```
 
@@ -1544,6 +1545,17 @@ sync-server = ""               # a [servers.<name>] to sync with (empty = none)
   and the 6-hour drift backoff are not configurable.
 - **Manual refresh** (milestone AL11) works with `refresh-enabled = false`; it
   is still subject to backoff, the signed-out stop and the per-host cap.
+- **The agent-screen collector** (milestone AL19) reads an account's limits
+  from the agent's own usage screen (Claude Code `/usage`, Codex's rate-limit
+  read, Gemini CLI's quota rows) by starting the agent headless, behind the
+  capture proxy in collection mode, which refuses every request but the
+  agent's usage call. Because it starts agent processes on this device, it
+  runs only when `agent_screen` is in `collectors` **and**
+  `agent-screen-enabled` is true; the default is off (Account-Limits-Dashboard.md,
+  Open Question 10). A manual refresh is bound by the same two keys. It is a
+  fallback: it runs for an account only when the provider API collector cannot
+  serve it, at most one run at a time per device, and at most once every 15
+  minutes per account.
 - **Types.** `ah_config_types::account_limits::{AccountLimitsConfig,
 UsageRefreshAliasConfig}` (carried by `credential_storage::CredentialsConfig`),
   resolved by `AccountLimitsSettings::resolve`; the scheduler reads them through

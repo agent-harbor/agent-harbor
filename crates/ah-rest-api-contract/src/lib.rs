@@ -589,6 +589,7 @@ pub fn openapi_schema() -> utoipa::openapi::OpenApi {
             account_limits::AccountCredentialFactor,
             account_limits::AccountCredentialFacts,
             account_limits::AccountLimitCollector,
+            account_limits::AccountLimitRefusedRequest,
             account_limits::AccountLimits,
             account_limits::AccountCredentialSummary,
             account_limits::AgentCredentialSummary,

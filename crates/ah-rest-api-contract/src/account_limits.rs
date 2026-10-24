@@ -208,6 +208,26 @@ pub struct AccountLimitCollector {
     pub next_due_at_ms: Option<i64>,
     /// No run before this time.
     pub backoff_until_ms: Option<i64>,
+    /// What the collector's last run refused locally instead of sending to
+    /// the provider, by host and path template (the agent-screen collector's
+    /// collection mode, milestone AL19); empty for every other collector.
+    /// Never a body, a header or a query string.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub refused_requests: Vec<AccountLimitRefusedRequest>,
+}
+
+/// One request a collection refused locally (spec § Collectors, "Rank 3,
+/// active: the agents' own usage screens").
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct AccountLimitRefusedRequest {
+    /// The origin host.
+    pub host: String,
+    /// The path template: the path without its query, identifiers replaced
+    /// by `{id}`.
+    pub path: String,
+    /// How many requests to it the run refused.
+    pub count: u64,
 }
 
 /// One account's limits, as of the response.

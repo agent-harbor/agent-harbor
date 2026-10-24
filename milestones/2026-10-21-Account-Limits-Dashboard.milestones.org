@@ -2759,7 +2759,7 @@
 
 ** AL19: Agent-screen collector: the agents' own usage screens, headless
    :PROPERTIES:
-   :status: planned
+   :status: partially_completed
    :depends_on: AL2b AL10 AL11
    :complexity: large
    :END:
@@ -2789,71 +2789,249 @@
       command, an expired or near-expiry credential starts no run, and a run
       leaves no session, recording or change in the operator's agent home.
 
+*** Status
+    Partially completed (2026-10-24). Every deliverable is implemented and
+    every automated verification passes under cargo nextest, except the
+    real-agent test, which is opt-in and was not run (below). The
+    just-recipe legs wait on this worktree's snapshot daemon (operator
+    sudo); the NEEDS-LIVE step waits on the operator (after the batched
+    re-pin). The spec deliverable is done from the client sources; the
+    parts only the live step can settle are marked so.
+
+    - *Framework.* =ah_account_limits::variants= (=Variant=, =read_variant=:
+      exactly one recogniser or =unknown_variant=, then a strict parse or a
+      field class, no partial reading; =is_variant_id= is the registry
+      grammar). =ah_account_limits::screens=: =ScreenSurface= (the three
+      registry surfaces), =ScreenRoute= (=ClaudePrintUsage=,
+      =ClaudeUsageScreen=, =CodexAppServer=, =CodexStatusScreen=,
+      =GeminiModelScreen=, preferred first), =read_screen= over
+      =ScreenInput= (text and =ScreenClock=) into =ScreenState=
+      (=Reading=, =SignedOut=, =NoPlanUsage=, =NoReading=), and the
+      collection-mode allow-lists (=collection_allow_list=,
+      =collection_allows=, =request_path_template=). Sixteen variants, each
+      cited in its parser: Claude Code from the 2.1.300 bundle (the =local=
+      =usage= command's text and the TUI's wide layout), Codex from
+      =third-party/codex= (=GetAccountRateLimitsResponse=, the =/status=
+      card), Gemini CLI from =third-party/gemini-cli= at 76e4d7c04.
+    - *Gemini finding (source).* In the studied Gemini CLI, =/stats= no
+      longer prints quota rows ("Use /model to view model quota
+      information"); =/model= refreshes the quota and draws "Model usage".
+      The driver types =/model=. The registry surface keeps its id
+      (=google_code_assist.gemini_cli_stats=).
+    - *=claude -p /usage= (source).* The non-interactive =usage= command is
+      =type: "local"= (no model turn of its own) and prints a preamble and
+      =Current session: N% used · resets Oct 25, 3pm (UTC)= lines (the
+      bundle's =h()=); a credential without plan usage gets the cost summary,
+      no credential "Not logged in · Please run /login". Whether the CLI's
+      startup itself makes a model call is irrelevant to the quota
+      (collection mode refuses it) and is what the live step's
+      =refused_requests= shows.
+    - *Collection mode.* =llm-api-proxy raw-tls-mitm-launch --collection-mode
+      <agent>= (=llm_api_proxy::collection_mode::CollectionGuard=): the gate
+      runs before every other stage on HTTP/1.1 (WebSocket upgrades
+      included) and HTTP/2, answers =403= with a fixed body, and also refuses
+      a =CONNECT= to an unrouted host (tunnelled outside collection mode).
+      Refusals are counted by host and path template (no query) and
+      rewritten to =<out-dir>/collection-refused.json= after each one, so a
+      killed run still reports them. An agent without an allow-list is
+      refused before any side effect.
+    - *Collector.* =ah_cli::daemon::agent_screen_collector::AgentScreenCollector=
+      (=agent_screen=, rank 3, Unix only), registered by
+      =daemon::account_limits_scheduler::collectors=. The scheduler gained
+      =AccountLimitCollector::min_spacing= (15 minutes, applied as a backoff
+      for ticks and manual refreshes alike, with the injected clock) and
+      =take_refused_requests= (stored after every run, whatever its
+      outcome). One pseudo host serializes runs per device (plus a lock in
+      the collector). Each run: no launch when the access token expires
+      within 10 minutes; a throwaway home and an empty working directory
+      under the system temporary directory, removed at the end; the stored
+      credential projected without its refresh token; =TZ=UTC=, a scrubbed
+      environment; the capture wrapper
+      (=agent_launchers::CollectionCapturePlan=, the transparent-capture
+      routes, origins and shims, plus =HTTPS_PROXY= to the listener). Print
+      and app-server routes run on pipes; screen routes in a 120×40
+      =portable-pty= with =vt100=. A sign-in screen ends the run before the
+      command (no key) or after it (only the command); an unknown screen is
+      drift once the agent has drawn after the command and gone quiet; an
+      agent that draws nothing is hung and the 60 s bound kills its process
+      group (=timeout=). Closing keys: Esc for Claude =/usage= and Gemini
+      =/model=, with up to a second for the agent to take them.
+    - *Configuration.* =AccountLimitsCollectorKind::AgentScreen=,
+      =credentials.account-limits.agent-screen-enabled= (default false, Open
+      Question 10's proposal), the default =collectors= list now
+      =provider_api, agent_screen, browser_page=. =collectors_disabled= now
+      names only a class left out of =collectors=; a class switched off by
+      its own key (browser, agent screen) is a plain =no_collector=, so the
+      CLI keeps giving the credential's reason. =ah config= accepts the key.
+      =regen-config-schema= ran and produced no change: the generated schema
+      does not render the =[credentials.account-limits]= sub-table.
+    - *Store and surfaces.* Migration =20261024000100_account_limit_refused_requests=
+      (SQLite and PostgreSQL, a nullable JSON column; manifest pins
+      appended). =CollectorStateRow::refused_requests= (at most 32, most
+      frequent first), =collectors[].refused_requests= in REST (OpenAPI
+      golden regenerated, TypeScript type added), and the single-account view
+      of =ah credentials status <account>= lists each collector's outcome and
+      its refused requests. =--refresh= says "refreshed from the agent's own
+      usage screen"; the setup-token message now says the agent screen does
+      not start either.
+    - *Fixture agent.* =mock-agent-usage= in =crates/mock-agent=
+      (=--flavor claude|codex|gemini=, a JSON script): Claude's =-p /usage=
+      and TUI, Codex's app server, Gemini's TUI; usage calls through
+      =HTTPS_PROXY= to =ah-cred-test-server=; sign-in, unknown and hung
+      screens, a prompt or a token refresh at start, a key/method log, a
+      launch log and a life-long lock (proves runs never overlap). The fixture
+      provider gained counted inference routes (=/v1/responses=,
+      =/backend-api/codex/responses=, Code Assist =generateContent= and
+      siblings).
+    - *Breakage registry.* The three surfaces and their sixteen variant ids
+      on =agent_output= (snapshot appended; =tests/registry.rs= checks them
+      against =surface_variant_ids=). The builder property test now builds
+      single-name changed fields on =proxy_header= and =agent_output=, as the
+      contract requires (the first =agent_output= tuples made it generate
+      paths the validator rightly refuses). Server first: the Breakage
+      Ingestion deployment must take this registry before a client reports
+      on these surfaces (AL22).
+    - *Deviations.* (1) No refresh token is projected, so there is no
+      write-back (the spec assumed one); the token endpoints are also off
+      every allow-list. (2) The driver falls back to a later route only when
+      an earlier one is unavailable (Claude: printed nothing; Codex: the
+      app server lacks =initialize= or the method), never on drift. (3) The
+      Codex =/status= variant reads the =codex= bucket's =5h= and =weekly=
+      rows only; a card with other buckets drifts (the app server is
+      preferred). (4) No first-run dialog rule exists yet: none is known for
+      a projected home under =-p= or the app server, and Gemini's are
+      unconfirmed; an unknown dialog is drift. (5) The plan an agent reports
+      is not recorded as a fact. (6) Collector state =last_variant= (spec
+      rule 6) is not stored yet; drift is logged with surface, variant and
+      class (never text).
+    - *Test runs* (2026-10-24, AH_TEST_RESOURCE_GUARD=1 cargo nextest inside
+      scripts/nix-env.sh, after =cargo build -p llm-api-proxy -p mock-agent
+      -p ah-command-trace-shim=): ah-account-limits, ah-cred-test-server,
+      ah-config-types, ah-breakage-report and ah-rest-api-contract 739 of
+      739 (5 skipped, pre-existing); ah-account-limits =--features
+      test-support= 76 of 76; ah-breakage-report =--features test-registry=
+      48 of 48; ah-local-db migration_policy, account_limits_store,
+      account_limit_changes and the account_limits tests under
+      =scripts/with-ephemeral-postgres.sh= 19 of 19; llm-api-proxy
+      =collection_mode= and the =collection_mode= unit tests 5 of 5;
+      llm-api-proxy =account_limits_recording=, =collection_mode=,
+      =raw_tls_mitm= and the account-limits and collection-mode unit tests
+      37 of 37; ah-rest-server and ah-credentials (=account_limits_api=,
+      =account_limits_scheduler=, the account_limits, data_auth and
+      account_ref tests, =credentials_api=, =data_endpoint_auth=) 82 of 82;
+      ah-cli (=credentials_status=, =account_limits_capture_launch=,
+      =account_limits_scheduler_spawn=, =account_limits_agent_screen=,
+      =cli_doc_flag_parity=, =credentials_commands=, the credentials::,
+      account_limits and agent_screen unit tests) 191 of 193: the known
+      =cli_doc_flag_parity= fix-proxy-trust failure, and
+      =credentials::commands::tests::verify_by_alias_updates_exact_same_name_agent_account=,
+      which fails opening a database another worktree's binary migrated
+      ("migration 20261022000200 is back-dated: version 20261023000100 is
+      already applied"; neither is this change's migration). The
+      =account_limits_agent_screen= binary passed 6 of 6 three runs in a row.
+      js-libs/rest-client =yarn typecheck= clean. cargo clippy --locked
+      --all-targets -D warnings clean for ah-account-limits (also with
+      =test-support=), ah-config-types, ah-cred-test-server,
+      ah-breakage-report, ah-rest-api-contract, ah-rest-server,
+      llm-api-proxy, mock-agent and ah-cli, and for ah-local-db's lib and its
+      =account_limits_store= and =migration_policy= tests.
+    - *Falsifying mutations.* (a) The collector's wrapper without
+      =--collection-mode=: the e2e test fails at "no prompt reached an
+      inference endpoint" (3 calls, one per agent). (b) The driver pressing
+      Enter while an unknown or half-drawn screen is up: the login test fails
+      (=/model=, then two carriage returns, in the key log). A variant that presses Enter only just
+      before the kill on drift is *not* caught: the agent is killed before it
+      reads the key (weak spot below). (c) =read_variant= taking the first
+      of several matches: =exactly_one_recogniser_must_match= fails. (d)
+      The HTTP/2 collection gate removed: =collection_mode_forwards_only_the_allow_list=
+      fails (the HTTP/2 inference request answered 200). (e)
+      =min_spacing= =None=: the pacing test fails ("expected a backoff
+      refusal", the collector ran again after 10 minutes). (f) The expiry
+      margin removed: the expiring-credential test fails at the token
+      expiring in 9 minutes.
+    - *Weak spots.* Everything about the real agents is from their sources
+      and the 2.1.300 bundle, not the wire: the allow-lists are minimal
+      (usage only, plus =loadCodeAssist= for Gemini), and a real agent whose
+      startup needs another call may fail its run; =refused_requests= will
+      say which. Real Claude Code and Gemini CLI must honour =HTTPS_PROXY=
+      or the redirector for a host without a route; a call that escapes both
+      would not be refused (the routes cover the provider hosts). Readiness
+      of a TUI is "the first screen stayed unchanged for 1.5 s"; an agent
+      that animates its first screen reaches the bound. Keys typed just
+      before a kill may go unread, so the key-log test proves only keys the
+      agent read. =e2e_real_agents_read_their_screens_against_the_fixture_provider=
+      did not run (the agents are in the operator's profile, not the dev
+      shell, and their startup calls are unconfirmed).
+
 *** Deliverables
-    - [ ] Collection mode in =llm-api-proxy=: =raw-tls-mitm-launch --collection-mode <agent>= forwards only the requests on that agent's allow-list and answers every other request (WebSocket upgrades included) locally with an error, without contacting the provider; refused requests are counted by host and path template. The allow-lists are constants in =ah_account_limits::screens= (shared by the proxy and the collector), each entry cited to the agent's client source.
-    - [ ] =ah_account_limits::variants=: the small shared framework of spec § "Variant recognition" (a declared list of known variants, each an id, a structural recogniser and a parse function; exactly one must match; no partial reading). AL24 applies it to the browser and body parsers.
-    - [ ] =ah_account_limits::screens=: pure parsers over the terminal emulator's text grid and over the structured answers (=claude -p /usage= output, Codex =account/rateLimits/read=), one variant per known screen layout, with screen fixtures (invented values, including an invented email and organization name that must never surface).
-    - [ ] =AgentScreenCollector= in =ah-cli=, injected by the daemon runtime as AL10 injects =anthropic.oauth_usage=: per-agent drivers (structured route first where the agent's version supports it, else the screen in a pseudo-terminal of 120×40 with =vt100=), launched through the AL2b projection (throwaway home, empty working directory, the account's stored credential), no =.ahr= recording and no session row, a 60 s bound that kills the process group, one run per device at a time and 15 minutes per account. An expired credential, or one that expires within 10 minutes, returns =CredentialExpiredAwaitingAgentRefresh= without launching. A login, OAuth or device-code screen returns =SignedOut= with no further input; known first-run dialogs are answered only by explicit per-variant rules.
-    - [ ] Configuration: the collector kind =agent_screen= in =AccountLimitsCollectorKind= and =credentials.account-limits.agent-screen-enabled= (default false) in =crates/ah-config-types/src/account_limits.rs=, documented in specs/Configuration.md and specs/configuration-keys-inventory.md; the generated schema regenerated.
-    - [ ] =refused_requests= in =account_limit_collector_state= (one additive migration, SQLite and Postgres), shown by =ah credentials status <account>= and in =collectors[]= of the REST list.
-    - [ ] The fixture agent: =crates/mock-agent= extended to render a scripted usage screen per agent in a pseudo-terminal, make its usage call to =ah-cred-test-server=, and on request show a login screen or an unknown screen, or send a prompt at startup; it logs the keystrokes it receives.
-    - [ ] Breakage registry: each screen surface (=anthropic.claude_code_usage=, =openai_chatgpt.codex_status=, =google_code_assist.gemini_cli_stats=) and its variant ids added to =ah_breakage_report::registry= with the snapshot updated, server first (coordinated with the Breakage Ingestion API campaign's deployment).
-    - [ ] Spec: replace the *U* marks of the drivers table with what the live step found, record whether =claude -p /usage= runs without a model call, and record the setup-token finding under Open Question 7.
+    - [x] Collection mode in =llm-api-proxy=: =raw-tls-mitm-launch --collection-mode <agent>= forwards only the requests on that agent's allow-list and answers every other request (WebSocket upgrades included) locally with an error, without contacting the provider; refused requests are counted by host and path template. The allow-lists are constants in =ah_account_limits::screens= (shared by the proxy and the collector), each entry cited to the agent's client source.
+    - [x] =ah_account_limits::variants=: the small shared framework of spec § "Variant recognition" (a declared list of known variants, each an id, a structural recogniser and a parse function; exactly one must match; no partial reading). AL24 applies it to the browser and body parsers.
+    - [x] =ah_account_limits::screens=: pure parsers over the terminal emulator's text grid and over the structured answers (=claude -p /usage= output, Codex =account/rateLimits/read=), one variant per known screen layout, with screen fixtures (invented values, including an invented email and organization name that must never surface).
+    - [x] =AgentScreenCollector= in =ah-cli=, injected by the daemon runtime as AL10 injects =anthropic.oauth_usage=: per-agent drivers (structured route first where the agent's version supports it, else the screen in a pseudo-terminal of 120×40 with =vt100=), launched through the AL2b projection (throwaway home, empty working directory, the account's stored credential), no =.ahr= recording and no session row, a 60 s bound that kills the process group, one run per device at a time and 15 minutes per account. An expired credential, or one that expires within 10 minutes, returns =CredentialExpiredAwaitingAgentRefresh= without launching. A login, OAuth or device-code screen returns =SignedOut= with no further input; known first-run dialogs are answered only by explicit per-variant rules.
+    - [x] Configuration: the collector kind =agent_screen= in =AccountLimitsCollectorKind= and =credentials.account-limits.agent-screen-enabled= (default false) in =crates/ah-config-types/src/account_limits.rs=, documented in specs/Configuration.md and specs/configuration-keys-inventory.md; the generated schema regenerated.
+    - [x] =refused_requests= in =account_limit_collector_state= (one additive migration, SQLite and Postgres), shown by =ah credentials status <account>= and in =collectors[]= of the REST list.
+    - [x] The fixture agent: =crates/mock-agent= extended to render a scripted usage screen per agent in a pseudo-terminal, make its usage call to =ah-cred-test-server=, and on request show a login screen or an unknown screen, or send a prompt at startup; it logs the keystrokes it receives.
+    - [x] Breakage registry: each screen surface (=anthropic.claude_code_usage=, =openai_chatgpt.codex_status=, =google_code_assist.gemini_cli_stats=) and its variant ids added to =ah_breakage_report::registry= with the snapshot updated, server first (coordinated with the Breakage Ingestion API campaign's deployment).
+    - [ ] Spec (done from the client sources; the live findings pending): replace the *U* marks of the drivers table with what the live step found, record whether =claude -p /usage= runs without a model call, and record the setup-token finding under Open Question 7.
 
 *** Verification
     - test_name: test_agent_screen_parsers_read_every_known_variant
       file: crates/ah-account-limits/tests/agent_screens.rs
       description: Every known screen and structured-answer fixture of the three agents yields its windows (kinds, scopes, used_percent, reset_at in the fixture's timezone). An unknown screen fixture, and the screen of an unrelated command, yield Drift with error_class unknown_variant and no window.
-      status: pending
+      status: passing (2026-10-24, AH_TEST_RESOURCE_GUARD=1 cargo nextest run -p ah-account-limits inside scripts/nix-env.sh; 18 known fixtures, 9 unknown or unrelated-command fixtures, a changed-row fixture and the Europe/Sofia clock; mutation (c) above)
       vacuity_guard: Each known fixture yields at least one window, and the fixture list is non-empty for each agent.
       negative_control: The screen of an unrelated command (a help screen) yields no window.
     - test_name: test_agent_screen_errors_and_logs_carry_no_screen_text
       file: crates/ah-account-limits/tests/agent_screens.rs
       description: The fixtures carry an invented email, organization name and usage values as seeded markers. Across every parse outcome, error values and the captured log contain none of them (a count is reported, never the marker).
-      status: pending
+      status: passing (2026-10-24, same run; every input through every route, the leak counts are printed, never a marker)
       vacuity_guard: The markers occur in the fixtures the test reads.
     - test_name: e2e_agent_screen_collector_reads_the_fixture_agent_without_inference
       file: crates/ah-cli/tests/account_limits_agent_screen.rs
       description: The daemon's collector drives the fixture agent for a Claude, a Codex and a Gemini account against ah-cred-test-server. Windows are recorded with source agent_output and the screen's source_detail; the usage endpoint counts one call per run; the inference endpoints count zero calls although the fixture agent sends a prompt at startup, and refused_requests counts that request by host and path template.
-      status: pending
+      status: passing (2026-10-24, AH_TEST_RESOURCE_GUARD=1 cargo nextest run -p ah-cli --test account_limits_agent_screen inside scripts/nix-env.sh, through the production scheduler's manual refresh; the falsifying mutation (a) makes the inference count 3)
       falsifying_mutation: Launching without collection mode makes the inference count 1.
       allowed_mocks: ah-cred-test-server replaces the providers and the fixture agent replaces the real agents (no real accounts in CI; the real agents' screens and startup calls change with each release). The daemon, the store, the capture proxy, the pseudo-terminal and the terminal emulator are real.
     - test_name: e2e_agent_screen_collector_stops_at_a_login_screen
       file: crates/ah-cli/tests/account_limits_agent_screen.rs
       description: A fixture agent that shows a login screen yields SignedOut. Its keystroke log holds only the screen's command; no key reaches the login screen.
-      status: pending
+      status: passing (2026-10-24, same run; a sign-in screen after the command leaves =/model= and a carriage return in the key log, one at start leaves it empty, Claude's "Not logged in" is SignedOut, an unknown screen is Drift with no further key; mutation (b) fails it)
       falsifying_mutation: A driver that presses Enter on an unrecognised screen adds a keystroke and turns the test red.
       allowed_mocks: As above.
     - test_name: test_agent_screen_collector_never_starts_on_an_expiring_credential
       file: crates/ah-cli/tests/account_limits_agent_screen.rs
       description: An access token that has expired, or expires within 10 minutes, returns CredentialExpiredAwaitingAgentRefresh; the fixture agent is never launched and the fixture token endpoint counts zero calls.
-      status: pending
+      status: passing (2026-10-24, same run; also a Claude setup token, never started, and a token refresh the agent attempts, refused locally and listed in refused_requests; mutation (f) fails it)
       negative_control: A token valid for an hour launches the agent once.
     - test_name: test_agent_screen_run_leaves_no_session_trace
       file: crates/ah-cli/tests/account_limits_agent_screen.rs
       description: After a run there is no .ahr file and no session row, a seeded stand-in for the operator's agent home is byte-identical, and the throwaway home is gone.
-      status: pending
+      status: passing (2026-10-24, same run; the seeded stand-in is the daemon process's HOME)
     - test_name: test_agent_screen_collector_paces_and_honours_its_switch
       file: crates/ah-cli/tests/account_limits_agent_screen.rs
       description: Three accounts due at once run one at a time; an account is not collected again within 15 minutes (injected clock); with agent-screen-enabled false nothing runs and a manual refresh answers 409 no_collector for an account only this collector supports; a hung fixture agent is killed at 60 s and records a timeout.
-      status: pending
+      status: passing (2026-10-24, same run; the hung agent is killed at a 5 s bound instead of 60 s, which =the_run_bounds_are_the_spec_s= pins; switched off, the refusal is =no_collector= without the =collectors_disabled= detail; mutation (e) fails it)
     - test_name: e2e_real_agents_read_their_screens_against_the_fixture_provider
       file: crates/ah-cli/tests/account_limits_agent_screen.rs
       description: Where the real claude, codex and gemini binaries are installed (the development shell), each is driven against ah-cred-test-server through its base-URL override; the screen parses to the fixture's windows and the inference endpoints count zero calls. A missing binary is reported as a skip with its reason, never as a pass.
-      status: pending
+      status: pending (not run: opt-in with AH_TEST_REAL_AGENT_SCREENS=1; it records a skip with its reason otherwise. The agents are in the operator's profile, not the development shell, and their startup calls are unconfirmed until the live step)
       allowed_mocks: ah-cred-test-server replaces the providers (no real accounts in tests).
     - test_name: just test-rust-package ah-account-limits agent_screens
       description: The screen parser tests.
-      status: pending
+      status: pending (not run: snapshot daemon restart pending operator sudo; the tests pass under cargo nextest, above)
     - test_name: just test-rust-package ah-cli account_limits_agent_screen
       description: The collector tests (they spawn the fixture agent and the capture proxy).
-      status: pending
+      status: pending (not run: snapshot daemon restart pending operator sudo; the tests pass under cargo nextest, above)
 
 *** Manual steps required
-    NEEDS-LIVE (the operator, on their workstation, with their own accounts):
+    NEEDS-LIVE (the operator, on their workstation, with their own accounts,
+    after the batched re-pin that brings this change to the workstation's
+    =ah= and its daemon, not before; =claude=, =codex= and =gemini= must be
+    on the daemon's =PATH=, or named by =AH_CLAUDE_BINARY=, =AH_CODEX_BINARY=,
+    =AH_GEMINI_BINARY=):
 
-    1. =ah config --user credentials.account-limits.agent-screen-enabled true=.
-    2. For one Claude account signed in with =/login=, one Codex account and one Gemini account: =ah credentials status --refresh <agent>:<name>=. AGE reads "agent", and the windows match the agent's own screen as the operator sees it when they open it themselves, and the provider-API reading within a few points.
+    1. =ah config --user credentials.account-limits.agent-screen-enabled true=, and, because the collector is a fallback that runs only when the provider API collector cannot serve an account, set =collectors = ["agent_screen"]= in the user configuration's =[credentials.account-limits]= table for steps 2 and 3 (restore the default list afterwards).
+    2. For one Claude account signed in with =/login=, one Codex account and one Gemini account: =ah credentials status --refresh <agent>:<name>=. Stderr says "refreshed from the agent's own usage screen", AGE reads "agent", and the windows match the agent's own screen as the operator sees it when they open it themselves, and the provider-API reading within a few points. =ah credentials status <agent>:<name>= lists "Collector agent_screen" and any refused requests.
     3. No-quota check, while no agent is in use: read one account through the provider API collector (=--refresh= with =agent_screen= not in =collectors=) and note its windows; set =collectors= to =["agent_screen"]= and refresh the account five times, 15 minutes apart; read it through the provider API again. No window moved beyond the operator's own use. =ah credentials status <agent>:<name> --json= lists =refused_requests=; report the hosts and path templates it shows, never anything else.
     4. For a Claude account that holds only a setup token: start =ah claude --account <name>=, type =/usage= by hand and report whether it shows plan usage (the section names only, values replaced). Also report whether =claude -p /usage= prints plan usage under a =/login= account. These settle the premise of Open Question 7 and the structured route.
     5. No window opened on the display, and no new session appears in the session list.

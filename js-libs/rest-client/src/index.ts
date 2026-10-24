@@ -667,6 +667,7 @@ export type {
   AccountCredentialFactor,
   AccountCredentialFacts,
   AccountLimitCollector,
+  AccountLimitRefusedRequest,
   AccountLimits,
   AccountCredentialSummary,
   AccountLimitsList,
