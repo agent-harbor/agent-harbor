@@ -1617,6 +1617,206 @@ fn e2e_ah_agent_start_with_desktop_native_opt_out() {
     );
 }
 
+/// A real `ah agent start --with-desktop` launch (the spawn+wait path, no
+/// probe): the agent process itself receives `Session.env` and Agent
+/// Harbor's targeting variables, and **none** of `Session.envUnset`, even
+/// though the launching process has them set (here to invented host values),
+/// and its desktop MCP server configuration is loaded and handed to it
+/// (`--mcp-config`). When the agent exits its GuiAssert session is stopped.
+///
+/// The agent is a `#!/bin/sh` stand-in behind the production
+/// `AH_CLAUDE_BINARY` override (mock justification: the property is the
+/// environment the launch hands its child, observable only from inside that
+/// child; no LLM, credential or network is involved, and the API key is an
+/// invented placeholder the script never uses). It records its environment
+/// and arguments, then waits for the test to release it, so the test can read
+/// the session's `env` / `envUnset` from GuiAssert while the agent runs.
+/// The launch uses `--working-copy in-place --fs-snapshots disable
+/// --no-monitoring`, so no snapshot, branch or database is touched.
+#[test]
+fn e2e_ah_agent_start_with_desktop_real_agent_never_inherits_env_unset() {
+    let test = "e2e_ah_agent_start_with_desktop_real_agent_never_inherits_env_unset";
+    let Some(mut env) = Env::new(test) else {
+        return;
+    };
+    let root = env.root().to_path_buf();
+    let bin = root.join("bin");
+    let work = root.join("work");
+    fs::create_dir_all(&bin).expect("bin dir");
+    fs::create_dir_all(&work).expect("work dir");
+    let agent_env = root.join("agent.env");
+    let agent_args = root.join("agent.args");
+    let release = root.join("release");
+    let agent = bin.join("claude");
+    fs::write(
+        &agent,
+        format!(
+            "#!/bin/sh\n\
+             case \"$1\" in --version) echo '1.2.3 (Claude Code)'; exit 0 ;; esac\n\
+             printf '%s\\n' \"$*\" > '{args}.tmp' && mv '{args}.tmp' '{args}'\n\
+             env > '{env}.tmp' && mv '{env}.tmp' '{env}'\n\
+             i=0\n\
+             while [ ! -e '{release}' ] && [ $i -lt 600 ]; do sleep 0.1; i=$((i+1)); done\n\
+             exit 0\n",
+            args = agent_args.display(),
+            env = agent_env.display(),
+            release = release.display(),
+        ),
+    )
+    .expect("write the stand-in agent");
+    fs::set_permissions(&agent, fs::Permissions::from_mode(0o755)).expect("chmod agent");
+
+    // Every variable a GuiAssert session may name in envUnset, set in the
+    // launching process to invented host values.
+    const HOST_VALUES: [(&str, &str); 6] = [
+        ("WAYLAND_DISPLAY", "wayland-host-77"),
+        ("DISPLAY", ":77"),
+        ("SWAYSOCK", "/run/invented/sway-77.sock"),
+        ("AT_SPI_BUS_ADDRESS", "unix:path=/run/invented/at-spi-77"),
+        ("NO_AT_BRIDGE", "1"),
+        ("XDG_SESSION_TYPE", "x11"),
+    ];
+    let mut cmd = env.ah_top();
+    cmd.args([
+        "agent",
+        "start",
+        "--agent",
+        "claude",
+        "--non-interactive",
+        "--no-viewer",
+        "--no-monitoring",
+        "--working-copy",
+        "in-place",
+        "--fs-snapshots",
+        "disable",
+        "--with-desktop",
+        "--prompt",
+        "probe the desktop environment",
+        "--cwd",
+    ])
+    .arg(&work)
+    .current_dir(&work)
+    .env("HOME", root.join("home"))
+    .env("AH_CLAUDE_BINARY", &agent)
+    .env("ANTHROPIC_API_KEY", "sk-ant-not-a-real-key")
+    .env_remove("ANTHROPIC_AUTH_TOKEN")
+    .env_remove("CLAUDE_CODE_OAUTH_TOKEN")
+    .env_remove("AH_SESSION_ID")
+    .env_remove("AH_TASK_MANAGER_SOCKET")
+    .envs(HOST_VALUES)
+    .stdin(std::process::Stdio::null())
+    .stdout(fs::File::create(root.join("launch.out")).expect("stdout file"))
+    .stderr(fs::File::create(root.join("launch.err")).expect("stderr file"));
+    let mut launch = cmd.spawn().expect("spawn ah agent start");
+    let launch_log = || {
+        format!(
+            "stdout: {}\nstderr: {}",
+            fs::read_to_string(root.join("launch.out")).unwrap_or_default(),
+            fs::read_to_string(root.join("launch.err")).unwrap_or_default()
+        )
+    };
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !agent_env.exists() {
+        if let Ok(Some(status)) = launch.try_wait() {
+            panic!(
+                "the launch ended ({status}) before the agent ran\n{}",
+                launch_log()
+            );
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the agent never ran\n{}",
+            launch_log()
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let seen: std::collections::BTreeMap<String, String> = fs::read_to_string(&agent_env)
+        .expect("agent env")
+        .lines()
+        .filter_map(|l| l.split_once('=').map(|(k, v)| (k.to_string(), v.to_string())))
+        .collect();
+    let id = seen.get("AH_DESKTOP_SESSION").cloned().unwrap_or_else(|| {
+        panic!("the agent got no AH_DESKTOP_SESSION\n{}", launch_log());
+    });
+    assert_eq!(
+        seen.get("AH_DESKTOP_SUBSTRATE").map(String::as_str),
+        Some("guiassert")
+    );
+
+    // GuiAssert's own reading of the agent's session, while the agent runs.
+    let (code, info) = env.guiassert(
+        "session-info of the agent's desktop",
+        &["session-info", &id],
+    );
+    assert_eq!(code, Some(0), "{info}");
+    let session = &info["data"]["session"];
+    assert_eq!(session["lifetime"], "owner", "{info}");
+    let session_env = session["env"].as_object().expect("Session.env");
+    for (key, value) in session_env {
+        assert_eq!(
+            seen.get(key).map(String::as_str),
+            value.as_str(),
+            "Session.env {key} reaches the agent"
+        );
+    }
+    let unset: Vec<String> = session["envUnset"]
+        .as_array()
+        .expect("Session.envUnset")
+        .iter()
+        .filter_map(|v| v.as_str())
+        .filter(|name| !session_env.contains_key(*name))
+        .map(str::to_string)
+        .collect();
+    // Not vacuous: the launching process had at least one of them set.
+    let covered: Vec<&String> =
+        unset.iter().filter(|name| HOST_VALUES.iter().any(|(k, _)| k == name)).collect();
+    assert!(
+        !covered.is_empty(),
+        "envUnset {unset:?} names none of the host variables this test sets"
+    );
+    for name in &unset {
+        assert!(
+            !seen.contains_key(name),
+            "Session.envUnset {name} reached the agent as {:?}",
+            seen.get(name)
+        );
+    }
+    // The host values that are neither set by the session nor unset still
+    // reach the agent (positive control: the launch does pass the parent's
+    // environment through).
+    for (key, value) in HOST_VALUES {
+        if !unset.iter().any(|n| n == key) && !session_env.contains_key(key) {
+            assert_eq!(seen.get(key).map(String::as_str), Some(value), "{key}");
+        }
+    }
+    // The desktop MCP server configuration is loaded and handed over.
+    let args = fs::read_to_string(&agent_args).expect("agent args");
+    assert!(
+        args.contains("--mcp-config"),
+        "the agent got no MCP config: {args}"
+    );
+
+    fs::write(&release, b"").expect("release the agent");
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let status = loop {
+        if let Some(status) = launch.try_wait().expect("wait") {
+            break status;
+        }
+        if Instant::now() > deadline {
+            let _ = launch.kill();
+            panic!("the launch did not end after the agent\n{}", launch_log());
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    assert!(
+        status.success(),
+        "the launch succeeds: {status}\n{}",
+        launch_log()
+    );
+    let (code, gone) = env.guiassert("session-info after the agent", &["session-info", &id]);
+    assert_eq!(code, Some(3), "the agent's desktop is stopped: {gone}");
+}
+
 /// A name unique within this process, for per-probe log files.
 fn uuid_like() -> String {
     use std::sync::atomic::{AtomicUsize, Ordering};

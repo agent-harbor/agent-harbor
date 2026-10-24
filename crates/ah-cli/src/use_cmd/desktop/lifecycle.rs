@@ -184,9 +184,14 @@ impl DesktopSessionLifecycle {
         // The MCP server is the `ah` binary itself with `desktop` subcommand
         let ah_path = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("ah"));
 
+        // `type` is required by the loader the agent launch reads this file
+        // with (`ah_agents::mcp_config::load_mcp_config_file`); without it
+        // the launch logs a parse failure and the agent gets no desktop MCP
+        // server at all.
         let config = serde_json::json!({
             "mcpServers": {
                 "desktop-automation": {
+                    "type": "stdio",
                     "command": ah_path.to_string_lossy(),
                     "args": ["desktop", "mcp-server", "--session", &self.session_id],
                     "env": self.env_map()
