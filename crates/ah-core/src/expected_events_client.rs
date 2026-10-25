@@ -114,6 +114,11 @@ pub enum ExpectedEventRequest {
     /// `ProxyRateLimitAbsorbed` session event. Appended last so the SSZ union
     /// indices of the earlier variants are unchanged.
     RateLimitAbsorbed(RateLimitAbsorbedData),
+    /// One chunk of the full LLM traffic the proxy captured for the AHR
+    /// file, or the notice that the capture reached its size cap
+    /// (`specs/Halt-Discovery.md` § "LLM traffic capture in AHR"). Appended
+    /// last so the SSZ union indices of the earlier variants are unchanged.
+    LlmTraffic(LlmTrafficData),
 }
 
 /// One request's absorbed-overload episode
@@ -132,6 +137,56 @@ pub struct RateLimitAbsorbedData {
     pub cumulative_wait_ms: u64,
     /// When the episode ended (ns since the Unix epoch).
     pub received_at_ns: u64,
+}
+
+/// One notification of the proxy's LLM traffic capture
+/// ([`ExpectedEventRequest::LlmTraffic`], `specs/Halt-Discovery.md` § "LLM
+/// traffic capture in AHR"): a chunk of the request or response of one
+/// exchange, or the notice that the session's capture reached its size cap.
+///
+/// Bodies travel in chunks so that no notification exceeds the socket's frame
+/// limit; the recorder writes each chunk as one AHR `LlmTraffic` event. Every
+/// byte here was redacted by the proxy before it was sent.
+#[derive(Clone, Debug, Default, PartialEq, Eq, SszEncode, SszDecode)]
+pub struct LlmTrafficData {
+    /// Agent Harbor session identifier (UTF-8; empty when unknown).
+    pub session_id: Vec<u8>,
+    /// The exchange (UTF-8); the `exchange_id` of the linked `LlmApiCall`.
+    /// For [`llm_traffic_kinds::CAP_REACHED`], the first exchange dropped.
+    pub exchange_id: Vec<u8>,
+    /// One of [`llm_traffic_kinds`].
+    pub kind: u8,
+    /// This chunk's position in its part, from 0.
+    pub chunk_index: u32,
+    /// How many chunks the part has.
+    pub chunk_count: u32,
+    /// On chunk 0, the part's head as JSON
+    /// (`ah_rest_api_contract::LlmTrafficHead`); empty otherwise.
+    pub head_json: Vec<u8>,
+    /// This chunk of the redacted body (UTF-8).
+    pub body: Vec<u8>,
+    /// [`llm_traffic_kinds::CAP_REACHED`]: bytes captured before the cap.
+    pub captured_bytes: u64,
+    /// The session cap (`monitoring.llm-traffic-max-bytes`), on every
+    /// notification: the recorder holds the cap for the whole session with it,
+    /// so a proxy that restarts mid-session does not reset it.
+    pub max_bytes: u64,
+    /// On a body chunk: the redacted size of its whole exchange (both parts
+    /// with their heads), the amount it is charged against the cap. Zero on
+    /// [`llm_traffic_kinds::CAP_REACHED`].
+    pub exchange_bytes: u64,
+    /// When the proxy sent it (ns since the Unix epoch).
+    pub received_at_ns: u64,
+}
+
+/// [`LlmTrafficData::kind`] values.
+pub mod llm_traffic_kinds {
+    /// A chunk of a request.
+    pub const REQUEST: u8 = 0;
+    /// A chunk of a response.
+    pub const RESPONSE: u8 = 1;
+    /// The session's capture reached `monitoring.llm-traffic-max-bytes`.
+    pub const CAP_REACHED: u8 = 2;
 }
 
 /// Kind discriminator for [`QuestionEventData::kind`]. Mirrors the proxy side.
@@ -328,6 +383,10 @@ pub struct LlmApiCallData {
     /// ordinary request, a local compaction included. A remote compaction
     /// reads none of the substrate's compaction instructions.
     pub remote_compaction: Vec<u8>,
+    /// The captured exchange this call is (UTF-8): the `exchange_id` of the
+    /// [`LlmTrafficData`] chunks that hold its full request and response, when
+    /// the session captures its LLM traffic; empty otherwise.
+    pub exchange_id: Vec<u8>,
 }
 
 impl LlmApiCallData {
@@ -749,6 +808,33 @@ mod tests {
         }
     }
 
+    /// SSZ round trip of `ExpectedEventRequest::LlmTraffic`, pinned to union
+    /// selector 8: both enums append it after `RateLimitAbsorbed`, and the
+    /// mirror test on the other side pins the same selector, so a traffic
+    /// chunk decodes in the recorder as itself.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn test_expected_event_request_llm_traffic_roundtrip() {
+        let data = LlmTrafficData {
+            session_id: b"sess-traffic".to_vec(),
+            exchange_id: b"x-1".to_vec(),
+            kind: llm_traffic_kinds::RESPONSE,
+            chunk_index: 1,
+            chunk_count: 3,
+            head_json: Vec::new(),
+            body: b"data: {\"type\":\"response.completed\"}\n\n".to_vec(),
+            captured_bytes: 0,
+            max_bytes: 4096,
+            exchange_bytes: 512,
+            received_at_ns: 1_706_300_000_000_000_000,
+        };
+        let request = ExpectedEventRequest::LlmTraffic(data.clone());
+        let encoded = request.as_ssz_bytes();
+        assert_eq!(encoded[0], 8, "union selector of LlmTraffic");
+        let decoded = ExpectedEventRequest::from_ssz_bytes(&encoded).expect("decode");
+        assert_eq!(decoded, ExpectedEventRequest::LlmTraffic(data));
+    }
+
     /// SSZ round trip of `ExpectedEventRequest::RateLimitAbsorbed`, pinned to
     /// union selector 7: the proxy-side enum appends the same variant last,
     /// and the proxy's own test pins the same selector, so an absorbed-overload
@@ -834,6 +920,7 @@ mod tests {
             cache_write_1h_tokens: 200,
             cache_observation_json: br#"{"schemaVersion":1}"#.to_vec(),
             remote_compaction: b"compaction_trigger".to_vec(),
+            exchange_id: b"x-7".to_vec(),
         };
         let request = ExpectedEventRequest::LlmApiCall(data.clone());
 

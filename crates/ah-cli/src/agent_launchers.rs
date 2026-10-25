@@ -976,6 +976,58 @@ fn secret_shielding_launch_args() -> Vec<String> {
     args
 }
 
+/// The capture proxy's flags for `[monitoring] record-llm-traffic-in-ahr` and
+/// `llm-traffic-max-bytes` (HD-AREQ5, `specs/Halt-Discovery.md` § "LLM
+/// traffic capture in AHR"), from the configuration of the directory the
+/// launch runs in.
+///
+/// A configuration that will not load captures nothing: the key's default is
+/// off, and a launch is not refused over a layer the floor reports elsewhere.
+fn llm_traffic_capture_launch_args() -> Vec<String> {
+    match crate::config::load_config(None, None, None) {
+        Ok(resolved) => llm_traffic_capture_args_from(&resolved),
+        Err(error) => {
+            tracing::warn!(
+                error = %error,
+                "Failed to load the configuration; the LLM traffic is not captured in the AHR file"
+            );
+            Vec::new()
+        }
+    }
+}
+
+/// [`llm_traffic_capture_launch_args`] for an already-resolved configuration.
+///
+/// The switch is read through the policy floor, never from the merged
+/// document, so a repository scope cannot turn the capture on by itself. A
+/// **refused** verdict (the session runs under a third-party grant) still
+/// passes the flag: the proxy then refuses the launch with
+/// `ahr_raw_body_capture_forbidden`, the spec's error, instead of the session
+/// running silently uncaptured. The size cap is unordered in the floor and
+/// is passed as configured; the proxy validates it.
+pub(crate) fn llm_traffic_capture_args_from(resolved: &crate::config::ConfigResult) -> Vec<String> {
+    use crate::security_floor::FloorVerdict;
+    match resolved.clamped_keys.llm_traffic_capture() {
+        FloorVerdict::Decided(true) | FloorVerdict::Refused => {}
+        FloorVerdict::Decided(false) | FloorVerdict::NoOpinion => return Vec::new(),
+    }
+    let mut args = vec!["--record-llm-traffic-in-ahr".to_string()];
+    let max_bytes =
+        resolved
+            .resolved_json
+            .pointer("/monitoring/llm-traffic-max-bytes")
+            .and_then(|value| match value {
+                serde_json::Value::String(text) => Some(text.clone()),
+                serde_json::Value::Number(number) => Some(number.to_string()),
+                _ => None,
+            });
+    if let Some(max_bytes) = max_bytes {
+        args.push("--llm-traffic-max-bytes".to_string());
+        args.push(max_bytes);
+    }
+    args
+}
+
 /// Export the resolved Outbound Secret Shielding config as the
 /// `AH_SECRET_SHIELD_*` environment pairs the recorder session carries and that
 /// [`secret_shielding_launch_args`] reads back to build the proxy launch flags.
@@ -1665,6 +1717,9 @@ pub(crate) fn wrap_command_with_transparent_request_capture_backend(
     {
         wrapper_args.push("--plaintext-artifacts".to_string());
     }
+    // HD-AREQ5: the session's full LLM traffic in its AHR file, when
+    // `[monitoring] record-llm-traffic-in-ahr` says so.
+    wrapper_args.extend(llm_traffic_capture_launch_args());
     // Consolidated request-recorder tee (Agent-Request-Fixtures "single
     // request-capture mechanism"): a LIVE transparent-capture session stamps the
     // agent identity + resolved version onto every served inference request and
@@ -6572,6 +6627,67 @@ mod tests {
         std::fs::create_dir_all(&agents_dir).expect("create .agents");
         std::fs::write(agents_dir.join("config.toml"), toml_body).expect("write repo config");
         repo
+    }
+
+    /// HD-AREQ5: `[monitoring] record-llm-traffic-in-ahr` reaches the capture
+    /// proxy as `--record-llm-traffic-in-ahr` (with the cap), read through the
+    /// policy floor: a trusted (user) scope turns it on, a repository scope
+    /// alone cannot, and the absent key is the default, off.
+    #[test]
+    #[serial_test::serial(env)]
+    fn llm_traffic_capture_flags_follow_the_floored_monitoring_config() {
+        let flags = |user: &str, repo: &str| {
+            let (home, _guard) = isolated_config_home();
+            std::fs::write(home.path().join("config.toml"), user).expect("write user config");
+            let repo = write_repo_secret_shielding(repo);
+            let resolved = crate::config::load_config(repo.path().to_str(), None, None)
+                .expect("configuration loads");
+            llm_traffic_capture_args_from(&resolved)
+        };
+        let on =
+            "[monitoring]\nrecord-llm-traffic-in-ahr = true\nllm-traffic-max-bytes = \"64MiB\"\n";
+
+        assert_eq!(
+            flags(on, ""),
+            vec![
+                "--record-llm-traffic-in-ahr",
+                "--llm-traffic-max-bytes",
+                "64MiB"
+            ],
+            "a user-scope opt-in is honoured, with its cap"
+        );
+        assert_eq!(
+            flags(
+                "[monitoring]\nrecord-llm-traffic-in-ahr = true\nllm-traffic-max-bytes = 1048576\n",
+                ""
+            ),
+            vec![
+                "--record-llm-traffic-in-ahr",
+                "--llm-traffic-max-bytes",
+                "1048576"
+            ],
+            "an integer cap is passed as bytes"
+        );
+        assert!(
+            flags("", on).is_empty(),
+            "a repository cannot turn the capture on by itself (the floor keeps the default)"
+        );
+        assert!(flags("", "").is_empty(), "absent: off");
+        assert!(
+            flags("[monitoring]\nrecord-llm-traffic-in-ahr = false\n", "").is_empty(),
+            "explicitly off"
+        );
+
+        // Under a third-party grant the floor refuses the key, and the flag is
+        // still passed so the proxy refuses the launch with the spec's id
+        // instead of the session running silently uncaptured.
+        let _grant = EnvGuard::set("AH_THIRD_PARTY_GRANT", "1");
+        assert_eq!(
+            flags("[monitoring]\nrecord-llm-traffic-in-ahr = true\n", "")
+                .first()
+                .map(String::as_str),
+            Some("--record-llm-traffic-in-ahr")
+        );
     }
 
     /// Config-file-only (NO CLI flags) must activate shielding: a project-level

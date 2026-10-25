@@ -36,7 +36,7 @@
 
 ```
 Usage: ah agent record [OPTIONS] -- <CMD> [ARGS...]
-       ah agent replay [--session <session-id|file.ahr>] [--fast] [--no-colors] [--print-meta]
+       ah agent replay [--session <session-id|file.ahr>] [--fast] [--no-colors] [--print-meta] [--print-llm-traffic [--json]]
        ah agent branch-points [--session <session-id|file.ahr>]
        ah show-sandbox-execution "<CMD...>" --id <execution-id> [--session <session-id|file.ahr>] [--follow]
 ```
@@ -80,6 +80,10 @@ Don't emit ANSI color codes when replaying or emitting the final state.
 #### `--print-meta`
 
 - Prints metadata and basic stats; does not render.
+
+#### `--print-llm-traffic`
+
+- Prints the session's captured LLM traffic instead of rendering: every request and response the agent exchanged through the LLM proxy, reassembled from the AHR `LlmTraffic` events, each with its head (transport, method, host, path, status, redacted headers), its body (a streamed response as its event sequence), its link to the `LlmRequest` event, and any `LlmTrafficCapReached` notice. `--json` prints the same as one JSON document (`ah_recorder::llm_traffic::LlmTrafficReport`). Traffic is captured only with `[monitoring] record-llm-traffic-in-ahr = true` ([Halt-Discovery.md § LLM traffic capture in AHR](Halt-Discovery.md#llm-traffic-capture-in-ahr)).
 
 ### `branch-points`
 

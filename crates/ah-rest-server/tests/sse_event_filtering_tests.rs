@@ -580,6 +580,8 @@ fn event_type_name(event: &SessionEvent) -> &'static str {
         SessionEvent::SessionRateLimitWaitCompleted(_) => "SessionRateLimitWaitCompleted",
         SessionEvent::SessionAccountSwitched(_) => "SessionAccountSwitched",
         SessionEvent::PriorityChanged(_) => "PriorityChanged",
+        SessionEvent::LlmTraffic(_) => "LlmTraffic",
+        SessionEvent::LlmTrafficCapReached(_) => "LlmTrafficCapReached",
     }
 }
 

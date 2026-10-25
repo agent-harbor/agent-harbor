@@ -478,6 +478,57 @@ impl OverloadArgs {
     }
 }
 
+/// The full LLM traffic capture for the session's AHR file (HD-AREQ5,
+/// `specs/Halt-Discovery.md` § "LLM traffic capture in AHR"): the launcher's
+/// spelling of `[monitoring] record-llm-traffic-in-ahr` and
+/// `llm-traffic-max-bytes`. Shared by the forwarding proxy and the TLS MITM.
+#[derive(clap::Args, Debug, Clone, Default)]
+struct LlmTrafficArgs {
+    /// Publish every request and response, redacted, on the notification
+    /// socket for the recorder to keep in the session's AHR file. Refused
+    /// under a third-party grant (`ahr_raw_body_capture_forbidden`).
+    #[arg(long = "record-llm-traffic-in-ahr")]
+    record_llm_traffic_in_ahr: bool,
+
+    /// The most traffic one session may capture (a byte size such as `2GiB`;
+    /// default 2 GiB). Past it the capture stops and a notice is recorded.
+    #[arg(long = "llm-traffic-max-bytes", value_name = "SIZE")]
+    llm_traffic_max_bytes: Option<String>,
+}
+
+impl LlmTrafficArgs {
+    /// Resolve the flags against the session's trust class, at
+    /// config-validation time: a third-party session that asks is refused
+    /// with the raw-body rule's error rather than silently not captured.
+    fn resolve(
+        &self,
+        trust: &ah_config_types::session_trust::SessionTrustClass,
+    ) -> Result<Option<ah_config_types::monitoring::AhrTrafficCapture>, Box<dyn std::error::Error>>
+    {
+        ah_config_types::monitoring::AhrTrafficCapture::resolve(
+            trust,
+            &ah_config_types::monitoring::MonitoringConfig::llm_traffic_request(
+                self.record_llm_traffic_in_ahr,
+                self.llm_traffic_max_bytes
+                    .clone()
+                    .map(ah_config_types::monitoring::ByteSize::Text),
+            ),
+            Some("--record-llm-traffic-in-ahr"),
+        )
+        .map_err(|refusal| -> Box<dyn std::error::Error> {
+            let kind = match refusal {
+                ah_config_types::monitoring::AhrTrafficCaptureError::Forbidden(_) => {
+                    std::io::ErrorKind::PermissionDenied
+                }
+                ah_config_types::monitoring::AhrTrafficCaptureError::InvalidMaxBytes(_) => {
+                    std::io::ErrorKind::InvalidInput
+                }
+            };
+            Box::new(std::io::Error::new(kind, refusal.to_string()))
+        })
+    }
+}
+
 #[allow(clippy::large_enum_variant)]
 #[derive(Subcommand)]
 enum Commands {
@@ -544,6 +595,9 @@ enum Commands {
 
         #[command(flatten)]
         overload: OverloadArgs,
+
+        #[command(flatten)]
+        llm_traffic: LlmTrafficArgs,
     },
     /// Run a narrow raw TLS MITM listener for redirected HTTPS TCP connections.
     RawTlsMitm {
@@ -1044,6 +1098,9 @@ enum Commands {
         #[command(flatten)]
         overload: OverloadArgs,
 
+        #[command(flatten)]
+        llm_traffic: LlmTrafficArgs,
+
         /// Child command and arguments. Use `--` before the child command.
         #[arg(last = true, required = true)]
         command: Vec<String>,
@@ -1208,6 +1265,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             no_session_affinity,
             capture_all_llm_requests,
             overload,
+            llm_traffic,
         } => {
             run_proxy_server(
                 port,
@@ -1224,6 +1282,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 no_session_affinity,
                 capture_all_llm_requests,
                 overload.policy(),
+                llm_traffic,
             )
             .await?;
         }
@@ -1315,6 +1374,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             device_ca_dir,
             command,
             overload,
+            llm_traffic,
         } => {
             if let Some(remote_proxy) = remote_proxy {
                 let exit_code = run_remote_relay_launch(
@@ -1402,6 +1462,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 device_ca_dir,
                 collection_mode,
                 overload.policy(),
+                llm_traffic,
                 command,
             )
             .await?;
@@ -2604,6 +2665,7 @@ async fn run_raw_tls_mitm_launch(
     device_ca_dir: Option<PathBuf>,
     collection_mode: Option<String>,
     overload_policy: llm_api_proxy::overload::OverloadPolicy,
+    llm_traffic: LlmTrafficArgs,
     command: Vec<String>,
 ) -> Result<i32, Box<dyn std::error::Error>> {
     // ---- THE SESSION TRUST CLASS IS RESOLVED FIRST, BEFORE ANY SIDE EFFECT ----
@@ -2696,6 +2758,7 @@ async fn run_raw_tls_mitm_launch(
             // ignore the question entirely.
             plaintext_artifacts: Some(data_handling.plaintext_artifacts),
             record_llm_bodies: None,
+            ..Default::default()
         },
         out_dir.join("plaintext"),
         Some("--plaintext-artifacts"),
@@ -2726,6 +2789,7 @@ async fn run_raw_tls_mitm_launch(
             profile: None,
             plaintext_artifacts: None,
             record_llm_bodies: None,
+            ..Default::default()
         },
         record_agent.is_some(),
         request_log.clone().unwrap_or_else(|| out_dir.join("requests.jsonl")),
@@ -2737,6 +2801,21 @@ async fn run_raw_tls_mitm_launch(
             refusal.to_string(),
         ))
     })?;
+
+    // ---- THE AHR TRAFFIC CAPTURE, ALSO AT CONFIG-VALIDATION TIME ----
+    //
+    // HD-AREQ5 (`specs/Halt-Discovery.md` § "LLM traffic capture in AHR"): the
+    // session's full LLM traffic, redacted, for its AHR file. It is the same
+    // complete payloads as the raw-body sink above, so it is refused under a
+    // grant by the same rule with the same id, here, before any side effect.
+    let llm_traffic_capture = llm_traffic.resolve(&session_trust)?;
+    if llm_traffic_capture.is_some() && notification_socket.is_none() {
+        tracing::warn!(
+            "--record-llm-traffic-in-ahr without --notification-socket: there is no recorder \
+             to hand the traffic to, so none is captured"
+        );
+    }
+    let llm_traffic_session_id = capture_attribution.ah_session_id.clone().unwrap_or_default();
 
     // ---- ACCOUNT CREDENTIAL PROFILES, ALSO AT CONFIG-VALIDATION TIME ----
     //
@@ -3145,6 +3224,12 @@ async fn run_raw_tls_mitm_launch(
         None => proxy,
     };
     let proxy = proxy.with_overload_policy(overload_policy);
+    let proxy = match &llm_traffic_capture {
+        Some(policy) => proxy.with_llm_traffic_capture(std::sync::Arc::new(
+            llm_api_proxy::traffic_capture::LlmTrafficCapture::new(policy, llm_traffic_session_id),
+        )),
+        None => proxy,
+    };
     let mitm_addr = proxy.local_addr()?;
     let proxy_task = tokio::spawn(proxy.run());
 
@@ -4146,8 +4231,23 @@ async fn run_proxy_server(
     no_session_affinity: bool,
     capture_all_llm_requests: bool,
     overload_policy: llm_api_proxy::overload::OverloadPolicy,
+    llm_traffic: LlmTrafficArgs,
 ) -> Result<(), Box<dyn std::error::Error>> {
     tracing::info!("Starting LLM API Proxy server on port {}", port);
+    // HD-AREQ5: resolved before anything binds, so a granted session that asks
+    // for the traffic capture is refused rather than started without it. The
+    // forwarding proxy has no trust-class flag: the class is the environment's.
+    let llm_traffic_capture = llm_traffic.resolve(
+        &ah_config_types::session_trust::SessionTrustClass::for_session(
+            ah_config_types::session_trust::third_party_grant_presence_from_env(),
+        ),
+    )?;
+    if llm_traffic_capture.is_some() && notification_socket.is_none() {
+        tracing::warn!(
+            "--record-llm-traffic-in-ahr without --notification-socket: there is no recorder \
+             to hand the traffic to, so none is captured"
+        );
+    }
     tracing::info!("Host bind address: {}", host);
     tracing::info!("Mode: Live proxy to real LLM APIs");
     tracing::info!("Target provider: {:?}", provider);
@@ -4238,6 +4338,12 @@ async fn run_proxy_server(
     let proxy = match LlmApiProxy::new(config).await {
         Ok(p) => {
             tracing::info!("Proxy created successfully");
+            let mut p = p;
+            if let Some(policy) = &llm_traffic_capture {
+                p.set_llm_traffic_capture(Arc::new(
+                    llm_api_proxy::traffic_capture::LlmTrafficCapture::new(policy, ""),
+                ));
+            }
             p
         }
         Err(e) => {
@@ -4464,6 +4570,16 @@ async fn run_proxy_server(
         request_log_path.as_deref(),
         &notification_event_tx,
     );
+
+    // HD-AREQ5: capture every exchange, redacted, for the session's AHR file.
+    let llm_traffic = proxy.read().await.llm_traffic_capture().cloned();
+    let app = match (llm_traffic, notification_event_tx.clone()) {
+        (Some(capture), Some(tx)) => app.layer(axum::middleware::from_fn_with_state(
+            (capture, tx),
+            llm_api_proxy::traffic_capture::capture_http_exchanges,
+        )),
+        _ => app,
+    };
 
     // Bind to address. Port 0 requests dynamic allocation from the OS.
     let bind_host: IpAddr = host.parse::<IpAddr>().map_err(|e| {
@@ -7900,6 +8016,88 @@ fn broadcast_rate_limit_absorbed(
     }
 }
 
+// ---------------------------------------------------------------------------
+// HD-AREQ5: the forwarding proxy's LLM traffic capture
+// ---------------------------------------------------------------------------
+
+/// The Responses WebSocket as the forwarding proxy's handler uses it, with
+/// each turn captured as one exchange (HD-AREQ5): the turn's request frame,
+/// then every text frame sent back, up to the turn's terminal event.
+struct CapturingWebSocket {
+    socket: axum::extract::ws::WebSocket,
+    capture: Option<(
+        Arc<llm_api_proxy::traffic_capture::LlmTrafficCapture>,
+        Arc<broadcast::Sender<ExpectedEventRequest>>,
+    )>,
+    upgrade_headers: Vec<(String, String)>,
+    turn: Option<llm_api_proxy::traffic_capture::TrafficExchange>,
+}
+
+impl CapturingWebSocket {
+    async fn recv(&mut self) -> Option<Result<axum::extract::ws::Message, axum::Error>> {
+        self.socket.recv().await
+    }
+
+    /// Send a frame; a text frame is part of the turn's response, and the
+    /// turn's terminal event publishes it.
+    async fn send(&mut self, message: axum::extract::ws::Message) -> Result<(), axum::Error> {
+        let mut terminal = false;
+        if let (Some(turn), axum::extract::ws::Message::Text(text)) = (self.turn.as_mut(), &message)
+        {
+            turn.push_response_frame(text.as_bytes());
+            terminal = serde_json::from_str::<serde_json::Value>(text.as_str())
+                .ok()
+                .and_then(|event| {
+                    event.get("type").and_then(|kind| kind.as_str()).map(str::to_owned)
+                })
+                .is_some_and(|kind| {
+                    matches!(
+                        kind.as_str(),
+                        "response.completed"
+                            | "response.done"
+                            | "response.failed"
+                            | "response.incomplete"
+                            | "error"
+                    )
+                });
+        }
+        let result = self.socket.send(message).await;
+        if terminal {
+            if let Some(turn) = self.turn.take() {
+                turn.complete();
+            }
+        }
+        result
+    }
+
+    /// Start capturing a turn whose request frame is `request`. A turn still
+    /// open (it never reached a terminal event) is published incomplete.
+    fn begin_turn(&mut self, path: &str, request: &serde_json::Value) {
+        drop(self.turn.take());
+        let Some((capture, tx)) = &self.capture else {
+            return;
+        };
+        self.turn = capture.begin(
+            tx,
+            llm_api_proxy::traffic_capture::ExchangeStart {
+                transport: llm_api_proxy::traffic_capture::TrafficTransport::WebSocket,
+                method: "GET",
+                host: "",
+                path,
+                inference: true,
+                request_headers: self.upgrade_headers.clone(),
+                request_body: serde_json::to_vec(request).unwrap_or_default(),
+            },
+        );
+        if let Some(turn) = self.turn.as_mut() {
+            turn.set_response_head(101, std::iter::empty());
+            // This handler emits no `LlmApiCall` for a turn: the exchange
+            // emits the one that links it to an `LlmRequest`.
+            let _ = turn.link_llm_request();
+        }
+    }
+}
+
 /// A header of a lowercase-keyed (or mixed-case) header map, by name.
 fn header_value_ci<'a>(headers: &'a HashMap<String, String>, name: &str) -> Option<&'a str> {
     headers
@@ -8178,11 +8376,24 @@ async fn handle_openai_responses(
 /// receives SSE-style events back as text messages.
 async fn handle_openai_responses_websocket(
     proxy: std::sync::Arc<tokio::sync::RwLock<LlmApiProxy>>,
-    mut socket: axum::extract::ws::WebSocket,
+    socket: axum::extract::ws::WebSocket,
     upgrade_headers: std::collections::HashMap<String, String>,
     event_tx: EventSender,
 ) {
     use axum::extract::ws::Message;
+
+    // HD-AREQ5: each turn is captured as one exchange when the session keeps
+    // its LLM traffic in its AHR file.
+    let capture = proxy.read().await.llm_traffic_capture().cloned();
+    let mut socket = CapturingWebSocket {
+        socket,
+        capture: capture.zip(event_tx.clone()),
+        upgrade_headers: upgrade_headers
+            .iter()
+            .map(|(name, value)| (name.clone(), value.clone()))
+            .collect(),
+        turn: None,
+    };
 
     tracing::info!("WebSocket connection opened for /v1/responses");
 
@@ -8229,6 +8440,7 @@ async fn handle_openai_responses_websocket(
         };
 
         tracing::info!("Received WebSocket request for OpenAI Responses API");
+        socket.begin_turn("/v1/responses", &request_body);
 
         // Codex wraps WebSocket messages in {"type": "response.create", ...}.
         // Unwrap the envelope if present so the scenario player sees the same
@@ -9836,6 +10048,8 @@ fn broadcast_llm_api_call_openai(
         cache_write_tokens: cache.write,
         cache_write_5m_tokens: cache.write_5m,
         cache_write_1h_tokens: cache.write_1h,
+        // HD-AREQ5: the captured exchange this call is, when there is one.
+        exchange_id: llm_api_proxy::traffic_capture::claim_current_exchange_id(),
         ..Default::default()
     };
 
@@ -9938,6 +10152,8 @@ fn broadcast_llm_api_call_anthropic(
         cache_write_tokens: cache.write,
         cache_write_5m_tokens: cache.write_5m,
         cache_write_1h_tokens: cache.write_1h,
+        // HD-AREQ5: the captured exchange this call is, when there is one.
+        exchange_id: llm_api_proxy::traffic_capture::claim_current_exchange_id(),
         ..Default::default()
     };
 
