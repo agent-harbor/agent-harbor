@@ -73,6 +73,28 @@
   should destroy through the snapshot daemon too, so it works for an
   unprivileged user exactly where =ah branch rm= does.
 
+* Orphaned origin snapshots no command can reclaim
+
+  The same host holds two orphaned origin snapshots, of branches
+  =747942e3-…= and =2a8ce284-…=, holding 166 GB together. Each is tagged
+  =ah:lifecycle=ephemeral-workspace=, its clone is already destroyed, its
+  lease expired on 2026-10-12, and it has no user holds (=userrefs= 0).
+
+  - =ah branch rm= refuses them ("no branch in the local resource-intent
+    ledger"): their branches survive only in an older daemon database.
+  - =ah gc zfs-snapshots= protects them permanently as an "incomplete or mixed
+    ephemeral closure": =crates/ah-cli/src/gc.rs= deletes an ephemeral snapshot
+    only as an exact one-clone/one-origin pair, so an origin whose clone is
+    already gone can never qualify.
+
+  § 6 makes the GC commands the surface that reclaims leaked resources, and
+  R3 (§ 2, "Make resources self-describing for discovery") tags every
+  resource so that ownership can be reconstructed without the database. An
+  ephemeral-workspace origin with no clone, no holds and an expired lease is
+  exactly such a leak, and the GC should offer it (previewed, behind the age
+  guard) instead of protecting it forever. Not fixed here; the two snapshots
+  were left untouched.
+
 * Evidence
 
   - the job id, scope prefix and branch id above (operator's analysis of the
