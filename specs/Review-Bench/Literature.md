@@ -1,4 +1,4 @@
-<!-- cspell:ignore AACL Aditya Ahmet Aleksandra Althammer Anastasios Angelopoulos Arawjo Arjun Arkady Arkhangorodsky Beyza Binghuai Björn Bohan Boyeau Changsheng Chao Chawla Chenguang Chiang Chiyu Choi Chungpa commenters Cuadron D'Souza Dacheng Dawei Debojyoti Diao Dmitrii Dongping Dorner Dutta Ermis Fadaee Faeze Fannjiang Feng Florian Geyer Ghosh Gladen Haitao Haolin Hardt Hofstatter Hongchao Huan ICML IJCNLP Jaehun Jeong Jiang Jiawei Jiayi Jing Jitendra Jongwon Jürgen Kaicheng Kangwook Kapoor Keke Khizbullin Koyejo Krippendorff's Krishnamoorthi Liang Lianmin Longpre Malik Marzieh Meijia Mingchen Minjie misdescribed misdescribes Moniz Moritz Nastl Neelabh Neur Nitesh Nuno operatorname oversampled Panickssery Parameswaran Peiyi Pereira Piktus Popa Pradel Qian Qihui Raghuraman Rajat Raluca recalibrated Renliang reweighted Rogan Ruikai RVB Sanmi Sayash Schmidhuber Shayne Sheng Shikun Shivalika Shreya Sijun Sinha Siyuan Sohn Soroush stationarity Stoica Sunyuan Tian Tianyu Tijana unfavourable unjudged untampered Verga Vikas Vosoughi Weicheng Wenhua Wenyi Xiangliang Xiaosen Xingjian Xiong Yanbo Yangyang Yejin Yidong Yiming Ying Yixin Yixuan Yiyang Yonghao Yosef Yuandong Yulai Yunbo Yuntian Yunyang Yushi Zamfirescu Zechun Zefan Zeng Zhang Zhanghao Zheng Zhengran Zhifang Zhong Zhongxin Zhuang Zhuge Zhuohan Zhuohao Zrnic Üstün Balázs Dubois Galambosi Hashimoto Yann Tatsunori Debias COLM -->
+<!-- cspell:ignore AACL Aditya Ahmet Aleksandra Althammer Anastasios Angelopoulos Arawjo Arjun Arkady Arkhangorodsky Beyza Binghuai Björn Bohan Boyeau Changsheng Chao Chawla Chenguang Chiang Chiyu Choi Chungpa commenters Cuadron D'Souza Dacheng Dawei Debojyoti Diao Dmitrii Dongping Dorner Dutta Ermis Fadaee Faeze Fannjiang Feng Florian Geyer Ghosh Gladen Haitao Haolin Hardt Hofstatter Hongchao Huan ICML IJCNLP Jaehun Jeong Jiang Jiawei Jiayi Jing Jitendra Jongwon Jürgen Kaicheng Kangwook Kapoor Keke Khizbullin Koyejo Krippendorff's Krishnamoorthi Liang Lianmin Longpre Malik Marzieh Meijia Mingchen Minjie misdescribed misdescribes Moniz Moritz Nastl Neelabh Neur Nitesh Nuno operatorname oversampled Panickssery Parameswaran Peiyi Pereira Piktus Popa Pradel Qian Qihui Raghuraman Rajat Raluca recalibrated Renliang reweighted Rogan Ruikai RVB Sanmi Sayash Schmidhuber Shayne Sheng Shikun Shivalika Shreya Sijun Sinha Siyuan Sohn Soroush stationarity Stoica Sunyuan Tian Tianyu Tijana unfavourable unjudged untampered Verga Vikas Vosoughi Weicheng Wenhua Wenyi Xiangliang Xiaosen Xingjian Xiong Yanbo Yangyang Yejin Yidong Yiming Ying Yixin Yixuan Yiyang Yonghao Yosef Yuandong Yulai Yunbo Yuntian Yunyang Yushi Zamfirescu Zechun Zefan Zeng Zhang Zhanghao Zheng Zhengran Zhifang Zhong Zhongxin Zhuang Zhuge Zhuohan Zhuohao Zrnic Üstün Balázs Dubois Galambosi Hashimoto Yann Tatsunori Debias COLM Banghua Tianle Biometrika Nikolas -->
 
 # Review-Bench: Literature
 
@@ -71,17 +71,20 @@ The methodology write-up states each of these:
 - **Excluding undecided findings assumes that censoring is unrelated to
   quality.** The undecided-rate test detects a violation between contestants,
   not a violation that affects all of them alike.
-- **Production assignment is not random unless rotation is on**, and escaped
-  defects arrive late and incompletely.
+- **Production assignment is not random unless rotation is on**, and nor is
+  the supervisor's model unless `rotate-supervisor` is: without it, the
+  family effect can only be estimated observationally.
+- **Match recall is relative.** It counts only defects some contestant in the
+  match found, so a defect every contestant missed lowers no one's recall.
 - **Gaming adapts.** Rotation and canaries raise its cost, but do not prevent
   it.
 
 ## References
 
-Works cited in this specification. Each entry links to its notes in
-[LLM-As-A-Judge.md](../../docs/research/Evals/LLM-As-A-Judge.md), which also
-explains how to download offline copies. Venues are given only where the
-arXiv record states them.
+Works cited in this specification. Each entry of the first list links to its
+notes in [LLM-As-A-Judge.md](../../docs/research/Evals/LLM-As-A-Judge.md),
+which also explains how to download offline copies. Venues are given only where the
+arXiv record states them, or where a work is not on arXiv.
 
 - <a id="ref-zhuge-2024"></a>**Zhuge 2024.** Mingchen Zhuge, Changsheng Zhao, Dylan Ashley, Wenyi Wang, Dmitrii Khizbullin, Yunyang Xiong, Zechun Liu, Ernie Chang, Raghuraman Krishnamoorthi, Yuandong Tian, Yangyang Shi, Vikas Chandra and Jürgen Schmidhuber. _Agent-as-a-Judge: Evaluate Agents with Agents._ 2024. [arXiv:2410.10934](https://arxiv.org/abs/2410.10934v2). [Notes](../../docs/research/Evals/LLM-As-A-Judge.md#zhuge-2024).
 - <a id="ref-zheng-2023"></a>**Zheng 2023.** Lianmin Zheng, Wei-Lin Chiang, Ying Sheng, Siyuan Zhuang, Zhanghao Wu, Yonghao Zhuang, Zi Lin, Zhuohan Li, Dacheng Li, Eric P. Xing, Hao Zhang, Joseph E. Gonzalez and Ion Stoica. _Judging LLM-as-a-Judge with MT-Bench and Chatbot Arena._ NeurIPS 2023 Datasets and Benchmarks Track. [arXiv:2306.05685](https://arxiv.org/abs/2306.05685v4). [Notes](../../docs/research/Evals/LLM-As-A-Judge.md#zheng-2023).
@@ -106,3 +109,9 @@ arXiv record states them.
 - <a id="ref-zeng-2025"></a>**Zeng 2025.** Zhengran Zeng, Ruikai Shi, Keke Han, Yixin Li, Kaicheng Sun, Yidong Wang, Zhuohao Yu, Rui Xie, Wei Ye and Shikun Zhang. _SWR-Bench: Assessing LLM Performance in Real-World Code Review Comment Generation._ 2025. [arXiv:2509.01494](https://arxiv.org/abs/2509.01494v2). [Notes](../../docs/research/Evals/LLM-As-A-Judge.md#zeng-2025).
 - <a id="ref-pereira-2026"></a>**Pereira 2026.** Kristen Pereira, Neelabh Sinha, Rajat Ghosh and Debojyoti Dutta. _CR-Bench: Evaluating the Real-World Utility of AI Code Review Agents._ 2026. [arXiv:2603.11078](https://arxiv.org/abs/2603.11078v1). [Notes](../../docs/research/Evals/LLM-As-A-Judge.md#pereira-2026).
 - <a id="ref-dubois-2024"></a>**Dubois 2024.** Yann Dubois, Balázs Galambosi, Percy Liang and Tatsunori B. Hashimoto. _Length-Controlled AlpacaEval: A Simple Way to Debias Automatic Evaluators._ COLM 2024. [arXiv:2404.04475](https://arxiv.org/abs/2404.04475v2). [Notes](../../docs/research/Evals/LLM-As-A-Judge.md#dubois-2024).
+
+Two further works ground the [match ratings](Match-Ratings.md). They lie
+outside the judge survey, so they have no notes in the research note:
+
+- <a id="ref-bradley-1952"></a>**Bradley 1952.** Ralph Allan Bradley and Milton E. Terry. _Rank Analysis of Incomplete Block Designs: I. The Method of Paired Comparisons._ Biometrika 39(3/4), 1952.
+- <a id="ref-chiang-2024"></a>**Chiang 2024.** Wei-Lin Chiang, Lianmin Zheng, Ying Sheng, Anastasios Nikolas Angelopoulos, Tianle Li, Dacheng Li, Hao Zhang, Banghua Zhu, Michael Jordan, Joseph E. Gonzalez and Ion Stoica. _Chatbot Arena: An Open Platform for Evaluating LLMs by Human Preference._ 2024. [arXiv:2403.04132](https://arxiv.org/abs/2403.04132v1).

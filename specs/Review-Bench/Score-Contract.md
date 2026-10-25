@@ -42,7 +42,13 @@ snapshot, or a named one with `?snapshot=<id>`. An invented example:
       "canaries": { "run": 120, "accepted": 0 },
       "check_judge_agreement": 0.89,
       "check_sample": 66,
-      "related_acceptance_gap": { "estimate": 0.02, "low": -0.03, "high": 0.07 },
+      "comparison_order_stability": 0.88,
+      "family_match_effect": {
+        "basis": "randomized",
+        "related_decisions": 214,
+        "acceptance": { "estimate": 0.02, "low": -0.03, "high": 0.07 },
+        "fix_grade": { "estimate": 0.04, "low": -0.02, "high": 0.1 }
+      },
       "status": "ok"
     }
   ],
@@ -87,11 +93,13 @@ snapshot, or a named one with `?snapshot=<id>`. An invented example:
         "estimate": 0.62,
         "low": 0.51,
         "high": 0.72,
-        "source": "escaped-defects",
+        "source": "match",
         "basis": 31
       },
       "yield_per_review": { "estimate": 2.43, "low": 2.05, "high": 2.81 },
       "unique_yield_per_review": { "estimate": 0.71, "low": 0.52, "high": 0.92 },
+      "fix_quality": { "rating": 1042, "low": 961, "high": 1124, "comparisons": 64 },
+      "match_rating": { "rating": 1018, "low": 913, "high": 1122, "comparisons": 40 },
       "value_score": {
         "estimate": 1.16,
         "low": 0.74,
@@ -140,7 +148,11 @@ snapshot, or a named one with `?snapshot=<id>`. An invented example:
   [checks](Supervisor-Checks.md): calibration from replays (`sensitivity`,
   `specificity`, `planted_findings`), the mechanical disagreement rates,
   `self_agreement`, `order_stability`, `canaries`, `check_judge_agreement`
-  over `check_sample` findings, and `related_acceptance_gap` with its interval.
+  over `check_sample` findings, `comparison_order_stability`, and
+  `family_match_effect`: the difference in acceptance rate and in
+  fix-comparison grade between related and unrelated supervisors, with their
+  intervals, its `basis` (`randomized` or `observational`) and sample size
+  ([Supervisor checks § 3](Supervisor-Checks.md#3-the-supervisors-family-effect-measured-by-randomization)).
   `checks` is `full`, `partial` or `none` (decisions from `record` mode whose
   checks have not run yet), and `status` is `ok`, `erratic` or `biased`.
   `decision_vocabulary_version` names the definitions the decisions were made
@@ -164,8 +176,15 @@ snapshot, or a named one with `?snapshot=<id>`. An invented example:
   calibration-corrected one, absent when the supervisor is too weak to correct
   for. `prediction_powered`, with the number of gold labels behind it, appears
   only when the window holds enough sampled gold labels. `recall` names its
-  `source` (`escaped-defects` or `ground-truth`) and its basis, and is absent
-  when neither exists.
+  `source` (`match` or `ground-truth`) and its basis, the number of known
+  defects behind it, and is absent when neither exists
+  ([Scoring § Recall](Scoring.md#recall)).
+- **Ratings.** `fix_quality` and `match_rating` are Bradley–Terry ratings on
+  the Elo scale, with bootstrap intervals and the number of comparisons behind
+  them ([Match ratings](Match-Ratings.md)). Each is absent when the contestant
+  has no comparisons, and carries `"status": "insufficient"` when it has too
+  few or is not connected to the comparison graph. `orderings` may order a
+  pair on either measure, but never on an `insufficient` rating.
 - **Consumption.** `consumption_per_review` covers one contestant's whole part
   in a review, and is the denominator of `value_per_unit`.
   `consumption_per_session` covers one reviewer session. The unit
@@ -182,7 +201,8 @@ snapshot, or a named one with `?snapshot=<id>`. An invented example:
   it.
 - **Orderings.** `orderings` lists `{ "higher", "lower", "measure" }` triples,
   by contestant ID, for each pair of `ok` entries whose difference on
-  `value_score` or `value_per_unit` excludes zero. A pair not listed is not
+  `value_score`, `value_per_unit`, `fix_quality` or `match_rating` excludes
+  zero. A pair not listed is not
   ordered, whatever its marginal intervals show.
 - **Absence.** A model missing from `entries` has no evidence. The contract
   never carries a fabricated default score.

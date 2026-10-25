@@ -98,6 +98,10 @@ duplicate measures of
 [reviewer coordination](../Code-Review-Agents/Reviewer-Coordination.md#measuring-duplicated-effort).
 The supervisor's duplicate links also form the defect clusters
 ([Scoring § Clustering](Scoring.md#clustering-unique-and-shared-findings)).
+When it combines parts of several fixes, the base fix's finding is `accepted`
+and the others `duplicate`. Which fix was better is recorded separately, as a
+graded comparison that never changes these outcomes
+([Match ratings](Match-Ratings.md#fix-comparisons)).
 
 **Warnings are advisory.** A `warnings` entry claims no confirmed defect and
 carries no demonstrating test. The supervisor may accept or reject it, and it

@@ -26,13 +26,12 @@ What production gives the measurement, without spending tokens on evaluation:
   change under review. Every production review is therefore an authored task,
   which is what the [self vs. cross report](Scoring.md#does-adversarial-review-help)
   needs.
-- **Escaped defects.** A later commit that fixes a defect in lines a review
-  covered is evidence that the review missed it. Such a fix is recognized by a
-  regression test, an `issues/` record or a fix commit that names the reviewed
-  change, and is attributed as a miss to every reviewer that reviewed those
-  lines. This is the production recall signal
-  ([Scoring § Recall](Scoring.md#recall)). It arrives late, and is published
-  with the window it covers.
+- **Matches.** Reviewers of one run reviewed the same subject at the same
+  moment. Shared defects, competing fixes and, where a role ran in more than
+  one slot, what one contestant found and another missed are facts of that
+  run ([Match ratings](Match-Ratings.md), [Scoring § Recall](Scoring.md#recall)).
+  Defects found later are not attributed back to the reviews that preceded
+  them ([Decisions, item 12](../Adversarial-Review-Measurement.md#decisions)).
 - **The verdicts themselves.** The supervisor's decisions and stated reasons
   are the adjudication ([Adjudication](Adjudication.md)), so the operator's
   measure of each finding costs only the structured record the supervisor
@@ -98,7 +97,7 @@ on evaluations, and they want to extract value from review work that already
 happens. A benchmark answers a question about a benchmark. The operator's
 question is about their own projects, and production reviews are that
 distribution. The design compensates where it can: rotation for fair
-assignment, automated supervisor checks, escaped defects for recall, intervals
+assignment, automated supervisor checks, recall and ratings from matches, intervals
 that carry the supervisor's measured error, and a methodology write-up that states the limits. The
 [global board](Leaderboards.md#the-global-board) is where a fixed public task
 set matters, and the optional corpus serves it.

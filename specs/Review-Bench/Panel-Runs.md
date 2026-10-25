@@ -70,8 +70,11 @@ branches are merged by the supervisor onto that contestant's own coordinator
 branch (`ah-review/<run-id>/<contestant-slug>`), settled by `conflictLoopMode`
 as today, and never onto the subject's branches. Contestants' work never merges
 into each other's. The same supervisor configuration decides for every
-contestant of a panel, and is drawn by rotation where one is configured
-([Supervisor checks § 3](Supervisor-Checks.md#3-self-preference-and-relatedness)).
+contestant of a panel, and is drawn at random where `rotate-supervisor` is
+configured ([Supervisor checks § 3](Supervisor-Checks.md#3-the-supervisors-family-effect-measured-by-randomization)).
+After the per-contestant merges, a comparison session of that configuration
+grades the contestants' competing fixes and contributions
+([Match ratings](Match-Ratings.md#fix-comparisons)).
 The dispatcher refuses a panel run whose merge or push policy is other than
 `manual`/`never`. `keepWorkspaces` still decides workspace retention, and
 reviewer branches are kept until the supervisor checks have run on them.

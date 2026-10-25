@@ -66,9 +66,10 @@ COMMANDS
       The runs and decisions behind one entry; recomputing from them
       reproduces it.
 
-  report adversarial | coordination | lambda
+  report adversarial | coordination | lambda | supervisor-family
       Self vs. cross review; none vs. transparent vs. hidden coordination; the
-      empirical cost ratio behind lambda and the orderings' sensitivity to it.
+      empirical cost ratio behind lambda and the orderings' sensitivity to it;
+      the supervisor's family-match effect, randomized or observational.
 
   publish-board [--board operator|global] [--snapshot <ID>]
       Publish a snapshot to its leaderboard category.
@@ -87,6 +88,7 @@ Domain pages: [Data sources](../Review-Bench/Data-Sources.md),
 [Adjudication](../Review-Bench/Adjudication.md),
 [Supervisor checks](../Review-Bench/Supervisor-Checks.md),
 [Scoring](../Review-Bench/Scoring.md),
+[Match ratings](../Review-Bench/Match-Ratings.md),
 [Score contract](../Review-Bench/Score-Contract.md),
 [Leaderboards](../Review-Bench/Leaderboards.md).
 

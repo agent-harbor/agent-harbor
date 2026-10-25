@@ -19,7 +19,8 @@ defect, never whether one is valid. A cluster found by exactly one contestant
 is that contestant's **unique valid finding**, the direct measure of what a
 second reviewer adds. Clusters also give the duplicate counts that
 [reviewer coordination](../Code-Review-Agents/Reviewer-Coordination.md#measuring-duplicated-effort)
-is measured by.
+is measured by, and give the fix comparisons of
+[Match ratings](Match-Ratings.md) their pairs.
 
 ## Counts
 
@@ -79,11 +80,22 @@ lower bound, beside the undecided rate by cause.
 ## Recall
 
 Recall is the share of known defects that a contestant's valid findings cover.
-Production reviews give it late, from **escaped defects**: defects fixed after
-the review in lines the review covered
-([Data sources](Data-Sources.md#production-reviews-are-the-primary-source)).
-Production recall is published for windows old enough to have collected them,
-and names the age. Corpus tasks with ground truth give it at once. Recall is
+It is computed only where the defects are known at the time of the review:
+
+- **Within a match.** Among the contestants that reviewed the same subject in
+  the same reviewer role (every panel run, and production runs that ran a role
+  in more than one slot), the known defects are the union of their valid defect
+  clusters. A contestant's **match recall** is the share of that union it
+  found. It depends on who else took part, since a strong co-contestant finds
+  defects a weak one would not, so it is compared only over the matches two
+  contestants share, with the paired bootstrap below.
+- **Against ground truth.** Corpus tasks with known defects give true recall at
+  once.
+
+Defects found after the review, in code it covered, are **not** attributed back
+to its reviewers. Deciding who reviewed what, in which scope, and whether the
+defect was detectable then, is too uncertain to score
+([Decisions, item 12](../Adversarial-Review-Measurement.md#decisions)). Recall is
 published beside precision and yield, because a model can raise its precision
 by reporting only obvious issues ([Pereira 2026](Literature.md#ref-pereira-2026);
 [Zeng 2025](Literature.md#ref-zeng-2025)).
@@ -149,7 +161,7 @@ when that is known.
 - **Supervisor error.** Corrected precision is published beside raw
   precision. Each supervisor configuration's check results (mechanical
   disagreement, self-agreement, order stability, canaries, check-judge
-  agreement, the related versus unrelated gap) and the decision-vocabulary
+  agreement, the family-match effect) and the decision-vocabulary
   version travel with every snapshot.
 - **Volume gaming.** A contestant that reports many marginal findings raises
   $I_c$, and $\lambda$ charges it for that. Precision and yield are always
@@ -169,7 +181,7 @@ family is **cross** review. `ah review bench report adversarial` states, with
 95% bootstrap intervals and the number of reviews:
 
 - the cross minus self difference in valid findings per review, in unique
-  valid findings per review, and in recall where recall is known;
+  valid findings per review, and in match recall where the reviews give it;
 - the cross minus self difference in precision, because a cross reviewer that
   finds more but is wrong more often is a different answer;
 - the same comparison per reviewer role.

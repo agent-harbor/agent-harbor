@@ -3,8 +3,9 @@
 > **Status:** ☐ Planned. Working name **review-bench**; namespace `RVB`.
 > The goals are `[status:proposed]` until the developer gives final approval.
 > **No milestones file exists, on purpose.** Milestones are written only after
-> that approval. The developer answered the open questions on 2026-10-23
-> ([§ Decisions](#decisions)); every page below reflects those answers.
+> that approval. The developer answered the open questions on 2026-10-23 and
+> 2026-10-25 ([§ Decisions](#decisions)); every page below reflects those
+> answers.
 
 This page is the index of the review-bench specification. It holds the
 overview, the terms, the map of pages and the decision record. Each page it
@@ -27,7 +28,9 @@ test that demonstrates the failure. The review supervisor, which merges their
 work, is the judge: a finding is valid when the supervisor accepts it into the
 final merge, and invalid when it rejects the evidence or the fix. Automated
 checks watch the supervisor for bias. Each model is scored from its valid and
-invalid counts, with stated uncertainty. The
+invalid counts, with stated uncertainty. Each review run is also a match: the
+supervisor grades competing fixes, and models get ratings for the quality of
+their work. The
 scores are published in a stable contract for the account-selection policy
 ([Credentials-Management.md § Multi-Account Selection Policy](Credentials-Management.md#multi-account-selection-policy)),
 and as leaderboards of review quality. The process runs autonomously. People
@@ -40,24 +43,25 @@ stop concurrent reviewers duplicating each other's work.
 
 ## Pages
 
-| Page                                                                 | Governs                                                                                  |
-| -------------------------------------------------------------------- | ---------------------------------------------------------------------------------------- |
-| [Requirements](Review-Bench/Requirements.md)                         | The authoritative requirements RVB-AREQ1–10, 14, 15 and 17–19                            |
-| [Current state](Review-Bench/Current-State.md)                       | What exists in the tree today, verified at a named commit                                |
-| [Data sources](Review-Bench/Data-Sources.md)                         | Production reviews as the primary source, the fleet transition, the optional corpus      |
-| [Panel runs](Review-Bench/Panel-Runs.md)                             | Contestants, identical inputs, supervised non-landing merges, shadow panels, budgets     |
-| [Adjudication](Review-Bench/Adjudication.md)                         | Finding records, the supervisor as judge, valid and invalid, undecided findings          |
-| [Supervisor checks](Review-Bench/Supervisor-Checks.md)               | The automated checks that detect a biased or erratic supervisor                          |
-| [Scoring](Review-Bench/Scoring.md)                                   | Clustering, precision, recall, the value score and $\lambda$, the "does it help?" report |
-| [Results store](Review-Bench/Results-Store.md)                       | The records behind every score, their visibility and retention                           |
-| [Score contract](Review-Bench/Score-Contract.md)                     | `ah.review-bench.model-scores`, the input to account selection                           |
-| [Leaderboards](Review-Bench/Leaderboards.md)                         | The operator and global boards, visibility, attested contributions, integrity rules      |
-| [Methodology write-up](Review-Bench/Methodology-Write-Up.md)         | The versioned document every board links to                                              |
-| [Literature](Review-Bench/Literature.md)                             | How the published work on LLM judges shaped the design, its limits, and the references   |
-| [Security and privacy](Review-Bench/Security-and-Privacy.md)         | Isolation, eligibility and content rules                                                 |
-| [Review plans](Code-Review-Agents/Review-Plans.md)                   | Staged, conditional review configurations (RVB-AREQ16)                                   |
-| [Reviewer coordination](Code-Review-Agents/Reviewer-Coordination.md) | The transparent and hidden coordination models and their measurement (RVB-AREQ11–13)     |
-| [CLI: `ah review bench`](CLI/review-bench.md)                        | The commands and the flags this work adds to `ah review`                                 |
+| Page                                                                 | Governs                                                                                        |
+| -------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------- |
+| [Requirements](Review-Bench/Requirements.md)                         | The authoritative requirements RVB-AREQ1–10, 14, 15 and 17–20                                  |
+| [Current state](Review-Bench/Current-State.md)                       | What exists in the tree today, verified at a named commit                                      |
+| [Data sources](Review-Bench/Data-Sources.md)                         | Production reviews as the primary source, the fleet transition, the optional corpus            |
+| [Panel runs](Review-Bench/Panel-Runs.md)                             | Contestants, identical inputs, supervised non-landing merges, shadow panels, budgets           |
+| [Adjudication](Review-Bench/Adjudication.md)                         | Finding records, the supervisor as judge, valid and invalid, undecided findings                |
+| [Supervisor checks](Review-Bench/Supervisor-Checks.md)               | The automated checks that detect a biased or erratic supervisor                                |
+| [Scoring](Review-Bench/Scoring.md)                                   | Clustering, precision, match recall, the value score and $\lambda$, the "does it help?" report |
+| [Match ratings](Review-Bench/Match-Ratings.md)                       | Graded fix comparisons and match rankings, and their Bradley–Terry ratings                     |
+| [Results store](Review-Bench/Results-Store.md)                       | The records behind every score, their visibility and retention                                 |
+| [Score contract](Review-Bench/Score-Contract.md)                     | `ah.review-bench.model-scores`, the input to account selection                                 |
+| [Leaderboards](Review-Bench/Leaderboards.md)                         | The operator and global boards, visibility, attested contributions, integrity rules            |
+| [Methodology write-up](Review-Bench/Methodology-Write-Up.md)         | The versioned document every board links to                                                    |
+| [Literature](Review-Bench/Literature.md)                             | How the published work on LLM judges shaped the design, its limits, and the references         |
+| [Security and privacy](Review-Bench/Security-and-Privacy.md)         | Isolation, eligibility and content rules                                                       |
+| [Review plans](Code-Review-Agents/Review-Plans.md)                   | Staged, conditional review configurations (RVB-AREQ16)                                         |
+| [Reviewer coordination](Code-Review-Agents/Reviewer-Coordination.md) | The transparent and hidden coordination models and their measurement (RVB-AREQ11–13)           |
+| [CLI: `ah review bench`](CLI/review-bench.md)                        | The commands and the flags this work adds to `ah review`                                       |
 
 ## Terminology
 
@@ -69,6 +73,7 @@ stop concurrent reviewers duplicating each other's work.
 | **Panel run**            | One task reviewed once by each of several contestants, from identical inputs ([Panel runs](Review-Bench/Panel-Runs.md)).                                                                                                                                                                                        |
 | **Finding**              | One entry of a reviewer report: a `fixes_applied`, `blocking_issues` or `warnings` element of the [Shared Review Harness](Code-Review-Agents/Shared-Review-Harness.md) schema.                                                                                                                                  |
 | **Defect cluster**       | The findings, across reviewers, that describe the same underlying problem.                                                                                                                                                                                                                                      |
+| **Match**                | One review run seen as a contest: its reviewers reviewed the same subject at the same moment, so what each found, missed and fixed is compared within it ([Match ratings](Review-Bench/Match-Ratings.md)).                                                                                                      |
 | **Review supervisor**    | The session that decides what of the reviewers' work enters the final merge, and so judges every finding: the Step-4 Manager, or the Manager-role supervisor of a review run ([Adjudication](Review-Bench/Adjudication.md)).                                                                                    |
 | **Check judge**          | A judge configuration, unrelated to the contestant, that re-decides a sample of findings to check the supervisor. It never overrides a decision ([Supervisor checks § 5](Review-Bench/Supervisor-Checks.md#5-check-judges)).                                                                                    |
 | **Decision record**      | The supervisor's recorded outcome for one finding (`accepted`, `rejected`, `duplicate`) with its reason. A finding no decision covers is `undecided`.                                                                                                                                                           |
@@ -166,6 +171,24 @@ Each entry records the answer and the pages it changed.
     [Adjudication § Undecided findings](Review-Bench/Adjudication.md#undecided-findings),
     [Supervisor checks](Review-Bench/Supervisor-Checks.md)).
 
+12. **Matches, not attribution across time, and the supervisor's family
+    effect.** **RESOLVED** on 2026-10-25. A review run is a match: its
+    reviewers saw the same subject at the same moment, so what one found and
+    another missed, and whose fix of a shared defect was better, are facts of
+    the run. Defects found later are not attributed back to the reviews that
+    preceded them, because deciding who reviewed what, in which scope, and
+    whether the defect was detectable then is too uncertain to be worth its
+    cost. Recall comes from matches and from corpus ground truth. The
+    supervisor grades competing fixes and contributions on a scale whose
+    midpoint means equal quality, and Bradley–Terry ratings are fitted from
+    the grades as a separate axis. Whether a supervisor favours its own
+    family's code patterns is measured first, by randomizing the supervisor's
+    model, and a correction is adopted only if the effect is found
+    ([RVB-AREQ20](Review-Bench/Requirements.md#rvb-areq20-competing-work-in-the-same-match-is-compared-rating-models-on-quality),
+    [Match ratings](Review-Bench/Match-Ratings.md),
+    [Scoring § Recall](Review-Bench/Scoring.md#recall),
+    [Supervisor checks § 3](Review-Bench/Supervisor-Checks.md#3-the-supervisors-family-effect-measured-by-randomization)).
+
 Six requirements are labelled as non-negotiable constraints from the
 operator: RVB-AREQ1 (built on `ah review`, with no second review engine),
 RVB-AREQ2 (the supervisor as judge, and its definitions of valid and invalid),
@@ -184,6 +207,7 @@ developer's confirmation in final approval.
 | Panel runs and shadow panels                                         | ☐      | [Panel runs](Review-Bench/Panel-Runs.md)                             |
 | Supervisor decision records, undecided accounting, supervisor checks | ☐      | [Adjudication](Review-Bench/Adjudication.md)                         |
 | Scoring and snapshots                                                | ☐      | [Scoring](Review-Bench/Scoring.md)                                   |
+| Fix comparisons and match ratings                                    | ☐      | [Match ratings](Review-Bench/Match-Ratings.md)                       |
 | Results store and `ah review bench` read commands                    | ☐      | [Results store](Review-Bench/Results-Store.md)                       |
 | Score contract (CLI, REST, JSON Schema, contract test)               | ☐      | [Score contract](Review-Bench/Score-Contract.md)                     |
 | Optional calibration corpus                                          | ☐      | [Data sources](Review-Bench/Data-Sources.md)                         |
