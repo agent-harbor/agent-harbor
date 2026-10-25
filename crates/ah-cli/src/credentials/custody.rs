@@ -50,7 +50,10 @@ pub const CREDENTIAL_HELD_BY_LLM_PROXY: &str = "credential_held_by_llm_proxy";
 
 /// Whether holding is defined for logins of `agent` at all.
 pub fn holdable_agent(agent: AgentSoftware) -> bool {
-    matches!(agent, AgentSoftware::Codex | AgentSoftware::Grok)
+    matches!(
+        agent,
+        AgentSoftware::Codex | AgentSoftware::Grok | AgentSoftware::Amp | AgentSoftware::Claude
+    )
 }
 
 /// Whether `payload` is a login the proxy can hold.
@@ -65,6 +68,8 @@ fn managed_home_relative(agent: AgentSoftware) -> Option<&'static str> {
         AgentSoftware::Codex => Some(".codex/auth.json"),
         AgentSoftware::Grok => Some(".grok/auth.json"),
         AgentSoftware::Opencode => Some(".local/share/opencode/auth.json"),
+        AgentSoftware::Amp => Some(".local/share/amp/secrets.json"),
+        AgentSoftware::Claude => Some(".claude/.credentials.json"),
         _ => None,
     }
 }
@@ -89,7 +94,7 @@ pub fn copy_candidates(agent: AgentSoftware) -> Vec<(PathBuf, CopyOwner)> {
     if let Some(managed) = managed_home_file(agent) {
         candidates.push((managed, CopyOwner::AgentHarbor));
     }
-    if holdable_agent(agent) {
+    if matches!(agent, AgentSoftware::Codex | AgentSoftware::Grok) {
         if let Some(managed) = managed_home_file(AgentSoftware::Opencode) {
             candidates.push((managed, CopyOwner::AgentHarbor));
         }
@@ -106,14 +111,25 @@ pub fn find_local_copies(agent: AgentSoftware, sha: &str) -> Vec<LoginCopy> {
 /// need no confirmation. Without a terminal, or when any file is declined,
 /// fails naming every native file and changing nothing.
 pub fn confirm_native_copies(copies: &[LoginCopy], what: &str) -> Result<()> {
+    let merged = custody::merge_copies(copies.iter().cloned());
     let native: Vec<&LoginCopy> =
-        copies.iter().filter(|copy| copy.owner == CopyOwner::Native).collect();
+        merged.iter().filter(|copy| copy.owner == CopyOwner::Native).collect();
     if native.is_empty() {
         return Ok(());
     }
     let list = native
         .iter()
-        .map(|copy| format!("  {}", copy.path.display()))
+        .map(|copy| {
+            if copy.entries.is_empty() {
+                format!("  {}", copy.path.display())
+            } else {
+                format!(
+                    "  {} (entries {})",
+                    copy.path.display(),
+                    copy.entries.join(", ")
+                )
+            }
+        })
         .collect::<Vec<_>>()
         .join("\n");
     let advice = "Move them away by hand and run the command again, or run it on a terminal to \
@@ -128,12 +144,23 @@ pub fn confirm_native_copies(copies: &[LoginCopy], what: &str) -> Result<()> {
     }
     let stdin = std::io::stdin();
     for copy in native {
-        eprint!(
-            "{} holds another copy of this login. Move it to {}.{}<timestamp>? [y/N] ",
-            copy.path.display(),
-            copy.path.display(),
-            custody::RETIRED_BY_AH_SUFFIX
-        );
+        if copy.entries.is_empty() {
+            eprint!(
+                "{} holds another copy of this login. Move it to {}.{}<timestamp>? [y/N] ",
+                copy.path.display(),
+                copy.path.display(),
+                custody::RETIRED_BY_AH_SUFFIX
+            );
+        } else {
+            eprint!(
+                "{} holds another copy of this login (entries {}). Remove those entries, keeping \
+                 the file's other logins and the original file as {}.{}<timestamp>? [y/N] ",
+                copy.path.display(),
+                copy.entries.join(", "),
+                copy.path.display(),
+                custody::RETIRED_BY_AH_SUFFIX
+            );
+        }
         let _ = std::io::stderr().flush();
         let mut answer = String::new();
         stdin.lock().read_line(&mut answer).context("read the confirmation")?;
@@ -147,12 +174,16 @@ pub fn confirm_native_copies(copies: &[LoginCopy], what: &str) -> Result<()> {
     Ok(())
 }
 
-/// Rename every copy (after [`confirm_native_copies`]). Returns `(from, to)`.
+/// Retire every copy (after [`confirm_native_copies`]), one file at a time
+/// ([`custody::merge_copies`]): a whole file is renamed; a file holding
+/// several logins (OpenCode's `auth.json`, Amp's `secrets.json`) keeps its
+/// other logins and its original is kept under the retired name
+/// ([`custody::retire_copy`]). Returns `(from, retired original)`.
 pub fn retire_copies(copies: &[LoginCopy]) -> Result<Vec<(PathBuf, PathBuf)>> {
-    copies
+    custody::merge_copies(copies.iter().cloned())
         .iter()
         .map(|copy| {
-            custody::retire_file(&copy.path, copy.owner)
+            custody::retire_copy(copy)
                 .map(|to| (copy.path.clone(), to))
                 .with_context(|| format!("retire {}", copy.path.display()))
         })
@@ -622,7 +653,7 @@ pub async fn apply_tombstone(
         for copy in find_local_copies(meta.agent, &holder.handed_over_refresh_token_sha256) {
             match copy.owner {
                 CopyOwner::AgentHarbor => {
-                    let to = custody::retire_file(&copy.path, copy.owner)?;
+                    let to = custody::retire_copy(&copy)?;
                     retired.push(format!("{label}: retired {}", to.display()));
                 }
                 CopyOwner::Native => warnings.push(format!(
@@ -775,6 +806,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn held_accounts_of_another_vault_are_never_matched() {
         let reg = registration("aa", "dev-proxy");
         let same = ProxyCustody::from_registration(&reg, Some("aa"), Some("dev-me"), |_| true);

@@ -75,6 +75,19 @@
 //! the same `401` rule. An agy login of another `auth_method` is
 //! `remote_proxy_unsupported_credential`.
 //!
+//! # Cursor accounts
+//!
+//! A Cursor API key is exchanged for an access token **on this host**
+//! (decision Q45, [`ah_credentials::cursor_login`]): the token is kept in
+//! memory, exchanged again when due or after a `401`, and presented on
+//! `api2.cursor.sh` as `Authorization: Bearer`. The device's `cursor-agent`
+//! runs with the remote-mode placeholder as its API key; its own exchange of
+//! that placeholder is answered here with a placeholder token
+//! (`ConnectionInjection::answer_cursor_exchange`) and never forwarded, so
+//! no credential derived from the proxy host's key reaches the device. A
+//! Cursor login's access token is presented as stored until it expires
+//! (decision Q46); its refresh token is never presented.
+//!
 //! Credential values are never logged or formatted: [`UpstreamCredential`]
 //! redacts them in `Debug`, and error messages carry account and agent names
 //! only.
@@ -83,6 +96,7 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use ah_credentials::cursor_login::{CursorCredential, CursorExchanges, CursorFailure};
 use ah_credentials::google_login::{GoogleFailure, GoogleLogin, GoogleLogins};
 use ah_credentials::held::{
     HeldFailure, HeldLoginShape, HeldLogins, RefreshEndpoints, accounts_serving,
@@ -167,6 +181,10 @@ pub fn injection_hosts(agent: AgentSoftware, provider: ProviderKind) -> Vec<&'st
         // `api.github.com`.
         ProviderKind::GitHub => &[ah_domain_types::REMOTE_PROXY_GITHUB_COPILOT_HOST],
         ProviderKind::OpenRouter => &[],
+        // The Amp account's key or OAuth access token goes to Amp's API only
+        // (G6), never to `static.ampcode.com`. The thread gateway WebSocket
+        // is on `ampcode.com` too, so its upgrade carries the credential.
+        ProviderKind::Amp => &[ah_domain_types::REMOTE_PROXY_AMP_HOST],
     };
     let agent_hosts: BTreeSet<&str> = agent
         .provider_model()
@@ -198,13 +216,14 @@ pub enum CredentialAudience {
 
 impl CredentialAudience {
     /// Every audience, for the host-coverage check ([`has_injection_rule`]).
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::Provider(ProviderKind::OpenAi),
         Self::Provider(ProviderKind::Anthropic),
         Self::Provider(ProviderKind::Google),
         Self::Provider(ProviderKind::GitHub),
         Self::Provider(ProviderKind::Cursor),
         Self::Provider(ProviderKind::OpenRouter),
+        Self::Provider(ProviderKind::Amp),
         Self::OpenCodeGateway,
     ];
 
@@ -315,6 +334,8 @@ enum Refreshed {
     Held(Arc<HeldBinding>),
     /// A Google login served without custody.
     Google(Arc<GoogleBinding>),
+    /// A Cursor API key, exchanged on this host (decision Q45).
+    Cursor(Arc<CursorBinding>),
 }
 
 impl std::fmt::Debug for UpstreamCredential {
@@ -332,6 +353,7 @@ impl std::fmt::Debug for UpstreamCredential {
                     None => "no",
                     Some(Refreshed::Held(_)) => "held",
                     Some(Refreshed::Google(_)) => "google",
+                    Some(Refreshed::Cursor(_)) => "cursor",
                 },
             )
             .finish()
@@ -386,6 +408,59 @@ impl GoogleBinding {
     }
 }
 
+/// A Cursor API key's account and the cache its exchanged access token is
+/// kept in (decision Q45). `Debug` is not derived: the key is a secret.
+struct CursorBinding {
+    exchanges: Arc<CursorExchanges>,
+    account: String,
+    agent: AgentSoftware,
+    api_key: String,
+}
+
+impl CursorBinding {
+    /// The key's current access token (exchanged first when due) as a
+    /// credential, and its generation.
+    async fn current(self: &Arc<Self>) -> Result<(UpstreamCredential, u64), InjectionError> {
+        let access = self
+            .exchanges
+            .current(&self.account, &self.api_key)
+            .await
+            .map_err(|failure| InjectionError::cursor(&self.account, &failure))?;
+        let mut credential = cursor_credential(&self.account, self.agent, &access.access_token)?;
+        credential.refreshed = Some(Refreshed::Cursor(self.clone()));
+        Ok((credential, access.generation))
+    }
+}
+
+/// The upstream credential of a Cursor access token (an exchanged one, or a
+/// login's): `Authorization: Bearer` on Cursor's API host.
+fn cursor_credential(
+    account: &str,
+    agent: AgentSoftware,
+    access_token: &str,
+) -> Result<UpstreamCredential, InjectionError> {
+    UpstreamCredential::new(
+        account,
+        agent,
+        ProviderKind::Cursor,
+        &ah_credentials::provider_headers::CredentialInfo::bearer_token(access_token.to_string()),
+    )
+}
+
+/// Whether a request is `cursor-agent`'s API-key exchange
+/// (`POST api2.cursor.sh/auth/exchange_user_api_key`), which the proxy
+/// answers itself for a Cursor session (decision Q45).
+fn is_cursor_exchange(origin_host: &str, method: &str, path: &str) -> bool {
+    crate::mitm::normalize_host(origin_host) == ah_credentials::cursor_login::CURSOR_API_HOST
+        && method.eq_ignore_ascii_case("POST")
+        && path == ah_credentials::cursor_login::EXCHANGE_PATH
+}
+
+/// Error code: a device's `cursor-agent` exchanged an API key other than the
+/// remote-mode placeholder. Nothing is forwarded: a real key on a device is
+/// a copy remote mode should have removed.
+pub const DEVICE_API_KEY_REFUSED: &str = "remote_proxy_device_api_key_refused";
+
 /// The hosts an agy Google access token is presented to: agy's own Cloud
 /// Code frontends (its backend-serviced production hosts), and agy's
 /// identity host ([`ah_domain_types::REMOTE_PROXY_IDENTITY_HOSTS`]) for the
@@ -415,6 +490,18 @@ pub fn is_identity_request(method: &str, target: &str) -> bool {
     let path = target.split(['?', '#']).next().unwrap_or("");
     method.eq_ignore_ascii_case("GET")
         && matches!(path, "/oauth2/v2/userinfo" | "/oauth2/v3/userinfo")
+}
+
+/// The path and the query of a request target (origin-form, or absolute-form
+/// as a proxy request may carry it), as URL parsing resolves them.
+fn split_target(target: &str) -> (String, Option<String>) {
+    match reqwest::Url::parse("https://target.invalid/").and_then(|base| base.join(target)) {
+        Ok(url) => (url.path().to_string(), url.query().map(str::to_string)),
+        Err(_) => (
+            target.split(['?', '#']).next().unwrap_or("").to_string(),
+            None,
+        ),
+    }
 }
 
 /// Whether `host` is an identity host.
@@ -525,6 +612,7 @@ impl UpstreamCredential {
         let (credential, generation) = match &self.refreshed {
             Some(Refreshed::Held(binding)) => binding.current().await?,
             Some(Refreshed::Google(binding)) => binding.current().await?,
+            Some(Refreshed::Cursor(binding)) => binding.current().await?,
             None => return Ok((self.clone(), None)),
         };
         Ok((credential, Some(generation)))
@@ -559,6 +647,18 @@ impl UpstreamCredential {
                 binding
                     .logins
                     .upstream_rejected(&binding.account, &binding.login, generation)
+                    .await;
+            }
+            Some(Refreshed::Cursor(binding)) => {
+                tracing::info!(
+                    agent = binding.agent.cli_arg(),
+                    account = %binding.account,
+                    "upstream answered 401 to an exchanged Cursor token; exchanging the API key \
+                     again before passing the 401 on"
+                );
+                binding
+                    .exchanges
+                    .upstream_rejected(&binding.account, &binding.api_key, generation)
                     .await;
             }
             None => {}
@@ -792,6 +892,33 @@ pub enum InjectionError {
         /// Names the account and the reason.
         message: String,
     },
+    /// Cursor refused the proxy host's API key at the exchange (decision
+    /// Q45).
+    #[error("{message}")]
+    CursorKeyRejected {
+        /// The account name.
+        account: String,
+        /// Names the account, the reason and the fix.
+        message: String,
+    },
+    /// A Cursor API key cannot be exchanged now; retry later.
+    #[error("{message}")]
+    CursorExchangeUnavailable {
+        /// The account name.
+        account: String,
+        /// Seconds until the next attempt.
+        retry_after_secs: u64,
+        /// Names the account and the reason.
+        message: String,
+    },
+    /// A Cursor login's access token has expired (decision Q46).
+    #[error("{message}")]
+    CursorLoginExpired {
+        /// The account name.
+        account: String,
+        /// Names the account and the fix.
+        message: String,
+    },
     /// The session's repository LLM policy permits no account of the proxy
     /// host for the agent, or not the named one (decision Q36). The message
     /// starts with `disjoint-repository-llm-policy` and names the governed
@@ -840,12 +967,35 @@ impl InjectionError {
         }
     }
 
+    /// The refusal of a Cursor account that cannot be served
+    /// (`specs/Remote-LLM-Proxy-Cursor.md` § Failures).
+    pub fn cursor(account: &str, failure: &CursorFailure) -> Self {
+        let message = failure.message(account);
+        let account = account.to_string();
+        match failure {
+            CursorFailure::KeyRejected { .. } => Self::CursorKeyRejected { account, message },
+            CursorFailure::LoginExpired => Self::CursorLoginExpired { account, message },
+            CursorFailure::ExchangeUnavailable { retry_after, .. } => {
+                Self::CursorExchangeUnavailable {
+                    account,
+                    // Rounded up: an agent that retries at once is refused again.
+                    retry_after_secs: retry_after.as_secs()
+                        + u64::from(retry_after.subsec_nanos() > 0),
+                    message,
+                }
+            }
+        }
+    }
+
     /// The HTTP status the refusal is answered with: `503` for a held or
-    /// Google login that cannot be refreshed now (with
-    /// [`InjectionError::retry_after_secs`]), `502` for everything else.
+    /// Google login that cannot be refreshed now, or a Cursor key that
+    /// cannot be exchanged now (with [`InjectionError::retry_after_secs`]),
+    /// `502` for everything else.
     pub fn http_status(&self) -> u16 {
         match self {
-            Self::HeldRefreshUnavailable { .. } | Self::GoogleRefreshUnavailable { .. } => 503,
+            Self::HeldRefreshUnavailable { .. }
+            | Self::GoogleRefreshUnavailable { .. }
+            | Self::CursorExchangeUnavailable { .. } => 503,
             Self::PolicyRefused { .. } => 403,
             _ => 502,
         }
@@ -872,6 +1022,9 @@ impl InjectionError {
             }
             | Self::GoogleRefreshUnavailable {
                 retry_after_secs, ..
+            }
+            | Self::CursorExchangeUnavailable {
+                retry_after_secs, ..
             } => Some((*retry_after_secs).max(1)),
             _ => None,
         }
@@ -892,6 +1045,11 @@ impl InjectionError {
             Self::GoogleRefreshUnavailable { .. } => {
                 ah_credentials::google_login::REFRESH_UNAVAILABLE
             }
+            Self::CursorKeyRejected { .. } => ah_credentials::cursor_login::KEY_REJECTED,
+            Self::CursorExchangeUnavailable { .. } => {
+                ah_credentials::cursor_login::EXCHANGE_UNAVAILABLE
+            }
+            Self::CursorLoginExpired { .. } => ah_credentials::cursor_login::LOGIN_EXPIRED,
             Self::NoAccount { .. } => "remote_proxy_no_account",
             Self::AccountNotFound { .. } => "remote_proxy_account_not_found",
             Self::AccountInactive { .. } => "remote_proxy_account_inactive",
@@ -1001,6 +1159,7 @@ pub struct RegistryCredentialSource {
     storage_dir: Option<PathBuf>,
     held: Option<Arc<HeldLogins>>,
     google: Option<Arc<GoogleLogins>>,
+    cursor: Option<Arc<CursorExchanges>>,
 }
 
 impl RegistryCredentialSource {
@@ -1014,14 +1173,15 @@ impl RegistryCredentialSource {
     /// Held logins are refreshed against the real token endpoints; see
     /// [`RegistryCredentialSource::with_refresh_endpoints`].
     pub fn new(config_file: Option<PathBuf>, storage_dir: Option<PathBuf>) -> Self {
-        let (held, google) = match RefreshEndpoints::new(None) {
+        let (held, google, cursor) = match RefreshEndpoints::new(None) {
             Ok(endpoints) => (
                 Some(Arc::new(HeldLogins::new(endpoints.clone()))),
-                Some(Arc::new(GoogleLogins::new(endpoints))),
+                Some(Arc::new(GoogleLogins::new(endpoints.clone()))),
+                Some(Arc::new(CursorExchanges::new(endpoints))),
             ),
             Err(error) => {
                 tracing::warn!(%error, "cannot build the held-login refresh client");
-                (None, None)
+                (None, None, None)
             }
         };
         Self {
@@ -1029,16 +1189,19 @@ impl RegistryCredentialSource {
             storage_dir,
             held,
             google,
+            cursor,
         }
     }
 
     /// Refresh held logins through `endpoints` (for example with the token
     /// endpoint hosts redirected to simulated providers).
     /// The same endpoints refresh agy's Google logins (an override of
-    /// `oauth2.googleapis.com` redirects those).
+    /// `oauth2.googleapis.com` redirects those) and exchange Cursor API keys
+    /// (an override of `api2.cursor.sh`).
     pub fn with_refresh_endpoints(mut self, endpoints: RefreshEndpoints) -> Self {
         self.held = Some(Arc::new(HeldLogins::new(endpoints.clone())));
-        self.google = Some(Arc::new(GoogleLogins::new(endpoints)));
+        self.google = Some(Arc::new(GoogleLogins::new(endpoints.clone())));
+        self.cursor = Some(Arc::new(CursorExchanges::new(endpoints)));
         self
     }
 
@@ -1294,6 +1457,13 @@ impl RegistryCredentialSource {
             }
             None => {}
         }
+        // Decisions Q45 and Q46: a Cursor API key is exchanged here, and a
+        // Cursor login's access token is presented as stored; `cursor-agent`
+        // never sends a refresh grant, so the refresh token a login carries
+        // is never presented and the rotation guard below does not apply.
+        if let Some(cursor) = CursorCredential::of(account.agent, &payload) {
+            return self.resolve_cursor(account, cursor).await;
+        }
         if CredentialKind::rotates_on_use(account.credential_kind, &payload) {
             let holdable = HeldLoginShape::of(account.agent, &payload).is_some();
             return match (&self.held, held_here && holdable) {
@@ -1333,6 +1503,41 @@ impl RegistryCredentialSource {
             logins: logins.clone(),
             account,
             login,
+        });
+        binding.current().await.map(|(credential, _)| credential)
+    }
+
+    /// The credential of a Cursor account: an API key's exchanged access
+    /// token (exchanged first when due, so a refused key fails the capture
+    /// session), or a login's stored access token while it has not expired.
+    async fn resolve_cursor(
+        &self,
+        account: Account,
+        cursor: CursorCredential,
+    ) -> Result<UpstreamCredential, InjectionError> {
+        if let Some(token) = cursor.login_token_at(chrono::Utc::now()) {
+            let token = token.map_err(|failure| InjectionError::cursor(&account.name, &failure))?;
+            return cursor_credential(&account.name, account.agent, token);
+        }
+        let CursorCredential::ApiKey(api_key) = cursor else {
+            return Err(InjectionError::UnsupportedCredential {
+                account: account.name,
+            });
+        };
+        let Some(exchanges) = &self.cursor else {
+            return Err(InjectionError::cursor(
+                &account.name,
+                &CursorFailure::ExchangeUnavailable {
+                    retry_after: ah_credentials::held::TRANSIENT_RETRY_INTERVAL,
+                    reason: "the exchange client is unavailable".into(),
+                },
+            ));
+        };
+        let binding = Arc::new(CursorBinding {
+            exchanges: exchanges.clone(),
+            account: account.name,
+            agent: account.agent,
+            api_key,
         });
         binding.current().await.map(|(credential, _)| credential)
     }
@@ -1377,8 +1582,23 @@ fn credential_from_payload(
         audience,
         &credential,
     )?;
-    upstream.placeholder = opencode_placeholder(account.agent, provider, audience, payload);
+    upstream.placeholder = opencode_placeholder(account.agent, provider, audience, payload)
+        .or_else(|| amp_placeholder(account.agent, payload));
     Ok(upstream)
+}
+
+/// The descriptor of an Amp account (`specs/Remote-LLM-Proxy-Coverage.md`
+/// G6): the device's Amp runs with the placeholder `AMP_API_KEY` whatever
+/// the account is, and the descriptor names the session-scoped hosts its
+/// relay forwards here. A held OAuth login's descriptor comes from its
+/// shape ([`HeldBinding::current`]); this is the API key's.
+fn amp_placeholder(
+    agent: AgentSoftware,
+    payload: &serde_json::Value,
+) -> Option<PlaceholderDescriptor> {
+    (agent == AgentSoftware::Amp).then(|| PlaceholderDescriptor::Amp {
+        oauth: ah_credentials::amp_login::stored_workos_client(payload).is_some(),
+    })
 }
 
 /// The placeholder a device's OpenCode runs with for an OpenCode account
@@ -1645,6 +1865,113 @@ impl ConnectionInjection {
         }
     }
 
+    /// The `403` [`super::path_policy::PATH_REFUSED`] refusal of a request
+    /// outside its host's allowlist (decision Q42). The log names the path,
+    /// never the query or the body, which can carry identifiers.
+    fn path_refusal(&self, origin_host: &str, method: &str, path: &str) -> UpstreamRefusal {
+        tracing::info!(
+            capture_session_id = %self.session.id(),
+            host = %origin_host,
+            method = %method,
+            path = %path,
+            code = super::path_policy::PATH_REFUSED,
+            "refused a request outside the injected host's allowlist; nothing was forwarded"
+        );
+        UpstreamRefusal {
+            status: 403,
+            retry_after_secs: None,
+            content_type: "application/json",
+            body: super::path_policy::refusal_body(origin_host, method, path),
+        }
+    }
+
+    /// Decision Q45: the answer to a device's Cursor API-key exchange
+    /// (`POST api2.cursor.sh/auth/exchange_user_api_key`). Nothing is
+    /// forwarded:
+    ///
+    /// - for a session whose account is not a Cursor account, the request is
+    ///   refused like any path outside the allowlist;
+    /// - an exchange of anything but the remote-mode placeholder key is
+    ///   refused `403` [`DEVICE_API_KEY_REFUSED`];
+    /// - otherwise the session's account must be servable now (an API key is
+    ///   exchanged on this host first when due, so a refused key answers its
+    ///   own code here), and the answer is `cursor-agent`'s exchange shape
+    ///   with placeholders: an unsigned JWT-shaped access token whose `exp`
+    ///   is a year ahead (the CLI exchanges again only within 300 seconds of
+    ///   it) and the placeholder refresh token, which the CLI never presents.
+    async fn answer_cursor_exchange(
+        &self,
+        origin_host: &str,
+        method: &str,
+        path: &str,
+        headers: &[(String, String)],
+    ) -> UpstreamRefusal {
+        if self.credential().provider() != ProviderKind::Cursor {
+            return self.path_refusal(origin_host, method, path);
+        }
+        let presented = headers
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case("authorization"))
+            .and_then(|(_, value)| {
+                let (scheme, token) = value.trim().split_once(' ')?;
+                scheme.eq_ignore_ascii_case("bearer").then(|| token.trim())
+            });
+        if presented != Some(ah_credentials::cursor_login::PLACEHOLDER_API_KEY) {
+            tracing::info!(
+                capture_session_id = %self.session.id(),
+                code = DEVICE_API_KEY_REFUSED,
+                "refused a Cursor API-key exchange that does not carry the placeholder; nothing \
+                 was forwarded"
+            );
+            return UpstreamRefusal {
+                status: 403,
+                retry_after_secs: None,
+                content_type: "application/json",
+                body: serde_json::json!({
+                    "error": DEVICE_API_KEY_REFUSED,
+                    "message": "the remote LLM proxy exchanges only the remote-mode placeholder \
+                                API key; the proxy host holds the account's credential. Remove \
+                                the Cursor API key from the device's environment and arguments",
+                })
+                .to_string(),
+            };
+        }
+        // As for a forwarded request: an expired or evicted session serves
+        // nothing more.
+        if let Err(error) = self.session.touch() {
+            return UpstreamRefusal {
+                status: 502,
+                retry_after_secs: None,
+                content_type: "application/json",
+                body: serde_json::json!({ "error": error.code(), "message": error.to_string() })
+                    .to_string(),
+            };
+        }
+        let current = match self.current_credential().await {
+            Ok(current) => current,
+            Err(error) => return self.refusal(&error),
+        };
+        if let Err(error) = current.for_request().await {
+            return self.refusal(&error);
+        }
+        let now = chrono::Utc::now();
+        tracing::info!(
+            capture_session_id = %self.session.id(),
+            account = %current.account_name(),
+            "answered a Cursor API-key exchange with a placeholder token"
+        );
+        UpstreamRefusal {
+            status: 200,
+            retry_after_secs: None,
+            content_type: "application/json",
+            body: serde_json::json!({
+                "accessToken": ah_credentials::held_placeholder::placeholder_access_token(now),
+                "refreshToken": ah_credentials::held_placeholder::PLACEHOLDER_REFRESH_TOKEN,
+            })
+            .to_string(),
+        }
+    }
+
     fn event(&self, event: &str, account: &str, reason: &str) -> AccountEventLine {
         AccountEventLine {
             at: chrono::Utc::now(),
@@ -1791,18 +2118,59 @@ impl UpstreamRequestHooks for ConnectionInjection {
         strip_query_credentials(url);
     }
 
+    /// Decision Q42: a request outside its host's allowlist
+    /// ([`super::path_policy`]) is refused before any credential is looked
+    /// up. The identity host keeps its own, stricter rule
+    /// ([`is_identity_request`], in [`Self::answer_locally`]).
+    fn refuse_upstream_request(
+        &self,
+        origin_host: &str,
+        method: &str,
+        upstream_url: &reqwest::Url,
+    ) -> Option<UpstreamRefusal> {
+        if is_identity_host(origin_host)
+            || super::path_policy::is_allowed(origin_host, method, upstream_url.path())
+        {
+            return None;
+        }
+        // Decision Q45: a Cursor session's API-key exchange is answered by
+        // [`Self::answer_locally`], never forwarded.
+        if is_cursor_exchange(origin_host, method, upstream_url.path())
+            && self.credential().provider() == ProviderKind::Cursor
+        {
+            return None;
+        }
+        Some(self.path_refusal(origin_host, method, upstream_url.path()))
+    }
+
     /// On an identity host only the identity lookup is forwarded
     /// ([`is_identity_request`]); everything else is refused here, before
-    /// any credential is looked up.
+    /// any credential is looked up. A request that names an operation in its
+    /// query or body (Amp's `/api/internal`) is refused unless the operation
+    /// is allowed too ([`super::path_policy::rpc_allowed`]), and so is a
+    /// request that asks for another method in a header
+    /// ([`super::path_policy::overrides_method`]), which would make an allowed
+    /// `GET` another operation upstream.
     fn answer_locally<'a>(
         &'a self,
         origin_host: &'a str,
         method: &'a str,
         target: &'a str,
-        _headers: &'a [(String, String)],
-        _body: &'a [u8],
+        headers: &'a [(String, String)],
+        body: &'a [u8],
     ) -> BoxFuture<'a, Option<UpstreamRefusal>> {
         Box::pin(async move {
+            let (path, query) = split_target(target);
+            if super::path_policy::overrides_method(headers)
+                || !super::path_policy::rpc_allowed(origin_host, &path, query.as_deref(), body)
+            {
+                return Some(self.path_refusal(origin_host, method, &path));
+            }
+            if is_cursor_exchange(origin_host, method, &path) {
+                return Some(
+                    self.answer_cursor_exchange(origin_host, method, &path, headers).await,
+                );
+            }
             if !is_identity_host(origin_host) || is_identity_request(method, target) {
                 return None;
             }
@@ -2099,9 +2467,19 @@ mod tests {
                 // the Google login's rule (decision Q32).
                 "auth.openai.com",
                 "auth.x.ai",
+                "authapi.ampcode.com",
                 "oauth2.googleapis.com",
+                // Claude Code's claude.ai token host (G2, Q40): the held
+                // login is never presented there.
+                "platform.claude.com",
             ]
         );
+        assert!(!has_injection_rule("platform.claude.com"));
+        // Amp accounts are storable (G6): Amp's API has the rule of an Amp
+        // account's key or access token.
+        assert!(AgentSoftware::Amp.supports_credentials());
+        assert!(has_injection_rule("ampcode.com"));
+        assert!(!has_injection_rule("static.ampcode.com"));
         // OpenCode accounts are storable (G5): its gateway and Copilot's API
         // have rules.
         assert!(AgentSoftware::Opencode.supports_credentials());
@@ -2129,6 +2507,43 @@ mod tests {
         ] {
             assert!(!is_identity_request(method, target), "{method} {target}");
         }
+    }
+
+    /// Decision Q42: every intercepted host with an injection rule has a
+    /// path allowlist (the identity host has its own, stricter rule), and
+    /// every allowlist is of such a host, so a host cannot gain an injection
+    /// rule without one.
+    #[test]
+    fn every_injected_host_has_a_path_allowlist() {
+        let injected: Vec<&str> = ah_domain_types::remote_proxy_intercept_hosts()
+            .into_iter()
+            .filter(|host| has_injection_rule(host))
+            .collect();
+        assert!(injected.contains(&"api.anthropic.com"));
+        for host in &injected {
+            assert_eq!(
+                super::super::path_policy::has_policy(host),
+                !is_identity_host(host),
+                "{host}"
+            );
+        }
+        for (host, _, _) in super::super::path_policy::KNOWN_MINTING {
+            assert!(injected.contains(host), "{host} is an injected host");
+        }
+        assert_eq!(
+            split_target("/api/internal?getUserInfo&x=1"),
+            (
+                "/api/internal".to_string(),
+                Some("getUserInfo&x=1".to_string())
+            )
+        );
+        assert_eq!(
+            split_target("https://ampcode.com/api/../api/internal?createAccessToken"),
+            (
+                "/api/internal".to_string(),
+                Some("createAccessToken".to_string())
+            )
+        );
     }
 
     #[test]

@@ -1444,6 +1444,7 @@ mod session_metadata_tests {
             agent_home: None,
             auto_answer: None,
             safety_prompt_notifier: None,
+            one_shot_agent: None,
         }
     }
 
@@ -2508,6 +2509,21 @@ fn llm_request_timestamp_secs(data: &ah_core::expected_events_client::LlmApiCall
     at_ns / 1_000_000_000
 }
 
+/// The AHR `ProxyRateLimitAbsorbed` prevented-halt event for one request
+/// whose provider overload the proxy absorbed (`specs/Halt-Discovery.md` §
+/// "Provider overload absorption"; `specs/Prevented-Halts-Metric.md`,
+/// "Rate-limit absorbed").
+fn session_event_from_rate_limit_absorbed(
+    data: &ah_core::expected_events_client::RateLimitAbsorbedData,
+) -> SessionEvent {
+    SessionEvent::proxy_rate_limit_absorbed(
+        String::from_utf8_lossy(&data.upstream_request_id).into_owned(),
+        data.attempts,
+        data.cumulative_wait_ms,
+        data.received_at_ns / 1_000_000_000,
+    )
+}
+
 /// The AHR `LlmRequest` for one captured LLM API call.
 ///
 /// `recorder_session_id` is the session this recorder is recording. EP14
@@ -2555,6 +2571,29 @@ fn session_event_from_llm_api_call(
 #[cfg(test)]
 mod request_capture_record_tests {
     use super::*;
+
+    /// HD-AREQ1: the proxy's absorbed-overload notification becomes the AHR
+    /// `ProxyRateLimitAbsorbed` event the prevented-halts metric counts, with
+    /// the request id it dedups on and the episode's attempts and wait.
+    #[test]
+    fn rate_limit_absorbed_notification_becomes_prevented_halt_event() {
+        let data = ah_core::expected_events_client::RateLimitAbsorbedData {
+            session_id: b"sess".to_vec(),
+            upstream_request_id: b"req-7".to_vec(),
+            attempts: 2,
+            cumulative_wait_ms: 3_000,
+            received_at_ns: 42_000_000_000,
+        };
+        match session_event_from_rate_limit_absorbed(&data) {
+            SessionEvent::ProxyRateLimitAbsorbed(event) => {
+                assert_eq!(event.upstream_request_id, b"req-7");
+                assert_eq!(event.attempts, 2);
+                assert_eq!(event.cumulative_wait_ms, 3_000);
+                assert_eq!(event.timestamp, 42);
+            }
+            other => panic!("expected ProxyRateLimitAbsorbed, got {other:?}"),
+        }
+    }
 
     /// EP16: the recorder's reconstruction labels remote compactions as the
     /// proxy does.
@@ -4014,6 +4053,17 @@ pub struct RecordArgs {
     /// loudly when it parks one without a channel.
     #[arg(skip)]
     pub safety_prompt_notifier: Option<crate::session_safety::SafetyPromptNotifierHandle>,
+
+    /// The agent of a one-shot launch, whose output the recorder watches
+    /// (`specs/CLI/direct-launchers.md` § "One-shot launches fail fast",
+    /// [`ah_agents::one_shot::OneShotOutputWatch`]). When the agent prints
+    /// its login prompt the recorder stops it and fails with a message saying
+    /// how to log in; when it prints nothing for a long time the recorder
+    /// stops it the same way if its one-shot mode streams its output
+    /// (OpenCode), and otherwise says so once. `None` (every interactive
+    /// launch) watches nothing.
+    #[arg(skip)]
+    pub one_shot_agent: Option<ah_domain_types::AgentSoftware>,
 
     /// The remote LLM proxy the recorded launch routes through, as the JSON
     /// object [`RecordedLlmProxy`] (`{"url", "capture_session_id"}`), recorded
@@ -8149,6 +8199,10 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                                 llm_request_session_id.as_deref(),
                             ));
                         }
+                        Ok(ah_core::expected_events_client::ExpectedEventRequest::RateLimitAbsorbed(data)) => {
+                            let _ = llm_request_event_tx
+                                .send(session_event_from_rate_limit_absorbed(&data));
+                        }
                         Ok(ah_core::expected_events_client::ExpectedEventRequest::Shielding(data)) => {
                             use ah_core::expected_events_client::shielding_event_kinds as kinds;
                             // A strict-mode block or `on`-mode unscannable forward
@@ -9057,6 +9111,18 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
     let mut tui_offer_tick = tokio::time::interval(crate::notification_inject::OFFER_INTERVAL);
     tui_offer_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
+    // HL11: a one-shot launch's output watch (`args.one_shot_agent`). A login
+    // prompt stops the agent and fails the recording with a message saying how
+    // to log in; a long silence is reported once. Nobody can answer either in
+    // a one-shot launch, and the first fleet matrix measured both as waits
+    // until the caller's 300 s timeout.
+    let mut one_shot_watch = args.one_shot_agent.map(|agent| {
+        ah_agents::one_shot::OneShotOutputWatch::new(agent, std::time::Instant::now())
+    });
+    let mut one_shot_refusal: Option<String> = None;
+    let mut one_shot_tick = tokio::time::interval(std::time::Duration::from_secs(1));
+    one_shot_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
     // Main event loop - handle PTY events, IPC events, and user input. Re-render only
     // when something happened that could have changed what we display.
     let mut agent_event_idx: u32 = 1;
@@ -9827,6 +9893,42 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
             // FM1: periodically flush fusion items whose correlation counterpart
             // never arrived (e.g. a ToolUse with no shim snapshot for a read-only
             // tool), so they are not stranded until session end.
+            _ = one_shot_tick.tick(), if one_shot_watch.is_some() && !exited => {
+                let verdict = one_shot_watch
+                    .as_mut()
+                    .and_then(|watch| watch.silence(std::time::Instant::now()));
+                match verdict {
+                    // An agent whose one-shot mode streams its output and has
+                    // printed nothing is stuck: stop it and fail the launch
+                    // with the message, as for a login prompt.
+                    Some(ah_agents::one_shot::OneShotSilence::Stop(message)) => {
+                        if one_shot_refusal.is_none() {
+                            warn!(agent_pid = ?agent_pid, "{message}");
+                            arm_recorded_child_termination(
+                                &mut session,
+                                agent_pid,
+                                15,
+                                &mut termination_deadline,
+                            );
+                            one_shot_refusal = Some(message);
+                        }
+                    }
+                    Some(ah_agents::one_shot::OneShotSilence::Report(diagnostic)) => {
+                        warn!("{diagnostic}");
+                        // Written beside the agent's output only when no viewer
+                        // owns the terminal.
+                        // The user's notice (the "CLI user interface output"
+                        // escape hatch of `specs/Logging-Guidelines.md`).
+                        if viewer_setup.is_none() {
+                            #[allow(clippy::disallowed_methods)]
+                            {
+                                eprintln!("{diagnostic}");
+                            }
+                        }
+                    }
+                    None => {}
+                }
+            }
             _ = fusion_flush_tick.tick(), if session_watcher_active => {
                 if use_settle_heuristic {
                     if let Some(event) = turn_settle.settled(std::time::Instant::now()) {
@@ -10380,6 +10482,26 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                                     sock.broadcast(framed);
                                 }
                                 _ => {}
+                            }
+                        }
+
+                        if let (Some(watch), PtyEvent::Data(data)) =
+                            (one_shot_watch.as_mut(), &pty_event)
+                        {
+                            if let Some(message) = watch.observe(data, std::time::Instant::now()) {
+                                if one_shot_refusal.is_none() && !exited {
+                                    warn!(
+                                        agent_pid = ?agent_pid,
+                                        "{message}; stopping the one-shot launch"
+                                    );
+                                    arm_recorded_child_termination(
+                                        &mut session,
+                                        agent_pid,
+                                        15,
+                                        &mut termination_deadline,
+                                    );
+                                    one_shot_refusal = Some(message);
+                                }
                             }
                         }
 
@@ -11021,6 +11143,13 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
     // Drain any pending SessionEvents to the daemon before returning.
     if let Some(client) = daemon_client.take() {
         let _ = client.close().await;
+    }
+
+    // The agent was stopped at its login prompt, or after a long silence in a
+    // one-shot mode that streams its output: that, not the signal's exit
+    // status, is why the launch failed.
+    if let Some(message) = one_shot_refusal {
+        anyhow::bail!(message);
     }
 
     validate_recorded_process_exit(

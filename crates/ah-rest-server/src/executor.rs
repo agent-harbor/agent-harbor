@@ -7693,6 +7693,7 @@ impl TaskExecutor {
                             | Ok(ExpectedEventRequest::LlmApiCall(_))
                             | Ok(ExpectedEventRequest::ToolResult(_))
                             | Ok(ExpectedEventRequest::QuestionAsked(_))
+                            | Ok(ExpectedEventRequest::RateLimitAbsorbed(_))
                             | Ok(ExpectedEventRequest::Shielding(_)) => {
                                 // Sub-agent boundary, LLM API call, tool-result,
                                 // agent-question, and secret-shielding notifications are

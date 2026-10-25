@@ -31,6 +31,7 @@
 //! counterpart verifies against. No secret material is ever written by this
 //! crate.
 
+pub mod browser_usage;
 pub mod claude_login;
 pub mod consent;
 pub mod enrollment;
@@ -150,6 +151,9 @@ pub struct AppState {
     /// The per-provider vendor login fixtures (Credential-Automation M2;
     /// [`crate::vendor`]).
     vendor: Arc<Mutex<crate::vendor::VendorState>>,
+    /// The browser usage-page fixtures (Account Limits Dashboard AL13;
+    /// [`crate::browser_usage`]).
+    browser_usage: Arc<Mutex<crate::browser_usage::BrowserUsageState>>,
 }
 
 impl AppState {
@@ -157,6 +161,9 @@ impl AppState {
         Self {
             consent: Arc::new(Mutex::new(crate::consent::ConsentState::default())),
             vendor: crate::vendor::new_state(),
+            browser_usage: Arc::new(Mutex::new(
+                crate::browser_usage::BrowserUsageState::default(),
+            )),
             inner: Arc::new(Mutex::new(Inner {
                 config,
                 mint_count: 0,
@@ -229,6 +236,14 @@ impl AppState {
     /// How many inference requests each scripted account made.
     pub fn inference_calls(&self) -> std::collections::BTreeMap<String, u64> {
         self.with_inference(|inference| inference.calls.clone())
+    }
+
+    /// Run a closure with mutable access to the browser usage-page state.
+    pub(crate) fn with_browser_usage<R>(
+        &self,
+        f: impl FnOnce(&mut crate::browser_usage::BrowserUsageState) -> R,
+    ) -> R {
+        f(&mut self.browser_usage.lock().expect("browser usage lock"))
     }
 
     /// Run a closure with mutable access to the usage fixture state.
@@ -404,6 +419,9 @@ pub fn build_router(state: AppState) -> Router {
         // (Account Limits Dashboard AL8).
         .route("/api/oauth/usage", get(usage::anthropic_usage))
         .route("/backend-api/wham/usage", get(usage::chatgpt_usage))
+        // GitHub Copilot and OpenRouter (Account Limits Dashboard AL14).
+        .route("/copilot_internal/user", get(usage::copilot_user))
+        .route("/api/v1/key", get(usage::openrouter_key))
         // The Code Assist RPCs (`/v1internal:<method>`). The router reads a
         // `:` in a path as the start of a parameter, so one route takes every
         // `/v1internal…` path and `usage::code_assist_rpc` dispatches on the
@@ -420,6 +438,13 @@ pub fn build_router(state: AppState) -> Router {
         .route("/v1/oauth/token", post(usage::anthropic_oauth_token))
         .route("/oauth/token", post(usage::openai_oauth_token))
         .route("/token", post(usage::google_oauth_token))
+        // Copilot's token exchange and GitHub's OAuth token endpoint, which
+        // only count their calls (AL14).
+        .route(
+            "/copilot_internal/v2/token",
+            get(usage::github_copilot_token).post(usage::github_copilot_token),
+        )
+        .route("/login/oauth/access_token", post(usage::github_oauth_token))
         // Soft-credential warm-start probe + login-ceremony witness
         // (Credential-Automation M15 Tier 2a hermetic counterpart).
         .route(
@@ -432,6 +457,8 @@ pub fn build_router(state: AppState) -> Router {
         .merge(enrollment::routes())
         // Per-provider vendor login fixtures (Credential-Automation M2).
         .merge(vendor::routes())
+        // Browser usage pages (Account Limits Dashboard AL13).
+        .merge(browser_usage::routes())
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             soft_probe::count_login_ceremonies,

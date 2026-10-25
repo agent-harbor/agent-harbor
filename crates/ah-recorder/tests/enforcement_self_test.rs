@@ -206,7 +206,7 @@ fn test_enforcement_self_test_reports_veto_live() {
         "the gate must not see a session whose self-test failed as veto-live"
     );
 
-    server.stop();
+    server.stop().expect("stop the exec-check server");
 }
 
 /// The recorder looks for the exact line the shim writes. The two literals
@@ -560,7 +560,7 @@ mod macos {
             "the recording stub removes nothing"
         );
 
-        server.stop();
+        server.stop().expect("stop the exec-check server");
         std::fs::remove_dir_all(&base).ok();
     }
 
@@ -922,7 +922,7 @@ mod macos {
             session.stubs.invocations("find")
         );
 
-        server.stop();
+        server.stop().expect("stop the exec-check server");
         std::fs::remove_dir_all(&session.base).ok();
     }
 
@@ -1089,7 +1089,7 @@ mod macos {
         );
         assert!(ordinary.refusal().is_none(), "{}", ordinary.describe());
 
-        server.stop();
+        server.stop().expect("stop the exec-check server");
         std::fs::remove_dir_all(&session.base).ok();
     }
 }

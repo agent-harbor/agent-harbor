@@ -4536,6 +4536,7 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
+    #[serial_test::serial(env)]
     async fn task_workspace_rollback_executes_exact_production_cleanup_command() {
         use std::os::unix::fs::PermissionsExt as _;
 
@@ -4783,6 +4784,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(env)]
     fn resolve_user_shell_prefers_template() {
         let mut log = TestLog::new("resolve_user_shell_prefers_template");
         let _guard = EnvVarGuard::new("SHELL", Some("/bin/should-not-use"));
@@ -4796,6 +4798,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(env)]
     fn resolve_user_shell_falls_back_to_env() {
         let mut log = TestLog::new("resolve_user_shell_falls_back_to_env");
         let _guard = EnvVarGuard::new("SHELL", Some("/bin/fish"));
@@ -4836,6 +4839,7 @@ mod tests {
     /// home being writable — on NixOS CI runners, the passwd home may live
     /// on a read-only filesystem (error code 30, EROFS).
     #[test]
+    #[serial_test::serial(env)]
     #[cfg(unix)]
     fn prefer_user_bin_dirs_in_path_promotes_local_bin() {
         let mut log = TestLog::new("prefer_user_bin_dirs_in_path_promotes_local_bin");

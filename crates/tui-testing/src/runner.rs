@@ -51,6 +51,7 @@ pub struct TestedTerminalProgram {
     stdin: Option<std::process::Stdio>,
     env_vars: Vec<(String, String)>,
     env_removes: Vec<String>,
+    current_dir: Option<PathBuf>,
 }
 
 impl TestedTerminalProgram {
@@ -67,6 +68,7 @@ impl TestedTerminalProgram {
             stdin: None,
             env_vars: Vec::new(),
             env_removes: SANITIZED_MUX_ENV_VARS.iter().map(|s| (*s).to_string()).collect(),
+            current_dir: None,
         }
     }
 
@@ -76,6 +78,16 @@ impl TestedTerminalProgram {
     /// to isolate test processes from the runner's terminal multiplexer.
     pub fn env_remove(mut self, key: impl Into<String>) -> Self {
         self.env_removes.push(key.into());
+        self
+    }
+
+    /// Run the program in `dir` instead of this process's working directory.
+    ///
+    /// Tests share one process (and so one working directory) under a plain
+    /// `cargo test`; a test that needs its program to start somewhere names
+    /// the directory here rather than changing the process's own.
+    pub fn current_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.current_dir = Some(dir.into());
         self
     }
 
@@ -155,7 +167,11 @@ impl TestedTerminalProgram {
 
     /// Execute the program and return its exit status
     pub async fn status(self) -> Result<std::process::ExitStatus> {
-        let mut child = std::process::Command::new(&self.program)
+        let mut command = std::process::Command::new(&self.program);
+        if let Some(dir) = &self.current_dir {
+            command.current_dir(dir);
+        }
+        let mut child = command
             .args(&self.args)
             .stdout(self.stdout.unwrap_or(std::process::Stdio::inherit()))
             .stderr(self.stderr.unwrap_or(std::process::Stdio::inherit()))
@@ -168,7 +184,11 @@ impl TestedTerminalProgram {
 
     /// Execute the program and capture its output
     pub async fn output(self) -> Result<std::process::Output> {
-        Ok(std::process::Command::new(&self.program)
+        let mut command = std::process::Command::new(&self.program);
+        if let Some(dir) = &self.current_dir {
+            command.current_dir(dir);
+        }
+        Ok(command
             .args(&self.args)
             .stdout(self.stdout.unwrap_or(std::process::Stdio::piped()))
             .stderr(self.stderr.unwrap_or(std::process::Stdio::piped()))
@@ -256,20 +276,19 @@ impl TuiTestRunner {
         // Give the IPC server a moment to start and be ready
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
 
-        // Set environment variables for the child process
-        // Since expectrl spawns via pty, env vars should be inherited
-        // Always set TUI_TESTING_URI to the IPC endpoint
-        std::env::set_var("TUI_TESTING_URI", &endpoint_str);
-
-        // Also add TUI_TESTING_URI to the builder's env_vars to ensure it's passed to the child
+        // The child's environment is set on its own `Command` (which the PTY
+        // spawn uses as is), never on this process: the test process's
+        // environment is shared by every test running in it, and a value set
+        // here (an `AH_HOME` naming a temporary directory, the endpoint of a
+        // runner that has since stopped) would outlive this runner and leak
+        // into every other test and every process they start.
         let mut env_vars = builder.env_vars.clone();
         env_vars.push(("TUI_TESTING_URI".to_string(), endpoint_str.clone()));
 
-        for (key, value) in &builder.env_vars {
-            std::env::set_var(key, value);
-        }
-
         let mut command = std::process::Command::new(&builder.program);
+        if let Some(dir) = &builder.current_dir {
+            command.current_dir(dir);
+        }
         command.args(&builder.args);
         for var in &builder.env_removes {
             command.env_remove(var);

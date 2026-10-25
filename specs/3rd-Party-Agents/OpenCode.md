@@ -257,7 +257,9 @@ Implemented for gap G5 of [Remote-LLM-Proxy-Coverage.md](../Remote-LLM-Proxy-Cov
   `auth.json` and stores one account per servable login: Zen, Go and Copilot logins and
   OpenAI/Anthropic/Google keys as `opencode` accounts (OpenCode's own entry); the ChatGPT login as
   a held `codex` login and the SuperGrok login as a held `grok` login, on the remote LLM proxy host
-  only, where custody retires OpenCode's `auth.json` after a per-file confirmation
+  only, where custody retires the `openai` and `xai` entries of OpenCode's `auth.json` after a
+  per-file confirmation (the original kept as `auth.json.retired-by-agent-harbor-<timestamp>`,
+  the file rewritten atomically with OpenCode's other logins)
   ([CLI/credentials.md § add / import](../CLI/credentials.md#ah-credentials-add--import)).
   `ah credentials add opencode` is refused.
 - In remote mode the proxy selects an OpenCode session's account among its `opencode` accounts and

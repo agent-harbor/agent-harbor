@@ -438,6 +438,7 @@ mod tests {
     /// `LaunchAccountAffinity::open`, the production store and its gate.
     /// Accounts, directories and session ids are invented.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_a_proxy_host_binding_carries_the_launch_directory_grants() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("daemon.sqlite");
@@ -513,6 +514,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn launch_affinity_binds_first_launch_and_accumulates_history() {
         let account = Account::new("corp".to_string(), AgentSoftware::Claude);
         let first = launch_affinity(
@@ -542,6 +544,7 @@ mod tests {
     /// may run on (the persisted policy the account resolution honours), and a
     /// launch outside it, or on ambient credentials, is refused.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_a_granted_directory_confines_the_launch_account() {
         let allowed = Account::new("home-acct".to_string(), AgentSoftware::Claude);
         let other = Account::new("work-acct".to_string(), AgentSoftware::Claude);

@@ -10,7 +10,7 @@
 //! captured requests arrive and fits a surface's lifetime from all of them
 //! (`ah_llm_cost::fit_learned_lifetime`). Rows are keyed by the request that
 //! produced them, so replaying a session's history twice records each pair
-//! once. Migration `20261024000200_cache_gap_samples`.
+//! once. Migration `20261024000600_cache_gap_samples`.
 
 use sqlx::{AnyPool, Row};
 

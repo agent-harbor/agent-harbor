@@ -91,6 +91,9 @@ ci-skip-tracker = { path = "../ci-skip-tracker" }
 dunce = "1.0"
 mockall = "0.12"
 proptest = "1.6"
+# Env-mutating unit tests take `serial(env)`, env readers `parallel(env)`
+# (`src/test_env.rs`).
+serial_test = "3"
 tempfile = "3"
 tokio = { workspace = true, features = ["test-util"] }
 wiremock = "0.6"

@@ -510,7 +510,7 @@ async fn consent_page_issues_a_token_that_names_the_accounts_organization() {
 async fn usage_fixtures_serve_scripted_usage_bodies() {
     use ah_cred_test_server::usage::{
         UsageFixture, UsageReply, UsageScript, anthropic_usage_body, chatgpt_usage_body,
-        gemini_load_code_assist_body, gemini_quota_body,
+        copilot_user_body, gemini_load_code_assist_body, gemini_quota_body, openrouter_key_body,
     };
     use std::io::Read as _;
 
@@ -527,6 +527,8 @@ async fn usage_fixtures_serve_scripted_usage_bodies() {
             UsageFixture::GeminiLoadCodeAssist => client
                 .post(format!("{base}/v1internal:loadCodeAssist"))
                 .json(&serde_json::json!({"metadata": {"pluginType": "GEMINI"}})),
+            UsageFixture::Copilot => client.get(format!("{base}/copilot_internal/user")),
+            UsageFixture::OpenRouter => client.get(format!("{base}/api/v1/key")),
         };
         let request = if bearer {
             request.bearer_auth("invented-usage-credential")
@@ -544,6 +546,8 @@ async fn usage_fixtures_serve_scripted_usage_bodies() {
             UsageFixture::GeminiLoadCodeAssist,
             gemini_load_code_assist_body(),
         ),
+        (UsageFixture::Copilot, copilot_user_body()),
+        (UsageFixture::OpenRouter, openrouter_key_body()),
     ] {
         let response = call(fixture, true).await;
         assert_eq!(response.status(), 200, "{fixture:?}");
@@ -612,8 +616,8 @@ async fn usage_fixtures_serve_scripted_usage_bodies() {
 #[tokio::test]
 async fn usage_fixtures_count_token_calls_and_the_retired_quota_get() {
     use ah_cred_test_server::usage::{
-        ANTHROPIC_OAUTH_TOKEN_CALLS, GEMINI_QUOTA_GET_CALLS, GOOGLE_OAUTH_TOKEN_CALLS,
-        OPENAI_OAUTH_TOKEN_CALLS, UsageFixture,
+        ANTHROPIC_OAUTH_TOKEN_CALLS, GEMINI_QUOTA_GET_CALLS, GITHUB_COPILOT_TOKEN_CALLS,
+        GITHUB_OAUTH_TOKEN_CALLS, GOOGLE_OAUTH_TOKEN_CALLS, OPENAI_OAUTH_TOKEN_CALLS, UsageFixture,
     };
 
     let state = AppState::new(ServerConfig::default());
@@ -640,6 +644,34 @@ async fn usage_fixtures_count_token_calls_and_the_retired_quota_get() {
         assert_eq!(response.status(), 400, "{path} refuses every grant");
         assert_eq!(state.usage_calls().get(key).copied(), Some(1), "{path}");
     }
+    // Milestone AL14: GitHub's OAuth token endpoint, and Copilot's token
+    // exchange (either method), count their calls and grant nothing.
+    let github = client
+        .post(format!("{base}/login/oauth/access_token"))
+        .body("grant_type=refresh_token")
+        .send()
+        .await
+        .expect("reach GitHub's token endpoint");
+    assert_eq!(github.status(), 400);
+    assert_eq!(
+        state.usage_calls().get(GITHUB_OAUTH_TOKEN_CALLS).copied(),
+        Some(1)
+    );
+    for exchange in [
+        client.get(format!("{base}/copilot_internal/v2/token")),
+        client.post(format!("{base}/copilot_internal/v2/token")),
+    ] {
+        let response = exchange
+            .bearer_auth("invented-github-token")
+            .send()
+            .await
+            .expect("reach the token exchange");
+        assert_eq!(response.status(), 401, "no Copilot token is minted");
+    }
+    assert_eq!(
+        state.usage_calls().get(GITHUB_COPILOT_TOKEN_CALLS).copied(),
+        Some(2)
+    );
 
     let get = client
         .get(format!("{base}/v1internal:retrieveUserQuota"))

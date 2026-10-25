@@ -409,6 +409,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(env)]
     fn test_replica_config_from_env() {
         // Use a unique env var to avoid conflicts with other tests
         let test_env = "TEST_DATABASE_REPLICA_URLS_1";
@@ -429,6 +430,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(env)]
     fn test_replica_config_from_env_empty() {
         let test_env = "TEST_DATABASE_REPLICA_URLS_EMPTY";
         std::env::remove_var(test_env);

@@ -1245,7 +1245,7 @@ test-gosti-binding *args: clean-ci-skipped-tests
 # `guiassert serve`; on Linux also the X11 scroll test against the real
 # `guiassert` on a private Xvfb), the `ah-screen-activity` building blocks over
 # the vision verbs, then `ah-cli`'s substrate-selection test
-# (`test_ah_desktop_substrate_defaults_to_native`). AH_REQUIRE_GUIASSERT_FIXTURE=1
+# (`e2e_linux_desktop_substrate_default_is_guiassert`). AH_REQUIRE_GUIASSERT_FIXTURE=1
 # turns a missing `guiassert-fixture` (or, on Linux, `guiassert` / `Xvfb`) into a
 # failure instead of a recorded skip.
 #
@@ -8244,6 +8244,15 @@ computer-use-linux-substrate:
 # Exercise real pointer and semantic input in an AH-managed headless Sway session
 computer-use-linux-pointer:
     tests/computer-use/e2e_linux_click_scroll_drag_roundtrip.sh
+
+# GuiAssert GS15 e2e_ah_computer_use_suite_on_guiassert_backend (GA5a): the Linux
+# computer-use suite (tests/computer-use/e2e_linux_*) on the default substrate,
+# GuiAssert on Linux, in private linux-sway and linux-xvfb GuiAssert sessions.
+# Arguments go to the script (--sessions, --only, --substrate native for the
+# native opt-out).
+[positional-arguments]
+computer-use-guiassert-linux *args:
+    tests/computer-use/run_linux_computer_use_suite.sh "$@"
 
 # Arguments go to the script (--sessions, --with-native, --evidence).
 # GuiAssert GS13 consumer leg: Linux computer-use scenarios on the GuiAssert substrate

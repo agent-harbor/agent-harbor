@@ -1073,7 +1073,7 @@ mod tests {
                 VetoEndpoint::new(&socket, "sess-gate").with_timeout(Duration::from_secs(5)),
             )
             .evaluate(&facts());
-        server.stop();
+        server.stop().expect("stop the exec-check server");
 
         assert_eq!(
             decision.refusal(),

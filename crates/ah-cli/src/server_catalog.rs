@@ -428,40 +428,53 @@ async fn signal_reload_best_effort(reload_base_url: Option<&str>) {
 }
 
 /// Insert/replace `[servers.<name>]` in the TOML document at `path`, preserving
-/// every other key, comment, and formatting. Writes atomically (see the
-/// module docs for the permission and symlink rules).
+/// every other key, comment, and formatting. Commits through the shared
+/// compare-and-swap writer (see the module docs for the permission and symlink
+/// rules), so a concurrent edit of the file is kept.
 fn write_server_entry(path: &Path, name: &str, entry: &ServerEntry) -> Result<()> {
-    let mut doc = read_document(path)?;
-
-    if doc.get("servers").is_none() {
-        let mut servers = Table::new();
-        // Implicit so we never emit a bare `[servers]` header above the
-        // `[servers.<name>]` sub-tables.
+    let edit = |doc: &mut Document| -> Result<()> {
+        if doc.get("servers").is_none() {
+            let mut servers = Table::new();
+            // Implicit so we never emit a bare `[servers]` header above the
+            // `[servers.<name>]` sub-tables.
+            servers.set_implicit(true);
+            doc.insert("servers", Item::Table(servers));
+        }
+        let servers = doc
+            .get_mut("servers")
+            .and_then(Item::as_table_mut)
+            .ok_or_else(|| anyhow!("config key `servers` is not a table"))?;
         servers.set_implicit(true);
-        doc.insert("servers", Item::Table(servers));
-    }
-    let servers = doc
-        .get_mut("servers")
-        .and_then(Item::as_table_mut)
-        .ok_or_else(|| anyhow!("config key `servers` is not a table"))?;
-    servers.set_implicit(true);
 
-    let mut table = Table::new();
-    table["url"] = value(entry.url.trim());
-    table["auth_mode"] = value(entry.auth_mode.as_str());
-    if let Some(api_key) = &entry.api_key {
-        table["api_key"] = value(api_key.as_str());
-    }
-    if let Some(api_key_file) = &entry.api_key_file {
-        table["api_key_file"] = value(api_key_file.to_string_lossy().as_ref());
-    }
-    if let Some(user_id) = &entry.user_id {
-        table["user_id"] = value(user_id.as_str());
-    }
-    table["enabled"] = value(entry.enabled);
-    servers.insert(name, Item::Table(table));
-
-    write_catalog_document(path, &doc.to_string(), entry.api_key.is_some())
+        let mut table = Table::new();
+        table["url"] = value(entry.url.trim());
+        table["auth_mode"] = value(entry.auth_mode.as_str());
+        if let Some(api_key) = &entry.api_key {
+            table["api_key"] = value(api_key.as_str());
+        }
+        if let Some(api_key_file) = &entry.api_key_file {
+            table["api_key_file"] = value(api_key_file.to_string_lossy().as_ref());
+        }
+        if let Some(user_id) = &entry.user_id {
+            table["user_id"] = value(user_id.as_str());
+        }
+        table["enabled"] = value(entry.enabled);
+        // A replaced entry keeps the comment lines above its header.
+        match servers.get_mut(name) {
+            Some(Item::Table(existing)) => {
+                *table.decor_mut() = existing.decor().clone();
+                if let Some(position) = existing.position() {
+                    table.set_position(position);
+                }
+                *existing = table;
+            }
+            _ => {
+                servers.insert(name, Item::Table(table));
+            }
+        }
+        Ok(())
+    };
+    write_catalog_document(path, &edit, entry.api_key.is_some())
 }
 
 /// Remove `[servers.<name>]` from the document at `path`, atomically.
@@ -469,40 +482,23 @@ fn remove_server_entry(path: &Path, name: &str) -> Result<()> {
     if !path.exists() {
         bail!("configuration file '{}' does not exist", path.display());
     }
-    let mut doc = read_document(path)?;
-    let removed = doc
-        .get_mut("servers")
-        .and_then(Item::as_table_mut)
-        .and_then(|servers| servers.remove(name))
-        .is_some();
-    if !removed {
-        bail!("server '{name}' is not configured in {}", path.display());
-    }
-    write_catalog_document(path, &doc.to_string(), false)
+    let edit = |doc: &mut Document| -> Result<()> {
+        let removed = doc
+            .get_mut("servers")
+            .and_then(Item::as_table_mut)
+            .and_then(|servers| servers.remove(name))
+            .is_some();
+        if !removed {
+            bail!("server '{name}' is not configured in {}", path.display());
+        }
+        Ok(())
+    };
+    write_catalog_document(path, &edit, false)
 }
 
-fn read_document(path: &Path) -> Result<Document> {
-    if !path.exists() {
-        return Ok(Document::new());
-    }
-    let content = std::fs::read_to_string(path)
-        .with_context(|| format!("failed to read config '{}'", path.display()))?;
-    if content.trim().is_empty() {
-        return Ok(Document::new());
-    }
-    content.parse::<Document>().map_err(|err| {
-        // A TOML error owns source text, so keeping it as an anyhow cause leaks
-        // credentials through both normal and Debug error-chain formatting.
-        let location =
-            err.span().map(|span| format!(" at byte {}", span.start)).unwrap_or_default();
-        anyhow!(
-            "failed to parse config '{}'{location}: invalid TOML",
-            path.display()
-        )
-    })
-}
-
-/// Write the catalog document through the shared config writer.
+/// Commit `edit` of the catalog document through the shared compare-and-swap
+/// config writer. A parse error names the file and offset only: a TOML error
+/// renders source text, which can hold an inline `api_key`.
 ///
 /// A new file is created `0600` (it may come to hold a secret). An existing
 /// file keeps its mode — a config tracked in a dotfiles checkout must not have
@@ -510,15 +506,23 @@ fn read_document(path: &Path) -> Result<Document> {
 /// narrowed to owner-only, since an inline `api_key` is secret credential
 /// material. (Inline keys are only ever written into unmanaged configs; see
 /// [`run_add`].)
-fn write_catalog_document(path: &Path, contents: &str, holds_inline_secret: bool) -> Result<()> {
-    config_core::writer::write_text_atomically_with(
+fn write_catalog_document(
+    path: &Path,
+    edit: &dyn Fn(&mut Document) -> Result<()>,
+    holds_inline_secret: bool,
+) -> Result<()> {
+    config_core::writer::edit_config_cas(
         path,
-        contents,
-        &config_core::writer::AtomicWriteOptions {
-            new_file_mode: Some(0o600),
-            private: holds_inline_secret,
+        edit,
+        &config_core::writer::CasOptions {
+            atomic: config_core::writer::AtomicWriteOptions {
+                new_file_mode: Some(0o600),
+                private: holds_inline_secret,
+            },
+            ..Default::default()
         },
     )
+    .map(|_| ())
 }
 
 #[cfg(test)]
@@ -527,6 +531,7 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     #[test]
+    #[serial_test::parallel(env)]
     fn servers_list_json_omits_credentials() {
         let log = ah_credentials::test_utils::TestLog::new(&format!(
             "servers_list_json_omits_credentials-{}",
@@ -567,6 +572,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn catalog_edit_errors_omit_secret_source_text() {
         let log = ah_credentials::test_utils::TestLog::new(&format!(
             "catalog_edit_errors_omit_secret_source_text-{}",
@@ -609,11 +615,75 @@ mod tests {
         std::fs::metadata(path).unwrap().permissions().mode() & 0o777
     }
 
+    /// Self-Hosted-Fleet M9: `ah servers add` and `remove` commit through the
+    /// compare-and-swap writer. An edit made in an editor inside the race
+    /// window is kept, the entry is re-applied on top of it, and comments and
+    /// unrelated keys survive both writes.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn test_servers_add_remove_keep_a_concurrent_edit_and_comments() {
+        let log = ah_credentials::test_utils::TestLog::new(&format!(
+            "servers_add_remove_keep_concurrent_edit-{}",
+            uuid::Uuid::now_v7()
+        ));
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(
+            &path,
+            "# my agent-harbor config\nui = \"tui\" # the dashboard\n\n# the old hub\n\
+             [servers.old]\nurl = \"https://old.example.test\"\nauth_mode = \"header\"\nuser_id = \"alice\"\n",
+        )
+        .unwrap();
+
+        config_core::writer::test_hooks::with_external_edit_before_publish(
+            |target| {
+                let mut text = std::fs::read_to_string(target).unwrap();
+                text.push_str("\n# typed in an editor\n[editor]\ntheirs = true\n");
+                std::fs::write(target, text).unwrap();
+            },
+            || {
+                write_server_entry(
+                    &path,
+                    "dev",
+                    &api_key_entry("https://dev.example.test", "secret"),
+                )
+            },
+        )
+        .expect("add");
+        let content = std::fs::read_to_string(&path).unwrap();
+        log.append(&content);
+        for kept in [
+            "# my agent-harbor config",
+            "ui = \"tui\" # the dashboard",
+            "# the old hub",
+            "# typed in an editor",
+            "theirs = true",
+        ] {
+            assert!(
+                content.contains(kept),
+                "lost `{kept}`; log: {}",
+                log.path().display()
+            );
+        }
+        let catalog = parse_servers_catalog(&content).unwrap();
+        assert!(catalog.contains_key("dev") && catalog.contains_key("old"));
+
+        remove_server_entry(&path, "dev").expect("remove");
+        let content = std::fs::read_to_string(&path).unwrap();
+        log.append(&content);
+        assert!(!content.contains("[servers.dev]"), "{content}");
+        assert!(
+            content.contains("# the old hub") && content.contains("# typed in an editor"),
+            "{content}"
+        );
+    }
+
     /// `ah servers add` writes `[servers.<name>]` with `0600` permissions,
     /// preserves an existing comment, and — the atomicity guarantee — never
     /// exposes a torn/partial file even under a concurrent reader hammering the
     /// path across many rewrites.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_servers_add_persists_server_entry_atomically() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.toml");
@@ -700,6 +770,7 @@ mod tests {
 
     /// `ah servers list` surfaces every configured entry.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_servers_list_displays_all_entries() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.toml");
@@ -744,6 +815,7 @@ mod tests {
 
     /// `ah servers remove` drops exactly the named entry and leaves the rest.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_servers_remove_drops_entry() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.toml");
@@ -778,6 +850,7 @@ mod tests {
     /// A catalog mutation signals the local daemon via
     /// `POST /api/v1/config/reload {"subsystems":["servers"]}`.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_servers_mutations_signal_daemon_reload() {
         use axum::{Json, Router, extract::State, routing::post};
 
@@ -851,6 +924,7 @@ mod tests {
     /// `ah servers add --api-key-file <path>` records the reference (no inline
     /// key), and the entry resolves the key from the file.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn add_with_api_key_file_records_the_reference() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.toml");
@@ -885,6 +959,7 @@ mod tests {
 
     /// A key file that does not exist (or is empty) is rejected at add time.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn add_with_missing_or_empty_api_key_file_fails() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.toml");
@@ -918,6 +993,7 @@ mod tests {
     /// target records `api_key_file` and never the secret, and the link stays.
     #[cfg(unix)]
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn add_inline_key_into_symlinked_config_stores_a_key_file() {
         let dir = tempfile::tempdir().unwrap();
         let dotfiles = dir.path().join("dotfiles");
@@ -974,6 +1050,7 @@ mod tests {
 
     /// A plain (non-symlink) config keeps today's inline behaviour.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn add_inline_key_into_plain_config_stays_inline() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.toml");
@@ -996,6 +1073,7 @@ mod tests {
     /// would put `keys/` into the checkout: refused, nothing written.
     #[cfg(unix)]
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn add_inline_key_into_folded_config_dir_is_refused() {
         let dir = tempfile::tempdir().unwrap();
         let checkout = dir.path().join("dotfiles/agent-harbor");
@@ -1025,6 +1103,7 @@ mod tests {
     /// inline secret is written (then narrowed to 0600).
     #[cfg(unix)]
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn catalog_writes_keep_mode_unless_inlining_a_secret() {
         use std::os::unix::fs::PermissionsExt as _;
         let dir = tempfile::tempdir().unwrap();

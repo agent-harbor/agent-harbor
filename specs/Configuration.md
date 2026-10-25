@@ -32,7 +32,7 @@ A legacy `<workspace>/.ah/config.toml` is **not** a configuration location: it i
 
 Paths are illustrative; the CLI prints the exact search order in `ah config --explain` and logs them at debug level.
 
-The `AH_HOME` environment variable can override the default user configuration and data directory locations. When set, it changes the user configuration file to `$AH_HOME/config.toml` and the local SQLite database to `$AH_HOME/state.db` (see [State-Persistence.md](State-Persistence.md)).
+The `AH_HOME` environment variable can override the default user configuration and data directory locations. When set, it changes the user configuration file to `$AH_HOME/config.toml` and the local SQLite database to `$AH_HOME/state.db` (see [State-Persistence.md](State-Persistence.md)). Without `AH_HOME`, the data directories depend on the build's compile-time channel: development, test and CI builds never default to a release build's state ([Local-State-Isolation.md](Local-State-Isolation.md#state-roots)). The user configuration file is the same for every channel.
 
 #### Choosing the user configuration location (`user-config-location`)
 
@@ -219,6 +219,18 @@ applies a key-level edit that preserves formatting and comments, and must not
 publish the result if the file changed after the base was read — otherwise an
 edit made in an editor, a `git pull` in the linked repository, or another AH
 process would be silently lost.
+
+The edit operates on the file's format-preserving document model
+(`toml_edit`): comments, blank lines, key order and the formatting of every key
+it does not touch are kept, and a key it replaces keeps its own comment lines
+and trailing comment. A patch that leaves the file byte-for-byte unchanged
+publishes nothing. This applies to every writer of a configuration layer and
+the workspace file, at every scope: `ah config set` and `ah config --delete`,
+`ah servers add/remove`, onboarding, the TUI Settings dialog, `ah server
+remote-tasks`, the always-on voice toggle, `ah extensions enable/disable`, the
+Extras store (`ah extras add/remove/install`) and `ah workspace
+import-legacy-config`. (The `.ah-workspace` marker is a declaration written
+whole by `ah workspace create/enroll`, not a configuration layer.)
 
 No mainstream filesystem offers a content-conditional rename, so AH builds
 compare-and-swap from an **atomic swap** where the platform provides one:

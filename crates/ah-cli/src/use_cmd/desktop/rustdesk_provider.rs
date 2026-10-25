@@ -1306,6 +1306,7 @@ mod tests {
     /// and nothing else — with or without a token. Anything appended would be
     /// read by no one.
     #[test]
+    #[serial_test::parallel(env)]
     fn rustdesk_args_are_the_bare_host_flag_whatever_the_config_carries() {
         assert_eq!(
             rustdesk_args(&cfg("s1", None)),
@@ -1324,6 +1325,7 @@ mod tests {
     /// *connect* path. Either way a host never sees the secret this way — and
     /// it would be on the process table for every local user.
     #[test]
+    #[serial_test::parallel(env)]
     fn the_access_token_never_appears_on_the_command_line() {
         let args = rustdesk_args(&cfg("s1", Some("hunter2")));
         assert!(
@@ -1350,6 +1352,7 @@ mod tests {
     /// *never* declared — is the clause that had to change, and the two tests
     /// below say what replaced it.
     #[test]
+    #[serial_test::parallel(env)]
     fn without_a_display_rustdesk_env_is_only_the_per_session_config_root() {
         let state = PathBuf::from("/run/ah/ah-rustdesk-s1");
         assert_eq!(
@@ -1381,6 +1384,7 @@ mod tests {
     /// and naming a display without the session type leaves the gate shut — the
     /// pair is the contract, in both orders of the match.
     #[test]
+    #[serial_test::parallel(env)]
     fn a_display_is_declared_together_with_the_session_type_it_implies() {
         let state = PathBuf::from("/run/ah/ah-rustdesk-s1");
         assert_eq!(
@@ -1424,6 +1428,7 @@ mod tests {
     /// given. The variable is the shortcut a future reader will find in the
     /// upstream source and reach for; this test is what stops it.
     #[test]
+    #[serial_test::parallel(env)]
     fn the_display_server_is_never_forced() {
         let state = PathBuf::from("/run/ah/ah-rustdesk-s1");
         for display in [
@@ -1443,6 +1448,7 @@ mod tests {
     /// and joins it onto the variable (`directories-next-2.0.0/src/lin.rs:61`,
     /// `:80`), so seeding anywhere else writes files the host never opens.
     #[test]
+    #[serial_test::parallel(env)]
     fn the_seeded_config_lands_where_rustdesk_looks_for_it() {
         assert_eq!(
             rustdesk_config_dir(Path::new("/run/ah/ah-rustdesk-s1")),
@@ -1458,6 +1464,7 @@ mod tests {
     /// Writing the hbbs endpoint there would aim the relay at the signalling
     /// port.
     #[test]
+    #[serial_test::parallel(env)]
     fn the_server_config_names_the_rendezvous_server_and_leaves_the_relay_to_it() {
         let rendered = rustdesk_server_config(&cfg("s1", None));
         assert!(
@@ -1476,6 +1483,7 @@ mod tests {
     /// which also mints a six-character one-time password that grants the same
     /// control of an unattended host.
     #[test]
+    #[serial_test::parallel(env)]
     fn a_token_pins_the_permanent_password_as_the_only_credential() {
         let rendered = rustdesk_server_config(&cfg("s1", Some("hunter2")));
         assert!(
@@ -1496,6 +1504,7 @@ mod tests {
     /// click-through prompt — so a token-less host is still unusable
     /// unattended, by a different mechanism.
     #[test]
+    #[serial_test::parallel(env)]
     fn no_token_leaves_the_verification_method_alone() {
         let rendered = rustdesk_server_config(&cfg("s1", None));
         assert!(
@@ -1518,6 +1527,7 @@ mod tests {
     /// every start — so the absence is the contract, and this test is what
     /// stops it being "fixed" by someone reading the viewer's error message.
     #[test]
+    #[serial_test::parallel(env)]
     fn the_server_config_seeds_no_licence_key_because_the_host_needs_none() {
         for token in [None, Some("hunter2")] {
             let rendered = rustdesk_server_config(&cfg("s1", token));
@@ -1533,6 +1543,7 @@ mod tests {
     /// returned verbatim by `decrypt_str_or_original`
     /// (`password_security.rs:136`-`:155`) and re-stored encrypted.
     #[test]
+    #[serial_test::parallel(env)]
     fn the_identity_config_seeds_the_permanent_password_only_when_there_is_one() {
         assert_eq!(
             rustdesk_identity_config(&cfg("s1", Some("hunter2"))).as_deref(),
@@ -1546,6 +1557,7 @@ mod tests {
     /// the flag must not acquire an operand the way the old `--server <endpoint>`
     /// guess did.
     #[test]
+    #[serial_test::parallel(env)]
     fn the_id_probe_is_the_bare_get_id_flag() {
         assert_eq!(rustdesk_get_id_args(), vec!["--get-id".to_string()]);
     }
@@ -1555,6 +1567,7 @@ mod tests {
     /// string verbatim — including a non-numeric one — when `id` was seeded.
     /// Both must survive parsing, and trailing newlines must not.
     #[test]
+    #[serial_test::parallel(env)]
     fn the_id_probe_reads_the_id_the_binary_printed() {
         assert_eq!(
             parse_get_id_output("199058877\n").as_deref(),
@@ -1576,6 +1589,7 @@ mod tests {
     /// advertises garbage as its address is worse than one that admits it does
     /// not know: the registry entry is what a viewer is pointed at.
     #[test]
+    #[serial_test::parallel(env)]
     fn the_id_probe_refuses_output_that_is_not_an_id() {
         assert_eq!(parse_get_id_output(""), None);
         assert_eq!(parse_get_id_output("\n  \n"), None);
@@ -1592,6 +1606,7 @@ mod tests {
     /// A token containing a quote or a backslash must not be able to break out
     /// of its TOML string and forge further keys.
     #[test]
+    #[serial_test::parallel(env)]
     fn seeded_values_are_escaped_as_toml_basic_strings() {
         let mut config = cfg("s1", Some("he said \"hi\"\\ and\nmore"));
         config.server_endpoint = "host\"\\x:21116".to_string();
@@ -1610,6 +1625,7 @@ mod tests {
     /// The seeder writes both files under the directory the host reads, and the
     /// password file is not world-readable.
     #[test]
+    #[serial_test::parallel(env)]
     fn seeding_writes_both_files_where_the_host_reads_them() {
         let base = tempfile::tempdir().expect("tempdir");
         let state = rustdesk_state_dir(base.path(), "s1");
@@ -1643,6 +1659,7 @@ mod tests {
     /// identity a viewer is dialling, and the key pair that authenticates it.
     /// The server options, which are ours alone, are refreshed.
     #[test]
+    #[serial_test::parallel(env)]
     fn re_seeding_refreshes_the_server_options_but_never_the_identity() {
         let base = tempfile::tempdir().expect("tempdir");
         let state = rustdesk_state_dir(base.path(), "s1");
@@ -1674,6 +1691,7 @@ mod tests {
     /// With no token there is no password to seed, so no identity file is
     /// created at all — an empty one would look like a host that had run.
     #[test]
+    #[serial_test::parallel(env)]
     fn seeding_without_a_token_writes_no_identity_file() {
         let base = tempfile::tempdir().expect("tempdir");
         let state = rustdesk_state_dir(base.path(), "s1");
@@ -1686,6 +1704,7 @@ mod tests {
     /// This is *config* isolation only; RustDesk's process-wide IPC socket
     /// still caps one live host per box (module docs, measured finding 6).
     #[test]
+    #[serial_test::parallel(env)]
     fn rustdesk_state_dir_is_per_session_and_path_safe() {
         let base = PathBuf::from("/run/ah");
         assert_ne!(
@@ -1698,6 +1717,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn a_fresh_provider_reports_no_host_and_no_pids() {
         let provider = RustdeskProvider::new();
         let status = provider.status();
@@ -1708,6 +1728,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn stop_when_not_running_returns_an_error() {
         let mut provider = RustdeskProvider::new();
         assert!(provider.stop().is_err());
@@ -1783,6 +1804,7 @@ mod tests {
         /// A provider that transitions to `Connected` with a placeholder PID
         /// fails both halves.
         #[test]
+        #[serial_test::parallel(env)]
         fn start_launches_a_real_host_process() {
             let dir = tempfile::tempdir().expect("tempdir");
             let mut provider = provider_for(dir.path(), "host");
@@ -1808,6 +1830,7 @@ mod tests {
         /// `TEST_TCP` (`src/rendezvous_mediator.rs:403`) — so emitting them
         /// would look like configuration and configure nothing.
         #[test]
+        #[serial_test::parallel(env)]
         fn the_launched_host_receives_its_state_dir_with_the_config_already_seeded() {
             let dir = tempfile::tempdir().expect("tempdir");
             let mut provider = provider_for(dir.path(), "envhost");
@@ -1865,6 +1888,7 @@ mod tests {
         /// `RUSTDESK_FORCED_DISPLAY_SERVER` must be absent from both, for the
         /// reason [`the_display_server_is_never_forced`] gives.
         #[test]
+        #[serial_test::parallel(env)]
         fn the_launched_host_is_told_about_the_sessions_display_or_about_no_display() {
             let dir = tempfile::tempdir().expect("tempdir");
 
@@ -1922,6 +1946,7 @@ mod tests {
         /// `ah` process can stop a detached host. It must report the live child,
         /// never a sentinel.
         #[test]
+        #[serial_test::parallel(env)]
         fn pids_report_the_live_child_and_never_a_sentinel() {
             let dir = tempfile::tempdir().expect("tempdir");
             let mut provider = provider_for(dir.path(), "pidhost");
@@ -1949,6 +1974,7 @@ mod tests {
         /// makes the assertion non-vacuous: an unreaped child is a zombie, and a
         /// `kill(pid, 0)` probe reports a zombie as alive.
         #[test]
+        #[serial_test::parallel(env)]
         fn stop_terminates_and_reaps_the_host_process() {
             let dir = tempfile::tempdir().expect("tempdir");
             let mut provider = provider_for(dir.path(), "stophost");
@@ -1997,6 +2023,7 @@ mod tests {
         /// unintended assertion off the table; the 400 ms default stays covered
         /// by the long-lived-host tests above, which all start through it.
         #[test]
+        #[serial_test::parallel(env)]
         fn start_fails_when_the_host_exits_during_startup() {
             let dir = tempfile::tempdir().expect("tempdir");
             let path = fake_host(dir.path(), "dying", "exit 3");
@@ -2024,6 +2051,7 @@ mod tests {
         /// A missing binary is an error, not a silent success. On macOS this is
         /// the real-world path: RustDesk cannot be installed at all.
         #[test]
+        #[serial_test::parallel(env)]
         fn start_fails_when_the_host_binary_is_missing() {
             let dir = tempfile::tempdir().expect("tempdir");
             let mut provider = RustdeskProvider::new()
@@ -2062,6 +2090,7 @@ mod tests {
         /// provider that returned `host_id`, or a constant, or asked with the
         /// wrong flag, fails.
         #[test]
+        #[serial_test::parallel(env)]
         fn a_running_host_reports_the_id_a_viewer_dials() {
             let dir = tempfile::tempdir().expect("tempdir");
             let mut provider = RustdeskProvider::new()
@@ -2088,6 +2117,7 @@ mod tests {
         /// forgot to set it would answer out of the developer's own
         /// `~/.config/rustdesk`.
         #[test]
+        #[serial_test::parallel(env)]
         fn the_id_probe_reads_this_sessions_config_root() {
             let dir = tempfile::tempdir().expect("tempdir");
             let marker = dir.path().join("probe-env");
@@ -2121,6 +2151,7 @@ mod tests {
         /// check makes this test record the output of a failed command as a
         /// viewer's address.
         #[test]
+        #[serial_test::parallel(env)]
         fn a_failed_id_probe_reports_no_id_and_leaves_the_host_running() {
             let dir = tempfile::tempdir().expect("tempdir");
             let mut provider = RustdeskProvider::new()
@@ -2142,6 +2173,7 @@ mod tests {
         /// A provider that never started a host has no config root to read and
         /// must not run the binary at all.
         #[test]
+        #[serial_test::parallel(env)]
         fn a_provider_with_no_host_reports_no_id() {
             let dir = tempfile::tempdir().expect("tempdir");
             let provider = RustdeskProvider::new()
@@ -2160,6 +2192,7 @@ mod tests {
         }
 
         #[test]
+        #[serial_test::parallel(env)]
         fn double_start_is_refused_and_leaves_the_first_host_running() {
             let dir = tempfile::tempdir().expect("tempdir");
             let mut provider = provider_for(dir.path(), "dbl");
@@ -2173,6 +2206,7 @@ mod tests {
         }
 
         #[test]
+        #[serial_test::parallel(env)]
         fn start_stop_start_yields_a_different_live_host() {
             let dir = tempfile::tempdir().expect("tempdir");
             let mut provider = provider_for(dir.path(), "cycle");

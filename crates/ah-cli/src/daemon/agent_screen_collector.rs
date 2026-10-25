@@ -351,6 +351,10 @@ impl AccountLimitCollector for AgentScreenCollector {
             return false;
         };
         account.limit_provider == surface.limit_provider()
+            // A header-less reference (a browser-profile account with no
+            // presentable stored credential, milestone AL13) has nothing to
+            // project into the agent's home.
+            && !account.headers.is_empty()
             // A Claude setup token (Open Question 7), or a login known to lack
             // the usage scope: `/usage` shows no plan usage (module docs).
             && !(account.agent == AgentSoftware::Claude
@@ -427,6 +431,7 @@ impl AccountLimitCollector for AgentScreenCollector {
                         .collect(),
                     facts: None,
                     retry_after: None,
+                    variant: Some(read.variant),
                 })
             }
             ScreenState::SignedOut => Err(CollectError::SignedOut),
@@ -728,9 +733,7 @@ fn drift(route: ScreenRoute, error: &VariantError) -> CollectError {
         error_class = error.error_class(),
         "account limits: the agent's usage screen is not a known variant"
     );
-    CollectError::Drift {
-        surface: route.surface().id(),
-    }
+    CollectError::drift(route.surface().id(), error)
 }
 
 fn wall_clock_ms() -> i64 {
@@ -1057,6 +1060,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[serial_test::parallel(env)]
     fn the_run_bounds_are_the_spec_s() {
         assert_eq!(RUN_BOUND, Duration::from_secs(60));
         assert_eq!(ACCOUNT_SPACING, Duration::from_secs(15 * 60));
@@ -1066,6 +1070,7 @@ mod tests {
 
     /// The projected files never carry a refresh token.
     #[test]
+    #[serial_test::parallel(env)]
     fn projections_drop_the_refresh_token() {
         let refresh = "invented-refresh-al19-marker";
         let claude = projected_files(

@@ -92,6 +92,27 @@ fn is_valid_oauth_credentials_json(json_str: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// Claude Code's secure-storage directory variable: where it keeps
+/// `.credentials.json` (and, on macOS, which Keychain item it tries first).
+pub const CLAUDE_SECURE_STORAGE_DIR_ENV: &str = "CLAUDE_SECURESTORAGE_CONFIG_DIR";
+
+/// Whether the launch itself names Claude Code's login store
+/// ([`CLAUDE_SECURE_STORAGE_DIR_ENV`] in `config.env_vars`) and that store
+/// holds a `claudeAiOauth` login: the remote LLM proxy's placeholder login
+/// (`specs/Remote-LLM-Proxy-Coverage.md` G2, decision Q40), written for the
+/// session before the launch is prepared.
+fn launch_names_a_login_store(config: &AgentLaunchConfig) -> bool {
+    config
+        .env_vars
+        .iter()
+        .rev()
+        .find(|(key, _)| key == CLAUDE_SECURE_STORAGE_DIR_ENV)
+        .filter(|(_, dir)| !dir.trim().is_empty())
+        .and_then(|(_, dir)| std::fs::read(Path::new(dir).join(".credentials.json")).ok())
+        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+        .is_some_and(|login| login.get("claudeAiOauth").is_some_and(serde_json::Value::is_object))
+}
+
 async fn home_has_native_claude_config(home: &Path) -> bool {
     let path = home.join(".claude.json");
     let Ok(content) = tokio::fs::read_to_string(&path).await else {
@@ -1045,6 +1066,19 @@ impl AgentExecutor for ClaudeAgent {
                 rule,
             );
         }
+        // A remote-mode launch on a login the proxy holds (decision Q44):
+        // Claude Code prefers an `apiKeyHelper` to its stored claude.ai login
+        // (2.1.300 drops the stored login whenever a helper is configured),
+        // so a helper in the user's, the project's or the local settings
+        // would take the session off the placeholder login. The flag
+        // settings outrank those three and Claude Code treats an empty
+        // helper as none, so an empty one here unsets theirs for this
+        // process only. A managed (policy) helper still wins; the proxy
+        // replaces whatever credential it produces.
+        if config.credential_helpers_disabled {
+            process_settings.get_or_insert_with(|| serde_json::json!({}))["apiKeyHelper"] =
+                serde_json::json!("");
+        }
         if let Some(settings) = &process_settings {
             session_only_settings = Some(serde_json::to_string_pretty(settings).map_err(|e| {
                 AgentError::ConfigCreationFailed(format!(
@@ -1191,6 +1225,7 @@ impl AgentExecutor for ClaudeAgent {
         if config.api_key.is_none()
             && !config.interactive
             && !has_auth_env_override
+            && !launch_names_a_login_store(&config)
             && !home_has_native_claude_config(&config.home_dir).await
             && self.retrieve_credentials(Some(&config.home_dir)).await?.is_none()
         {
@@ -2294,6 +2329,7 @@ mod tests {
             monitor_bootstrap: None,
             passthrough_args: Vec::new(),
             resumed_session_file: None,
+            credential_helpers_disabled: false,
         };
 
         // This should fail because no credentials are available
@@ -2361,6 +2397,7 @@ mod tests {
             monitor_bootstrap: None,
             passthrough_args: Vec::new(),
             resumed_session_file: None,
+            credential_helpers_disabled: false,
         };
 
         let cmd = agent.prepare_launch(config).await.unwrap();
@@ -2616,6 +2653,7 @@ mod tests {
             monitor_bootstrap: None,
             passthrough_args: Vec::new(),
             resumed_session_file: None,
+            credential_helpers_disabled: false,
         }
     }
 
@@ -2699,6 +2737,7 @@ mod tests {
                 monitor_bootstrap: None,
                 passthrough_args: Vec::new(),
                 resumed_session_file: None,
+                credential_helpers_disabled: false,
             })
             .await
             .unwrap();
@@ -2880,6 +2919,7 @@ mod tests {
             monitor_bootstrap: None,
             passthrough_args: Vec::new(),
             resumed_session_file: None,
+            credential_helpers_disabled: false,
         };
 
         let cmd = agent.prepare_launch(config).await.unwrap();
@@ -2950,6 +2990,7 @@ mod tests {
                 monitor_bootstrap: None,
                 passthrough_args: Vec::new(),
                 resumed_session_file: None,
+                credential_helpers_disabled: false,
             };
             let inherited_config = config.clone();
             let cmd = agent.prepare_launch(config).await.unwrap();
@@ -3036,6 +3077,7 @@ mod tests {
             monitor_bootstrap: None,
             passthrough_args: Vec::new(),
             resumed_session_file: None,
+            credential_helpers_disabled: false,
         };
 
         let cmd = agent.prepare_launch(config).await.unwrap();
@@ -3112,6 +3154,7 @@ mod tests {
             monitor_bootstrap: None,
             passthrough_args: Vec::new(),
             resumed_session_file: None,
+            credential_helpers_disabled: false,
         };
 
         let cmd = agent.prepare_launch(config).await.unwrap();
@@ -3221,6 +3264,7 @@ mod tests {
             monitor_bootstrap: None,
             passthrough_args: Vec::new(),
             resumed_session_file: None,
+            credential_helpers_disabled: false,
         };
 
         let _cmd = agent.prepare_launch(config).await.unwrap();
@@ -3267,6 +3311,7 @@ mod tests {
             monitor_bootstrap: None,
             passthrough_args: Vec::new(),
             resumed_session_file: None,
+            credential_helpers_disabled: false,
         }
     }
 
@@ -3486,6 +3531,60 @@ mod tests {
                 "{event} in {settings}"
             );
         }
+    }
+
+    /// Decision Q44: a launch on a login the remote LLM proxy holds passes an
+    /// empty `apiKeyHelper` for this process only, so a helper of the
+    /// user's, the project's or the local settings cannot take Claude Code
+    /// off its placeholder login; nothing is written to a settings file, and
+    /// an ordinary launch passes no helper setting.
+    #[tokio::test]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[serial_test::serial(env)]
+    async fn test_prepare_launch_disables_api_key_helpers_for_a_held_login() {
+        use crate::test_support::EnvVarGuard;
+        use tempfile::TempDir;
+
+        let real_home = TempDir::new().unwrap();
+        let session_home = TempDir::new().unwrap();
+        let work = TempDir::new().unwrap();
+        let _home_guard = EnvVarGuard::set_home(real_home.path());
+        let _keychain_guard = EnvVarGuard::set("AH_DISABLE_KEYCHAIN_FALLBACK", "1");
+        let _anthropic_guard = EnvVarGuard::set("ANTHROPIC_API_KEY", "test-key");
+        let _recorder_guard = EnvVarGuard::remove("AH_RECORDER_IPC_SOCKET");
+        let agent = ClaudeAgent {
+            binary_path: "true".to_string(),
+        };
+        let settings_arg = |cmd: &tokio::process::Command| -> Option<serde_json::Value> {
+            let args: Vec<String> =
+                cmd.as_std().get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+            let at = args.iter().position(|a| a == "--settings")?;
+            Some(serde_json::from_str(&args[at + 1]).unwrap())
+        };
+
+        let mut config = AgentLaunchConfig::new(session_home.path())
+            .credential_helpers_disabled(true)
+            .copy_credentials(false);
+        config.working_dir = work.path().to_path_buf();
+        let cmd = agent.prepare_launch(config).await.unwrap();
+        let settings = settings_arg(&cmd).expect("--settings");
+        assert_eq!(
+            settings["apiKeyHelper"],
+            serde_json::json!(""),
+            "{settings}"
+        );
+        assert!(
+            !session_home.path().join(".claude/settings.json").exists(),
+            "the helper override is never written to a settings file"
+        );
+
+        let mut config = AgentLaunchConfig::new(session_home.path()).copy_credentials(false);
+        config.working_dir = work.path().to_path_buf();
+        let cmd = agent.prepare_launch(config).await.unwrap();
+        assert!(
+            settings_arg(&cmd).is_none_or(|settings| settings.get("apiKeyHelper").is_none()),
+            "an ordinary launch leaves the helper settings alone"
+        );
     }
 
     /// EP16: an isolated-HOME launch writes the compaction hooks into the
@@ -4268,6 +4367,7 @@ mod tests {
             monitor_bootstrap: None,
             passthrough_args: Vec::new(),
             resumed_session_file: None,
+            credential_helpers_disabled: false,
         };
 
         let cmd = agent.prepare_launch(config.clone()).await.unwrap();
@@ -4348,6 +4448,7 @@ mod tests {
             monitor_bootstrap: None,
             passthrough_args: Vec::new(),
             resumed_session_file: None,
+            credential_helpers_disabled: false,
         };
 
         let _cmd = agent.prepare_launch(config.clone()).await.unwrap();
@@ -4417,6 +4518,7 @@ mod tests {
             monitor_bootstrap: None,
             passthrough_args: Vec::new(),
             resumed_session_file: None,
+            credential_helpers_disabled: false,
         };
 
         let _cmd = agent.prepare_launch(config.clone()).await.unwrap();
@@ -4495,6 +4597,7 @@ mod tests {
             monitor_bootstrap: None,
             passthrough_args: Vec::new(),
             resumed_session_file: None,
+            credential_helpers_disabled: false,
         };
 
         let _cmd = agent.prepare_launch(config.clone()).await.unwrap();
@@ -4590,6 +4693,7 @@ mod tests {
             monitor_bootstrap: None,
             passthrough_args: Vec::new(),
             resumed_session_file: None,
+            credential_helpers_disabled: false,
         };
 
         let _cmd = agent.prepare_launch(config.clone()).await.unwrap();
@@ -4649,6 +4753,7 @@ mod tests {
             monitor_bootstrap: None,
             passthrough_args: Vec::new(),
             resumed_session_file: None,
+            credential_helpers_disabled: false,
         };
 
         let cmd = agent.prepare_launch(config.clone()).await.unwrap();
@@ -4827,6 +4932,7 @@ mod tests {
                 monitor_bootstrap: None,
                 passthrough_args: Vec::new(),
                 resumed_session_file: None,
+                credential_helpers_disabled: false,
             })
             .await
             .expect("prepare_launch");
@@ -5431,5 +5537,30 @@ mod tests {
         assert_eq!(deserialized_api_key, AuthMode::ApiKey);
         assert_eq!(deserialized_oauth, AuthMode::OAuthSubscription);
         assert_eq!(deserialized_bearer, AuthMode::BearerToken);
+    }
+    /// G2 (Q40): a launch that names Claude Code's secure-storage directory
+    /// holding a `claudeAiOauth` login (the remote proxy's placeholder)
+    /// counts as authenticated for the non-interactive preflight; an empty
+    /// value, a missing file or a file without that login does not.
+    #[test]
+    fn a_launch_named_login_store_counts_as_authentication() {
+        let home = tempfile::tempdir().expect("home");
+        let store = tempfile::tempdir().expect("store");
+        let dir = store.path().to_string_lossy().into_owned();
+        let mut config = headless_launch_config(home.path(), home.path());
+        assert!(!launch_names_a_login_store(&config));
+        config.env_vars.push((CLAUDE_SECURE_STORAGE_DIR_ENV.into(), dir.clone()));
+        assert!(!launch_names_a_login_store(&config), "no file yet");
+        let file = store.path().join(".credentials.json");
+        std::fs::write(&file, r#"{"mcpOAuth":{}}"#).expect("write");
+        assert!(!launch_names_a_login_store(&config), "no claude.ai login");
+        std::fs::write(
+            &file,
+            r#"{"claudeAiOauth":{"accessToken":"a","refreshToken":"ah-proxy-managed"}}"#,
+        )
+        .expect("write");
+        assert!(launch_names_a_login_store(&config));
+        config.env_vars.push((CLAUDE_SECURE_STORAGE_DIR_ENV.into(), "  ".into()));
+        assert!(!launch_names_a_login_store(&config), "the last value wins");
     }
 }

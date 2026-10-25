@@ -30,12 +30,17 @@
 //!   jittered interval, the backoff and `Retry-After` (AL10);
 //! * [`api_collectors`]: the rank-2 provider API collectors (AL10 brings
 //!   `anthropic.oauth_usage`; AL12b `openai_chatgpt.wham_usage` and
-//!   `google_code_assist.retrieve_user_quota`);
+//!   `google_code_assist.retrieve_user_quota`; AL14
+//!   `github_copilot.copilot_internal_user` and `openrouter.key`);
+//! * [`coverage`]: the coverage table, every agent and credential shape
+//!   mapped to its sources or to `no_limit_source` (AL14);
 //! * [`variants`]: variant recognition, the declared known shapes of a
 //!   surface and the exactly-one rule (AL19; AL24 applies it to the bodies
 //!   and pages);
 //! * [`screens`]: the agents' own usage screens, their pure parsers and the
-//!   collection-mode allow-lists the capture proxy enforces (AL19).
+//!   collection-mode allow-lists the capture proxy enforces (AL19);
+//! * [`browser_pages`]: the browser collector's page surfaces, the captures
+//!   the usage runtime answers and their variants (AL13).
 //!
 //! The storage is `ah_local_db::AccountLimitStore`, which depends on this
 //! crate. This crate depends on neither `ah-local-db` nor `ah-credentials`:
@@ -45,7 +50,9 @@
 
 pub mod api_collectors;
 pub mod bodies;
+pub mod browser_pages;
 pub mod collector;
+pub mod coverage;
 pub mod freshness;
 pub mod headers;
 pub mod merge;
@@ -56,8 +63,9 @@ pub mod variants;
 
 pub use api_collectors::{
     ANTHROPIC_OAUTH_USAGE, AnthropicOauthUsageCollector, ChatgptWhamUsageCollector,
-    GOOGLE_CODE_ASSIST_RETRIEVE_USER_QUOTA, GoogleCodeAssistQuotaCollector,
-    OPENAI_CHATGPT_WHAM_USAGE,
+    GITHUB_COPILOT_COPILOT_INTERNAL_USER, GOOGLE_CODE_ASSIST_RETRIEVE_USER_QUOTA,
+    GithubCopilotUserCollector, GoogleCodeAssistQuotaCollector, OPENAI_CHATGPT_WHAM_USAGE,
+    OPENROUTER_KEY, OpenRouterKeyCollector,
 };
 pub use collector::{
     AccountHeaders, AccountLimitCollector, AccountRef, CollectContext, CollectError,
@@ -70,8 +78,8 @@ pub use schedule::{
 
 pub use bodies::{
     BodyWindow, UsageBodyError, UsageEndpoint, parse_anthropic_oauth_usage,
-    parse_chatgpt_wham_plan_type, parse_chatgpt_wham_usage, parse_gemini_retrieve_user_quota,
-    parse_usage_body,
+    parse_chatgpt_wham_plan_type, parse_chatgpt_wham_usage, parse_copilot_internal_user,
+    parse_copilot_plan, parse_gemini_retrieve_user_quota, parse_openrouter_key, parse_usage_body,
 };
 pub use freshness::{
     Availability, AvailabilityEntry, AvailabilityReason, AvailabilityState, Freshness,

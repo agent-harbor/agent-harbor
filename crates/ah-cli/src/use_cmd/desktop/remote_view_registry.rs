@@ -718,8 +718,9 @@ pub(crate) mod tests {
     /// id, with no global collision — the session-scoped analogue of the login
     /// registry's per-request keying.
     #[test]
-    #[serial_test::serial(desktop_remote_view_registry)]
+    #[serial_test::serial(env, desktop_remote_view_registry)]
     fn entries_are_keyed_by_session_id() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let _guard = RegistryDirGuard::new();
 
         register(&entry("session-a", vec![111])).unwrap();
@@ -737,16 +738,18 @@ pub(crate) mod tests {
     }
 
     #[test]
-    #[serial_test::serial(desktop_remote_view_registry)]
+    #[serial_test::serial(env, desktop_remote_view_registry)]
     fn a_session_without_a_surface_has_no_entry() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let _guard = RegistryDirGuard::new();
         assert!(load("session-never-started").unwrap().is_none());
         assert!(list().is_empty());
     }
 
     #[test]
-    #[serial_test::serial(desktop_remote_view_registry)]
+    #[serial_test::serial(env, desktop_remote_view_registry)]
     fn teardown_removes_only_the_named_session_entry() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let _guard = RegistryDirGuard::new();
         register(&entry("session-a", vec![])).unwrap();
         register(&entry("session-b", vec![])).unwrap();
@@ -760,8 +763,9 @@ pub(crate) mod tests {
     }
 
     #[test]
-    #[serial_test::serial(desktop_remote_view_registry)]
+    #[serial_test::serial(env, desktop_remote_view_registry)]
     fn a_session_id_cannot_escape_the_registry_directory() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let guard = RegistryDirGuard::new();
         for bad in ["..", ".", "", "../escape", "nested/id"] {
             assert!(
@@ -774,8 +778,9 @@ pub(crate) mod tests {
     }
 
     #[test]
-    #[serial_test::serial(desktop_remote_view_registry)]
+    #[serial_test::serial(env, desktop_remote_view_registry)]
     fn an_entry_roundtrips_through_the_registry() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let _guard = RegistryDirGuard::new();
         let written = entry("session-roundtrip", vec![4242]);
         register(&written).unwrap();
@@ -785,6 +790,7 @@ pub(crate) mod tests {
     /// A surface whose hosts are all sentinels is never reported live — the
     /// check that the old `host_pid = Some(0)` stub would have failed.
     #[test]
+    #[serial_test::parallel(env)]
     fn a_sentinel_pid_never_counts_as_a_live_surface() {
         assert!(!entry("session-sentinel", vec![0]).is_live());
         assert!(!entry("session-sentinel", vec![1]).is_live());
@@ -797,8 +803,9 @@ pub(crate) mod tests {
 
     #[cfg(unix)]
     #[test]
-    #[serial_test::serial(desktop_remote_view_registry)]
+    #[serial_test::serial(env, desktop_remote_view_registry)]
     fn writing_an_entry_refuses_to_follow_a_symlink() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let guard = RegistryDirGuard::new();
         let target = guard.path().join("attacker-controlled.json");
         std::fs::write(&target, "{}").unwrap();

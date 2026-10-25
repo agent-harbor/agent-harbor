@@ -7,12 +7,21 @@
 # Integration test for M2.f: Verify the visual fallback pipeline first tries
 # the accessibility tree, then falls back to screenshot + OCR, and that the
 # execution trace records each stage in the correct order.
+#
+# Substrate-aware (support/linux_desktop_lib.sh). `ah desktop get-text
+# --fallback --trace` is an Agent Harbor policy verb that exists on neither
+# substrate yet, so the script skips on both until it does (GA5a recorded it
+# open). Once it exists, on the GuiAssert substrate (the Linux default) the
+# script runs it in a private GuiAssert session with Agent Harbor's GTK
+# fixture; on the native substrate (AH_DESKTOP_SUBSTRATE=native) it keeps
+# its Appium and tesseract preconditions (native-only).
 
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
-TARGET_ROOT="${CARGO_TARGET_DIR:-$REPO_ROOT/target}"
+# shellcheck source=support/linux_desktop_lib.sh
+source "$SCRIPT_DIR/support/linux_desktop_lib.sh"
 
 echo "=== e2e_linux_visual_fallback_trace_shows_tree_then_ocr ==="
 
@@ -34,21 +43,36 @@ done
 # Build the CLI
 # -----------------------------------------------------------------------
 echo "==> Building ah CLI..."
-cargo build -p ah-cli --quiet 2>/dev/null || cargo build -p ah-cli
-AH="$TARGET_ROOT/debug/ah"
+cu_build_ah || {
+  echo "FAIL: failed to build ah-cli"
+  exit 1
+}
 
-# Check prerequisites for the live integration test
-for cmd in tesseract; do
-  if ! command -v "$cmd" &>/dev/null; then
-    echo "SKIP: missing prerequisite: $cmd"
+# The verb under test is Agent Harbor's own (not a substrate verb): without
+# it there is nothing to run on either substrate.
+if ! "$AH" desktop get-text --help >/dev/null 2>&1; then
+  echo "SKIP: ah desktop get-text --fallback --trace is not implemented (on either substrate)"
+  exit 0
+fi
+
+cu_detect_substrate || {
+  echo "FAIL: could not determine the selected desktop substrate"
+  exit 1
+}
+if cu_native; then
+  # Native-only preconditions: the native OCR tool and tree backend.
+  for cmd in tesseract; do
+    if ! command -v "$cmd" &>/dev/null; then
+      echo "SKIP: missing prerequisite: $cmd"
+      exit 0
+    fi
+  done
+  if ! curl -s http://127.0.0.1:4723/status >/dev/null 2>&1; then
+    echo "SKIP: Appium is not running at http://127.0.0.1:4723"
     exit 0
   fi
-done
-
-# Check for Appium
-if ! curl -s http://127.0.0.1:4723/status >/dev/null 2>&1; then
-  echo "SKIP: Appium is not running at http://127.0.0.1:4723"
-  exit 0
+else
+  cu_ga_fixture_session fallback
 fi
 
 # -----------------------------------------------------------------------
@@ -58,10 +82,8 @@ echo "==> Step 1: Integration test for fallback trace ordering..."
 
 # Try to get text from a canvas element (which has no accessible text,
 # triggering the tree -> screenshot -> OCR fallback)
-FALLBACK_OUTPUT=$("$AH" desktop get-text --fallback --trace --json 2>&1) || {
-  echo "SKIP: get-text with --fallback/--trace not available yet"
-  exit 0
-}
+FALLBACK_OUTPUT=$("$AH" desktop get-text --fallback --trace --json 2>&1) ||
+  cu_soft_fail "get-text with --fallback/--trace not available yet"
 
 if ! echo "$FALLBACK_OUTPUT" | jq . >/dev/null 2>&1; then
   echo "FAIL: fallback output is not valid JSON"

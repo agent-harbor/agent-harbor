@@ -2187,6 +2187,14 @@ impl SandboxRunArgs {
                 ipc_endpoint_dirs: &ipc_endpoint_dirs,
                 data_source_hidden: &data_source_hidden,
                 data_source_read_only: &[],
+                // A sandbox job: the daemon names its own database here, as
+                // it does for the drain, because the launcher's environment
+                // is the REST caller's. An interactive launch resolves its
+                // daemon from its own environment.
+                agent_harbor_daemon_dir: notification_drain_database
+                    .as_deref()
+                    .and_then(Path::parent)
+                    .filter(|dir| dir.is_absolute()),
             })?
             .with_process_config({
                 // Build sandbox context file so `ah agent fs snapshot` inside the
@@ -4804,6 +4812,12 @@ pub struct SandboxArgs<'a> {
     /// read-only onto themselves so a writable area around them cannot
     /// re-open them (`sandbox_fs::FilesystemConfig::readonly_bind_mounts`).
     pub data_source_read_only: &'a [PathBuf],
+    /// The directory of the Agent Harbor daemon this launch belongs to, for a
+    /// launcher whose environment no longer names it: that daemon's state is
+    /// hidden and its step-up factor file protected
+    /// (`sandbox_core::Sandbox::with_agent_harbor_daemon_dir`). `None`
+    /// resolves it from this process's environment.
+    pub agent_harbor_daemon_dir: Option<&'a Path>,
 }
 
 /// Environment variables naming an Agent Harbor socket a sandboxed workload
@@ -5096,7 +5110,9 @@ pub fn create_sandbox(args: SandboxArgs) -> Result<sandbox_core::Sandbox> {
         }
     }
 
-    sandbox = sandbox.with_filesystem(fs_config);
+    sandbox = sandbox
+        .with_filesystem(fs_config)
+        .with_agent_harbor_daemon_dir(args.agent_harbor_daemon_dir.map(Path::to_path_buf));
 
     Ok(sandbox)
 }
@@ -5136,6 +5152,7 @@ pub fn create_sandbox_from_args(
         &[],
         acquire_delegated_cgroup_root()?,
         SandboxMode::Dynamic,
+        None,
     )
 }
 
@@ -5162,7 +5179,9 @@ fn host_default_resources(
 /// `ah agent start` acquires delegation before it scrubs recorder-owned
 /// environment variables. Passing the root through avoids re-executing the
 /// command after those values have been removed while retaining the same
-/// mandatory cgroup policy as [`create_sandbox_from_args`].
+/// mandatory cgroup policy as [`create_sandbox_from_args`]. For the same
+/// reason it passes `agent_harbor_daemon_dir`, the daemon directory it
+/// resolved before the scrub ([`SandboxArgs::agent_harbor_daemon_dir`]).
 #[cfg(target_os = "linux")]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn create_sandbox_from_args_with_cgroup_root(
@@ -5179,6 +5198,7 @@ pub(crate) fn create_sandbox_from_args_with_cgroup_root(
     data_source_read_only: &[PathBuf],
     delegated_cgroup_root: PathBuf,
     mode: SandboxMode,
+    agent_harbor_daemon_dir: Option<&Path>,
 ) -> Result<sandbox_core::Sandbox> {
     let (cgroup, tmpfs_size) =
         host_default_resources(delegated_cgroup_root, &SandboxHostCapacity::detect())?;
@@ -5211,6 +5231,7 @@ pub(crate) fn create_sandbox_from_args_with_cgroup_root(
         ipc_endpoint_dirs,
         data_source_hidden,
         data_source_read_only,
+        agent_harbor_daemon_dir,
     })
 }
 
@@ -8196,6 +8217,7 @@ mod tests {
     /// @spec specs/CLI/server.md#signals-and-exit-status
     #[cfg(target_os = "linux")]
     #[test]
+    #[serial_test::parallel(env)]
     fn test_a_sandbox_relaunch_reads_as_a_rerun_outcome() {
         use crate::session_priority::AdoptedRunEnd;
         use std::os::unix::process::ExitStatusExt as _;
@@ -8307,6 +8329,7 @@ mod tests {
     /// the release correctly from real `--version` output.
     #[cfg(target_os = "linux")]
     #[test]
+    #[serial_test::parallel(env)]
     fn systemd_major_version_parses_real_version_banners() {
         for (banner, expected) in [
             ("systemd 258 (258.7)\n+PAM +AUDIT", Some(258)),
@@ -8327,6 +8350,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn default_macos_chroot_staging_dir_is_stable_for_launch_daemon() {
         assert_eq!(
             default_macos_chroot_staging_dir(),
@@ -8351,6 +8375,7 @@ mod tests {
     /// than an owner, since "compiles" is not the same as "correct", and then
     /// the remaining transport-tuning values, so every field is pinned.
     #[test]
+    #[serial_test::parallel(env)]
     fn external_pty_relay_config_is_a_relay_not_an_owner() {
         let socket = PathBuf::from("/tmp/ah-sandbox-session-relay.sock");
         let output_buffer = Arc::new(Mutex::new(Vec::new()));
@@ -8472,6 +8497,7 @@ mod tests {
     /// ablation measurement).
     #[cfg(target_os = "windows")]
     #[test]
+    #[serial_test::parallel(env)]
     fn env_value_is_disabled_accepts_exactly_the_documented_off_spellings() {
         for off in [
             "0", "false", "off", "no", "disabled", "FALSE", " Off ", "DISABLED",
@@ -8504,6 +8530,7 @@ mod tests {
     /// (`e2e_windows_sandbox_roots_on_two_drives_run_like_one`).
     #[cfg(target_os = "windows")]
     #[test]
+    #[serial_test::parallel(env)]
     fn every_redirected_drive_is_pointed_at_a_view_of_itself() {
         let mount = Path::new(r"C:\Users\u\AppData\Local\AgentHarbor\agentharborfs");
         let id = "00000000000000ab";
@@ -8560,6 +8587,7 @@ mod tests {
 
     #[cfg(target_os = "windows")]
     #[test]
+    #[serial_test::parallel(env)]
     fn interpose_safety_net_sanitizes_cleanup_token_with_path_separators() {
         // `cleanup_token` from ah-fs-snapshots agentharborfs paths on Windows commonly
         // contains `:` and `\` (e.g. `agentharborfs:fuse:branch-xyz:D:\Users\...`).
@@ -8587,6 +8615,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn agentharborfs_interpose_shim_lookup_accepts_package_lib_dir() {
         let tmp = tempfile::tempdir().expect("temp package root");
         let lib = tmp.path().join("lib");
@@ -8606,6 +8635,7 @@ mod tests {
     /// resolve through the same package layout as the AgentHarborFS shim, and must
     /// NOT be confused with it — they are separate DLLs with disjoint hooks.
     #[test]
+    #[serial_test::parallel(env)]
     fn sandbox_interpose_shim_lookup_is_distinct_from_agentharborfs_shim() {
         let tmp = tempfile::tempdir().expect("temp package root");
         let lib = tmp.path().join("lib");
@@ -8637,6 +8667,7 @@ mod tests {
     /// variable is spelled `Path` — the Windows default outside MSYS — must
     /// not hand the child a second, `PATH=<ah dir>`-only entry.
     #[test]
+    #[serial_test::parallel(env)]
     fn windows_path_prepend_updates_the_parents_own_spelling_once() {
         let mut env_vars = vec![
             (
@@ -8672,6 +8703,7 @@ mod tests {
     /// spelling), the sandbox must not lengthen `PATH` with a duplicate — it
     /// moves the entry to the front instead.
     #[test]
+    #[serial_test::parallel(env)]
     fn windows_path_prepend_moves_an_existing_entry_instead_of_duplicating_it() {
         let host = r"C:/ah-targets/t\debug\deps;C:/ah-targets/t\debug\;C:\WINDOWS\system32";
         let mut env_vars = vec![("PATH".to_string(), host.to_string())];
@@ -8690,6 +8722,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn path_prepend_keeps_unix_semantics() {
         // Case matters on Unix, an empty entry (current directory) is kept,
         // and a `Path` variable is a different variable.
@@ -8717,6 +8750,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn windows_path_entry_identity_keeps_drive_roots_distinct_from_drive_relative() {
         assert_eq!(path_list_entry_key(r"C:\", true), r"c:\");
         assert_ne!(
@@ -8730,6 +8764,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn child_pwd_tracks_sandbox_working_dir() {
         let mut env_vars = vec![
             ("PATH".to_string(), "/bin".to_string()),
@@ -8751,6 +8786,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn sandbox_run_defaults_enable_containers_and_host_kvm_policy() {
         let args = sandbox_run_args_for_test();
         let effective = args.build_effective_config(None);
@@ -8779,6 +8815,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn sandbox_run_explicit_container_and_kvm_overrides_are_preserved() {
         let mut args = sandbox_run_args_for_test();
         args.allow_containers = Some("no".to_string());
@@ -8793,6 +8830,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn sandbox_run_explicit_allow_vms_false_prevents_default_kvm() {
         let mut args = sandbox_run_args_for_test();
         args.allow_vms = Some("no".to_string());
@@ -8808,6 +8846,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn sandbox_run_allow_kvm_implies_allow_vms() {
         let mut args = sandbox_run_args_for_test();
         args.allow_vms = Some("no".to_string());
@@ -8824,6 +8863,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn sandbox_run_clap_accepts_documented_allow_vms_flag() {
         #[derive(clap::Parser)]
         struct Wrapper {
@@ -8917,6 +8957,7 @@ mod tests {
     /// Ablation: change `ErrorChain`'s `write!(f, "{:#}", …)` back to `"{}"` and
     /// the `wrapped.contains(...)` assertions below fail immediately.
     #[test]
+    #[serial_test::parallel(env)]
     fn error_chain_renders_every_cause_that_plain_display_drops() {
         let log = std::env::temp_dir().join(format!(
             "ah-sandbox-error-chain-{}-{}.log",
@@ -8987,6 +9028,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn prepared_sandbox_workspace_keeps_provider_alive_until_cleanup() {
         let log = std::env::temp_dir().join(format!(
             "ah-sandbox-provider-lifetime-{}-{}.log",
@@ -9037,6 +9079,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn sandbox_completion_reports_retryable_workspace_cleanup_failure() {
         let log = std::env::temp_dir().join(format!(
             "ah-sandbox-cleanup-composition-{}-{}.log",
@@ -9079,6 +9122,7 @@ mod tests {
     /// @tag unit
     #[cfg(target_os = "linux")]
     #[test]
+    #[serial_test::parallel(env)]
     fn sandbox_rw_paths_are_handed_to_the_view_planner() {
         use crate::branch_context::MountEntry;
         let mount = |point: &str, source: &str| MountEntry {
@@ -9119,6 +9163,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_bool_flag() {
         assert!(parse_bool_flag("yes").unwrap());
         assert!(parse_bool_flag("true").unwrap());
@@ -9131,6 +9176,7 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    #[serial_test::parallel(env)]
     fn cgroup_limit_translation_is_exact_and_disables_swap() {
         let log = std::env::temp_dir().join(format!(
             "ah-cgroup-limit-translation-{}-{}.log",
@@ -9174,6 +9220,7 @@ mod tests {
     /// budget instead of 256 MiB.
     #[cfg(target_os = "linux")]
     #[test]
+    #[serial_test::parallel(env)]
     fn agent_start_sandbox_gets_host_relative_resource_defaults() {
         let (cgroup, tmpfs_size) =
             host_default_resources(PathBuf::from("/delegated"), &incident_host())
@@ -9191,6 +9238,7 @@ mod tests {
     /// the configuration file or from flags — win over them.
     #[cfg(target_os = "linux")]
     #[test]
+    #[serial_test::parallel(env)]
     fn sandbox_run_resolves_host_defaults_and_keeps_explicit_values() {
         let args = sandbox_run_args_for_test();
         let resolved = args.resolved_config(None, &incident_host());
@@ -9230,6 +9278,7 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    #[serial_test::parallel(env)]
     fn cgroup_delegation_marker_rejects_forged_paths() {
         let log = std::env::temp_dir().join(format!(
             "ah-cgroup-marker-validation-{}-{}.log",
@@ -9254,6 +9303,7 @@ mod tests {
     /// Tests session server forwards PTY resize and signal frames.
     #[cfg(target_os = "macos")]
     #[test]
+    #[serial_test::parallel(env)]
     fn session_server_forwards_control_frames() {
         use ah_core::task_manager_wire::TaskManagerMessage;
         use std::os::unix::net::UnixStream;
@@ -9301,6 +9351,7 @@ mod tests {
     /// Tests command rewrite substitutes sandbox tools for SIP binaries.
     #[cfg(target_os = "macos")]
     #[test]
+    #[serial_test::parallel(env)]
     fn rewrite_command_uses_sandbox_tools_for_sip_binary() {
         let temp = tempfile::tempdir().unwrap();
         let tools_bin = temp.path().join("bin");
@@ -9320,6 +9371,7 @@ mod tests {
     /// Tests command rewrite preserves non-SIP binaries unchanged.
     #[cfg(target_os = "macos")]
     #[test]
+    #[serial_test::parallel(env)]
     fn rewrite_command_leaves_non_sip_binary_intact() {
         let temp = tempfile::tempdir().unwrap();
         let homebrew_bin = temp.path().join("homebrew").join("bin");
@@ -9338,6 +9390,7 @@ mod tests {
     /// Tests sandbox tools discovery finds bundle in nix store.
     #[cfg(target_os = "macos")]
     #[test]
+    #[serial_test::parallel(env)]
     fn discover_sandbox_tools_dir_finds_nix_store_bundle() {
         // Skip if no sandbox-tools package is present (e.g., CI without nix store)
         if !std::path::Path::new("/nix/store").exists() {
@@ -9360,6 +9413,7 @@ mod tests {
     /// sandbox-tools directory placed adjacent to the binary, as in a macOS
     /// app bundle layout (Contents/Resources/cli/ah-arm64 + Contents/Resources/sandbox-tools/).
     #[test]
+    #[serial_test::parallel(env)]
     #[cfg(target_os = "macos")]
     fn discover_sandbox_tools_dir_via_relative_path() {
         // Create a temp directory mimicking the macOS app bundle layout:
@@ -9405,6 +9459,7 @@ mod tests {
     /// already had an actionable sentence. Which of the two an operator saw
     /// depended on an internal detail they cannot observe.
     #[test]
+    #[serial_test::parallel(env)]
     fn explicit_agentharborfs_request_failure_reports_the_unavailable_sentence() {
         let cause = ah_fs_snapshots::Error::provider(
             "start a new AgentHarborFS daemon: failed to launch AgentHarborFS interpose \
@@ -9435,6 +9490,7 @@ mod tests {
     /// crate source dir.
     #[cfg(target_os = "macos")]
     #[test]
+    #[serial_test::parallel(env)]
     fn test_sandbox_workspace_agentharborfs() {
         // Test the new --fs-provider and --agentharborfs-socket flags
         // This test exercises the end-to-end sandbox command with AgentHarborFS provider
@@ -9584,6 +9640,7 @@ mod tests {
     /// @tag unit
     #[cfg(target_os = "linux")]
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn a_declared_session_gets_a_drain_endpoint_for_each_reader() {
         use crate::notification_drain::{
             DrainReader, ENV_NOTIFICATION_DRAIN_SOCKET, ENV_NOTIFICATION_MONITOR_SOCKET,

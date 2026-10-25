@@ -198,6 +198,11 @@ pub struct CollectorStateRow {
     /// template (the agent-screen collector's collection mode; milestone
     /// AL19). Empty for every other collector.
     pub refused_requests: Vec<ah_account_limits::RefusedRequest>,
+    /// The id of the known variant the collector's last parsed answer
+    /// matched, or `unknown` when none did (spec § Collector health,
+    /// "Variant recognition", rule 6; milestone AL24). `None` until a run
+    /// parsed an answer. A registry variant id, never text of an answer.
+    pub last_variant: Option<String>,
     /// When the row was last written.
     pub updated_at_ms: i64,
 }
@@ -237,7 +242,15 @@ const FACTS_COLUMNS: &str = "account_id, device_id, signed_in, credential_kind, 
 
 const COLLECTOR_COLUMNS: &str = "account_id, collector, next_due_at_ms, last_attempt_at_ms, \
      last_success_at_ms, consecutive_failures, backoff_until_ms, last_outcome, \
-     last_error_code, updated_at_ms, refused_requests";
+     last_error_code, updated_at_ms, refused_requests, last_variant";
+
+/// Whether `variant` may be stored as `last_variant`: the breakage
+/// registry's variant grammar `^[a-z][a-z0-9_]{0,23}$`, `unknown` included.
+/// The column holds identifiers only, so nothing else is written.
+fn storable_variant(variant: &str) -> bool {
+    variant == ah_account_limits::variants::UNKNOWN_VARIANT
+        || ah_account_limits::variants::is_variant_id(variant)
+}
 
 /// The largest `refused_requests` list stored: a run refusing more distinct
 /// requests keeps the most frequent ones.
@@ -365,6 +378,7 @@ fn collector_row(row: &sqlx::any::AnyRow) -> Result<CollectorStateRow> {
         last_error_code: row.try_get("last_error_code")?,
         updated_at_ms: row.try_get("updated_at_ms")?,
         refused_requests: refused_requests_of(row.try_get("refused_requests")?)?,
+        last_variant: row.try_get("last_variant")?,
     })
 }
 
@@ -935,7 +949,7 @@ impl<'a> AccountLimitStore<'a> {
             self.pool,
             &format!(
                 "INSERT INTO account_limit_collector_state (org_id, {COLLECTOR_COLUMNS}) \
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
                  ON CONFLICT (org_id, account_id, collector) DO UPDATE SET \
                    next_due_at_ms = excluded.next_due_at_ms, \
                    last_attempt_at_ms = excluded.last_attempt_at_ms, \
@@ -945,11 +959,17 @@ impl<'a> AccountLimitStore<'a> {
                    last_outcome = excluded.last_outcome, \
                    last_error_code = excluded.last_error_code, \
                    updated_at_ms = excluded.updated_at_ms, \
-                   refused_requests = excluded.refused_requests"
+                   refused_requests = excluded.refused_requests, \
+                   last_variant = excluded.last_variant"
             ),
         )
         .await?;
         let refused_requests = refused_requests_json(&state.refused_requests)?;
+        if state.last_variant.as_deref().is_some_and(|variant| !storable_variant(variant)) {
+            return Err(crate::Error::generic(
+                "account limits last_variant is not a variant id".to_string(),
+            ));
+        }
         sqlx::query(&sql)
             .bind(org_id)
             .bind(state.account_id.as_str())
@@ -963,6 +983,7 @@ impl<'a> AccountLimitStore<'a> {
             .bind(state.last_error_code.as_deref())
             .bind(state.updated_at_ms)
             .bind(refused_requests)
+            .bind(state.last_variant.as_deref())
             .execute(self.pool)
             .await?;
         self.announce(org_id, &state.account_id);

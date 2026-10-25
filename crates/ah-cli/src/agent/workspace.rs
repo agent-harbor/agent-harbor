@@ -2709,6 +2709,7 @@ mod tests {
     /// The whole defect in one assertion: the owner-liveness worker must read
     /// the ledger, not assume that owner death is deletion authority.
     #[test]
+    #[serial_test::parallel(env)]
     fn owner_death_preserves_a_promoted_workspace_and_releases_a_session_owned_one() {
         use ah_local_db::ResourceIntentState::Running;
 
@@ -2732,6 +2733,7 @@ mod tests {
     /// Two boundaries that would silently turn preservation into a leak or into
     /// a half-destroyed closure.
     #[test]
+    #[serial_test::parallel(env)]
     fn owner_death_teardown_reads_only_this_branch_and_only_live_intents() {
         use ah_local_db::ResourceIntentState::{Running, Terminating};
 
@@ -2811,6 +2813,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn production_zfs_cleanup_confirms_absence_before_terminal() {
         use ah_local_db::{PoolConfig, ResourceIntentState};
 
@@ -2943,6 +2946,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn workspace_starting_point_selector_decodes_encoded_modes() {
         let log_path = create_test_log("workspace-starting-point-selector-decodes-encoded-modes");
         let default_repo = Path::new("/workspace/current");
@@ -3006,6 +3010,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn workspace_prepare_in_place_guard_allows_explicit_auto_only() {
         let log_path = create_test_log("workspace-prepare-in-place-guard-auto-only");
 
@@ -3077,6 +3082,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn cloned_linked_worktree_gitdir_is_rehomed_before_task_branch_checkout() {
         let temp = tempfile::tempdir().expect("tempdir");
         let source = temp.path().join("source");
@@ -3180,6 +3186,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn auto_auto_with_cow_provider_resolves_to_cow_without_diagnostic() {
         // (Auto, Auto) on a host where a CoW-capable provider is detected
         // must resolve to that CoW provider (per spec §"Provider Selection
@@ -3198,6 +3205,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn auto_auto_with_only_git_falls_back_with_diagnostic() {
         // (Auto, Auto) when only Git qualifies must fall back to Git AND
         // surface the spec-mandated diagnostic so the user knows their CoW
@@ -3216,6 +3224,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn isolated_with_explicit_git_emits_diagnostic() {
         // `--working-copy isolated --fs-snapshots git` is the headline bug
         // from Issue D: it must keep using Git AND emit the diagnostic so
@@ -3234,6 +3243,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn worktree_with_auto_keeps_legacy_git_mapping() {
         // The original Auto+Worktree → Git mapping must be preserved (the
         // user explicitly opted into worktree mode, so no diagnostic).
@@ -3247,6 +3257,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn explicit_provider_is_honored_without_diagnostic() {
         // Explicit non-Git providers must pass through unchanged regardless
         // of the requested working-copy mode.
@@ -3261,6 +3272,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    #[serial_test::parallel(env)]
     fn explicit_zfs_isolated_autostarts_snapshot_daemon_after_failed_ping() {
         let log_path =
             create_test_log("explicit-zfs-isolated-autostarts-snapshot-daemon-after-failed-ping");
@@ -3295,6 +3307,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    #[serial_test::parallel(env)]
     fn git_isolated_workspace_does_not_probe_snapshot_daemon() {
         let log_path = create_test_log("git-isolated-workspace-does-not-probe-snapshot-daemon");
         let mut controller = FakeSnapshotDaemonController::new([]);
@@ -3325,6 +3338,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    #[serial_test::parallel(env)]
     fn zfs_in_place_workspace_does_not_autostart_snapshot_daemon() {
         let log_path = create_test_log("zfs-in-place-workspace-does-not-autostart-snapshot-daemon");
         let mut controller = FakeSnapshotDaemonController::new([]);
@@ -3355,6 +3369,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    #[serial_test::parallel(env)]
     fn zfs_daemon_autostart_disabled_reports_setup_path() {
         let log_path = create_test_log("zfs-daemon-autostart-disabled-reports-setup-path");
         let mut controller =
@@ -3389,6 +3404,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    #[serial_test::parallel(env)]
     fn zfs_daemon_autostart_missing_script_reports_manual_setup() {
         let log_path = create_test_log("zfs-daemon-autostart-missing-script-reports-manual-setup");
         let mut controller =
@@ -3421,6 +3437,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    #[serial_test::parallel(env)]
     fn permission_denied_daemon_socket_is_reported_instead_of_a_start_attempt() {
         let mut controller = FakeSnapshotDaemonController::new([Err(
             "daemon socket cannot be inspected: Permission denied (os error 13)".to_string(),
@@ -3453,6 +3470,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    #[serial_test::parallel(env)]
     fn unreachable_daemon_errors_carry_the_ping_failure() {
         let mut controller =
             FakeSnapshotDaemonController::new([Err("connection refused".to_string())]);
@@ -3477,6 +3495,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    #[serial_test::parallel(env)]
     fn access_denial_remedy_depends_on_group_membership() {
         let socket = Path::new("/run/agentharborfsd/ah-fs-snapshots-daemon");
         let dir = Path::new("/run/agentharborfsd");
@@ -3518,6 +3537,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    #[serial_test::parallel(env)]
     fn owner_only_directory_never_recommends_joining_its_group() {
         let message = describe_snapshot_daemon_access_denial(
             Path::new("/var/run/agent-harbor/sock"),
@@ -3537,6 +3557,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    #[serial_test::parallel(env)]
     fn access_diagnosis_names_the_socket_override() {
         let mut controller = FakeSnapshotDaemonController::new([Err("denied".to_string())]);
         controller.access_denied = Some("this process may not access its socket /x/sock".into());
@@ -3559,6 +3580,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    #[serial_test::parallel(env)]
     fn access_diagnosis_distinguishes_denied_from_absent() {
         use std::os::unix::fs::PermissionsExt;
 
@@ -3595,6 +3617,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    #[serial_test::parallel(env)]
     fn zfs_daemon_socket_override_failure_does_not_start_default_daemon() {
         let log_path =
             create_test_log("zfs-daemon-socket-override-failure-does-not-start-default-daemon");
@@ -3631,6 +3654,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    #[serial_test::parallel(env)]
     fn snapshot_daemon_start_failure_includes_startup_output() {
         let log_path = create_test_log("snapshot-daemon-start-failure-includes-startup-output");
         let mut controller = FakeSnapshotDaemonController::new([
@@ -3679,6 +3703,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    #[serial_test::parallel(env)]
     fn explicit_zfs_prepare_error_points_to_snapshot_daemon_setup() {
         assert!(
             UNREACHABLE_DAEMON_ERROR
@@ -3714,6 +3739,7 @@ mod tests {
     /// the Windows build of ah-cli.)
     #[cfg(not(unix))]
     #[test]
+    #[serial_test::parallel(env)]
     fn explicit_zfs_prepare_error_off_unix_never_says_start_the_daemon() {
         assert_eq!(
             privileged_provider_advice(UNREACHABLE_DAEMON_ERROR),
@@ -3756,6 +3782,7 @@ mod tests {
     /// and is what clippy's `assertions_on_constants` asks for.
     #[cfg(all(feature = "zfs", unix))]
     #[test]
+    #[serial_test::parallel(env)]
     fn a_zfs_capable_cli_can_resume_zfs_sessions() {
         const {
             assert!(
@@ -3769,6 +3796,7 @@ mod tests {
     /// user to start or install one is a dead end (observed 2026-10-07 on a
     /// ZFS "out of space" refusal from the installed system service).
     #[test]
+    #[serial_test::parallel(env)]
     fn explicit_zfs_refusal_by_a_running_daemon_does_not_say_start_the_daemon() {
         let err = workspace_prepare_provider_error(
             &FsSnapshotsType::Zfs,
@@ -3790,6 +3818,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn generic_explicit_provider_error_keeps_fallback_hint() {
         let err = workspace_prepare_provider_error(
             &FsSnapshotsType::AgentHarborFs,
@@ -3805,6 +3834,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn cleanup_provider_honors_explicit_agentharborfs_interpose_request() {
         let provider =
             cleanup_provider_for_explicit_request(Some(FsSnapshotsType::AgentHarborFsInterpose))
@@ -3818,6 +3848,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn cli_default_working_copy_is_in_place() {
         // Direct agent launchers (`CommonAgentFlags`) default `--working-copy`
         // to `in-place` for minimal impact when prepending `ah` to an existing
@@ -3844,6 +3875,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn cli_default_fs_snapshots_is_auto() {
         // Per FS-Snapshots-Overview.md §"Configuration" the `--fs-snapshots`
         // flag also defaults to `auto`. Locked-in here to catch accidental

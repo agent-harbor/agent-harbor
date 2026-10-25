@@ -301,6 +301,13 @@
             "format": "int64",
             "description": "Last successful run (Unix milliseconds)."
           },
+          "last_variant": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The id of the known variant the collector's last parsed answer\nmatched (a breakage-registry variant id such as `v1` or\n`claude_dom_meters_v1`), or `unknown` when none did; `null` until a\nrun parsed an answer (spec § Collector health, \"Variant\nrecognition\", rule 6; milestone AL24). Never text of an answer."
+          },
           "next_due_at_ms": {
             "type": [
               "integer",

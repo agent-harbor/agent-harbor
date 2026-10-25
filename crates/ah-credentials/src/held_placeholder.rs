@@ -128,6 +128,56 @@ pub enum PlaceholderDescriptor {
         /// `github-copilot`.
         provider: String,
     },
+    /// An Amp account (`{"shape": "amp", "oauth": true}`;
+    /// `specs/Remote-LLM-Proxy-Coverage.md` G6): an API key, or an OAuth
+    /// (WorkOS) login this host holds. The device's Amp runs with the
+    /// remote-mode placeholder in `AMP_API_KEY`, which takes precedence over
+    /// its saved accounts, so it never refreshes and nothing is written for
+    /// it; the descriptor tells the device's relay to forward Amp's
+    /// session-scoped hosts.
+    #[serde(rename = "amp")]
+    Amp {
+        /// Whether the account is an OAuth login (held, refreshed by the
+        /// proxy on `authapi.ampcode.com`) rather than an API key.
+        #[serde(default)]
+        oauth: bool,
+    },
+    /// Claude Code's claude.ai subscription login held by this host
+    /// (`{"shape": "claude-ai-oauth", "scopes": [...], "subscription_type":
+    /// "max"}`; `specs/Remote-LLM-Proxy-Coverage.md` G2, decision Q40). The
+    /// device's Claude Code runs with a placeholder `claudeAiOauth` in
+    /// `.credentials.json` of a session-scoped `CLAUDE_SECURESTORAGE_CONFIG_DIR`,
+    /// so it runs in subscription mode and its refresh (at `expiresAt` minus
+    /// five minutes, or after a `401`) goes to `platform.claude.com`, which
+    /// the proxy answers.
+    #[serde(rename = "claude-ai-oauth")]
+    ClaudeAiOauth {
+        /// The held login's scopes (Claude Code gates its subscription
+        /// features, inference among them, on `user:inference` being one).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        scopes: Vec<String>,
+        /// The held login's `subscriptionType` (`pro`, `max`, `team`,
+        /// `enterprise`), which selects Claude Code's plan-dependent defaults.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        subscription_type: Option<String>,
+        /// The held login's `rateLimitTier`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rate_limit_tier: Option<String>,
+    },
+}
+
+/// The most scopes a Claude placeholder carries, and the longest scope.
+const MAX_CLAUDE_SCOPES: usize = 32;
+const MAX_CLAUDE_SCOPE_BYTES: usize = 64;
+
+/// Whether `scope` is a plain OAuth scope name (`user:inference`): short,
+/// `[A-Za-z0-9:._-]`.
+fn is_scope_name(scope: &str) -> bool {
+    !scope.is_empty()
+        && scope.len() <= MAX_CLAUDE_SCOPE_BYTES
+        && scope
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b':' | b'.' | b'_' | b'-'))
 }
 
 /// The OpenCode provider ids an [`PlaceholderDescriptor::OpencodeKey`] may
@@ -181,6 +231,28 @@ impl PlaceholderDescriptor {
                 issuer: GROK_ISSUER.to_string(),
                 client_id: client_id.clone(),
             },
+            HeldLoginShape::AmpWorkos { .. } => Self::Amp { oauth: true },
+            HeldLoginShape::ClaudeAiOauth { scope } => {
+                let oauth = payload.get("claudeAiOauth");
+                let text = |field: &str| {
+                    oauth
+                        .and_then(|oauth| oauth.get(field))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|value| is_identifier(value))
+                        .map(str::to_string)
+                };
+                Self::ClaudeAiOauth {
+                    scopes: scope
+                        .split_ascii_whitespace()
+                        .filter(|scope| is_scope_name(scope))
+                        .take(MAX_CLAUDE_SCOPES)
+                        .map(str::to_string)
+                        .collect(),
+                    subscription_type: text("subscriptionType"),
+                    rate_limit_tier: text("rateLimitTier"),
+                }
+            }
         }
     }
 
@@ -197,13 +269,18 @@ impl PlaceholderDescriptor {
     /// it must be among the hosts the proxy's CA permits (decision Q26 as
     /// amended by Q32).
     ///
-    /// `None` for an OpenCode key or Copilot login: it never refreshes.
+    /// `None` for an OpenCode key or Copilot login and an Amp API key: they
+    /// never refresh. Amp's OAuth login refreshes on WorkOS's host, although
+    /// the device's Amp runs with an API-key placeholder and is not expected
+    /// to.
     pub fn auth_host(&self) -> Option<&'static str> {
         match self {
             Self::CodexChatgpt { .. } => Some("auth.openai.com"),
             Self::GrokOidc { .. } => Some("auth.x.ai"),
             Self::AgyGoogle { .. } => Some(crate::google_login::GOOGLE_TOKEN_HOST),
-            Self::OpencodeKey { .. } => None,
+            Self::Amp { oauth: true } => Some(ah_domain_types::REMOTE_PROXY_AMP_AUTH_HOST),
+            Self::ClaudeAiOauth { .. } => Some(ah_domain_types::REMOTE_PROXY_CLAUDE_AUTH_HOST),
+            Self::OpencodeKey { .. } | Self::Amp { oauth: false } => None,
         }
     }
 
@@ -212,7 +289,9 @@ impl PlaceholderDescriptor {
     /// identity host (`www.googleapis.com`, whose user info agy needs before
     /// it starts; [`ah_domain_types::REMOTE_PROXY_IDENTITY_HOSTS`]), and for
     /// OpenCode's Copilot login Copilot's API, which is session-scoped
-    /// ([`ah_domain_types::REMOTE_PROXY_GITHUB_COPILOT_HOST`]). The proxy
+    /// ([`ah_domain_types::REMOTE_PROXY_GITHUB_COPILOT_HOST`]), and for Amp
+    /// its API host ([`ah_domain_types::REMOTE_PROXY_AMP_HOST`], also
+    /// session-scoped). The proxy
     /// refuses the capture session when its CA does not permit one of them
     /// (decision Q26, per host).
     pub fn proxy_hosts(&self) -> Vec<&'static str> {
@@ -224,6 +303,7 @@ impl PlaceholderDescriptor {
             {
                 hosts.push(ah_domain_types::REMOTE_PROXY_GITHUB_COPILOT_HOST);
             }
+            Self::Amp { .. } => hosts.insert(0, ah_domain_types::REMOTE_PROXY_AMP_HOST),
             _ => {}
         }
         hosts
@@ -237,6 +317,8 @@ impl PlaceholderDescriptor {
             Self::GrokOidc { .. } => "grok-oidc",
             Self::AgyGoogle { .. } => "agy-google",
             Self::OpencodeKey { .. } => "opencode-key",
+            Self::Amp { .. } => "amp",
+            Self::ClaudeAiOauth { .. } => "claude-ai-oauth",
         }
     }
 
@@ -247,6 +329,8 @@ impl PlaceholderDescriptor {
             Self::GrokOidc { .. } => AgentSoftware::Grok,
             Self::AgyGoogle { .. } => AgentSoftware::AntiGravity,
             Self::OpencodeKey { .. } => AgentSoftware::Opencode,
+            Self::Amp { .. } => AgentSoftware::Amp,
+            Self::ClaudeAiOauth { .. } => AgentSoftware::Claude,
         }
     }
 
@@ -305,6 +389,26 @@ impl PlaceholderDescriptor {
                     return Err(PlaceholderError::InvalidField { field: "provider" });
                 }
             }
+            Self::Amp { .. } => {}
+            Self::ClaudeAiOauth {
+                scopes,
+                subscription_type,
+                rate_limit_tier,
+            } => {
+                if scopes.len() > MAX_CLAUDE_SCOPES || !scopes.iter().all(|s| is_scope_name(s)) {
+                    return Err(PlaceholderError::InvalidField { field: "scopes" });
+                }
+                if subscription_type.as_deref().is_some_and(|value| !is_identifier(value)) {
+                    return Err(PlaceholderError::InvalidField {
+                        field: "subscription_type",
+                    });
+                }
+                if rate_limit_tier.as_deref().is_some_and(|value| !is_identifier(value)) {
+                    return Err(PlaceholderError::InvalidField {
+                        field: "rate_limit_tier",
+                    });
+                }
+            }
         }
         Ok(())
     }
@@ -319,6 +423,8 @@ impl PlaceholderDescriptor {
                 "auth.json"
             }
             Self::AgyGoogle { .. } => "antigravity-oauth-token",
+            Self::Amp { .. } => "secrets.json",
+            Self::ClaudeAiOauth { .. } => ".credentials.json",
         }
     }
 
@@ -388,7 +494,7 @@ impl PlaceholderDescriptor {
             Self::OpencodeKey { provider } => json!({
                 provider.as_str(): { "type": "api", "key": PLACEHOLDER_REFRESH_TOKEN }
             }),
-            Self::AgyGoogle { .. } => return None,
+            Self::AgyGoogle { .. } | Self::Amp { .. } | Self::ClaudeAiOauth { .. } => return None,
         })
     }
 
@@ -472,7 +578,61 @@ impl PlaceholderDescriptor {
             Self::OpencodeKey { .. } => {
                 self.opencode_auth_content_expiring(now, lifetime).unwrap_or(Value::Null)
             }
+            // Amp runs with the placeholder in `AMP_API_KEY`; no login file
+            // is written for it.
+            Self::Amp { .. } => json!({}),
+            Self::ClaudeAiOauth {
+                scopes,
+                subscription_type,
+                rate_limit_tier,
+            } => {
+                let mut oauth = json!({
+                    "accessToken": jwt_until(now, expires, json!({})),
+                    "refreshToken": PLACEHOLDER_REFRESH_TOKEN,
+                    "expiresAt": expires.timestamp_millis(),
+                    "scopes": claude_scopes(scopes),
+                });
+                if let Some(value) = subscription_type {
+                    oauth["subscriptionType"] = Value::String(value.clone());
+                }
+                if let Some(value) = rate_limit_tier {
+                    oauth["rateLimitTier"] = Value::String(value.clone());
+                }
+                json!({ "claudeAiOauth": oauth })
+            }
         }
+    }
+
+    /// The proxy's answer, at `now`, to the agent's refresh grant carrying
+    /// this placeholder ([`refresh_answer`]); for a Claude login it also
+    /// carries the held login's `scope`, which Claude Code stores as the
+    /// login's scopes (an answer without it would leave Claude Code without
+    /// `user:inference` and out of subscription mode).
+    pub fn refresh_answer(&self, now: DateTime<Utc>) -> Value {
+        let mut answer = refresh_answer(now);
+        if let Self::ClaudeAiOauth { scopes, .. } = self {
+            answer["scope"] = Value::String(
+                claude_scopes(scopes)
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .collect::<Vec<_>>()
+                    .join(" "),
+            );
+        }
+        answer
+    }
+}
+
+/// The scopes of a Claude placeholder: the held login's, else Claude
+/// Code's default set ([`crate::claude::CLAUDE_OAUTH_SCOPES`]).
+fn claude_scopes(scopes: &[String]) -> Vec<Value> {
+    if scopes.is_empty() {
+        crate::claude::CLAUDE_OAUTH_SCOPES
+            .split_ascii_whitespace()
+            .map(|scope| Value::String(scope.to_string()))
+            .collect()
+    } else {
+        scopes.iter().map(|scope| Value::String(scope.clone())).collect()
     }
 }
 
@@ -607,6 +767,27 @@ pub fn is_placeholder_login(agent: AgentSoftware, payload: &Value) -> bool {
                 is_placeholder(entry.get("refresh")) || is_placeholder(entry.get("key"))
             })
         }),
+        // Amp's `secrets.json` (any value) or a stored account (its key or
+        // tokens).
+        AgentSoftware::Amp => payload
+            .as_object()
+            .is_some_and(|entries| entries.values().any(|value| is_placeholder(Some(value)))),
+        // Claude Code's `.credentials.json` (or a stored account).
+        AgentSoftware::Claude => {
+            is_placeholder(payload.get("claudeAiOauth").and_then(|oauth| oauth.get("refreshToken")))
+        }
+        // cursor-agent's `auth.json` after the proxy answered its exchange
+        // (decision Q45; remote launches use the in-memory store, so this is
+        // defence in depth), or a stored account of the placeholder key.
+        AgentSoftware::CursorCli | AgentSoftware::Cursor => [
+            "refreshToken",
+            "apiKey",
+            "CURSOR_API_KEY",
+            "cursorAuth/refreshToken",
+            "cursorAuth/apiKey",
+        ]
+        .iter()
+        .any(|key| is_placeholder(payload.get(*key))),
         _ => false,
     }
 }
@@ -916,5 +1097,156 @@ mod tests {
             AgentSoftware::Opencode,
             &json!({"opencode": {"type": "api", "key": "fake-zen"}})
         ));
+    }
+
+    /// G6: an Amp account's descriptor names Amp's session-scoped hosts; the
+    /// held OAuth login's also its WorkOS token host. Nothing is written
+    /// for it on the device.
+    #[test]
+    fn amp_descriptor_names_the_session_scoped_hosts() {
+        let key = PlaceholderDescriptor::Amp { oauth: false };
+        assert_eq!(
+            serde_json::to_value(&key).expect("json"),
+            json!({ "shape": "amp", "oauth": false })
+        );
+        let parsed: PlaceholderDescriptor =
+            serde_json::from_value(json!({ "shape": "amp" })).expect("oauth defaults to false");
+        assert_eq!(parsed, key);
+        assert_eq!(key.proxy_hosts(), vec!["ampcode.com"]);
+        assert_eq!(key.auth_host(), None);
+        let held = PlaceholderDescriptor::of_held(
+            &HeldLoginShape::AmpWorkos {
+                client_id: "client_fake01".into(),
+                api_url: "https://authapi.ampcode.com".into(),
+            },
+            &json!({}),
+        );
+        assert_eq!(held, PlaceholderDescriptor::Amp { oauth: true });
+        assert_eq!(
+            held.proxy_hosts(),
+            vec!["ampcode.com", "authapi.ampcode.com"]
+        );
+        for host in held.proxy_hosts() {
+            assert!(ah_domain_types::REMOTE_PROXY_SESSION_SCOPED_HOSTS.contains(&host));
+        }
+        held.validate_for(AgentSoftware::Amp).expect("valid for amp");
+        assert!(held.validate_for(AgentSoftware::Opencode).is_err());
+        assert_eq!(
+            held.opencode_auth_content_expiring(now(), PLACEHOLDER_LIFETIME),
+            None
+        );
+        assert!(is_placeholder_login(
+            AgentSoftware::Amp,
+            &json!({ "apiKey@https://ampcode.com/": PLACEHOLDER_REFRESH_TOKEN })
+        ));
+        assert!(!is_placeholder_login(
+            AgentSoftware::Amp,
+            &json!({ "apiKey@https://ampcode.com/": "sgamp_user_fakekey0001" })
+        ));
+    }
+
+    /// Decision Q45: cursor-agent's `auth.json` written from the proxy's
+    /// answer to a placeholder exchange, or an account of the placeholder
+    /// key, is placeholder material; a real Cursor login is not.
+    #[test]
+    fn cursor_placeholder_logins_are_recognised() {
+        let answered = json!({
+            "accessToken": placeholder_access_token(now()),
+            "refreshToken": PLACEHOLDER_REFRESH_TOKEN,
+            "apiKey": PLACEHOLDER_REFRESH_TOKEN,
+        });
+        assert!(is_placeholder_login(AgentSoftware::CursorCli, &answered));
+        assert!(is_placeholder_login(
+            AgentSoftware::CursorCli,
+            &json!({ "CURSOR_API_KEY": PLACEHOLDER_REFRESH_TOKEN })
+        ));
+        assert!(!is_placeholder_login(
+            AgentSoftware::CursorCli,
+            &json!({ "accessToken": "fake.cursor.token", "refreshToken": "fake-refresh" })
+        ));
+    }
+    /// G2 (Q40): a held Claude login's descriptor carries its scopes and plan
+    /// (never a token), names `platform.claude.com`, renders Claude Code's own
+    /// `.credentials.json` with the placeholder, and its refresh answer
+    /// carries the scopes Claude Code stores.
+    #[test]
+    fn claude_descriptor_renders_claude_codes_own_login() {
+        let login = json!({
+            "claudeAiOauth": {
+                "accessToken": "sk-ant-oat01-fake-real-access",
+                "refreshToken": "sk-ant-ort01-fake-real-refresh",
+                "expiresAt": 1_900_000_000_000_i64,
+                "scopes": ["user:inference", "user:profile"],
+                "subscriptionType": "max",
+                "rateLimitTier": "default_claude_max_20x",
+            }
+        });
+        let shape = HeldLoginShape::of(AgentSoftware::Claude, &login).expect("claude shape");
+        let descriptor = PlaceholderDescriptor::of_held(&shape, &login);
+        let wire = serde_json::to_value(&descriptor).expect("json");
+        assert_eq!(
+            wire,
+            json!({
+                "shape": "claude-ai-oauth",
+                "scopes": ["user:inference", "user:profile"],
+                "subscription_type": "max",
+                "rate_limit_tier": "default_claude_max_20x",
+            })
+        );
+        assert!(!wire.to_string().contains("fake-real"));
+        assert_eq!(
+            serde_json::from_value::<PlaceholderDescriptor>(wire).expect("parse"),
+            descriptor
+        );
+        assert_eq!(descriptor.auth_host(), Some("platform.claude.com"));
+        assert_eq!(descriptor.proxy_hosts(), vec!["platform.claude.com"]);
+        assert!(
+            ah_domain_types::REMOTE_PROXY_SESSION_SCOPED_HOSTS.contains(&"platform.claude.com")
+        );
+        assert_eq!(descriptor.native_login_file(), ".credentials.json");
+        descriptor.validate_for(AgentSoftware::Claude).expect("valid for claude");
+        assert!(descriptor.validate_for(AgentSoftware::Opencode).is_err());
+
+        let native = descriptor.native_login(now());
+        let oauth = &native["claudeAiOauth"];
+        assert_eq!(oauth["refreshToken"], PLACEHOLDER_REFRESH_TOKEN);
+        assert!(is_placeholder_token(
+            oauth["accessToken"].as_str().expect("access")
+        ));
+        assert_eq!(
+            oauth["expiresAt"],
+            (now() + chrono::Duration::days(365)).timestamp_millis()
+        );
+        assert_eq!(oauth["scopes"], json!(["user:inference", "user:profile"]));
+        assert_eq!(oauth["subscriptionType"], "max");
+        assert!(is_placeholder_login(AgentSoftware::Claude, &native));
+        assert!(!is_placeholder_login(AgentSoftware::Claude, &login));
+
+        let answer = descriptor.refresh_answer(now());
+        assert_eq!(answer["refresh_token"], PLACEHOLDER_REFRESH_TOKEN);
+        assert_eq!(answer["scope"], "user:inference user:profile");
+        // Other shapes keep the shared answer.
+        assert!(PlaceholderDescriptor::agy_google().refresh_answer(now()).get("scope").is_none());
+
+        // A descriptor from the proxy is checked before anything is written.
+        for bad in [
+            json!({ "shape": "claude-ai-oauth", "scopes": ["user:inference\n"] }),
+            json!({ "shape": "claude-ai-oauth", "subscription_type": "max plan" }),
+            json!({ "shape": "claude-ai-oauth", "rate_limit_tier": "\"" }),
+        ] {
+            let parsed: PlaceholderDescriptor = serde_json::from_value(bad.clone()).expect("parse");
+            assert!(parsed.validate_for(AgentSoftware::Claude).is_err(), "{bad}");
+        }
+        // Without recorded scopes the placeholder claims Claude Code's own set.
+        let bare = PlaceholderDescriptor::ClaudeAiOauth {
+            scopes: Vec::new(),
+            subscription_type: None,
+            rate_limit_tier: None,
+        };
+        assert!(
+            bare.native_login(now())["claudeAiOauth"]["scopes"]
+                .as_array()
+                .is_some_and(|scopes| scopes.contains(&json!("user:inference")))
+        );
     }
 }

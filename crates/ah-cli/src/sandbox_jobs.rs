@@ -534,6 +534,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn cli_flags_map_onto_the_same_launcher_argv_the_daemon_runs() {
         let args = parse(&[
             "--via-daemon",
@@ -621,6 +622,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn from_snapshot_launches_through_the_daemon_from_a_starting_point() {
         let args = parse(&["--from-snapshot", "sp-42", "--", "make", "test"]);
         assert!(
@@ -647,6 +649,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn interactive_only_flags_are_rejected_not_dropped() {
         for extra in [
             &["--mode", "dynamic"][..],
@@ -680,6 +683,7 @@ mod tests {
     /// @tag agent-notification-channel
     /// @tag unit
     #[test]
+    #[serial_test::parallel(env)]
     fn the_session_id_flag_reaches_the_job_as_its_declaration() {
         let declared = job_request_from_args(
             &parse(&["--via-daemon", "--session-id", " ses-1 ", "--", "true"]),

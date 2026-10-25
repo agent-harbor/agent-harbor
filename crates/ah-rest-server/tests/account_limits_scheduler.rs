@@ -182,6 +182,7 @@ impl AccountLimitCollector for FixtureCollector {
                 )],
                 facts: None,
                 retry_after: None,
+                variant: None,
             }),
             Answer::Error(error) => Err(error),
         }
@@ -243,6 +244,7 @@ fn fixed_account(name: &str) -> ScheduledAccount {
             access_expires_at_ms: None,
             oauth_scopes: None,
             google_cloud_project: None,
+            browser_profile: None,
         },
         credential_generation: 7,
         credential_changed_at_ms: None,
@@ -500,9 +502,7 @@ async fn test_scheduler_backs_off_six_hours_on_drift() {
     collector.answer(
         "claude:drifting",
         vec![
-            Answer::Error(CollectError::Drift {
-                surface: "fixture.api",
-            }),
+            Answer::Error(CollectError::unknown_variant("fixture.api")),
             Answer::Window(10.0),
         ],
     );
@@ -862,6 +862,145 @@ async fn test_scheduler_signed_out_stop_survives_restart_until_credential_change
     assert_eq!(collector.calls(), 3, "due and called after a restart");
     assert_eq!(
         harness.state("claude:work-a", "fixture.api").await.last_outcome,
+        Some(CollectorOutcome::Ok)
+    );
+}
+
+/// Write the invented Agent Browser Profile `profile`'s `metadata.json` under
+/// `root` with `origins` signed in, as `ah browser-profiles` does when it
+/// signs the profile in, and set its modification time to `at_ms`.
+fn write_profile_metadata(root: &Path, profile: &str, origins: &[&str], at_ms: i64) {
+    let dir = root.join(profile);
+    std::fs::create_dir_all(&dir).expect("profile dir");
+    let path = dir.join("metadata.json");
+    let authenticated: serde_json::Map<String, serde_json::Value> = origins
+        .iter()
+        .map(|origin| {
+            (
+                (*origin).to_string(),
+                serde_json::json!({"lastAuthenticatedAt": "2027-01-15T08:00:00Z", "method": "cookie-session"}),
+            )
+        })
+        .collect();
+    std::fs::write(
+        &path,
+        serde_json::to_vec_pretty(&serde_json::json!({
+            "schemaVersion": 2,
+            "profileName": profile,
+            "createdAt": "2027-01-01T00:00:00Z",
+            "updatedAt": "2027-01-15T08:00:00Z",
+            "createdBy": ["ah-cli-test"],
+            "loginExpectations": [],
+            "authenticatedOrigins": authenticated,
+        }))
+        .expect("metadata json"),
+    )
+    .expect("write the profile metadata");
+    let at =
+        std::time::UNIX_EPOCH + Duration::from_millis(u64::try_from(at_ms).expect("after 1970"));
+    std::fs::File::options()
+        .write(true)
+        .open(&path)
+        .and_then(|file| file.set_modified(at))
+        .expect("set the metadata's modification time");
+}
+
+/// Milestone AL13: an account read only through its Agent Harbor browser
+/// profile (no stored credential, so no credential file can change) that
+/// stopped signed out resumes once the profile is signed in again, which
+/// rewrites the profile's `metadata.json`, both in the running scheduler and
+/// after a restart; until then it stays stopped. A profile file the
+/// collector's own runs change (the browser's cookie database) does not lift
+/// it.
+#[tokio::test]
+async fn test_scheduler_signed_out_stop_lifts_when_the_browser_profile_is_signed_in_again() {
+    let harness = Harness::new().await;
+    let registry = CredentialsConfig {
+        ah_home_override: Some(harness.dir.path().join("ah-home")),
+        ..CredentialsConfig::default()
+    };
+    let mut account = Account::new("work-c".to_string(), AgentSoftware::CursorCli);
+    account.browser_profile = Some("work-c-profile".to_string());
+    let mut entries = AccountRegistry::new();
+    entries.add_account(account);
+    ah_credentials::storage::save_registry(&registry, &entries)
+        .await
+        .expect("write the fixture registry");
+    let profiles = harness.dir.path().join("profiles");
+    write_profile_metadata(&profiles, "work-c-profile", &[], NOW - 24 * HOUR);
+
+    // The stop rule is the scheduler's, whatever the collector's rank; the
+    // default settings enable the provider-API class.
+    let collector = Arc::new(FixtureCollector::new(
+        "fixture.browser",
+        CollectorRank::ProviderApi,
+        "browser.example.com",
+    ));
+    collector.answer(
+        "cursor-cli:work-c",
+        vec![
+            Answer::Error(CollectError::SignedOut),
+            Answer::Error(CollectError::SignedOut),
+            Answer::Window(25.0),
+        ],
+    );
+    let source = || {
+        Arc::new(RegistryAccountSource::new(registry.clone()).with_browser_profiles_root(&profiles))
+    };
+    let scheduler = harness.scheduler(enabled(), source(), vec![collector.clone()]);
+    let stopped_at = harness.clock.now_ms();
+    scheduler.tick().await;
+    assert_eq!(collector.calls(), 1);
+    assert_eq!(
+        harness.state("cursor-cli:work-c", "fixture.browser").await.last_outcome,
+        Some(CollectorOutcome::SignedOut)
+    );
+
+    // The browser's own files change on every run; they lift nothing.
+    let cookies = profiles.join("work-c-profile/browsers/chromium/Default");
+    std::fs::create_dir_all(&cookies).expect("browser dir");
+    std::fs::write(cookies.join("Cookies"), b"invented cookie db bytes").expect("cookies");
+    for _ in 0..2 {
+        harness.advance(24 * HOUR);
+        scheduler.tick().await;
+    }
+    assert_eq!(
+        collector.calls(),
+        1,
+        "stopped while the profile is not re-signed in"
+    );
+
+    // Signing the profile in again rewrites its metadata.
+    write_profile_metadata(
+        &profiles,
+        "work-c-profile",
+        &["https://cursor.com"],
+        stopped_at + HOUR,
+    );
+    scheduler.tick().await;
+    assert_eq!(
+        collector.calls(),
+        2,
+        "called again once the profile was signed in"
+    );
+    let second_stop_at = harness.clock.now_ms();
+
+    // Stopped again; a restart keeps the stop while the metadata predates it
+    // and lifts it once the profile was signed in after the stopping attempt.
+    harness.advance(HOUR);
+    harness.scheduler(enabled(), source(), vec![collector.clone()]).tick().await;
+    assert_eq!(collector.calls(), 2, "the stop survives a restart");
+    write_profile_metadata(
+        &profiles,
+        "work-c-profile",
+        &["https://cursor.com", "https://www.cursor.com"],
+        second_stop_at + MINUTE,
+    );
+    harness.advance(HOUR);
+    harness.scheduler(enabled(), source(), vec![collector.clone()]).tick().await;
+    assert_eq!(collector.calls(), 3, "a restart sees the re-sign-in");
+    assert_eq!(
+        harness.state("cursor-cli:work-c", "fixture.browser").await.last_outcome,
         Some(CollectorOutcome::Ok)
     );
 }
@@ -1506,8 +1645,137 @@ impl AccountLimitCollector for GatedCollector {
             )],
             facts: None,
             retry_after: None,
+            variant: None,
         })
     }
+}
+
+/// A collector that serves either the accounts with a browser profile (a
+/// slow rank-4 collection, held at a gate until the test opens it) or those
+/// without one (an immediate rank-2 answer), recording whom it collected.
+struct SplitCollector {
+    browser: bool,
+    gate: tokio::sync::Semaphore,
+    collected: Mutex<Vec<String>>,
+}
+
+impl SplitCollector {
+    fn new(browser: bool) -> Self {
+        Self {
+            browser,
+            gate: tokio::sync::Semaphore::new(0),
+            collected: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn collected(&self) -> usize {
+        self.collected.lock().unwrap().len()
+    }
+}
+
+#[async_trait]
+impl AccountLimitCollector for SplitCollector {
+    fn id(&self) -> CollectorId {
+        CollectorId(if self.browser {
+            "fixture.slow_browser"
+        } else {
+            "fixture.api"
+        })
+    }
+    fn rank(&self) -> CollectorRank {
+        if self.browser {
+            CollectorRank::BrowserPage
+        } else {
+            CollectorRank::ProviderApi
+        }
+    }
+    fn supports(&self, account: &AccountRef) -> bool {
+        account.browser_profile.is_some() == self.browser
+    }
+    // One API host per account, so the per-host minute cap (6 calls) is not
+    // what holds the eight API accounts back.
+    fn host(&self, account: &AccountRef) -> String {
+        if self.browser {
+            "browser.example.com".to_string()
+        } else {
+            format!("{}.api.example.com", account.account_name)
+        }
+    }
+    async fn collect(
+        &self,
+        account: &AccountRef,
+        ctx: &CollectContext,
+    ) -> Result<CollectedLimits, CollectError> {
+        self.collected.lock().unwrap().push(account.account_id.clone());
+        if self.browser {
+            let _permit = self.gate.acquire().await.expect("the gate");
+        }
+        Ok(CollectedLimits {
+            windows: vec![observation(
+                &account.account_id,
+                WindowKind::Rolling5h,
+                20.0,
+                LimitSource::ProviderApi,
+                ctx.now_ms,
+            )],
+            facts: None,
+            retry_after: None,
+            variant: None,
+        })
+    }
+}
+
+/// Milestone AL13: a slow browser collection (it paces itself and may take
+/// two minutes) does not hold back the other accounts' provider API
+/// collections in the same tick, even past the first `ACCOUNT_CONCURRENCY`
+/// (8) accounts: every API account is collected while the browser one is
+/// still running.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_a_slow_browser_collection_does_not_hold_back_other_accounts() {
+    let harness = Harness::new().await;
+    let mut slow = fixed_account("slow");
+    slow.account.browser_profile = Some("slow-profile".to_string());
+    let mut accounts = vec![slow];
+    accounts.extend((0..8).map(|index| fixed_account(&format!("fast-{index}"))));
+    let browser = Arc::new(SplitCollector::new(true));
+    let api = Arc::new(SplitCollector::new(false));
+    let settings: Arc<dyn SettingsSource> = {
+        let settings = AccountLimitsSettings {
+            refresh_enabled: true,
+            browser_enabled: true,
+            collectors: vec![
+                ah_config_types::account_limits::AccountLimitsCollectorKind::ProviderApi,
+                ah_config_types::account_limits::AccountLimitsCollectorKind::BrowserPage,
+            ],
+            ..AccountLimitsSettings::default()
+        };
+        Arc::new(move || Ok(settings.clone()))
+    };
+    let scheduler = Arc::new(harness.scheduler(
+        settings,
+        Arc::new(FixedAccounts(accounts)),
+        vec![browser.clone(), api.clone()],
+    ));
+    let tick = tokio::spawn({
+        let scheduler = scheduler.clone();
+        async move { scheduler.tick().await }
+    });
+    eventually("the browser collection to start", || {
+        browser.collected() == 1
+    })
+    .await;
+    eventually(
+        "every API account while the browser collection runs",
+        || api.collected() == 8,
+    )
+    .await;
+    assert!(
+        !tick.is_finished(),
+        "the browser collection is still running"
+    );
+    browser.gate.add_permits(1);
+    let report = tick.await.expect("the tick");
+    assert_eq!(report.calls, 9, "{report:?}");
 }
 
 /// POSTs for an account whose refresh is still running, concurrent or
@@ -1942,6 +2210,7 @@ impl AccountLimitCollector for RacingPlanCollector {
                 observation_id: ObservationId::generate(ctx.now_ms),
             }),
             retry_after: None,
+            variant: None,
         })
     }
 }
@@ -2196,5 +2465,378 @@ async fn test_facts_recomputation_keeps_a_plan_recorded_concurrently() {
         stored.plan_tier.as_deref(),
         Some("pro"),
         "the concurrently recorded plan survives the recomputation: {stored:?}"
+    );
+}
+
+/// Milestone AL14, the Copilot and OpenRouter legs of
+/// `test_api_collectors_never_use_refresh_tokens`. The registry holds two
+/// OpenCode accounts (the agent whose credentials the registry stores for
+/// these providers): `work-p`, OpenCode's GitHub Copilot login (`auth.json`
+/// `github-copilot`, the non-expiring `gho_` GitHub token as `refresh` and
+/// `access`), and `work-r`, an OpenRouter key (`openrouter: {type: "api",
+/// key}`). `account_ref_for`, the builder the daemon runtime uses, gives them
+/// the limit providers `github-copilot` and `openrouter` and the stored
+/// token or key as the bearer. A manual refresh of each calls its usage
+/// endpoint once and records its windows; neither calls Copilot's token
+/// exchange nor GitHub's token endpoint (each counter is proven to count at
+/// the end); both credential files are byte-identical afterwards; and no
+/// credential byte reaches the daemon database.
+#[tokio::test]
+async fn test_api_collectors_never_use_refresh_tokens_copilot_and_openrouter() {
+    use ah_account_limits::{GithubCopilotUserCollector, OpenRouterKeyCollector};
+    use ah_cred_test_server::usage::{GITHUB_COPILOT_TOKEN_CALLS, GITHUB_OAUTH_TOKEN_CALLS};
+    const COPILOT_TOKEN: &str = "gho_AL14MARKER-scheduler-opencode-copilot-2c4e";
+    const OPENROUTER_KEY: &str = "sk-or-v1-AL14MARKER-scheduler-openrouter-5d1f";
+
+    let provider_state =
+        ah_cred_test_server::AppState::new(ah_cred_test_server::ServerConfig::default());
+    let (address, provider) = ah_cred_test_server::serve(
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+        provider_state.clone(),
+    )
+    .await
+    .expect("serve the fixture provider");
+    let base_url = format!("http://{address}");
+
+    let harness = Harness::new().await;
+    let registry = CredentialsConfig {
+        ah_home_override: Some(harness.dir.path().to_path_buf()),
+        ..CredentialsConfig::default()
+    };
+    let copilot = Account::new("work-p".to_string(), AgentSoftware::Opencode);
+    let openrouter = Account::new("work-r".to_string(), AgentSoftware::Opencode);
+    let mut accounts = AccountRegistry::new();
+    accounts.add_account(copilot.clone());
+    accounts.add_account(openrouter.clone());
+    ah_credentials::storage::save_registry(&registry, &accounts)
+        .await
+        .expect("write the fixture registry");
+    let credentials = [
+        (
+            &copilot,
+            serde_json::json!({ "github-copilot": {
+                "type": "oauth", "refresh": COPILOT_TOKEN, "access": COPILOT_TOKEN,
+                "expires": 0,
+            }}),
+        ),
+        (
+            &openrouter,
+            serde_json::json!({ "openrouter": { "type": "api", "key": OPENROUTER_KEY } }),
+        ),
+    ];
+    let mut before = Vec::new();
+    for (account, payload) in &credentials {
+        ah_credentials::storage::write_account_credentials(&registry, account, payload, None, None)
+            .await
+            .expect("write the fixture credential");
+        let path = ah_credentials::storage::credential_file_path(
+            &registry,
+            &account.name,
+            &account.agent,
+            false,
+        )
+        .expect("the credential path");
+        let bytes = std::fs::read(&path).expect("read the stored credential");
+        before.push((path, bytes));
+    }
+
+    let copilot_collector = Arc::new(GithubCopilotUserCollector::with_base_url(&base_url));
+    let openrouter_collector = Arc::new(OpenRouterKeyCollector::with_base_url(&base_url));
+    for (account, provider, secret, collector) in [
+        (
+            &copilot,
+            LimitProvider::GithubCopilot,
+            COPILOT_TOKEN,
+            copilot_collector.clone() as Arc<dyn AccountLimitCollector>,
+        ),
+        (
+            &openrouter,
+            LimitProvider::OpenRouter,
+            OPENROUTER_KEY,
+            openrouter_collector.clone() as Arc<dyn AccountLimitCollector>,
+        ),
+    ] {
+        let reference = ah_credentials::account_limits::account_ref_for(&registry, account)
+            .await
+            .expect("a reference");
+        assert_eq!(reference.limit_provider, provider, "{}", account.name);
+        assert_eq!(
+            reference.headers.get("authorization"),
+            Some(format!("Bearer {secret}").as_str()),
+            "{}: the stored token is the bearer",
+            account.name
+        );
+        assert_eq!(reference.access_expires_at_ms, None, "{}", account.name);
+        assert!(collector.supports(&reference), "{}", account.name);
+    }
+
+    let scheduler = harness.scheduler(
+        enabled(),
+        Arc::new(RegistryAccountSource::new(registry.clone())),
+        vec![copilot_collector, openrouter_collector],
+    );
+    for (account_id, expected_collector, expected_windows) in [
+        ("opencode:work-p", "github_copilot.copilot_internal_user", 3),
+        ("opencode:work-r", "openrouter.key", 5),
+    ] {
+        match scheduler.refresh_account(account_id).await {
+            ManualRefreshOutcome::Called {
+                collector,
+                outcome,
+                windows,
+            } => {
+                assert_eq!(collector, expected_collector, "{account_id}");
+                assert_eq!(outcome, CollectorOutcome::Ok, "{account_id}");
+                assert_eq!(windows, expected_windows, "{account_id}");
+            }
+            other => panic!("{account_id} is refreshed: {other:?}"),
+        }
+    }
+
+    let calls = provider_state.usage_calls();
+    assert_eq!(calls.get("copilot").copied(), Some(1), "{calls:?}");
+    assert_eq!(calls.get("openrouter").copied(), Some(1), "{calls:?}");
+    for key in [GITHUB_COPILOT_TOKEN_CALLS, GITHUB_OAUTH_TOKEN_CALLS] {
+        assert_eq!(
+            calls.get(key).copied().unwrap_or(0),
+            0,
+            "no call under {key}"
+        );
+    }
+    for (path, bytes) in &before {
+        assert_eq!(
+            &std::fs::read(path).expect("read the stored credential"),
+            bytes,
+            "the stored credential {} is untouched",
+            path.display()
+        );
+    }
+    let stored = harness
+        .store()
+        .latest_windows(DEFAULT_TENANT_ID, None)
+        .await
+        .expect("read the windows");
+    assert_eq!(stored.len(), 8, "{stored:?}");
+    // No credential byte reached the daemon database (the file and its WAL).
+    for entry in std::fs::read_dir(harness.dir.path()).expect("list the harness directory") {
+        let path = entry.expect("an entry").path();
+        let is_database = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.starts_with("daemon.sqlite"));
+        if !is_database {
+            continue;
+        }
+        let bytes = std::fs::read(&path).expect("read the database file");
+        assert!(
+            !bytes.windows(10).any(|window| window == b"AL14MARKER"),
+            "{} holds no part of a credential",
+            path.display()
+        );
+    }
+
+    // Positive control: each counter counts under the key read above.
+    let client = reqwest::Client::new();
+    let exchange = client
+        .get(format!("{base_url}/copilot_internal/v2/token"))
+        .send()
+        .await
+        .expect("reach the fixture token exchange");
+    assert_eq!(exchange.status(), reqwest::StatusCode::UNAUTHORIZED);
+    let refresh = client
+        .post(format!("{base_url}/login/oauth/access_token"))
+        .body("grant_type=refresh_token")
+        .send()
+        .await
+        .expect("reach the fixture token endpoint");
+    assert_eq!(refresh.status(), reqwest::StatusCode::BAD_REQUEST);
+    let calls = provider_state.usage_calls();
+    for key in [GITHUB_COPILOT_TOKEN_CALLS, GITHUB_OAUTH_TOKEN_CALLS] {
+        assert_eq!(calls.get(key).copied(), Some(1), "{key} counts a call");
+    }
+    provider.abort();
+}
+
+/// What [`PageArmsCollector`] reads for an account: the arm of a provider
+/// A/B test the account is on.
+#[derive(Debug, Clone)]
+enum PageArm {
+    /// The page's in-page JSON.
+    Json(serde_json::Value),
+    /// The page's usage meters (the DOM).
+    Dom(Vec<ah_account_limits::browser_pages::DomMeter>),
+}
+
+/// A browser-page collector whose captures are scripted per account and read
+/// through the production page parser (`ah_account_limits::browser_pages::
+/// read_page`, the variants of claude.ai's usage page). The capture is
+/// scripted because the browser and its automation host live in `ah-cli`
+/// (their e2e tests, `account_limits_browser.rs`, drive the real browser);
+/// here the subject is the scheduler's per-account variant bookkeeping. The
+/// JSON arm is the `ah-cred-test-server` claude.ai fixture body, which
+/// stands in for the provider.
+struct PageArmsCollector {
+    arms: Mutex<HashMap<String, PageArm>>,
+}
+
+impl PageArmsCollector {
+    fn new() -> Self {
+        Self {
+            arms: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn serve(&self, account_id: &str, arm: PageArm) {
+        self.arms.lock().unwrap().insert(account_id.to_string(), arm);
+    }
+}
+
+#[async_trait]
+impl AccountLimitCollector for PageArmsCollector {
+    fn id(&self) -> CollectorId {
+        CollectorId("fixture.page")
+    }
+    fn rank(&self) -> CollectorRank {
+        CollectorRank::ProviderApi
+    }
+    fn supports(&self, _account: &AccountRef) -> bool {
+        true
+    }
+    fn host(&self, account: &AccountRef) -> String {
+        // One host per account: the accounts' collections do not queue.
+        format!("{}.page.example", account.account_name)
+    }
+    async fn collect(
+        &self,
+        account: &AccountRef,
+        ctx: &CollectContext,
+    ) -> Result<CollectedLimits, CollectError> {
+        use ah_account_limits::browser_pages::{BrowserService, PageReading, read_page};
+        let arm = self.arms.lock().unwrap().get(&account.account_id).cloned();
+        let arm = arm.ok_or(CollectError::Unsupported)?;
+        let reading = match &arm {
+            PageArm::Json(body) => PageReading::Json {
+                body,
+                now_ms: ctx.now_ms,
+            },
+            PageArm::Dom(meters) => PageReading::Dom(meters),
+        };
+        let (variant, windows) = read_page(BrowserService::Claude, reading)
+            .map_err(|drift| CollectError::drift(drift.surface, &drift.error))?;
+        let observed = account.observed_account();
+        Ok(CollectedLimits {
+            windows: windows
+                .into_iter()
+                .map(|window| {
+                    window.into_observation(
+                        BrowserService::Claude,
+                        &observed,
+                        &ctx.device_id,
+                        ctx.now_ms,
+                    )
+                })
+                .collect(),
+            facts: None,
+            retry_after: None,
+            variant: Some(variant),
+        })
+    }
+}
+
+/// Claude's usage meters as the page shows them (invented values).
+fn claude_meters() -> Vec<ah_account_limits::browser_pages::DomMeter> {
+    let meter =
+        |label: &str, used: &str, seconds: &str| ah_account_limits::browser_pages::DomMeter {
+            label: Some(label.to_string()),
+            used: Some(serde_json::json!(used)),
+            limit: Some(serde_json::json!("100")),
+            window_seconds: Some(serde_json::json!(seconds)),
+            reset_at: Some(ah_cred_test_server::browser_usage::FIVE_HOUR_RESET.to_string()),
+            text: None,
+        };
+    vec![
+        meter("Current session", "37", "18000"),
+        meter("Weekly limit", "12", "604800"),
+    ]
+}
+
+/// Milestone AL24 (spec § Collector health, "Variant recognition", rules 6
+/// and 7): a provider serves one arm of an A/B test to `work-a` (the usage
+/// JSON) and another to `work-b` (the meters only) at once. Both accounts
+/// record windows, and their `last_variant` values differ; an account on an
+/// arm no variant knows (`work-c`) drifts alone, with `last_variant`
+/// `unknown` and no window. When `work-a` moves to the other arm, its
+/// `last_variant` follows.
+#[tokio::test]
+async fn test_two_accounts_on_different_variants_both_parse() {
+    let harness = Harness::new().await;
+    let collector = Arc::new(PageArmsCollector::new());
+    collector.serve(
+        "claude:work-a",
+        PageArm::Json(ah_cred_test_server::browser_usage::claude_usage_json()),
+    );
+    collector.serve("claude:work-b", PageArm::Dom(claude_meters()));
+    collector.serve(
+        "claude:work-c",
+        PageArm::Json(serde_json::json!({"usage_v3": {"session": {"pct": 37}}})),
+    );
+    let scheduler = harness.scheduler(
+        enabled(),
+        Arc::new(FixedAccounts(vec![
+            fixed_account("work-a"),
+            fixed_account("work-b"),
+            fixed_account("work-c"),
+        ])),
+        vec![collector.clone()],
+    );
+    scheduler.tick().await;
+
+    let windows = |account_id: &str| {
+        let store = harness.store();
+        let account_id = account_id.to_string();
+        async move {
+            store
+                .latest_windows(DEFAULT_TENANT_ID, Some(&account_id))
+                .await
+                .expect("latest windows")
+        }
+    };
+    for (account_id, variant) in [
+        ("claude:work-a", "claude_json_v1"),
+        ("claude:work-b", "claude_dom_meters_v1"),
+    ] {
+        let state = harness.state(account_id, "fixture.page").await;
+        assert_eq!(
+            state.last_outcome,
+            Some(CollectorOutcome::Ok),
+            "{account_id}"
+        );
+        assert_eq!(state.last_variant.as_deref(), Some(variant), "{account_id}");
+        let recorded = windows(account_id).await;
+        assert!(
+            recorded.iter().any(|row| row.values.window_kind == WindowKind::Rolling5h)
+                && recorded.iter().any(|row| row.values.window_kind == WindowKind::Weekly),
+            "{account_id} records its windows: {recorded:#?}"
+        );
+    }
+    assert_ne!(
+        harness.state("claude:work-a", "fixture.page").await.last_variant,
+        harness.state("claude:work-b", "fixture.page").await.last_variant
+    );
+    let unknown = harness.state("claude:work-c", "fixture.page").await;
+    assert_eq!(unknown.last_outcome, Some(CollectorOutcome::Drift));
+    assert_eq!(unknown.last_variant.as_deref(), Some("unknown"));
+    assert!(windows("claude:work-c").await.is_empty(), "no window");
+
+    // `work-a` is moved to the other arm: its variant follows.
+    collector.serve("claude:work-a", PageArm::Dom(claude_meters()));
+    let outcome = scheduler.refresh_account("claude:work-a").await;
+    assert!(
+        matches!(outcome, ManualRefreshOutcome::Called { .. }),
+        "{outcome:?}"
+    );
+    assert_eq!(
+        harness.state("claude:work-a", "fixture.page").await.last_variant.as_deref(),
+        Some("claude_dom_meters_v1")
     );
 }

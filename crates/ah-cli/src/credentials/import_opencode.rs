@@ -21,9 +21,19 @@
 //!   imported: a second refresher of the same login next to OpenCode's own
 //!   would trip the provider's reuse detection.
 //!
+//! Custody retires only the `openai` and `xai` entries of OpenCode's
+//! `auth.json`: the file is rewritten without them, keeping OpenCode's other
+//! logins, and its original is kept under the retired name
+//! ([`ah_credentials::custody::retire_entries`]).
+//!
 //! The account names are `<name>-<kind>` (`work-zen`, `work-chatgpt`, ...),
 //! or `<name>` alone when there is exactly one login to import. Every name
-//! is checked before anything is written. Nothing here prints a token.
+//! is checked before anything is written, including against the accounts
+//! of the other agents serving OpenCode sessions (a held Codex or grok
+//! login and an OpenCode account of one name would shadow each other). The
+//! rotating logins are taken into custody before any static account is
+//! written, so a failed custody leaves no account behind. Nothing here
+//! prints a token.
 
 #![allow(clippy::disallowed_methods)] // CLI output on stdout/stderr.
 
@@ -215,9 +225,13 @@ pub async fn import_opencode(
         );
     }
 
-    // Every name first: nothing is written when one is taken.
+    // Every name first: nothing is written when one is taken, or when it
+    // would shadow (or be shadowed by) an account of another agent serving
+    // the same sessions (decision Q39: a capture session names its account
+    // by name only).
     let registry = AccountRegistry::new(config.clone());
     registry.load().await?;
+    let existing = registry.all_accounts().await;
     for planned in &plan.accounts {
         let agent = planned.login.account_agent();
         validate_account_name(&planned.name)
@@ -227,6 +241,20 @@ pub async fn import_opencode(
                 "Account '{}' already exists for {} agent (nothing was imported)",
                 planned.name,
                 agent.cli_arg()
+            );
+        }
+        if let Some(other) = ah_credentials::held::family_name_conflict(
+            &existing,
+            &planned.name,
+            agent,
+            planned.login.rotates(),
+        ) {
+            anyhow::bail!(
+                "Account '{}' already exists for {} agent, and both would serve OpenCode \
+                 sessions, which name their account by name only; pass another NAME (nothing \
+                 was imported)",
+                planned.name,
+                other.agent.cli_arg()
             );
         }
         if registry.is_alias_taken(&planned.name).await {
@@ -246,25 +274,62 @@ pub async fn import_opencode(
         let payload = planned.login.stored_payload(now);
         let sha = ah_credentials::custody::refresh_token_sha256(agent, &payload)
             .context("a rotating OpenCode login has a refresh token")?;
-        held_copies.push(custody::find_local_copies(agent, &sha));
+        held_copies.extend(custody::find_local_copies(agent, &sha));
     }
-    let mut all_copies: Vec<ah_credentials::custody::LoginCopy> = Vec::new();
-    for copy in held_copies.iter().flatten() {
-        if !all_copies.iter().any(|known| known.path == copy.path) {
-            all_copies.push(copy.clone());
-        }
-    }
-    custody::confirm_native_copies(&all_copies, "ah credentials import opencode")?;
+    // One file can hold both rotating logins: it is rewritten once, without
+    // both entries, and its retired original holds both.
+    let held_copies = ah_credentials::custody::merge_copies(held_copies);
+    custody::confirm_native_copies(&held_copies, "ah credentials import opencode")?;
 
-    // Static logins first: they go through this registry instance, which a
-    // custody commit (it reloads the registry) must not overwrite.
+    // Rotating logins first (custody on the proxy's store, planned only
+    // there): a failure here leaves no static account written. The copies
+    // are retired once, before the first custody commit, as `take_custody`
+    // does for a single login; the static accounts are then written through
+    // a registry reloaded after the custody commits.
     let mut reported = Vec::new();
+    let mut retired = if held_copies.is_empty() {
+        Vec::new()
+    } else {
+        custody::retire_copies(&held_copies)?
+    };
+    let device = proxy_device.unwrap_or_default();
+    for planned in plan.accounts.iter().filter(|planned| planned.login.rotates()) {
+        let agent = planned.login.account_agent();
+        let payload = planned.login.stored_payload(now);
+        let mut account = Account::new(planned.name.clone(), agent);
+        account.status = AccountStatus::Active;
+        account.last_used = Utc::now();
+        account.credential_kind =
+            crate::credentials::acquisition_service::recorded_login_kind(&agent, &payload);
+        let (held, mut report) = custody::take_custody(
+            config,
+            account,
+            &payload,
+            &device,
+            &[],
+            vault_passphrase.clone(),
+        )
+        .await?;
+        report.retired = std::mem::take(&mut retired);
+        let file = credential_file_path(config, &held.name, &held.agent, false)
+            .context("credential path")?;
+        reported.push(Reported {
+            account: held,
+            provider: planned.provider.clone(),
+            file,
+            held: Some(report),
+            seal: None,
+        });
+    }
+
+    // Static logins, through a registry that sees the custody commits.
+    registry.load().await?;
     for planned in plan.accounts.iter().filter(|planned| !planned.login.rotates()) {
         let payload = planned.login.stored_payload(now);
         let mut account = Account::new(planned.name.clone(), AgentSoftware::Opencode);
         account.encrypted = encrypted;
         account.status = AccountStatus::Active;
-        account.last_used = now;
+        account.last_used = Utc::now();
         registry.add_account(account.clone()).await?;
         registry.save().await?;
         let kdf = if encrypted {
@@ -287,43 +352,6 @@ pub async fn import_opencode(
             file,
             held: None,
             seal: Some(seal),
-        });
-    }
-
-    // Rotating logins: custody on the proxy's store (planned only there).
-    let mut retired: Vec<PathBuf> = Vec::new();
-    let device = proxy_device.unwrap_or_default();
-    for (planned, copies) in
-        plan.accounts.iter().filter(|planned| planned.login.rotates()).zip(held_copies)
-    {
-        let agent = planned.login.account_agent();
-        let payload = planned.login.stored_payload(now);
-        let mut account = Account::new(planned.name.clone(), agent);
-        account.status = AccountStatus::Active;
-        account.last_used = now;
-        account.credential_kind =
-            crate::credentials::acquisition_service::recorded_login_kind(&agent, &payload);
-        // One file can hold both rotating logins; it is retired once.
-        let copies: Vec<_> =
-            copies.into_iter().filter(|copy| !retired.contains(&copy.path)).collect();
-        let (held, report) = custody::take_custody(
-            config,
-            account,
-            &payload,
-            &device,
-            &copies,
-            vault_passphrase.clone(),
-        )
-        .await?;
-        retired.extend(report.retired.iter().map(|(from, _)| from.clone()));
-        let file = credential_file_path(config, &held.name, &held.agent, false)
-            .context("credential path")?;
-        reported.push(Reported {
-            account: held,
-            provider: planned.provider.clone(),
-            file,
-            held: Some(report),
-            seal: None,
         });
     }
 
@@ -427,6 +455,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn a_proxy_store_imports_every_servable_login_under_suffixed_names() {
         let plan = plan_import(entries(), "work", true, true);
         let names: Vec<(&str, AgentSoftware)> = plan
@@ -452,6 +481,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn elsewhere_rotating_logins_are_skipped_and_a_single_login_keeps_its_name() {
         let plan = plan_import(entries(), "work", true, false);
         let names: Vec<&str> = plan.accounts.iter().map(|planned| planned.name.as_str()).collect();
@@ -473,6 +503,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn logins_are_read_from_the_environment_first_then_the_files() {
         let temp = tempfile::tempdir().expect("tempdir");
         let missing = temp.path().join("missing/auth.json");

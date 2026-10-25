@@ -1095,6 +1095,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_to_kebab_case() {
         assert_eq!(to_kebab_case("User Authentication"), "user-authentication");
         assert_eq!(
@@ -1108,6 +1109,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_feature_filename() {
         let f = Feature {
             name: "Canvas Rendering Engine".to_string(),
@@ -1123,6 +1125,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_extract_json_array_fenced() {
         let content = r#"Here are the features:
 
@@ -1138,6 +1141,7 @@ That's it!"#;
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_extract_json_array_bare() {
         let content = r#"[{"name": "Auth"}]"#;
         let json = extract_json_array(content).unwrap();
@@ -1145,6 +1149,7 @@ That's it!"#;
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_features_minimal() {
         let content = r#"```json
 [
@@ -1175,6 +1180,7 @@ That's it!"#;
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_features_reads_origin_and_proposal() {
         let content = r#"```json
 [
@@ -1215,6 +1221,7 @@ That's it!"#;
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_feature_to_org() {
         let f = Feature {
             name: "User Authentication".to_string(),
@@ -1238,6 +1245,7 @@ That's it!"#;
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_developer_origin_emitted_and_proposal_marked() {
         // Developer-stated feature → :origin: developer, no proposal marker.
         let dev = Feature {
@@ -1272,6 +1280,7 @@ That's it!"#;
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_confirm_elevates_only_named_proposals() {
         let mut features = vec![
             Feature {
@@ -1317,6 +1326,7 @@ That's it!"#;
     /// The old `--until-complete` spelling is no longer accepted. Pure parse
     /// test — no LLM, no network.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_research_until_converged_flag_parses() {
         use clap::Parser;
 

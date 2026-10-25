@@ -625,6 +625,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[serial_test::parallel(env)]
     fn extracts_the_longest_anthropic_token() {
         let out = "Here is your token:\nsk-ant-oat01-abcdEFGH1234_long-token-value-xyz\nDone (mentions sk-ant- in prose).";
         let t = extract_anthropic_token(out).expect("token");
@@ -633,6 +634,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn returns_none_when_no_token() {
         assert!(extract_anthropic_token("no token here, just prose").is_none());
         // A bare short "sk-ant-" mention is not a token.
@@ -642,6 +644,7 @@ mod tests {
     /// The prompt is written verbatim (no newline) and flushed before the read,
     /// and the line read back is returned untrimmed.
     #[test]
+    #[serial_test::parallel(env)]
     fn prompt_line_writes_prompt_then_reads_one_line() {
         let mut input = std::io::Cursor::new(b"hunter2\r\nsecond line\n".to_vec());
         let mut out = FlushTracker::default();
@@ -658,6 +661,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn prompt_line_returns_empty_on_eof() {
         let mut input = std::io::Cursor::new(Vec::new());
         let mut out = Vec::new();
@@ -668,6 +672,7 @@ mod tests {
     /// The tee shows every line to the user and captures the same text for
     /// token extraction; CRLF from the child is normalised by `lines()`.
     #[test]
+    #[serial_test::parallel(env)]
     fn tee_lines_echoes_and_captures_child_output() {
         let child_out =
             "Open https://example.invalid/consent\r\nsk-ant-oat01-abcdEFGH1234_long-token\n";
@@ -686,6 +691,7 @@ mod tests {
 
     /// Pins the result text `ah credentials mint` prints to stdout.
     #[test]
+    #[serial_test::parallel(env)]
     fn mint_summary_text() {
         let mut out = Vec::new();
         write_mint_summary(
@@ -704,6 +710,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn provider_parsing_accepts_aliases_and_rejects_unknown() {
         assert_eq!(MintProvider::parse("Claude").unwrap(), MintProvider::Claude);
         assert_eq!(MintProvider::parse("chatgpt").unwrap(), MintProvider::Codex);
@@ -712,6 +719,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn codex_credentials_are_validated() {
         let ok = serde_json::json!({"tokens": {"access_token": "a", "refresh_token": "r"}});
         assert!(normalize_provider_credential(MintProvider::Codex, ok).is_ok());
@@ -722,6 +730,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn gemini_bare_oauth_creds_are_wrapped_in_the_file_map() {
         let bare = serde_json::json!({"refresh_token": "r", "expiry_date": 1});
         let map = normalize_provider_credential(MintProvider::Gemini, bare).expect("wrap");
@@ -734,6 +743,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn gemini_from_file_directory_reads_the_cli_file_set() {
         let dir = tempfile::tempdir().expect("tempdir");
         std::fs::write(
@@ -754,6 +764,7 @@ mod tests {
 
     /// A failing writer surfaces as an error instead of a `println!` panic.
     #[test]
+    #[serial_test::parallel(env)]
     fn write_errors_propagate() {
         struct Broken;
         impl Write for Broken {

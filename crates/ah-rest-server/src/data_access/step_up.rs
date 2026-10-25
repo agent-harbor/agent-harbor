@@ -1022,6 +1022,39 @@ mod tests {
         assert!(store.verify_passphrase("second invented passphrase").expect("verify"));
     }
 
+    /// The placeholder a sandbox launch writes where no factor file exists
+    /// (`ah_domain_types::agent_harbor_state::EMPTY_STEP_UP_FACTORS`, SDS7
+    /// review) loads as an empty, usable store, exactly like a missing file:
+    /// not corrupt (which would refuse every step-up), nothing enrolled, and
+    /// first-factor enrollment still open to the user.
+    #[test]
+    fn the_sandbox_placeholder_factor_file_is_an_empty_store() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join(ah_domain_types::agent_harbor_state::STEP_UP_FACTORS_FILE_NAME);
+        std::fs::write(
+            &path,
+            ah_domain_types::agent_harbor_state::EMPTY_STEP_UP_FACTORS,
+        )
+        .expect("write");
+        let store = StepUpFactorStore::open(path.clone());
+        assert!(!store.is_corrupt());
+        assert!(!store.any_enrolled());
+        assert!(!store.has_passphrase());
+        assert!(store.passkeys().is_empty());
+        assert!(
+            !store.verify_passphrase("correct horse battery").expect("verify"),
+            "the placeholder verifies nothing"
+        );
+        store
+            .set_passphrase_as("correct horse battery", Enrollment::FirstFactor)
+            .expect("first-factor enrollment over the placeholder");
+        assert!(
+            StepUpFactorStore::open(path)
+                .verify_passphrase("correct horse battery")
+                .expect("verify")
+        );
+    }
+
     #[test]
     fn a_corrupt_factor_file_verifies_nothing_and_enrolls_nothing() {
         let dir = tempfile::tempdir().expect("tempdir");

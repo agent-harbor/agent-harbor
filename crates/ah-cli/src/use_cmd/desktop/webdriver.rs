@@ -119,6 +119,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn webdriver_runner_spec_sets_port_artifact_dir_and_target_command() {
         let args = WebdriverRunArgs {
             port: 4729,
@@ -144,6 +145,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn webdriver_run_args_accept_browser_style_hyphenated_target_flags() {
         let cli = TestCli::try_parse_from([
             "test",

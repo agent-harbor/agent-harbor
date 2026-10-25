@@ -400,6 +400,7 @@ fn collector_view(row: &CollectorStateRow) -> AccountLimitCollector {
                 count: refused.count,
             })
             .collect(),
+        last_variant: row.last_variant.clone(),
     }
 }
 

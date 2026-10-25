@@ -1,4 +1,4 @@
-<!-- cspell:words guiassert -->
+<!-- cspell:words guiassert frontmost -->
 
 # AH CLI: Desktop Automation and Accessibility
 
@@ -10,7 +10,7 @@
 
 CLI subcommands for inspecting host desktop UI accessibility trees, window matching, OCR captures, synthetic input injection for GUI-class agent sessions, and interactive agent browser login sessions.
 
-Under the **CLI Specifications vs. Domain Specifications Principle**, this document defines terminal arguments, options, and streaming outputs. For OS accessibility backend integration, display virtualization, and computer-use sandboxing, see the domain specification: [Computer-Use/Computer-Use.md](../Computer-Use/Computer-Use.md). For the opt-in GuiAssert desktop substrate (🚧, GA3) (`--substrate guiassert`, `AH_DESKTOP_SUBSTRATE`) and how each subcommand maps onto it, see [Computer-Use/GuiAssert-Substrate.md](../Computer-Use/GuiAssert-Substrate.md).
+Under the **CLI Specifications vs. Domain Specifications Principle**, this document defines terminal arguments, options, and streaming outputs. For OS accessibility backend integration, display virtualization, and computer-use sandboxing, see the domain specification: [Computer-Use/Computer-Use.md](../Computer-Use/Computer-Use.md). For the GuiAssert desktop substrate (🚧; the default on Linux since GA5a, opt-in elsewhere: `--substrate`, `AH_DESKTOP_SUBSTRATE`) and how each subcommand maps onto it, see [Computer-Use/GuiAssert-Substrate.md](../Computer-Use/GuiAssert-Substrate.md).
 
 ### ah desktop
 
@@ -52,9 +52,12 @@ OPTIONS
   --display <ID>               Target display index for multi-monitor setups
   --json                       Output machine-readable JSON
   --substrate <native|guiassert>
-                               Desktop substrate for this command (global; default native;
-                               overrides AH_DESKTOP_SUBSTRATE). guiassert never falls back
-                               to native: a subcommand it does not route is refused
+                               Desktop substrate for this command (global; overrides
+                               AH_DESKTOP_SUBSTRATE). Default: guiassert on Linux, native
+                               on macOS and Windows. guiassert never falls back to
+                               native: a subcommand it does not route is refused, and a
+                               missing guiassert binary is an error naming the fix
+                               (--substrate native among it)
 
 SESSION NEW OPTIONS (GuiAssert substrate only)
   --width <W> --height <H>     Size of the session's display in logical pixels
@@ -62,6 +65,38 @@ SESSION NEW OPTIONS (GuiAssert substrate only)
   --vnc                        Expose the display on a loopback VNC endpoint
                                (reported as `vnc` in the session record)
 ```
+
+#### JSON results
+
+With `--json`, the input and launch verbs print one result object:
+`sessionId`, `command`, `success`, `data`, and `error` (on failure). Both
+substrates put the following fields in `data`, with the same names and
+values, so a caller does not depend on which substrate answered:
+
+| Verb     | `data` fields on both substrates                                                           |
+| -------- | ------------------------------------------------------------------------------------------ |
+| `launch` | `launched` (the command), `args`, `pid`, `launch_method`, `app_name`, `app_id` (or `null`) |
+| `type`   | GuiAssert: `length` (the text is never echoed); native: `text`                             |
+| `key`    | `key` (as given)                                                                           |
+| `click`  | `x`, `y`, `button` (`left`, `right`, `middle`, `double`)                                   |
+| `scroll` | `x`, `y`, `direction`, `amount`                                                            |
+| `drag`   | `from` and `to`, each `{x, y}`                                                             |
+| `action` | `path`, `action`                                                                           |
+| `focus`  | `path`                                                                                     |
+
+`launch_method` names the launcher: `swaymsg` or `direct` (native), or
+`guiassert`. Each substrate also adds fields of its own. GuiAssert adds its
+report: `app` and `window` for `launch`, `input` for the input verbs, and
+`element` for `action` and `focus`. Native adds `provider`, `injectionPoint`
+and, for a launch whose application never appeared in the accessibility
+tree, `tree_confirmed: false` with a `warning`. A caller that needs one
+substrate's own fields must select that substrate.
+
+`list-apps --json` prints a list in which every entry has `name` and, when
+known, `appId`. The rest of an entry depends on the substrate. GuiAssert
+lists processes (`pid`, `bundleId`, `frontmost`, `hidden`, `accessible`).
+The native Linux reader lists accessibility-tree applications (`role`,
+`states`, `childCount`).
 
 ### ah desktop login-session
 

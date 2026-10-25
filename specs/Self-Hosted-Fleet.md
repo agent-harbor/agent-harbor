@@ -264,13 +264,22 @@ enrollment, the SVID its fleet connection to the hub is authenticated with
    recording routes of the session the token names, and the handlers re-check
    at use time that the session is still placed on the executor the token was
    issued to. Any other route, any other session, or a session placed
-   elsewhere since, is refused. The hosted platform does not accept the
-   scheme.
+   elsewhere since, is refused. The hosted platform does not accept this
+   scope (the `session_import` scope below is accepted in both modes).
 4. When the hub refuses an expired token (or after a hub restart), the
    uploader asks for a new one over the enrollment's connection that is live
    then, and retries once. A refused request is terminal for that session's
    upload, so a hub that cannot issue tokens costs one round trip, not the
    shutdown flush's deadline.
+
+The same token has a second scope, `session_import`, for importing the
+executor's native agent sessions as recorded sessions
+([Fleet-Session-Archive.md §3](Fleet-Session-Archive.md#3-import-flow),
+"Authentication"). The executor asks for it with `IssueSessionImportToken`
+(no fields); it names no session and carries the SVID's `owner_user_id`. Single-user
+and multi-tenant servers accept it on `POST /api/v1/sessions/import` and on
+the recording routes of the sessions that executor imported, and nowhere
+else.
 
 So the credential can append to and finalize the recordings of sessions
 placed on that executor and nothing else, it lives at most an hour, and no
@@ -490,8 +499,25 @@ server never holds it:
 
 What this does not protect against: a hub that is also malicious can place its
 own session with a copied envelope within the ten minutes and make the agent
-print its environment. The hub is the user's own server (§ 1); the guarantee is
-that no storage, log or relay on the way holds the credential in the clear.
+print its environment. The envelope is bound to the executor's vault device
+(only it can open it, and it refuses one addressed to another device) and to the
+per-launch context the launching device chose, but not to the session id: the
+server assigns that after the envelope is sealed, so the executor has nothing
+the launching device vouched for to compare it with, and a redelivery of the
+same placed command (the durable queue, a reattach) must still open. A replay
+within the lifetime is therefore an accepted limit, not a defect; the
+lifetime is checked against the executor's clock, so clock skew between the
+launching device and the executor shortens or lengthens it by the skew. The hub
+is the user's own server (§ 1); the guarantee is that no storage, log or relay
+on the way holds the credential in the clear.
+
+Withholding `AH_VAULT_PASSPHRASE` from the agent rests on the agent running
+under a different OS account from the daemon ([Executor-Enrollment.md
+§2.3.3](Executor-Enrollment.md#233-the-identity-an-agent-session-runs-as): the
+daemon's own account is never the session's): a process of the
+same account could read the daemon's environment through `/proc`. Every spawn
+backend of the recorder withholds the variables, the PTY backends and the
+Windows piped backend alike.
 
 ### 3.7 Configuration on every OS
 

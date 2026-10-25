@@ -940,6 +940,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn valid_session_check_rejects_expired_cookies() {
         let spec = session_spec(ChatService::ChatGpt);
         assert!(!has_valid_session_cookie(
@@ -960,6 +961,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn importer_uses_mock_backend_for_v11_candidates() {
         let fixture = ImportFixture::new();
         let v11_path = fixture.create_chromium_profile(
@@ -1015,6 +1017,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn importer_uses_mock_backend_for_macos_keychain_candidates() {
         let fixture = ImportFixture::new();
         let macos_path = fixture.create_chromium_profile(
@@ -1074,6 +1077,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn importer_fails_closed_when_v11_backend_cannot_read_store() {
         let fixture = ImportFixture::new();
         let v11_path = fixture.create_chromium_profile(
@@ -1116,6 +1120,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn importer_rejects_incomplete_gemini_session_cookie_set() {
         let fixture = ImportFixture::new();
         let v11_path = fixture.create_chromium_profile(
@@ -1182,6 +1187,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn importer_continues_to_later_candidate_after_read_failure() {
         let fixture = ImportFixture::new();
         let blocked_path = fixture.create_chromium_profile(
@@ -1273,6 +1279,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn importer_fails_closed_when_safari_requires_full_disk_access() {
         let fixture = ImportFixture::new();
         let safari_path = fixture.source_root.join("safari/Cookies.binarycookies");
@@ -1313,6 +1320,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    #[serial_test::parallel(env)]
     fn importer_rejects_symlinked_target_browser_dir() {
         let fixture = ImportFixture::new();
         let profile_path = fixture.create_chromium_profile(
@@ -1363,6 +1371,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn importer_skips_candidates_with_cookie_store_outside_profile_dir() {
         let fixture = ImportFixture::new();
         let profile_dir = fixture.profile_dir("Default");
@@ -1403,6 +1412,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    #[serial_test::parallel(env)]
     fn importer_skips_candidates_with_symlinked_cookie_store_paths() {
         let fixture = ImportFixture::new();
         let profile_dir = fixture.profile_dir("Default");
@@ -1446,6 +1456,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn importer_skips_non_cookie_sqlite_stores_even_inside_profile_dir() {
         let fixture = ImportFixture::new();
         let profile_dir = fixture.profile_dir("Default");
@@ -1499,6 +1510,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn importer_skips_invalid_safari_cookie_store_headers() {
         let fixture = ImportFixture::new();
         let safari_dir = fixture.source_root.join("safari");
@@ -1695,6 +1707,7 @@ mod tests {
     /// untrusted-database hardening, so a file that is not a database is
     /// refused by `quick_check`, before any reader touches it.
     #[test]
+    #[serial_test::parallel(env)]
     fn source_store_validation_refuses_non_database_through_hardened_open() {
         let temp = TempDir::new().expect("temp dir");
         let store = temp.path().join("Cookies");
@@ -1714,6 +1727,7 @@ mod tests {
     /// that fails validation never reaches rookie: the error is the
     /// snapshot's, not rookie's.
     #[test]
+    #[serial_test::parallel(env)]
     fn rookie_backend_validates_store_before_rookie_reads_it() {
         let temp = TempDir::new().expect("temp dir");
         let store = temp.path().join("Cookies");

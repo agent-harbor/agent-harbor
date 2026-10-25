@@ -472,6 +472,7 @@ mod tests {
     /// exec PATHNAME, original argv[1..] preserved, `--headless` present when
     /// remote routing is active, and the shared renderer's `--cmd`.
     #[test]
+    #[serial_test::parallel(env)]
     fn route_argv_mirrors_shim() {
         let p = policy();
         let path = "/usr/bin/bash";
@@ -507,6 +508,7 @@ mod tests {
 
     /// A missing session socket fails safe to Local (no route argv).
     #[test]
+    #[serial_test::parallel(env)]
     fn route_argv_requires_session_socket() {
         let mut p = policy();
         p.session_socket = None;
@@ -516,6 +518,7 @@ mod tests {
     /// With no allowlist socket the policy runs the exec Local (never
     /// route-everything on a misconfigured supervisor).
     #[test]
+    #[serial_test::parallel(env)]
     fn no_allowlist_socket_is_local() {
         let mut p = policy();
         p.allowlist_socket = None;

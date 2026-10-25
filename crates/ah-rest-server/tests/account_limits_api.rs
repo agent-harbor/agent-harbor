@@ -300,6 +300,7 @@ async fn seed_removed_account_facts_and_collector(db: &Database, now: i64) {
                 last_error_code: None,
                 updated_at_ms: now,
                 refused_requests: Vec::new(),
+                last_variant: None,
             },
         )
         .await
@@ -433,6 +434,7 @@ async fn seed_store(db: &Database, now: i64) {
                 last_error_code: None,
                 updated_at_ms: now,
                 refused_requests: Vec::new(),
+                last_variant: Some("v1".into()),
             },
         )
         .await
@@ -862,7 +864,8 @@ async fn e2e_account_limits_list_and_account_over_rest() {
             "last_outcome": "ok",
             "last_success_at_ms": server.seeded_at_ms - 30 * MINUTE_MS,
             "next_due_at_ms": server.seeded_at_ms + 30 * MINUTE_MS,
-            "backoff_until_ms": null
+            "backoff_until_ms": null,
+            "last_variant": "v1"
         }])
     );
 
@@ -967,6 +970,94 @@ async fn e2e_account_limits_list_and_account_over_rest() {
 /// a server that holds no registry still lists every account the store
 /// knows (spec § REST API, "Which accounts are listed"; AL6's review left
 /// this to AL7).
+/// Milestone AL24 (spec § Collector health, "Variant recognition", rule 6):
+/// `collectors[]` of the list and of the one-account route carry
+/// `last_variant`, `null` for a collector that never parsed an answer, and
+/// the TypeScript client's type declares the field.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e2e_account_limits_rest_lists_last_variant() {
+    let server = start_server(None).await;
+    let mut log = FailureLog::new("account_limits_api", "rest_lists_last_variant");
+    let http = client();
+    let auth = format!("AhUiToken {}", server.gui_token());
+    // A second collector of the same account: drifted on an unknown variant.
+    AccountLimitStore::for_database(&server.proxy_db)
+        .upsert_collector_state(
+            DEFAULT_TENANT_ID,
+            &CollectorStateRow {
+                account_id: "codex:work-b".into(),
+                collector: "browser_page".into(),
+                next_due_at_ms: None,
+                last_attempt_at_ms: Some(server.seeded_at_ms),
+                last_success_at_ms: None,
+                consecutive_failures: 1,
+                backoff_until_ms: None,
+                last_outcome: Some(CollectorOutcome::Drift),
+                last_error_code: Some("drift".into()),
+                updated_at_ms: server.seeded_at_ms,
+                refused_requests: Vec::new(),
+                last_variant: Some("unknown".into()),
+            },
+        )
+        .await
+        .expect("seed the drifted collector");
+    let variants = |account: &Value| -> Vec<(String, Value)> {
+        let mut rows: Vec<(String, Value)> = account["collectors"]
+            .as_array()
+            .expect("collectors")
+            .iter()
+            .map(|collector| {
+                assert!(
+                    collector.as_object().is_some_and(|row| row.contains_key("last_variant")),
+                    "every collector row names its variant: {collector}"
+                );
+                (
+                    collector["collector"].as_str().expect("collector").to_string(),
+                    collector["last_variant"].clone(),
+                )
+            })
+            .collect();
+        rows.sort_by(|a, b| a.0.cmp(&b.0));
+        rows
+    };
+    let expected = vec![
+        ("browser_page".to_string(), Value::from("unknown")),
+        ("openai-chatgpt-usage".to_string(), Value::from("v1")),
+    ];
+
+    let list = get_json(&http, &server.url(""), &auth).await;
+    log.record(format_args!("list: {list:#}"));
+    assert_eq!(variants(find(&list, "codex:work-b")), expected);
+    let account = get_json(&http, &server.url("/codex%3Awork-b"), &auth).await;
+    log.record(format_args!("account: {account:#}"));
+    assert_eq!(variants(&account), expected);
+
+    // The removed account's collector never parsed an answer: `null`.
+    let removed = AccountLimitStore::for_database(&server.proxy_db)
+        .collector_states(DEFAULT_TENANT_ID)
+        .await
+        .expect("collector states")
+        .into_iter()
+        .find(|row| row.account_id == REMOVED_ACCOUNT)
+        .expect("the removed account's row");
+    assert_eq!(removed.last_variant, None);
+
+    // The TypeScript client's `AccountLimitCollector` declares the field.
+    let types = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../js-libs/rest-client/src/types.ts"),
+    )
+    .expect("read the TypeScript client's types");
+    let start = types
+        .find("export interface AccountLimitCollector {")
+        .expect("the TypeScript AccountLimitCollector type");
+    let body = &types[start..start + types[start..].find("\n}").expect("the type's end")];
+    assert!(
+        body.contains("last_variant?: string | null;"),
+        "the TypeScript type has last_variant: {body}"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn e2e_account_removed_from_the_registry_leaves_the_dashboard() {
     let server = start_server(None).await;
@@ -2437,6 +2528,9 @@ async fn e2e_account_limits_manual_refresh_over_rest() {
         .find(|collector| collector["collector"] == "anthropic.oauth_usage")
         .unwrap_or_else(|| panic!("the collector's row: {account}"));
     assert_eq!(collector["last_outcome"], "ok");
+    // Milestone AL24: the production collector read the fixture's body
+    // through its known variant, and the row says which.
+    assert_eq!(collector["last_variant"], "v1");
 
     // The provider throttles: the refresh ends `throttled`, and backs off.
     provider

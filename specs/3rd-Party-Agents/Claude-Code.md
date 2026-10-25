@@ -343,6 +343,37 @@ Claude Code stores credentials and configuration in the following precise locati
 
 The configuration system supports hierarchical settings (global → local → command-line overrides).
 
+**The claude.ai login and its refresh** (read from the bundle of Claude Code 2.1.300 and checked
+with the real binary; the basis of decision Q40 in
+[Remote-LLM-Proxy-Held-Logins.md § Decisions](../Remote-LLM-Proxy-Held-Logins.md#decisions)):
+
+- **Store.** `claudeAiOauth` (`accessToken`, `refreshToken`, `expiresAt` in milliseconds, `scopes`,
+  `subscriptionType`, `rateLimitTier`) in `.credentials.json` of the secure-storage directory:
+  `CLAUDE_SECURESTORAGE_CONFIG_DIR` (honoured since at least 2.1.146), else `CLAUDE_CONFIG_DIR`,
+  else `~/.claude`. The file also holds Claude Code's MCP servers' logins (`mcpOAuth`). On macOS the
+  primary store is the login Keychain item `Claude Code-credentials` (account `$USER`), suffixed
+  `-<first 8 hex of the SHA-256 of the directory>` when either variable is set, with the file as
+  its fallback (`keychain-with-plaintext-fallback`).
+- **Precedence.** `ANTHROPIC_AUTH_TOKEN`, then `ANTHROPIC_API_KEY` (used without approval in
+  `--print`), then `CLAUDE_CODE_OAUTH_TOKEN` (a setup token: `user:inference` only, no plan, no
+  refresh), then the stored login.
+- **Refresh.** JSON `POST https://platform.claude.com/v1/oauth/token` (`TOKEN_URL`, the same since
+  at least 2.1.77) `{grant_type: "refresh_token", refresh_token, client_id:
+"9d1c250a-e61b-44d9-88ed-5944d1962f5e", scope: <the login's scopes>}`. The answer's
+  `access_token`, `expires_in`, `scope` and `refresh_token` replace the stored ones (the old refresh
+  token is kept only when the answer has none). The refresh token is single-use
+  ([Credentials-Management.md](../Credentials-Management.md#claude-code-an-independent-setup-token-never-the-interactive-oauth-credential)).
+  Only `CLAUDE_CODE_CUSTOM_OAUTH_URL` (a compiled-in list of Anthropic hosts) and
+  `CLAUDE_CODE_OAUTH_CLIENT_ID` move it.
+- **Trigger.** `expiresAt` at most five minutes away, and after a `401` (it re-reads its store
+  first, in case another process refreshed).
+- **TLS.** A Bun-compiled binary: Bun's bundled roots plus `NODE_EXTRA_CA_CERTS`, on macOS too
+  (decision Q41).
+
+Through the remote LLM proxy the login is held by the proxy host and the device's Claude Code runs
+on a placeholder `.credentials.json` in a session-scoped `CLAUDE_SECURESTORAGE_CONFIG_DIR`
+([Remote-LLM-Proxy-Coverage.md](../Remote-LLM-Proxy-Coverage.md) G2).
+
 **Subscription-backed headless credential (AH).** `claude setup-token` mints a **~1-year**
 `CLAUDE_CODE_OAUTH_TOKEN` on a Pro/Max/Team/Enterprise subscription — the reference case for AH's
 [long-lived issued-token](../Credential-Automation.md) path: minted by one interactive login, then

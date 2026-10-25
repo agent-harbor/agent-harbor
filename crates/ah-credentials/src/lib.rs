@@ -11,6 +11,7 @@
 //! - Encryption support for sensitive credentials
 //! - Health verification with telemetry collection (M6)
 pub mod account_limits;
+pub mod amp_login;
 pub mod cdp_enrollment;
 pub mod cdp_login;
 pub mod cdp_mint;
@@ -18,6 +19,7 @@ pub mod claude;
 pub mod claude_email_login;
 pub mod config;
 pub mod crypto;
+pub mod cursor_login;
 pub mod custody;
 pub mod email_imap_source;
 pub mod email_link;
@@ -39,6 +41,7 @@ pub mod login_mailboxes;
 pub mod login_posture;
 pub mod login_sender_profiles;
 pub mod opencode_login;
+pub mod outbound_guard;
 pub mod profile_safe;
 pub mod projection;
 pub mod provider_headers;

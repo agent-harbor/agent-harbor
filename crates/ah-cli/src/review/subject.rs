@@ -239,6 +239,7 @@ mod tests {
     use std::ffi::OsStr;
 
     #[test]
+    #[serial_test::parallel(env)]
     fn git_command_appends_pathspec_after_separator() {
         let command = git_command(&["diff", "--stat"], &[Path::new("crates/ah-cli").into()]);
         let args: Vec<_> = command.get_args().map(OsStr::to_string_lossy).collect();

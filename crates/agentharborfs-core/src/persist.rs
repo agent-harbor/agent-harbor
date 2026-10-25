@@ -354,10 +354,32 @@ pub(crate) struct Loaded {
     pub next_node_id: u64,
 }
 
+/// `store.lock`, held exclusively; released explicitly when dropped.
+///
+/// The lock (`flock`) belongs to the open file description, and a child this
+/// process forks shares that description from `fork` until its `exec` closes
+/// the close-on-exec descriptor. Closing our descriptor alone would leave the
+/// lock held by the child's copy for that window, so a store this process has
+/// just closed could still read as owned while any of its threads is starting
+/// a process (a restarted service failed "owned by another process" with no
+/// other owner anywhere). Unlocking releases it on the shared description, so
+/// it is free the moment the store is closed.
+struct StoreLock(File);
+
+impl Drop for StoreLock {
+    fn drop(&mut self) {
+        // Nothing to do on failure: closing the descriptor still releases it
+        // once no forked child shares it.
+        let _ = self.0.unlock();
+    }
+}
+
 /// An open store. Holds `store.lock` exclusively for as long as it lives.
 pub(crate) struct Store {
     conn: Connection,
-    _lock: File,
+    // Declared after `conn`, so the database is closed before the lock is
+    // released.
+    _lock: StoreLock,
 }
 
 impl Store {
@@ -382,6 +404,7 @@ impl Store {
                 ),
             ))
         })?;
+        let lock = StoreLock(lock);
         let conn = Connection::open(root.join(META_FILE)).map_err(db_err)?;
         // WAL for concurrent readers, FULL so a committed transaction is
         // durable before `commit` returns.
@@ -923,4 +946,27 @@ fn write_branches(txn: &Transaction<'_>, branches: &[Branch]) -> FsResult<()> {
         stmt.execute(params![b.id.to_string(), encode_branch(b)?]).map_err(db_err)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Store;
+
+    #[test]
+    fn a_closed_store_is_free_while_a_forked_child_still_shares_its_lock() {
+        let dir = tempfile::tempdir().expect("store tempdir");
+        let (store, _) = Store::open(dir.path(), "fingerprint").expect("open the store");
+        // A duplicate shares the open file description, as the copy a forked
+        // child holds until its `exec` does.
+        let childs_copy = store._lock.0.try_clone().expect("duplicate the lock descriptor");
+        assert!(
+            Store::open(dir.path(), "fingerprint").is_err(),
+            "an open store is refused to a second opener"
+        );
+        drop(store);
+        let (_reopened, loaded) = Store::open(dir.path(), "fingerprint")
+            .expect("a closed store reopens while the child's copy lives");
+        assert!(loaded.is_some(), "the reopened store is the existing one");
+        drop(childs_copy);
+    }
 }

@@ -1930,6 +1930,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn a_trailing_partial_line_is_not_covered() {
         let bytes = b"{\"type\":\"user\",\"message\":{\"content\":\"hi\"}}\n{\"type\":\"us";
         let converted = convert_lines(
@@ -1943,6 +1944,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn a_line_that_is_not_json_is_carried_raw() {
         let bytes = b"not json at all\n";
         let converted = convert_lines(
@@ -1958,6 +1960,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn session_field_changes_are_reported_once() {
         let mut current = SessionFields::default();
         let observed = SessionFields {

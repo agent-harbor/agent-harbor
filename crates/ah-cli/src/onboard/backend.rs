@@ -375,6 +375,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn the_account_comes_off_the_token_we_already_hold() {
         let token = token_with_claims(serde_json::json!({"email": "user@example.com"}));
         assert_eq!(
@@ -384,6 +385,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn a_token_without_a_recognisable_claim_yields_no_account_rather_than_an_error() {
         // Onboarding must not fail because a display string is missing.
         let token = token_with_claims(serde_json::json!({"scope": "executor.self_enroll"}));
@@ -393,6 +395,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn email_wins_over_the_opaque_subject() {
         let token =
             token_with_claims(serde_json::json!({"sub": "uuid-1234", "email": "user@example.com"}));
@@ -403,6 +406,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn no_auto_rows_means_no_enrollment_not_an_offline_one() {
         let summary = summarize_enrollments(&[], "POLICY_DENIED");
         assert_eq!(summary.state, EnrollmentState::None);
@@ -410,6 +414,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn a_policy_denial_outranks_every_other_row() {
         let rows = vec![
             ("a".into(), "connected".into(), None),
@@ -429,6 +434,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn one_healthy_row_beats_a_stale_erroring_one() {
         let rows = vec![
             (
@@ -445,6 +451,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn an_unknown_row_state_reads_as_offline_and_keeps_its_reason() {
         let rows = vec![("x".into(), "wedged".into(), Some("boom".into()))];
         let summary = summarize_enrollments(&rows, "POLICY_DENIED");

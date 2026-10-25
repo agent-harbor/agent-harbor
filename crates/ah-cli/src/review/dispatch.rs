@@ -970,6 +970,7 @@ mod tests {
     /// runs. The comparison is on the whole parsed struct, so a field added to
     /// `ReviewCommonArgs` and not forwarded fails here.
     #[test]
+    #[serial_test::parallel(env)]
     fn every_review_flag_survives_the_hand_off_to_the_loop() {
         let argv: Vec<String> = [
             "--reviewers=security,idioms",
@@ -1055,6 +1056,7 @@ mod tests {
     /// router, `.mjs` before `.js`; an overlay without one, or no overlay, is
     /// the shipped loop.
     #[test]
+    #[serial_test::parallel(env)]
     fn a_project_loop_runs_when_the_operator_named_or_trusted_its_overlay() {
         let overlay = overlay_with_loop("review-fan-out.mjs");
         std::fs::write(
@@ -1093,6 +1095,7 @@ mod tests {
     /// the reviewed repository's own `.ah/ah-lib-overlay/loops/…` — is refused,
     /// naming the file and both ways to run it, rather than run or skipped.
     #[test]
+    #[serial_test::parallel(env)]
     fn an_unnamed_untrusted_project_loop_is_refused_not_run() {
         let overlay = overlay_with_loop("review-fan-out.mjs");
         let error = project_review_loop(Some(overlay.path()), false, false)
@@ -1105,6 +1108,7 @@ mod tests {
 
     /// `--project-loop` reaches the router only when one was allowed.
     #[test]
+    #[serial_test::parallel(env)]
     fn the_engine_hears_of_a_project_loop_only_when_one_was_allowed() {
         let request = ReviewRequest {
             mode: ReviewSubjectKind::Codebase,
@@ -1129,6 +1133,7 @@ mod tests {
     /// The defaults round-trip too: a bare invocation must not turn into one
     /// with a flag the operator never passed.
     #[test]
+    #[serial_test::parallel(env)]
     fn a_bare_invocation_survives_the_hand_off_unchanged() {
         let parsed = reparse(&[]).expect("a bare invocation parses");
         let reparsed =
@@ -1172,6 +1177,7 @@ mod tests {
     /// sandboxed reviewer gets `--allow-network true` unless the operator said
     /// otherwise; an unsandboxed one has nothing to allow.
     #[test]
+    #[serial_test::parallel(env)]
     fn launch_envelope_allows_network_by_default_for_review_agents() {
         let envelope = envelope_for(&["--agent=claude"], &["security"], &[None]);
         assert_eq!(
@@ -1192,6 +1198,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn launch_envelope_preserves_explicit_network_deny_for_review_agents() {
         let envelope = envelope_for(
             &["--agent=claude", "--allow-network=false"],
@@ -1213,6 +1220,7 @@ mod tests {
     /// Every execution-target control reaches the reviewer's launcher, and a
     /// remote (devcontainer) reviewer is told which files to hand back.
     #[test]
+    #[serial_test::parallel(env)]
     fn launch_envelope_forwards_remote_sandbox_controls() {
         let envelope = envelope_for(
             &[
@@ -1267,6 +1275,7 @@ mod tests {
     /// resolution. An account assigned to one reviewer reaches that reviewer
     /// alone.
     #[test]
+    #[serial_test::parallel(env)]
     fn launch_envelope_with_no_account_anywhere_omits_the_flag() {
         let envelope = envelope_for(
             &["--agent=claude"],
@@ -1301,6 +1310,7 @@ mod tests {
     /// A remote reviewer's report and patch are collected from its guest, per
     /// reviewer, workspace-relative; a local reviewer collects nothing.
     #[test]
+    #[serial_test::parallel(env)]
     fn launch_envelope_forwards_collected_output_files() {
         let envelope = envelope_for(
             &[
@@ -1343,6 +1353,7 @@ mod tests {
     /// model and account: `--account` pins every reviewer (no registry read),
     /// and the dry-run line is the daemon's launch.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn launch_envelope_uses_direct_grok_for_review_agents() {
         let common = reparse(&strings(&[
             "--agent=grok",

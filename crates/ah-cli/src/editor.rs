@@ -1481,7 +1481,9 @@ mod home_isolation_tests {
     /// `HOME`/`USERPROFILE` at a different decoy, the old resolver returns the
     /// decoy on unix and the real profile on Windows — never the isolated home.
     #[test]
+    #[serial_test::serial(env)]
     fn editor_install_home_stays_inside_an_isolated_home() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let isolated = tempfile::TempDir::new().expect("create isolated home");
         let decoy = tempfile::TempDir::new().expect("create decoy home");
 

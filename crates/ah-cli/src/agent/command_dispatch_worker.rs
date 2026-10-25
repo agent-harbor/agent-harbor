@@ -647,6 +647,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn execute_agent_command_preserves_scoped_credentials() {
         let cmd = claimed_command(
             "execute_agent",
@@ -696,6 +697,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn execute_agent_command_rejects_malformed_credential_payload() {
         let cmd = claimed_command(
             "execute_agent",

@@ -1102,6 +1102,17 @@ fn no_refresh_source(account: Option<&AccountLimits>) -> &'static str {
         ("google-code-assist", _) => {
             "no refresh source yet: this agent's quota API is not confirmed"
         }
+        // Milestone AL14: the Copilot and OpenRouter collectors serve every
+        // account of their provider whose stored credential presents a
+        // bearer, so a refusal means it presents none.
+        ("github-copilot", _) => {
+            "no refresh source: this Copilot account's stored credential presents no GitHub \
+             token (the collector uses the stored token only, and never exchanges it for a \
+             Copilot token)"
+        }
+        ("openrouter", _) => {
+            "no refresh source: this account's stored credential presents no OpenRouter key"
+        }
         _ => "no refresh source yet for this account",
     }
 }
@@ -1139,6 +1150,13 @@ fn refresh_phrase(account: Option<&AccountLimits>, result: &RefreshResult, now_m
         // Milestone AL19: the rank-3 fallback read the agent's own screen.
         reason::OK if collector == Some("agent_screen") => {
             format!("refreshed from the agent's own usage screen ({windows} windows)")
+        }
+        // Milestone AL13: the rank-4 fallback read the provider's page in the
+        // account's Agent Harbor browser profile.
+        reason::OK if collector == Some("browser_page") => {
+            format!(
+                "refreshed from the provider's usage page in the account's browser profile ({windows} windows)"
+            )
         }
         reason::OK => format!("refreshed from the provider API ({windows} windows)"),
         // A collector would serve the account, but this device's
@@ -2096,15 +2114,20 @@ fn render_account_details(
             detail_line(text, 4, &name, &value);
         }
     }
-    // The collectors this device ran for the account, and what the
+    // The collectors this device ran for the account, the variant each
+    // last read (milestone AL24: the id, or `unknown`), and what the
     // agent-screen collector's collection mode refused (milestone AL19).
     for collector in &account.collectors {
         let outcome = collector.last_outcome.as_deref().unwrap_or("not run yet");
+        let value = match collector.last_variant.as_deref() {
+            Some(variant) => format!("{outcome} (variant {variant})"),
+            None => outcome.to_string(),
+        };
         detail_line(
             text,
             2,
             &format!("Collector {}", collector.collector),
-            outcome,
+            &value,
         );
         if !collector.refused_requests.is_empty() {
             detail_line(text, 4, "refused requests", "");
@@ -2282,6 +2305,7 @@ mod tests {
     /// needs a Code Assist setup; only an agent with no collector at all is
     /// "no refresh source yet".
     #[test]
+    #[serial_test::parallel(env)]
     fn no_refresh_source_names_the_reason_for_each_kind_of_account() {
         let phrase = |agent: &str, provider: &str| {
             let account = bare(agent, "work-a", provider);
@@ -2296,8 +2320,10 @@ mod tests {
         assert!(phrase("gemini", "google-code-assist").contains("Code Assist names no tier"));
         assert!(phrase("agy", "google-code-assist").contains("not confirmed"));
         assert!(phrase("claude", "anthropic").contains("user:profile"));
+        assert!(phrase("copilot", "github-copilot").contains("presents no GitHub token"));
+        assert!(phrase("opencode", "openrouter").contains("presents no OpenRouter key"));
         assert_eq!(
-            phrase("copilot", "github-copilot"),
+            phrase("cursor", "cursor"),
             "no refresh source yet for this account"
         );
         assert_eq!(
@@ -2312,6 +2338,7 @@ mod tests {
     /// the configuration, not the credential; without the detail the
     /// credential's own reason stays.
     #[test]
+    #[serial_test::parallel(env)]
     fn a_refresh_refused_by_configuration_names_the_configuration() {
         let account = bare("gemini", "work-a", "google-code-assist");
         let ended = |detail: Option<&str>| RefreshResult::Ended {
@@ -2331,6 +2358,28 @@ mod tests {
         assert_eq!(
             refresh_phrase(Some(&account), &ended(None), 0),
             no_refresh_source(Some(&account))
+        );
+    }
+
+    /// Milestone AL13: a refresh the browser collector made says so.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn a_browser_refresh_names_the_browser_page() {
+        let account = bare("claude", "work-a", "anthropic");
+        let phrase = refresh_phrase(
+            Some(&account),
+            &RefreshResult::Ended {
+                outcome: "ok".into(),
+                until_ms: None,
+                detail: None,
+                windows: 3,
+                collector: Some("browser_page".into()),
+            },
+            0,
+        );
+        assert_eq!(
+            phrase,
+            "refreshed from the provider's usage page in the account's browser profile (3 windows)"
         );
     }
 
@@ -2369,6 +2418,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn durations_use_their_two_largest_units() {
         assert_eq!(short_duration(0), "<1m");
         assert_eq!(short_duration(59_999), "<1m");
@@ -2382,6 +2432,7 @@ mod tests {
     /// The credential badges round down to their largest unit (operator note
     /// 1: "355d", not "355d15h").
     #[test]
+    #[serial_test::parallel(env)]
     fn credential_durations_round_down_to_one_unit() {
         assert_eq!(one_unit_duration(-5), "<1m");
         assert_eq!(one_unit_duration(0), "<1m");
@@ -2401,6 +2452,7 @@ mod tests {
     /// timestamp in the wrong unit). The single-account view still prints
     /// the stored time, so the odd value can be inspected.
     #[test]
+    #[serial_test::parallel(env)]
     fn expiries_beyond_a_year_are_not_counted_down() {
         assert_eq!(badge_duration(365 * DAY), "365d");
         assert_eq!(badge_duration(365 * DAY + 1), ">1y");
@@ -2444,6 +2496,7 @@ mod tests {
     /// (`claudeAiOauth.expiresAt` in epoch milliseconds, a few hours ahead),
     /// through AL6's real fact derivation: "OAuth access · 6h left".
     #[test]
+    #[serial_test::parallel(env)]
     fn a_realistic_claude_oauth_login_shows_hours_left() {
         use ah_credentials::account_limits::facts::StoredCredentialMetadata;
         let expires_at_ms = NOW + 6 * HOUR + 30 * MINUTE;
@@ -2469,6 +2522,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn a_row_shows_windows_availability_and_age_as_the_spec_draws_them() {
         let mut held = window("weekly", "", "held");
         held.used_percent = Some(100.0);
@@ -2498,6 +2552,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn a_rolled_over_window_says_it_was_not_observed_since() {
         let mut rolled = window("rolling_5h", "", "rolled_over");
         rolled.reset_at_ms = Some(NOW - 10 * MINUTE);
@@ -2509,6 +2564,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn other_windows_credits_and_no_limit_source() {
         let mut opus = window("weekly", "opus", "fresh");
         opus.used_percent = Some(88.0);
@@ -2557,6 +2613,7 @@ mod tests {
     /// The badge names the agent credential's kind and phrases its expiry
     /// plainly (operator notes 1 and 2), for every kind the registry knows.
     #[test]
+    #[serial_test::parallel(env)]
     fn the_credential_badge_names_the_kind_and_its_expiry() {
         // A Claude setup token: the issued token's expiry, one unit.
         let mut setup = facts(Some("long-lived-issued-token"));
@@ -2633,6 +2690,7 @@ mod tests {
     /// The SESSION · 2FA badge: the browser session's expiry and the enrolled
     /// factor kinds; nothing when the account has neither.
     #[test]
+    #[serial_test::parallel(env)]
     fn the_soft_hard_badge_summarizes_the_session_and_the_factors() {
         let cell = |facts: &AccountCredentialFacts| {
             soft_hard_cell(
@@ -2668,6 +2726,7 @@ mod tests {
     /// "unknown"/"no limit source" (no readable source), and only the first
     /// gets the footer (operator note 3).
     #[test]
+    #[serial_test::parallel(env)]
     fn no_data_yet_is_distinct_from_no_limit_source() {
         let waiting = bare("claude", "fresh", "anthropic");
         let cells = AccountCells::of(&waiting, NOW);
@@ -2722,6 +2781,7 @@ mod tests {
 
     /// The limit provider is shown only when the agent does not imply it.
     #[test]
+    #[serial_test::parallel(env)]
     fn the_account_cell_names_a_provider_only_when_it_differs_from_the_agents() {
         assert_eq!(
             account_cell(&bare("claude", "work-a", "anthropic")),
@@ -2755,6 +2815,7 @@ mod tests {
     /// only when some account has a session or a factor (operator notes 2
     /// and 4); PROVIDER is never a column (note 1).
     #[test]
+    #[serial_test::parallel(env)]
     fn optional_columns_appear_only_when_some_row_has_a_value() {
         let header = |accounts: Vec<AccountLimits>| {
             let table = render_table(
@@ -2886,6 +2947,7 @@ mod tests {
     /// The whole table, as printed off a terminal: the AL4b columns, badges
     /// and footer, within 120 columns.
     #[test]
+    #[serial_test::parallel(env)]
     fn the_table_matches_its_golden() {
         let table = render_table(&sample_list(), false);
         let expected = "\
@@ -2907,6 +2969,7 @@ amp:main                       -     -           -          no limit source  unk
     /// window, an account with no data yet, no inline provider and no stale
     /// reading. Each of those adds width; a terminal fits the table anyway.
     #[test]
+    #[serial_test::parallel(env)]
     fn a_typical_table_fits_within_120_columns() {
         let mut list = sample_list();
         // Without the API-key account (inline provider) and the plan.
@@ -2932,6 +2995,7 @@ amp:main                       -     -           -          no limit source  unk
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn the_table_prints_every_cell_whole_when_not_on_a_terminal() {
         let list = AccountLimitsList {
             now_ms: NOW,
@@ -2969,10 +3033,49 @@ amp:main                       -     -           -          no limit source  unk
         );
     }
 
+    /// Milestone AL24 (spec § Collector health, "Variant recognition", rule
+    /// 6): the single-account view prints each collector's last variant
+    /// beside its outcome, `unknown` included; a collector that never parsed
+    /// an answer shows its outcome alone.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn the_single_account_view_prints_each_collector_s_variant() {
+        let collector = |name: &str, outcome: Option<&str>, variant: Option<&str>| {
+            ah_rest_api_contract::AccountLimitCollector {
+                collector: name.into(),
+                last_outcome: outcome.map(str::to_string),
+                last_success_at_ms: None,
+                next_due_at_ms: None,
+                backoff_until_ms: None,
+                refused_requests: Vec::new(),
+                last_variant: variant.map(str::to_string),
+            }
+        };
+        let mut one = account(Vec::new());
+        one.collectors = vec![
+            collector("anthropic.oauth_usage", Some("ok"), Some("v1")),
+            collector("browser_page", Some("drift"), Some("unknown")),
+            collector("agent_screen", None, None),
+        ];
+        let list = AccountLimitsList {
+            now_ms: NOW,
+            accounts: vec![one],
+        };
+        let view = render_view(&list, false, &HeldCells::default(), true);
+        for line in [
+            "  Collector anthropic.oauth_usage ok (variant v1)\n",
+            "  Collector browser_page drift (variant unknown)\n",
+            "  Collector agent_screen not run yet\n",
+        ] {
+            assert!(view.contains(line), "{line:?} in:\n{view}");
+        }
+    }
+
     /// The single-account view: the full breakdown of the agent credential,
     /// the soft session, the hard factors, the plan and its source, and the
     /// windows (operator note 2).
     #[test]
+    #[serial_test::parallel(env)]
     fn the_single_account_view_breaks_the_credentials_down() {
         let list = sample_list();
         let one = AccountLimitsList {
@@ -3053,6 +3156,7 @@ claude:work-a
     /// (`specs/Remote-LLM-Proxy-Held-Logins.md` § Failure behaviour of held logins):
     /// `held, access ok …` while it is healthy, its failure state otherwise.
     #[test]
+    #[serial_test::parallel(env)]
     fn held_logins_show_their_custody_state_in_the_credential_column() {
         let list = AccountLimitsList {
             now_ms: NOW,
@@ -3090,6 +3194,7 @@ claude:work-a
     /// table follows it, and an event without one (an older server) makes
     /// the renderer recompute it from the facts rather than keep a stale one.
     #[test]
+    #[serial_test::parallel(env)]
     fn a_credentials_update_replaces_the_summary() {
         let mut list = AccountLimitsList {
             now_ms: NOW,
@@ -3128,6 +3233,7 @@ claude:work-a
     /// and unknown fields are ignored, multi-line data joins with LF, and an
     /// event with no data is not dispatched.
     #[test]
+    #[serial_test::parallel(env)]
     fn the_sse_parser_reassembles_events_split_across_chunks() {
         let stream = ": keep-alive\r\n\r\nevent: snapshot\r\ndata: {\"a\":\r\ndata:\"é\"}\r\nid: 7\r\n\r\nevent: empty\n\nevent: window_updated\rdata: 1\r\r";
         let bytes = stream.as_bytes();
@@ -3153,6 +3259,7 @@ claude:work-a
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn updates_replace_the_window_and_availability_of_a_known_account() {
         let mut list = AccountLimitsList {
             now_ms: NOW,
@@ -3197,6 +3304,7 @@ claude:work-a
     /// client code under test (`refresh_accounts`, `post_refresh`, the SSE
     /// subscription) is the production code.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn refresh_against_a_daemon_without_a_scheduler_ends_by_the_timeout() {
         use std::sync::Arc;
         use std::sync::atomic::{AtomicUsize, Ordering};

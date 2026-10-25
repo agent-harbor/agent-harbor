@@ -452,6 +452,32 @@ struct Cli {
 // A clap `Subcommand` parsed exactly once at startup: the size spread between
 // the flag-heavy `RawTlsMitmLaunch` variant and the smaller ones is irrelevant
 // (no hot-path moves), and boxing individual variants fights the derive.
+/// Provider overload absorption knobs shared by the forwarding proxy and the
+/// TLS MITM (`specs/Halt-Discovery.md` § "Provider overload absorption").
+/// Omitted flags keep [`llm_api_proxy::overload::OverloadPolicy::default`].
+#[derive(clap::Args, Debug, Clone, Default)]
+struct OverloadArgs {
+    /// Cumulative time (ms) one request may be held retrying a provider
+    /// overload before the overload is handed to the agent with a
+    /// `Retry-After` (default 300000).
+    #[arg(long = "overload-retry-budget-ms", value_name = "MS")]
+    overload_retry_budget_ms: Option<u64>,
+
+    /// First backoff (ms) between overload retries; it doubles on every
+    /// further retry (default 1000).
+    #[arg(long = "overload-initial-backoff-ms", value_name = "MS")]
+    overload_initial_backoff_ms: Option<u64>,
+}
+
+impl OverloadArgs {
+    fn policy(&self) -> llm_api_proxy::overload::OverloadPolicy {
+        llm_api_proxy::overload::OverloadPolicy::with_overrides(
+            self.overload_retry_budget_ms,
+            self.overload_initial_backoff_ms,
+        )
+    }
+}
+
 #[allow(clippy::large_enum_variant)]
 #[derive(Subcommand)]
 enum Commands {
@@ -515,6 +541,9 @@ enum Commands {
         /// Can also be enabled via AH_CAPTURE_ALL_LLM_REQUESTS=1 env var.
         #[arg(long = "capture-all-llm-requests")]
         capture_all_llm_requests: bool,
+
+        #[command(flatten)]
+        overload: OverloadArgs,
     },
     /// Run a narrow raw TLS MITM listener for redirected HTTPS TCP connections.
     RawTlsMitm {
@@ -551,6 +580,9 @@ enum Commands {
         /// Unix socket path for sending semantic request-capture notifications.
         #[arg(long = "notification-socket")]
         notification_socket: Option<PathBuf>,
+
+        #[command(flatten)]
+        overload: OverloadArgs,
     },
     /// Run the remote LLM proxy service (specs/Remote-LLM-Proxy.md): a TLS-first
     /// listener with a persistent name-constrained CA that authenticates every
@@ -961,6 +993,9 @@ enum Commands {
         )]
         device_ca_dir: Option<PathBuf>,
 
+        #[command(flatten)]
+        overload: OverloadArgs,
+
         /// Child command and arguments. Use `--` before the child command.
         #[arg(last = true, required = true)]
         command: Vec<String>,
@@ -1124,6 +1159,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             backends,
             no_session_affinity,
             capture_all_llm_requests,
+            overload,
         } => {
             run_proxy_server(
                 port,
@@ -1139,6 +1175,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 backends,
                 no_session_affinity,
                 capture_all_llm_requests,
+                overload.policy(),
             )
             .await?;
         }
@@ -1151,6 +1188,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             upstream_ca_cert,
             disable_http2,
             notification_socket,
+            overload,
         } => {
             run_raw_tls_mitm(RawTlsMitmRunConfig {
                 port,
@@ -1161,6 +1199,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 upstream_ca_cert,
                 enable_http2: !disable_http2,
                 notification_socket,
+                overload: overload.policy(),
             })
             .await?;
         }
@@ -1223,6 +1262,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             remote_proxy_session_hosts,
             device_ca_dir,
             command,
+            overload,
         } => {
             if let Some(remote_proxy) = remote_proxy {
                 let exit_code = run_remote_relay_launch(
@@ -1303,6 +1343,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 proxy_note,
                 device_ca_dir,
                 collection_mode,
+                overload.policy(),
                 command,
             )
             .await?;
@@ -1657,11 +1698,14 @@ async fn run_serve_remote(args: ServeRemoteArgs) -> Result<(), Box<dyn std::erro
     // (`llm_api_proxy::remote::auth_host`). Nothing a device sends to those
     // hosts is forwarded.
     let routes = args.routes;
-    let auth_routes: Vec<_> = routes
-        .iter()
-        .filter(|route| ah_credentials::held::HELD_LOGIN_AUTH_HOSTS.contains(&route.host.as_str()))
-        .cloned()
-        .collect();
+    // Every `--route` applies to the proxy's own calls for a credential too
+    // (the token endpoints of the logins it refreshes, an Amp login's WorkOS
+    // origin, Cursor's API host for its API-key exchange, decision Q45), not
+    // only to the hosts known today to receive one: a host the proxy calls
+    // itself that was left out here would get a simulated provider's test
+    // credential at the real provider. Every route names an intercepted host
+    // (`remote_routes` refuses others), and an override of a host the proxy
+    // never calls itself has no effect on it.
     let upstream_ca_pem = match &args.upstream_ca_cert {
         Some(path) => Some(
             std::fs::read(path)
@@ -1671,7 +1715,7 @@ async fn run_serve_remote(args: ServeRemoteArgs) -> Result<(), Box<dyn std::erro
     };
     let mut refresh_endpoints =
         ah_credentials::held::RefreshEndpoints::new(upstream_ca_pem.as_deref())?;
-    for route in &auth_routes {
+    for route in &routes {
         refresh_endpoints =
             refresh_endpoints.with_override(&route.host, &route.upstream_base_url)?;
     }
@@ -2401,6 +2445,7 @@ async fn run_raw_tls_mitm_launch(
     proxy_note_json: Option<String>,
     device_ca_dir: Option<PathBuf>,
     collection_mode: Option<String>,
+    overload_policy: llm_api_proxy::overload::OverloadPolicy,
     command: Vec<String>,
 ) -> Result<i32, Box<dyn std::error::Error>> {
     // ---- THE SESSION TRUST CLASS IS RESOLVED FIRST, BEFORE ANY SIDE EFFECT ----
@@ -2941,6 +2986,7 @@ async fn run_raw_tls_mitm_launch(
         Some(ledger) => proxy.fold_notes_recorded_in(ledger),
         None => proxy,
     };
+    let proxy = proxy.with_overload_policy(overload_policy);
     let mitm_addr = proxy.local_addr()?;
     let proxy_task = tokio::spawn(proxy.run());
 
@@ -3620,6 +3666,7 @@ struct RawTlsMitmRunConfig {
     upstream_ca_cert: Option<PathBuf>,
     enable_http2: bool,
     notification_socket: Option<PathBuf>,
+    overload: llm_api_proxy::overload::OverloadPolicy,
 }
 
 async fn run_raw_tls_mitm(config: RawTlsMitmRunConfig) -> Result<(), Box<dyn std::error::Error>> {
@@ -3632,6 +3679,7 @@ async fn run_raw_tls_mitm(config: RawTlsMitmRunConfig) -> Result<(), Box<dyn std
         upstream_ca_cert,
         enable_http2,
         notification_socket,
+        overload,
     } = config;
 
     let bind_host: IpAddr = host.parse::<IpAddr>().map_err(|e| {
@@ -3681,6 +3729,7 @@ async fn run_raw_tls_mitm(config: RawTlsMitmRunConfig) -> Result<(), Box<dyn std
         collection_mode: None,
     })
     .await?;
+    let proxy = proxy.with_overload_policy(overload);
     let actual_addr = proxy.local_addr()?;
     tracing::info!("Raw TLS MITM listener on {}", actual_addr);
     #[allow(clippy::disallowed_methods)]
@@ -3935,6 +3984,7 @@ async fn run_proxy_server(
     backends: Option<Vec<String>>,
     no_session_affinity: bool,
     capture_all_llm_requests: bool,
+    overload_policy: llm_api_proxy::overload::OverloadPolicy,
 ) -> Result<(), Box<dyn std::error::Error>> {
     tracing::info!("Starting LLM API Proxy server on port {}", port);
     tracing::info!("Host bind address: {}", host);
@@ -3983,6 +4033,7 @@ async fn run_proxy_server(
     config.server.host = host.clone();
     config.server.port = port;
     config.scenario.enabled = false; // Disable scenario mode
+    config.overload = overload_policy;
     config.routing.default_provider = provider.unwrap_or_else(|| "openai".to_string());
     config.scenario.minimize_logs = minimize_logs;
 
@@ -4712,6 +4763,7 @@ data: [DONE]\n\n"
             sse_data: Some(sse_data),
             serving_credential_account: None,
             provider_original: None,
+            rate_limit_absorbed: None,
         };
     }
 
@@ -4740,6 +4792,7 @@ data: [DONE]\n\n"
         sse_data: None,
         serving_credential_account: None,
         provider_original: None,
+        rate_limit_absorbed: None,
     }
 }
 
@@ -6906,6 +6959,7 @@ async fn handle_antigravity_stream_generate_content(
             ),
             serving_credential_account: None,
             provider_original: None,
+            rate_limit_absorbed: None,
         });
     }
 
@@ -7015,6 +7069,7 @@ async fn handle_gemini_generate_content_inner(
                     sse_data: Some(response_envelope.sse_payload(&gemini_payload)),
                     serving_credential_account: None,
                     provider_original: None,
+                    rate_limit_absorbed: None,
                 });
             }
             return proxy_response_to_axum_response(ProxyResponse {
@@ -7024,6 +7079,7 @@ async fn handle_gemini_generate_content_inner(
                 sse_data: None,
                 serving_credential_account: None,
                 provider_original: None,
+                rate_limit_absorbed: None,
             });
         }
     }
@@ -7061,6 +7117,7 @@ async fn handle_gemini_generate_content_inner(
                     sse_data: Some(response_envelope.sse_payload(&gemini_payload)),
                     serving_credential_account: None,
                     provider_original: None,
+                    rate_limit_absorbed: None,
                 })
             } else {
                 proxy_response_to_axum_response(ProxyResponse {
@@ -7070,6 +7127,7 @@ async fn handle_gemini_generate_content_inner(
                     sse_data: None,
                     serving_credential_account: None,
                     provider_original: None,
+                    rate_limit_absorbed: None,
                 })
             }
         }
@@ -7587,6 +7645,92 @@ async fn handle_list_models(
     }
 }
 
+/// Publish the prevented-halt evidence of one request whose provider
+/// overloads the proxy absorbed (`ProxyResponse::rate_limit_absorbed`), for
+/// the recorder to write as an AHR `ProxyRateLimitAbsorbed` event.
+fn broadcast_rate_limit_absorbed(
+    absorbed: Option<&llm_api_proxy::proxy::RateLimitAbsorbed>,
+    request_id: &str,
+    tx: &broadcast::Sender<ExpectedEventRequest>,
+) {
+    let Some(absorbed) = absorbed.filter(|absorbed| absorbed.attempts > 0) else {
+        return;
+    };
+    let event = llm_api_proxy::notification_socket::RateLimitAbsorbedData {
+        session_id: Vec::new(),
+        upstream_request_id: request_id.as_bytes().to_vec(),
+        attempts: absorbed.attempts,
+        cumulative_wait_ms: absorbed.cumulative_wait_ms,
+        received_at_ns: std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_nanos() as u64)
+            .unwrap_or(0),
+    };
+    if let Err(error) =
+        llm_api_proxy::notification_socket::send_rate_limit_absorbed_event(tx, event)
+    {
+        tracing::warn!(%error, "Could not publish the absorbed-overload notification");
+    }
+}
+
+/// A header of a lowercase-keyed (or mixed-case) header map, by name.
+fn header_value_ci<'a>(headers: &'a HashMap<String, String>, name: &str) -> Option<&'a str> {
+    headers
+        .iter()
+        .find(|(key, _)| key.eq_ignore_ascii_case(name))
+        .map(|(_, value)| value.as_str())
+}
+
+/// The Responses-over-WebSocket form of an HTTP error answer: a wrapped
+/// `error` event carrying the status, the body's `error` object and the
+/// retry delay, which Codex maps back to the HTTP error it stands for
+/// (`codex-rs/codex-api/src/endpoint/responses_websocket.rs`).
+fn wrapped_websocket_error_event(
+    status: u16,
+    body: &serde_json::Value,
+    retry_after: Option<&str>,
+) -> serde_json::Value {
+    let mut event = serde_json::json!({
+        "type": "error",
+        "status": status,
+        "error": body.get("error").cloned().unwrap_or_else(|| body.clone()),
+    });
+    if let Some(retry_after) = retry_after {
+        event["headers"] = serde_json::json!({"retry-after": retry_after});
+    }
+    event
+}
+
+/// The provider's error answer, relayed as the provider sent it: its status,
+/// its body (JSON when it parses as JSON), and its `Retry-After`.
+fn provider_error_passthrough(
+    status: u16,
+    body: &str,
+    headers: &HashMap<String, String>,
+) -> Response {
+    use axum::http::header;
+    let status =
+        axum::http::StatusCode::from_u16(status).unwrap_or(axum::http::StatusCode::BAD_GATEWAY);
+    let content_type = headers
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case("content-type"))
+        .map(|(_, value)| value.as_str())
+        .unwrap_or("application/json");
+    let mut builder = Response::builder().status(status).header(header::CONTENT_TYPE, content_type);
+    if let Some((_, retry_after)) =
+        headers.iter().find(|(name, _)| name.eq_ignore_ascii_case("retry-after"))
+    {
+        builder = builder.header(header::RETRY_AFTER, retry_after.as_str());
+    }
+    builder.body(axum::body::Body::from(body.to_string())).unwrap_or_else(|_| {
+        (
+            axum::http::StatusCode::BAD_GATEWAY,
+            "invalid provider error",
+        )
+            .into_response()
+    })
+}
+
 /// Handle OpenAI Responses API requests.
 ///
 /// The OpenAI Responses API uses SSE streaming with typed events like:
@@ -7742,9 +7886,26 @@ async fn handle_openai_responses(
                         tx,
                     );
                 }
+                broadcast_rate_limit_absorbed(
+                    response.rate_limit_absorbed.as_ref(),
+                    &request_id,
+                    tx,
+                );
             }
             proxy_response_to_axum_response(response)
         }
+        // The provider's own error answer — an overload the proxy stopped
+        // absorbing (with the `Retry-After` it added), or a failure retrying
+        // cannot fix — reaches the agent unchanged: same status, same body,
+        // same retry delay (`specs/Halt-Discovery.md` § "Provider overload
+        // absorption"). Re-wrapping it as a proxy `response.failed` would hide
+        // the code the agent classifies it by.
+        Err(llm_api_proxy::error::Error::Provider {
+            status,
+            message,
+            headers,
+            ..
+        }) if !compact_endpoint => provider_error_passthrough(status, &message, &headers),
         Err(e) if compact_endpoint => {
             tracing::error!("Proxy error on /responses/compact: {}", e);
             (
@@ -7974,6 +8135,11 @@ async fn handle_openai_responses_websocket(
                         &request_id,
                         tx,
                     );
+                    broadcast_rate_limit_absorbed(
+                        response.rate_limit_absorbed.as_ref(),
+                        &request_id,
+                        tx,
+                    );
                     if let Some(sse_data) = response.provider_sse_data() {
                         extract_and_broadcast_openai_responses_sse_events(
                             sse_data,
@@ -7987,6 +8153,25 @@ async fn handle_openai_responses_websocket(
                             tx,
                         );
                     }
+                }
+
+                // An error status (a scripted provider error, or a provider's
+                // own error answer) travels over the WebSocket as the wrapped
+                // error event the Responses WebSocket protocol uses for it,
+                // which Codex maps back to that HTTP status and body
+                // (`codex-rs/codex-api/src/endpoint/responses_websocket.rs`,
+                // `WrappedWebsocketErrorEvent`).
+                if response.status >= 400 && response.sse_data.is_none() {
+                    let event = wrapped_websocket_error_event(
+                        response.status,
+                        &response.payload,
+                        header_value_ci(&response.headers, "retry-after"),
+                    );
+                    if let Err(e) = socket.send(Message::Text(event.to_string().into())).await {
+                        tracing::warn!("Failed to send WebSocket message: {}", e);
+                        return;
+                    }
+                    continue;
                 }
 
                 // Send SSE events as WebSocket text messages.
@@ -8033,6 +8218,23 @@ async fn handle_openai_responses_websocket(
                         }
                     }
                 }
+            }
+            // The provider's own error answer reaches the agent unchanged, as
+            // on the HTTP transport (see `handle_openai_responses`).
+            Err(llm_api_proxy::error::Error::Provider {
+                status,
+                message,
+                headers,
+                ..
+            }) => {
+                let body = serde_json::from_str(&message)
+                    .unwrap_or_else(|_| serde_json::json!({"error": {"message": message}}));
+                let event = wrapped_websocket_error_event(
+                    status,
+                    &body,
+                    header_value_ci(&headers, "retry-after"),
+                );
+                let _ = socket.send(Message::Text(event.to_string().into())).await;
             }
             Err(e) => {
                 tracing::error!("Proxy error in WebSocket handler: {}", e);

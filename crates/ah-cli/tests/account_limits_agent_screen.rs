@@ -760,9 +760,9 @@ async fn e2e_agent_screen_collector_stops_at_a_login_screen() {
     );
     assert_eq!(
         collector.collect(&gemini, &ctx).await,
-        Err(CollectError::Drift {
-            surface: "google_code_assist.gemini_cli_stats"
-        })
+        Err(CollectError::unknown_variant(
+            "google_code_assist.gemini_cli_stats"
+        ))
     );
     let keys = std::fs::read(world.keylog("gemini")).expect("gemini key log");
     assert_eq!(keys, b"/model\r", "no key is pressed on an unknown screen");
@@ -809,6 +809,24 @@ async fn test_agent_screen_collector_never_starts_on_an_expiring_credential() {
     assert!(
         !world.launch_log("claude").exists(),
         "not started for a setup token"
+    );
+
+    // Milestone AL13: a header-less reference (an account read only through
+    // its Agent Harbor browser profile) is not served either, and nothing
+    // is started for it.
+    let mut header_less = world.reference(AgentSoftware::Claude, "work-a").await;
+    header_less.headers = Default::default();
+    // As `account_ref_for` builds it: no stored credential, so no expiry.
+    header_less.access_expires_at_ms = None;
+    header_less.browser_profile = Some("work-a-profile".to_string());
+    assert!(!collector.supports(&header_less));
+    assert_eq!(
+        collector.collect(&header_less, &ctx).await,
+        Err(CollectError::Unsupported)
+    );
+    assert!(
+        !world.launch_log("claude").exists(),
+        "not started for a header-less reference"
     );
 
     // Negative control: valid for an hour, and the agent tries a refresh.

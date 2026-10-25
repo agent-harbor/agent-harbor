@@ -1,0 +1,62 @@
+#+TITLE: The documented UNIX-socket database URL of the access point is refused by sqlx
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-24
+  :observed_in: agent-harbor agents @ 123df81da, BI7 review of the Breakage Ingestion API plan; measured against the url crate 2.5.8 (the version sqlx 0.8 resolves in both lock files), not against a running access point
+  :area: nix/nixos-modules/default.nix (usage example), nix/nixos-modules/tests/ah-admin-api-test.nix (access point settings.databaseUrl)
+  :END:
+
+* Observed
+
+  The usage example at the top of =nix/nixos-modules/default.nix= sets the
+  access point's database to
+
+  : databaseUrl = "postgresql://agent-harbor@/agent_harbor?host=/run/pgbouncer";
+
+  and =nix/nixos-modules/tests/ah-admin-api-test.nix= configures the access
+  point with =postgresql://agent-harbor@/agent_harbor?host=/run/postgresql=.
+  Both put the user name before an empty host, the libpq form for a UNIX
+  socket.
+
+  The access point's Postgres pool is sqlx 0.8 (=ah-core='s =PgPool=), whose
+  =PgConnectOptions= parses the URL with the =url= crate first. That parser
+  refuses a URL with credentials and an empty host (the WHATWG URL standard's
+  "host-missing" failure): =url::Url::parse("postgresql://role@/db?host=/run/postgresql")=
+  returns =Err(EmptyHost)=. So a deployment that copies the example cannot
+  connect. The admin API VM test does not notice because its access point is
+  a stub HTTP server that never reads the URL.
+
+  The form sqlx does accept puts the role in the =user= query parameter:
+  =postgresql:///agent_harbor?host=/run/postgresql&user=agent-harbor=
+  (=url= parses it with no host; sqlx 0.8's =parse_from_url= maps =host= to
+  the socket directory and =user= to the user name). The breakage ingestion
+  module (=nix/nixos-modules/ah-breakage-ingest.nix=, milestone BI7) uses
+  that form.
+
+* Expected
+
+  A documented example and a test configuration must be a value the service
+  accepts. =specs/Breakage-Ingestion-API.md= § Implementation (the BI7 entry)
+  records the sqlx constraint; the access point's own option description in
+  =nix/nixos-modules/ah-access-point.nix= gives only host-ful forms, which are
+  fine.
+
+* Evidence
+
+  : postgresql://role@/db?host=/run/postgresql -> Err(EmptyHost)
+  : postgresql:///db?host=/run/postgresql&user=role -> Ok(("", None))
+
+  (a two-line program over =url= 2.5.8, 2026-10-24.)
+
+* Suggested direction
+
+  Rewrite the two URLs in the =user=-parameter form, and have the access
+  point module refuse, at evaluation time, a =postgres= URL that has
+  credentials and an empty host, so the mistake fails at build rather than at
+  service start.
+
+* Related
+
+  - =nix/nixos-modules/ah-breakage-ingest.nix= (=socketUrl=), BI7.

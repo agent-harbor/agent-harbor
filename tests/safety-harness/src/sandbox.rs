@@ -174,14 +174,27 @@ pub fn resolve_sbx_helper() -> Result<PathBuf, String> {
 
 /// Output of a bounded run.
 #[derive(Debug)]
-pub(crate) struct RunOutput {
+pub struct RunOutput {
+    /// The exit status, or `None` when the run was killed at its bound.
     pub status: Option<std::process::ExitStatus>,
+    /// Everything the run wrote to its standard output.
     pub stdout: Vec<u8>,
+    /// Everything the run wrote to its standard error.
     pub stderr: Vec<u8>,
+    /// Whether the run was killed at its wall-clock bound.
     pub timed_out: bool,
 }
 
 impl RunOutput {
+    /// Whether the run exited successfully. A run that was killed at its
+    /// bound, or whose status could not be collected, did not.
+    #[must_use]
+    pub fn success(&self) -> bool {
+        !self.timed_out && self.status.is_some_and(|status| status.success())
+    }
+
+    /// The status and both streams, for a failure message.
+    #[must_use]
     pub fn describe(&self) -> String {
         format!(
             "status: {:?}{}\n--- stdout ---\n{}\n--- stderr ---\n{}\n",
@@ -201,15 +214,39 @@ impl RunOutput {
 /// `limit`. Output goes through files rather than pipes so a chatty child
 /// cannot block on a full pipe while we poll.
 pub(crate) fn run_bounded(
+    command: Command,
+    scratch: &Path,
+    limit: Duration,
+) -> std::io::Result<RunOutput> {
+    run_bounded_adopting(command, scratch, limit, &|_| Ok(()))
+}
+
+/// [`run_bounded`], with `adopt` called on the child's pid immediately after
+/// the spawn and before the first poll.
+///
+/// That is layer 7: a launch has to be inside the case's boundary *before*
+/// it can fork, or a descendant it starts in the meantime is outside the
+/// boundary and survives the case. An `adopt` that fails is a layer-7
+/// failure, so the child is killed and the error returned — the launch never
+/// continues uncontained.
+pub(crate) fn run_bounded_adopting(
     mut command: Command,
     scratch: &Path,
     limit: Duration,
+    adopt: &dyn Fn(u32) -> Result<(), String>,
 ) -> std::io::Result<RunOutput> {
     let stdout_path = scratch.join(format!("stdout-{}", uuid::Uuid::new_v4().simple()));
     let stderr_path = scratch.join(format!("stderr-{}", uuid::Uuid::new_v4().simple()));
     let stdout = std::fs::File::create(&stdout_path)?;
     let stderr = std::fs::File::create(&stderr_path)?;
     let mut child = command.stdin(Stdio::null()).stdout(stdout).stderr(stderr).spawn()?;
+    if let Err(reason) = adopt(child.id()) {
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = std::fs::remove_file(&stdout_path);
+        let _ = std::fs::remove_file(&stderr_path);
+        return Err(std::io::Error::other(reason));
+    }
     let deadline = Instant::now() + limit;
     let mut timed_out = false;
     let status = loop {

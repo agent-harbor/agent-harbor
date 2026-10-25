@@ -926,9 +926,66 @@ mod tests {
                 5_000
             ),
             Err(UsageBodyError::Drift {
-                surface: UsageEndpoint::ChatgptWhamUsage.surface()
+                surface: UsageEndpoint::ChatgptWhamUsage.surface(),
+                error: ah_account_limits::variants::VariantError::UnknownVariant {
+                    matched: Vec::new()
+                },
             })
         );
+    }
+
+    /// Account Limits Dashboard AL14 review: every `proxy_body` source the
+    /// coverage table (`ah_account_limits::coverage`) lists for an agent is
+    /// one this recorder attributes. The recorder knows the session's agent
+    /// but not the stored credential's shape, so a body is recorded only
+    /// when the agent's shapeless provider is the endpoint's; the table must
+    /// not claim a body source the proxy drops (it did for OpenCode's
+    /// Copilot login and OpenRouter key).
+    #[test]
+    fn coverage_proxy_body_sources_are_bodies_this_recorder_attributes() {
+        use ah_account_limits::coverage::{CoverageSource, LimitSourceDecision, decide};
+        use ah_account_limits::{CredentialAuth as Auth, CredentialKindFact};
+
+        let mut shapes = vec![None];
+        for family in CredentialFamily::ALL {
+            for auth in Auth::ALL {
+                shapes.push(Some(CredentialShape {
+                    family: *family,
+                    auth: *auth,
+                }));
+            }
+        }
+        let kinds = std::iter::once(None).chain(CredentialKindFact::ALL.iter().copied().map(Some));
+        let kinds: Vec<_> = kinds.collect();
+        let mut listed = 0;
+        for agent in AgentSoftware::all() {
+            let attributed = recorder(*agent).observed_account("work-a", None).limit_provider;
+            for shape in &shapes {
+                for kind in &kinds {
+                    let Some(coverage) = decide(*agent, *shape, *kind) else {
+                        continue;
+                    };
+                    let LimitSourceDecision::Sources(sources) = coverage.decision else {
+                        continue;
+                    };
+                    for source in sources.iter().filter(|s| s.source == CoverageSource::ProxyBody) {
+                        listed += 1;
+                        let endpoint = UsageEndpoint::ALL
+                            .iter()
+                            .find(|endpoint| endpoint.surface() == source.surface)
+                            .expect("a proxy_body source names a matched endpoint");
+                        assert_eq!(
+                            attributed,
+                            endpoint.limit_provider(),
+                            "{agent:?} {shape:?} {kind:?}: the table lists {} but the proxy \
+                             attributes this agent's bodies to {attributed}",
+                            source.surface
+                        );
+                    }
+                }
+            }
+        }
+        assert!(listed > 0, "the table lists some proxy_body source");
     }
 
     #[test]

@@ -47,7 +47,9 @@
 //! stops that collector for that account until its credential changes: the
 //! fingerprint of `accounts.toml` and the account's files under `keys/`
 //! differs from the one seen when it stopped (a vault sync materializes into
-//! those files too). After a daemon restart the stop survives as long as no
+//! those files too), or, for an account the registry gives an Agent Harbor
+//! browser profile, that profile's `metadata.json` changed (signing the
+//! profile in again rewrites it, AL13). After a daemon restart the stop survives as long as no
 //! credential file was modified after the attempt that stopped it. The
 //! scheduler never polls the provider to find out, never holds a
 //! `RefreshOrchestrator` and never reaches a login driver.
@@ -236,12 +238,25 @@ pub const COLLECTORS_DISABLED: &str = "collectors_disabled";
 #[derive(Debug, Clone)]
 pub struct RegistryAccountSource {
     registry: ah_credentials::CredentialsConfig,
+    browser_profiles_root: Option<PathBuf>,
 }
 
 impl RegistryAccountSource {
     /// The accounts of the registry `registry` names.
     pub fn new(registry: ah_credentials::CredentialsConfig) -> Self {
-        Self { registry }
+        Self {
+            registry,
+            browser_profiles_root: None,
+        }
+    }
+
+    /// Also fingerprint, for an account the registry gives a browser profile,
+    /// that profile's `metadata.json` under `root` (the Agent Harbor browser
+    /// profile root), so that signing the profile in again lifts a signed-out
+    /// stop (milestone AL13; [`browser_profile_fingerprint`]).
+    pub fn with_browser_profiles_root(mut self, root: impl Into<PathBuf>) -> Self {
+        self.browser_profiles_root = Some(root.into());
+        self
     }
 }
 
@@ -257,8 +272,25 @@ impl AccountSource for RegistryAccountSource {
         for account in &registry.accounts {
             match ah_credentials::account_limits::account_ref_for(&self.registry, account).await {
                 Ok(reference) => {
-                    let (generation, changed_at_ms) =
+                    let (mut generation, mut changed_at_ms) =
                         credential_files_fingerprint(&self.registry, &account.name);
+                    // A browser-profile account's session lives in its
+                    // profile, not in the credential files, so a re-sign-in
+                    // there must lift a signed-out stop too (AL13).
+                    if let (Some(root), Some(profile)) = (
+                        &self.browser_profiles_root,
+                        reference.browser_profile.as_deref(),
+                    ) {
+                        if let Some((profile_generation, profile_changed_at_ms)) =
+                            browser_profile_fingerprint(root, profile)
+                        {
+                            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+                            generation.hash(&mut hasher);
+                            profile_generation.hash(&mut hasher);
+                            generation = hasher.finish();
+                            changed_at_ms = changed_at_ms.max(profile_changed_at_ms);
+                        }
+                    }
                     accounts.push(ScheduledAccount {
                         account: reference,
                         credential_generation: generation,
@@ -342,6 +374,37 @@ pub fn credential_files_fingerprint(
         }
     }
     (hasher.finish(), newest)
+}
+
+/// A fingerprint of `<root>/<profile>/metadata.json`, the Agent Harbor browser
+/// profile `profile`'s metadata (its size and modification time, never its
+/// contents), and that modification time, Unix milliseconds; `None` when the
+/// name is not a single path component or the file is not a regular file (a
+/// symbolic link is not followed).
+///
+/// Only `metadata.json`: Agent Harbor rewrites it when it signs the profile in
+/// again (its sign-in drivers, such as the email-login driver, and the cookie
+/// imports record the signed-in origin there), and a collector's own headless run never writes it. The
+/// browser's own files, its cookie database among them, change on every run,
+/// so fingerprinting them would lift the very stop a run just recorded; they
+/// are neither read nor examined.
+pub fn browser_profile_fingerprint(root: &Path, profile: &str) -> Option<(u64, Option<i64>)> {
+    let mut components = Path::new(profile).components();
+    match (components.next(), components.next()) {
+        (Some(std::path::Component::Normal(_)), None) => {}
+        _ => return None,
+    }
+    let path = root.join(profile).join("metadata.json");
+    let metadata = std::fs::symlink_metadata(&path).ok().filter(std::fs::Metadata::is_file)?;
+    let modified = metadata
+        .modified()
+        .ok()
+        .and_then(|at| at.duration_since(SystemTime::UNIX_EPOCH).ok())
+        .and_then(|since| i64::try_from(since.as_millis()).ok());
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    metadata.len().hash(&mut hasher);
+    modified.hash(&mut hasher);
+    Some((hasher.finish(), modified))
 }
 
 fn collect_credential_files(directory: &Path, depth: usize, out: &mut Vec<PathBuf>) {
@@ -727,15 +790,26 @@ impl AccountLimitsScheduler {
             return report;
         }
 
-        // Accounts in batches of `ACCOUNT_CONCURRENCY`; the per-host lock
-        // serializes the calls to one host within a batch.
+        // At most `ACCOUNT_CONCURRENCY` accounts' turns at once; the per-host
+        // lock serializes the calls to one host. A turn starts as soon as any
+        // running turn ends, not when a whole batch has ended: one slow turn
+        // (a browser collection paces itself and may take two minutes,
+        // AL13) must not hold back the other accounts' cheaper collectors.
         let mut results: Vec<CallResult> = Vec::new();
-        for batch in accounts.chunks(ACCOUNT_CONCURRENCY) {
-            let turns: Vec<_> = batch
-                .iter()
-                .map(|account| self.tick_account(account, &collectors, &settings))
-                .collect();
-            results.extend(futures::future::join_all(turns).await.into_iter().flatten());
+        {
+            use futures::StreamExt as _;
+            let mut waiting = accounts.iter();
+            let mut running = futures::stream::FuturesUnordered::new();
+            loop {
+                while running.len() < ACCOUNT_CONCURRENCY {
+                    let Some(account) = waiting.next() else { break };
+                    running.push(self.tick_account(account, &collectors, &settings));
+                }
+                match running.next().await {
+                    Some(turn) => results.extend(turn),
+                    None => break,
+                }
+            }
         }
         for result in results {
             match result {
@@ -1127,6 +1201,9 @@ impl AccountLimitsScheduler {
         };
         let (outcome, windows, can_fall_back) = match result {
             Ok(collected) => {
+                if let Some(variant) = collected.variant {
+                    note_variant(&mut row, variant);
+                }
                 let windows = self.record_collected(&collected, finished_ms).await;
                 // The interval from the merged windows, observations of other
                 // devices included.
@@ -1163,7 +1240,10 @@ impl AccountLimitsScheduler {
                         row.last_outcome = Some(CollectorOutcome::Error);
                         (CollectorOutcome::Error, 0, false)
                     }
-                    CollectError::Drift { .. } => {
+                    CollectError::Drift { variant, .. } => {
+                        // The recognised variant whose parse failed, or
+                        // `unknown`; no window is recorded (rule 5).
+                        note_variant(&mut row, variant);
                         row.consecutive_failures = i64::from(failures(&row));
                         self.back_off(&mut row, started_ms, DRIFT_BACKOFF_MS);
                         row.last_outcome = Some(CollectorOutcome::Drift);
@@ -1552,7 +1632,28 @@ fn empty_state(account: &AccountRef, collector: &dyn AccountLimitCollector) -> C
         last_error_code: None,
         updated_at_ms: 0,
         refused_requests: Vec::new(),
+        last_variant: None,
     }
+}
+
+/// Record `variant` as the collector's `last_variant` (spec § Collector
+/// health, "Variant recognition", rule 6). A change of variant for an
+/// account is logged at info level with the two ids only: on a provider A/B
+/// test or canary, the accounts on each arm show which shape they get.
+fn note_variant(row: &mut CollectorStateRow, variant: &'static str) {
+    if row.last_variant.as_deref() == Some(variant) {
+        return;
+    }
+    if let Some(previous) = row.last_variant.as_deref() {
+        info!(
+            account_id = %row.account_id,
+            collector = %row.collector,
+            previous,
+            variant,
+            "account limits: the collector's answer is another variant"
+        );
+    }
+    row.last_variant = Some(variant.to_string());
 }
 
 fn duration_ms(duration: Duration) -> i64 {
@@ -1745,6 +1846,7 @@ mod tests {
                 }],
                 facts: None,
                 retry_after: None,
+                variant: None,
             })
         }
     }
@@ -1770,6 +1872,7 @@ mod tests {
                 access_expires_at_ms: None,
                 oauth_scopes: None,
                 google_cloud_project: None,
+                browser_profile: None,
             },
             credential_generation: 1,
             credential_changed_at_ms: None,

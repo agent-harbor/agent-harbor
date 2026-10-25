@@ -15,6 +15,28 @@
 //!   `google_code_assist.retrieve_user_quota` (`POST
 //!   /v1internal:loadCodeAssist` for the project and tier, then `POST
 //!   /v1internal:retrieveUserQuota`): milestone AL12b.
+//! * [`GithubCopilotUserCollector`], `github_copilot.copilot_internal_user`
+//!   (`GET https://api.github.com/copilot_internal/user` with the stored
+//!   GitHub token), and [`OpenRouterKeyCollector`], `openrouter.key` (`GET
+//!   https://openrouter.ai/api/v1/key` with the stored key): milestone AL14.
+//!
+//! **Which Copilot credentials.** An account of limit provider
+//! `github-copilot` (the Copilot CLI's stored login or token, or an OpenCode
+//! GitHub Copilot login) whose stored credential presents a bearer, which is
+//! always a credential in Agent Harbor's registry: nothing here reads `gh`'s,
+//! VS Code's or the Copilot CLI's own token stores. The GitHub token is sent
+//! as stored and never exchanged for a Copilot token (the
+//! `/copilot_internal/v2/token` exchange the Copilot clients in
+//! `third-party/opencode/internal/llm/provider/copilot.go` and
+//! `third-party/goose/crates/goose/src/providers/githubcopilot.rs` make
+//! before inference): `/copilot_internal/user` takes the GitHub token itself,
+//! and an exchange would mint a credential. The endpoint is internal; its
+//! shape is the community `copilot-api`'s reading and is **unconfirmed on the
+//! wire** until AL14's live step.
+//!
+//! **Which OpenRouter credentials.** An account of limit provider
+//! `openrouter` (OpenCode or Goose with an OpenRouter key). A static key has
+//! no refresh at all.
 //!
 //! Each reuses the body parser the proxy's passive recorder uses for the
 //! same endpoint ([`crate::bodies`], milestone AL8).
@@ -106,7 +128,10 @@ use ah_domain_types::AgentSoftware;
 use async_trait::async_trait;
 use serde_json::{Map, Value, json};
 
-use crate::bodies::{BodyWindow, UsageEndpoint, parse_chatgpt_wham_plan_type};
+use crate::bodies::{
+    BodyWindow, UsageBodyError, UsageEndpoint, parse_chatgpt_wham_plan_type, parse_copilot_plan,
+    read_load_code_assist,
+};
 use crate::collector::{
     AccountLimitCollector, AccountRef, CollectContext, CollectError, CollectedLimits, CollectorId,
     CollectorRank,
@@ -145,6 +170,67 @@ pub const CHATGPT_BASE_URL_OVERRIDE_ENV: &str = "AH_ACCOUNT_LIMITS_TEST_CHATGPT_
 /// Assist quota collector ([`GoogleCodeAssistQuotaCollector::for_daemon`]),
 /// with the same `test-support` and loopback restrictions.
 pub const CODE_ASSIST_BASE_URL_OVERRIDE_ENV: &str = "AH_ACCOUNT_LIMITS_TEST_GEMINI_BASE_URL";
+
+/// [`ANTHROPIC_BASE_URL_OVERRIDE_ENV`]'s counterpart for the GitHub Copilot
+/// collector ([`GithubCopilotUserCollector::for_daemon`]), with the same
+/// `test-support` and loopback restrictions.
+pub const GITHUB_BASE_URL_OVERRIDE_ENV: &str = "AH_ACCOUNT_LIMITS_TEST_GITHUB_BASE_URL";
+
+/// [`ANTHROPIC_BASE_URL_OVERRIDE_ENV`]'s counterpart for the OpenRouter
+/// collector ([`OpenRouterKeyCollector::for_daemon`]), with the same
+/// `test-support` and loopback restrictions.
+pub const OPENROUTER_BASE_URL_OVERRIDE_ENV: &str = "AH_ACCOUNT_LIMITS_TEST_OPENROUTER_BASE_URL";
+
+/// Every test-only base-URL override of the daemon's provider API
+/// collectors. A test that starts a daemon sets all of them to its fixture
+/// or removes all of them, so that no test daemon can reach a real provider.
+pub const BASE_URL_OVERRIDE_ENVS: &[&str] = &[
+    ANTHROPIC_BASE_URL_OVERRIDE_ENV,
+    CHATGPT_BASE_URL_OVERRIDE_ENV,
+    CODE_ASSIST_BASE_URL_OVERRIDE_ENV,
+    GITHUB_BASE_URL_OVERRIDE_ENV,
+    OPENROUTER_BASE_URL_OVERRIDE_ENV,
+];
+
+/// The `github_copilot.copilot_internal_user` collector id.
+pub const GITHUB_COPILOT_COPILOT_INTERNAL_USER: CollectorId =
+    CollectorId("github_copilot.copilot_internal_user");
+
+/// The `openrouter.key` collector id.
+pub const OPENROUTER_KEY: CollectorId = CollectorId("openrouter.key");
+
+/// The GitHub REST API origin
+/// (<https://docs.github.com/en/rest/using-the-rest-api/getting-started-with-the-rest-api>),
+/// which also serves `/copilot_internal/user`.
+pub const GITHUB_API_BASE_URL: &str = "https://api.github.com";
+
+/// The OpenRouter origin; its API is under `/api/v1`
+/// (<https://openrouter.ai/docs/api-reference/limits>).
+pub const OPENROUTER_BASE_URL: &str = "https://openrouter.ai";
+
+/// The fixed, non-secret headers of `GET /copilot_internal/user`. The GitHub
+/// REST API requires a `User-Agent` and asks that it name the application
+/// (<https://docs.github.com/en/rest/using-the-rest-api/getting-started-with-the-rest-api#user-agent>),
+/// so the collector names Agent Harbor rather than impersonating an editor.
+/// The community `copilot-api` also sends VS Code's editor headers
+/// (`editor-version`, `editor-plugin-version`, a `GitHubCopilotChat/…`
+/// agent) and `x-github-api-version: 2025-04-01`
+/// (<https://github.com/ericc-ch/copilot-api/blob/master/src/lib/api-config.ts>);
+/// whether the endpoint requires any of them is unconfirmed, and AL14's live
+/// step settles it. The bearer is the [`AccountRef`]'s: GitHub accepts a
+/// token as `Authorization: Bearer` or `token`
+/// (<https://docs.github.com/en/rest/authentication/authenticating-to-the-rest-api>).
+pub const GITHUB_COPILOT_USER_CLIENT_HEADERS: &[(&str, &str)] = &[
+    ("accept", "application/json"),
+    ("user-agent", "agent-harbor-account-limits"),
+];
+
+/// The fixed, non-secret headers of `GET /api/v1/key`. Cline sends the
+/// bearer alone (`getOpenRouterKeyInfo` in
+/// `third-party/cline/apps/vscode/webview-ui/src/components/ui/hooks/useOpenRouterKeyInfo.ts`);
+/// `accept` names the only body the parser reads. OpenRouter's optional
+/// app-attribution headers are not sent.
+pub const OPENROUTER_KEY_CLIENT_HEADERS: &[(&str, &str)] = &[("accept", "application/json")];
 
 /// The Anthropic API origin.
 pub const ANTHROPIC_API_BASE_URL: &str = "https://api.anthropic.com";
@@ -355,7 +441,9 @@ async fn send(
     surface: &'static str,
     now_ms: i64,
 ) -> Result<Answer, CollectError> {
-    let drift = || CollectError::Drift { surface };
+    // A redirect or an oversized body is no usage body at all: no known
+    // variant matches it.
+    let drift = || CollectError::unknown_variant(surface);
     let response = request.send().await.map_err(|error| CollectError::Transport {
         code: if error.is_timeout() {
             "timeout"
@@ -410,6 +498,12 @@ async fn send(
         body: body.to_vec(),
         retry_after,
     })
+}
+
+/// A body that no known variant read, as the collector's drift (the
+/// surface, the variant and the field class; never the body).
+fn body_drift(error: &UsageBodyError) -> CollectError {
+    CollectError::drift(error.surface(), error.variant_error())
 }
 
 /// `windows` as `provider_api` observations of `account` by this device.
@@ -558,15 +652,14 @@ impl AccountLimitCollector for AnthropicOauthUsageCollector {
             account,
         );
         let answer = send(request, endpoint.surface(), ctx.now_ms).await?;
-        let windows =
-            endpoint.parse(&answer.body, ctx.now_ms).map_err(|_| CollectError::Drift {
-                surface: endpoint.surface(),
-            })?;
+        let (variant, windows) =
+            endpoint.read(&answer.body, ctx.now_ms).map_err(|error| body_drift(&error))?;
         Ok(CollectedLimits {
             windows: observations(windows, account, ctx),
             // The body names no plan, and the collector invents none.
             facts: None,
             retry_after: answer.retry_after,
+            variant: Some(variant),
         })
     }
 }
@@ -663,16 +756,15 @@ impl AccountLimitCollector for ChatgptWhamUsageCollector {
             account,
         );
         let answer = send(request, endpoint.surface(), ctx.now_ms).await?;
-        let windows =
-            endpoint.parse(&answer.body, ctx.now_ms).map_err(|_| CollectError::Drift {
-                surface: endpoint.surface(),
-            })?;
+        let (variant, windows) =
+            endpoint.read(&answer.body, ctx.now_ms).map_err(|error| body_drift(&error))?;
         let plan =
             parse_chatgpt_wham_plan_type(&answer.body).and_then(|plan| plan_tier_name(&plan));
         Ok(CollectedLimits {
             windows: observations(windows, account, ctx),
             facts: plan.map(|plan| plan_facts(account, ctx, plan)),
             retry_after: answer.retry_after,
+            variant: Some(variant),
         })
     }
 }
@@ -681,73 +773,11 @@ impl AccountLimitCollector for ChatgptWhamUsageCollector {
 // google_code_assist.retrieve_user_quota
 // ---------------------------------------------------------------------------
 
-/// What a `loadCodeAssist` answer says about the account
-/// (`LoadCodeAssistResponse` in
-/// `third-party/gemini-cli/packages/core/src/code_assist/types.ts`).
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct CodeAssistSetup {
-    /// Whether the account has a current tier, i.e. is onboarded.
-    onboarded: bool,
-    /// `paidTier.id`, else `currentTier.id` (the order of `setupUser`).
-    tier: Option<String>,
-    /// `cloudaicompanionProject`, the project the service assigned.
-    project: Option<String>,
-}
-
-/// The members of `LoadCodeAssistResponse` (Gemini CLI's `types.ts`).
-const LOAD_CODE_ASSIST_MEMBERS: &[&str] = &[
-    "currentTier",
-    "allowedTiers",
-    "ineligibleTiers",
-    "cloudaicompanionProject",
-    "paidTier",
-];
-
-/// Parse a `loadCodeAssist` body. `None` (drift) when it is not a JSON
-/// object, when it has none of the response's members, or when `currentTier`, `paidTier`, a tier's `id` or
-/// `cloudaicompanionProject` has a type the response type does not allow.
-/// Missing and `null` members are absent (proto3 JSON omits defaults,
-/// <https://protobuf.dev/programming-guides/json/>, and the TypeScript type
-/// allows `null`).
-fn parse_load_code_assist(body: &[u8]) -> Option<CodeAssistSetup> {
-    let value: Value = serde_json::from_slice(body).ok()?;
-    let root = value.as_object()?;
-    // A body with none of the response's members is not this response: an
-    // account that is not onboarded is still offered its tiers
-    // (`allowedTiers`) or told why not (`ineligibleTiers`).
-    if !LOAD_CODE_ASSIST_MEMBERS.iter().any(|name| root.contains_key(*name)) {
-        return None;
-    }
-    fn member<'a>(object: &'a Map<String, Value>, name: &str) -> Option<Option<&'a Value>> {
-        match object.get(name) {
-            None | Some(Value::Null) => Some(None),
-            Some(value) => Some(Some(value)),
-        }
-    }
-    fn tier(root: &Map<String, Value>, name: &str) -> Option<Option<Option<String>>> {
-        match member(root, name)? {
-            None => Some(None),
-            Some(Value::Object(tier)) => match member(tier, "id")? {
-                None => Some(Some(None)),
-                Some(Value::String(id)) => Some(Some(Some(id.trim().to_string()))),
-                Some(_) => None,
-            },
-            Some(_) => None,
-        }
-    }
-    let current = tier(root, "currentTier")?;
-    let paid = tier(root, "paidTier")?;
-    let project = match member(root, "cloudaicompanionProject")? {
-        None => None,
-        Some(Value::String(project)) => Some(project.trim().to_string()),
-        Some(_) => return None,
-    };
-    let non_empty = |text: Option<String>| text.filter(|text| !text.is_empty());
-    Some(CodeAssistSetup {
-        onboarded: current.is_some(),
-        tier: non_empty(paid.flatten()).or_else(|| non_empty(current.flatten())),
-        project: non_empty(project),
-    })
+/// A `loadCodeAssist` body's setup, or `None` when it drifted (the unit
+/// tests' view of [`read_load_code_assist`]).
+#[cfg(test)]
+fn parse_load_code_assist(body: &[u8]) -> Option<crate::bodies::CodeAssistSetup> {
+    read_load_code_assist(body).ok().map(|(_, setup)| setup)
 }
 
 /// A project id fit to send: trimmed, non-empty, at most
@@ -890,9 +920,6 @@ impl AccountLimitCollector for GoogleCodeAssistQuotaCollector {
             return Err(CollectError::CredentialExpiredAwaitingAgentRefresh);
         }
         let endpoint = UsageEndpoint::GeminiRetrieveUserQuota;
-        let drift = || CollectError::Drift {
-            surface: endpoint.surface(),
-        };
         let configured = account.google_cloud_project.as_deref().and_then(usable_project);
 
         let setup = self
@@ -903,7 +930,7 @@ impl AccountLimitCollector for GoogleCodeAssistQuotaCollector {
                 ctx.now_ms,
             )
             .await?;
-        let parsed = parse_load_code_assist(&setup.body).ok_or_else(drift)?;
+        let (_, parsed) = read_load_code_assist(&setup.body).map_err(|error| body_drift(&error))?;
         // Not onboarded: Gemini CLI would onboard the account (a write) on
         // its next start; a collector never does.
         if !parsed.onboarded {
@@ -926,12 +953,221 @@ impl AccountLimitCollector for GoogleCodeAssistQuotaCollector {
                 ctx.now_ms,
             )
             .await?;
-        let windows = endpoint.parse(&quota.body, ctx.now_ms).map_err(|_| drift())?;
+        let (variant, windows) =
+            endpoint.read(&quota.body, ctx.now_ms).map_err(|error| body_drift(&error))?;
         let plan = parsed.tier.as_deref().and_then(plan_tier_name);
         Ok(CollectedLimits {
             windows: observations(windows, account, ctx),
             facts: plan.map(|plan| plan_facts(account, ctx, plan)),
             retry_after: later(setup.retry_after, quota.retry_after),
+            variant: Some(variant),
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// github_copilot.copilot_internal_user
+// ---------------------------------------------------------------------------
+
+/// `GET /copilot_internal/user` with the account's stored GitHub token (the
+/// call the community `copilot-api` makes for its usage view; the endpoint is
+/// internal and its shape unconfirmed on the wire, module docs), parsed by
+/// [`crate::bodies::parse_copilot_internal_user`]; `copilot_plan` is the plan
+/// tier.
+///
+/// The GitHub token is presented as it is stored. The collector never
+/// exchanges it for a short-lived Copilot token (`GET
+/// /copilot_internal/v2/token`, the exchange Copilot clients make before
+/// inference): `/copilot_internal/user` takes the GitHub token itself, and an
+/// exchange would mint a credential, which a collector never does.
+#[derive(Debug, Clone)]
+pub struct GithubCopilotUserCollector {
+    http: CollectorHttp,
+}
+
+impl GithubCopilotUserCollector {
+    /// The collector against `api.github.com`.
+    pub fn new() -> Self {
+        Self::with_base_url(GITHUB_API_BASE_URL)
+    }
+
+    /// The collector against `base_url` (a test fixture).
+    pub fn with_base_url(base_url: &str) -> Self {
+        Self {
+            http: CollectorHttp::new(base_url),
+        }
+    }
+
+    /// The collector the daemon runs: against `api.github.com`. Only a
+    /// `test-support` build honours [`GITHUB_BASE_URL_OVERRIDE_ENV`], and
+    /// only for a loopback URL ([`daemon_base_url`]).
+    pub fn for_daemon() -> Self {
+        Self::with_base_url(&daemon_base_url(
+            GITHUB_BASE_URL_OVERRIDE_ENV,
+            GITHUB_API_BASE_URL,
+        ))
+    }
+}
+
+impl Default for GithubCopilotUserCollector {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[async_trait]
+impl AccountLimitCollector for GithubCopilotUserCollector {
+    fn id(&self) -> CollectorId {
+        GITHUB_COPILOT_COPILOT_INTERNAL_USER
+    }
+
+    fn rank(&self) -> CollectorRank {
+        CollectorRank::ProviderApi
+    }
+
+    /// A Copilot account (the Copilot CLI's login or token, or an OpenCode
+    /// GitHub Copilot login: limit provider `github-copilot`) whose stored
+    /// credential presents a bearer.
+    fn supports(&self, account: &AccountRef) -> bool {
+        account.limit_provider == LimitProvider::GithubCopilot
+            && account.headers.get("authorization").is_some()
+    }
+
+    fn host(&self, _account: &AccountRef) -> String {
+        self.http.host()
+    }
+
+    // No rank-1 source reports Copilot's quotas (spec § Provider sources),
+    // so `expected_windows` stays empty and the call is never skipped.
+
+    async fn collect(
+        &self,
+        account: &AccountRef,
+        ctx: &CollectContext,
+    ) -> Result<CollectedLimits, CollectError> {
+        if !self.supports(account) {
+            return Err(CollectError::Unsupported);
+        }
+        if account.access_expired(ctx.now_ms) {
+            return Err(CollectError::CredentialExpiredAwaitingAgentRefresh);
+        }
+        let endpoint = UsageEndpoint::CopilotInternalUser;
+        let request = self.http.request(
+            reqwest::Method::GET,
+            endpoint.path(),
+            GITHUB_COPILOT_USER_CLIENT_HEADERS,
+            account,
+        );
+        let answer = send(request, endpoint.surface(), ctx.now_ms).await?;
+        let (variant, windows) =
+            endpoint.read(&answer.body, ctx.now_ms).map_err(|error| body_drift(&error))?;
+        let plan = parse_copilot_plan(&answer.body).and_then(|plan| plan_tier_name(&plan));
+        Ok(CollectedLimits {
+            windows: observations(windows, account, ctx),
+            facts: plan.map(|plan| plan_facts(account, ctx, plan)),
+            retry_after: answer.retry_after,
+            variant: Some(variant),
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// openrouter.key
+// ---------------------------------------------------------------------------
+
+/// `GET /api/v1/key` with the account's OpenRouter API key (the documented
+/// call that reports a key's limit and usage,
+/// <https://openrouter.ai/docs/api-reference/limits>; Cline makes it with the
+/// same bearer), parsed by [`crate::bodies::parse_openrouter_key`]. A static
+/// key is used as it is; there is nothing to refresh.
+#[derive(Debug, Clone)]
+pub struct OpenRouterKeyCollector {
+    http: CollectorHttp,
+}
+
+impl OpenRouterKeyCollector {
+    /// The collector against `openrouter.ai`.
+    pub fn new() -> Self {
+        Self::with_base_url(OPENROUTER_BASE_URL)
+    }
+
+    /// The collector against `base_url` (a test fixture).
+    pub fn with_base_url(base_url: &str) -> Self {
+        Self {
+            http: CollectorHttp::new(base_url),
+        }
+    }
+
+    /// The collector the daemon runs: against `openrouter.ai`. Only a
+    /// `test-support` build honours [`OPENROUTER_BASE_URL_OVERRIDE_ENV`], and
+    /// only for a loopback URL ([`daemon_base_url`]).
+    pub fn for_daemon() -> Self {
+        Self::with_base_url(&daemon_base_url(
+            OPENROUTER_BASE_URL_OVERRIDE_ENV,
+            OPENROUTER_BASE_URL,
+        ))
+    }
+}
+
+impl Default for OpenRouterKeyCollector {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[async_trait]
+impl AccountLimitCollector for OpenRouterKeyCollector {
+    fn id(&self) -> CollectorId {
+        OPENROUTER_KEY
+    }
+
+    fn rank(&self) -> CollectorRank {
+        CollectorRank::ProviderApi
+    }
+
+    /// An account whose stored credential is an OpenRouter key (limit
+    /// provider `openrouter`: OpenCode or Goose with an OpenRouter key)
+    /// presented as a bearer.
+    fn supports(&self, account: &AccountRef) -> bool {
+        account.limit_provider == LimitProvider::OpenRouter
+            && account.headers.get("authorization").is_some()
+    }
+
+    fn host(&self, _account: &AccountRef) -> String {
+        self.http.host()
+    }
+
+    // OpenRouter sends no limit headers the proxy records (spec § Provider
+    // sources), so `expected_windows` stays empty.
+
+    async fn collect(
+        &self,
+        account: &AccountRef,
+        ctx: &CollectContext,
+    ) -> Result<CollectedLimits, CollectError> {
+        if !self.supports(account) {
+            return Err(CollectError::Unsupported);
+        }
+        if account.access_expired(ctx.now_ms) {
+            return Err(CollectError::CredentialExpiredAwaitingAgentRefresh);
+        }
+        let endpoint = UsageEndpoint::OpenRouterKey;
+        let request = self.http.request(
+            reqwest::Method::GET,
+            endpoint.path(),
+            OPENROUTER_KEY_CLIENT_HEADERS,
+            account,
+        );
+        let answer = send(request, endpoint.surface(), ctx.now_ms).await?;
+        let (variant, windows) =
+            endpoint.read(&answer.body, ctx.now_ms).map_err(|error| body_drift(&error))?;
+        Ok(CollectedLimits {
+            windows: observations(windows, account, ctx),
+            // `is_free_tier` says whether credits were ever bought, not a
+            // plan; no plan is invented from it.
+            facts: None,
+            retry_after: answer.retry_after,
+            variant: Some(variant),
         })
     }
 }
@@ -939,6 +1175,7 @@ impl AccountLimitCollector for GoogleCodeAssistQuotaCollector {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::bodies::CodeAssistSetup;
 
     #[test]
     fn only_loopback_base_urls_are_honoured() {
@@ -955,7 +1192,7 @@ mod tests {
     }
 
     /// Each collector's base-URL override, with the origin it replaces.
-    fn daemon_collectors() -> [(&'static str, &'static str, String); 3] {
+    fn daemon_collectors() -> [(&'static str, &'static str, String); 5] {
         [
             (
                 ANTHROPIC_BASE_URL_OVERRIDE_ENV,
@@ -971,6 +1208,16 @@ mod tests {
                 CODE_ASSIST_BASE_URL_OVERRIDE_ENV,
                 CODE_ASSIST_BASE_URL,
                 GoogleCodeAssistQuotaCollector::for_daemon().http.base_url,
+            ),
+            (
+                GITHUB_BASE_URL_OVERRIDE_ENV,
+                GITHUB_API_BASE_URL,
+                GithubCopilotUserCollector::for_daemon().http.base_url,
+            ),
+            (
+                OPENROUTER_BASE_URL_OVERRIDE_ENV,
+                OPENROUTER_BASE_URL,
+                OpenRouterKeyCollector::for_daemon().http.base_url,
             ),
         ]
     }

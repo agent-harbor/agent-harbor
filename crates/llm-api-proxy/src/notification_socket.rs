@@ -119,6 +119,32 @@ pub enum ExpectedEventRequest {
     /// recorder's recognizer is then only responsible for readiness (when the
     /// question is on screen) and confirmation.
     QuestionAsked(QuestionEventData),
+    /// Prevented-halt evidence: the proxy absorbed a provider overload inside
+    /// one request instead of letting it end the agent's turn
+    /// (`specs/Halt-Discovery.md` § "Provider overload absorption", counted
+    /// as "Rate-limit absorbed" by `specs/Prevented-Halts-Metric.md`). The
+    /// recorder writes it to the session's AHR file as a
+    /// `ProxyRateLimitAbsorbed` session event. Appended last so the SSZ union
+    /// indices of the earlier variants are unchanged.
+    RateLimitAbsorbed(RateLimitAbsorbedData),
+}
+
+/// One request's absorbed-overload episode
+/// ([`ExpectedEventRequest::RateLimitAbsorbed`]): every retry of one request
+/// folds into one episode, the prevented-halts metric's dedup unit.
+#[derive(Clone, Debug, Default, PartialEq, Eq, SszEncode, SszDecode)]
+pub struct RateLimitAbsorbedData {
+    /// Agent Harbor session identifier (UTF-8; empty when unknown).
+    pub session_id: Vec<u8>,
+    /// Identifier of the proxied request the episode belongs to (UTF-8).
+    pub upstream_request_id: Vec<u8>,
+    /// Overload signals absorbed for this request: transparent retries plus
+    /// failures rewritten so the agent retries itself.
+    pub attempts: u32,
+    /// Cumulative time the proxy held the request open retrying, ms.
+    pub cumulative_wait_ms: u64,
+    /// When the episode ended (ns since the Unix epoch).
+    pub received_at_ns: u64,
 }
 
 /// Kind discriminator for [`QuestionEventData::kind`], mirroring the contract
@@ -935,6 +961,28 @@ pub fn send_question_event(
     }
 }
 
+/// Send an absorbed-overload (prevented-halt) notification through the
+/// broadcast channel.
+///
+/// No-subscriber is treated as success (the proxy may run before any recorder
+/// connects).
+pub fn send_rate_limit_absorbed_event(
+    tx: &broadcast::Sender<ExpectedEventRequest>,
+    event: RateLimitAbsorbedData,
+) -> Result<(), ExpectedEventSendError> {
+    let request = ExpectedEventRequest::RateLimitAbsorbed(event);
+    match tx.send(request) {
+        Ok(_) => Ok(()),
+        Err(e) => {
+            if tx.receiver_count() == 0 {
+                Ok(())
+            } else {
+                Err(Box::new(e))
+            }
+        }
+    }
+}
+
 /// Send a tool-result completion event through the broadcast channel.
 pub fn send_tool_result_event(
     tx: &broadcast::Sender<ExpectedEventRequest>,
@@ -1416,6 +1464,26 @@ mod tests {
         // Should succeed even with no subscribers
         let result = send_expected_event(&tx, test_event);
         assert!(result.is_ok());
+    }
+
+    /// SSZ round trip of `ExpectedEventRequest::RateLimitAbsorbed`, pinned to
+    /// union selector 7: the recorder-side enum in ah-core appends the same variant last,
+    /// and ah-core's mirror test pins the same selector, so an absorbed-overload
+    /// notification decodes on the recorder side as itself rather than as another variant.
+    #[test]
+    fn test_expected_event_request_rate_limit_absorbed_roundtrip() {
+        let data = RateLimitAbsorbedData {
+            session_id: b"sess-overload".to_vec(),
+            upstream_request_id: b"req-1".to_vec(),
+            attempts: 3,
+            cumulative_wait_ms: 7_000,
+            received_at_ns: 1_706_300_000_000_000_000,
+        };
+        let request = ExpectedEventRequest::RateLimitAbsorbed(data.clone());
+        let encoded = request.as_ssz_bytes();
+        assert_eq!(encoded[0], 7, "union selector of RateLimitAbsorbed");
+        let decoded = ExpectedEventRequest::from_ssz_bytes(&encoded).expect("decode");
+        assert_eq!(decoded, ExpectedEventRequest::RateLimitAbsorbed(data));
     }
 
     /// Test SSZ roundtrip for ShieldingEventData across all three kinds, and

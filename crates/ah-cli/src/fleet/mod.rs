@@ -1269,6 +1269,7 @@ mod tests {
     /// rate-limited mint and the cost of being wrong the other way is a machine
     /// that never rejoins the fleet.
     #[test]
+    #[serial_test::parallel(env)]
     fn identity_material_is_usable_reads_the_certificate_rather_than_counting_files() {
         let mut log = TestLog::new("identity_material_is_usable_reads_the_certificate");
         let tmp = tempfile::tempdir().expect("tempdir");
@@ -1343,6 +1344,7 @@ mod tests {
     /// the tenant's refusal transient restores the indefinite 60 s-cap retry
     /// loop §2.4.5 exists to stop. Every arm below is one of those mistakes.
     #[test]
+    #[serial_test::parallel(env)]
     fn policy_denial_classifies_only_the_tenants_own_refusal_as_terminal() {
         use reqwest::StatusCode;
 
@@ -1439,6 +1441,7 @@ mod tests {
     /// the configured directory sees, and preserves, the operator row staged
     /// there (§2.4.4), which it could only have read from that file.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_daemon_pool_honors_operator_state_dir() {
         let mut log = TestLog::new("test_daemon_pool_honors_operator_state_dir");
 

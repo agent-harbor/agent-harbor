@@ -14,7 +14,13 @@
 //! * `capture-pass` with GuiAssert's probe, steps and captures;
 //! * `run-script`, whose `desktop` API reaches the routed verbs;
 //! * human cadence and motion (`type --cadence`, `click --motion`,
-//!   `drag --motion`), composed from per-step serve requests.
+//!   `drag --motion`), composed from per-step serve requests;
+//! * agent-owned sessions (`ah agent start --with-desktop`): a
+//!   `--lifetime owner` GuiAssert session on the agent process's own serve
+//!   daemon, its environment handed to the agent, and its teardown when the
+//!   agent exits or is killed (through `ah agent start`'s desktop probe,
+//!   which builds the agent's desktop exactly as a launch does and runs no
+//!   agent).
 //!
 //! Every effect is read back through **GuiAssert itself** (a separate
 //! `guiassert-fixture` process on the same state directory: `session-info`,
@@ -1159,67 +1165,665 @@ fn e2e_ah_desktop_new_flag_is_refused_via_guiassert() {
     );
 }
 
-/// `ah agent start --with-desktop` needs an agent-owned (`--lifetime owner`)
-/// GuiAssert session, which is not routed yet: with the GuiAssert substrate
-/// selected it is refused before anything starts. With the substrate not
-/// selected (the native default) the same command still creates its native
-/// session (Agent Harbor's `mock` backend, as the native desktop-session
-/// tests run it), so the refusal is the GuiAssert selection's alone.
+// ---------------------------------------------------------------------------
+// JSON results (specs/CLI/desktop.md § "JSON results")
+// ---------------------------------------------------------------------------
+
+/// The `--json` result of each verb that has a native counterpart carries
+/// the fields the native verb reports, with the same names and values, so a
+/// caller that read them before GuiAssert became the Linux default keeps
+/// working: `launch` (`launched`, `args`, `pid`, `launch_method`, `app_name`,
+/// `app_id`), `type` (`length`; never the text), `key` (`key`), `click`
+/// (`x`, `y`, `button`), `scroll` (`x`, `y`, `direction`, `amount`), `drag`
+/// (`from` / `to` as `{x, y}`), `action` (`path`, `action`) and `focus`
+/// (`path`). GuiAssert's own report rides beside them (`app` / `window`,
+/// `input`, `element`), and the launched process is GuiAssert's (its pid is
+/// the one GuiAssert recorded the launch under).
 #[test]
-fn e2e_ah_agent_start_with_desktop_refused_only_under_guiassert() {
-    let test = "e2e_ah_agent_start_with_desktop_refused_only_under_guiassert";
+fn e2e_ah_desktop_json_results_carry_the_native_fields_via_guiassert() {
+    let test = "e2e_ah_desktop_json_results_carry_the_native_fields_via_guiassert";
     let Some(mut env) = Env::new(test) else {
         return;
     };
-    let args = [
-        "agent",
-        "start",
-        "--agent",
-        "acp",
-        "--non-interactive",
-        "--prompt",
-        "probe desktop session",
-        "--with-desktop",
-    ];
+    let data = |env: &mut Env, label: &str, args: &[&str]| -> Value {
+        let result = json(&env.ok(label, args));
+        assert_eq!(result["success"], true, "{label}: {result}");
+        result["data"].clone()
+    };
+
+    let launch = data(
+        &mut env,
+        "launch",
+        &[
+            "launch",
+            "--json",
+            "--timeout",
+            "2",
+            "--",
+            "/opt/invented/ledger-app",
+            "--profile=demo",
+        ],
+    );
+    assert_eq!(launch["launched"], "/opt/invented/ledger-app", "{launch}");
+    assert_eq!(
+        launch["args"],
+        serde_json::json!(["--profile=demo"]),
+        "{launch}"
+    );
+    assert_eq!(launch["launch_method"], "guiassert", "{launch}");
+    let pid = launch["pid"].as_i64().expect("a numeric pid");
+    assert_eq!(launch["app"]["pid"].as_i64(), Some(pid), "{launch}");
+    assert_eq!(launch["app_name"], launch["app"]["name"], "{launch}");
+    assert!(
+        launch["app_name"].as_str().is_some_and(|n| !n.is_empty()),
+        "{launch}"
+    );
+    assert_eq!(launch["app_id"], launch["window"]["appId"], "{launch}");
+    assert!(
+        env.state_dir().join(format!("fixture/launches/{pid}.json")).exists(),
+        "GuiAssert recorded the launch under the reported pid"
+    );
+
+    let typed = data(&mut env, "type", &["type", "--json", "Brindle"]);
+    assert_eq!(typed["length"], 7, "{typed}");
+    assert_eq!(typed["input"]["kind"], "type", "{typed}");
+    assert!(
+        !typed.to_string().contains("Brindle"),
+        "the text is not echoed: {typed}"
+    );
+
+    let key = data(&mut env, "key", &["key", "--json", "ctrl+a"]);
+    assert_eq!(key["key"], "ctrl+a", "{key}");
+    assert_eq!(key["input"]["kind"], "key", "{key}");
+
+    let click = data(
+        &mut env,
+        "click",
+        &["click", "--json", "--button", "right", "40", "60"],
+    );
+    assert_eq!(click["x"], 40.0, "{click}");
+    assert_eq!(click["y"], 60.0, "{click}");
+    assert_eq!(click["button"], "right", "{click}");
+    assert_eq!(click["input"]["at"], serde_json::json!([40, 60]), "{click}");
+
+    let scroll = data(
+        &mut env,
+        "scroll",
+        &[
+            "scroll",
+            "--json",
+            "--x",
+            "50",
+            "--y",
+            "70",
+            "--direction",
+            "down",
+            "--amount",
+            "30",
+        ],
+    );
+    assert_eq!(scroll["x"], 50.0, "{scroll}");
+    assert_eq!(scroll["y"], 70.0, "{scroll}");
+    assert_eq!(scroll["direction"], "down", "{scroll}");
+    assert_eq!(scroll["amount"], 30, "{scroll}");
+    assert_eq!(scroll["input"]["kind"], "scroll", "{scroll}");
+
+    let drag = data(
+        &mut env,
+        "drag",
+        &["drag", "--json", "--from", "10,20", "--to", "30,40"],
+    );
+    assert_eq!(
+        drag["from"],
+        serde_json::json!({"x": 10.0, "y": 20.0}),
+        "{drag}"
+    );
+    assert_eq!(
+        drag["to"],
+        serde_json::json!({"x": 30.0, "y": 40.0}),
+        "{drag}"
+    );
+    assert_eq!(drag["input"]["kind"], "drag", "{drag}");
+
+    let focus = data(&mut env, "focus", &["focus", "--json", NAME_FIELD]);
+    assert_eq!(focus["path"], NAME_FIELD, "{focus}");
+    assert_eq!(focus["element"]["path"], NAME_FIELD, "{focus}");
+    let action = data(
+        &mut env,
+        "action",
+        &["action", "--json", NAME_FIELD, "focus"],
+    );
+    assert_eq!(action["path"], NAME_FIELD, "{action}");
+    assert_eq!(action["action"], "focus", "{action}");
+    assert_eq!(action["element"]["path"], NAME_FIELD, "{action}");
+}
+
+// ---------------------------------------------------------------------------
+// Agent-owned sessions (`ah agent start --with-desktop`)
+// ---------------------------------------------------------------------------
+
+/// The `ah agent start --with-desktop` arguments the probe runs with. The
+/// probe (`AH_AGENT_START_WITH_DESKTOP_PROBE`) builds the agent's desktop
+/// lifecycle exactly as `ah agent start` does, prints the session id on its
+/// first line and the environment the agent would receive on its second
+/// (`{"set": {...}, "unset": [...]}`), holds the lifecycle for
+/// `AH_AGENT_START_WITH_DESKTOP_PROBE_HOLD_MS`, then drops it as the agent's
+/// exit does; no agent is run.
+const AGENT_START: [&str; 8] = [
+    "agent",
+    "start",
+    "--agent",
+    "acp",
+    "--non-interactive",
+    "--prompt",
+    "probe desktop session",
+    "--with-desktop",
+];
+
+/// A running probe: the child and the two lines it printed.
+struct Probe {
+    child: std::process::Child,
+    session: String,
+    env: Value,
+}
+
+fn spawn_probe(env: &Env, hold_ms: u64) -> Probe {
+    use std::io::BufRead;
+    let err_path = env.root().join(format!("probe-{}.err", uuid_like()));
+    let mut cmd = env.ah_top();
+    cmd.args(AGENT_START)
+        .env("AH_AGENT_START_WITH_DESKTOP_PROBE", "1")
+        .env(
+            "AH_AGENT_START_WITH_DESKTOP_PROBE_HOLD_MS",
+            hold_ms.to_string(),
+        )
+        .stdout(std::process::Stdio::piped())
+        .stderr(fs::File::create(&err_path).expect("probe stderr file"));
+    let mut child = cmd.spawn().expect("spawn the agent-start probe");
+    let mut lines = std::io::BufReader::new(child.stdout.take().expect("piped stdout")).lines();
+    let mut line = |what: &str| match lines.next() {
+        Some(Ok(line)) => line,
+        _ => panic!(
+            "the probe printed no {what}: {}",
+            fs::read_to_string(&err_path).unwrap_or_default()
+        ),
+    };
+    let session = line("session id line");
+    let env_line = line("environment line");
+    Probe {
+        child,
+        session: session.trim().to_string(),
+        env: json(&env_line),
+    }
+}
+
+/// The direct children of `pid` (`/proc/<pid>/task/*/children`).
+fn children_of(pid: u32) -> Vec<u32> {
+    let mut out = Vec::new();
+    for task in fs::read_dir(format!("/proc/{pid}/task")).into_iter().flatten().flatten() {
+        let children = fs::read_to_string(task.path().join("children")).unwrap_or_default();
+        out.extend(children.split_whitespace().filter_map(|c| c.parse::<u32>().ok()));
+    }
+    out
+}
+
+/// Whether any live process runs `guiassert-fixture … serve` on `state_dir`
+/// (the agent-owned session's daemon), so the tests can show none is left.
+fn serve_daemon_running(state_dir: &Path) -> bool {
+    let state = state_dir.display().to_string();
+    fs::read_dir("/proc").into_iter().flatten().flatten().any(|entry| {
+        let Some(pid) = entry.file_name().to_str().and_then(|p| p.parse::<u64>().ok()) else {
+            return false;
+        };
+        let cmdline = fs::read(entry.path().join("cmdline")).unwrap_or_default();
+        let args: Vec<String> = cmdline
+            .split(|b| *b == 0)
+            .map(|a| String::from_utf8_lossy(a).into_owned())
+            .collect();
+        args.iter().any(|a| a == "serve") && args.iter().any(|a| a == &state) && pid_alive(pid)
+    })
+}
+
+/// `ah agent start --with-desktop` on the GuiAssert substrate owns an
+/// agent-owned GuiAssert session (`--lifetime owner`, spec § "Sessions"):
+/// while the agent runs, GuiAssert reports the session running with the
+/// owner lifetime and the Agent Harbor id, the registry resolves it, the
+/// agent's environment carries `Session.env` (minus `Session.envUnset`) and
+/// Agent Harbor's targeting variables, and an `ah desktop` verb run with
+/// exactly that environment lands in the session. When the agent exits, the
+/// session, its registry entry, owner record and metadata, and the serve
+/// daemon are gone.
+#[test]
+fn e2e_ah_agent_start_with_desktop_owns_a_guiassert_session() {
+    let test = "e2e_ah_agent_start_with_desktop_owns_a_guiassert_session";
+    let Some(mut env) = Env::new(test) else {
+        return;
+    };
+    // Negative control: only `host` before the agent starts.
+    assert_eq!(guiassert_session_ids(&mut env), vec!["host".to_string()]);
+
+    let mut probe = spawn_probe(&env, 10_000);
+    let id = probe.session.clone();
+    assert!(id.starts_with("d-"), "{id}");
+
+    // GuiAssert's own reading: running, owner lifetime, named by the id.
+    let (code, info) = env.guiassert(
+        "session-info of the agent's desktop",
+        &["session-info", &id],
+    );
+    assert_eq!(code, Some(0), "{info}");
+    let session = &info["data"]["session"];
+    assert_eq!(session["state"], "running", "{info}");
+    assert_eq!(session["lifetime"], "owner", "{info}");
+    assert_eq!(session["kind"], "headless", "{info}");
+
+    // The registry resolves it like any GuiAssert-backed session.
+    let record = json(&env.ok("session info", &["session", "info", &id, "--json"]));
+    assert_eq!(record["guiassertSession"], id.as_str(), "{record}");
+    assert_eq!(record["state"], "ready", "{record}");
+    assert_eq!(
+        record["idle_timeout_seconds"], 0,
+        "never idle-reaped: {record}"
+    );
+    assert_eq!(
+        record["pid"].as_u64(),
+        Some(u64::from(probe.child.id())),
+        "{record}"
+    );
+    let private = env.root().join("metadata/guiassert-ah");
+    let owner_record = private.join(format!("owner-{id}.json"));
+    assert!(
+        owner_record.exists(),
+        "the owner record names the agent process"
+    );
+    let metadata = env.root().join(format!("metadata/{id}.json"));
+    assert!(metadata.exists(), "the session metadata is written");
+
+    // The agent's environment: every Session.env variable, Agent Harbor's
+    // targeting variables, and Session.envUnset (none of it also set).
+    let set = probe.env["set"].as_object().expect("set").clone();
+    let unset: Vec<String> = probe.env["unset"]
+        .as_array()
+        .expect("unset")
+        .iter()
+        .filter_map(|v| v.as_str().map(str::to_string))
+        .collect();
+    let session_env = session["env"].as_object().expect("Session.env");
+    assert!(!session_env.is_empty(), "{info}");
+    for (key, value) in session_env {
+        assert_eq!(
+            set.get(key),
+            Some(value),
+            "Session.env {key} reaches the agent"
+        );
+    }
+    assert_eq!(set["AH_DESKTOP_SESSION"], id.as_str());
+    assert_eq!(set["AH_DESKTOP_SUBSTRATE"], "guiassert");
+    assert_eq!(
+        set["AH_GUIASSERT_STATE_DIR"],
+        env.state_dir().display().to_string().as_str()
+    );
+    assert_eq!(
+        set["AH_AUTOMATION_SESSIONS_DIR"],
+        env.root().join("runtime").display().to_string().as_str()
+    );
+    let expected_unset: Vec<String> = session["envUnset"]
+        .as_array()
+        .expect("Session.envUnset")
+        .iter()
+        .filter_map(|v| v.as_str())
+        .filter(|name| !set.contains_key(*name))
+        .map(str::to_string)
+        .collect();
+    assert_eq!(unset, expected_unset);
+    assert!(unset.iter().all(|name| !set.contains_key(name)));
+
+    // An `ah desktop` verb with the agent's environment and no --session
+    // targets the agent's desktop, not `host` (negative control).
+    let host_before = name_field_value(&mut env, "host");
+    let mut cmd = Command::new(&env.ah);
+    cmd.env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("HOME", env.root().join("ah-home"))
+        .env("GUIASSERT_BACKEND", "fixture")
+        .envs(set.iter().map(|(k, v)| (k.clone(), v.as_str().unwrap_or_default().to_string())))
+        .current_dir(env.root())
+        .args(["desktop", "type", "Quillon"]);
+    let typed = env.run("type with the agent's environment", cmd);
+    assert!(typed.status.success(), "{}", text(&typed.stderr));
+    assert_eq!(name_field_value(&mut env, &id), "Quillon");
+    assert_eq!(name_field_value(&mut env, "host"), host_before);
+
+    // The agent exits: everything it owned is gone.
+    let status = probe.child.wait().expect("wait for the probe");
+    assert!(status.success(), "the probe exits cleanly: {status}");
+    let (code, gone) = env.guiassert("session-info after the agent", &["session-info", &id]);
+    assert_eq!(code, Some(3), "the agent's desktop is stopped: {gone}");
+    let list = json(&env.ok(
+        "session list after the agent",
+        &["session", "list", "--json"],
+    ));
+    assert_eq!(list["sessions"].as_array().map(Vec::len), Some(0), "{list}");
+    assert!(!owner_record.exists(), "the owner record is forgotten");
+    assert!(!metadata.exists(), "the metadata is removed");
+    assert!(
+        !serve_daemon_running(&env.state_dir()),
+        "no serve daemon is left"
+    );
+    assert_eq!(guiassert_session_ids(&mut env), vec!["host".to_string()]);
+}
+
+/// An agent process killed with SIGKILL runs none of its teardown. Its
+/// GuiAssert session still ends: the serve daemon's standard input closes
+/// with the agent, and GuiAssert stops the connection's owner sessions
+/// (GuiAssert spec §8.7), with no Agent Harbor command run. And when the
+/// daemon dies with the agent before it can (both killed), the owner record
+/// makes the session an orphan that the next `session list` stops.
+#[test]
+fn e2e_ah_agent_start_with_desktop_sigkill_stops_its_guiassert_session() {
+    let test = "e2e_ah_agent_start_with_desktop_sigkill_stops_its_guiassert_session";
+    let Some(mut env) = Env::new(test) else {
+        return;
+    };
+    let kill = |pid: u32| {
+        let killed = Command::new("kill").args(["-KILL", &pid.to_string()]).status().expect("kill");
+        assert!(killed.success(), "kill -KILL {pid}");
+    };
+
+    // 1. The agent alone is killed: the daemon stops the session.
+    let mut probe = spawn_probe(&env, 120_000);
+    let id = probe.session.clone();
+    let (code, info) = env.guiassert("before the kill", &["session-info", &id]);
+    assert_eq!(code, Some(0), "{info}");
+    assert_eq!(info["data"]["session"]["state"], "running", "{info}");
+    kill(probe.child.id());
+    let _ = probe.child.wait();
+    wait_for(
+        "GuiAssert to stop the killed agent's owner session",
+        Duration::from_secs(15),
+        || env.guiassert("after the kill", &["session-info", &id]).0 == Some(3),
+    );
+    wait_for("the serve daemon to exit", Duration::from_secs(10), || {
+        !serve_daemon_running(&env.state_dir())
+    });
+
+    // 2. The agent and its daemon are both killed: nothing stopped the
+    //    session (negative control), until the orphan sweep does.
+    let mut probe = spawn_probe(&env, 120_000);
+    let id = probe.session.clone();
+    let daemons = children_of(probe.child.id());
+    assert!(!daemons.is_empty(), "the serve daemon is the agent's child");
+    for daemon in &daemons {
+        kill(*daemon);
+    }
+    kill(probe.child.id());
+    let _ = probe.child.wait();
+    wait_for("the daemon to die", Duration::from_secs(10), || {
+        daemons.iter().all(|d| !pid_alive(u64::from(*d)))
+    });
+    let (code, info) = env.guiassert("orphan before the sweep", &["session-info", &id]);
+    assert_eq!(code, Some(0), "{info}");
+    assert_eq!(info["data"]["session"]["state"], "running", "{info}");
+    let owner_record = env.root().join(format!("metadata/guiassert-ah/owner-{id}.json"));
+    assert!(owner_record.exists());
+    let list = json(&env.ok("session list (sweep)", &["session", "list", "--json"]));
+    assert_eq!(list["sessions"].as_array().map(Vec::len), Some(0), "{list}");
+    let (code, gone) = env.guiassert("orphan after the sweep", &["session-info", &id]);
+    assert_eq!(code, Some(3), "the sweep stopped the orphan: {gone}");
+    assert!(!owner_record.exists());
+    assert_eq!(guiassert_session_ids(&mut env), vec!["host".to_string()]);
+}
+
+/// The agent-owned session on each substrate: with the native substrate
+/// selected (the native `mock` backend, as the native desktop-session tests
+/// run it) `--with-desktop` creates its native session and starts no
+/// GuiAssert session; a `mock` backend under GuiAssert is refused with the
+/// same clear error as `session new`, and starts nothing.
+#[test]
+fn e2e_ah_agent_start_with_desktop_native_opt_out() {
+    let test = "e2e_ah_agent_start_with_desktop_native_opt_out";
+    let Some(mut env) = Env::new(test) else {
+        return;
+    };
     let probe = |env: &Env| {
         let mut cmd = env.ah_top();
-        cmd.args(args)
+        cmd.args(AGENT_START)
             .env("AH_AGENT_START_WITH_DESKTOP_PROBE", "1")
-            .env("AH_AGENT_START_WITH_DESKTOP_PROBE_HOLD_MS", "0");
+            .env("AH_AGENT_START_WITH_DESKTOP_PROBE_HOLD_MS", "0")
+            .env("AH_DESKTOP_SESSION_BACKEND", "mock");
         cmd
     };
 
-    let refused = env.run("agent start --with-desktop under guiassert", probe(&env));
+    let refused = env.run("agent start --with-desktop, guiassert + mock", probe(&env));
     assert!(!refused.status.success());
     let stderr = text(&refused.stderr);
     assert!(
-        stderr.contains("not routed through the GuiAssert desktop substrate"),
+        stderr.contains("AH_DESKTOP_SESSION_BACKEND=mock"),
         "{stderr}"
     );
+    assert_eq!(guiassert_session_ids(&mut env), vec!["host".to_string()]);
+
+    let mut native = probe(&env);
+    native.env("AH_DESKTOP_SUBSTRATE", "native");
+    let created = env.run("agent start --with-desktop, native", native);
+    assert!(created.status.success(), "{}", text(&created.stderr));
+    let stdout = text(&created.stdout);
+    let first = stdout.lines().next().unwrap_or_default();
+    assert!(first.starts_with("d-"), "the native session id: {stdout}");
     assert_eq!(
         guiassert_session_ids(&mut env),
         vec!["host".to_string()],
-        "no GuiAssert session was started"
+        "the native session is not GuiAssert's"
     );
-    let list = json(&env.ok("session list", &["session", "list", "--json"]));
+}
+
+/// A real `ah agent start --with-desktop` launch (the spawn+wait path, no
+/// probe): the agent process itself receives `Session.env` and Agent
+/// Harbor's targeting variables, and **none** of `Session.envUnset`, even
+/// though the launching process has them set (here to invented host values),
+/// and its desktop MCP server configuration is loaded and handed to it
+/// (`--mcp-config`). When the agent exits its GuiAssert session is stopped.
+///
+/// The agent is a `#!/bin/sh` stand-in behind the production
+/// `AH_CLAUDE_BINARY` override (mock justification: the property is the
+/// environment the launch hands its child, observable only from inside that
+/// child; no LLM, credential or network is involved, and the API key is an
+/// invented placeholder the script never uses). It records its environment
+/// and arguments, then waits for the test to release it, so the test can read
+/// the session's `env` / `envUnset` from GuiAssert while the agent runs.
+/// The launch uses `--working-copy in-place --fs-snapshots disable
+/// --no-monitoring`, so no snapshot, branch or database is touched.
+#[test]
+fn e2e_ah_agent_start_with_desktop_real_agent_never_inherits_env_unset() {
+    let test = "e2e_ah_agent_start_with_desktop_real_agent_never_inherits_env_unset";
+    let Some(mut env) = Env::new(test) else {
+        return;
+    };
+    let root = env.root().to_path_buf();
+    let bin = root.join("bin");
+    let work = root.join("work");
+    fs::create_dir_all(&bin).expect("bin dir");
+    fs::create_dir_all(&work).expect("work dir");
+    let agent_env = root.join("agent.env");
+    let agent_args = root.join("agent.args");
+    let release = root.join("release");
+    let agent = bin.join("claude");
+    fs::write(
+        &agent,
+        format!(
+            "#!/bin/sh\n\
+             case \"$1\" in --version) echo '1.2.3 (Claude Code)'; exit 0 ;; esac\n\
+             printf '%s\\n' \"$*\" > '{args}.tmp' && mv '{args}.tmp' '{args}'\n\
+             env > '{env}.tmp' && mv '{env}.tmp' '{env}'\n\
+             i=0\n\
+             while [ ! -e '{release}' ] && [ $i -lt 600 ]; do sleep 0.1; i=$((i+1)); done\n\
+             exit 0\n",
+            args = agent_args.display(),
+            env = agent_env.display(),
+            release = release.display(),
+        ),
+    )
+    .expect("write the stand-in agent");
+    fs::set_permissions(&agent, fs::Permissions::from_mode(0o755)).expect("chmod agent");
+
+    // Every variable a GuiAssert session may name in envUnset, set in the
+    // launching process to invented host values.
+    const HOST_VALUES: [(&str, &str); 6] = [
+        ("WAYLAND_DISPLAY", "wayland-host-77"),
+        ("DISPLAY", ":77"),
+        ("SWAYSOCK", "/run/invented/sway-77.sock"),
+        ("AT_SPI_BUS_ADDRESS", "unix:path=/run/invented/at-spi-77"),
+        ("NO_AT_BRIDGE", "1"),
+        ("XDG_SESSION_TYPE", "x11"),
+    ];
+    let mut cmd = env.ah_top();
+    cmd.args([
+        "agent",
+        "start",
+        "--agent",
+        "claude",
+        "--non-interactive",
+        "--no-viewer",
+        "--no-monitoring",
+        "--working-copy",
+        "in-place",
+        "--fs-snapshots",
+        "disable",
+        "--with-desktop",
+        "--prompt",
+        "probe the desktop environment",
+        "--cwd",
+    ])
+    .arg(&work)
+    .current_dir(&work)
+    .env("HOME", root.join("home"))
+    .env("AH_CLAUDE_BINARY", &agent)
+    .env("ANTHROPIC_API_KEY", "sk-ant-not-a-real-key")
+    .env_remove("ANTHROPIC_AUTH_TOKEN")
+    .env_remove("CLAUDE_CODE_OAUTH_TOKEN")
+    .env_remove("AH_SESSION_ID")
+    .env_remove("AH_TASK_MANAGER_SOCKET")
+    .envs(HOST_VALUES)
+    .stdin(std::process::Stdio::null())
+    .stdout(fs::File::create(root.join("launch.out")).expect("stdout file"))
+    .stderr(fs::File::create(root.join("launch.err")).expect("stderr file"));
+    let mut launch = cmd.spawn().expect("spawn ah agent start");
+    let launch_log = || {
+        format!(
+            "stdout: {}\nstderr: {}",
+            fs::read_to_string(root.join("launch.out")).unwrap_or_default(),
+            fs::read_to_string(root.join("launch.err")).unwrap_or_default()
+        )
+    };
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !agent_env.exists() {
+        if let Ok(Some(status)) = launch.try_wait() {
+            panic!(
+                "the launch ended ({status}) before the agent ran\n{}",
+                launch_log()
+            );
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the agent never ran\n{}",
+            launch_log()
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let seen: std::collections::BTreeMap<String, String> = fs::read_to_string(&agent_env)
+        .expect("agent env")
+        .lines()
+        .filter_map(|l| l.split_once('=').map(|(k, v)| (k.to_string(), v.to_string())))
+        .collect();
+    let id = seen.get("AH_DESKTOP_SESSION").cloned().unwrap_or_else(|| {
+        panic!("the agent got no AH_DESKTOP_SESSION\n{}", launch_log());
+    });
     assert_eq!(
-        list["sessions"].as_array().map(Vec::len),
-        Some(0),
-        "no Agent Harbor session was registered: {list}"
+        seen.get("AH_DESKTOP_SUBSTRATE").map(String::as_str),
+        Some("guiassert")
     );
 
-    // The native default: the substrate is not selected, so the probe
-    // creates its (mock) native session and prints its id.
-    let mut native = probe(&env);
-    native
-        .env_remove("AH_DESKTOP_SUBSTRATE")
-        .env("AH_DESKTOP_SESSION_BACKEND", "mock");
-    let created = env.run("agent start --with-desktop, native default", native);
-    assert!(created.status.success(), "{}", text(&created.stderr));
-    let session = text(&created.stdout);
-    assert!(
-        session.trim().starts_with("d-"),
-        "the native session id: {session}"
+    // GuiAssert's own reading of the agent's session, while the agent runs.
+    let (code, info) = env.guiassert(
+        "session-info of the agent's desktop",
+        &["session-info", &id],
     );
-    assert_eq!(guiassert_session_ids(&mut env), vec!["host".to_string()]);
+    assert_eq!(code, Some(0), "{info}");
+    let session = &info["data"]["session"];
+    assert_eq!(session["lifetime"], "owner", "{info}");
+    let session_env = session["env"].as_object().expect("Session.env");
+    for (key, value) in session_env {
+        assert_eq!(
+            seen.get(key).map(String::as_str),
+            value.as_str(),
+            "Session.env {key} reaches the agent"
+        );
+    }
+    let unset: Vec<String> = session["envUnset"]
+        .as_array()
+        .expect("Session.envUnset")
+        .iter()
+        .filter_map(|v| v.as_str())
+        .filter(|name| !session_env.contains_key(*name))
+        .map(str::to_string)
+        .collect();
+    // Not vacuous: the launching process had at least one of them set.
+    let covered: Vec<&String> =
+        unset.iter().filter(|name| HOST_VALUES.iter().any(|(k, _)| k == name)).collect();
+    assert!(
+        !covered.is_empty(),
+        "envUnset {unset:?} names none of the host variables this test sets"
+    );
+    for name in &unset {
+        assert!(
+            !seen.contains_key(name),
+            "Session.envUnset {name} reached the agent as {:?}",
+            seen.get(name)
+        );
+    }
+    // The host values that are neither set by the session nor unset still
+    // reach the agent (positive control: the launch does pass the parent's
+    // environment through).
+    for (key, value) in HOST_VALUES {
+        if !unset.iter().any(|n| n == key) && !session_env.contains_key(key) {
+            assert_eq!(seen.get(key).map(String::as_str), Some(value), "{key}");
+        }
+    }
+    // The desktop MCP server configuration is loaded and handed over.
+    let args = fs::read_to_string(&agent_args).expect("agent args");
+    assert!(
+        args.contains("--mcp-config"),
+        "the agent got no MCP config: {args}"
+    );
+
+    fs::write(&release, b"").expect("release the agent");
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let status = loop {
+        if let Some(status) = launch.try_wait().expect("wait") {
+            break status;
+        }
+        if Instant::now() > deadline {
+            let _ = launch.kill();
+            panic!("the launch did not end after the agent\n{}", launch_log());
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    assert!(
+        status.success(),
+        "the launch succeeds: {status}\n{}",
+        launch_log()
+    );
+    let (code, gone) = env.guiassert("session-info after the agent", &["session-info", &id]);
+    assert_eq!(code, Some(3), "the agent's desktop is stopped: {gone}");
+}
+
+/// A name unique within this process, for per-probe log files.
+fn uuid_like() -> String {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    format!(
+        "{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    )
 }

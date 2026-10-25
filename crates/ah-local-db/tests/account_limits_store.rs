@@ -497,6 +497,7 @@ async fn exercise_round_trip(log: &mut TestLog, db: &Database) {
         last_error_code: Some("http_429".into()),
         updated_at_ms: NOW,
         refused_requests: Vec::new(),
+        last_variant: None,
     };
     store.upsert_collector_state(&org, &state).await.expect("collector state");
     assert_eq!(
@@ -552,6 +553,43 @@ async fn exercise_round_trip(log: &mut TestLog, db: &Database) {
             .expect("a row")
             .refused_requests,
         Vec::new()
+    );
+
+    // Milestone AL24: the last variant round-trips, `unknown` included; a
+    // value outside the registry's variant grammar is refused, so the column
+    // holds identifiers only.
+    let mut variant = recovered.clone();
+    for id in ["v1", "unknown", "claude_dom_meters_v1"] {
+        variant.last_variant = Some(id.into());
+        store.upsert_collector_state(&org, &variant).await.expect("variant state");
+        assert_eq!(
+            store
+                .collector_state(&org, account, "anthropic.oauth_usage")
+                .await
+                .expect("read state")
+                .expect("a row")
+                .last_variant
+                .as_deref(),
+            Some(id)
+        );
+    }
+    for refused_id in ["V1", "five_hour: 42%", "", "abcdefghijklmnopqrstuvwxy"] {
+        variant.last_variant = Some(refused_id.into());
+        assert!(
+            store.upsert_collector_state(&org, &variant).await.is_err(),
+            "{refused_id:?} is not a variant id"
+        );
+    }
+    assert_eq!(
+        store
+            .collector_state(&org, account, "anthropic.oauth_usage")
+            .await
+            .expect("read state")
+            .expect("a row")
+            .last_variant
+            .as_deref(),
+        Some("claude_dom_meters_v1"),
+        "a refused write changes nothing"
     );
 }
 
@@ -1263,6 +1301,11 @@ async fn test_credential_facts_never_store_secret_bytes() {
     browser.credential_kind = Some(CredentialKind::BrowserSession);
     let mut sealed = account("marker-sealed", AgentSoftware::Claude);
     sealed.encrypted = true;
+    // AL14: OpenCode's GitHub Copilot login (a `gho_` GitHub token) and an
+    // OpenCode OpenRouter key (`sk-or-`), the credentials the Copilot and
+    // OpenRouter collectors present.
+    let copilot = account("marker-copilot", AgentSoftware::Opencode);
+    let openrouter = account("marker-openrouter", AgentSoftware::Opencode);
 
     let codex_access = al6_jwt(json!({
         "exp": codex_expiry.timestamp(),
@@ -1323,6 +1366,19 @@ async fn test_credential_facts_never_store_secret_bytes() {
                 "expiresAt": claude_expiry.timestamp_millis()
             }}),
         ),
+        (
+            &copilot,
+            json!({"github-copilot": {
+                "type": "oauth",
+                "refresh": "gho_AL6MARKER-copilot-token",
+                "access": "gho_AL6MARKER-copilot-token",
+                "expires": 0
+            }}),
+        ),
+        (
+            &openrouter,
+            json!({"openrouter": {"type": "api", "key": "sk-or-v1-AL6MARKER-openrouter-key"}}),
+        ),
     ];
     let mut registry = ah_credentials::types::AccountRegistry::new();
     for (account, _) in &payloads {
@@ -1376,6 +1432,8 @@ async fn test_credential_facts_never_store_secret_bytes() {
     for expected in [
         "claude:marker-claude".to_string(),
         "codex:marker-codex".to_string(),
+        "opencode:marker-copilot".to_string(),
+        "opencode:marker-openrouter".to_string(),
         "credential_metadata".to_string(),
         claude_expiry.timestamp_millis().to_string(),
         (codex_expiry.timestamp() * 1000).to_string(),
@@ -1391,6 +1449,8 @@ async fn test_credential_facts_never_store_secret_bytes() {
         AL6_TOTP_SEED,
         "ya29.",
         "sk-ant-",
+        "gho_",
+        "sk-or-",
         "eyJ",
     ] {
         assert!(
@@ -1543,4 +1603,104 @@ async fn test_store_batch_is_one_transaction_on_both_backends() {
     exercise_batch_atomicity(&mut log, &sqlite).await;
     let postgres = open_postgres().await;
     exercise_batch_atomicity(&mut log, &postgres).await;
+}
+
+/// Milestone AL13: the browser collector's shared throttle accessor works on
+/// a daemon database where the chat-history store was never opened. The
+/// read finds no table and no window; an extension creates the table (the
+/// same key-free schema the store creates) and the row; a later
+/// `EncryptedChatHistoryStore` open succeeds over it, and the backfill's own
+/// read (`get_backfill_sweep_state`) returns the extended window with the
+/// sweep columns untouched. A shorter extension never shortens a window, and
+/// a later one moves it.
+#[tokio::test]
+async fn test_browser_profile_throttle_works_before_chat_history_is_opened() {
+    use ah_local_db::chat_history::{BrowserProfileThrottle, EncryptedChatHistoryStore};
+    use chrono::{TimeZone as _, Utc};
+
+    let mut log = TestLog::new("account-limits-profile-throttle");
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db = open_sqlite(&dir.path().join("daemon.sqlite")).await;
+    let table_count = || async {
+        sqlx::query(
+            "SELECT COUNT(*) AS n FROM sqlite_master \
+             WHERE type = 'table' AND name = 'chat_backfill_cursors'",
+        )
+        .fetch_one(db.pool())
+        .await
+        .expect("sqlite_master")
+        .try_get::<i64, _>("n")
+        .expect("count")
+    };
+    assert_eq!(
+        table_count().await,
+        0,
+        "a fresh daemon database has no cursor table"
+    );
+
+    let throttle = BrowserProfileThrottle::new(db.pool());
+    assert_eq!(
+        throttle.throttled_until("cursor", "work-a-profile").await.expect("read"),
+        None,
+        "no table: no throttle"
+    );
+    assert_eq!(table_count().await, 0, "a read creates nothing");
+
+    let until = Utc.with_ymd_and_hms(2026, 10, 24, 9, 30, 0).single().expect("time");
+    let stored = throttle.extend("cursor", "work-a-profile", until).await.expect("extend");
+    assert_eq!(stored, until);
+    assert_eq!(table_count().await, 1, "the extension created the table");
+    assert_eq!(
+        throttle.throttled_until("cursor", "work-a-profile").await.expect("read"),
+        Some(until)
+    );
+    // A shorter window never shortens the stored one.
+    let earlier = until - chrono::Duration::minutes(10);
+    assert_eq!(
+        throttle.extend("cursor", "work-a-profile", earlier).await.expect("extend"),
+        until
+    );
+    log.record("the extension created the table and the row");
+
+    // The chat-history store opens over the table the accessor made.
+    let store = EncryptedChatHistoryStore::open_with_master_key(
+        db.pool().clone(),
+        ah_local_db::chat_history::SymmetricKey::generate(),
+    )
+    .await
+    .expect("the chat-history store opens over the accessor's table");
+    let state = store.get_backfill_sweep_state("cursor", "work-a-profile").await.expect("state");
+    assert_eq!(
+        state.throttled_until.as_deref(),
+        Some("2026-10-24T09:30:00Z")
+    );
+    assert_eq!(state.last_outcome, None);
+    assert_eq!(state.deferred_count, 0);
+
+    // A later window moves it, and the sweep columns a backfill wrote stay.
+    store
+        .record_backfill_sweep_outcome(
+            "cursor",
+            "work-a-profile",
+            &ah_local_db::chat_history::BackfillSweepState {
+                throttled_until: Some("2026-10-24T09:30:00Z".to_string()),
+                last_outcome: Some("throttled".to_string()),
+                deferred_count: 7,
+            },
+        )
+        .await
+        .expect("a sweep outcome");
+    let later = until + chrono::Duration::hours(1);
+    assert_eq!(
+        throttle.extend("cursor", "work-a-profile", later).await.expect("extend"),
+        later
+    );
+    let state = store.get_backfill_sweep_state("cursor", "work-a-profile").await.expect("state");
+    assert_eq!(
+        state.throttled_until.as_deref(),
+        Some("2026-10-24T10:30:00Z")
+    );
+    assert_eq!(state.last_outcome.as_deref(), Some("throttled"));
+    assert_eq!(state.deferred_count, 7);
+    log.record("the store reads the window and keeps its sweep columns");
 }

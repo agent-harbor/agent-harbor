@@ -776,6 +776,7 @@ mod tests {
     /// `ah task --executor` sends, asserted against the published contract's
     /// field list.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_inline_launch_fields_normalize_to_anonymous_profile() {
         let mut requests: Vec<(String, CreateTaskRequest)> = corpus()
             .into_iter()
@@ -1012,6 +1013,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn set_assignments_build_an_override_table() {
         let table = overrides_table(&[
             "max-runtime=20m".to_string(),

@@ -164,6 +164,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_version_constants_exist() {
         // These should all be defined (may be empty in test environment)
         let _ = PKG_VERSION;
@@ -174,6 +175,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_build_info() {
         let info = build_info();
         assert!(!info.version.is_empty());

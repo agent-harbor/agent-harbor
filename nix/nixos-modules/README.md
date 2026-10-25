@@ -33,6 +33,32 @@ Production-ready systemd service for the Agent Harbor REST API server with multi
 - Secrets management via sops-nix
 - Agent Client Protocol (ACP) gateway support
 
+### `ah-breakage-ingest` - Breakage Ingestion Service
+
+The breakage report ingest service (`specs/Breakage-Ingestion-API.md`
+§ Deployment): `serve-ingest` behind an nginx origin whose access log has no
+client address, `serve-triage` on an internal operator origin, the hourly
+retention job, the migrations, and a dedicated database whose four logins
+authenticate by peer credentials. No host name is built in (the hosted origin
+is the spec's Open Question 1), and `package` must be supplied until a
+`pkgs.ah-breakage-ingest` derivation exists.
+
+```nix
+services.agent-harbor.breakage-ingest = {
+  enable = true;
+  package = ah-breakage-ingest; # built from the platform workspace
+  triage.jwtIssuer = "https://platform.example.com";
+  triage.secretsFile = "/run/agent-harbor/breakage-triage.env"; # AH_JWT_SECRET=...
+  frontProxy.ingest = { enable = true; domain = "breakage-ingest.example.com"; };
+  frontProxy.triage = {
+    enable = true;
+    domain = "breakage-triage.ops.example.internal";
+    listenAddresses = [ "10.0.0.5" ];
+    allowedNetworks = [ "10.0.0.0/8" ];
+  };
+};
+```
+
 ### `ah-load-balancer` - Load Balancer (nginx Reverse Proxy)
 
 Production-ready nginx reverse proxy with load balancing across multiple access point instances.
@@ -638,6 +664,24 @@ Evaluates the module (no VM, a stub server binary) and checks that the
 server's kebab-case keys, the evaluation-time refusals listed above, and that
 no secret value or path reaches the rendered TOML or the start wrapper while the
 wrapper exports each credential file as its variable.
+
+### Evaluation Test - Breakage Ingestion Service Module
+
+```bash
+nix build .#checks.x86_64-linux.ah-breakage-ingest-eval-test
+# without a Linux builder, evaluate its findings (empty output passes):
+nix eval --raw .#checks.x86_64-linux.ah-breakage-ingest-eval-test.EVAL_PROBLEMS
+```
+
+Evaluates `ah-breakage-ingest.nix` (no VM, a stub binary) and checks that the
+four units (`migrate`, `serve-ingest`, `serve-triage`, the hourly `retention`)
+run as four distinct users, that the ingest unit holds no JWT secret, triage
+login or shared secrets file, that each unit's database URL names its own role
+over the UNIX socket with peer authentication (or its own EnvironmentFile with
+an external database), that the public ingest origin's access log records no
+client address, forwarded-for header or query string and routes only the three
+ingest routes, that the internal operator origin binds internal addresses only
+and never routes `/metrics`, and the evaluation-time refusals.
 
 ### NixOS VM Test - Load Balancer Module
 

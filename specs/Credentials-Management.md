@@ -164,9 +164,26 @@ XAI_API_KEY=xai-... ah credentials add grok metered-xai
   `opencode auth login`, then `ah credentials import opencode` stores one account per login
   OpenCode keeps in `auth.json` (or `OPENCODE_AUTH_CONTENT`): Zen and Go keys, the Copilot login
   and provider API keys as `opencode` accounts; the ChatGPT and SuperGrok logins, which rotate, as
-  held `codex` and `grok` logins, on the remote LLM proxy host only (decision Q39). See
+  held `codex` and `grok` logins, on the remote LLM proxy host only (decision Q39); custody
+  retires only those two entries of OpenCode's `auth.json`, keeping its other logins. See
   [CLI/credentials.md § add / import](CLI/credentials.md#ah-credentials-add--import) and
   [Remote-LLM-Proxy-Coverage.md](Remote-LLM-Proxy-Coverage.md) G5.
+- **Amp**: no login flow runs. `AMP_API_KEY=sgamp_… ah credentials add amp NAME` (or the key
+  typed on a terminal) stores an Amp API key: static and shareable, the recommended fleet
+  credential. `ah credentials import amp` reads Amp's `secrets.json` for its server
+  (`AMP_URL`, else `https://ampcode.com/`): an API key anywhere; the OAuth login (`amp login`,
+  WorkOS, rotating) only on the remote LLM proxy host, which takes it into custody and retires
+  that server's entries of `secrets.json`. Amp's linked subscriptions (ChatGPT, SuperGrok,
+  Claude, Cursor) live on Amp's servers and ride on the Amp account. See
+  [Remote-LLM-Proxy-Coverage.md](Remote-LLM-Proxy-Coverage.md) G6.
+- **Claude on the remote LLM proxy host** (decision Q40): `ah credentials import claude` (and
+  `add claude`) on the proxy's credential store takes Claude Code's claude.ai login
+  (`claudeAiOauth`, rotating) into custody and retires only that entry of Claude Code's
+  `.credentials.json` (`$CLAUDE_SECURESTORAGE_CONFIG_DIR`, `$CLAUDE_CONFIG_DIR`, `~/.claude`,
+  `~/.config/claude`), keeping its MCP logins, after the per-file confirmation. On a macOS proxy
+  host it is refused: Claude Code keeps the login in the login Keychain, which Agent Harbor never
+  modifies. API keys and setup tokens are imported as before, without custody. See
+  [Remote-LLM-Proxy-Coverage.md](Remote-LLM-Proxy-Coverage.md) G2.
 
 ### `ah credentials list`
 
@@ -540,12 +557,15 @@ cannot be attributed to a permitted account.
 The credential travels in the agent's environment, or in an AH-owned config
 directory that holds only the auth file the agent reads:
 
-| Agent  | Account kind             | Carrier                                                                                                                                  |
-| ------ | ------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------- |
-| claude | setup token              | `CLAUDE_CODE_OAUTH_TOKEN`                                                                                                                |
-| claude | claude.ai OAuth          | `ANTHROPIC_AUTH_TOKEN`, from the projected file named by `AH_CLAUDE_CREDENTIALS_JSON_FILE`                                               |
-| codex  | ChatGPT login or API key | `CODEX_HOME` naming a directory that holds only the account's `auth.json`; an API key also travels as `OPENAI_API_KEY` / `CODEX_API_KEY` |
-| grok   | API key or login         | `GROK_HOME` naming a directory holding the account's `auth.json`; an API key also travels as `XAI_API_KEY`                               |
+| Agent    | Account kind             | Carrier                                                                                                                                  |
+| -------- | ------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------- |
+| claude   | setup token              | `CLAUDE_CODE_OAUTH_TOKEN`                                                                                                                |
+| claude   | claude.ai OAuth          | `ANTHROPIC_AUTH_TOKEN`, from the projected file named by `AH_CLAUDE_CREDENTIALS_JSON_FILE`                                               |
+| codex    | ChatGPT login or API key | `CODEX_HOME` naming a directory that holds only the account's `auth.json`; an API key also travels as `OPENAI_API_KEY` / `CODEX_API_KEY` |
+| grok     | API key or login         | `GROK_HOME` naming a directory holding the account's `auth.json`; an API key also travels as `XAI_API_KEY`                               |
+| opencode | provider API keys        | `OPENCODE_AUTH_CONTENT`: the account as OpenCode's `auth.json` content, which OpenCode reads instead of its `auth.json`                  |
+| amp      | access token             | `AMP_API_KEY`                                                                                                                            |
+| agy      | Google login             | `HOME` (and `GEMINI_DIR`) naming a mirror of the caller's HOME whose `.gemini` holds the account's two token files and keyring markers   |
 
 Claude Code keeps the caller's HOME and configuration. Codex and Grok run with
 the projected config directory, so for that launch they do not see the
@@ -553,17 +573,81 @@ caller's `~/.codex` or `~/.grok` configuration and sessions; anything they write
 there is discarded with the directory (see below). A Codex launch routed to a
 custom endpoint (`--llm-api`, `--llm-api-proxy-url`) keeps the adapter's own
 API-key home instead, and the account travels as the key or through the
-proxy. Other agents have no carrier yet: an explicit `--account` for one is
-refused with an error that names the agent, and without `--account` they keep
-their host login. A sandboxed launch with `--account` is refused too, because
-the projection directory is released only by a launcher that waits for its
-agent.
+proxy. OpenCode and Amp keep the caller's HOME and configuration; only the
+credential is the account's.
+
+agy reads its login only under `$HOME/.gemini` (its CLI stack's
+`antigravity-cli/antigravity-oauth-token` and its login and language-server
+stack's `jetski-standalone-oauth-token`; neither follows `GEMINI_DIR`, and
+agy 1.3.5 has no other variable or flag for them, checked by running it) and
+from the OS keyring (service `gemini`, account `antigravity`), which it
+prefers to both files. So a host-home agy launch with a stored account runs
+with a `HOME` of its own, `home/` inside the account's projection directory,
+that mirrors the caller's: every entry of the caller's HOME is a symbolic
+link to it, except `.gemini`, which is a real directory linking every entry
+of the caller's `~/.gemini` (and of its `cache`, `antigravity-cli` and
+`antigravity-cli/cache`) except the two token files, which hold the account
+(0600), and agy's two keyring-unavailable markers, which are fresh, so agy
+neither reads nor writes the keyring. The launcher refreshes the markers
+every ten minutes while it waits for agy. agy and the commands it runs see
+the caller's files through the links. Nothing is written to the caller's agy
+login: its token files and its keyring entry. When the last launch using the
+directory ends, what agy created in the mirror's real directories (new
+entries of HOME, of `~/.gemini` and of `~/.gemini/antigravity-cli`, such as
+conversation state; not caches) is moved into the caller's HOME, where an
+agy without an account would have written it, and an entry the caller's
+HOME has gained meanwhile is kept as the caller's. A token agy rotated is
+re-imported like any other.
+
+What each agent reads, verified against the installed CLIs (2026-10-23):
+OpenCode 1.19.0's `Auth.all` returns `JSON.parse(OPENCODE_AUTH_CONTENT)` when
+that variable is set and reads `$XDG_DATA_HOME/opencode/auth.json` otherwise;
+Amp (0.0.1792022479) documents `AMP_API_KEY` as its access token and warns
+that it "takes precedence over stored credentials". An OpenCode account is
+given as its `auth.json` content: the stored payload when it already has that
+shape (provider entries of `type` `api`, `oauth` or `wellknown`), otherwise
+`{"<provider>": {"type": "api", "key": …}}` built from the provider keys it
+holds (OpenAI, Anthropic, Google, OpenCode's own key).
+
+The credential registry holds OpenCode accounts (`ah credentials import
+opencode`, which stores each servable login in OpenCode's own `auth.json`
+shape) and Amp accounts. Agent Harbor has no login flow for Amp, but an Amp
+account imported or pulled into the registry is launched like any other.
+
+A projection that would write the real HOME is refused instead, with an error
+that names the agent and the reason:
+
+- **OpenCode OAuth.** OpenCode refreshes an OAuth login by rewriting
+  `auth.json` (`Auth.set`), whose location `OPENCODE_AUTH_CONTENT` does not
+  change, so a host-home launch of an account holding an `oauth` entry is
+  refused; use `--home-isolation isolated`, where that file is the managed
+  home's.
+- **Every other agent** without a carrier in the table (Gemini CLI among
+  them) is refused the same way.
+
+Without `--account`, an agent or an account that cannot be projected keeps
+the host login: an OpenCode OAuth account the launch chose itself is skipped
+(logged) for the host login. (Before HL12 agy had no carrier and was never
+auto-selected; a one-shot agy launch on a host without its own agy login
+then failed with "no login found" although the registry held an account.) A sandboxed launch
+with `--account` is refused too, because the projection directory is released
+only by a launcher that waits for its agent.
+
+In an isolated launch (`--home-isolation isolated`) the account lands where the
+agent reads it in its AH-managed home: OpenCode's
+`.local/share/opencode/auth.json` (the managed home is its `XDG_DATA_HOME`), in
+the `auth.json` shape above; agy's two token files; and for Amp the payload at
+`.local/share/amp/secrets.json` while the token travels as `AMP_API_KEY`.
+Nothing is projected to an unread `.credentials/<agent>.json` for these
+agents.
 
 The projected credential **takes precedence over ambient credentials.** Every
 other spelling of the agent's credential that the caller exported
 (`ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, `ANTHROPIC_API_KEY_FILE`,
 `CLAUDE_CODE_OAUTH_TOKEN`; `OPENAI_API_KEY`, `CODEX_API_KEY`,
-`OPENAI_API_KEY_FILE`; `XAI_API_KEY`, `GROK_CODE_XAI_API_KEY`) is removed or
+`OPENAI_API_KEY_FILE`; `XAI_API_KEY`, `GROK_CODE_XAI_API_KEY`; for OpenCode,
+the key variables of the providers the account holds, such as
+`ANTHROPIC_API_KEY`; Amp's `AMP_API_KEY` is replaced) is removed or
 blanked for the agent, so a resolved account stays tier 1 of
 [Credential Precedence](#credential-precedence-for-proxied-agent-sessions).
 Transparent request capture, on by default, then carries the projected
@@ -640,7 +724,7 @@ precedence above therefore changes in remote mode:
    token family. The check reads the declared credential kind and also
    searches the stored payload for refresh tokens and cookies
    (`CredentialKind::rotates_on_use`). It refuses every OAuth login that
-   carries a refresh token, except the two kinds below. A Gemini CLI Google
+   carries a refresh token, except the kinds below. A Gemini CLI Google
    login is still refused, although its refresh token does not rotate.
 
    ✓ **agy's Google login.** An agy `consumer` login is served without
@@ -652,7 +736,22 @@ push` syncs it by default
    ([Remote-LLM-Proxy-Google-Logins.md § Google OAuth logins (agy)](Remote-LLM-Proxy-Google-Logins.md),
    decision Q32).
 
-   ✓ **Held logins.** A Codex ChatGPT or `grok login` OIDC login
+   ✓ **Cursor accounts.** A `cursor-cli` account is served without custody
+   whatever kind it records: a user API key (`CURSOR_API_KEY=… ah credentials
+   add cursor`, or `ah credentials login --provider cursor`) is exchanged for
+   an access token **on the proxy host**, kept in memory and exchanged again
+   when due; a Cursor login (`ah credentials import cursor`) has its stored
+   access token presented until it expires, and its refresh token is never
+   presented (`cursor-agent` never sends a refresh grant). The device's
+   `cursor-agent` runs with the placeholder key in an in-memory credential
+   store, and the proxy answers its exchange of the placeholder itself with a
+   placeholder token, so no Cursor credential reaches the device
+   ([Remote-LLM-Proxy-Cursor.md](Remote-LLM-Proxy-Cursor.md), decisions
+   Q45-Q47). The Cursor GUI is not routed: remote mode refuses a `cursor-gui`
+   launch.
+
+   ✓ **Held logins.** A Codex ChatGPT, `grok login` OIDC, Amp OAuth
+   (WorkOS) or Claude Code claude.ai (`claudeAiOauth`, decision Q40) login
    that the proxy host has taken into custody (`ah credentials add` or `import`
    on the proxy's credential store, or `pull` of a login another device
    handed over with `push`) carries
@@ -665,7 +764,10 @@ push` syncs it by default
    refusal above stays for every rotating login the host does not hold.
    Every other copy is **retired**: an Agent-Harbor-owned copy is renamed
    and its entry gets `status = "retired"` until `ah credentials remove`; a
-   native copy is moved aside only on the operator's confirmation. A held
+   native copy is moved aside only on the operator's confirmation (in a file
+   holding several logins, such as OpenCode's `auth.json` or Amp's
+   `secrets.json`, only the held login's entries are retired; the original
+   file is kept under the retired name). A held
    login is never projected into an AH-managed agent home and a local launch
    that selects it is refused (`credential_held_by_llm_proxy`). The design,
    decisions Q17-Q27 and the tests are in
@@ -673,9 +775,14 @@ push` syncs it by default
 
 5. **A credential is presented only to its own provider's hosts.** An
    Anthropic key is never sent to an OpenAI host, even for an agent that talks
-   to both. OpenCode's own key belongs to `opencode.ai` only. A request to
+   to both. OpenCode's own key belongs to `opencode.ai` only, and an Amp
+   account's key or OAuth access token to `ampcode.com` only. A request to
    an intercepted host that no storable account's credential belongs to is
-   refused with `remote_proxy_no_injection_rule`.
+   refused with `remote_proxy_no_injection_rule`. On its own hosts it is presented
+   only for the requests on the host's allowlist (inference and the normal
+   operation of a session); a credential-minting or account endpoint, and
+   any other request, is refused with `remote_proxy_path_refused` (decision
+   Q42).
 
 The mapping from a stored account to provider headers is the one a local
 launch uses (`ah_credentials::provider_headers`), so an account is presented
@@ -860,6 +967,13 @@ instructions to run `claude setup-token` rather than silently falling back to th
 credential. This is the one agent family where the "carry the native credential file forward and
 re-import fresher tokens" rule is replaced by strict isolation, because its token cannot be shared
 without harming the source.
+
+The remote LLM proxy is the one place where the interactive login is shared, and it is shared by
+having a **single holder** (decision Q40,
+[Remote-LLM-Proxy-Held-Logins.md § Decisions](Remote-LLM-Proxy-Held-Logins.md#decisions)): the
+proxy host takes the login into custody, retires Claude Code's own copy (the `claudeAiOauth` entry
+of `.credentials.json`), and refreshes it alone; each device's Claude Code runs on a placeholder
+whose refresh the proxy answers. The isolation rule above still holds for local launches.
 
 ### Git Identity In An AH-Managed Home
 
