@@ -170,6 +170,10 @@ fn queue_to_self(signal: libc::c_int, code: libc::c_int, value: usize) {
 /// @spec specs/CLI/server.md#signals-and-exit-status
 #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
 #[tokio::test]
+// Signals this whole test process and changes its signal handling, which
+// every test shares under a plain `cargo test`: runs alone (`serial(env)`,
+// see `crate::test_env`), so no concurrent test spawns a child that inherits
+// a disposition set here or has its own listener take these signals.
 #[serial_test::serial(env)]
 async fn test_the_listener_reads_each_signal_s_origin() {
     assert_eq!(
@@ -1061,10 +1065,38 @@ fn test_the_agent_dies_with_its_launch() {
 /// @spec specs/CLI/server.md#signals-and-exit-status
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[tokio::test]
+// Signals this whole test process and changes its signal handling, which
+// every test shares under a plain `cargo test`: runs alone (`serial(env)`,
+// see `crate::test_env`), so no concurrent test spawns a child that inherits
+// a disposition set here or has its own listener take these signals.
 #[serial_test::serial(env)]
 async fn test_a_signal_inherited_ignored_stays_ignored() {
-    // SAFETY: this test process (nextest runs each test in one of its own)
-    // starts as `nohup` would have started it.
+    /// Puts back the `SIGHUP` action this test found, even when it fails. Not
+    /// `SIG_DFL`: an earlier test's listener may have installed
+    /// `signal_hook_registry`'s handler, which the registry believes is still
+    /// in place (it never reinstalls it), and with the default action a later
+    /// `SIGHUP` would end the whole test process. `SIG_IGN` is set once more
+    /// first, which discards a `SIGHUP` this test raised that is still
+    /// pending (POSIX `sigaction`), so the restored action never receives it.
+    struct RestoreSighup(libc::sigaction);
+    impl Drop for RestoreSighup {
+        fn drop(&mut self) {
+            // SAFETY: plain syscalls on this process's own action for SIGHUP.
+            unsafe {
+                libc::signal(libc::SIGHUP, libc::SIG_IGN);
+                libc::sigaction(libc::SIGHUP, &self.0, std::ptr::null_mut());
+            }
+        }
+    }
+    // SAFETY: reads this process's action for SIGHUP into a zeroed struct.
+    let found = unsafe {
+        let mut found: libc::sigaction = std::mem::zeroed();
+        libc::sigaction(libc::SIGHUP, std::ptr::null(), &mut found);
+        found
+    };
+    let _restore = RestoreSighup(found);
+    // SAFETY: this test process starts as `nohup` would have started it;
+    // the test runs alone (`serial(env)`), and `_restore` puts the action back.
     unsafe { libc::signal(libc::SIGHUP, libc::SIG_IGN) };
     let (listener, mut signals) = StopSignalListener::install().expect("install");
     assert!(
@@ -1100,8 +1132,6 @@ async fn test_a_signal_inherited_ignored_stays_ignored() {
         "the ignored SIGHUP leaves no record; SIGTERM is handled"
     );
     drop(listener);
-    // SAFETY: as above; the registry holds no action for SIGHUP.
-    unsafe { libc::signal(libc::SIGHUP, libc::SIG_DFL) };
 }
 
 /// A terminal hangup to a launch that leads its session is forwarded with
@@ -1204,6 +1234,10 @@ const EARLY_STOP_ENV: &str = "AH_LAUNCH_WAIT_TEST_EARLY_STOP";
 /// @spec specs/CLI/server.md#signals-and-exit-status
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[tokio::test]
+// Signals this whole test process and changes its signal handling, which
+// every test shares under a plain `cargo test`: runs alone (`serial(env)`,
+// see `crate::test_env`), so no concurrent test spawns a child that inherits
+// a disposition set here or has its own listener take these signals.
 #[serial_test::serial(env)]
 async fn test_a_stop_signal_before_the_spawn_ends_the_launch() {
     // SAFETY (both branches): plain signals to this process, whose stop
