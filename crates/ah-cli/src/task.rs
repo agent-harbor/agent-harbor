@@ -9939,15 +9939,62 @@ fn save_viewer_golden_snapshot(scenario_name: &str, step_name: &str, content: &s
     Ok(())
 }
 
-/// Reset AH_HOME to a fresh temporary directory for test isolation.
-/// This ensures each test gets its own database and configuration.
-/// Returns the temp directory that should be kept alive for the duration of the test.
+/// Point `AH_HOME` (and the daemon database inside it) at a fresh temporary
+/// directory for test isolation, so each test gets its own database and
+/// configuration.
+///
+/// The variables are process-wide and a plain `cargo test` runs every test in
+/// one process, so a caller is `#[serial_test::serial(env)]`, and the returned
+/// [`IsolatedAhHome`] puts both variables back when the test ends. Without
+/// that, every later test in the process inherited an `AH_HOME` naming a
+/// directory that had already been deleted.
 #[cfg(test)]
-fn reset_ah_home() -> Result<tempfile::TempDir> {
-    let temp_dir = tempfile::TempDir::new()?;
-    std::env::set_var("AH_HOME", temp_dir.path());
-    std::env::set_var("AH_DAEMON_DB_PATH", temp_dir.path().join("daemon.sqlite"));
-    Ok(temp_dir)
+fn reset_ah_home() -> Result<IsolatedAhHome> {
+    let dir = tempfile::TempDir::new()?;
+    let saved = IsolatedAhHome::VARS.map(|key| (key, std::env::var_os(key)));
+    std::env::set_var("AH_HOME", dir.path());
+    std::env::set_var("AH_DAEMON_DB_PATH", dir.path().join("daemon.sqlite"));
+    Ok(IsolatedAhHome {
+        dir: Some(dir),
+        saved,
+    })
+}
+
+/// An isolated `AH_HOME` from [`reset_ah_home`]: restores `AH_HOME` and
+/// `AH_DAEMON_DB_PATH`, then deletes the directory, when dropped.
+#[cfg(test)]
+struct IsolatedAhHome {
+    dir: Option<tempfile::TempDir>,
+    saved: [(&'static str, Option<std::ffi::OsString>); 2],
+}
+
+#[cfg(test)]
+impl IsolatedAhHome {
+    const VARS: [&'static str; 2] = ["AH_HOME", "AH_DAEMON_DB_PATH"];
+
+    fn path(&self) -> &std::path::Path {
+        self.dir.as_ref().expect("the isolated AH_HOME is live").path()
+    }
+
+    /// Keep the directory, and `AH_HOME` naming it, past this value: for a
+    /// fixture cached for the rest of the process.
+    fn into_path(mut self) -> PathBuf {
+        let dir = self.dir.take().expect("the isolated AH_HOME is live");
+        self.saved = Self::VARS.map(|key| (key, std::env::var_os(key)));
+        dir.keep()
+    }
+}
+
+#[cfg(test)]
+impl Drop for IsolatedAhHome {
+    fn drop(&mut self) {
+        for (key, value) in &self.saved {
+            match value {
+                Some(value) => std::env::set_var(key, value),
+                None => std::env::remove_var(key),
+            }
+        }
+    }
 }
 
 /// Compare actual output with golden snapshot, allowing for some flexibility
