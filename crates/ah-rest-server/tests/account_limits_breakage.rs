@@ -458,7 +458,16 @@ impl Leg {
     /// A passive observation of `claude:work-a` a minute ago: its proxied
     /// traffic succeeded (the evidence of the 401/403 rule).
     async fn record_proxy_success(&self) {
-        let at = NOW - 60_000;
+        self.record_observation(LimitSource::ProxyHeader, NOW - 60_000).await;
+    }
+
+    /// An observation of `claude:work-a`'s 5-hour window through `source`,
+    /// made at `at`.
+    async fn record_observation(&self, source: LimitSource, at: i64) {
+        let source_detail = match source {
+            LimitSource::ProxyHeader => Some("anthropic-ratelimit-unified".into()),
+            _ => None,
+        };
         let observation = WindowObservation {
             values: WindowValues {
                 account_id: "claude:work-a".into(),
@@ -475,8 +484,8 @@ impl Leg {
                 reset_at_ms: Some(NOW + HOUR_MS),
                 window_seconds: None,
                 observed_at_ms: at,
-                source: LimitSource::ProxyHeader,
-                source_detail: Some("anthropic-ratelimit-unified".into()),
+                source,
+                source_detail,
                 device_id: DEVICE.into(),
                 observation_id: ObservationId::generate(at),
             },
@@ -486,7 +495,7 @@ impl Leg {
         AccountLimitStore::new(self.database.pool())
             .record_observation(DEFAULT_TENANT_ID, &observation, None, NOW)
             .await
-            .expect("record the proxy observation");
+            .expect("record the observation");
     }
 }
 
@@ -780,6 +789,48 @@ async fn test_al22_drift_on_each_path_submits_one_validated_event() {
     let received = ingest.report_requests();
     assert_eq!(received.len(), reports.len());
     assert!(received.iter().all(|request| request.valid == Some(true)));
+}
+
+/// The `http_401` rule's evidence is a recent proxied observation of the
+/// account, wherever it is stored: a newer reading of the collector itself
+/// replaces the proxy's latest row (the merge rule prefers the newer
+/// observation), yet the proxy's observation is still in the history and
+/// still shows that the account's traffic worked within the hour. That is
+/// the case the rule exists for: the collector worked until a moment ago and
+/// its endpoint now refuses a credential the agent still uses.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_al22_a_401_sees_proxy_traffic_behind_a_newer_api_reading() {
+    let timer = ManualTimer::at(hour("2031-07-18T10:00:00Z") + 600);
+    let ingest = Fixture::start(Arc::clone(&timer)).await;
+    let daemon = DaemonOutboxFixture::new(Arc::clone(&timer), Some(&ingest.endpoint()));
+    let outbox = daemon.outbox();
+
+    let (url, provider_task) = provider(UsageReply::unauthorized()).await;
+    let leg = Leg::new(
+        Arc::new(AnthropicOauthUsageCollector::with_base_url(&url)),
+        outbox.clone(),
+    )
+    .await;
+    leg.record_proxy_success().await;
+    leg.record_observation(LimitSource::ProviderApi, NOW - 30_000).await;
+    // Vacuity guard: the proxy's observation is no longer a latest row.
+    let latest = AccountLimitStore::new(leg.database.pool())
+        .latest_windows(DEFAULT_TENANT_ID, Some("claude:work-a"))
+        .await
+        .expect("read the latest rows");
+    assert!(!latest.is_empty());
+    assert!(
+        latest.iter().all(|row| row.values.source == LimitSource::ProviderApi),
+        "the newer provider_api reading holds every latest row"
+    );
+
+    leg.refresh().await;
+    provider_task.abort();
+    assert_eq!(leg.built(), 1, "the 401 is reported");
+    let reports = daemon.reports_after_the_hour();
+    assert_eq!(reports.len(), 1);
+    let report: Value = serde_json::from_slice(&reports[0]).expect("JSON");
+    assert_eq!(report["error_class"], "http_401", "{report}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

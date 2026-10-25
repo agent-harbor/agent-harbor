@@ -31,7 +31,8 @@ use ah_account_limits::{
 };
 use ah_breakage_report::BreakageEvent;
 use ah_breakage_report::client::{GateMode, OutboxService, SubsystemFilter};
-use ah_local_db::{AccountLimitStore, Database};
+use ah_local_db::account_limits::HISTORY_READ_LIMIT;
+use ah_local_db::{AccountLimitStore, Database, WindowKey};
 use tokio_util::task::TaskTracker;
 use tracing::debug;
 
@@ -212,16 +213,49 @@ impl SchedulerBreakage {
     /// Whether proxied traffic of `account` succeeded within the hour before
     /// `now_ms`: a `proxy_header` or `proxy_body` observation of it exists
     /// (the proxy records only what a response carried).
+    ///
+    /// The history is read, not only the latest rows: a latest row holds
+    /// the observation with the greatest merge key, so a newer reading of
+    /// this very collector (`provider_api`) replaces the proxy's there while
+    /// the proxy's observation stays in the history. Judging by the latest
+    /// rows alone would miss the evidence exactly when the collector worked
+    /// until a moment ago, which is the case the 401/403 rule is for.
     async fn proxy_succeeded_recently(&self, account: &AccountRef, now_ms: i64) -> bool {
+        let since_ms = now_ms.saturating_sub(PROXY_SUCCESS_WINDOW_MS);
+        let passive = |source: LimitSource, observed_at_ms: i64| {
+            matches!(source, LimitSource::ProxyHeader | LimitSource::ProxyBody)
+                && (since_ms..=now_ms).contains(&observed_at_ms)
+        };
         let store = AccountLimitStore::for_database(&self.database);
         let Ok(rows) = store.latest_windows(&self.org_id, Some(&account.account_id)).await else {
             return false;
         };
-        rows.iter().any(|row| {
-            matches!(
-                row.values.source,
-                LimitSource::ProxyHeader | LimitSource::ProxyBody
-            ) && row.values.observed_at_ms >= now_ms.saturating_sub(PROXY_SUCCESS_WINDOW_MS)
-        })
+        if rows.iter().any(|row| passive(row.values.source, row.values.observed_at_ms)) {
+            return true;
+        }
+        // Every observation belongs to a window that has a latest row, so
+        // the latest rows name every window whose history can hold one.
+        for row in &rows {
+            let window = WindowKey {
+                account_id: &account.account_id,
+                window_kind: row.values.window_kind,
+                scope: &row.values.scope,
+            };
+            let Ok(history) =
+                store.history(&self.org_id, window, Some(since_ms), HISTORY_READ_LIMIT).await
+            else {
+                continue;
+            };
+            if history.iter().any(|observed| {
+                !observed.future_skew
+                    && passive(
+                        observed.observation.values.source,
+                        observed.observation.values.observed_at_ms,
+                    )
+            }) {
+                return true;
+            }
+        }
+        false
     }
 }
