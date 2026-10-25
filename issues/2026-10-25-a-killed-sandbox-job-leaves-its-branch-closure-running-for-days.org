@@ -1,0 +1,67 @@
+#+TITLE: A killed sandbox job leaves its branch closure running for days
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-25
+  :observed_in: agent-harbor sensitive-data-sources @ c38f240343; a 2026-10-24 run of crates/ah-cli/tests/sandbox_jobs_rest.rs (before fcdb53954d pinned job launchers to their daemon), as analysed by the operator; the leaked snapshot itself was not touched
+  :area: the ah sandbox launcher's clone teardown under a delegated systemd scope; the filesystem-resource reaper; ah gc zfs-snapshots
+  :END:
+
+* Observed
+
+  The sandbox job =sbj_ab0ed12f3ea54cce9af0108a6b8fbee1= ran in a delegated
+  systemd scope (=ah-sandbox-2974169-…=). The test's cancel/kill path stopped
+  it: systemd sent the scope =SIGTERM= and then =SIGKILL= before the launcher
+  had removed its clone. The branch closure
+  =branch-adc30e2f-2b77-4518-a286-342e8c19323a= therefore stayed =running= in
+  its intent ledger, with its snapshot of the whole home dataset
+  (=@ah_snapshot_branch-adc30e2f-2b77-4518-a286-342e8c19323a=). The daemon
+  that owned it, the test's temporary daemon, then exited and its state
+  directory went away.
+
+  Nothing reclaimed it promptly:
+
+  - the reaper judged the row by its 24-hour lease, not by its owner's
+    liveness, so a closure whose owner is provably gone waits out the lease;
+  - =ah gc zfs-snapshots= applies a 72-hour creation-time age guard, so the
+    explicit GC surface does not offer it either.
+
+  The snapshot pinned about 1 TB of the pool, and so most of the host's free
+  space, for days.
+
+  (The job reached the machine-wide snapshot daemon and the home dataset only
+  because of the launcher-environment leak fixed in fcdb53954d,
+  issues/2026-10-25-sandbox-job-launchers-fell-back-to-the-default-daemon-db-and-the-system-snapshot-daemon.org;
+  the teardown and reaping gaps here are independent of it.)
+
+* Expected
+
+  =specs/Task-Resource-Management.md=:
+
+  - § 1, "The teardown is not interrupted by the caller's impatience": a
+    =SIGTERM= the launcher receives only cuts the agent's grace short; the
+    launcher still removes the clone. A scope stop that follows =SIGTERM=
+    with =SIGKILL= before the clone is removed defeats that. The scope's stop
+    timeout (or the launcher's handling of the scope's =SIGTERM=) has to
+    leave the teardown time to finish, or the clone's removal has to happen
+    outside the scope that is being killed.
+  - § 4: an intent row whose owner is gone or abandoned past the salvage
+    window is set to =desired=terminated= and reaped. Owner liveness (the
+    owning daemon's pid and start time, or its heartbeat) should decide,
+    with the lease only a backstop, so a row whose owner is provably gone is
+    reaped once the salvage window passes, not after 24 hours.
+  - § 6, explicit GC surfaces: =ah gc zfs-snapshots= previews AH-owned
+    resources under a creation-time age guard. A 72-hour guard is right for
+    snapshots whose owner may still be alive; a snapshot whose intent row's
+    owner is gone could be offered regardless of age (still previewed
+    first), since the age guard exists to protect live owners.
+
+* Evidence
+
+  - the job id, scope prefix and branch id above (operator's analysis of the
+    2026-10-24 run);
+  - =zfs list -t snapshot= on the home dataset lists
+    =@ah_snapshot_branch-adc30e2f-2b77-4518-a286-342e8c19323a= as of
+    2026-10-25;
+  - the operator handles the snapshot; nothing here removed it.
