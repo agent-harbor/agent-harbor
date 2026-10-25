@@ -135,6 +135,9 @@ pub mod grok_session;
 // Production SessionForker writer registration
 pub mod session_writer_registry;
 
+// Which import mode each agent's session writer provides for an AHR
+pub mod ahr_import;
+
 // AntiGravity session writer
 pub mod agy_session;
 // Public re-exports

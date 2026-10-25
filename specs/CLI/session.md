@@ -701,10 +701,112 @@ DESCRIPTION
 ### ah session resume
 
 ```text
-ah session resume <SESSION_ID> [PROMPT]
+ah session resume <SESSION_ID> [OPTIONS] [-- <AGENT_ARGS>...]
 
 DESCRIPTION
-  Resume a paused session; if PROMPT is omitted, uses "Please continue".
+  Without --agent: ask the server to resume a paused or dormant session
+  (POST /api/v1/sessions/{id}/resume); --message is then delivered as the
+  next turn.
+
+  With --agent: resume the session's archived recording, imported or
+  recorded, on this machine (Fleet-Session-Archive.md §5). The command:
+  downloads the session's events.ahr
+  (GET /api/v1/sessions/{id}/recording?format=ahr); installs a native session
+  for the agent in its own store under a fresh ID, never replacing one
+  ($CLAUDE_CONFIG_DIR/projects/<slug>/<id>.jsonl, or
+  $CODEX_HOME/sessions/YYYY/MM/DD/rollout-<ts>-<thread>.jsonl); runs the
+  agent's resume (claude --resume <id>, codex resume <thread>; with
+  --non-interactive claude -p and codex exec resume) in the session's
+  working directory under `ah agent record --headless`; and then registers
+  the run on the server as a new session whose continuesFrom is SESSION_ID
+  (POST /api/v1/sessions/{id}/continuations) and uploads its recording. It
+  prints the installed path, the read's coverage (events, covered sequence,
+  what was not imported, lossless or not), the resume command and the
+  continuation's session ID. An unknown SESSION_ID fails naming it; a
+  session without a recording, an unreachable server and a working
+  directory that does not exist here fail before anything is installed. A
+  failed agent still registers its continuation (status failed), and the
+  command then fails. When registering or uploading fails, the local
+  recording is kept and its path printed. Not yet built: the uploaded
+  recording holds the terminal output and session metadata of the run, but
+  not the continuation's turns as conversation events.
+
+ARGS
+  SESSION_ID   The session on the server
+
+OPTIONS
+  --server <NAME|URL>          The server (see ah login --server)
+  --remote-server <NAME|URL>   Agent Harbor REST service (as --server)
+  --api-key <KEY>              API key for Authorization: ApiKey
+  --bearer-token <TOKEN>       Bearer token for Authorization: Bearer
+  --team <TEAM>                Active team id (X-AH-Team)
+  --message <TEXT>             The next turn; with --agent, the first turn
+                               the resumed agent takes
+  --agent <claude-code|codex>  Resume the archived recording in this agent
+                               on this machine
+  --executor <EXECUTOR>        The executor that resumes the session. Only
+                               `local` (this machine, the default) is
+                               accepted so far: asking another executor over
+                               the enrollment control channel is not built
+                               yet, so run the command on that executor
+  --cwd <DIR>                  Working directory to resume in (default: the
+                               recording's)
+  --allow-missing-cwd          Accept a working directory that does not exist
+  --target-version <VERSION>   Agent version to stamp (default: the installed
+                               agent's)
+  --no-launch                  Install the session and print its resume
+                               command; launch and register nothing
+  --non-interactive            One non-interactive turn; needs --message
+  --json                       (global) Print the result as JSON
+```
+
+### ah session resume-ahr
+
+```text
+ah session resume-ahr <AHR_FILE> --agent <AGENT> [OPTIONS] [-- <AGENT_ARGS>...]
+
+DESCRIPTION
+  Resume a local AHR recording in an agent (the local form of
+  `ah session resume --agent`, Fleet-Session-Archive.md §5). The AHR is read
+  as `ah session export` reads it (each tool result joined to its call,
+  thinking and text kept apart) and written through the agent's session
+  writer in the import mode of its AhrImportCapability
+  (Agent-Session-Supervision.md §7.3):
+
+  - claude-code, codex (native): installed in the agent's own store under a
+    fresh ID (or --session-id), never replacing a session there; unless
+    --no-launch, the agent's resume is run in the session's working
+    directory under `ah agent record --headless`, recording the
+    continuation to --record-to (default
+    <AHR stem>.continuation-<id>.ahr beside the AHR).
+  - goose, opencode, gemini, qwen, grok (structured_context): the agent's
+    session file is written to --output (default: the AHR's directory,
+    <session-id>.<ext>); nothing is installed or launched, so --prompt,
+    --non-interactive, --record-to and agent arguments are refused.
+  - antigravity and the read-only formats are refused, naming the agents
+    that can resume an AHR.
+
+  An AHR without conversation events is refused. The result reports the
+  coverage of the read and whether it was lossless.
+
+ARGS
+  AHR_FILE   The recording (ah session import output, a recorded session's
+             events.ahr)
+
+OPTIONS
+  --agent <AGENT>              The agent to resume in
+  --session-id <ID>            Native session ID (default: a fresh UUID for
+                               claude-code and codex, else the source's)
+  --cwd <DIR>                  Working directory (default: the recording's)
+  --allow-missing-cwd          Accept a working directory that does not exist
+  --target-version <VERSION>   Agent version to stamp (default: the installed
+                               agent's)
+  --prompt <TEXT>              The first turn the resumed agent takes
+  --output <PATH>              Where a structured-context file is written
+  --no-launch                  Install and print the resume command only
+  --non-interactive            One non-interactive turn; needs --prompt
+  --record-to <PATH>           The continuation's recording
+  --json                       (global) Print the result as JSON
 ```
 
 ### ah session cancel
@@ -1094,6 +1196,8 @@ resume endpoint has no message body. Resume first, then use `ah session prompt`.
 
 **Resuming Agent-Native Sessions:**
 When `<SESSION_ID>` corresponds to an external agent-native session discovered via federated search (e.g. Claude Code or Codex), `ah session resume` routes the execution request to the target executor where the session file resides. It invokes the native agent with the existing session directory or attaches Agent Harbor's supervisor (`ah agent record`) to capture subsequent turns into AHR.
+
+That in-place form is planned as `--native <agent>:<native-id>` (FSA7b of the Fleet Session Archive plan). A session the server holds a recording of, imported or recorded, resumes on this machine with `--agent` ([`ah session resume`](#ah-session-resume)).
 
 ### ah session search
 

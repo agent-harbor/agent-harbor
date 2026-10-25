@@ -14,6 +14,12 @@
 //! - [`VERB_STEP_UP`]: every step-up attempt, granted or refused, with the
 //!   method.
 //! - [`VERB_FACTOR`]: every change to the enrolled step-up factors.
+//! - [`VERB_ENDPOINT`]: every connection, statement or call through an
+//!   endpoint broker (SDS10), admitted or refused, and the rows and bytes
+//!   each exchange returned. The detail names a statement by its shape (its
+//!   literals replaced by `?`) and a digest of its text, never by its values,
+//!   and never holds a result or the endpoint's credential
+//!   ([`EndpointDetail`]).
 //!
 //! A record carries ids, counts and grant metadata, never content, a query
 //! string or a secret. The actor column is the tenant-scoped pseudonym of
@@ -31,8 +37,11 @@ pub const VERB_READ: &str = "data-source.read";
 pub const VERB_STEP_UP: &str = "data-source.step-up";
 /// A change to the enrolled step-up factors.
 pub const VERB_FACTOR: &str = "data-source.step-up-factor";
+/// A connection, statement or call through an endpoint broker, or the rows
+/// and bytes it returned (SDS10).
+pub const VERB_ENDPOINT: &str = "data-source.endpoint";
 /// Every verb the data-source audit view lists.
-pub const AUDIT_VERBS: &[&str] = &[VERB_READ, VERB_STEP_UP, VERB_FACTOR];
+pub const AUDIT_VERBS: &[&str] = &[VERB_READ, VERB_STEP_UP, VERB_FACTOR, VERB_ENDPOINT];
 
 /// The policy version stamped on these records: the data-access policy is
 /// configuration, not a versioned organization policy, so the stamp names the
@@ -150,4 +159,16 @@ pub async fn append(
         .await
         .map(|_| ())
         .map_err(|error| error.to_string())
+}
+
+/// The detail of a [`VERB_ENDPOINT`] record: the agent session and the
+/// broker's event (`ah_endpoint_broker::AuditEvent`: its kind, the source,
+/// the protocol, the operation's shape and digest, the approval, the rows
+/// and bytes).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EndpointDetail<'a> {
+    pub principal: AuditPrincipal,
+    #[serde(flatten)]
+    pub event: &'a ah_endpoint_broker::AuditEvent,
 }

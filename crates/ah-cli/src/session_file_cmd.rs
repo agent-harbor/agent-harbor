@@ -567,7 +567,7 @@ pub(crate) struct NativeReadOptions<'a> {
 
 /// Where a conversion writes.
 #[derive(Debug, Clone)]
-enum ConvertOutput {
+pub(crate) enum ConvertOutput {
     /// This file. For a stem-keyed target its name must be
     /// `<session-id>.<ext>`.
     File(PathBuf),
@@ -1004,7 +1004,7 @@ pub(crate) async fn resolve_target_version(
 
 /// Resolve the converted session's ID and working directory for `target`
 /// (R3, R4).
-fn resolve_target_identity(
+pub(crate) fn resolve_target_identity(
     source: &SourceIdentity,
     overrides: &IdentityOverrides,
     target: SessionFileAgent,
@@ -1020,7 +1020,7 @@ fn resolve_target_identity(
 /// The file a conversion writes: `<dir>/<session-id>.<ext>` for a directory;
 /// an explicit file as given, refused for a stem-keyed target when its name
 /// is not the session ID (R3).
-fn target_output_path(
+pub(crate) fn target_output_path(
     output: ConvertOutput,
     session_id: &str,
     target: SessionFileAgent,
@@ -1028,7 +1028,23 @@ fn target_output_path(
     let extension = target.default_extension();
     match output {
         ConvertOutput::Directory(dir) => {
-            Ok(dir.join(session_identity::output_file_name(session_id, extension)))
+            // The ID may come from the source's own metadata (an AHR or a
+            // native file someone else wrote), and the file name is made from
+            // it: refuse one that would name a file outside `dir`.
+            let name = session_identity::output_file_name(session_id, extension);
+            let mut components = Path::new(&name).components();
+            let single_file_name = matches!(
+                (components.next(), components.next()),
+                (Some(std::path::Component::Normal(_)), None)
+            );
+            if session_id.is_empty() || session_id.contains(['/', '\\']) || !single_file_name {
+                bail!(
+                    "session ID {session_id:?} cannot name a file in {}; pass --session-id \
+                     <id> or --output <file>",
+                    dir.display()
+                );
+            }
+            Ok(dir.join(name))
         }
         ConvertOutput::File(file) => {
             session_identity::check_output_file_name(
@@ -1278,6 +1294,42 @@ pub(crate) fn recorded_timeline(path: &Path) -> Result<ObservedEventTimeline> {
     Ok(timeline)
 }
 
+/// What reading an AHR recording into a timeline kept and what it left out:
+/// the coverage an AHR import reports (`specs/Agent-Session-Supervision.md`
+/// §7.3: the covered AHR sequence, the unsupported event types, whether the
+/// result is lossless).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct AhrReadCoverage {
+    /// Agent-event records in the recording.
+    pub agent_events: usize,
+    /// The highest AHR event sequence (`event_idx`) read: the history is
+    /// covered up to and including it. `None` for a recording without agent
+    /// events.
+    pub covered_event_seq: Option<u64>,
+    /// Events of the timeline the writer receives.
+    pub timeline_events: usize,
+    /// Tool results joined to their call by `tool_execution_id`.
+    pub paired_tool_results: usize,
+    /// Tool results whose call is not in the recording, kept on their own
+    /// (`ObservedEventKind::tool_result_without_call`).
+    pub unpaired_tool_results: usize,
+    /// Native records `ah session import` carried raw (no conversation
+    /// content of their own; they are not written to the target).
+    pub raw_native_records: usize,
+    /// Agent events that map to no timeline event, by `SessionEvent` type
+    /// (lifecycle, status, LLM-request and the other non-conversation kinds).
+    pub not_imported: BTreeMap<String, usize>,
+}
+
+impl AhrReadCoverage {
+    /// Whether every agent event reached the timeline. Conservative: a raw
+    /// native record or an event type the writers have no form for makes the
+    /// import lossy, even when the record held no conversation content.
+    pub fn lossless(&self) -> bool {
+        self.raw_native_records == 0 && self.not_imported.is_empty()
+    }
+}
+
 /// The timeline of an AHR recording, and what its `SessionInfo` events and
 /// path say about its identity. The process working directory is never
 /// consulted (R4): without a recorded cwd the timeline's is empty.
@@ -1286,6 +1338,26 @@ fn ahr_events_to_timeline(
     target_agent_type: AgentType,
     events: &[AhrEvent],
 ) -> Result<(ObservedEventTimeline, SourceIdentity)> {
+    ahr_events_to_timeline_with_coverage(path, target_agent_type, events)
+        .map(|(timeline, identity, _)| (timeline, identity))
+}
+
+/// [`ahr_events_to_timeline`], with what the read kept and left out.
+///
+/// A `ToolUse` and the `ToolResult` that carries its `tool_execution_id` are
+/// one call: the result completes the `ToolExecution` the call produced, as
+/// a native transcript's reader pairs them (`specs/Native-Session-Migration.md`
+/// R2), so a writer emits the call with its output. A result whose call is not
+/// in the recording is kept on its own, with the call's ID. A `Thought` is
+/// thinking only when its `reasoning` is the recorder's thinking marker
+/// ([`crate::session_import::THINKING_REASONING`]); any other `Thought` is
+/// assistant text, which is how the live recorder and `ah session import`
+/// write it.
+pub(crate) fn ahr_events_to_timeline_with_coverage(
+    path: &Path,
+    target_agent_type: AgentType,
+    events: &[AhrEvent],
+) -> Result<(ObservedEventTimeline, SourceIdentity, AhrReadCoverage)> {
     let mut identity = SourceIdentity {
         path_session_id: session_identity::ahr_path_session_id(path),
         ..SourceIdentity::default()
@@ -1294,7 +1366,11 @@ fn ahr_events_to_timeline(
         identity.path_session_id.clone().unwrap_or_default(),
         PathBuf::new(),
     );
-    let mut kinds = Vec::new();
+    let mut coverage = AhrReadCoverage::default();
+    let mut kinds: Vec<(String, ObservedEventKind, DateTime<Utc>, u64)> = Vec::new();
+    // The open calls of the recording, by `tool_execution_id`: the index of
+    // their `ToolExecution` in `kinds`.
+    let mut calls: HashMap<String, usize> = HashMap::new();
     for (index, event) in events.iter().enumerate() {
         let AhrEvent::AgentEvent {
             ts_ns,
@@ -1305,14 +1381,46 @@ fn ahr_events_to_timeline(
         else {
             continue;
         };
-        let Some(kind) = ahr_agent_event_payload_to_observed_kind(*event_kind_tag, payload)? else {
-            continue;
+        coverage.agent_events += 1;
+        coverage.covered_event_seq =
+            Some(coverage.covered_event_seq.unwrap_or(0).max(u64::from(*event_idx)));
+        let decoded = match ahr_agent_event_payload_to_observed_kind(*event_kind_tag, payload)? {
+            DecodedAhrPayload::Kind(kind) => kind,
+            DecodedAhrPayload::ToolUse { kind, execution_id } => {
+                if !execution_id.is_empty() {
+                    calls.insert(execution_id, kinds.len());
+                }
+                kind
+            }
+            DecodedAhrPayload::RawNativeRecord => {
+                coverage.raw_native_records += 1;
+                continue;
+            }
+            DecodedAhrPayload::NotImported(event_type) => {
+                *coverage.not_imported.entry(event_type).or_default() += 1;
+                continue;
+            }
         };
+        // A result completes the call it names, when the recording holds it.
+        if let Some(call_index) = decoded.tool_result_call_id().and_then(|id| calls.remove(id)) {
+            if let (
+                ObservedEventKind::ToolExecution { result, .. },
+                Some((_, ObservedEventKind::ToolExecution { result: slot, .. }, _, _)),
+            ) = (&decoded, kinds.get_mut(call_index))
+            {
+                *slot = result.clone();
+                coverage.paired_tool_results += 1;
+                continue;
+            }
+        }
+        if decoded.tool_result_call_id().is_some() {
+            coverage.unpaired_tool_results += 1;
+        }
         if let ObservedEventKind::SessionInfo {
             session_id,
             cwd,
             metadata: agent_metadata,
-        } = &kind
+        } = &decoded
         {
             if !session_id.is_empty() {
                 metadata.session_id = session_id.clone();
@@ -1334,7 +1442,7 @@ fn ahr_events_to_timeline(
         }
         kinds.push((
             format!("ahr-{event_idx}-{index}"),
-            kind,
+            decoded,
             ns_to_datetime(*ts_ns),
             *event_idx as u64,
         ));
@@ -1349,25 +1457,57 @@ fn ahr_events_to_timeline(
             pty_byte_offset,
         ));
     }
-    Ok((timeline, identity))
+    coverage.timeline_events = timeline.len();
+    Ok((timeline, identity, coverage))
+}
+
+/// What one AHR agent-event payload is to the timeline.
+enum DecodedAhrPayload {
+    /// A timeline event.
+    Kind(ObservedEventKind),
+    /// A tool call, with the `tool_execution_id` its result names.
+    ToolUse {
+        kind: ObservedEventKind,
+        execution_id: String,
+    },
+    /// A native record `ah session import` carried raw.
+    RawNativeRecord,
+    /// A `SessionEvent` of this type, which maps to no timeline event.
+    NotImported(String),
 }
 
 fn ahr_agent_event_payload_to_observed_kind(
     event_kind_tag: u8,
     payload: &[u8],
-) -> Result<Option<ObservedEventKind>> {
+) -> Result<DecodedAhrPayload> {
     if let Some(imported) = imported_payload_to_observed_kind(payload) {
-        return Ok(imported);
+        return Ok(match imported {
+            Some(kind) => DecodedAhrPayload::Kind(kind),
+            None => DecodedAhrPayload::RawNativeRecord,
+        });
     }
     if let Ok(event) = serde_json::from_slice::<SessionEvent>(payload) {
-        return Ok(rest_session_event_to_observed_kind(event));
+        let execution_id = match &event {
+            SessionEvent::ToolUse(tool) => Some(bytes_to_string(tool.tool_execution_id.clone())),
+            _ => None,
+        };
+        let event_type = session_event_type_name(&event);
+        return Ok(
+            match (rest_session_event_to_observed_kind(event), execution_id) {
+                (Some(kind), Some(execution_id)) => {
+                    DecodedAhrPayload::ToolUse { kind, execution_id }
+                }
+                (Some(kind), None) => DecodedAhrPayload::Kind(kind),
+                (None, _) => DecodedAhrPayload::NotImported(event_type),
+            },
+        );
     }
     if let Ok(kind) = serde_json::from_slice::<ObservedEventKind>(payload) {
-        return Ok(Some(kind));
+        return Ok(DecodedAhrPayload::Kind(kind));
     }
     if let Ok(text) = std::str::from_utf8(payload) {
         if !text.trim().is_empty() {
-            return Ok(Some(ObservedEventKind::AgentMessage {
+            return Ok(DecodedAhrPayload::Kind(ObservedEventKind::AgentMessage {
                 content: text.to_string(),
                 is_thinking: false,
             }));
@@ -1377,6 +1517,15 @@ fn ahr_agent_event_payload_to_observed_kind(
         "AHR agent event tag {} has a payload that is neither REST SessionEvent JSON nor ObservedEventKind JSON",
         event_kind_tag
     )
+}
+
+/// The wire `type` of a `SessionEvent` (`status`, `llm_request`, …), for the
+/// coverage report.
+fn session_event_type_name(event: &SessionEvent) -> String {
+    serde_json::to_value(event)
+        .ok()
+        .and_then(|value| value.get("type").and_then(|kind| kind.as_str()).map(str::to_string))
+        .unwrap_or_else(|| "unknown".to_string())
 }
 
 /// What a payload that `ah session import` wrote with its extension object
@@ -1418,9 +1567,12 @@ fn rest_session_event_to_observed_kind(event: SessionEvent) -> Option<ObservedEv
         SessionEvent::UserInput(input) => Some(ObservedEventKind::UserMessage {
             content: bytes_to_string(input.content),
         }),
+        // Assistant text and thinking are both `Thought`s; the recorder marks
+        // thinking in `reasoning` (`session_import::THINKING_REASONING`).
         SessionEvent::Thought(thought) => Some(ObservedEventKind::AgentMessage {
+            is_thinking: thought.reasoning.as_deref()
+                == Some(crate::session_import::THINKING_REASONING.as_bytes()),
             content: bytes_to_string(thought.thought),
-            is_thinking: true,
         }),
         SessionEvent::Log(log) => {
             let level = match log.level {
@@ -2973,7 +3125,7 @@ fn is_inside_opencode_json_storage(path: &Path) -> bool {
 
 /// The writer for `agent`, stamping `target_version` where the format
 /// carries a version ([`resolve_target_version`]).
-fn writer_for_agent(
+pub(crate) fn writer_for_agent(
     agent: SessionFileAgent,
     target_version: Option<&TargetVersion>,
 ) -> Result<Box<dyn AgentSessionWriter>> {
@@ -3033,7 +3185,7 @@ fn writer_for_agent(
     Ok(writer)
 }
 
-fn write_session_content(
+pub(crate) fn write_session_content(
     output: &Path,
     content: &SessionFileContent,
     overwrite: bool,
@@ -3162,7 +3314,7 @@ pub(crate) fn read_ahr_events(path: &Path) -> Result<Vec<AhrEvent>> {
         .with_context(|| format!("failed to read AHR recording {}", path.display()))
 }
 
-fn read_ahr_records(path: &Path) -> Result<Vec<Record>> {
+pub(crate) fn read_ahr_records(path: &Path) -> Result<Vec<Record>> {
     reject_json_recording_file(path)?;
     let mut reader = AhrReader::new(path)
         .with_context(|| format!("failed to open AHR recording {}", path.display()))?;
@@ -3562,6 +3714,30 @@ mod tests {
     use ah_recorder::{AhrWriter, WriterConfig};
     use std::io::Write as _;
     use tempfile::TempDir;
+
+    /// A session ID read from the source names the output file, so one that
+    /// holds a path separator is refused rather than writing outside the
+    /// output directory (`resume-ahr` and `export` of a crafted AHR).
+    #[test]
+    #[serial_test::parallel(env)]
+    fn a_session_id_never_names_a_file_outside_the_output_directory() {
+        let dir = PathBuf::from("/out");
+        for id in ["../escape", "a/b", "/abs", "a\\b", ""] {
+            let result = target_output_path(
+                ConvertOutput::Directory(dir.clone()),
+                id,
+                SessionFileAgent::Goose,
+            );
+            assert!(result.is_err(), "{id:?} must be refused, got {result:?}");
+        }
+        let path = target_output_path(
+            ConvertOutput::Directory(dir.clone()),
+            "session-1",
+            SessionFileAgent::Goose,
+        )
+        .expect("a plain ID names a file in the directory");
+        assert_eq!(path.parent(), Some(dir.as_path()));
+    }
 
     /// A converted file is named with the extension of the format its writer
     /// produces, for every agent that has a writer (Copilot is read-only), so
@@ -5753,7 +5929,9 @@ mod tests {
             Some("session-abc")
         );
         assert_eq!(result.cwd, None);
-        assert_eq!(result.input_events, 4);
+        // Four agent events, three timeline events: the result completes its
+        // call (FSA7), so the call is written with its output.
+        assert_eq!(result.input_events, 3);
         assert!(result.output_bytes > 0);
         let output_text = std::fs::read_to_string(output).expect("read exported session file");
         assert!(output_text.contains("session_meta"));
@@ -5867,10 +6045,20 @@ mod tests {
         )
         .await
         .expect("export imported AHR");
-        // Every frame but the native records carried raw is a timeline event.
+        // Every frame but the native records carried raw is a timeline event,
+        // except a tool result, which completes its call's event (FSA7).
+        let (_, _, coverage) =
+            ahr_events_to_timeline_with_coverage(&output, AgentType::Codex, &events)
+                .expect("coverage");
+        assert!(
+            coverage.paired_tool_results > 0,
+            "the fixture's result pairs"
+        );
         assert_eq!(
             roundtrip.input_events as u64,
-            result.output_events as u64 - result.stats.raw_records
+            result.output_events as u64
+                - result.stats.raw_records
+                - coverage.paired_tool_results as u64
         );
         let roundtrip_text = std::fs::read_to_string(roundtrip_native).expect("read roundtrip");
         assert!(roundtrip_text.contains("Please inspect this repository"));

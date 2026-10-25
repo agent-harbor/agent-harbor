@@ -86,6 +86,9 @@ ah-domain-types = { workspace = true, features = ["clap"] }
 # Egress (domain) broker: the domain-approval endpoints bridge to the reused
 # PendingRegistry<DomainApprovalRequest> seam (EG1).
 ah-egress-broker = { workspace = true }
+# Authenticated endpoints (SDS10): the per-session protocol brokers the
+# executor starts for granted `endpoint:<name>` sources.
+ah-endpoint-broker = { workspace = true }
 # Shared execution profiles (WA4): resolution, pure preview and publication.
 ah-execution-profiles = { workspace = true }
 # Executor pull-RPC protocol (Milestone M15 — Executor-Enrollment).  Used
@@ -107,6 +110,8 @@ ah-project-materializer = { workspace = true }
 # PolicyScope vocabulary the sudo-approval endpoints bridge to.
 ah-sudo-broker = { workspace = true }
 ah-user-presence = { workspace = true }
+# SDS10: endpoint credentials are vault service credentials (`vault:<name>`).
+ah-vault = { workspace = true }
 config-core = { workspace = true }
 
 # Database
@@ -373,6 +378,9 @@ ah-cred-test-server = { path = "../ah-cred-test-server" }
 # hermetic `FormBrowser`, which is test support only.
 ah-credentials = { workspace = true, features = ["test-support"] }
 ah-domain-types = { workspace = true }
+# SDS10: the password-requiring PostgreSQL cluster of the endpoint broker
+# daemon tests.
+ah-endpoint-broker = { workspace = true, features = ["test-support"] }
 # The hosted operation-execution tests connect executors through the
 # production enrollment pool, which takes `ah-enroll-config` entries.
 ah-enroll-config = { workspace = true }
