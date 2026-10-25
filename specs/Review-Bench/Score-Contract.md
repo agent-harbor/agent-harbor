@@ -28,21 +28,22 @@ snapshot, or a named one with `?snapshot=<id>`. An invented example:
   },
   "supervisors": [
     {
-      "config_digest": "sha256:9a1e…",
+      "config_digest": "sha256:9a1e5c07",
       "decisions": 1310,
       "checks": "full",
-      "sensitivity": 0.91,
-      "specificity": 0.84,
-      "planted_findings": 412,
       "accepted_without_evidence": 0.02,
       "contradicted_rejections": 0.03,
       "missing_records": 0.01,
-      "self_agreement": 0.93,
-      "order_stability": 0.95,
-      "canaries": { "run": 120, "accepted": 0 },
-      "check_judge_agreement": 0.89,
-      "check_sample": 66,
-      "related_acceptance_gap": { "estimate": 0.02, "low": -0.03, "high": 0.07 },
+      "position_effect": { "estimate": 0.01, "low": -0.02, "high": 0.04 },
+      "comparison_order_effect": { "estimate": 0.03, "low": -0.04, "high": 0.1 },
+      "accepted_then_reverted": 0.01,
+      "rejected_but_real": 0.02,
+      "family_match_effect": {
+        "basis": "randomized",
+        "related_decisions": 214,
+        "acceptance": { "estimate": 0.02, "low": -0.03, "high": 0.07 },
+        "fix_grade": { "estimate": 0.04, "low": -0.02, "high": 0.1 }
+      },
       "status": "ok"
     }
   ],
@@ -80,18 +81,19 @@ snapshot, or a named one with `?snapshot=<id>`. An invented example:
       "precision": {
         "estimate": 0.79,
         "low": 0.73,
-        "high": 0.85,
-        "corrected": 0.84
+        "high": 0.85
       },
       "recall": {
         "estimate": 0.62,
         "low": 0.51,
         "high": 0.72,
-        "source": "escaped-defects",
+        "source": "match",
         "basis": 31
       },
       "yield_per_review": { "estimate": 2.43, "low": 2.05, "high": 2.81 },
       "unique_yield_per_review": { "estimate": 0.71, "low": 0.52, "high": 0.92 },
+      "fix_quality": { "rating": 1042, "low": 961, "high": 1124, "comparisons": 64 },
+      "match_rating": { "rating": 1018, "low": 913, "high": 1122, "comparisons": 40 },
       "value_score": {
         "estimate": 1.16,
         "low": 0.74,
@@ -133,14 +135,19 @@ snapshot, or a named one with `?snapshot=<id>`. An invented example:
   Splitting it across accounts is the consumer's decision.
 - **Provenance.** `board` is `operator` or `global`, and a document counts
   decisions from that board's source only. `sources` lists the run sources
-  counted (`production`, `panel`, `shadow`, `corpus`). `methodology_version`
+  counted; this version defines only `production`. `methodology_version`
   names the [methodology write-up](Methodology-Write-Up.md) version.
   `supervisors` describes each supervisor configuration whose decisions the
   snapshot counts, with the results of its
-  [checks](Supervisor-Checks.md): calibration from replays (`sensitivity`,
-  `specificity`, `planted_findings`), the mechanical disagreement rates,
-  `self_agreement`, `order_stability`, `canaries`, `check_judge_agreement`
-  over `check_sample` findings, and `related_acceptance_gap` with its interval.
+  [checks](Supervisor-Checks.md), all of which cost no tokens: the mechanical
+  disagreement rates, `position_effect` (acceptance by presentation position)
+  and `comparison_order_effect` (the grade of the fix shown first, as a score
+  above 1/2), both with intervals, the later-outcome rates
+  `accepted_then_reverted` and `rejected_but_real`, and
+  `family_match_effect`: the difference in acceptance rate and in
+  fix-comparison grade between related and unrelated supervisors, with their
+  intervals, its `basis` (`randomized` or `observational`) and sample size
+  ([Supervisor checks § 3](Supervisor-Checks.md#3-the-supervisors-family-effect-measured-by-randomization)).
   `checks` is `full`, `partial` or `none` (decisions from `record` mode whose
   checks have not run yet), and `status` is `ok`, `erratic` or `biased`.
   `decision_vocabulary_version` names the definitions the decisions were made
@@ -149,7 +156,7 @@ snapshot, or a named one with `?snapshot=<id>`. An invented example:
 - **Scoring.** `scoring.lambda` is the $\lambda$ used, and
   `orderings_hold_for_lambda` the range over which the snapshot's orderings
   are unchanged ([Scoring § The value score](Scoring.md#the-value-score-and-lambda)).
-- **Assignment.** `assignment` is `rotated`, `panel` or `operator-chosen`
+- **Assignment.** `assignment` is `rotated` or `operator-chosen`
   ([Data sources](Data-Sources.md#production-reviews-are-the-primary-source)).
 - **Value.** `value_score` and `value_per_unit` are the two value signals.
   `value_per_unit` is absent when consumption is unknown, and is never filled
@@ -160,12 +167,19 @@ snapshot, or a named one with `?snapshot=<id>`. An invented example:
   `invalid_reasons` splits invalid findings into rejected evidence and
   rejected fixes, and `undecided_causes` names why findings went undecided.
 - **Precision and recall.** `precision.estimate` and its interval are the raw
-  figure from the supervisor's decisions. `corrected` is the
-  calibration-corrected one, absent when the supervisor is too weak to correct
-  for. `prediction_powered`, with the number of gold labels behind it, appears
+  figure from the supervisor's decisions, with no calibration correction
+  ([Scoring § Precision](Scoring.md#precision)). `prediction_powered`, with the number of gold labels behind it, appears
   only when the window holds enough sampled gold labels. `recall` names its
-  `source` (`escaped-defects` or `ground-truth`) and its basis, and is absent
-  when neither exists.
+  `source` (`match` in this version) and its basis, the number of known
+  defects behind it, and is absent when the contestant shared no role with
+  another in any run
+  ([Scoring § Recall](Scoring.md#recall)).
+- **Ratings.** `fix_quality` and `match_rating` are Bradley–Terry ratings on
+  the Elo scale, with bootstrap intervals and the number of comparisons behind
+  them ([Match ratings](Match-Ratings.md)). Each is absent when the contestant
+  has no comparisons, and carries `"status": "insufficient"` when it has too
+  few or is not connected to the comparison graph. `orderings` may order a
+  pair on either measure, but never on an `insufficient` rating.
 - **Consumption.** `consumption_per_review` covers one contestant's whole part
   in a review, and is the denominator of `value_per_unit`.
   `consumption_per_session` covers one reviewer session. The unit
@@ -176,13 +190,13 @@ snapshot, or a named one with `?snapshot=<id>`. An invented example:
 - **Confidence.** `confidence` is `ok`, `insufficient` (below the evidence
   threshold; the estimates are present but must not be used to order models)
   or `degraded` (a counted supervisor configuration is `erratic` or `biased`,
-  its correction is too weak, or the contestant's undecided rate differs from
-  its peers'). Consumers
+  or the contestant's undecided rate differs from its peers'). Consumers
   treat anything other than `ok` as no signal. No count of human labels enters
   it.
 - **Orderings.** `orderings` lists `{ "higher", "lower", "measure" }` triples,
   by contestant ID, for each pair of `ok` entries whose difference on
-  `value_score` or `value_per_unit` excludes zero. A pair not listed is not
+  `value_score`, `value_per_unit`, `fix_quality` or `match_rating` excludes
+  zero. A pair not listed is not
   ordered, whatever its marginal intervals show.
 - **Absence.** A model missing from `entries` has no evidence. The contract
   never carries a fabricated default score.

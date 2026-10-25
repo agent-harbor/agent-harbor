@@ -1,0 +1,42 @@
+#+TITLE: The account-limits parsers never read Codex model and reset-credit fields
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-25
+  :observed_in: agent-harbor @ 57e007a8561 and third-party/codex @ e1b9c9457c, by reading the code; no live account was used
+  :area: crates/ah-account-limits/src/bodies.rs (chatgpt_v1_parse), crates/ah-account-limits/src/headers.rs (codex)
+  :END:
+
+* Observed
+
+  The Codex client reads three things that Agent Harbor's ChatGPT parsers do not
+  (a search of =crates/= finds none of the three names):
+
+  - =normal_model_slug= of each =additional_rate_limits[]= entry (the model the
+    additional limit belongs to;
+    =third-party/codex/codex-rs/backend-client/src/types.rs=);
+  - =rate_limit_reset_credits.available_count= of the usage body, and the
+    list and consume calls behind it;
+  - the =x-codex-active-limit= response header, which names the limit a
+    request counted against.
+
+  So the store cannot map a Codex per-model window to a model, and it cannot
+  count a banked reset as an arrival.
+
+* Expected
+
+  =specs/Account-Limits-Dashboard.md= (AL8 usage bodies, AL2 headers) and
+  =specs/Credentials-Management.md= data contract questions 1, 2, 10 and 11
+  need a model identity for per-model windows and the count of banked resets.
+  Not specified: the storage of the raw model string. Proposed: keep the
+  provider's raw string next to the canonical model id, as question 11 asks.
+
+* Why it was not fixed
+
+  Found during the 2026-10-25 desk research; documentation only.
+
+* Workaround
+
+  Per-model windows are stored by their limit id, which usually names the
+  feature; the model is not recoverable from it.

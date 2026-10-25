@@ -7,21 +7,15 @@ Serves: [RVB-AREQ9](Requirements.md#rvb-areq9-measurement-never-changes-the-code
 - **Reviewer isolation is unchanged.** Reviewer sessions keep the launch
   envelope and credential isolation that `ah review` already applies. Each sees
   only its own agent's credentials.
-- **Checks are sandboxed like reviewers.** Replays, mechanical re-runs and
-  check judges run in checkouts of their own, after the reviewed run has
-  finished, and treat findings as external content. Planted findings exist only
-  in replays. A check never writes to a reviewer's branch, a coordinator branch or the
-  subject's branches.
-- **Eligibility is checked, never assumed.** A contestant, a supervisor and a
-  check judge are each checked against the subject repository's account
+- **Checks are mechanical and sandboxed.** The supervisor checks re-run
+  tests in checkouts of their own, after the reviewed run has finished, and
+  treat findings as external content. They launch no agent. A check never
+  writes to a reviewer's branch, a coordinator branch or the subject's
+  branches.
+- **Eligibility is checked, never assumed.** A contestant and a supervisor
+  drawn by rotation are each checked against the subject repository's account
   routing restrictions before they are planned. An ineligible one is recorded,
-  never substituted silently. Replays and check judges of a governed
-  repository's findings use only providers its routing allows, and a check
-  with no eligible configuration is recorded as not run.
-- **Panel runs cannot land.** Panel runs refuse any merge or push policy other
-  than `manual`/`never`, and never build a coordinator branch from more than
-  one contestant's work. Each contestant has its own coordinator branch, also
-  between the stages of a plan, and it never lands on the subject's branches.
+  never substituted silently.
 - **Nothing private is published.** The contract, the CLI's `--json` score
   output, the REST response and the public board pages are scanned in tests
   for seeded secret strings, seeded source text and seeded project names, and

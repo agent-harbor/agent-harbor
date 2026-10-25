@@ -1297,7 +1297,10 @@ off until a limit window resets, even though other accounts of the same agent ar
 depletion goal ("leave no quota on the table") pushes the selector toward exactly that outcome:
 the account closest to its reset is the one it drains hardest. Two further costs sit beside it.
 Driving too many sessions through one account hits its 5-hour limit, and a provider that meters
-that window invalidates the prompt caches of **every** session then running on the account, so the
+that window stalls **every** session then running on the account; a stall longer than the prompt-cache
+lifetime makes each of them re-read its whole context into a cold cache (research 2026-10-25: the
+documents support this mechanism, not an invalidation by the limit itself, which stays a
+hypothesis for probe P8 to measure, [S3](#mas-research)), so the
 cost of one over-admission is paid by sessions that did nothing wrong. And an operator who holds
 many accounts wants them drained quickly, because providers occasionally reset every account at
 once and quota drained before such a reset is worth more than quota still on the table after it.
@@ -1337,8 +1340,13 @@ traces exist, on recorded metadata.
 
 - **`MAS-AREQ2` — Launching sessions does not make an account hit its 5-hour limit**:
   - _Outcome_: Starting sessions on an account does not exhaust that account's 5-hour usage window.
-    Hitting it is costly because it invalidates the provider's prompt caches for every concurrent
-    session on the account, so the harm falls on sessions that did nothing wrong. The operator sets
+    Hitting it has a high cost, which the operator holds: it stalls every concurrent session on the
+    account, so the harm falls on sessions that did nothing wrong. _Revised 2026-10-25: the earlier
+    text said a limit hit invalidates the provider's prompt caches. The mechanism by which a hit
+    costs provider cache is not established (the documents support a cold re-read after a stall
+    longer than the cache lifetime, not an invalidation by the limit itself,
+    [S3](#mas-research)), so it is a hypothesis to be measured by the experiment of probe P8, not
+    a fact; the outcome and the measure below are unchanged._ The operator sets
     how much headroom to keep in the window (default 15%). The outcome holds whether the operator
     or an automated run launches the session, and holds more weakly, but measurably, when Agent
     Harbor's expectation of how fast sessions spend is wrong.
@@ -1351,8 +1359,8 @@ traces exist, on recorded metadata.
     decrease as the error grows. Launches the operator forced (a named
     account, or an explicit override after a warning) and spending outside Agent Harbor are
     counted and reported apart.
-  - _Rationale_: One over-admission costs every concurrent session's cache, so it is worth more
-    than any scoring preference.
+  - _Rationale_: One over-admission stalls every concurrent session on the account (and, if the
+    cache hypothesis above holds, their caches), so it is worth more than any scoring preference.
   - _Observation_: a metric of 5-hour limit events per account window, split by cause (placed by
     Agent Harbor, forced, outside), and an audit event per forced launch.
 
@@ -1515,6 +1523,8 @@ constraints force, stated so that they can be tested directly on any implementat
 ([Entitlement gating](#mas-entitlement)): an unknown entitlement for a need that requires a known
 one is not a neutral input, and the escalation keeps `MAS-INV6` intact for interactive launches.
 
+**Proposed amendments, pending the operator** (OD-19, OD-21 of the [decision table](#mas-operator-decisions); the rows above are the shipped wording until approved): `MAS-INV6` launches a scheduled or automated launch with a flag after the bound, which `MAS-INV17` forbids when the only candidates are entitlement-unknown, so the bound clause would read "except for entitlement-unknown, which stays deferred and reported"; `MAS-INV5` keeps a session-affinity binding outside every mechanism, which the affinity row of the entitlement table does not honor for a binding that cannot serve, so it would add "except a binding to an account that cannot serve the need".
+
 <a id="mas-design"></a>
 
 #### Proposed design (hypotheses to be validated)
@@ -1587,6 +1597,15 @@ accounts only (conservative for the model, neutral for the others). A model with
 account, no calibrated capacity ([Capacity units](#mas-forecast)) or no usable forecast has no
 plan, and selection is exactly the current `Auto`, with the `model_access_unknown` audit note.
 
+_Research flag (2026-10-25, [C2, C3](#mas-research)): the map's `access` cannot say that a model is
+reachable only by paying usage credits (Claude Fable and the 1M-token context, by plan and seat) or
+only after an administrator enables it (ChatGPT Enterprise and Edu, Claude Enterprise). Add an
+`access_basis` (`included`, `credits_only`, `admin_enabled`) next to `access`; `credits_only` is neither a
+candidate nor supply unless the operator opts in, and `admin_enabled` stays `unknown` until a listing or
+a denial says otherwise. Source 2 (observed denial) also needs a classifier that does not exist yet.
+In practice the scarcity of a model comes from source 3 (a per-model limit window) far more often than
+from source 5 (the plan catalog), which stays a weak hint._
+
 <a id="mas-entitlement"></a>
 
 #### Entitlement gating (design for `MAS-AREQ6`)
@@ -1650,6 +1669,21 @@ selection treats exactly as today, and `ah credentials status` says so instead o
 check. Gating is therefore exact where a signal exists and honestly absent where it does not, for
 every provider in the registry.
 
+_Research update to the signal contract (2026-10-25, [C1, S2](#mas-research))._ The order of the rows
+above is not the order of trust. For ChatGPT, the polled `plan_type` of `wham/usage` (a required field
+of the payload) and `GET wham/accounts/check` (a per-account plan that Codex's client documents as
+independent of token claims) are the **primary** signals: the id-token claim is frozen at issue, Codex
+refreshes the token only when the access token is within 5 minutes of its expiry, and a refresh answer
+may carry no id token, so the claim is the fallback and its age is bounded only by the access-token
+lifetime (not found; probe P1). For Claude,
+`GET /api/oauth/profile` (observed in Claude Code's traffic, needs the `user:profile` scope, rejects a
+setup token) is a better source than the stored `subscriptionType`, which Agent Harbor's refresh never
+rewrites and which third-party reports show misreporting for some subscribers; capture
+`rateLimitTier` as well. For Gemini the label is `paidTier.id` else `currentTier.id`, the id set is
+open, and the CLI tells Ultra by tier name. For xAI no plan signal was found. The fact is stored per
+source with its own `as_of`, and the state function uses the freshest non-contradicted source. Labels
+are lowercased and trimmed before the label check, and the catalog resolves aliases.
+
 **The plan catalog (data, not code)**
 
 A versioned table shipped inside Agent Harbor, with an optional operator overlay file
@@ -1707,6 +1741,15 @@ kind = "static-key"
 label = "*"
 requires_known = false                 # an API key is not gated by a plan
 ```
+
+_Research on the fixture (2026-10-25, [S1](#mas-research))._ The fixture stays invented, but two of its
+premises are not supported. The official Codex pricing page says Codex is included in the Free and Go
+plans with a narrower model set (the page lists one model for them and two for Plus), so a `free` row that denies the agent is probably wrong and the gating is
+by model; and Plus, Pro and Business share a model set that differs in limits and speed mode, so
+`orion-max` for `pro` only does not follow from the documents. The catalog should also carry capacity
+facts (for example a documented daily request cap per Gemini tier) and a per-window reset rule
+(`utc_calendar`, `pacific_calendar`, `account_fixed_weekly`, `elapsed_from_first_request`). A
+Claude setup-token row may be marked verified for the agent grant (a paid plan is required, official).
 
 Lookup `Grant(label, need)` returns `granted`, `denied` or `unknown`, in this order: an exact
 `(provider, kind, label)` row, then the `*` row of the kind, else `unknown` (a label the catalog
@@ -1907,7 +1950,7 @@ never writes an entitlement fact.
 
 ```toml
 [credentials.selection.entitlement]
-mode = "enforce"            # off | advise | enforce. advise shows what would be excluded and changes nothing
+mode = "enforce"            # off | advise | enforce. advise shows what would be excluded and changes nothing; proposed first default: advise (OD-22)
 max-age = "24h"             # A
 grace = "48h"               # G
 reread-interval = "6h"      # also the detection bound D; every account, selected or not
@@ -2321,8 +2364,12 @@ from the remaining capacity, the time left, and the burn of the live sessions an
 candidate; asking it for every launch keeps the breach rate under the bound without refusing
 launches the account could take.
 
-**Why a constraint and not a score.** Hitting the 5-hour limit invalidates the provider's prompt
-caches of every concurrent session on the account, so one error costs many sessions. The current
+**Why a constraint and not a score.** Hitting the 5-hour limit stalls every concurrent session on the
+account, and a stall longer than the cache lifetime (5 minutes or 1 hour by agent and plan; 5 minutes
+for sub-agents) costs each of them a cold re-read of its context, so one error costs many sessions.
+_(Research 2026-10-25, [S3](#mas-research): this is the mechanism the documents support; that the
+limit hit itself invalidates a cache is a hypothesis for probe P8 to measure, and a real 429's
+effect on a warm entry was never measured; the requirement's outcome does not depend on it.)_ The current
 `five_hour_risk` term only ranks (and a concurrency cap of 2 is both too loose when sessions burn
 fast and too tight when they wait on tests). Admission is therefore a hard filter between the
 exclusions and the scores (`MAS-INV1`). `five_hour_risk` stays as a soft ordering among admitted
@@ -3010,7 +3057,9 @@ contributes nothing and the current `Auto` decides.
   accounts reach a model without spending quota, and an `unknown` or stale denial is harmless
   because it is never an exclusion when it would leave no candidate. _Validation_: SEL-T-414,
   SEL-T-415, SEL-T-701. _Threshold_: precedence table exact; zero launches left without an account
-  by a stale denial. _Fallback_: no `granted` account gives plain `Auto`.
+  by a stale denial. _Fallback_: no `granted` account gives plain `Auto`. _Research 2026-10-25_:
+  source 2 needs a denial classifier that does not exist (C3), `access` needs an `access_basis` (C2),
+  and per-model limit windows (source 3) are the common driver of scarcity, not the catalog.
 - **E2 — Seasonal lognormal demand forecast with backtested spread** ([forecast](#mas-forecast)).
   _Serves_ AREQ1. _Hypothesis_: hourly buckets with a weekly shape and a lognormal cumulative
   demand give a usable upper quantile at 1 to 7 day horizons. _Validation_: SEL-T-306, SEL-T-307,
@@ -3059,6 +3108,9 @@ contributes nothing and the current `Auto` decides.
   gate would. _Validation_: SEL-T-101..SEL-T-106, SEL-T-109, SEL-T-115..SEL-T-118, X4.
   _Threshold_: breach $\le \beta = 2\%$ calibrated; ceilings at 3x and 10x error as in the strategy;
   throughput at least 0.9 of the clairvoyant gate. _Fallback_: `Unavailable`, the concurrency cap.
+  _Research 2026-10-25_: subscription windows give percentages only, so $\hat C_5$ must be calibrated
+  per `(account, model class, mode)` (C4); several providers bind on a daily or per-minute window or
+  have no five-hour window (C5), which makes `Unavailable` the common case until generalized.
 - **E10 — Gate hysteresis (closed state, 5% band)** ([admission](#mas-admission)). _Serves_ AREQ2,
   AREQ4. _Hypothesis_: a sticky denial damps admit/deny flapping under noisy telemetry. _Validation_:
   SEL-T-107, SEL-T-119, SEL-T-122, X5. _Threshold_: at most 4 admit/deny flips per hour per account
@@ -3075,7 +3127,10 @@ contributes nothing and the current `Auto` decides.
   AREQ3. _Hypothesis_: a 2-day horizon in the pressure term, relaxed to the achievable horizon,
   drains faster than the full window without extra breaches. _Validation_: SEL-T-501..SEL-T-503,
   SEL-T-511..SEL-T-514, X6. _Threshold_: waste within 3 points of the offline optimum with
-  breach rate unchanged. _Fallback_: the full-window pressure (shipped behavior).
+  breach rate unchanged. _Fallback_: the full-window pressure (shipped behavior). _Research
+  2026-10-25_: the window length and the reset rule differ by provider (Claude weekly at a fixed
+  account time, Codex weekly from the first request after a reset), so $W_a$ and $\tau_a$ come from
+  the observation, never from the plan (S4).
 - **E13 — Overdue boost shape and cap** ([horizon](#mas-horizon)). _Serves_ AREQ3. _Hypothesis_: a
   linear boost saturating at 24 h pulls overdue accounts in without beating the gate. _Validation_:
   SEL-T-504, SEL-T-505, SEL-T-511, X6. _Threshold_: overdue accounts drawn down within 1.5 times
@@ -3090,6 +3145,9 @@ contributes nothing and the current `Auto` decides.
   a capped deadline at an announced reset avoids wasted tokens. _Validation_: SEL-T-503,
   SEL-T-508, SEL-T-509, X10. _Threshold_: zero false overdue accounts after an off-schedule reset;
   no token cashed below the stated benefit. _Fallback_: ignore announced resets and tokens.
+  _Research 2026-10-25_: no provider documents an announced reset (question 23), so that rule has no
+  real input today; a Claude token is not headlessly redeemable (documented) and a Codex one is
+  redeemable by an API call that Agent Harbor does not read or make yet (S4, S5).
 - **E16 — Planner-owner placement and policy classes** ([placement](#mas-placement)). _Serves_
   AREQ1, CON1. _Hypothesis_: one owner of the limits store avoids two planners drawing the same
   account. _Validation_: SEL-T-411, SEL-T-412, SEL-T-620, SEL-T-624, SEL-T-625. _Threshold_: overshoot of the
@@ -3100,7 +3158,8 @@ contributes nothing and the current `Auto` decides.
   let the proxy decide as the local launcher does. _Validation_: SEL-T-112, SEL-T-606, SEL-T-708.
   _Threshold_: parity test passes on every fixture; a hint can lower the proxy's 0.9 burn by no
   more than a factor 5; a proxy that does not advertise the fields never receives them. _Fallback_: fields absent means the proxy's own estimate and the interactive
-  class.
+  class. _Research 2026-10-25_: confirmed that the request is closed and that no advertisement exists
+  today (questions 14, 25, 27, S7).
 - **E18 — Advisor stage 1: signals and diagnosis** ([advisor](#mas-advisor)). _Serves_ AREQ5.
   _Validation_: SEL-T-801..SEL-T-804, SEL-T-808, X8. _Threshold_: precision and recall at least 0.9
   on labeled synthetic fleets; stable (no flip under noise within the deadband). _Fallback_: report
@@ -3123,6 +3182,9 @@ contributes nothing and the current `Auto` decides.
   SEL-T-421, SEL-T-422, SEL-T-716, experiment X12. _Threshold_: lookup table exact; zero `entitled`
   from an unlisted label; zero claim-body, token or identifier in any log, row or answer. _Fallback_:
   a provider whose signal is unverified stays in `advise`; its accounts are `not_gated`.
+  _Research 2026-10-25_: the signal order of the contract is reversed for ChatGPT and improved for
+  Claude, and the fact is per source (C1); labels are normalized (S2); the xAI and agy rows stay
+  unverified; the catalog fixture's `free` row is contradicted (S1).
 - **E22 — Fail-closed state function with bounded staleness ($A$ = 24 h, $G$ = 48 h, re-read 6 h)**
   ([state](#mas-entitlement)). _Serves_ AREQ6, AREQ4. _Hypothesis_: tiered freshness (fresh,
   last-known, unknown) with a re-read before use keeps wrong inclusions after a plan change within
@@ -3130,6 +3192,9 @@ contributes nothing and the current `Auto` decides.
   SEL-T-430, SEL-T-434, experiment X11. _Threshold_: zero selections of a not-entitled account
   beyond $D$ after the signal reflects the change; unnecessary exclusions at most 1% of
   entitled-eligible selections (FM-16). _Fallback_: `advise` mode; the observed-denial path alone.
+  _Research 2026-10-25_: with the claim as the only ChatGPT source its age is the access-token lifetime
+  (unknown), so neither $D$ nor FM-16 can be shown; the bounds must apply per source with a polled
+  source primary (C1).
 - **E23 — Interactive escalation: explain, offer, never silent** ([escalation](#mas-entitlement)).
   _Serves_ AREQ6, AREQ4. _Hypothesis_: re-read, then candidate, then a listed offer (confirm,
   name, substitute, wait), with `--account` always available, strands no interactive launch and
@@ -3143,7 +3208,8 @@ contributes nothing and the current `Auto` decides.
   SEL-T-427, SEL-T-428, SEL-T-429, SEL-T-435. _Threshold_: no hold or pool entry on an account that
   lost the model after the next plan run; `reserve_infeasible` with `supply_lost_entitlement` when
   supply falls below the floor; zero sessions moved by the change alone. _Fallback_: supply from
-  `observed_denial` only.
+  `observed_denial` only. _Research 2026-10-25_: a re-bind caused by an entitlement loss needs its own
+  lineage reason (`entitlement_lost`, S6); `credits_only` models are not supply (C2).
 
 <a id="mas-experiments"></a>
 
@@ -3174,6 +3240,13 @@ rule keeps the fallback of the element and files an issue ([Recording failures](
 | X11 | Freshness bounds and re-read cadence of the entitlement state | $A \in \{6, 24, 72\}$ h; $G \in \{24, 48, 96\}$ h; re-read $\in \{1, 6, 24\}$ h; plan-change process (one per account per 60 days) with each signal's lag | Wrong inclusions beyond $D$ must be zero; the widest bounds with unnecessary exclusions at most 1% (FM-16) and the fewest re-reads            |
 | X12 | Does the catalog resolve the labels the fleet really has?     | embedded catalog alone; with overlay; labels replayed from recorded facts                                                                                 | Share of observed `(provider, label)` pairs resolved at least 0.95, else that provider stays in `advise` and the unlisted labels are reported |
 
+**Research effect on the experiments (2026-10-25, [findings](#mas-research)).** `X11` is reshaped: it
+runs per source, its id-token lag levels reach the access-token lifetime (unknown, probe P1), and which
+source is primary is settled by evidence (C1), not by the experiment. `X12` is partly settled for the
+ChatGPT labels (the vocabulary is enumerated in the findings) and still needed for the labels the fleet
+really shows and for Claude and Gemini. `X10` stays: off-schedule resets are real but announced after
+the fact. `X1` to `X9` are unchanged; no experiment became unnecessary.
+
 **Calibrating defaults.** The defaults in this section (the quantile, the margin, the horizon, the
 hysteresis widths and the weights) stand until an experiment's go/no-go result changes them. On
 synthetic traces the result fixes the shipped default; when recorded traces exist the same
@@ -3202,144 +3275,590 @@ table gives.
 
 Open, to be answered by the account-limits campaign; this design assumes no answer.
 
+_Research pass, 2026-10-25._ Each question below carries a **Research** paragraph: ANSWERED (with the
+source and a confidence), PARTLY (what is known and what remains) or STILL OPEN (why research cannot
+settle it and who can). Sources are evidence ids of the [evidence register](#mas-evidence); the
+design changes that follow are in the [research findings](#mas-research). Totals: 10 answered, 33
+partly, 4 open. The numbering is unchanged, and the design still assumes no answer: an answer changes
+the design only where the findings say so.
+
 1. Per-model window granularity: which providers expose a per-model window (as `scope`) in
    `account_limit_windows`, and which put every model in the account-wide window? For the second
    kind, can the store record which models share the window?
+
+   **Research 2026-10-25: PARTLY, high for the code, medium for the providers.** Per-model windows
+   reach the store for three providers. Claude: `seven_day_opus`, `seven_day_sonnet`, other
+   `seven_day_<x>` members and `limits[]` entries of kind `weekly_scoped`, stored as `weekly` with
+   `scope` the normalized model display name. Codex: every `additional_rate_limits[]` entry is its
+   own limit id and becomes the `scope`. Gemini: one `<modelId>/<tokenType>` bucket per model. Every
+   other window is account-wide (`scope = ''`): the Claude five-hour and weekly windows are shared
+   by all models (official), Codex's top-level windows are the account-wide ones with additional
+   limits on top (code), and the Code Assist documents describe one daily count across models
+   although its quota API lists per-model buckets (which one binds is unverified). The store cannot
+   say which models share the account-wide window, and it keeps no mapping from `scope` to a
+   canonical `model_id`: the alias table of this design must supply both. _(EV1, EV2, EV3, EV22,
+   EV32)_
+
 2. Do AL8 usage bodies carry a per-model breakdown (`model_breakdown`, `limits[].scope.model`, a
    Gemini `buckets[]` `modelId`), and is it stored or dropped today?
+
+   **Research 2026-10-25: ANSWERED, high.** Yes, and they are stored (`account_limit_windows` and
+   `account_limit_observations`, `source = proxy_body` or `provider_api`): Claude per-model weekly
+   windows, Codex additional limits, Gemini buckets. Dropped today: the Codex `normal_model_slug`
+   (the model an additional limit belongs to, which Codex's own client reads), the
+   `x-codex-active-limit` header (the limit a request counted against) and
+   `rate_limit_reset_credits`. The legacy `UsageRecord.model_breakdown` is not fed by AL8. Whether
+   the Max-only Fable weekly window appears in the Claude body is unverified (probe P3). _(EV1, EV2,
+   EV17, EV24)_
+
 3. Is the unit of each window (requests, messages, tokens, credits) always known, and where a
    window reports only `used_percent`, can the store keep the paired served units so that capacity
    in units can be calibrated?
+
+   **Research 2026-10-25: ANSWERED, high.** No, and the paired units are not stored. Claude and
+   Codex subscription windows carry `used_percent` only (`unit`, `used` and `limit_value` are NULL).
+   Units appear for credit balances, Gemini buckets (`unit` is the `tokenType`; `used` and
+   `limit_value` are derived from `remainingAmount` and `remainingFraction`) and API-key counters.
+   No served-units series exists per account: per-request token usage exists only as `LlmRequest`
+   events when capture-all is on. For subscriptions, calibrating $\hat C_5$ is therefore required
+   for every plan, not a fallback, and the weights differ by model and speed mode (Codex documents
+   multiples for its fast modes). _(EV2, EV3, EV8, EV29)_
+
 4. Where does the plan/model entitlement come from for each provider: the usage body, a
    plan-catalog lookup, or the first denial? Which `plan_tier` values are stable enough to key a
    catalog on?
+
+   **Research 2026-10-25: PARTLY, high for ChatGPT, medium for Claude and Gemini.** ChatGPT has
+   three sources of different freshness: the id-token claim (frozen at issue), `plan_type` of
+   `wham/usage` (a required field, polled by AL12b) and `GET wham/accounts/check` (a per-account
+   `plan_type` that Codex's client documents as independent of token claims), plus the
+   `usage_not_included` denial. Claude has the stored `subscriptionType` (with `rateLimitTier`) and
+   `GET /api/oauth/profile` (observed in Claude Code traffic, needs `user:profile`, response schema
+   not recorded); the usage body names no plan. Gemini has the `loadCodeAssist` tier. For xAI none
+   was found. Stable labels: ChatGPT has a closed, enumerated vocabulary with aliases (table in the
+   findings); Claude shows `pro`, `max`, `team`, `enterprise` in specs (`free` unverified); Gemini
+   tier ids are an open set. Key the catalog on `(provider, kind, label)` for ChatGPT, on
+   `(label, rateLimitTier)` for Claude and on the id for Gemini, with the documented daily cap as an
+   attribute. _(EV4, EV12, EV14, EV17, EV19)_
+
 5. How is a model-not-available response distinguished from a rate limit in the proxy's
    recording, and can it be recorded as an observation?
+
+   **Research 2026-10-25: PARTLY, medium.** The wire shapes are known for some providers. ChatGPT or
+   Codex: a plan that lacks Codex is a 429 with `error.type = usage_not_included`; a spent window is
+   a 429 `usage_limit_reached` (with `plan_type`, `resets_at`, `limit_window_minutes`,
+   `x-codex-active-limit`); other quota codes (`insufficient_quota`, `credit_balance_exhausted`,
+   spend-limit codes) are a third class; an unsupported model is a 400 `invalid_request` whose
+   message names a model that is not supported with a ChatGPT account (a Codex test fixture,
+   medium). Claude Code prints plan or organization messages for a model ("not available with the
+   Pro plan", "restricted by your organization's settings"); their HTTP status was not found. Claude
+   API: 403 `permission_error`, 404 `not_found_error`, 429 `rate_limit_error`, 400 for a spend limit
+   the user set. Gemini: 404 model not found, 429 `QUOTA_EXHAUSTED` versus `RATE_LIMIT_EXCEEDED`,
+   and a message with `limit: 0`. Agent Harbor records none of this: the recorder reads limit
+   headers and usage bodies only, and the fault classifier has no entitlement class (a
+   `usage_not_included` 429 matches no usage-limit marker, so it is read as a bare limit; defect D1
+   of the findings). _(EV1, EV6, EV16, EV20, EV23, EV27)_
+
 6. Does session history attribute model per request (and per mid-session switch), with token and
    request counts, or only a session-level model?
+
+   **Research 2026-10-25: ANSWERED, high, with the condition that capture-all is on.** Yes, per
+   request: an `LlmRequest` event carries `model`, the full `TokenUsage` (input, output, cache read
+   and creation with the 5-minute and 1-hour split), `serving_credential_account` (per request,
+   because the proxy can switch mid-session) and `is_session_tied`; `cache_gap_samples` keeps
+   (session, request time, surface, model, gap, hit) for session-tied requests. The session row has
+   no model and no counts; a mid-session switch shows as a lineage entry and the first request on
+   the new account. A session-level model is not enough in any case: sub-agents can run on another
+   model than the main session. Counts per model are derivable from the events; they are not stored
+   as a demand series. _(EV7, EV8, EV22)_
+
 7. Retention: AL18 keeps 48 hours / 30 days / 180 days of observations. Are 90 days of hourly
    per-model demand buckets acceptable as a separate table, and who owns pruning?
+
+   **Research 2026-10-25: PARTLY, high.** AL18 covers window history only (48 hours full, hourly for
+   30 days, daily for 180 days) and is not built. A 90-day hourly per-model demand table is a new
+   table with no owner, and its source events (`LlmRequest`) exist only with capture-all on, which
+   is off by default. The size is small (models times 24 times 90 rows per organization). Needs an
+   operator decision on the owner of pruning and on whether per-request model and usage capture is
+   on by default for planner inputs. _(EV8, EV11)_
+
 8. Does an observation for a window reset carry a reliable `reset_at_ms` for every provider that
    scarce models come from, including windows that roll rather than reset at a fixed instant?
+
+   **Research 2026-10-25: PARTLY, medium.** Absolute resets: Claude headers (Unix seconds) and body
+   (`resets_at`), Codex headers and body (`reset_at`; a relative `reset_after_seconds` is converted
+   with the observing clock and marked `reset_basis = relative`), Gemini `resetTime`. No fixed
+   instant: API-key counters (the `-reset` header is the time the bucket is fully replenished) and
+   per-minute windows. A window may legitimately report no reset (Codex's own rule: a 0% window with
+   no length and no reset carries no data). Whether every Claude per-model weekly entry carries
+   `resets_at` is unverified (probe P3). _(EV1, EV2, EV27)_
+
 9. Can multi-device sync (AL17) carry derived rows (access map, `reserve_plan`) with the same
    `org_id` scoping and skew handling as observations?
+
+   **Research 2026-10-25: PARTLY, medium.** Not today: synchronization (AL15 to AL17) moves
+   observations and credential-facts rows, AL17 is not built, and no derived table (access map,
+   `reserve_plan`) exists or is carried. Recommendation, not a finding: do not sync derived rows.
+   They are pure functions of synced observations and are recomputed by the planner owner (E16),
+   which avoids skew handling for them; only `operator` and `observed_denial` access rows are inputs
+   that need carrying. _(EV3, EV11)_
+
 10. Can the collectors tell that a banked reset (`available_resets`) is triggerable headlessly (S6/D6),
     so that the planner may count it as an arrival?
+
+    **Research 2026-10-25: ANSWERED, medium-high.** Claude: no. A Claude limit reset is redeemed in
+    Settings > Usage on the web or Desktop; the help page says the button is not available in Claude
+    Code and mentions no API. One offer restores either the five-hour or the weekly limit and
+    expires at a stated time, so the planner counts 0. Codex: the client has list and consume calls
+    (`wham/rate-limit-reset-credits`; the answer code is `reset`, `nothing_to_reset`, `no_credit` or
+    `already_redeemed`, with `windows_reset`), so a headless trigger exists in principle; Agent
+    Harbor calling it is unverified and the effect is irreversible. AL8 does not read
+    `rate_limit_reset_credits.available_count` from the usage body today. _(EV2, EV17, EV24)_
+
 11. Model identity: what model string does each provider report in limit scopes, usage bodies and
     error bodies (`weekly/opus`, a Gemini `modelId`, a Codex limit name), and can the store keep
     the provider's raw string next to a canonical id so that the alias table can be audited?
+
+    **Research 2026-10-25: PARTLY, medium.** Raw strings: Claude body key names (`seven_day_opus`)
+    and `scope.model.display_name`; Codex `metered_feature` (limit id), `limit_name` and
+    `normal_model_slug`; Gemini `modelId`. The store keeps a normalized `scope` and, in `label`, the
+    provider's own window name (key, limit name or `modelId`), so most raw strings survive; the
+    Claude display name is normalized and lost, the Codex slug is dropped, and request or error
+    bodies carry the model in a field the recorder does not read. A canonical-id column next to the
+    raw string is a new field. _(EV2)_
+
 12. Can the store tell usage that did not pass through Agent Harbor (movement of `used_percent`
     with no served request) from usage that did, per account, so that the background drain can be
     estimated apart from the demand being forecast?
+
+    **Research 2026-10-25: STILL OPEN, n/a.** Not settled by research. The store holds
+    `used_percent` movement and no served-units ledger to compare it with. Provider facts make
+    background drain certain but not measurable: Claude and ChatGPT share one allowance across web,
+    desktop, IDE and CLI, and Claude Code's `/usage` excludes other devices. Who can settle it:
+    account-limits (a served-units series per account from `LlmRequest` events or proxy counters)
+    plus one live comparison (probe P10). _(EV8, EV22)_
+
 13. Does any provider report a window that rolls continuously (no reset instant), and how does the
     store record its length and its refill, given that `reset_at_ms` is then absent or moving?
+
+    **Research 2026-10-25: PARTLY, high for API keys, low for the subscription windows.** Yes for
+    API-key accounts: the Claude API uses a token bucket "continuously replenished", so a `-reset`
+    header names the time of full replenishment, not a window end; per-minute windows roll the same
+    way. Claude subscription windows are called rolling for Team seats but the headers still give an
+    absolute reset. In the store such a window is `per_minute` with a moving `reset_at_ms` and no
+    `window_seconds`; nothing else marks it as continuously refilling. A third party calls the Codex
+    five-hour window sliding (low). _(EV1, EV22, EV27)_
+
 14. Is the capture-session opening request of the remote proxy allowed to carry a `model` hint
     (G1 protocol addition), and does every launcher know the model at that point?
+
+    **Research 2026-10-25: PARTLY, high.** Not allowed today: the capture-session request is closed
+    (`deny_unknown_fields`) and has no `model`, so a host that does not know the field answers an
+    invalid request and a device must not send it without an advertisement (question 27). A launcher
+    knows the requested model at opening for a fresh launch (`--model`, repository or agent
+    default); a Claude Code session can later change model or run sub-agents on others, so the hint
+    is only the opening model. _(EV9)_
+
 15. Does the session history keep, per session, the served units in 5-minute buckets (or at least
     the mean rate, the peak rate and the active span) and the input and output token and request
     counts, so that a session's burn rate and its upper tail can be labeled (extends questions 3
     and 6)?
+
+    **Research 2026-10-25: PARTLY, high.** Per-request counts and token usage exist (`LlmRequest`,
+    with capture-all on), so 5-minute buckets, mean and peak rates, active span, request counts and
+    input and output tokens are derivable. They are not stored as a series and are in tokens, not
+    plan units. Session start and end times are on the row. _(EV7, EV8)_
+
 16. Can the launcher or the scheduler supply, per session, the task or campaign description, a
     campaign id and an opaque project-class id, and may the hashed word counts (never the words) be
     stored with the label for 90 days?
+
+    **Research 2026-10-25: PARTLY, high.** The session row carries `project_id`, `task_id`, `role`
+    and parent ids, which can serve as an opaque project-class id. No campaign id or description is
+    stored in the planned form and no hashed word counts exist. Whether hashed counts may be kept
+    for 90 days remains an operator decision. _(EV7)_
+
 17. How is the end of a session recorded (finished, killed, crashed, switched on a limit, moved to
     another device), so that a total cut short is a lower bound and not a label?
+
+    **Research 2026-10-25: PARTLY, medium.** Re-bindings carry a reason (`initial`,
+    `fork_inherited`, `rate_limit`, `auth_failure`, `resume_account_unavailable`,
+    `executor_migration`) and a durable `SessionAccountSwitched` event. End states are `completed`,
+    `failed`, `cancelled`, `stopped`, `finished`, `reclaimed`; whether a crash or a kill maps to
+    `failed` or `reclaimed` was not verified. Design addition needed: a lineage reason for an
+    entitlement-driven re-bind (`entitlement_lost`). _(EV7)_
+
 18. Can the daemon see the units served in the last 30 minutes by each live session of a local
     launch that does not pass through the proxy, so that live burn is measured and not only
     predicted?
+
+    **Research 2026-10-25: PARTLY, medium.** Only for sessions whose traffic passes the capture
+    proxy with capture-all on: each request's usage then arrives as an `LlmRequest` event with its
+    account, so a 30-minute served-units sum per live session is computable. A local launch outside
+    the proxy (ambient credentials) has no such signal. _(EV8)_
+
 19. Does a provider's 5-hour window open on the first request and report a reset instant from
     then on, and how does an observation say that no window is open?
+
+    **Research 2026-10-25: PARTLY, low-medium.** The start rule is not documented. Claude pages say
+    the session limit "resets every five hours" without saying when the first window opens
+    (third-party guides say the first message). Codex documents that the weekly period starts with
+    the first request after a reset, and not the five-hour rule. "No window open" is representable:
+    Anthropic body members may be `null` (the recognizer accepts it) and Codex reports a 0% window
+    with no length and no reset as no data. Probes P3 and P4 settle both. _(EV2, EV24, EV30)_
+
 20. Which store holds the planned work (scheduled tasks and campaigns) with the model it requires
     and its expected size, and can it expose `{ model, from, to, units_p50, units_sigma, kind }`
     (the planned-work calendar that feeds the mandatory forecast)?
+
+    **Research 2026-10-25: STILL OPEN, n/a.** No store holds planned work with a required model and
+    an expected size: no table or type with `units_p50`, a calendar or a campaign size exists in the
+    code, only this proposal. Who can settle it: the scheduler and campaign owners; account-limits
+    cannot. _(code search)_
+
 21. Do the scheduler and fleet specs expose the task backlog (queued launches with the reason each
     waits: resources, schedule, dependency) and host CPU and RAM use, as the `FleetLoadSnapshot`
     that the capacity-balance advisor needs?
+
+    **Research 2026-10-25: STILL OPEN, n/a.** `FleetLoadSnapshot` exists only in this spec and the
+    test strategy; no code produces a backlog with waiting reasons or host CPU and RAM use for the
+    advisor. Who can settle it: the scheduler and executor specs. _(code search)_
+
 22. Does the proxy or the launcher record denied attempts while a model is cut off (a count per
     model and interval), so that demand during a cut-off is not censored?
+
+    **Research 2026-10-25: ANSWERED, high.** No. The proxy recorder reads limit headers and usage
+    bodies only, and a 401 or 403 is not recorded; a refused request (a 429 `usage_not_included`, a
+    404 or 400 for an unavailable model) leaves no row, counter or event in the limits store. Demand
+    during a cut-off is censored today. _(EV1, EV6)_
+
 23. Do providers announce a provider-wide reset in advance, and is an off-schedule reset observable
     (a fresh window while the old `reset_at_ms` is more than two hours away)?
+
+    **Research 2026-10-25: PARTLY, low-medium.** No provider documents scheduled provider-wide
+    resets. Off-schedule resets do occur and are announced after the fact: a third-party report has
+    OpenAI resetting Codex limits twice on one day in July 2026 and removing then restoring the
+    five-hour window; both Anthropic and OpenAI hand out per-user resets with an expiry shown in the
+    account UI. "Announced in advance" therefore has no real source today, and the off-schedule
+    detector (a fresh window while the old reset is more than 2 hours away) is the working signal.
+    _(EV24, EV30)_
+
 24. Does cashing a banked usage-reset token restart the account's window clock, or only restore
     the quota within the old window, and does any provider lower the used share inside a window
     without changing its reset instant (a credit, a correction)?
+
+    **Research 2026-10-25: PARTLY, high for Claude, medium-low for Codex.** Claude: a reset
+    restores the five-hour or the weekly limit and "does not change your schedule"; weekly limits
+    keep their usual day and time. The used share falls inside a window with the same reset instant,
+    which is exactly the credit case of the reading-hygiene rule (official, dated 2026-09-22).
+    Codex: one consume call reports how many windows were reset; the help-center text quoted by a
+    search result says a reset restores both windows and the next weekly period starts with the
+    first request after it (the reset instant moves), but the page itself could not be fetched. A
+    correction that lowers the share without a reset: not documented. _(EV17, EV24, EV30)_
+
 25. May the proxy answer a capture-session opening with `409 remote_proxy_admission_deferred`, and may the
     opening carry `launch_class`, `deferral_age_ms` and `burn_hint`; does the device scheduler have a
     retry path for that answer?
+
+    **Research 2026-10-25: PARTLY, high.** Not today. The request has no `launch_class`,
+    `deferral_age_ms` or `burn_hint`, and `409 remote_proxy_admission_deferred` does not exist; the
+    only no-account answer is `502 remote_proxy_no_account`. All of it is additive protocol work,
+    gated by the capability advertisement of question 27. A device-side retry path for a deferred
+    opening was not found. _(EV9)_
+
 26. Which models draw on the 5-hour window of an account and with what weights, so that one
     conversion $\hat C_5$ serves every model of the account?
+
+    **Research 2026-10-25: PARTLY, medium.** One conversion per account is not enough. Claude: the
+    session and weekly windows are shared by all models, "the model you choose affects how quickly
+    you use your allowance", and Opus or Sonnet family limits sit on top; the weights are not
+    published. Codex: models have different credit rates and speed modes consume limits at multiples
+    (documented, for example 8x for the fastest mode of one model). Gemini counts requests, not
+    tokens, as one daily count (Code Assist docs) or per-model buckets (quota API). Treat $\hat C_5$
+    as per `(account, model class, mode)` with weights learned from served units against the
+    movement of the percentage; a design change to the capacity-units step (C4). _(EV21, EV22,
+    EV29)_
+
 27. Does the proxy host advertise, before a device opens a capture session, which optional request
     fields it accepts (`model`, `launch_class`, `deferral_age_ms`, `burn_hint`), given that the
     request type rejects unknown fields today? Where does a device read it?
+
+    **Research 2026-10-25: ANSWERED, high.** No advertisement exists and the request is closed, so
+    an older host rejects an added field and a device has nowhere to read capabilities today. The
+    design must add one (a capability list on an existing answer or a small read endpoint) before
+    any hint is sent. _(EV9)_
+
 28. Can the session registry attribute the traffic of sub-agents and parallel tool calls to the
     session that started them, so that a fan-out from one session to many is one session's burn
     and is seen within the observed-rate window?
+
+    **Research 2026-10-25: PARTLY, medium.** Attribution is by the session's proxy credential
+    (remote: the capture-session id as the Basic user name; local: the MITM instance's session
+    binding), not by a per-request session header, so sub-agents and parallel tool calls of an agent
+    process tree are the session's traffic as long as they inherit the proxy settings;
+    `is_session_tied` separates conversation traffic from auxiliary calls. Claude agent teams run
+    separate instances with their own contexts, and whether they inherit the proxy is unverified.
+    One session can thus be many parallel streams, which is why the gate measures the observed rate.
+    Sub-agent requests also use a shorter cache lifetime (5 minutes) and may use another model.
+    _(EV8, EV9, EV10, EV22)_
+
 29. What does a session re-bound to another account cost in units on its first requests (the
     context re-read into a cold cache), and can it be read from the first requests of re-bound
     sessions in the history?
+
+    **Research 2026-10-25: PARTLY, medium.** Readable: after a switch, the first request's cache
+    creation tokens (`cache_creation_input_tokens`, or `cache_write_tokens` in the OpenAI shape)
+    with the account in `serving_credential_account` give the re-read size per re-bound session.
+    Expected size: the whole context (the measured Claude Code prefix is 28,168 tokens for the
+    stable part and about 38,900 at the first prompt; real contexts are larger). Cold behavior
+    across accounts is documented only as isolation per organization or workspace (Anthropic,
+    OpenAI); for the ChatGPT plan, Gemini and xAI it is undocumented, and no real two-account
+    measurement exists (one account per provider on the test host). The cost in plan units is
+    unknown (the API write price is 1.25x or 2x input; subscription accounting is not published).
+    Probe P8. _(EV8, EV10)_
+
 30. When one provider account is registered in more than one organization, does each organization
     see the other's usage only as a movement of `used_percent` (background drain), and may the
     two organizations plan independently on that basis?
+
+    **Research 2026-10-25: PARTLY, medium.** Usage is a property of the provider account, so a
+    second organization holding the same login would see the other's use only as a movement of the
+    used share. Storage is keyed by `org_id`, so each organization keeps its own copies and cannot
+    read the other's. One more fact: a ChatGPT login can hold several accounts (personal and
+    workspaces) with different plans (`accounts/check`) and the token binds one, so two
+    organizations on one login but different workspaces would be independent providers. Whether
+    independent planning is acceptable is a policy call. _(EV3, EV17)_
+
 31. Are the reset instants of the daily and weekly windows fixed in UTC, or tied to a calendar
     and time zone of the account or provider (so that a reset moves by an hour across a daylight
     saving change), and how does an observation say so?
+
+    **Research 2026-10-25: PARTLY, documented for Claude, Gemini API keys and Anthropic API keys; unstated for Code Assist; medium-low for Codex.** Claude weekly: a fixed time assigned to
+    the account, not tied to first use (official; the time zone of the instant is not stated). Codex
+    weekly: seven days after the first request that follows a reset, so elapsed time with no
+    calendar (medium-low); its five-hour window slides. Gemini API-key daily quota: midnight Pacific
+    time (official), so it moves by one hour against UTC across daylight-saving changes and the day
+    is 23 or 25 hours long. Code Assist daily quota: reset time not stated. Anthropic API monthly
+    spend cap: 00:00 UTC on the 1st (official). GitHub Copilot monthly and OpenRouter day, week
+    (Monday) and month: UTC (documented in code comments). An observation states only an absolute
+    `reset_at_ms`; nothing says calendar versus elapsed. A per-`(provider, window)` reset rule
+    (`utc_calendar`, `pacific_calendar`, `account_fixed_weekly`, `elapsed_from_first_request`)
+    belongs in the catalog, not in each observation. The 2-hour off-schedule threshold already
+    covers the one-hour daylight-saving shift. _(EV2, EV24, EV27, EV30, EV31, EV32)_
+
 32. Which accounts have a `daily` or `per_minute` window that binds below the 5-hour window (so
     that the 5-hour admission alone would let a launch exhaust it), and do those bind per model?
+
+    **Research 2026-10-25: PARTLY, medium-high.** Yes, several. Gemini Code Assist and CLI accounts
+    are bound by a daily request count (1,000 to 2,000 per user by tier) and per-minute limits and
+    have no five-hour window. Gemini API keys are bound by per-project per-model RPM, TPM and RPD;
+    xAI API keys by per-team per-model RPS and TPM; Anthropic API keys by per-model-class RPM, ITPM
+    and OTPM. Codex Pro currently has no five-hour limit (official pricing page); Plus and Business
+    do. Per model: xAI, Gemini API keys and Anthropic API keys yes; Code Assist documents one
+    aggregate count. Five-hour admission alone leaves these accounts unprotected, which supports
+    generalizing the gate to the binding window of 24 hours or less (the open design choice on admission windows). _(EV21,
+    EV27, EV29, EV31, EV32, EV33)_
+
 33. ChatGPT entitlement capture: through which path does the daemon see the new id token of every
     refresh (the AH-managed home refresh, Codex's own refresh, the proxy host's custody refresh),
     does `chatgpt_plan_type` appear in every refresh answer, is the label updated in a token issued
     after a real plan change (and how soon), and is the id token's `iat` kept so that `as_of_ms` is
     the signal's time and not the read time?
+
+    **Research 2026-10-25: PARTLY, high for the code, medium for the cadence.** Agent Harbor reads
+    the id token from the stored login or the custody copy (`tokens.id_token`, decoded without
+    verification) and keeps neither `iat` nor the file's `last_refresh`. In Codex's own refresh the
+    answer's `id_token` is optional and replaces the stored one only when present, so a plan claim
+    is not guaranteed in every refresh. Codex refreshes when the access token is within 5 minutes of
+    its expiry (after 8 days only if the expiry cannot be read), so the claim is as old as the
+    access-token lifetime allows; that lifetime was not found (read `iat` and `exp` in probe P1).
+    The Agent Harbor home and custody refresh paths for Codex were not read in this pass. Whether
+    and how soon a real plan change reaches a new token is unknown (probe P1). _(EV4, EV15)_
+
 34. Claude entitlement: is `subscriptionType` rewritten when Claude Code refreshes the OAuth
     credential or only at login; what values exist (`free`, `pro`, `max`, `team`, `enterprise`);
     is there a quota-free source of the current plan (a profile or account endpoint) for an
     account whose stored credential predates a change; and does any setup token expose a plan?
+
+    **Research 2026-10-25: PARTLY, medium for the code, low-medium for the reports.** Agent Harbor's
+    own Claude refresh keeps the stored `subscriptionType` unchanged, so a stored label changes at a
+    login (or if Claude Code rewrites it, unverified). Values seen in Agent Harbor specs: `pro`,
+    `max`, `team`, `enterprise`, with `rateLimitTier` (for example a Max 20x tier). Reliability:
+    third-party mirrors of Claude Code issues report `claude auth status` showing `pro` for a Max
+    account (v2.1.104, April 2026) and the SDK's `accountInfo()` giving a misleading value to
+    subscription users (January 2026), both closed. Quota-free current-plan source:
+    `GET /api/oauth/profile` (observed, needs `user:profile`, rejects a setup token). A setup token
+    carries no plan; it requires a paid plan and makes model requests only (official). The stored
+    label is a hint and the profile call is the better source. _(EV5, EV12, EV26, EV28)_
+
 35. xAI signal: does the Grok login file or an xAI account endpoint name a subscription tier, and
     does the model listing of an API key return only the models that key can use, without
     spending quota? What are its labels, and how does a team or key restriction appear?
+
+    **Research 2026-10-25: PARTLY, medium.** The Grok `auth.json` (v0.2.73) holds token, expiry,
+    user id, email, `principal_type`, `team_id` and OIDC metadata: no plan or tier. The xAI REST
+    reference says `GET /v1/models` (and the language, image and video listings) return the models
+    "available to the authenticating API key", which spends no quota; the Grok CLI itself calls
+    `/v1/models` at startup with its OAuth bearer. Whether a subscription (OAuth) listing varies by
+    plan, and how a team or key restriction appears, is not documented in what was read;
+    subscription tiers are described only by third parties. xAI stays `not_gated` or `advise` as the
+    design says (probe P6). _(EV13, EV33)_
+
 36. Google signal: are `paidTier.id` and `currentTier.id` of `loadCodeAssist` stable labels that
     change on an upgrade or downgrade, is `paidTier` reliably present after an upgrade, how do
     Workspace and enterprise Code Assist tiers appear, and does the AI Studio model list reflect
     the key's access? Does an agy login expose any plan?
+
+    **Research 2026-10-25: PARTLY, medium.** Gemini CLI takes `paidTier.id` before `currentTier.id`
+    and falls back to the standard tier; ids are declared "a subset of all available tiers"
+    (`free-tier`, `legacy-tier`, `standard-tier`), and the CLI recognises Ultra by the tier name
+    containing "ultra", which suggests ids alone may not separate AI Pro from Ultra (unverified).
+    `ineligibleTiers` carries reason codes (for example a Workspace user) and a 403
+    `VALIDATION_REQUIRED` can interrupt. Whether `paidTier` reliably appears after an upgrade and
+    how Workspace or enterprise tiers are named needs probe P5. An AI Studio key's model list was
+    not checked. agy shows no plan. _(EV2, EV19, EV20)_
+
 37. Storage: does the entitlement fact (`plan_label`, `source`, `as_of_ms`, `read_at_ms`,
     `previous_label`, `plan_changed_at_ms`) extend `account_credential_facts` or live in a sibling
     table; is it per device with a merge to the account (newest `as_of`, restrictive within 5
     minutes), and how does AL17 sync carry it under skew?
+
+    **Research 2026-10-25: PARTLY, high.** Today `plan_tier` is one column of
+    `account_credential_facts`, keyed (org, account, device), with `observed_at_ms` the read time
+    and no `as_of`, `previous_label` or change time. Per-source rows are needed for questions 42 and
+    45, so a sibling table keyed by (org, account, device, source) is the shape the evidence
+    supports; the choice is account-limits'. Across devices the API takes the newest
+    `observed_at_ms` among rows that state a plan (no restrictive tie rule); the schema keeps facts
+    per device; AL17 sync is not built. _(EV3, EV11)_
+
 38. Refresh and re-read: is the label re-read on every token refresh, on `ah credentials verify`
     and on `refresh-usage`, and by a scheduled re-read (default 6 hours) that also covers accounts
     that selection excludes or never uses? Can a selection read the stored credential locally
     (no network) when its label is older than `max-age`, and what does the re-read cost on a
     proxy host with a large custody store?
+
+    **Research 2026-10-25: PARTLY, medium.** Existing triggers: the periodic recomputation of facts
+    from local metadata, `ah credentials verify` and the legacy usage refresh (write
+    `telemetry.plan_tier`), and the AL10 collectors (write the plan a usage answer names). No hook
+    runs on an agent's own token refresh: the agent refreshes and Agent Harbor reads the file later.
+    A local credential read needs no network, but a sealed credential cannot be read without a
+    passphrase (`Sealed` metadata state) and yields no label. The cost on a proxy host with a large
+    custody store was not measured. Network re-reads (`wham/usage`, `wham/accounts/check`, the
+    Claude profile) are quota-free collectors of the class AL12 already runs, paced by the AL10
+    scheduler. _(EV4, EV11)_
+
 39. Detection latency: for each provider and signal, how long after a real plan change does the
     signal reflect it (until the next token refresh for an id token; at the next poll for a usage
     body), and how can the store measure it, so that `max-age`, `grace` and the re-read interval
     (experiment X11) rest on data?
+
+    **Research 2026-10-25: STILL OPEN, n/a.** Latency can only be measured against a real plan
+    change on a provider account. Research gives bounds, not measurements: the Codex id-token claim,
+    until the next refresh (as long as the access-token lifetime, unknown); `wham/usage` and
+    `accounts/check`, the next poll; the Claude stored label, until a login (Agent Harbor's refresh
+    never rewrites it); the Claude profile, the next poll; the Gemini tier, the next
+    `loadCodeAssist`. Who can settle it: the operator with one planned plan change, or probes P1 and
+    P2 read at several moments (any disagreement between sources is a lower bound on lag). _(EV15,
+    EV17)_
+
 40. Exposure: do `GET /account-limits`, its WebSocket events and `ah credentials status --json`
-    carry, per account and per need, `{state, plan_label, reason, as_of_ms, source,
-previous_label}` and the number of running sessions on an account that has lost a need, as
+    carry, per account and per need, `{state, plan_label, reason, as_of_ms, source, previous_label}`
+    and the number of running sessions on an account that has lost a need, as
     additive fields, so that the exclusion reason is shown in the CLI and the WebUI?
+
+    **Research 2026-10-25: ANSWERED, high.** Not today: `GET /account-limits` carries `plan_tier`,
+    `plan_tier_source` and per-device facts with `observed_at_ms` and `source`, and no state,
+    reason, previous label or running-session count. The contract already grows by additive optional
+    fields (`refused_requests` and `last_variant` use serde defaults and `skip_serializing_if`), so
+    the fields asked for can be added without breaking old clients; the running-session count joins
+    `sessions.associated_account`, which is indexed. _(EV3, EV7)_
+
 41. Entitlement-class denials: how does each provider's error body distinguish "the plan does not
     include this agent or model" from "model not available" (question 5) and from a rate limit,
     can it be recorded as an observation with the plan label at that time, and is it free of
     content?
+
+    **Research 2026-10-25: PARTLY, medium.** Distinguishing shapes (question 5): ChatGPT
+    `usage_not_included` is a typed short code and `usage_limit_reached` carries `plan_type`; Gemini
+    separates `limit: 0` and `QUOTA_EXHAUSTED` from `RATE_LIMIT_EXCEEDED`; Claude Code's plan
+    messages have no HTTP status on record. The `type` and `code` strings are enum-like and
+    content-free; message text can name models and must not be stored. Recording with the plan label
+    at that time is possible because facts hold the label. Not implemented: no recorder and no fault
+    class (defect D1). _(EV6, EV16, EV20, EV23)_
+
 42. Staleness timestamps: does the store keep `as_of_ms` and `read_at_ms` separately, and `iat` or
     a credential write time when no `iat` exists, with future-dated values clamped as other
     readings are, so that freshness is computed from the signal's time?
+
+    **Research 2026-10-25: ANSWERED, high.** No. `observed_at_ms` of a facts row is the read time,
+    the id token's `iat` is not kept, and no `read_at_ms` exists. The window path clamps
+    future-dated observations (`future_skew`, 60 s); facts rows are not clamped. Both fields and the
+    clamp are additions. _(EV3, EV4)_
+
 43. Organization and team variants: do team, business, enterprise and education plans (ChatGPT
     `team`, Claude Team and Enterprise, Code Assist enterprise) carry a seat or workspace role
     that an administrator can change to disable an agent for a seat, does the signal expose it,
     and how should the catalog key a plan with variants?
+
+    **Research 2026-10-25: PARTLY, medium.** Variants exist and some are admin-changeable. ChatGPT:
+    team-like (`team`, `self_serve_business_*`), business-like (`business`, `ent26`,
+    `enterprise_cbp_*`), education and science families; limits distinguish workspace owner from
+    member; on Enterprise and Edu the newest model is off until an administrator enables it; one
+    login can list several accounts. Claude: Team seat tiers Standard and Premium; Enterprise
+    seat-based (limits) versus usage-based (API rates, no per-seat limits); Enterprise admins can
+    disable individual models (not Haiku) and managed settings restrict `availableModels`. The
+    signals expose the plan family (label, `rateLimitTier`) but not the seat tier or the admin's
+    model switches, which show only as a denial or in a model listing. Catalog keying:
+    `(provider, kind, label[, rate-limit tier])`, with the admin gate a model-level `unknown` until
+    a listing or a denial says otherwise. _(EV14, EV16, EV22, EV25, EV29)_
+
 44. Credentials with no plan by design: how does the store represent "no plan signal by design"
     (an API key, a setup token, an agy login, a browser session) apart from "signal missing", so
     that status shows `not_gated` for the first and `entitlement_unknown_no_signal` for the second?
+
+    **Research 2026-10-25: ANSWERED, high, as a design inference from existing fields.** No new
+    storage is needed. `credential_kind` (`static-key`, `long-lived-issued-token`, `rotating-token`,
+    `browser-session`) and the limit provider already tell "no plan by design" (API key, setup
+    token, agy, browser session) from "signal missing" (a kind and provider that the catalog says
+    have a signal, with `plan_tier` NULL). `not_gated` is a catalog property of the
+    `(provider, kind)` row and `entitlement_unknown_no_signal` is the absence of a fact where the
+    row expects one. _(EV3, EV4)_
+
 45. Several sources for one label: when the id-token claim and the usage-body `plan_type` (or the
     `x-codex-*` window set) disagree, is each source stored with its own `as_of_ms`, so that the
     contradiction rule can be applied and shown?
+
+    **Research 2026-10-25: ANSWERED, high.** No. One `plan_tier` per device row: when a collector
+    reports a different plan the merge replaces the label and its source, and the next recomputation
+    from the credential puts the credential's label back, so the id-token label and the usage-body
+    label are never held together and a contradiction cannot be detected (it would flip-flop). The
+    sources do differ in practice (Codex documents its accounts endpoint as independent of token
+    claims). Per-source storage with its own `as_of` is required (question 37). _(EV3, EV17)_
+
 46. Privacy audit: does every collector keep only a label that passes the label check, and drop
     the rest of the claim object (which carries account and organization identifiers) before
     storage, logging and sync, and is there a canary test for it in the collectors' suites?
+
+    **Research 2026-10-25: PARTLY, high for the code.** Two label checks exist
+    (`plausible_plan_name` for credentials, `plan_tier_name` for collectors). Both accept only a
+    short `a-z0-9_-` string, read the claim in memory and return just the string, and a unit test
+    feeds token-shaped strings. No canary test through logs, rows and sync was found. Mismatches
+    with the design: no leading-letter rule; uppercase is rejected, but Codex lowercases raw values,
+    so a mixed-case claim would be dropped silently (normalize before the check); the longest
+    ChatGPT label is 31 characters, so the 32-character cap has one character of slack. _(EV4,
+    EV14)_
+
 47. Account on several devices or in several organizations: the plan is a property of the account
     while expiries are per device; is one merged value acceptable for selection at the proxy host,
     and does each organization read the label from its own copy of the credential only?
+
+    **Research 2026-10-25: PARTLY, medium.** Merging across devices today is "the newest row that
+    states a plan"; the restrictive-within-5-minutes rule is not implemented. Each organization
+    reads facts of its own `org_id`, so independent copies are the norm. The plan is a property of
+    the account in use, not of the login: a ChatGPT login can hold a personal account and workspaces
+    with different plans, and the token's account id selects one, so the merge key must include that
+    account, and a merged value is acceptable only for tokens bound to the same ChatGPT account.
+    _(EV3, EV17)_
 
 <a id="mas-challenges"></a>
 
@@ -3358,6 +3877,7 @@ previous_label}` and the number of running sessions on an account that has lost 
   of operator-typed text, against project-level features only.
 - Anchoring the depletion deadline to the latest reset event, and relaxing the horizon to the
   achievable one, against reporting only.
+  - _Research 2026-10-25:_ supported: reset rules differ (Claude weekly at a fixed account time, Codex weekly from the first request after a reset, Gemini API keys at Pacific midnight), and off-schedule resets happen ([S4](#mas-research)).
 - Admission applied to the alternates of a runtime re-bind, with the least-load fail-open.
 - A 2-day default horizon, and an overdue boost of 20 saturating in 24 hours.
 - The `burn_hint` clamp (one fifth of the proxy's own 0.9 burn for the stratum) as the limit on a
@@ -3366,36 +3886,304 @@ previous_label}` and the number of running sessions on an account that has lost 
 - The rule that a lower reading replaces the used-share maximum after 30 minutes and a
   confirmation, against never lowering it within a window (safe, but it can idle an account after
   a credit).
+  - _Research 2026-10-25:_ supported for Claude: a limit reset restores the five-hour or the weekly limit and keeps the weekly schedule, so the share falls with the same reset instant (official, 2026-09-22). A Codex reset probably moves the instant and takes the normal new-window path.
 - Strict class order in the queue (mandatory scheduled work first, no backfill across classes),
   against one queue ordered by age.
 - Admission on the 5-hour window alone, against generalizing it to every window of 24 hours or
   less ([question 32](#data-contract-questions-for-account-limits)).
+  - _Research 2026-10-25:_ evidence favors generalizing: Gemini binds on a daily and a per-minute window, xAI and API keys on per-minute windows, and Codex Pro has no five-hour limit currently ([C5](#mas-research)).
 - Subtracting $(n_{\text{sel}}-1)\,\hat E_{0.9}$ (visible sites), or splitting the budget into
   $1/n_{\text{sel}}$ shares (invisible sites), against a single admission owner that serializes
   them.
 - Entitlement gating (`MAS-AREQ6`): an automated launch whose only candidates are `unknown` is
   deferred and reported rather than launched with a flag after the bound (`MAS-INV6` launches after
   the bound), against launching on the best last-known account after the bound.
+  - _Research 2026-10-25:_ the choice stands, but with the ChatGPT claim as the only source `unknown(stale)` would be common; it depends on making a polled source primary ([C1](#mas-research)).
 - A named account that is known `not_entitled` proceeds with a warning and is counted as forced,
   against refusing it with the listing.
 - A session-affinity binding to a downgraded account is re-bound with an explanation, against
   honoring the affinity (`MAS-INV5`) and letting the provider deny.
 - `mode = "enforce"` as the default once approved, against shipping `advise` for one release.
+  - _Research 2026-10-25:_ per-provider mode is the safer route: ChatGPT can reach `enforce` first (three sources), Claude after the profile call is verified, Gemini after its tier vocabulary is probed, and xAI and agy stay `not_gated`.
 - Total staleness of 72 hours (24 h fresh plus 48 h last-known) and a 6-hour re-read, which also
   fix the detection bound $D$; both rest on experiment X11 and question 39.
+  - _Research 2026-10-25:_ the bounds must apply per source: the id-token claim is as old as the access-token lifetime allows (unknown, probe P1), a polled `plan_type` is minutes old ([C1](#mas-research)); the detection bound $D$ rests on the polled sources.
 - Whether the interactive measure "zero refusals" of `MAS-AREQ4` also covers a need that no
   account can serve (answered with the listing and the exit status `no_entitled_account`, with
   `--account` always available), against a rule that such a launch must proceed on some account.
 - The operator's hand-written never-select directives stay available for reasons that are not a
   plan; an operator who relied on one for a plan reason can delete it once the account is gated.
 
+<a id="mas-operator-decisions"></a>
+
+##### Operator decisions — recommended defaults (proposed — pending operator)
+
+Every row is `proposed — pending operator`: none is approved, and nothing here changes shipped
+behavior. The recommendations are conservative (fail closed: when a reading is missing the
+selector keeps the shipped behavior or defers), cheap first (no quota, no money, no extra
+dependency until a measurement asks for it) and follow the analysis of this section. `OD-1` to
+`OD-6` are the six decisions of the 2026-10-25 research pass ("Needs an operator decision" below);
+the rest are the earlier open design choices above and in the
+[test strategy](Account-Selection-Test-Strategy.md). Approving all rows as written is one pass; an
+override names the id. Live probes stay on hold whatever is decided here
+([probes](#mas-probes)).
+
+| ID    | Decision                                                                                                                                                                                                  | Recommended default (status: proposed — pending operator)                                                                                                                                                                                                                                                                                                                 | Rationale                                                                                                                             | If overridden                                                                                                       |
+| ----- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------- |
+| OD-1  | Quota-free reads beyond the usage endpoints join the collectors (`wham/accounts/check`, Claude profile call, xAI `GET /v1/models`, a Gemini model list)                                                   | Yes, in principle, one allow-list entry at a time; an entry turns on for a provider only after its probe confirms it spends no model quota                                                                                                                                                                                                                                | Better live plan sources at no cost ([C1](#mas-research)); AL-AREQ11 forbids spending quota                                           | No: the claim in the credential stays the plan source, `unknown(stale)` is common and `enforce` waits               |
+| OD-2  | May a `credits_only` model count as supply or a candidate                                                                                                                                                 | Never by default; an explicit per-account, per-model opt-in may allow it later                                                                                                                                                                                                                                                                                            | It spends money; `credits_only` is neither supply nor candidate in C2                                                                 | Opt-in default: money is spent without a per-use choice, and the reserve plan counts paid supply                    |
+| OD-3  | Per-request model and usage recording for planner inputs, and the owner of the 90-day demand table                                                                                                        | Metadata-only recording (model id, token counts, times) on for proxied sessions only when the mode is not `off`; full capture-all stays off; the organization's planner owner (the server, else `planner-owner`) owns the table and deletes rows after 90 days daily                                                                                                      | `MAS-CON2` (metadata only); the demand table is already specified as owner-held with a 90-day limit                                   | Capture-all on by default: more storage and exposure; no recording: the forecast falls back to project-level priors |
+| OD-4  | Catalog policy for plans granting the agent but one smaller model (`free`, `go`)                                                                                                                          | Gate by model, not by agent; Codex stays in `advise` until the structure is probed                                                                                                                                                                                                                                                                                        | Official pricing shows Free and Go include Codex with a narrower set ([S1](#mas-research))                                            | Gate by agent: wrongly excludes accounts that can serve a smaller model                                             |
+| OD-5  | Admission on the binding window of 24 hours or less (also resolves "admission on the 5-hour window alone")                                                                                                | Generalize; the 5-hour window stays the default, and an account with no calibrated window keeps the shipped concurrency cap                                                                                                                                                                                                                                               | Gemini, xAI and API keys bind on other windows; Codex Pro has no five-hour limit ([C5](#mas-research))                                | 5-hour only: accounts without it are unprotected, and `MAS-AREQ2` covers fewer accounts                             |
+| OD-6  | Hashed description words as estimator features                                                                                                                                                            | No; project-level features only                                                                                                                                                                                                                                                                                                                                           | It widens "metadata only" to hashed counts of typed text (`MAS-CON2`); the gain is unmeasured                                         | Yes: a keyed hash on the machine that holds the text, the estimator may improve, the privacy surface grows          |
+| OD-7  | Reference solver for the regret tests                                                                                                                                                                     | The in-repo branch-and-bound (at most 12 sessions) only; no mixed-integer solver                                                                                                                                                                                                                                                                                          | No new dependency until the small check shows a gap                                                                                   | Add the optional test-only solver (HiGHS, skipped where absent) for the 48-session check                            |
+| OD-8  | Ceilings: freeze now or ratchet                                                                                                                                                                           | Ratchet: measured 95% bound times 1.25, only downward, set from the first baseline runs                                                                                                                                                                                                                                                                                   | The numbers are first guesses; a freeze would encode guesses                                                                          | Freeze now: the operator supplies the numbers; early false failures or loose gates                                  |
+| OD-9  | Two-week metadata-only recording of label reads and denials (P7, X11 inputs)                                                                                                                              | Yes, once approved: status, error type and code, model id, plan label; no message text; 14 days, then delete                                                                                                                                                                                                                                                              | Replaces synthetic lag levels with data; it is passive and spends nothing                                                             | No: the lag levels of X11 stay synthetic and the bounds of OD-23 stay guesses                                       |
+| OD-10 | Hard 5-hour gate: ceiling of 8 concurrent sessions and hysteresis                                                                                                                                         | Hard filter, concurrency ceiling 8 while the gate is available, the shipped cap of 2 when it is not; closed state with release conditions (hysteresis)                                                                                                                                                                                                                    | The hard filter is the operator's direction (`MAS-INV2`); a stateless threshold flaps                                                 | Large score weight: breaches are possible; stateless threshold: more admit and deny flips                           |
+| OD-11 | Credit-reading rule: when a lower reading replaces the used-share maximum                                                                                                                                 | Claude: replace after 30 minutes and a confirmation; every other provider: never lower within a window                                                                                                                                                                                                                                                                    | A Claude reset keeps the instant (official, [S4](#mas-research)); a Codex reset probably moves it                                     | Never lower anywhere: safe but may idle an account after a credit; always lower: may over-admit after a bad reading |
+| OD-12 | Strict class order in the queue                                                                                                                                                                           | Strict: mandatory scheduled work first, no backfill across classes                                                                                                                                                                                                                                                                                                        | Predictable and testable; backfill hides starvation                                                                                   | One queue by age: simpler, but mandatory work can wait behind discretionary work                                    |
+| OD-13 | Subtract margin, budget shares, or one admission owner                                                                                                                                                    | One admission owner serializing the openings where one exists (`planner-owner`); else subtract $(n_{\text{sel}}-1)\hat E_{0.9}$ at visible sites and use $1/n_{\text{sel}}$ shares at invisible ones                                                                                                                                                                      | The owner removes the over-admission race; the other two are conservative                                                             | Margin or shares only: more idle headroom, no coordination                                                          |
+| OD-14 | Hold placement                                                                                                                                                                                            | Floor on the latest-reset account first, pool-level floor with per-account placement                                                                                                                                                                                                                                                                                      | The cost argument above; a hold on a late-reset account idles the least                                                               | Spread: more accounts idle, simpler to explain                                                                      |
+| OD-15 | Demand estimator                                                                                                                                                                                          | Lognormal quantile with backtested $\sigma$, summing per-session 0.9 quantiles in the gate                                                                                                                                                                                                                                                                                | Conservative; the empirical quantile is the comparator of X4                                                                          | Empirical quantile: needs data the fleet lacks at start                                                             |
+| OD-16 | Default mode                                                                                                                                                                                              | `off` for the reserve planner (`mode`) and the 5-hour gate (`five-hour-gate`), then `advise` for one release, then `enforce` per provider (ChatGPT first; xAI and agy `not_gated`). The entitlement `mode` is decided apart in OD-22                                                                                                                                      | Nothing changes until shown; per-provider is the safer route (research)                                                               | `advise` or `enforce` at once: sooner value, with unvalidated holds visible or applied                              |
+| OD-17 | Approve the `model` hint (and `launch_class`, `deferral_age_ms`, `burn_hint`) in the capture-session opening                                                                                              | Approve as optional fields sent only to a proxy host that advertises them; the `burn_hint` clamp stays one fifth of the proxy's own 0.9 burn                                                                                                                                                                                                                              | The proxy rejects unknown fields today; the clamp bounds a forged device ([question 14](#data-contract-questions-for-account-limits)) | No hint: the proxy plans without the model, and holds can be placed on the wrong model                              |
+| OD-18 | Planner owner                                                                                                                                                                                             | The server when one exists, else an operator-named `planner-owner`, default empty (each site plans its own accounts only); never elected                                                                                                                                                                                                                                  | One owner means one plan per term; empty is the fail-closed shape                                                                     | Elected owner: needs a consensus design not specified here                                                          |
+| OD-19 | Unknown-only candidates: defer or launch after the bound (`MAS-INV6`)                                                                                                                                     | Defer and report an automated launch; never launch it on an unknown entitlement (`MAS-INV17`); interactive launches are never refused and are told why. `MAS-INV6` is amended in the invariants text below to exclude entitlement-unknown from its launch-after-the-bound clause                                                                                          | `MAS-AREQ6` measure (4) is zero automated launches on unknown; depends on a polled source being primary                               | Launch on the best last-known account after the bound: no stranded work, a wasted launch is possible                |
+| OD-20 | A named account known `not_entitled`                                                                                                                                                                      | Proceed with a warning (`entitlement_override`) and count it forced, for an interactive or an automated launch alike (`--account` is the operator's hand and always works)                                                                                                                                                                                                | `MAS-INV5` and `MAS-AREQ4` keep `--account` available                                                                                 | Refuse always: honest, but strands an operator who knows better                                                     |
+| OD-21 | Affinity binding to a downgraded account                                                                                                                                                                  | Re-bind with an explanation (reason `entitlement_lost`); `MAS-INV5` is amended in the invariants text below to except a binding that cannot serve                                                                                                                                                                                                                         | A binding that cannot serve is not a preference; the cold cache is the lesser cost                                                    | Honor the affinity and let the provider deny: the session fails first                                               |
+| OD-22 | Entitlement `mode` (`[credentials.selection.entitlement]`): `enforce` as the first default, or `advise` for one release                                                                                   | `advise` for one release, per provider (read-only: it shows the exclusions and changes nothing, so the `off` stage of OD-16 is skipped), then `enforce` per provider as in OD-16                                                                                                                                                                                          | Same as OD-16; the entitlement exclusions are visible before they act                                                                 | `enforce` at once: exclusions act before their reasons were reviewed                                                |
+| OD-23 | Staleness numbers                                                                                                                                                                                         | 24 hours fresh plus 48 hours last-known (72 hours total), 6-hour re-read, applied per source; detection bound $D$ = 6 hours                                                                                                                                                                                                                                               | Rest on X11 and question 39; the polled sources are minutes old, the claim is days old ([C1](#mas-research))                          | Other numbers: a shorter bound excludes more accounts as unknown, a longer one trusts old readings                  |
+| OD-24 | `MAS-AREQ4` "zero refusals" when no account can serve the need                                                                                                                                            | Such a launch is answered with the listing and the exit status `no_entitled_account` and is not counted as a refusal; `--account` stays available                                                                                                                                                                                                                         | Launching on an account known unable to serve wastes the launch                                                                       | Must proceed on some account: counted as served, and the provider denies                                            |
+| OD-25 | Proxy `409 remote_proxy_admission_deferred` to interactive devices                                                                                                                                        | Never to an interactive opening: the proxy answers `remote_proxy_admission_deferred` (`409`) only to an opening whose `launch_class` is not `interactive`, and only to a device that advertises it. The `remote_proxy_entitlement_unsatisfied` listing of the entitlement design is not a refusal: it goes only to an `entitlement_aware` device, which offers the choice | `MAS-INV6`: an interactive launch is never refused                                                                                    | `409` to interactive: breaks `MAS-AREQ4`                                                                            |
+| OD-26 | Remaining numeric defaults: 2-day horizon, overdue boost 20 saturating in 24 hours, deadline anchored to the latest reset, admission applied to the alternates of a re-bind with the least-load fail-open | Keep as written                                                                                                                                                                                                                                                                                                                                                           | Tuned by X-experiments before `enforce`; they only act with `enforce`                                                                 | Other values: re-run the experiments that cite them                                                                 |
+| OD-27 | Operator never-select directives written for a plan reason                                                                                                                                                | Stay available for reasons that are not a plan; an operator who relied on one for a plan reason may delete it once the account is gated                                                                                                                                                                                                                                   | Entitlement gating makes the plan reason redundant; other reasons are unchanged                                                       | Remove plan-reason directives automatically: surprising edits to operator-written policy                            |
+
+<a id="mas-research"></a>
+
+#### Research findings (2026-10-25)
+
+A desk-research pass over the data contract questions, the open design choices, the known gaps, the
+experiments and the design elements. It used only public provider documentation (read on 2026-10-25),
+the third-party agent clones in the workspace (`third-party/codex` at `e1c9457c`,
+`third-party/gemini-cli` at `76e4d7c04`, both from 2026-10-19 and 2026-10-20) and this repository's own
+code and specs at `57e007a8561`. No live account was used, no credential was read and no call was made
+with one. Every claim carries an evidence id from the [evidence register](#mas-evidence) and a
+confidence: **high** (an official page or code that says it), **medium** (code or an official page that
+implies it, or a single observation), **low** (a third-party report or an inference). A provider
+statement that could not be confirmed stays marked unverified. The requirements `MAS-AREQ1`..`MAS-AREQ6`
+are untouched; no requirement turned out to be unachievable (see "Requirements" below).
+
+**Result.** Of the 47 [data contract questions](#data-contract-questions-for-account-limits), 10 are
+ANSWERED (2, 3, 6, 10, 22, 27, 40, 42, 44, 45), 33 are PARTLY answered and 4 are STILL OPEN
+(12, 20, 21, 39). A first review moved questions 24 and 31 from ANSWERED to PARTLY: each rests on a
+provider rule that is documented for one provider and only medium-low or unstated for another. Most "answered" ones are about what Agent Harbor stores or exposes today, which code
+settles; the provider semantics behind them are often only partly settled. The questions that only a
+live look at the operator's accounts can settle are turned into the read-only [probes](#mas-probes)
+below.
+
+##### What research changed in the design
+
+Changes marked **C** are needed for the element to work as written; **S** are advisable.
+
+| ID  | Element                    | Finding                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      | Change                                                                                                                                                                                                                                                                                                      |
+| --- | -------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| C1  | E21, E22, X11              | The ChatGPT id-token claim is frozen at issue, Codex refreshes the token only when the access token is within 5 minutes of its expiry (after 8 days if the expiry cannot be read), and a refresh answer may carry no id token (EV15). The access-token lifetime was not found (probe P1), so the claim cannot be shown to meet the 6-hour bound $D$, and with $A$ = 24 h and $G$ = 48 h a claim-only account is `unknown(stale)` whenever its token is older than 72 h (FM-16). Better live sources exist at no cost (EV17). | The primary ChatGPT signal is the polled `plan_type` of `wham/usage` and `GET wham/accounts/check`; the claim is the fallback. The fact is stored per source, each with its own `as_of` (questions 37, 45); the state function takes the freshest non-contradicted source; $A$ and $G$ apply per source.    |
+| C2  | E1, E21, E24               | A model can be reachable only by paying usage credits (Claude Fable and the 1M context, by plan and seat tier) or only after an administrator enables it (ChatGPT Enterprise and Edu, Claude Enterprise) (EV25, EV29). `granted` and `denied` cannot say this.                                                                                                                                                                                                                                                               | Add `access_basis` to the map: `included`, `credits_only`, `admin_enabled`. `credits_only` is neither a candidate nor supply unless the operator opts in (it spends money); `admin_enabled` is `unknown` until a listing or a denial says otherwise.                                                        |
+| C3  | E1 (source 2), E21         | An observed denial needs a classifier that does not exist: the fault classifier has no entitlement class, and the recorder keeps no denial (EV1, EV6). The wire shapes are known for ChatGPT, Gemini and the Claude API (EV16, EV20, EV27).                                                                                                                                                                                                                                                                                  | Add an entitlement-denial class with per-provider recognizers (`usage_not_included`, `limit: 0`, plan or organization messages) before the `observed_denial` source is promised; record only status, `type`, `code`, model id and the plan label at the time.                                               |
+| C4  | Capacity units, E9         | Subscriptions report percentages only and no served-units series exists (EV2, EV3). Weights differ by model and speed mode (EV22, EV29). One $\hat C_5$ per account is wrong.                                                                                                                                                                                                                                                                                                                                                | Calibrate $\hat C_5$ per `(account, model class, mode)` from served units against the movement of the percentage; the gate stays `Unavailable` (the cap applies) until a class is calibrated. Needs a served-units series (question 12).                                                                    |
+| C5  | E9, E12, AREQ2 reach       | Several providers have no five-hour window or bind on another one: Gemini (daily and per-minute), xAI and API keys (per-minute), Codex Pro (no five-hour limit) (EV21, EV27, EV29, EV31 to EV33).                                                                                                                                                                                                                                                                                                                            | Generalize admission and achievability to the **binding window of 24 hours or less** read from observations (the open design choice on admission windows, now supported by evidence). Never hard-code a window structure per plan: it changes (EV30).                                                       |
+| S1  | Catalog fixture            | Official Codex pricing (EV29) says Free and Go include Codex with a narrower model set (one model listed, against two for Plus; the page does not call it smaller), and Plus, Pro and Business probably share a model set that differs in limits and speed mode, not in access (Plus verified, Pro and Business medium). The fixture's `free` row (agent `denied`) and `orion-max` for `pro` only are not supported.                                                                                                         | Rewrite the fixture rows to the observed structure: gating is mostly by model for Free and Go and by quantity for the paid plans. The motivating case of `MAS-AREQ6` (a `free` login) then reads as "the plan does not grant the model the need names", not "the agent". The requirement text is untouched. |
+| S2  | Label check, catalog       | ChatGPT labels are an enumerated set with aliases and mixed raw values (EV14); Agent Harbor's check rejects uppercase instead of normalizing (EV4); Claude's finer tier lives in `rateLimitTier` (EV12).                                                                                                                                                                                                                                                                                                                     | Lowercase and trim, then check; keep the cap at 32 or more; resolve aliases in the catalog; capture `rateLimitTier` as a second label (it also bounds capacity: Max 5x against 20x).                                                                                                                        |
+| S3  | Text of "Why a constraint" | Documents support "a limit hit stalls sessions and a stall longer than the cache lifetime costs a cold re-read", not "a limit hit invalidates caches"; the lifetime depends on agent, plan and sub-agent use, and a real 429 was never measured (EV10, EV22).                                                                                                                                                                                                                                                                | The design text now says so. Revised 2026-10-25: the `MAS-AREQ2` outcome and rationale state the cache mechanism as a hypothesis for the experiment of P8; the high cost of a limit hit (the operator's view) and the measure are unchanged.                                                                |
+| S4  | E15, reset rules           | Reset rules differ by provider (question 31). No provider announces resets in advance (question 23). A Claude reset keeps the reset instant; a Codex reset probably moves it (question 24).                                                                                                                                                                                                                                                                                                                                  | Keep the 2-hour off-schedule threshold. Store a per-window reset rule in the catalog. Treat the "announced reset" rule of E15 as a fallback with no real input today. The credit exception of the reading-hygiene rule is justified for Claude.                                                             |
+| S5  | Banked tokens              | A Claude reset is redeemable in the web or Desktop UI only and restores the five-hour or the weekly limit (EV24). Codex has list and consume calls (EV17); AL8 does not read the count.                                                                                                                                                                                                                                                                                                                                      | Claude tokens count 0 (now documented, not just unconfirmed). Codex tokens stay 0 until the count is read and a headless redemption is confirmed; redemption is irreversible.                                                                                                                               |
+| S6  | Sessions, lineage          | The session row has no model; per-request model and usage exist as `LlmRequest` events only with capture-all (EV7, EV8). Lineage has no entitlement reason.                                                                                                                                                                                                                                                                                                                                                                  | Plan inputs read per-request events (question 6); add the lineage reason `entitlement_lost`; decide whether capture-all is on by default for planner inputs.                                                                                                                                                |
+| S7  | E17, protocol              | The capture-session request is closed and no capability advertisement exists (EV9). `409 remote_proxy_admission_deferred` does not exist.                                                                                                                                                                                                                                                                                                                                                                                    | Design unchanged; confirmed as additive protocol work that must ship the advertisement first.                                                                                                                                                                                                               |
+
+**Assumptions upgraded or downgraded.**
+
+- Downgraded: "the id-token claim is a sufficient entitlement signal" (C1); "plan decides model access"
+  (C2, S1); "`free` lacks the agent" (S1); "the five-hour window exists and is the one that binds" (C5);
+  "a limit hit invalidates prompt caches" (S3); "providers announce resets" (S4); "one capacity
+  conversion per account" (C4).
+- Upgraded: "a Claude credit keeps the reset instant" (documented); "Claude tokens are not headlessly
+  redeemable" (documented); "per-model windows exist for Claude, Codex and Gemini" (code and docs);
+  "attribution by the session's proxy credential covers sub-agents" (code, medium); "a Claude setup token
+  requires a paid plan" (official), so the `setup-token` catalog row may be marked verified for the agent
+  grant.
+- Unchanged and still unverified: every xAI and agy entitlement claim; the Gemini tier vocabulary beyond
+  three ids; cold-cache behavior across accounts for the ChatGPT plan, Gemini and xAI.
+
+**Requirements.** No requirement is unachievable. Two are narrower than they read: `MAS-AREQ2` protects
+only accounts that have a five-hour window and a calibrated capacity (the measure counts such windows),
+and `MAS-AREQ6` "for every provider" is met for xAI and agy by `not_gated`, which the design already
+says. The model-scarcity driver in practice is the per-model **limit window** (source 3 of the map), not
+the plan catalog (source 5), which stays a weak hint (C2, S1).
+
+**Experiments.** `X11` is reshaped: the grid of $A$, $G$ and re-read interval stays, but it now runs per
+source with id-token lag levels up to days (the access-token lifetime that bounds it is unknown, P1), and the question "which
+source is primary" is answered by C1 on evidence rather than by the experiment. `X12` is partly settled
+for the labels (the tables below give the vocabulary to embed) and still needed for the labels the fleet
+really shows. `X10` keeps its place: off-schedule resets are real (question 23). `X1` to `X9` are
+unchanged. No experiment became unnecessary.
+
+**Needs an operator decision.** Recommended defaults for all of them are in the [consolidated table](#mas-operator-decisions) (`OD-1` to `OD-6` here), all proposed and pending the operator.
+
+1. Whether quota-free provider reads beyond the usage endpoints (`wham/accounts/check`, the Claude
+   profile call, `GET /v1/models` of an xAI key, a Gemini model list) may join the collectors under
+   [AL-AREQ11](Account-Limits-Dashboard.md#al-areq11-collecting-limits-spends-no-model-quota), and be
+   added to the collection-mode allow-list.
+2. Whether a `credits_only` model may ever count as supply or a candidate (it spends money), and the
+   default.
+3. Whether per-request model and usage capture (capture-all) is on by default for planner inputs, and who
+   owns the 90-day demand table and its pruning (question 7).
+4. The catalog policy for a plan that grants an agent but only a narrower model set (`free`, `go`): gate by
+   model, and keep Codex in `advise` until the structure is probed.
+5. Whether to generalize admission to the binding window (the open design choice on admission windows).
+6. Hashed description words (question 16): unchanged, still the operator's.
+
+**Defects found** (verified against the code at `57e007a8561` in review, and filed in `issues/` on
+2026-10-25 with the names given):
+
+- **D1** (`issues/2026-10-25-a-codex-usage-not-included-429-is-classified-as-an-account-limit.org`).
+  `classify_upstream_fault` reads a Codex 429 `usage_not_included` (the plan lacks Codex) as a
+  bare limit (`LimitWithoutReset`, a cached reset, or an overload when the answer carries `Retry-After`),
+  because no marker matches it. The wait-out and the
+  switcher then treat an entitlement failure as a limit (EV6, EV16).
+- **D2** (`issues/2026-10-25-the-account-limits-parsers-never-read-codex-model-and-reset-credit-fields.org`).
+  AL8 never reads data the providers send: Codex `normal_model_slug`, `rate_limit_reset_credits` and the
+  `x-codex-active-limit` header (EV2, EV16, EV17).
+- **D3** (`issues/2026-10-25-the-plan-label-check-rejects-uppercase-and-the-id-token-age-is-not-kept.org`).
+  The label checks reject uppercase and keep neither the id token's `iat` nor `last_refresh`, so a
+  mixed-case claim is silently dropped and a label's age is unknown (EV4, EV15).
+
+<a id="mas-probes"></a>
+
+##### Live probes for the manager (read-only except P8, nothing secret printed)
+
+> **ON HOLD (2026-10-25): no live probe, P1 to P10, may run until the operator approves it.** Each
+> row below is marked `on hold, pending operator`. **P8 spends model requests and is NOT
+> approved.** It is also the experiment that would settle the cache hypothesis of `MAS-AREQ2`, so
+> that hypothesis stays unmeasured until the operator decides.
+
+Each probe uses the account's own stored credential through a collector-class call (no model quota,
+AL-AREQ11), prints only the fields named, and never prints a token, cookie, passphrase, email or
+identifier. Account names in the output are the local registry names; replace them by `acct-1`,
+`acct-2` before the output is shared.
+
+| ID  | Settles               | Probe                                                                                                                                                                                                                                                                                                                                                                                                                              |
+| --- | --------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| P1  | 4, 33, 39, 43, 45     | _On hold, pending operator._ For each Codex login: decode the stored id token locally and print `iat`, `exp` (numbers) and `chatgpt_plan_type`; read `last_refresh`; then one `GET wham/usage` and one `GET wham/accounts/check` with the login's own token and print `plan_type`, the number of accounts, each entry's `structure` and `plan_type`. A disagreement is a lower bound on lag; the ages show the refresh cadence.    |
+| P2  | 4, 34, 43             | _On hold, pending operator._ For each Claude login: print the key names of `claudeAiOauth`, `subscriptionType`, `rateLimitTier`, `scopes`, `expiresAt`; where `user:profile` is a scope, one `GET /api/oauth/profile`, printing the key names and the values of keys whose name ends in `type` or `tier` only. Compare with the stored label.                                                                                      |
+| P3  | 1, 2, 8, 19, 31       | _On hold, pending operator._ One `GET /api/oauth/usage` per Claude login: window key names, which are `null`, whether each `resets_at` is present, the `limits[]` `kind` and model display names, and each reset instant as UTC weekday, hour and minute. Repeat after a day on an idle account: a fixed weekly instant, and `five_hour: null` while idle, answer questions 31 and 19.                                             |
+| P4  | 1, 11, 19, 24, 26, 31 | _On hold, pending operator._ For each Codex login: `limit_window_seconds` and `reset_at` of both windows, the `additional_rate_limits[]` entries (`metered_feature`, `limit_name`, `normal_model_slug`), `rate_limit_reset_credits.available_count`, and `GET wham/rate-limit-reset-credits` (count and expiry only; **never** the consume call). Repeat for three days with no use to see whether the weekly reset instant moves. |
+| P5  | 1, 31, 32, 36         | _On hold, pending operator._ For each Gemini login: `loadCodeAssist` printing `currentTier.id`, `paidTier.id`, the tier `name`, the ids of `allowedTiers` and the `reasonCode` of `ineligibleTiers`; `retrieveUserQuota` printing `modelId`, `tokenType` and the UTC hour and minute of `resetTime`. For a Gemini API key: one `GET models` listing (ids only).                                                                    |
+| P6  | 35                    | _On hold, pending operator._ For an xAI API key: `GET /v1/models` ids. For a Grok login: the same call with the CLI's own base URL and bearer, and the key names of any account or settings endpoint that the Grok CLI itself calls on that host (found in its traffic or source; none is assumed here).                                                                                                                           |
+| P7  | 5, 41                 | _On hold, pending operator._ None live without spending quota. Passive instead: record, for two weeks, `(status, error.type, error.code, model id, plan label)` of every 4xx or 429 through the proxy (account-limits work, question 22). No message text.                                                                                                                                                                         |
+| P8  | 29                    | **NOT APPROVED; on hold, pending operator. Not read-only: it spends a few small model requests; run it only with the operator's approval.** `just probe-account-cache-affinity` with two real accounts per provider (the existing RAR1 probe). Output: cache read and creation tokens of the first request after a switch.                                                                                                         |
+| P9  | 23, 24, 31            | _On hold, pending operator._ A read-only query of the local limits store: for each window the distinct `reset_at_ms` values reduced to UTC weekday and hour, and the count of observations where a fresh window appears while the old reset is more than 2 hours away. No account names in the output.                                                                                                                             |
+| P10 | 12                    | _On hold, pending operator._ For one account for one day with Agent Harbor traffic only: compare the movement of `used_percent` with the sum of served tokens from `LlmRequest` events; the residual is background drain.                                                                                                                                                                                                          |
+
+##### Provider structure, as far as documents settle it
+
+Windows, units, reset rules and per-model scope by provider and credential. "Percent only" means the
+store holds `used_percent` and no units.
+
+| Provider and credential           | Windows                                                                                                                      | Unit              | Reset rule                                                                             | Per-model windows                       | Evidence            |
+| --------------------------------- | ---------------------------------------------------------------------------------------------------------------------------- | ----------------- | -------------------------------------------------------------------------------------- | --------------------------------------- | ------------------- |
+| Claude Pro, Max 5x and 20x        | five-hour; weekly (all models); Opus and Sonnet family limits; Max: weekly Fable; usage credits                              | percent only      | weekly: fixed account time; five-hour: every five hours (start rule not stated)        | family limits, yes                      | EV22, EV23, EV24    |
+| Claude Team and Enterprise seat   | rolling five-hour and weekly per seat, shared with chat; Standard or Premium seat; usage-based Enterprise has no seat limits | percent only      | not stated                                                                             | as above                                | EV22, EV25          |
+| Claude API key, Console           | RPM, ITPM, OTPM per model class; monthly spend cap                                                                           | requests, tokens  | token bucket, continuous; spend cap 00:00 UTC on the 1st                               | model class, yes                        | EV27                |
+| ChatGPT Plus and Business (Codex) | five-hour estimate; weekly may apply; credits                                                                                | percent only      | weekly: seven days from the first request after a reset (medium-low); five-hour slides | additional limits per metered feature   | EV17, EV29, EV30    |
+| ChatGPT Pro                       | no five-hour limit currently; weekly may apply                                                                               | percent only      | as above                                                                               | as above                                | EV29                |
+| ChatGPT Free and Go               | Codex included with a narrower model set; limits not listed                                                                  | not stated        | not stated                                                                             | not stated                              | EV29                |
+| ChatGPT Enterprise and Edu        | flexible pricing: credits, no fixed limit; otherwise about Plus per seat                                                     | credits           | not stated                                                                             | not stated                              | EV29                |
+| Gemini Code Assist and CLI login  | daily requests per user (1,000, 1,500, 2,000 by tier); per-minute                                                            | requests          | daily reset not stated; the quota API gives `resetTime` per bucket                     | buckets per model (docs: one aggregate) | EV2, EV21, EV32     |
+| Gemini API key                    | RPM, TPM, RPD per project per model; spend tiers                                                                             | requests, tokens  | RPD at midnight Pacific                                                                | yes                                     | EV31                |
+| xAI API key                       | RPS, TPM per team per model; tiers by cumulative spend                                                                       | requests, tokens  | per second and per minute                                                              | yes                                     | EV33                |
+| xAI subscription (Grok login)     | unknown (third-party reports only)                                                                                           | unknown           | unknown                                                                                | unknown                                 | unverified          |
+| GitHub Copilot, OpenRouter        | monthly premium requests; OpenRouter day, week and month credits                                                             | requests, credits | UTC calendar                                                                           | no                                      | EV2 (code comments) |
+
+**ChatGPT plan labels** (raw values of `chatgpt_plan_type`, lowercased by Codex; EV14): `free`, `go`,
+`plus`, `pro`, `prolite`, `promax`, `team`, `self_serve_business_prolite`,
+`self_serve_business_usage_based`, `business`, `ent26`, `enterprise_cbp_automation`,
+`enterprise_cbp_usage_based`, `enterprise` (alias `hc`), `edu` (alias `education`), `edu_plus`, `edu_pro`,
+`sci`, `sci_plus`; an unknown value passes through. The usage payload also knows `guest` and
+`free_workspace`. The longest is 31 characters. This list is the vocabulary the embedded catalog must
+cover for `X12`; it is a snapshot of one client version, not a contract.
+
+**Plan and model structure** (what the documents say; no model names, which change):
+
+- ChatGPT: Free and Go list one model, where Plus lists two; Plus, Pro and Business share one model set and differ
+  in limits and speed mode (a fastest mode on the top Pro tier); Enterprise and Edu get the newest model
+  only after an administrator enables it (EV29).
+- Claude: the default model depends on plan (and has changed with versions); Fable and the 1M-token
+  context of some models draw usage credits on some plans and seat tiers instead of included limits;
+  Enterprise administrators can switch models off, Haiku excepted (EV25). Client messages for a model a
+  plan lacks exist (EV23).
+- Gemini: the tier fixes a daily request count and the CLI chooses the model family (EV21); the free API
+  key is Flash-only.
+
+<a id="mas-evidence"></a>
+
+##### Evidence register
+
+Local files are paths in this repository at `57e007a8561` unless marked; web pages were read on
+2026-10-25. Confidence as defined above.
+
+| ID   | Source                                                                                                                                                                                                                                                                  | What it establishes                                                                                                                                                                                                                                                                         | Conf.                |
+| ---- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------- |
+| EV1  | `crates/ah-account-limits/src/headers.rs` (`parse_limit_headers` :271, `unified_window` :311, `codex` :602)                                                                                                                                                             | Recorded header families: Anthropic `5h`, `7d`, `7d_oi`, `overage`; Codex `x-<id>-{primary,secondary}-*`; API-key counters. Only numbers, statuses and window names are kept; the request's model and `x-codex-active-limit` are not read.                                                  | high                 |
+| EV2  | `crates/ah-account-limits/src/bodies.rs` (:670, :905, :1012, :1138)                                                                                                                                                                                                     | AL8 bodies: Claude `five_hour`, `seven_day`, `seven_day_<x>`, `limits[]` model windows; ChatGPT `plan_type` and `additional_rate_limits[]`; Gemini buckets with derived units; `loadCodeAssist` tier (`paidTier.id` else `currentTier.id`). Not parsed: `normal_model_slug`, reset credits. | high                 |
+| EV3  | `crates/ah-local-db/migrations/20261021000100_account_limits.up.sql` (:45, :112); `crates/ah-rest-server/src/handlers/account_limits.rs:296`; `crates/ah-rest-api-contract/src/account_limits.rs`                                                                       | Window rows keyed (org, account, kind, scope) with nullable units; one `plan_tier` per (org, account, device) with `observed_at_ms`; newest-row merge across devices; additive-field precedent.                                                                                             | high                 |
+| EV4  | `crates/ah-credentials/src/account_limits/facts.rs` (:296, :689, :707); `crates/ah-account-limits/src/api_collectors.rs:352`                                                                                                                                            | Plan from `subscriptionType` else the id-token claim; label check (nonempty, 32 characters at most, `a-z0-9_-`); the JWT is not verified; `iat` not kept; `observed_at_ms` is the read time.                                                                                                | high                 |
+| EV5  | `crates/ah-credentials/src/claude.rs:971`                                                                                                                                                                                                                               | Agent Harbor's Claude refresh preserves the stored `subscriptionType`.                                                                                                                                                                                                                      | high                 |
+| EV6  | `crates/ah-credentials/src/limit_reset.rs` (:178, :239)                                                                                                                                                                                                                 | Fault classes: auth, overload, time-bounded limit, limit without reset. No entitlement class; `usage_not_included` is in no marker list.                                                                                                                                                    | high                 |
+| EV7  | `crates/ah-local-db/src/models.rs:850`; `crates/ah-domain-types/src/session_account.rs:38`                                                                                                                                                                              | Session row: no model or counts; account binding, lineage reasons, `project_id`, `task_id`, `role`, parents; end statuses.                                                                                                                                                                  | high                 |
+| EV8  | `crates/ah-domain-types/src/session_event.rs:584`; `crates/ah-local-db/migrations/20261024000600_cache_gap_samples.up.sql`                                                                                                                                              | `LlmRequest` event: per-request model, token usage with cache split, serving account, session-tied flag (capture-all only); `cache_gap_samples`.                                                                                                                                            | high                 |
+| EV9  | `crates/llm-api-proxy/src/remote/capture.rs:166`                                                                                                                                                                                                                        | Closed capture-session request (`ah_session_id`, `agent`, `account`, `associated_account`, `llm_policy`); no capability advertisement; no deferral answer.                                                                                                                                  | high                 |
+| EV10 | `specs/3rd-Party-Agents/Prompt-Caching.md:310` onward                                                                                                                                                                                                                   | Cache isolation audit of 2026-10-16: documented boundaries, one account per provider measured, same-account prefix sizes, 1-hour lifetime only within included usage.                                                                                                                       | high                 |
+| EV11 | `specs/Account-Limits-Dashboard.md` (:73 to :88, :512)                                                                                                                                                                                                                  | AL17 not built; AL18 retention covers window history only.                                                                                                                                                                                                                                  | high                 |
+| EV12 | `specs/LLM-Request-Capture.md:1039`; `specs/Credential-Minting-and-Sync.md:327`; `crates/ah-credentials/src/held_placeholder.rs:153`                                                                                                                                    | Claude Code calls `GET /api/oauth/profile`, `GET /v1/models`, `/api/organizations/*/model_selector/*`; the profile call rejects a setup token; credential fields `subscriptionType` and `rateLimitTier`. Response schemas not recorded.                                                     | medium-high          |
+| EV13 | `specs/3rd-Party-Agents/Grok-Build.md` (:786, :1021)                                                                                                                                                                                                                    | Grok `auth.json` fields (no plan or tier); `GET /v1/models` at startup.                                                                                                                                                                                                                     | medium               |
+| EV14 | `third-party/codex/codex-rs/protocol/src/auth.rs:68`; `protocol/src/account.rs`; `codex-backend-openapi-models/src/models/rate_limit_status_payload.rs:97`                                                                                                              | The ChatGPT plan vocabulary and aliases; unknown values pass through.                                                                                                                                                                                                                       | high                 |
+| EV15 | `third-party/codex/codex-rs/login/src/auth/manager.rs` (:211, :212, :1734)                                                                                                                                                                                              | Optional `id_token` in a refresh answer; refresh within 5 minutes of the access token's expiry, or after 8 days only when the expiry cannot be read; `last_refresh` kept.                                                                                                                   | high                 |
+| EV16 | `third-party/codex/codex-rs/codex-api/src/api_bridge.rs:192` onward; `core/tests/suite/compact.rs:2894`                                                                                                                                                                 | 429 `usage_limit_reached` (with `plan_type`, `resets_at`, `limit_window_minutes`, `x-codex-active-limit`), 429 `usage_not_included`, quota codes; a fixture for the unsupported-model 400.                                                                                                  | high; fixture medium |
+| EV17 | `third-party/codex/codex-rs/backend-client/src/types.rs:137`; `client.rs` (:399 to :425); `client/rate_limit_resets.rs`                                                                                                                                                 | `wham/accounts/check` lists accounts with their own `plan_type`; `wham/usage` has a required `plan_type`, a reset-credit count and `normal_model_slug`; reset credits can be listed and consumed by API.                                                                                    | high                 |
+| EV18 | `third-party/codex/codex-rs/model-provider/src/models_identity.rs:14`                                                                                                                                                                                                   | The Codex model catalog is fetched with the account's auth and cached by a digest that includes account and plan (suggests, does not prove, plan-dependence).                                                                                                                               | medium               |
+| EV19 | `third-party/gemini-cli/packages/core/src/code_assist/types.ts:150`; `setup.ts:225`; `packages/cli/src/utils/tierUtils.ts:13`                                                                                                                                           | Tier ids are a subset; `paidTier.id` before `currentTier.id`; Ultra detected by name.                                                                                                                                                                                                       | high                 |
+| EV20 | `third-party/gemini-cli/packages/core/src/utils/googleQuotaErrors.ts:228`                                                                                                                                                                                               | Gemini error classes: 404, `QUOTA_EXHAUSTED` versus `RATE_LIMIT_EXCEEDED`, `limit: 0`, `VALIDATION_REQUIRED`.                                                                                                                                                                               | high                 |
+| EV21 | `third-party/gemini-cli/docs/resources/quota-and-pricing.md`                                                                                                                                                                                                            | Daily request caps by tier and credential; requests, not tokens.                                                                                                                                                                                                                            | high                 |
+| EV22 | <https://code.claude.com/docs/en/costs>                                                                                                                                                                                                                                 | Seat allowance on a rolling five-hour and a weekly window shared with chat; session and weekly limits apply to all models, Opus and Sonnet limits are family-wide; sub-agent requests draw usage.                                                                                           | high                 |
+| EV23 | <https://code.claude.com/docs/en/errors>                                                                                                                                                                                                                                | Limit messages (session, weekly, Opus, Sonnet, spend variants) with reset times; a 529 is an overload and not a usage limit; plan or organization model messages (HTTP status not stated).                                                                                                  | high                 |
+| EV24 | <https://support.claude.com/en/articles/11049741>; <https://support.claude.com/en/articles/11145838>; <https://support.claude.com/en/articles/17007452> (dated 2026-09-22)                                                                                              | Weekly limit at a fixed account time; five-hour limit resets every five hours; Max-only weekly Fable limit; limit resets are UI-only offers that keep the weekly schedule.                                                                                                                  | high                 |
+| EV25 | <https://code.claude.com/docs/en/model-config>                                                                                                                                                                                                                          | Default model by plan; Fable and 1M context on usage credits by plan and seat; Enterprise admins disable models; managed `availableModels`.                                                                                                                                                 | high                 |
+| EV26 | <https://code.claude.com/docs/en/authentication>; <https://code.claude.com/docs/en/cli-reference>                                                                                                                                                                       | `claude setup-token`: one year, paid plan, model requests only; `claude auth status` JSON has `authMethod`; credential storage.                                                                                                                                                             | high                 |
+| EV27 | <https://platform.claude.com/docs/en/api/errors>; <https://platform.claude.com/docs/en/api/rate-limits>                                                                                                                                                                 | API error types; token bucket with continuous replenishment; per-model-class limits; monthly spend cap resets 00:00 UTC.                                                                                                                                                                    | high                 |
+| EV28 | <https://claudeissues.com/issue/47647-claude-auth-status-reports-subscriptiontype-pro-for-max-subscribers>; <https://claudeissues.com/issue/22247-sdk-accountinfo-returns-misleading-subscriptiontype-claude-api-for-subscription>                                      | Reports that `subscriptionType` was wrong for some subscribers (April 2026, January 2026); closed. Third-party mirror, no maintainer text.                                                                                                                                                  | low-medium           |
+| EV29 | <https://learn.chatgpt.com/docs/pricing> (redirect of <https://developers.openai.com/codex/pricing>)                                                                                                                                                                    | Codex on every ChatGPT plan; Free and Go a narrower model set; Plus and Business five-hour estimates; Pro no five-hour limit; Enterprise and Edu admin-enabled newest model; speed-mode multiples.                                                                                          | high                 |
+| EV30 | <https://help.openai.com/en/articles/20001507> (quoted by a search result; the page returned 403); <https://pasqualepillitteri.it/en/news/4783/codex-save-rate-limit-resets>; <https://pasqualepillitteri.it/en/news/12697/openai-5-hour-codex-chatgpt-work-limit-plus> | Weekly period starts at the first request after a reset, next reset seven days later; a reset restores both windows; saved resets expire after 30 days; provider-wide resets and the five-hour window removal and return in 2026.                                                           | low-medium           |
+| EV31 | <https://ai.google.dev/gemini-api/docs/rate-limits> (updated 2026-10-15)                                                                                                                                                                                                | Limits per project, varying by model; RPD resets at midnight Pacific; tiers by spend.                                                                                                                                                                                                       | high                 |
+| EV32 | <https://docs.cloud.google.com/gemini/docs/quotas> (updated 2026-10-22)                                                                                                                                                                                                 | Code Assist Standard 1,500 and Enterprise 2,000 requests per user per day, aggregated across models; reset time not stated.                                                                                                                                                                 | high                 |
+| EV33 | <https://docs.x.ai/developers/rate-limits>; <https://docs.x.ai/developers/rest-api-reference/inference/models>                                                                                                                                                          | xAI limits per team per model (RPS, TPM), tiers by spend; model listings scoped to the authenticating key. Subscription structure: third-party reports only (unverified).                                                                                                                   | high (API)           |
+
 <a id="known-gaps"></a>
 
 ### Known Gaps (work in progress)
 
-- **Model access, 5-hour safety and depletion planning (🚧 proposed, awaiting operator approval, `MAS-AREQ1`..`MAS-AREQ5`)**: the selector does not know which accounts reach which model, can deplete the last account for a scarce model, can hit an account's 5-hour limit by admitting too many fast sessions (which invalidates every concurrent session's cache), and drains accounts without a target time or a report of whether it is attainable. The outcomes and constraints are [Authoritative Requirements](#mas-areqs); the proposed design, with its hypotheses, experiments and fallbacks, is [Model Access and Reserve Planning](#model-access-and-reserve-planning), and its verification is [Account-Selection-Test-Strategy.md](Account-Selection-Test-Strategy.md).
+- **Model access, 5-hour safety and depletion planning (🚧 proposed, awaiting operator approval, `MAS-AREQ1`..`MAS-AREQ5`)**: the selector does not know which accounts reach which model, can deplete the last account for a scarce model, can hit an account's 5-hour limit by admitting too many fast sessions (which stalls every concurrent session and, after a stall longer than the cache lifetime, forces a cold re-read; research S3), and drains accounts without a target time or a report of whether it is attainable. The outcomes and constraints are [Authoritative Requirements](#mas-areqs); the proposed design, with its hypotheses, experiments and fallbacks, is [Model Access and Reserve Planning](#model-access-and-reserve-planning), and its verification is [Account-Selection-Test-Strategy.md](Account-Selection-Test-Strategy.md).
+  Research 2026-10-25 ([findings](#mas-research)): the five-hour window is not universal (C5), capacity
+  units must be calibrated per model class and mode (C4), and `access` needs an `access_basis` (C2).
 
 - **Entitlement gating (🚧 proposed, awaiting operator approval, `MAS-AREQ6`)**: the selector does not read whether an account's current plan grants the agent or the model, so a downgraded or free-plan account can be chosen and a hand-written "never select" directive is the only guard. The outcome is [`MAS-AREQ6`](#mas-areq6); the signal contract, plan catalog, fail-closed rule, escalation and transition handling are [Entitlement gating](#mas-entitlement); capture, storage, refresh and display of the signal belong to account-limits ([data contract questions 33 to 47](#data-contract-questions-for-account-limits)); its verification is the [entitlement section](Account-Selection-Test-Strategy.md#sel-entitlement) of the test strategy.
+  Research 2026-10-25 ([findings](#mas-research)): the signal contract is reordered (C1), the catalog
+  fixture's `free` row is contradicted (S1), and an entitlement-denial classifier is missing (C3, D1).
+
+- **Provider facts that Agent Harbor reads and drops, or misreads (found by the 2026-10-25 research;
+  filed in `issues/` the same day)**: a Codex 429 `usage_not_included` is classified as a bare limit (D1);
+  AL8 drops `normal_model_slug`, `rate_limit_reset_credits` and `x-codex-active-limit` (D2); the label
+  checks reject uppercase and keep neither the id token's `iat` nor `last_refresh` (D3). Details and
+  evidence: [research findings](#mas-research).
 
 - **Explicit window-length telemetry (shipped in AH-Browser M6)**: `RateLimitInfo` carries
   `window_seconds` and `observed_at`, and `SelectionStrategy::Auto` consumes the explicit window
