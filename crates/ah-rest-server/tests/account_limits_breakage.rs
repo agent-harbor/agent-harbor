@@ -41,6 +41,10 @@
 //!   are `ah-cli`'s e2e tests (AL13, AL19, AL24). A scripted collector also
 //!   returns each outcome the handoff excludes, which no fixture provider
 //!   could produce on demand (a timeout, a signed-out page).
+//! - **The exercised fallback** of the fallback exercise test (milestone
+//!   AL23) is `ScriptedFallback` (`common/exercise_fixtures.rs`, justified
+//!   there), reading the AL19 fixture agent's screen through the production
+//!   screen parser.
 //!
 //! Every value is invented. The fixtures are seeded with markers (an email,
 //! an organization name, an account name, usage values and a reset time),
@@ -48,6 +52,8 @@
 
 #[path = "../../ah-breakage-report/tests/client_common/mod.rs"]
 mod client_common;
+#[path = "common/exercise_fixtures.rs"]
+mod exercise_fixtures;
 
 use std::collections::BTreeSet;
 use std::io::Write as _;
@@ -74,6 +80,7 @@ use ah_config_types::policy_floor::ScopeRef;
 use ah_cred_test_server::usage::{UsageFixture, UsageReply, UsageScript};
 use ah_local_db::{AccountLimitStore, DEFAULT_TENANT_ID, Database};
 use ah_rest_server::account_limits::breakage::{BreakageOutbox, DaemonOutbox};
+use ah_rest_server::account_limits::scheduler::SeededExerciseDraw;
 use ah_rest_server::account_limits::scheduler::{
     AccountLimitsScheduler, AccountSource, DatabaseSessionActivity, FixedJitter, ManualClock,
     ScheduledAccount, SchedulerDeps,
@@ -85,6 +92,7 @@ use ah_rest_server::{
 };
 use async_trait::async_trait;
 use client_common::{Fixture, ManualTimer, SeededRandom, fake_token, hour, reporting_client};
+use exercise_fixtures::{FallbackScreen, ScriptedFallback, UsageProvider};
 use serde_json::{Value, json};
 
 /// The scheduler's clock.
@@ -1010,4 +1018,172 @@ async fn test_al22_a_sandboxed_capture_wrapper_submits_nothing() {
     assert_eq!(response.status(), reqwest::StatusCode::ACCEPTED);
     assert_eq!(daemon.open_keys(), 1);
     server.abort();
+}
+
+// ---------------------------------------------------------------------------
+// Fallback exercise (milestone AL23)
+// ---------------------------------------------------------------------------
+
+/// A scheduler of `claude:work-a` with the production Anthropic usage
+/// collector against `provider` (the primary) and `fallback`, the exercise
+/// at ratio 1, reporting into `outbox`.
+fn exercise_scheduler(
+    database: Arc<Database>,
+    clock: Arc<ManualClock>,
+    provider: &UsageProvider,
+    fallback: Arc<ScriptedFallback>,
+    outbox: Arc<dyn BreakageOutbox>,
+) -> AccountLimitsScheduler {
+    let mut settings = AccountLimitsSettings {
+        refresh_enabled: true,
+        agent_screen_enabled: true,
+        ..AccountLimitsSettings::default()
+    };
+    settings.fallback_exercise.ratio = 1.0;
+    AccountLimitsScheduler::new(SchedulerDeps {
+        database: database.clone(),
+        org_id: DEFAULT_TENANT_ID.to_string(),
+        device_id: DEVICE.into(),
+        settings: Arc::new(move || Ok(settings.clone())),
+        accounts: Arc::new(OneAccount(account())),
+        sessions: Arc::new(DatabaseSessionActivity::new(database, DEFAULT_TENANT_ID)),
+        collectors: vec![
+            Arc::new(AnthropicOauthUsageCollector::with_base_url(&provider.url)),
+            fallback,
+        ],
+        clock,
+        jitter: Arc::new(FixedJitter(0.0)),
+    })
+    .with_breakage(outbox)
+    .with_exercise_draw(Arc::new(SeededExerciseDraw::new(23)))
+}
+
+/// Milestone AL23 (spec § Collector health, "Fallback exercise"; AL-AREQ9:
+/// "with the exercise ratio at 1, a broken fallback is reported while the
+/// primary path still succeeds"): an exercise of a drifted fallback yields
+/// one validated event on the fallback's surface, through AL22; a
+/// disagreement yields none while `REPORT_FALLBACK_DISAGREEMENTS` is off.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_fallback_exercise_drift_reports_through_al22() {
+    // Checked at compile time: report contract v1 has no class for a
+    // disagreement (Open Question 8), so the constant stays off.
+    const {
+        assert!(!ah_rest_server::account_limits::breakage::REPORT_FALLBACK_DISAGREEMENTS);
+    }
+    let session_reset = NOW + 3 * HOUR_MS + 17 * 60_000;
+    let week_reset = NOW + 4 * 24 * HOUR_MS;
+    let provider = UsageProvider::start().await;
+    provider.answer(62.0, 55.0, session_reset, week_reset);
+
+    // A drifted fallback: one validated `agent_output` event, while the
+    // primary path succeeds and records its windows.
+    let timer = ManualTimer::at(hour("2031-07-18T10:00:00Z") + 600);
+    let ingest = Fixture::start(Arc::clone(&timer)).await;
+    let daemon = DaemonOutboxFixture::new(Arc::clone(&timer), Some(&ingest.endpoint()));
+    let dir = tempfile::tempdir().expect("tempdir");
+    let database = Arc::new(
+        Database::open_sqlite_path(&dir.path().join("daemon.sqlite"), &Default::default())
+            .await
+            .expect("create and migrate the daemon database"),
+    );
+    let drifted = Arc::new(ScriptedFallback::new(
+        "agent_screen",
+        CollectorRank::AgentScreen,
+        "claude:work-a",
+        FallbackScreen::Unknown,
+    ));
+    let scheduler = exercise_scheduler(
+        database.clone(),
+        Arc::new(ManualClock::new(NOW)),
+        &provider,
+        drifted.clone(),
+        daemon.outbox(),
+    );
+    let report = scheduler.tick().await;
+    scheduler.breakage().expect("installed").idle().await;
+    assert_eq!((report.calls, report.exercises), (1, 1), "{report:?}");
+    assert_eq!(drifted.launches(), 1);
+    let store = AccountLimitStore::new(database.pool());
+    let state = store
+        .collector_state(DEFAULT_TENANT_ID, "claude:work-a", "agent_screen")
+        .await
+        .expect("read the state")
+        .expect("the fallback's state");
+    assert_eq!(
+        state.last_outcome,
+        Some(ah_account_limits::CollectorOutcome::Drift)
+    );
+    assert_eq!(state.last_variant.as_deref(), Some("unknown"));
+    assert!(
+        state.backoff_until_ms.is_some_and(|until| until > NOW),
+        "backed off"
+    );
+    let latest = store
+        .latest_windows(DEFAULT_TENANT_ID, Some("claude:work-a"))
+        .await
+        .expect("latest windows");
+    assert!(
+        !latest.is_empty()
+            && latest.iter().all(|row| row.values.source == LimitSource::ProviderApi),
+        "the primary path succeeded: {latest:#?}"
+    );
+    assert_eq!(scheduler.breakage().expect("installed").events_built(), 1);
+    let reports = daemon.reports_after_the_hour();
+    assert_eq!(reports.len(), 1, "one event");
+    validate_report_at(&reports[0], timer.now_unix()).expect("the real validator accepts it");
+    let event: Value = serde_json::from_slice(&reports[0]).expect("JSON");
+    assert_eq!(event["collection_path"], "agent_output", "{event}");
+    assert_eq!(event["surface"], "anthropic.claude_code_usage", "{event}");
+    assert_eq!(event["error_class"], "unknown_variant", "{event}");
+    assert_eq!(event["variant"], "unknown", "{event}");
+    let summary = daemon.send().await;
+    assert_eq!(summary.delivered, 1, "{summary:?}");
+    assert!(ingest.report_requests().iter().all(|request| request.valid == Some(true)));
+
+    // A disagreeing fallback: three disagreements in a row, no event.
+    let timer = ManualTimer::at(hour("2031-07-18T10:00:00Z") + 600);
+    let daemon = DaemonOutboxFixture::new(Arc::clone(&timer), Some(&ingest.endpoint()));
+    let dir = tempfile::tempdir().expect("tempdir");
+    let database = Arc::new(
+        Database::open_sqlite_path(&dir.path().join("daemon.sqlite"), &Default::default())
+            .await
+            .expect("create and migrate the daemon database"),
+    );
+    let disagreeing = Arc::new(ScriptedFallback::new(
+        "agent_screen",
+        CollectorRank::AgentScreen,
+        "claude:work-a",
+        FallbackScreen::Usage {
+            session: 90.0,
+            week: 55.0,
+            session_reset_ms: session_reset,
+            week_reset_ms: week_reset,
+        },
+    ));
+    let clock = Arc::new(ManualClock::new(NOW));
+    let scheduler = exercise_scheduler(
+        database.clone(),
+        clock.clone(),
+        &provider,
+        disagreeing.clone(),
+        daemon.outbox(),
+    );
+    for _ in 0..3 {
+        assert_eq!(scheduler.tick().await.exercises, 1);
+        clock.advance(Duration::from_secs(30 * 60));
+    }
+    scheduler.breakage().expect("installed").idle().await;
+    let state = AccountLimitStore::new(database.pool())
+        .collector_state(DEFAULT_TENANT_ID, "claude:work-a", "agent_screen")
+        .await
+        .expect("read the state")
+        .expect("the fallback's state");
+    assert_eq!(
+        state.exercise.last_outcome,
+        Some(ah_account_limits::exercise::ExerciseOutcome::Disagree)
+    );
+    assert_eq!(state.exercise.consecutive_disagreements, 3);
+    assert_eq!(scheduler.breakage().expect("installed").events_built(), 0);
+    assert_eq!(daemon.open_keys(), 0, "a disagreement is not reported");
+    assert!(daemon.reports_after_the_hour().is_empty());
 }

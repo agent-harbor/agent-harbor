@@ -26,6 +26,14 @@
 //! * The account source is the production `RegistryAccountSource` over an
 //!   invented registry, except in the tests that need many accounts on one
 //!   host, which list invented `AccountRef`s directly.
+//! * The fallback exercise tests (milestone AL23) run the production
+//!   Anthropic usage collector against `ah-cred-test-server` as the primary,
+//!   and as the fallback `ScriptedFallback` (`common/exercise_fixtures.rs`,
+//!   justified there), which renders the AL19 fixture agent's `claude -p
+//!   /usage` screen and reads it through the production screen parser,
+//!   counting its launches. The real agent-screen collector with the fixture
+//!   agent runs the same exercise in
+//!   `crates/ah-cli/tests/account_limits_agent_screen.rs`.
 //!
 //! Account names and tokens are invented (`work-a`, marker strings).
 
@@ -36,6 +44,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use ah_account_limits::exercise::ExerciseOutcome;
 use ah_account_limits::{
     AccountHeaders, AccountLimitCollector, AccountRef, AnthropicOauthUsageCollector,
     ChatgptWhamUsageCollector, CollectContext, CollectError, CollectedLimits, CollectorId,
@@ -46,6 +55,7 @@ use ah_account_limits::{
 use ah_config_types::account_limits::AccountLimitsSettings;
 use ah_credentials::{Account, AgentSoftware, CredentialsConfig, types::AccountRegistry};
 use ah_local_db::{AccountLimitStore, CollectorStateRow, DEFAULT_TENANT_ID, Database};
+use ah_rest_server::account_limits::scheduler::SeededExerciseDraw;
 use ah_rest_server::account_limits::scheduler::{
     AccountLimitsScheduler, AccountSource, DatabaseSessionActivity, FixedJitter, ManualClock,
     ManualRefreshOutcome, RefreshRefusal, RegistryAccountSource, ScheduledAccount, SchedulerClock,
@@ -53,6 +63,10 @@ use ah_rest_server::account_limits::scheduler::{
 };
 use ah_rest_server::account_limits::settings::{ConfigFileSettings, SettingsSource};
 use async_trait::async_trait;
+
+#[path = "common/exercise_fixtures.rs"]
+mod exercise_fixtures;
+use exercise_fixtures::{FallbackScreen, ScriptedFallback, UsageProvider};
 
 const NOW: i64 = 1_800_000_000_000;
 const MINUTE: i64 = 60_000;
@@ -2839,4 +2853,440 @@ async fn test_two_accounts_on_different_variants_both_parse() {
         harness.state("claude:work-a", "fixture.page").await.last_variant.as_deref(),
         Some("claude_dom_meters_v1")
     );
+}
+
+// ---------------------------------------------------------------------------
+// Fallback exercise (milestone AL23)
+// ---------------------------------------------------------------------------
+
+/// The session and weekly resets the primary and the fallback both state, on
+/// the minute (the screens print minutes).
+const EXERCISE_SESSION_RESET: i64 = NOW + 3 * HOUR + 17 * MINUTE;
+const EXERCISE_WEEK_RESET: i64 = NOW + 4 * 24 * HOUR;
+/// The primary's shares: above 50 %, so the account is never "idle" (rule
+/// 4) and the base interval of 30 minutes applies.
+const EXERCISE_SESSION: f64 = 62.0;
+const EXERCISE_WEEK: f64 = 55.0;
+
+/// What the fallback shows when it agrees with the primary.
+fn agreeing_screen() -> FallbackScreen {
+    FallbackScreen::Usage {
+        session: EXERCISE_SESSION,
+        week: EXERCISE_WEEK,
+        session_reset_ms: EXERCISE_SESSION_RESET,
+        week_reset_ms: EXERCISE_WEEK_RESET,
+    }
+}
+
+/// What the fallback shows when it disagrees: the session 18 points off.
+fn disagreeing_screen() -> FallbackScreen {
+    FallbackScreen::Usage {
+        session: EXERCISE_SESSION + 18.0,
+        week: EXERCISE_WEEK,
+        session_reset_ms: EXERCISE_SESSION_RESET,
+        week_reset_ms: EXERCISE_WEEK_RESET,
+    }
+}
+
+/// Refresh on, the agent screens (and, with `browser`, the browser) on, and
+/// the exercise at `ratio` with at most `max_per_day` runs.
+fn exercise_settings(ratio: f64, max_per_day: u32, browser: bool) -> Arc<dyn SettingsSource> {
+    let mut settings = AccountLimitsSettings {
+        refresh_enabled: true,
+        agent_screen_enabled: true,
+        browser_enabled: browser,
+        ..AccountLimitsSettings::default()
+    };
+    settings.fallback_exercise.ratio = ratio;
+    settings.fallback_exercise.max_per_day = max_per_day;
+    Arc::new(move || Ok(settings.clone()))
+}
+
+/// One account (`claude:work-a`, a real registry), the production Anthropic
+/// usage collector against the fixture provider (the primary) and the given
+/// fallbacks, with seeded exercise draws.
+struct ExerciseWorld {
+    harness: Harness,
+    provider: UsageProvider,
+    scheduler: AccountLimitsScheduler,
+}
+
+impl ExerciseWorld {
+    async fn new(
+        settings: Arc<dyn SettingsSource>,
+        fallbacks: Vec<Arc<dyn AccountLimitCollector>>,
+    ) -> Self {
+        let harness = Harness::new().await;
+        let (registry, _) = seed_registry(harness.dir.path()).await;
+        let provider = UsageProvider::start().await;
+        provider.answer(
+            EXERCISE_SESSION,
+            EXERCISE_WEEK,
+            EXERCISE_SESSION_RESET,
+            EXERCISE_WEEK_RESET,
+        );
+        let mut collectors: Vec<Arc<dyn AccountLimitCollector>> = vec![Arc::new(
+            AnthropicOauthUsageCollector::with_base_url(&provider.url),
+        )];
+        collectors.extend(fallbacks);
+        let scheduler = harness
+            .scheduler(
+                settings,
+                Arc::new(RegistryAccountSource::new(registry)),
+                collectors,
+            )
+            .with_exercise_draw(Arc::new(SeededExerciseDraw::new(23)));
+        Self {
+            harness,
+            provider,
+            scheduler,
+        }
+    }
+
+    /// Move the clock to the primary's next due time and tick.
+    async fn refresh(&self) -> ah_rest_server::account_limits::scheduler::TickReport {
+        let due = self
+            .harness
+            .state(ACCOUNT, "anthropic.oauth_usage")
+            .await
+            .next_due_at_ms
+            .expect("a due time");
+        if due > self.harness.clock.now_ms() {
+            self.harness.clock.set(due);
+        }
+        self.scheduler.tick().await
+    }
+
+    async fn exercise_state(&self, collector: &str) -> ah_local_db::CollectorExerciseState {
+        self.harness.state(ACCOUNT, collector).await.exercise
+    }
+}
+
+const ACCOUNT: &str = "claude:work-a";
+
+fn screen_fallback() -> Arc<ScriptedFallback> {
+    Arc::new(ScriptedFallback::new(
+        "agent_screen",
+        CollectorRank::AgentScreen,
+        ACCOUNT,
+        agreeing_screen(),
+    ))
+}
+
+/// Milestone AL23 (spec § Collector health, "Fallback exercise"): at ratio 1
+/// each successful scheduled provider-API refresh runs the enabled fallback
+/// once; at ratio 0 none does (negative control: no launch over 50
+/// refreshes); a manual refresh never exercises; a failed primary falls
+/// back as before and is not an exercise; `max-per-day` stops the day's
+/// exercises.
+#[tokio::test]
+async fn test_fallback_exercise_runs_at_ratio_one_and_never_at_zero() {
+    // Ratio 1: every refresh, once.
+    let fallback = screen_fallback();
+    let world =
+        ExerciseWorld::new(exercise_settings(1.0, 100, false), vec![fallback.clone()]).await;
+    let report = world.scheduler.tick().await;
+    assert_eq!((report.calls, report.exercises), (1, 1), "{report:?}");
+    assert_eq!(world.provider.calls(), 1);
+    assert_eq!(fallback.launches(), 1);
+    let exercised = world.exercise_state("agent_screen").await;
+    assert_eq!(exercised.last_outcome, Some(ExerciseOutcome::Agree));
+    assert_eq!(exercised.last_at_ms, Some(NOW));
+    assert_eq!(
+        exercised.last_primary.as_deref(),
+        Some("anthropic.oauth_usage")
+    );
+    // A tick at which the primary is not due draws nothing.
+    world.harness.advance(MINUTE);
+    assert_eq!(world.scheduler.tick().await.exercises, 0);
+    for refresh in 2..=4 {
+        let report = world.refresh().await;
+        assert_eq!(
+            (report.calls, report.exercises),
+            (1, 1),
+            "refresh {refresh}"
+        );
+        assert_eq!(fallback.launches(), refresh, "one launch per refresh");
+    }
+
+    // A manual refresh never exercises, and leaves nothing pending.
+    let outcome = world.scheduler.refresh_account(ACCOUNT).await;
+    assert!(
+        matches!(
+            outcome,
+            ManualRefreshOutcome::Called {
+                collector: "anthropic.oauth_usage",
+                outcome: CollectorOutcome::Ok,
+                ..
+            }
+        ),
+        "{outcome:?}"
+    );
+    assert_eq!(fallback.launches(), 4);
+    assert_eq!(world.scheduler.tick().await.exercises, 0);
+    assert_eq!(fallback.launches(), 4);
+
+    // Ratio 0 (negative control): 50 refreshes, no launch.
+    let idle_fallback = screen_fallback();
+    let never = ExerciseWorld::new(
+        exercise_settings(0.0, 100, false),
+        vec![idle_fallback.clone()],
+    )
+    .await;
+    never.scheduler.tick().await;
+    for _ in 1..50 {
+        assert_eq!(never.refresh().await.exercises, 0);
+    }
+    assert_eq!(never.provider.calls(), 50);
+    assert_eq!(idle_fallback.launches(), 0, "no exercise at ratio 0");
+
+    // A failed primary falls back as before (the fallback serves and records
+    // its windows), and that run is not an exercise.
+    let serving = screen_fallback();
+    let failing =
+        ExerciseWorld::new(exercise_settings(1.0, 100, false), vec![serving.clone()]).await;
+    failing.provider.reply(ah_cred_test_server::usage::UsageReply::unauthorized());
+    let report = failing.scheduler.tick().await;
+    assert_eq!((report.calls, report.exercises), (2, 0), "{report:?}");
+    assert_eq!(serving.launches(), 1);
+    let state = failing.harness.state(ACCOUNT, "agent_screen").await;
+    assert_eq!(state.last_outcome, Some(CollectorOutcome::Ok));
+    assert_eq!(
+        state.exercise,
+        ah_local_db::CollectorExerciseState::default()
+    );
+    let recorded = failing
+        .harness
+        .store()
+        .latest_windows(DEFAULT_TENANT_ID, Some(ACCOUNT))
+        .await
+        .expect("latest windows");
+    assert!(
+        !recorded.is_empty()
+            && recorded.iter().all(|row| row.values.source == LimitSource::AgentOutput),
+        "the fallback served the account: {recorded:#?}"
+    );
+
+    // `max-per-day`: two exercises, then none until a day has passed.
+    let capped_fallback = screen_fallback();
+    let capped = ExerciseWorld::new(
+        exercise_settings(1.0, 2, false),
+        vec![capped_fallback.clone()],
+    )
+    .await;
+    capped.scheduler.tick().await;
+    for _ in 0..4 {
+        capped.refresh().await;
+    }
+    assert_eq!(capped.provider.calls(), 5);
+    assert_eq!(capped_fallback.launches(), 2, "max-per-day");
+    capped.harness.advance(24 * HOUR);
+    assert_eq!(capped.refresh().await.exercises, 1, "a new day");
+    assert_eq!(capped_fallback.launches(), 3);
+}
+
+/// Every window and history row of the account, as `(source, used_percent)`.
+async fn windows_and_history(
+    harness: &Harness,
+) -> (Vec<(LimitSource, f64)>, Vec<(LimitSource, f64)>) {
+    let store = harness.store();
+    let latest = store.latest_windows(DEFAULT_TENANT_ID, Some(ACCOUNT)).await.expect("latest");
+    let mut history = Vec::new();
+    for row in &latest {
+        let key = ah_local_db::WindowKey {
+            account_id: ACCOUNT,
+            window_kind: row.values.window_kind,
+            scope: &row.values.scope,
+        };
+        for observed in store.history(DEFAULT_TENANT_ID, key, None, 1_000).await.expect("history") {
+            let values = &observed.observation.values;
+            history.push((values.source, values.used_percent.unwrap_or(-1.0)));
+        }
+    }
+    let latest = latest
+        .iter()
+        .map(|row| (row.values.source, row.values.used_percent.unwrap_or(-1.0)))
+        .collect();
+    (latest, history)
+}
+
+/// Milestone AL23: after an exercise whose fallback reads other values than
+/// the primary, `account_limit_windows` and `account_limit_observations`
+/// hold only the primary's rows, and the fallback's collector state holds
+/// `last_outcome = ok`, its `last_variant` and `last_exercise_outcome =
+/// disagree`.
+#[tokio::test]
+async fn test_fallback_exercise_never_writes_windows_or_history() {
+    let fallback = Arc::new(ScriptedFallback::new(
+        "agent_screen",
+        CollectorRank::AgentScreen,
+        ACCOUNT,
+        disagreeing_screen(),
+    ));
+    let world =
+        ExerciseWorld::new(exercise_settings(1.0, 100, false), vec![fallback.clone()]).await;
+    let report = world.scheduler.tick().await;
+    assert_eq!(report.exercises, 1, "{report:?}");
+    assert_eq!(fallback.launches(), 1);
+
+    let (latest, history) = windows_and_history(&world.harness).await;
+    let primary_only = vec![
+        (LimitSource::ProviderApi, EXERCISE_SESSION),
+        (LimitSource::ProviderApi, EXERCISE_WEEK),
+    ];
+    let mut sorted_latest = latest.clone();
+    sorted_latest.sort_by(|a, b| a.1.total_cmp(&b.1));
+    let mut expected = primary_only.clone();
+    expected.sort_by(|a, b| a.1.total_cmp(&b.1));
+    assert_eq!(
+        sorted_latest, expected,
+        "the latest windows are the primary's"
+    );
+    let mut sorted_history = history.clone();
+    sorted_history.sort_by(|a, b| a.1.total_cmp(&b.1));
+    assert_eq!(
+        sorted_history, expected,
+        "the history holds the primary's rows only"
+    );
+
+    let state = world.harness.state(ACCOUNT, "agent_screen").await;
+    assert_eq!(state.last_outcome, Some(CollectorOutcome::Ok));
+    assert_eq!(state.last_variant.as_deref(), Some("p_usage_v1"));
+    assert_eq!(state.last_success_at_ms, Some(NOW));
+    assert_eq!(state.exercise.last_outcome, Some(ExerciseOutcome::Disagree));
+    assert_eq!(state.exercise.consecutive_disagreements, 1);
+    // The fallback did not serve the account: it is not scheduled from the
+    // exercise, so it stays due for the day the primary fails.
+    assert_eq!(state.next_due_at_ms, None);
+
+    // A second exercise, still disagreeing, adds no row either.
+    world.refresh().await;
+    let (latest, history) = windows_and_history(&world.harness).await;
+    assert!(
+        latest
+            .iter()
+            .chain(&history)
+            .all(|(source, _)| *source == LimitSource::ProviderApi)
+    );
+    assert_eq!(history.len(), 4, "two primary readings of two windows");
+    assert_eq!(
+        world.exercise_state("agent_screen").await.consecutive_disagreements,
+        2
+    );
+}
+
+/// Milestone AL23: a disabled collector is never exercised; an exercise
+/// waits for the fallback's per-account pacing and is dropped when it would
+/// run more than an hour after its draw; with two candidates, the least
+/// recently exercised runs.
+#[tokio::test]
+async fn test_fallback_exercise_respects_enablement_and_pacing() {
+    // Disabled: `agent-screen-enabled` off.
+    let disabled_fallback = screen_fallback();
+    let mut off = AccountLimitsSettings {
+        refresh_enabled: true,
+        ..AccountLimitsSettings::default()
+    };
+    off.fallback_exercise.ratio = 1.0;
+    let disabled = ExerciseWorld::new(
+        Arc::new(move || Ok(off.clone())),
+        vec![disabled_fallback.clone()],
+    )
+    .await;
+    disabled.scheduler.tick().await;
+    for _ in 0..5 {
+        assert_eq!(disabled.refresh().await.exercises, 0);
+    }
+    assert_eq!(
+        disabled_fallback.launches(),
+        0,
+        "a disabled collector is never exercised"
+    );
+
+    // Pacing: the fallback waits 45 minutes between runs; the primary is due
+    // every 30.
+    let paced = Arc::new(
+        ScriptedFallback::new(
+            "agent_screen",
+            CollectorRank::AgentScreen,
+            ACCOUNT,
+            agreeing_screen(),
+        )
+        .paced(Duration::from_secs(45 * 60)),
+    );
+    let world = ExerciseWorld::new(exercise_settings(1.0, 100, false), vec![paced.clone()]).await;
+    world.scheduler.tick().await;
+    assert_eq!(paced.launches(), 1);
+    let report = world.refresh().await;
+    assert_eq!(world.harness.clock.now_ms(), NOW + 30 * MINUTE);
+    assert_eq!(
+        (report.calls, report.exercises),
+        (1, 0),
+        "drawn, held back by the pacing"
+    );
+    world.harness.clock.set(NOW + 44 * MINUTE);
+    assert_eq!(world.scheduler.tick().await.exercises, 0);
+    assert_eq!(paced.launches(), 1);
+    world.harness.clock.set(NOW + 45 * MINUTE);
+    assert_eq!(
+        world.scheduler.tick().await.exercises,
+        1,
+        "the exercise waited"
+    );
+    assert_eq!(paced.launches(), 2);
+    assert_eq!(
+        world.exercise_state("agent_screen").await.last_at_ms,
+        Some(NOW + 45 * MINUTE)
+    );
+
+    // Dropped after an hour: 100 minutes of pacing. Drawn at +30; still
+    // waiting at +60; at +91 it is 61 minutes old and dropped, so at +101,
+    // with the pacing over and the primary not due, nothing runs.
+    let slow = Arc::new(
+        ScriptedFallback::new(
+            "agent_screen",
+            CollectorRank::AgentScreen,
+            ACCOUNT,
+            agreeing_screen(),
+        )
+        .paced(Duration::from_secs(100 * 60)),
+    );
+    let world = ExerciseWorld::new(exercise_settings(1.0, 100, false), vec![slow.clone()]).await;
+    world.scheduler.tick().await;
+    assert_eq!(slow.launches(), 1);
+    world.refresh().await; // +30: drawn
+    world.refresh().await; // +60: waiting
+    assert_eq!(world.harness.clock.now_ms(), NOW + 60 * MINUTE);
+    world.harness.clock.set(NOW + 91 * MINUTE);
+    assert_eq!(world.scheduler.tick().await.calls, 1, "the primary at +91");
+    world.harness.clock.set(NOW + 101 * MINUTE);
+    assert_eq!(world.scheduler.tick().await.exercises, 0);
+    assert_eq!(slow.launches(), 1, "dropped after an hour, not queued");
+    // Control: the next draw (the primary at +121) runs at once.
+    world.harness.clock.set(NOW + 121 * MINUTE);
+    assert_eq!(world.scheduler.tick().await.exercises, 1);
+    assert_eq!(slow.launches(), 2);
+
+    // Two candidates: the least recently exercised runs (never exercised
+    // first, then the cheaper).
+    let screen = screen_fallback();
+    let page = Arc::new(ScriptedFallback::new(
+        "browser_page",
+        CollectorRank::BrowserPage,
+        ACCOUNT,
+        agreeing_screen(),
+    ));
+    let world = ExerciseWorld::new(
+        exercise_settings(1.0, 100, true),
+        vec![screen.clone(), page.clone()],
+    )
+    .await;
+    world.scheduler.tick().await;
+    assert_eq!((screen.launches(), page.launches()), (1, 0));
+    world.refresh().await;
+    assert_eq!((screen.launches(), page.launches()), (1, 1));
+    world.refresh().await;
+    assert_eq!((screen.launches(), page.launches()), (2, 1));
+    world.refresh().await;
+    assert_eq!((screen.launches(), page.launches()), (2, 2));
 }

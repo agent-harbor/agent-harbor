@@ -90,7 +90,7 @@ wait-out, which today read the merged snapshot.
 | Agent limit messages (passive agent output)             | ☐      | AL19b (deferrable)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
 | Variant recognition in the fallback and body parsers    | ⚠     | AL24 implemented: every usage body (five, and the Code Assist collector's `loadCodeAssist` answer), agent screen and browser page reads through `ah_account_limits::variants`; `last_variant` in the collector state, REST `collectors[]` and `ah credentials status <account>`; the browser runtime answers `unknown_variant` for a JSON lookup of an unknown shape; the page surfaces registered. The `just` recipe leg and the live step have not run yet                                                                                                                                                                                                                                                                                          |
 | Opt-in breakage telemetry (client wiring)               | ⚠     | AL22 implemented against the client of [Breakage-Ingestion-API.md](Breakage-Ingestion-API.md) (BI5, BI5b): drift detail in every parser, the scheduler into the daemon outbox, the host capture wrapper over the outbox route; the live step is pending                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
-| Fallback exercise                                       | ☐      | AL23                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
+| Fallback exercise                                       | ⚠     | AL23 implemented: `[credentials.account-limits.fallback-exercise]` (`device-class`, `ratio` through the policy floor, `max-per-day`); one seeded Bernoulli draw per successful scheduled refresh, the least recently exercised fallback, its reading compared (`ah_account_limits::exercise::compare`) and discarded; the exercise columns in the collector state, REST `collectors[]`, `ah credentials status <account>` and the WebUI note. The `just` recipe leg and the live step have not run yet                                                                                                                                                                                                                                                |
 | Electron menu entry and notifications                   | ☐      | AL21 (deferrable)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
 
 ## Goals `[status:proposed]`
@@ -649,11 +649,16 @@ never synchronized. Columns:
   run parsed an answer. Set by a success and by a drift; an answer that ends
   in `signed_out` or `unsupported` (an agent's sign-in or no-usage screen)
   carries no variant and leaves it as it was
-- planned, see [Collector health](#collector-health):
-  `last_exercise_outcome` (`agree`, `disagree`) and
-  `last_exercise_at_ms` (AL23); `refused_requests`, the agent-screen
-  collector's count of requests collection mode refused, by host and path
-  template (AL19). They arrive in one additive migration per milestone.
+- the fallback exercise's columns (AL23, migration
+  `20261025000200_account_limit_fallback_exercise`, see
+  [Collector health](#collector-health)): `last_exercise_outcome`
+  (`agree`, `disagree`; `NULL` until an exercise read an answer),
+  `last_exercise_at_ms` (every exercise run, whatever its outcome),
+  `exercise_disagreements` (consecutive disagreements; an agreement resets
+  it) and `last_exercise_primary` (the collector the last exercise compared
+  with); set only on a fallback an exercise ran
+- `refused_requests`, the agent-screen collector's count of requests
+  collection mode refused, by host and path template (AL19)
 
 #### `account_limit_sync_cursors` and `account_limit_sync_devices`: synchronization progress
 
@@ -1835,6 +1840,44 @@ traffic: an agent-screen exercise makes one usage call through the agent,
 and a browser exercise loads a page, which counts toward the provider's
 anti-abuse budget for the profile. That is why the production default is 0.
 
+**As built (AL23).** The keys are
+`ah_config_types::account_limits::FallbackExerciseConfig`; the device
+daemon resolves them from every configuration layer through the policy
+floor (`resolve_fallback_exercise`), as the breakage-reports gate does, and
+logs what the floor clamped or ignored, by key and scope only, when it
+changes. The scheduler (`ah_rest_server::account_limits::scheduler`) draws
+from an injected `ExerciseDraw` (`SeededExerciseDraw` in tests), and the
+comparison is `ah_account_limits::exercise::compare`. Where this section
+left a detail open, the implementation chose:
+
+- **Bookkeeping.** "Three consecutive disagreements" needs a count and
+  "disagrees with <primary collector>" a name, so the migration adds
+  `exercise_disagreements` and `last_exercise_primary` beside the two
+  planned columns. `last_exercise_at_ms` is written by every exercise run;
+  `last_exercise_outcome` only by a run that read an answer (a drift or a
+  throttle shows in `last_outcome` and leaves the last comparison as it
+  was).
+- **Due time.** An exercise leaves the fallback's `next_due_at_ms` alone (a
+  `Retry-After` may only push it later): the fallback did not serve the
+  account, so it stays due for the day the primary fails.
+- **Waiting.** One exercise per account waits at a time, in memory, and
+  compares with the newest successful primary reading; a primary reading
+  with no window draws nothing. `max-per-day` counts the runs that started
+  in the rolling 24 hours before. A restart drops a waiting exercise and
+  starts the count over.
+- **Precision and windows.** A collector declares the reset precision of
+  each variant (`AccountLimitCollector::reset_precision`, 2 minutes by
+  default); every variant known today prints at least minutes. When the
+  fallback declares no `expected_windows` (neither the agent-screen nor the
+  browser collector does), the windows both readings hold are compared, and
+  a fallback reading that shares none with the primary's disagrees.
+- **Errors.** A `max-per-day` that is not a whole number is reported and
+  the default applies. A TOML `ratio = nan` cannot reach the resolved JSON
+  (JSON has no NaN), so it reads as unset.
+- **Disagreement reports.** Behind
+  `ah_rest_server::account_limits::breakage::REPORT_FALLBACK_DISAGREEMENTS`,
+  which is `false`: no event is built for a disagreement.
+
 #### Breakage telemetry
 
 The contract, the consent gate, the daemon outbox and the sender belong to
@@ -2156,6 +2199,13 @@ server alike:
 | `POST /account-limits/{account_id}/refresh` | Manual refresh. Body `{collectors?: [...], allow_browser?: bool}` (optional; `allow_browser` reserved until AL13). Answers `202 {refresh_id, accounts}`, or `409 {reason, until_ms, detail?}` with `reason` one of `backoff`, `host_cap`, `signed_out`, `invalid`, `no_collector`, `credential_unavailable`, `settings_invalid`; `no_collector` carries `detail: collectors_disabled` when a collector would serve the account but `credentials.account-limits.collectors` leaves its class out; `404` for an account not in the registry, `503` on a server (no scheduler). AL11                                                           |
 | `POST /account-limits/refresh`              | Manual refresh of all accounts, under the same pacing. Always `202 {refresh_id, accounts, skipped: [{account_id, reason, until_ms?, detail?}]}`. AL11                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
 | `POST /account-limits/observations:batch`   | Ingest from devices and proxies (see Multi-device). Answers `{acked_through_seq, clock_skew_ms}`. AL15                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
+
+A fallback's row of `collectors[]` also carries its exercise (AL23, see
+[Collector health](#collector-health)): `last_exercise_outcome` (`agree`,
+`disagree`), `last_exercise_at_ms`, and `disagrees_with`, the primary
+collector it disagreed with in its last three or more exercises in a row.
+Each is omitted while unset, so a client of an older server reads them as
+absent.
 
 `account_id` is percent-encoded in paths (`claude%3Awork-a`).
 

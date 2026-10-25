@@ -50,7 +50,7 @@ use ah_rest_server::account_limits::scheduler::{
     DatabaseSessionActivity, RandomJitter, RegistryAccountSource, SchedulerDeps, SystemClock,
     spawn_account_limits_scheduler,
 };
-use ah_rest_server::account_limits::settings::settings_from_resolved_json;
+use ah_rest_server::account_limits::settings::settings_from_resolved_layers;
 use anyhow::{Context as _, Result};
 use tracing::warn;
 
@@ -108,7 +108,7 @@ async fn build(database_path: &Path) -> Result<AccountLimitsScheduler> {
             let config = crate::config::load_config(None, None, None)
                 // The loader's error can quote a configuration line.
                 .map_err(|_| "the configuration could not be loaded".to_string())?;
-            settings_from_resolved_json(&config.resolved_json)
+            settings_from_config(&config)
         }),
         accounts: Arc::new(account_source(&registry)),
         sessions: Arc::new(DatabaseSessionActivity::new(database, org_id)),
@@ -116,6 +116,34 @@ async fn build(database_path: &Path) -> Result<AccountLimitsScheduler> {
         clock: Arc::new(SystemClock),
         jitter: Arc::new(RandomJitter),
     }))
+}
+
+/// The scheduler settings of a resolved configuration: every layer's
+/// `[credentials.account-limits.fallback-exercise]` table (lowest precedence
+/// first, each with its trust tier) goes through the policy floor, so a
+/// repository's `.agents/config.toml` cannot raise the exercise ratio or
+/// make this a development device (milestone AL23). Built like the
+/// breakage-reports consent gate (`breakage_reports_cmd::gate_from_config`).
+pub(crate) fn settings_from_config(
+    config: &crate::config::ConfigResult,
+) -> Result<ah_config_types::account_limits::AccountLimitsSettings, String> {
+    let layers = config
+        .effective
+        .layers()
+        .iter()
+        .filter_map(|view| {
+            ah_config_types::account_limits::FallbackExerciseLayer::from_layer_document(
+                view.scope.clone(),
+                &view.document,
+            )
+            .transpose()
+        })
+        .collect::<Result<Vec<_>, _>>()
+        // A serde error can quote a value.
+        .map_err(|_| {
+            "credentials.account-limits.fallback-exercise: not a valid table".to_string()
+        })?;
+    settings_from_resolved_layers(&config.resolved_json, &layers, &config.provenance.enforced)
 }
 
 /// The daemon's account source: the accounts of `registry`, with each

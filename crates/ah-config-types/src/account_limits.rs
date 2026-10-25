@@ -17,6 +17,11 @@
 //! browser-enabled = false
 //! agent-screen-enabled = false   # starts agent processes (milestone AL19)
 //! sync-server = ""               # empty = no sync (milestone AL16)
+//!
+//! [credentials.account-limits.fallback-exercise]   # milestone AL23
+//! device-class = "production"    # or "development"; never inferred
+//! # ratio = 0.0                  # unset: 0.0 production, 0.2 development
+//! max-per-day = 12
 //! ```
 //!
 //! `ah config <key> <value>` writes every value as a TOML string, so the
@@ -25,13 +30,29 @@
 //! syntax (`30m`, `2h`, a bare number of seconds) as a string or an integer
 //! ([`ConfigDurationValue`]). [`AccountLimitsSettings::resolve`] turns the two
 //! tables into the effective settings the scheduler re-reads on every tick.
+//!
+//! `fallback-exercise.device-class` and `fallback-exercise.ratio` are
+//! **security-critical** (`crate::policy_floor`): a raised ratio means more
+//! unattended provider traffic from the operator's accounts, so a
+//! repository's `.agents/config.toml` must not raise it. The merged table
+//! cannot tell which scope set a key, so [`resolve_fallback_exercise`] reads
+//! the per-layer tables ([`FallbackExerciseLayer`]) through the policy floor,
+//! and [`AccountLimitsSettings::with_fallback_exercise`] puts its answer into
+//! the settings. [`AccountLimitsSettings::resolve`] alone reads the merged
+//! table as one trusted layer, which is right only for a caller that reads a
+//! trusted file (the user's own configuration).
 
+use std::collections::BTreeSet;
 use std::time::Duration;
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::duration::parse_config_duration;
+use crate::policy_floor::{
+    ConfigScopeTier, Constraint, KeyRequest, ScopeRef, SecurityCriticalKey, SecurityValue,
+    SessionPolicy, apply_policy_floor,
+};
 
 /// A boolean as TOML writes it, or as the string `ah config` writes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -160,6 +181,318 @@ pub struct AccountLimitsConfig {
     /// Key: `credentials.account-limits.sync-server`
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sync_server: Option<String>,
+
+    /// `[credentials.account-limits.fallback-exercise]` (milestone AL23).
+    ///
+    /// Key: `credentials.account-limits.fallback-exercise`
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_exercise: Option<FallbackExerciseConfig>,
+}
+
+/// A device's class for the fallback exercise: the only thing that makes a
+/// device a development machine (`specs/Account-Limits-Dashboard.md`
+/// § Collector health, "Fallback exercise"). Never inferred from the build
+/// profile, a source checkout or the environment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "lowercase")]
+pub enum DeviceClass {
+    /// An operator's working device: no exercise unless `ratio` says so.
+    #[default]
+    Production,
+    /// A device where early warning of a broken fallback is wanted.
+    Development,
+}
+
+impl DeviceClass {
+    /// The configuration spelling (`production`, `development`), which is
+    /// also the policy floor's ladder rung.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            DeviceClass::Production => "production",
+            DeviceClass::Development => "development",
+        }
+    }
+
+    /// The class of a configuration spelling.
+    pub fn parse(text: &str) -> Option<Self> {
+        match text {
+            "production" => Some(DeviceClass::Production),
+            "development" => Some(DeviceClass::Development),
+            _ => None,
+        }
+    }
+
+    /// The exercise ratio this class implies when `ratio` is unset.
+    pub fn default_ratio(self) -> f64 {
+        match self {
+            DeviceClass::Production => PRODUCTION_EXERCISE_RATIO,
+            DeviceClass::Development => DEVELOPMENT_EXERCISE_RATIO,
+        }
+    }
+}
+
+/// The default exercise ratio of a production device.
+pub const PRODUCTION_EXERCISE_RATIO: f64 = 0.0;
+/// The default exercise ratio of a development device.
+pub const DEVELOPMENT_EXERCISE_RATIO: f64 = 0.2;
+/// The default `max-per-day`.
+pub const DEFAULT_EXERCISES_PER_DAY: u32 = 12;
+
+/// A number as TOML writes it, or as the string `ah config` writes.
+///
+/// `PartialEq` compares the bits of a float, so a value equals itself (a TOML
+/// `nan` included) and `Eq` holds.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(untagged)]
+pub enum ConfigNumberValue {
+    /// A TOML integer or float.
+    Number(f64),
+    /// A decimal number as text (`"0.2"`).
+    Text(String),
+}
+
+impl PartialEq for ConfigNumberValue {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (ConfigNumberValue::Number(a), ConfigNumberValue::Number(b)) => {
+                a.to_bits() == b.to_bits()
+            }
+            (ConfigNumberValue::Text(a), ConfigNumberValue::Text(b)) => a == b,
+            _ => false,
+        }
+    }
+}
+
+impl Eq for ConfigNumberValue {}
+
+impl ConfigNumberValue {
+    /// The number, or `None` when it is not a finite decimal number.
+    pub fn number(&self) -> Option<f64> {
+        let value = match self {
+            ConfigNumberValue::Number(value) => *value,
+            ConfigNumberValue::Text(text) => text.trim().parse().ok()?,
+        };
+        value.is_finite().then_some(value)
+    }
+
+    /// The value as the policy floor carries it: its text.
+    fn floor_value(&self) -> SecurityValue {
+        match self {
+            ConfigNumberValue::Number(value) => SecurityValue::text(value.to_string()),
+            ConfigNumberValue::Text(text) => SecurityValue::text(text.trim()),
+        }
+    }
+}
+
+/// The `[credentials.account-limits.fallback-exercise]` table of one layer
+/// (milestone AL23): with a configured probability, a successful scheduled
+/// refresh also runs one lower-ranked fallback collector for the same
+/// account and compares the two readings.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct FallbackExerciseConfig {
+    /// This device's class, `production` (the default) or `development`.
+    /// Security-critical: an untrusted scope may only set `production`.
+    ///
+    /// Key: `credentials.account-limits.fallback-exercise.device-class`
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_class: Option<DeviceClass>,
+
+    /// The probability, in `[0, 1]`, that a successful scheduled refresh also
+    /// exercises one fallback. Unset: 0 on a production device, 0.2 on a
+    /// development device. A value outside `[0, 1]` is a configuration error
+    /// and resolves to 0. Security-critical: honoured only from trusted
+    /// scopes.
+    ///
+    /// Key: `credentials.account-limits.fallback-exercise.ratio`
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ratio: Option<ConfigNumberValue>,
+
+    /// At most this many exercise runs per device per day (12).
+    ///
+    /// Key: `credentials.account-limits.fallback-exercise.max-per-day`
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_per_day: Option<ConfigNumberValue>,
+}
+
+/// The effective fallback exercise settings.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FallbackExerciseSettings {
+    /// The device's class after the policy floor.
+    pub device_class: DeviceClass,
+    /// The resolved probability, in `[0, 1]`.
+    pub ratio: f64,
+    /// At most this many exercise runs per device per rolling day.
+    pub max_per_day: u32,
+    /// What the resolution corrected or ignored, by key and scope, never a
+    /// value: an out-of-range ratio, an untrusted scope's ignored ratio, a
+    /// clamped device class. The scheduler logs them.
+    pub problems: Vec<String>,
+}
+
+impl Default for FallbackExerciseSettings {
+    /// A production device: ratio 0, 12 a day.
+    fn default() -> Self {
+        Self {
+            device_class: DeviceClass::Production,
+            ratio: PRODUCTION_EXERCISE_RATIO,
+            max_per_day: DEFAULT_EXERCISES_PER_DAY,
+            problems: Vec::new(),
+        }
+    }
+}
+
+/// One configuration layer's `[credentials.account-limits.fallback-exercise]`
+/// table and the scope it came from, lowest precedence first in a slice (as
+/// `config_core::Resolved::layers` lists them).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FallbackExerciseLayer {
+    /// The layer's scope, with the trust tier it was loaded at.
+    pub scope: ScopeRef,
+    /// What the layer set.
+    pub section: FallbackExerciseConfig,
+}
+
+/// The table's path in a configuration document.
+const FALLBACK_EXERCISE_POINTER: &str = "/credentials/account-limits/fallback-exercise";
+
+/// The dotted name of the table, for pins and diagnostics.
+const FALLBACK_EXERCISE_KEY: &str = "credentials.account-limits.fallback-exercise";
+
+impl FallbackExerciseLayer {
+    /// The table of a whole layer document (one `config_core::ResolvedLayer`'s
+    /// `json`), or `None` when the layer has no such table. A malformed table
+    /// is an error, not an absence: a layer that tried to set a key must not
+    /// silently fall back to a lower one.
+    pub fn from_layer_document(
+        scope: ScopeRef,
+        document: &serde_json::Value,
+    ) -> Result<Option<Self>, serde_json::Error> {
+        let Some(section) = document.pointer(FALLBACK_EXERCISE_POINTER) else {
+            return Ok(None);
+        };
+        if section.is_null() {
+            return Ok(None);
+        }
+        let section = FallbackExerciseConfig::deserialize(section)?;
+        Ok(Some(Self { scope, section }))
+    }
+}
+
+/// Resolve the fallback exercise keys from their per-layer values (lowest
+/// precedence first) through [`apply_policy_floor`], honouring the
+/// administrator's pins (`enforced`, the dotted keys
+/// `config_core::Provenance::enforced` lists; a pinned key binds the value
+/// of the lowest layer naming it).
+///
+/// * `device-class` is a ladder (`development` weaker than `production`): an
+///   untrusted scope's `development` is clamped to the trusted scopes' value,
+///   `production` when none set one, and reported.
+/// * `ratio` is honoured only from trusted scopes: an untrusted scope's value
+///   is ignored and reported. Unset, the class's default applies (0 on a
+///   production device, 0.2 on a development one). A value that is not a
+///   number in `[0, 1]` is a configuration error, reported, and resolves to 0
+///   rather than to the class default: an operator who wrote a ratio did not
+///   ask for the default.
+/// * `max-per-day` is an ordinary key: the highest-precedence layer that sets
+///   it wins; a value that is not a whole number is reported and the default
+///   (12) applies.
+pub fn resolve_fallback_exercise(
+    layers: &[FallbackExerciseLayer],
+    enforced: &BTreeSet<String>,
+) -> FallbackExerciseSettings {
+    let class_key = SecurityCriticalKey::AccountLimitsFallbackExerciseDeviceClass;
+    let ratio_key = SecurityCriticalKey::AccountLimitsFallbackExerciseRatio;
+    let request = |key: SecurityCriticalKey| {
+        let mut history: Vec<(ScopeRef, SecurityValue)> = layers
+            .iter()
+            .filter_map(|layer| {
+                let value = if key == class_key {
+                    layer.section.device_class.map(|class| SecurityValue::text(class.as_str()))
+                } else {
+                    layer.section.ratio.as_ref().map(ConfigNumberValue::floor_value)
+                }?;
+                Some((layer.scope.clone(), value))
+            })
+            .collect();
+        if enforced.contains(key.dotted()) || enforced.contains(FALLBACK_EXERCISE_KEY) {
+            history.truncate(1);
+        }
+        KeyRequest { key, history }
+    };
+    // The grant floor of both keys is `LatticeOnly`: no third-party grant is
+    // involved in the operator's own limit collection.
+    let floor = apply_policy_floor(
+        &[request(class_key), request(ratio_key)],
+        SessionPolicy::UNRESTRICTED,
+    );
+    let mut problems = Vec::new();
+    for key in [class_key, ratio_key] {
+        let Some(row) = floor.row(key) else { continue };
+        match &row.constraint {
+            Constraint::Honoured => {}
+            Constraint::ClampedToScopeFloor { by_scope, .. } => problems.push(format!(
+                "{}: the {by_scope} scope may not relax it; clamped",
+                key.dotted()
+            )),
+            Constraint::UntrustedValueIgnored { by_scope, .. } => problems.push(format!(
+                "{}: the {by_scope} scope may not set it; ignored",
+                key.dotted()
+            )),
+            _ => problems.push(format!("{}: refused by the policy floor", key.dotted())),
+        }
+    }
+    let effective = |key: SecurityCriticalKey| floor.row(key).and_then(|row| row.effective.clone());
+    // A refused or mis-shaped class reads as the safe `production`.
+    let device_class = match effective(class_key) {
+        Some(SecurityValue::Text(text)) => DeviceClass::parse(&text).unwrap_or_default(),
+        _ => DeviceClass::Production,
+    };
+    let ratio = match effective(ratio_key) {
+        None => device_class.default_ratio(),
+        Some(value) => {
+            let ratio = match value {
+                SecurityValue::Text(text) => ConfigNumberValue::Text(text).number(),
+                _ => None,
+            };
+            match ratio.filter(|ratio| (0.0..=1.0).contains(ratio)) {
+                Some(ratio) => ratio,
+                None => {
+                    problems.push(format!(
+                        "{}: must be a number from 0 to 1; resolved to 0",
+                        ratio_key.dotted()
+                    ));
+                    0.0
+                }
+            }
+        }
+    };
+    let max_per_day =
+        match layers.iter().rev().find_map(|layer| layer.section.max_per_day.as_ref()) {
+            None => DEFAULT_EXERCISES_PER_DAY,
+            Some(value) => match value.number().filter(|count| {
+                *count >= 0.0 && count.fract() == 0.0 && *count <= f64::from(u32::MAX)
+            }) {
+                // A whole number in `u32`'s range, checked above: the cast is exact.
+                Some(count) => count as u32,
+                None => {
+                    problems.push(format!(
+                        "{FALLBACK_EXERCISE_KEY}.max-per-day: must be a whole number; the default \
+                     applies"
+                    ));
+                    DEFAULT_EXERCISES_PER_DAY
+                }
+            },
+        };
+    FallbackExerciseSettings {
+        device_class,
+        ratio,
+        max_per_day,
+        problems,
+    }
 }
 
 /// The `[credentials.usage-refresh]` table (the browser usage refresh of
@@ -188,7 +521,7 @@ pub struct UsageRefreshAliasConfig {
 pub const MIN_ACCEPTED_INTERVAL: Duration = Duration::from_secs(60);
 
 /// The effective refresh scheduler settings.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct AccountLimitsSettings {
     /// Unattended refresh is on.
     pub refresh_enabled: bool,
@@ -206,6 +539,8 @@ pub struct AccountLimitsSettings {
     pub agent_screen_enabled: bool,
     /// The sync server, if any.
     pub sync_server: Option<String>,
+    /// The fallback exercise (milestone AL23).
+    pub fallback_exercise: FallbackExerciseSettings,
 }
 
 impl Default for AccountLimitsSettings {
@@ -225,6 +560,7 @@ impl Default for AccountLimitsSettings {
             browser_enabled: false,
             agent_screen_enabled: false,
             sync_server: None,
+            fallback_exercise: FallbackExerciseSettings::default(),
         }
     }
 }
@@ -279,7 +615,21 @@ impl AccountLimitsSettings {
             agent_screen_enabled: table
                 .agent_screen_enabled
                 .map_or(defaults.agent_screen_enabled, ConfigFlag::value),
-            sync_server: table.sync_server.filter(|server| !server.trim().is_empty()),
+            sync_server: table.sync_server.clone().filter(|server| !server.trim().is_empty()),
+            // The merged table read as one trusted layer; a caller that has
+            // the layers replaces it (`with_fallback_exercise`).
+            fallback_exercise: resolve_fallback_exercise(
+                &table
+                    .fallback_exercise
+                    .clone()
+                    .map(|section| FallbackExerciseLayer {
+                        scope: ScopeRef::new("merged", ConfigScopeTier::Configured),
+                        section,
+                    })
+                    .into_iter()
+                    .collect::<Vec<_>>(),
+                &BTreeSet::new(),
+            ),
         };
         if settings.min_interval > settings.max_interval {
             return Err(
@@ -287,6 +637,15 @@ impl AccountLimitsSettings {
             );
         }
         Ok(settings)
+    }
+
+    /// These settings with the fallback exercise resolved from the per-layer
+    /// tables through the policy floor ([`resolve_fallback_exercise`]), as
+    /// the device daemon reads them.
+    #[must_use]
+    pub fn with_fallback_exercise(mut self, fallback_exercise: FallbackExerciseSettings) -> Self {
+        self.fallback_exercise = fallback_exercise;
+        self
     }
 
     /// Whether this device may run the collector class `kind` unattended or
@@ -377,6 +736,166 @@ sync-server = "  "
         let settings = AccountLimitsSettings::resolve(Some(&table), Some(&alias)).expect("both");
         assert!(!settings.refresh_enabled);
         assert_eq!(settings.base_interval, Duration::from_secs(45 * 60));
+    }
+
+    /// A layer of `scope` (trusted `user`, untrusted `repo`) holding the
+    /// `[credentials.account-limits.fallback-exercise]` table `toml_text`,
+    /// read through the layer reader from a whole document.
+    fn exercise_layer(scope: &str, toml_text: &str) -> FallbackExerciseLayer {
+        let tier = match scope {
+            "repo" => ConfigScopeTier::Untrusted,
+            _ => ConfigScopeTier::Configured,
+        };
+        let table: toml::Table = toml::from_str(toml_text).expect("toml");
+        let document = serde_json::json!({
+            "credentials": {"account-limits": {"fallback-exercise": table}}
+        });
+        FallbackExerciseLayer::from_layer_document(ScopeRef::new(scope, tier), &document)
+            .expect("a valid table")
+            .expect("present")
+    }
+
+    fn exercise(layers: &[FallbackExerciseLayer]) -> FallbackExerciseSettings {
+        resolve_fallback_exercise(layers, &BTreeSet::new())
+    }
+
+    /// Milestone AL23 (spec § Collector health, "Fallback exercise"): the
+    /// ratio follows the explicit device class, an explicit ratio overrides
+    /// it, a ratio outside `[0, 1]` is an error that resolves to 0, and a
+    /// repository scope can raise neither key.
+    #[test]
+    fn test_fallback_exercise_ratio_resolves_from_the_device_class() {
+        // Unset keys: a production device, ratio 0, 12 a day.
+        let unset = exercise(&[]);
+        assert_eq!(unset, FallbackExerciseSettings::default());
+        assert_eq!(unset.device_class, DeviceClass::Production);
+        assert_eq!(unset.ratio, 0.0);
+        assert_eq!(unset.max_per_day, 12);
+        let defaults = AccountLimitsSettings::resolve(None, None).expect("defaults");
+        assert_eq!(defaults.fallback_exercise.ratio, 0.0);
+
+        // The development class: 0.2.
+        let development = exercise(&[exercise_layer("user", "device-class = \"development\"")]);
+        assert_eq!(development.device_class, DeviceClass::Development);
+        assert_eq!(development.ratio, 0.2);
+        assert!(
+            development.problems.is_empty(),
+            "{:?}",
+            development.problems
+        );
+
+        // An explicit ratio overrides the class, as a number or as the string
+        // `ah config` writes; `max-per-day` is read the same way.
+        let explicit = exercise(&[exercise_layer(
+            "user",
+            "device-class = \"development\"\nratio = \"0.5\"\nmax-per-day = \"3\"",
+        )]);
+        assert_eq!(explicit.ratio, 0.5);
+        assert_eq!(explicit.max_per_day, 3);
+        let production_raised = exercise(&[exercise_layer("user", "ratio = 1")]);
+        assert_eq!(production_raised.device_class, DeviceClass::Production);
+        assert_eq!(production_raised.ratio, 1.0);
+        let lowered = exercise(&[exercise_layer(
+            "user",
+            "device-class = \"development\"\nratio = 0.0",
+        )]);
+        assert_eq!(lowered.ratio, 0.0);
+
+        // Outside [0, 1], or not a number: an error, resolved to 0 (not to
+        // the class default), and reported by key, never by value.
+        for bad in [
+            "ratio = 1.5",
+            "ratio = -0.1",
+            "ratio = \"often\"",
+            "ratio = \"inf\"",
+        ] {
+            let resolved = exercise(&[exercise_layer(
+                "user",
+                &format!("device-class = \"development\"\n{bad}"),
+            )]);
+            assert_eq!(resolved.ratio, 0.0, "{bad}");
+            assert_eq!(resolved.problems.len(), 1, "{bad}: {:?}", resolved.problems);
+            assert!(
+                resolved.problems[0]
+                    .starts_with("credentials.account-limits.fallback-exercise.ratio:"),
+                "{:?}",
+                resolved.problems
+            );
+            assert!(
+                !resolved.problems[0].contains("1.5"),
+                "{:?}",
+                resolved.problems
+            );
+        }
+
+        // A repository's ratio is ignored and reported, with or without a
+        // trusted one.
+        let repo_ratio = exercise(&[exercise_layer("repo", "ratio = 1")]);
+        assert_eq!(repo_ratio.ratio, 0.0);
+        assert!(
+            repo_ratio
+                .problems
+                .iter()
+                .any(|problem| problem.contains("ratio: the repo scope may not set it")),
+            "{:?}",
+            repo_ratio.problems
+        );
+        let over_user = exercise(&[
+            exercise_layer("user", "ratio = 0.1"),
+            exercise_layer("repo", "ratio = 0.9"),
+        ]);
+        assert_eq!(over_user.ratio, 0.1);
+        assert_eq!(over_user.problems.len(), 1, "{:?}", over_user.problems);
+
+        // A repository's `development` is clamped to the trusted scopes'
+        // class: `production` when the user said so, and when nobody did.
+        for user in [Some("device-class = \"production\""), None] {
+            let mut layers: Vec<FallbackExerciseLayer> =
+                user.map(|text| exercise_layer("user", text)).into_iter().collect();
+            layers.push(exercise_layer("repo", "device-class = \"development\""));
+            let clamped = exercise(&layers);
+            assert_eq!(clamped.device_class, DeviceClass::Production, "{user:?}");
+            assert_eq!(clamped.ratio, 0.0, "{user:?}");
+            assert!(
+                clamped
+                    .problems
+                    .iter()
+                    .any(|problem| problem.contains("device-class: the repo scope may not relax")),
+                "{:?}",
+                clamped.problems
+            );
+        }
+        // Positive controls: a repository may make a development device
+        // production, and repeating the user's own class changes nothing.
+        let narrowed = exercise(&[
+            exercise_layer("user", "device-class = \"development\""),
+            exercise_layer("repo", "device-class = \"production\""),
+        ]);
+        assert_eq!(narrowed.device_class, DeviceClass::Production);
+        assert_eq!(narrowed.ratio, 0.0);
+        assert!(narrowed.problems.is_empty(), "{:?}", narrowed.problems);
+        let repeated = exercise(&[
+            exercise_layer("user", "device-class = \"development\""),
+            exercise_layer("repo", "device-class = \"development\""),
+        ]);
+        assert_eq!(repeated.ratio, 0.2);
+
+        // The resolved settings carry the floor's answer.
+        let settings = AccountLimitsSettings::default().with_fallback_exercise(development);
+        assert_eq!(settings.fallback_exercise.ratio, 0.2);
+        // The merged table alone is read as one trusted layer.
+        let merged: AccountLimitsConfig =
+            parse("[fallback-exercise]\ndevice-class = \"development\"\n");
+        let settings = AccountLimitsSettings::resolve(Some(&merged), None).expect("valid");
+        assert_eq!(settings.fallback_exercise.ratio, 0.2);
+        // An unknown key or class is a schema error of the table.
+        assert!(toml::from_str::<AccountLimitsConfig>("[fallback-exercise]\nratoi = 1\n").is_err());
+        assert!(
+            toml::from_str::<AccountLimitsConfig>(
+                "[fallback-exercise]\ndevice-class = \"laptop\"\n"
+            )
+            .is_err()
+        );
     }
 
     #[test]

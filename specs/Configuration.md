@@ -385,6 +385,11 @@ Configuration keys are therefore split into two classes:
     subsystems, never turn it on, and its `endpoint`, which would receive the
     installation token, is ignored (see
     [`[breakage-reports]`](#breakage-reports-section)).
+  - `[credentials.account-limits.fallback-exercise] device-class` and `ratio`
+    — a raised exercise ratio means more unattended provider traffic from the
+    operator's accounts, so a repository may only set the class
+    `production`, and its `ratio` is ignored (see
+    [`[credentials.account-limits]`](#credentialsaccount-limits-section)).
 
 **Monotonic evaluation.** For a security-critical key, the effective value is the
 **most restrictive** value across the scopes that are permitted to set it, and then
@@ -1577,6 +1582,11 @@ collectors = ["provider_api", "agent_screen", "browser_page"]   # collector clas
 browser-enabled = false        # the browser collector also needs this
 agent-screen-enabled = false   # the agent-screen collector also needs this
 sync-server = ""               # a [servers.<name>] to sync with (empty = none)
+
+[credentials.account-limits.fallback-exercise]
+device-class = "production"    # or "development"; set explicitly, never inferred
+# ratio = 0.0                  # unset: 0.0 on production, 0.2 on development
+max-per-day = 12               # exercise runs per device per rolling day
 ```
 
 - **Re-read on every tick.** The daemon reads this table at the start of every
@@ -1614,9 +1624,26 @@ sync-server = ""               # a [servers.<name>] to sync with (empty = none)
   fallback: it runs for an account only when the provider API collector cannot
   serve it, at most one run at a time per device, and at most once every 15
   minutes per account.
+- **The fallback exercise** (milestone AL23; Account-Limits-Dashboard.md
+  § "Fallback exercise"). With probability `ratio`, a successful _scheduled_
+  refresh also runs one lower-ranked fallback (the agent-screen or browser
+  collector, each still bound by its own keys above, its pacing and the per-host
+  cap) for the same account, compares the two readings and discards the
+  fallback's: it never reaches the windows or the history. A manual refresh
+  never exercises. `device-class` is the only thing that makes a device a
+  development machine; `ratio` overrides its default, and a value outside
+  `[0, 1]` (or not a number) is reported and resolves to 0. Both are
+  **security-critical** (see "Security-critical keys and the monotonic policy
+  floor"): `device-class` is the ladder `development` < `production`, so a
+  repository's `.agents/config.toml` may only set `production`, and `ratio` is
+  `TrustedScopesOnly`, so a repository's value is ignored and reported.
+  `max-per-day` is an ordinary key (a value that is not a whole number is
+  reported and 12 applies).
 - **Types.** `ah_config_types::account_limits::{AccountLimitsConfig,
-UsageRefreshAliasConfig}` (carried by `credential_storage::CredentialsConfig`),
-  resolved by `AccountLimitsSettings::resolve`; the scheduler reads them through
+UsageRefreshAliasConfig, FallbackExerciseConfig}` (carried by
+  `credential_storage::CredentialsConfig`), resolved by
+  `AccountLimitsSettings::resolve` (the exercise keys from every layer through
+  the policy floor by `resolve_fallback_exercise`); the scheduler reads them through
   `ah_rest_server::account_limits::settings`.
 
 ### `[starting-point]` Section

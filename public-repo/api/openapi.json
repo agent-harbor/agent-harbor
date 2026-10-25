@@ -286,6 +286,28 @@
             "type": "string",
             "description": "The collector's name."
           },
+          "disagrees_with": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The primary collector this fallback disagreed with in its last three\nor more exercises in a row; absent otherwise. The dashboard shows\n\"disagrees with <primary collector>\" on the fallback."
+          },
+          "last_exercise_at_ms": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "When this collector was last exercised (Unix milliseconds); absent\nuntil it was."
+          },
+          "last_exercise_outcome": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The outcome of the last fallback exercise of this collector, `agree`\nor `disagree`; absent until an exercise read an answer (spec\n§ Collector health, \"Fallback exercise\"; milestone AL23)."
+          },
           "last_outcome": {
             "type": [
               "string",

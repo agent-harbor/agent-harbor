@@ -8105,6 +8105,18 @@ export interface AccountLimitCollector {
    * (milestone AL24). Optional for servers that predate it.
    */
   last_variant?: string | null;
+  /**
+   * The outcome of the collector's last fallback exercise, `agree` or
+   * `disagree`; absent until an exercise read an answer (milestone AL23).
+   */
+  last_exercise_outcome?: string | null;
+  /** When the collector was last exercised (Unix milliseconds). */
+  last_exercise_at_ms?: number | null;
+  /**
+   * The primary collector this fallback disagreed with in its last three or
+   * more exercises in a row; absent otherwise (milestone AL23).
+   */
+  disagrees_with?: string | null;
 }
 
 /** One request a collection refused locally instead of sending it upstream. */

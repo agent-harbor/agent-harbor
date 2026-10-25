@@ -203,8 +203,38 @@ pub struct CollectorStateRow {
     /// "Variant recognition", rule 6; milestone AL24). `None` until a run
     /// parsed an answer. A registry variant id, never text of an answer.
     pub last_variant: Option<String>,
+    /// The fallback exercise's bookkeeping of this collector (milestone
+    /// AL23): set only on a fallback that an exercise ran.
+    pub exercise: CollectorExerciseState,
     /// When the row was last written.
     pub updated_at_ms: i64,
+}
+
+/// The fallback exercise's columns of a collector state row
+/// (`specs/Account-Limits-Dashboard.md` § Collector health, "Fallback
+/// exercise"; milestone AL23).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CollectorExerciseState {
+    /// `agree` or `disagree`; `None` until an exercise of the collector read
+    /// an answer.
+    pub last_outcome: Option<ah_account_limits::exercise::ExerciseOutcome>,
+    /// When the collector was last exercised, whatever the outcome.
+    pub last_at_ms: Option<i64>,
+    /// Consecutive disagreements; an agreement resets it.
+    pub consecutive_disagreements: i64,
+    /// The collector id whose reading the last exercise was compared with.
+    pub last_primary: Option<String>,
+}
+
+impl CollectorExerciseState {
+    /// The primary collector the dashboard names ("disagrees with
+    /// <primary>") once the fallback disagreed
+    /// [`ah_account_limits::exercise::DISAGREEMENTS_SHOWN`] times in a row.
+    pub fn disagrees_with(&self) -> Option<&str> {
+        (self.consecutive_disagreements >= ah_account_limits::exercise::DISAGREEMENTS_SHOWN)
+            .then_some(self.last_primary.as_deref())
+            .flatten()
+    }
 }
 
 /// A device's ingest progress on this database (`account_limit_sync_devices`,
@@ -242,7 +272,8 @@ const FACTS_COLUMNS: &str = "account_id, device_id, signed_in, credential_kind, 
 
 const COLLECTOR_COLUMNS: &str = "account_id, collector, next_due_at_ms, last_attempt_at_ms, \
      last_success_at_ms, consecutive_failures, backoff_until_ms, last_outcome, \
-     last_error_code, updated_at_ms, refused_requests, last_variant";
+     last_error_code, updated_at_ms, refused_requests, last_variant, last_exercise_outcome, \
+     last_exercise_at_ms, exercise_disagreements, last_exercise_primary";
 
 /// Whether `variant` may be stored as `last_variant`: the breakage
 /// registry's variant grammar `^[a-z][a-z0-9_]{0,23}$`, `unknown` included.
@@ -379,6 +410,19 @@ fn collector_row(row: &sqlx::any::AnyRow) -> Result<CollectorStateRow> {
         updated_at_ms: row.try_get("updated_at_ms")?,
         refused_requests: refused_requests_of(row.try_get("refused_requests")?)?,
         last_variant: row.try_get("last_variant")?,
+        exercise: CollectorExerciseState {
+            last_outcome: optional(row.try_get("last_exercise_outcome")?, |text: &str| {
+                ah_account_limits::exercise::ExerciseOutcome::parse(text).ok_or_else(|| {
+                    ah_account_limits::ModelError::UnknownValue {
+                        what: "last_exercise_outcome",
+                        value: text.to_string(),
+                    }
+                })
+            })?,
+            last_at_ms: row.try_get("last_exercise_at_ms")?,
+            consecutive_disagreements: row.try_get("exercise_disagreements")?,
+            last_primary: row.try_get("last_exercise_primary")?,
+        },
     })
 }
 
@@ -949,7 +993,7 @@ impl<'a> AccountLimitStore<'a> {
             self.pool,
             &format!(
                 "INSERT INTO account_limit_collector_state (org_id, {COLLECTOR_COLUMNS}) \
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
                  ON CONFLICT (org_id, account_id, collector) DO UPDATE SET \
                    next_due_at_ms = excluded.next_due_at_ms, \
                    last_attempt_at_ms = excluded.last_attempt_at_ms, \
@@ -960,7 +1004,11 @@ impl<'a> AccountLimitStore<'a> {
                    last_error_code = excluded.last_error_code, \
                    updated_at_ms = excluded.updated_at_ms, \
                    refused_requests = excluded.refused_requests, \
-                   last_variant = excluded.last_variant"
+                   last_variant = excluded.last_variant, \
+                   last_exercise_outcome = excluded.last_exercise_outcome, \
+                   last_exercise_at_ms = excluded.last_exercise_at_ms, \
+                   exercise_disagreements = excluded.exercise_disagreements, \
+                   last_exercise_primary = excluded.last_exercise_primary"
             ),
         )
         .await?;
@@ -984,6 +1032,10 @@ impl<'a> AccountLimitStore<'a> {
             .bind(state.updated_at_ms)
             .bind(refused_requests)
             .bind(state.last_variant.as_deref())
+            .bind(state.exercise.last_outcome.map(|outcome| outcome.as_str()))
+            .bind(state.exercise.last_at_ms)
+            .bind(state.exercise.consecutive_disagreements)
+            .bind(state.exercise.last_primary.as_deref())
             .execute(self.pool)
             .await?;
         self.announce(org_id, &state.account_id);

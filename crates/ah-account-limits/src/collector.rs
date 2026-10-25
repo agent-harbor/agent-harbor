@@ -438,6 +438,18 @@ pub trait AccountLimitCollector: Send + Sync {
         None
     }
 
+    /// How precisely a reading of `variant` (the id the answer was read
+    /// through, `None` when it named none) states a reset time: a screen
+    /// that prints "in 3 hr" has hour precision. The fallback exercise
+    /// (milestone AL23, [`crate::exercise::compare`]) lets two readings'
+    /// resets differ by this much, and never by less than
+    /// [`crate::exercise::MIN_RESET_PRECISION`], the default. Every variant
+    /// known today prints at least minutes.
+    fn reset_precision(&self, variant: Option<&'static str>) -> Duration {
+        let _ = variant;
+        crate::exercise::MIN_RESET_PRECISION
+    }
+
     /// The requests the last collection of `account` had refused locally
     /// (collection mode's default-deny), by host and path template, or
     /// `None` when this collector reports none (the default). The scheduler

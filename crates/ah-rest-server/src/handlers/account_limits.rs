@@ -437,6 +437,12 @@ fn collector_view(row: &CollectorStateRow) -> AccountLimitCollector {
             })
             .collect(),
         last_variant: row.last_variant.clone(),
+        last_exercise_outcome: row
+            .exercise
+            .last_outcome
+            .map(|outcome| outcome.as_str().to_string()),
+        last_exercise_at_ms: row.exercise.last_at_ms,
+        disagrees_with: row.exercise.disagrees_with().map(str::to_string),
     }
 }
 
@@ -1009,6 +1015,7 @@ mod tests {
                 last_error_code: None,
                 refused_requests: Vec::new(),
                 last_variant: None,
+                exercise: Default::default(),
                 updated_at_ms: now - MINUTE_MS,
             }],
             ..AccountRows::default()

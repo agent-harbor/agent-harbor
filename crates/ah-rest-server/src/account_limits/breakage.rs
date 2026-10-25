@@ -36,6 +36,17 @@ use ah_local_db::{AccountLimitStore, Database, WindowKey};
 use tokio_util::task::TaskTracker;
 use tracing::debug;
 
+/// Whether a fallback exercise's disagreement (milestone AL23) is reported.
+///
+/// Off, and it stays off until the Breakage Ingestion API's owner adds a
+/// report class for "two collection paths read different values"
+/// (`specs/Account-Limits-Dashboard.md`, Open Question 8; report contract v1
+/// has none), deployed server first. Until then a disagreement stays local:
+/// the fallback's collector state, the dashboard and a warn-level log line.
+/// A fallback's drift found by an exercise is reported regardless, through
+/// [`SchedulerBreakage::observe`], like any drift.
+pub const REPORT_FALLBACK_DISAGREEMENTS: bool = false;
+
 /// Where the scheduler's events go: the daemon's outbox, behind its consent
 /// gate.
 pub trait BreakageOutbox: Send + Sync {
@@ -123,6 +134,24 @@ impl SchedulerBreakage {
         self.tasks.close();
         self.tasks.wait().await;
         self.tasks.reopen();
+    }
+
+    /// A fallback exercise's disagreement of `collector` (milestone AL23),
+    /// called only while [`REPORT_FALLBACK_DISAGREEMENTS`] is on. Report
+    /// contract v1 has no class for it, so nothing is built: the class and
+    /// its event builder land together once the Breakage Ingestion API's
+    /// owner adds the class (Open Question 8, proposed as
+    /// `source_disagreement`).
+    pub fn observe_disagreement(
+        &self,
+        collector: &'static str,
+        comparison: &ah_account_limits::exercise::Comparison,
+    ) {
+        debug!(
+            collector,
+            differences = comparison.differences.len(),
+            "account limits: no breakage report class for a fallback disagreement yet"
+        );
     }
 
     /// Judge `failed`, a collection of `collector` that failed, off the

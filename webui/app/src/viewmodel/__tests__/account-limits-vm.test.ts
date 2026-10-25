@@ -818,6 +818,24 @@ describe('account-limits view model groups, sorts by availability and presumes r
         collectorNote({ ...base, last_outcome: 'ok', backoff_until_ms: NOW - MINUTE }, NOW),
       ).toBeNull();
     });
+
+    it('names the primary collector a fallback keeps disagreeing with (AL23)', () => {
+      const fallback = {
+        collector: 'agent_screen',
+        last_outcome: 'ok',
+        last_success_at_ms: NOW - HOUR,
+        next_due_at_ms: null,
+        backoff_until_ms: null,
+        last_exercise_outcome: 'disagree',
+        last_exercise_at_ms: NOW - MINUTE,
+      };
+      // Fewer than three disagreements in a row: the server omits the field.
+      expect(collectorNote(fallback, NOW)).toBeNull();
+      expect(collectorNote({ ...fallback, disagrees_with: 'anthropic.oauth_usage' }, NOW)).toBe(
+        'agent_screen: disagrees with anthropic.oauth_usage',
+      );
+      expect(collectorNote({ ...fallback, disagrees_with: null }, NOW)).toBeNull();
+    });
   });
 });
 

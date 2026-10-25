@@ -439,6 +439,7 @@ async fn seed_account_limits(
             updated_at_ms: now_ms,
             refused_requests: Vec::new(),
             last_variant: None,
+            exercise: Default::default(),
         };
         if let Err(error) = store.upsert_collector_state(&org_id, &row).await {
             return internal(format!("store the collector state: {error:#}"));

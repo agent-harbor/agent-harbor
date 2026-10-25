@@ -980,6 +980,32 @@ security_critical_keys! {
         // value, not the empty list.
         AbsentFloor::LowerScopeStands,
         GrantFloor::LatticeOnly;
+    /// `[credentials.account-limits.fallback-exercise] device-class`
+    /// (`specs/Account-Limits-Dashboard.md` § Collector health, "Fallback
+    /// exercise"; milestone AL23): whether this device is a development
+    /// machine, whose default exercise ratio is above zero. A development
+    /// class means more unattended provider traffic from the operator's
+    /// accounts, so a repository's `.agents/config.toml` may only set
+    /// `production`.
+    AccountLimitsFallbackExerciseDeviceClass =>
+        "credentials.account-limits.fallback-exercise.device-class",
+        Monotonicity::Ladder(&["development", "production"]),
+        // absent floor: `production` is both the default and the safe rung.
+        AbsentFloor::SafeValueIsTheDefault,
+        // A third-party grant has nothing to say about the operator's own
+        // limit collection.
+        GrantFloor::LatticeOnly;
+    /// `[credentials.account-limits.fallback-exercise] ratio` (milestone
+    /// AL23): the probability that a successful scheduled refresh also runs
+    /// a fallback collector. The macro has no numeric order, so the value of
+    /// an untrusted scope is ignored outright and reported.
+    AccountLimitsFallbackExerciseRatio =>
+        "credentials.account-limits.fallback-exercise.ratio",
+        Monotonicity::TrustedScopesOnly,
+        // absent floor: an untrusted value is ignored whether or not a trusted
+        // scope named one; the device class's default then stands.
+        AbsentFloor::LowerScopeStands,
+        GrantFloor::LatticeOnly;
 }
 
 /// The fields of a `[data-sources.<source>]` table that are security-critical
@@ -2320,10 +2346,11 @@ mod tests {
         // data-source keys (agent-access, allowed-providers, allowed-accounts,
         // human-access, masking, three read-budget dimensions, writable — SDS7)
         // and 2 step-up keys (methods, lifetime — SDS6, registered by SDS7),
-        // and 4 breakage-report keys (enabled, dry-run, endpoint, subsystems —
-        // Breakage Ingestion API BI5).
-        assert_eq!(10 + 3 + 3 + 1 + 2 + 3 + 1 + 3 + 1 + 5 + 9 + 2 + 4, 47);
-        assert_eq!(SecurityCriticalKey::ALL.len(), 47);
+        // 4 breakage-report keys (enabled, dry-run, endpoint, subsystems —
+        // Breakage Ingestion API BI5) and 2 account-limits fallback exercise
+        // keys (device-class, ratio — Account Limits Dashboard AL23).
+        assert_eq!(10 + 3 + 3 + 1 + 2 + 3 + 1 + 3 + 1 + 5 + 9 + 2 + 4 + 2, 49);
+        assert_eq!(SecurityCriticalKey::ALL.len(), 49);
 
         let mut seen: Vec<&str> = Vec::new();
         for key in SecurityCriticalKey::ALL {
@@ -2812,6 +2839,16 @@ mod tests {
             (K::BreakageReportsDryRun, AbsentFloor::LowerScopeStands),
             (K::BreakageReportsEndpoint, AbsentFloor::LowerScopeStands),
             (K::BreakageReportsSubsystems, AbsentFloor::LowerScopeStands),
+            // AL23: `production` is the default and the safe rung; the ratio
+            // has no value to clamp to.
+            (
+                K::AccountLimitsFallbackExerciseDeviceClass,
+                AbsentFloor::SafeValueIsTheDefault,
+            ),
+            (
+                K::AccountLimitsFallbackExerciseRatio,
+                AbsentFloor::LowerScopeStands,
+            ),
         ];
         assert_eq!(expected.len(), SecurityCriticalKey::ALL.len());
         for (key, want) in expected {
@@ -2852,6 +2889,7 @@ mod tests {
                 "data-sources.*.masking",
                 "data-sources.*.writable",
                 "breakage-reports.enabled",
+                "credentials.account-limits.fallback-exercise.device-class",
             ]
         );
         // And the split is observable, not decorative: each half behaves

@@ -2147,6 +2147,21 @@ fn render_account_details(
             &format!("Collector {}", collector.collector),
             &value,
         );
+        // The fallback exercise (milestone AL23): the last outcome, and the
+        // primary collector after three disagreements in a row.
+        if let Some(outcome) = collector.last_exercise_outcome.as_deref() {
+            let value = match collector.last_exercise_at_ms {
+                Some(at_ms) => format!(
+                    "{outcome} ({} ago)",
+                    short_duration(now_ms.saturating_sub(at_ms))
+                ),
+                None => outcome.to_string(),
+            };
+            detail_line(text, 4, "last exercise", &value);
+        }
+        if let Some(primary) = collector.disagrees_with.as_deref() {
+            detail_line(text, 4, "disagrees with", primary);
+        }
         if !collector.refused_requests.is_empty() {
             detail_line(text, 4, "refused requests", "");
             for refused in &collector.refused_requests {
@@ -3072,6 +3087,9 @@ amp:main                       -     -           -          no limit source  unk
                 backoff_until_ms: None,
                 refused_requests: Vec::new(),
                 last_variant: variant.map(str::to_string),
+                last_exercise_outcome: None,
+                last_exercise_at_ms: None,
+                disagrees_with: None,
             }
         };
         let mut one = account(Vec::new());

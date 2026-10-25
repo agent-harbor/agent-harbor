@@ -221,6 +221,20 @@ pub struct AccountLimitCollector {
     /// recognition", rule 6; milestone AL24). Never text of an answer.
     #[serde(default)]
     pub last_variant: Option<String>,
+    /// The outcome of the last fallback exercise of this collector, `agree`
+    /// or `disagree`; absent until an exercise read an answer (spec
+    /// § Collector health, "Fallback exercise"; milestone AL23).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_exercise_outcome: Option<String>,
+    /// When this collector was last exercised (Unix milliseconds); absent
+    /// until it was.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_exercise_at_ms: Option<i64>,
+    /// The primary collector this fallback disagreed with in its last three
+    /// or more exercises in a row; absent otherwise. The dashboard shows
+    /// "disagrees with <primary collector>" on the fallback.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disagrees_with: Option<String>,
 }
 
 /// One request a collection refused locally (spec § Collectors, "Rank 3,

@@ -358,6 +358,21 @@ Configuration keys (re-read on every scheduler tick):
 - `credentials.account-limits.sync-server` (string, default empty) - The `[servers.<name>]`
   this device syncs observations with (milestone AL16)
   - **Sources**: Account-Limits-Dashboard.md §"Multi-device synchronization"
+- `credentials.account-limits.fallback-exercise.device-class` (`"production"` |
+  `"development"`, default `"production"`; **security-critical**, ladder `development` <
+  `production`) - This device's class; never inferred. A repository scope may only set
+  `production` (milestone AL23)
+  - **Sources**: Configuration.md §"`[credentials.account-limits]` Section",
+    Account-Limits-Dashboard.md §"Fallback exercise"
+- `credentials.account-limits.fallback-exercise.ratio` (number or string in `[0, 1]`, default
+  0 on a production device and 0.2 on a development device; **security-critical**,
+  `TrustedScopesOnly`) - The probability that a successful scheduled refresh also exercises one
+  fallback collector; a value outside `[0, 1]` is reported and resolves to 0; a repository
+  scope's value is ignored and reported
+  - **Sources**: Configuration.md §"`[credentials.account-limits]` Section",
+    Account-Limits-Dashboard.md §"Fallback exercise"
+- `credentials.account-limits.fallback-exercise.max-per-day` (whole number or string, default 12) - At most this many exercise runs per device per rolling day
+  - **Sources**: Account-Limits-Dashboard.md §"Fallback exercise"
 - `credentials.usage-refresh.enabled` / `interval-seconds` - Aliases of `refresh-enabled` and
   `base-interval`, also read by `ah credentials refresh-usage`
   - **Sources**: Configuration.md §"`[credentials.account-limits]` Section"

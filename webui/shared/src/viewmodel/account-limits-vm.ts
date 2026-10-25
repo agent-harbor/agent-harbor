@@ -989,6 +989,11 @@ export function collectorNote(
   }
   if (outcome === 'drift') return 'Collector needs update (drift)';
   if (outcome && outcome !== 'ok') return `Collector: ${reason}`;
+  // AL23: a fallback whose last three or more exercises in a row disagreed
+  // with the primary collector's reading.
+  if (collector.disagrees_with) {
+    return `${collector.collector}: disagrees with ${collector.disagrees_with}`;
+  }
   return null;
 }
 

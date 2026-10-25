@@ -62,6 +62,28 @@
 //! reading) but still respects `backoff_until`, the stop and the per-host
 //! cap, and says why it refused.
 //!
+//! **Fallback exercise** (milestone AL23; spec § Collector health,
+//! "Fallback exercise"). A fallback that runs only when the primary path
+//! fails is tested only on the day it is needed. So after a *scheduled*
+//! refresh whose primary collector (the cheapest one that ran for the
+//! account) succeeded, one Bernoulli draw from an injected
+//! [`ExerciseDraw`] at `fallback-exercise.ratio` decides whether one
+//! lower-ranked active collector (`agent_screen`, `browser_page`) also runs
+//! for the account. The candidates are those this device may run that
+//! support the account and are neither stopped nor backing off; the least
+//! recently exercised one runs, through the same path as any run (the
+//! per-host cap, the collector's own pacing and, inside the browser
+//! collector, the profile lock and the shared throttle state). An exercise
+//! the pacing holds back waits, and is dropped when it would run more than
+//! an hour after its draw; at most `max-per-day` exercise runs start per
+//! device in a rolling day. The fallback's reading is compared with the
+//! primary's (`ah_account_limits::exercise::compare`) and **discarded**: it
+//! is written to neither the latest windows nor the history, so an exercise
+//! never changes what selection and the dashboard read. The fallback's
+//! collector state is updated as for any run, plus its exercise columns; a
+//! drift is backed off and reported like any other. A manual refresh never
+//! exercises.
+//!
 //! Time is an injected [`SchedulerClock`] and the jitter an injected
 //! [`JitterSource`], so every rule is tested with a fake clock.
 
@@ -75,8 +97,9 @@ use std::time::{Duration, SystemTime};
 use ah_account_limits::{
     AccountLimitCollector, AccountRef, CollectContext, CollectError, CollectedLimits,
     CollectorOutcome, CollectorRank, CredentialFacts, Freshness, IntervalBounds, LimitSource,
-    ObservationId, SignedInState, WindowValues, classify_freshness, exponential_backoff_ms,
-    next_collection,
+    ObservationId, SignedInState, WindowValues, classify_freshness,
+    exercise::{ExerciseOutcome, compare},
+    exponential_backoff_ms, next_collection,
     schedule::{DRIFT_BACKOFF_MS, HOST_CALLS_PER_MINUTE, MINUTE_MS},
 };
 use ah_config_types::account_limits::{AccountLimitsCollectorKind, AccountLimitsSettings};
@@ -176,6 +199,51 @@ impl JitterSource for FixedJitter {
         self.0
     }
 }
+
+/// The fallback exercise's Bernoulli draw: a uniform value in `[0, 1)`. A
+/// refresh is exercised when the draw is below the resolved ratio, so a
+/// ratio of 0 never exercises and a ratio of 1 always does.
+pub trait ExerciseDraw: Send + Sync {
+    /// One draw in `[0, 1)`.
+    fn draw(&self) -> f64;
+}
+
+/// Uniform draws from the thread RNG (the daemon's source).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct RandomExerciseDraw;
+
+impl ExerciseDraw for RandomExerciseDraw {
+    fn draw(&self) -> f64 {
+        use rand::Rng as _;
+        rand::thread_rng().r#gen::<f64>()
+    }
+}
+
+/// Reproducible draws from a seeded generator, for tests.
+#[derive(Debug)]
+pub struct SeededExerciseDraw(Mutex<rand::rngs::StdRng>);
+
+impl SeededExerciseDraw {
+    /// Draws from the generator seeded with `seed`.
+    pub fn new(seed: u64) -> Self {
+        use rand::SeedableRng as _;
+        Self(Mutex::new(rand::rngs::StdRng::seed_from_u64(seed)))
+    }
+}
+
+impl ExerciseDraw for SeededExerciseDraw {
+    fn draw(&self) -> f64 {
+        use rand::Rng as _;
+        self.0.lock().unwrap_or_else(|poison| poison.into_inner()).r#gen::<f64>()
+    }
+}
+
+/// How long a drawn exercise may wait for its fallback's pacing: one that
+/// would run later is dropped rather than queued.
+pub const EXERCISE_MAX_DEFERRAL_MS: i64 = 60 * MINUTE_MS;
+
+/// The rolling period `max-per-day` counts exercise runs over.
+const EXERCISE_DAY_MS: i64 = 24 * 60 * MINUTE_MS;
 
 /// One account the scheduler may collect.
 #[derive(Debug, Clone, PartialEq)]
@@ -523,6 +591,8 @@ pub struct TickReport {
     /// Due calls a collector's own pacing held back because another run of
     /// it collected the account while they waited for the host.
     pub spaced: usize,
+    /// Fallback exercise runs (milestone AL23), not counted in `calls`.
+    pub exercises: usize,
 }
 
 /// Why a manual refresh made no call.
@@ -678,6 +748,49 @@ struct Memory {
     /// `(account_id, collector)` (the `http_429` rule of the breakage
     /// reports, milestone AL22). A restart starts the count over.
     throttle_streak: HashMap<(String, &'static str), u32>,
+    /// Drawn fallback exercises waiting for their fallback, by account
+    /// (milestone AL23). A restart drops them.
+    pending_exercises: HashMap<String, PendingExercise>,
+    /// The start times of this device's exercise runs of the last day,
+    /// oldest first (`max-per-day`). A restart starts the count over.
+    exercise_runs: VecDeque<i64>,
+    /// The fallback exercise settings' problems last logged, so that each is
+    /// logged when it appears rather than on every tick.
+    exercise_problems: Vec<String>,
+}
+
+/// The primary collector's successful reading a fallback exercise compares
+/// with (milestone AL23).
+#[derive(Debug, Clone)]
+struct PrimaryReading {
+    /// The primary collector's id.
+    collector: &'static str,
+    /// Its rank: only costlier collectors are exercised.
+    rank: CollectorRank,
+    /// The windows it read, as collected.
+    windows: Vec<WindowValues>,
+}
+
+/// A drawn exercise that has not run yet.
+#[derive(Debug, Clone)]
+struct PendingExercise {
+    /// When the draw was made.
+    drawn_at_ms: i64,
+    /// The reading to compare with: the newest successful primary reading.
+    primary: PrimaryReading,
+}
+
+/// Why [`AccountLimitsScheduler::run_collector`] runs a collector.
+#[derive(Debug, Clone, Copy)]
+enum RunMode<'a> {
+    /// A due collection of a tick: rule 5 applies.
+    Scheduled,
+    /// An operator's refresh: rule 5 is skipped (the operator asked for the
+    /// provider's own reading).
+    Manual,
+    /// A fallback exercise: the reading is compared with the primary's and
+    /// discarded, never recorded.
+    Exercise(&'a PrimaryReading),
 }
 
 /// What [`AccountLimitsScheduler::run_collector`] decided.
@@ -705,6 +818,8 @@ pub struct AccountLimitsScheduler {
     host_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     /// Ticks completed, for observers (tests, diagnostics).
     completed_ticks: AtomicU64,
+    /// The fallback exercise's draws (milestone AL23).
+    exercise_draw: Arc<dyn ExerciseDraw>,
 }
 
 /// How a collector stands for an account at a moment.
@@ -732,7 +847,16 @@ impl AccountLimitsScheduler {
             breakage: None,
             host_locks: Mutex::new(HashMap::new()),
             completed_ticks: AtomicU64::new(0),
+            exercise_draw: Arc::new(RandomExerciseDraw),
         }
+    }
+
+    /// Draw the fallback exercise's Bernoulli trials from `draw` instead of
+    /// the thread RNG (milestone AL23; tests seed it).
+    #[must_use]
+    pub fn with_exercise_draw(mut self, draw: Arc<dyn ExerciseDraw>) -> Self {
+        self.exercise_draw = draw;
+        self
     }
 
     /// Report this scheduler's reportable failures into `outbox` (milestone
@@ -805,6 +929,7 @@ impl AccountLimitsScheduler {
         if !settings.refresh_enabled {
             return report;
         }
+        self.log_exercise_problems(&settings);
         let accounts = match self.deps.accounts.accounts().await {
             Ok(accounts) => accounts,
             Err(error) => {
@@ -824,6 +949,7 @@ impl AccountLimitsScheduler {
         // (a browser collection paces itself and may take two minutes,
         // AL13) must not hold back the other accounts' cheaper collectors.
         let mut results: Vec<CallResult> = Vec::new();
+        let mut exercises = 0;
         {
             use futures::StreamExt as _;
             let mut waiting = accounts.iter();
@@ -834,11 +960,15 @@ impl AccountLimitsScheduler {
                     running.push(self.tick_account(account, &collectors, &settings));
                 }
                 match running.next().await {
-                    Some(turn) => results.extend(turn),
+                    Some((turn, exercised)) => {
+                        results.extend(turn);
+                        exercises += usize::from(exercised);
+                    }
                     None => break,
                 }
             }
         }
+        report.exercises = exercises;
         for result in results {
             match result {
                 CallResult::Called(..) => report.calls += 1,
@@ -853,15 +983,34 @@ impl AccountLimitsScheduler {
         report
     }
 
-    /// One account's turn in a tick: the cheapest usable collector runs if
-    /// due; a more expensive one only when the cheaper cannot serve.
+    /// One account's turn in a tick: its collectors
+    /// ([`Self::tick_collectors`]), then the fallback exercise
+    /// ([`Self::exercise_turn`]). Returns the collectors' results and whether
+    /// an exercise ran.
     async fn tick_account(
         &self,
         account: &ScheduledAccount,
         collectors: &[Arc<dyn AccountLimitCollector>],
         settings: &AccountLimitsSettings,
-    ) -> Vec<CallResult> {
+    ) -> (Vec<CallResult>, bool) {
+        let (results, primary) = self.tick_collectors(account, collectors, settings).await;
+        let exercised = self.exercise_turn(account, collectors, settings, primary).await;
+        (results, exercised)
+    }
+
+    /// The account's collectors in a tick: the cheapest usable collector
+    /// runs if due; a more expensive one only when the cheaper cannot serve.
+    /// Returns their results and, when the first collector that ran (the
+    /// primary) succeeded with at least one window, its reading.
+    async fn tick_collectors(
+        &self,
+        account: &ScheduledAccount,
+        collectors: &[Arc<dyn AccountLimitCollector>],
+        settings: &AccountLimitsSettings,
+    ) -> (Vec<CallResult>, Option<PrimaryReading>) {
         let mut results = Vec::new();
+        let mut primary: Option<PrimaryReading> = None;
+        let mut ran = false;
         for collector in collectors {
             if !collector.supports(&account.account) {
                 continue;
@@ -871,24 +1020,45 @@ impl AccountLimitsScheduler {
                 Ok(state) => state,
                 Err(error) => {
                     warn!(%error, "account limits: collector state unreadable");
-                    return results;
+                    return (results, primary);
                 }
             };
             match self.standing(account, collector.as_ref(), state.as_ref(), now_ms) {
-                Standing::NotDue => return results,
+                Standing::NotDue => return (results, primary),
                 Standing::Stopped(_) | Standing::BackingOff(_) | Standing::CannotServe => continue,
                 Standing::Due => {}
             }
-            let result = self
-                .run_collector(account, collector.as_ref(), state, settings, now_ms, false)
+            let (result, reading) = self
+                .run_collector(
+                    account,
+                    collector.as_ref(),
+                    state,
+                    settings,
+                    now_ms,
+                    RunMode::Scheduled,
+                )
                 .await;
             results.push(result);
+            if let CallResult::Called(outcome, _, _) = result {
+                // Only the first collector that ran is the primary: a
+                // fallback that served after it failed is not one.
+                if !ran && outcome == CollectorOutcome::Ok {
+                    primary = reading.filter(|windows| !windows.is_empty()).map(|windows| {
+                        PrimaryReading {
+                            collector: collector.id().as_str(),
+                            rank: collector.rank(),
+                            windows,
+                        }
+                    });
+                }
+                ran = true;
+            }
             match result {
                 CallResult::Called(_, _, can_fall_back) if can_fall_back => continue,
-                _ => return results,
+                _ => return (results, primary),
             }
         }
-        results
+        (results, primary)
     }
 
     async fn collector_state(
@@ -1099,9 +1269,11 @@ impl AccountLimitsScheduler {
     }
 
     /// Run `collector` for `account` (rule 5 and the host cap first) and
-    /// record the result. `manual` (an operator's refresh) skips rule 5: the
-    /// operator asked for the provider's own reading, and a manual refresh is
-    /// rare, so it costs nothing worth saving.
+    /// record the result, as `mode` says ([`RunMode`]): only a scheduled run
+    /// applies rule 5 (an operator asked for the provider's own reading, and
+    /// a manual refresh is rare, so it costs nothing worth saving), and an
+    /// exercise's reading is compared and discarded. Returns the result and,
+    /// for a recorded success, the windows collected.
     async fn run_collector(
         &self,
         account: &ScheduledAccount,
@@ -1109,16 +1281,15 @@ impl AccountLimitsScheduler {
         state: Option<CollectorStateRow>,
         settings: &AccountLimitsSettings,
         now_ms: i64,
-        manual: bool,
-    ) -> CallResult {
+        mode: RunMode<'_>,
+    ) -> (CallResult, Option<Vec<WindowValues>>) {
         let reference = &account.account;
         let expected_interval_ms = Self::expected_interval_ms(state.as_ref());
 
         // Rule 5.
-        let expected = if manual {
-            Vec::new()
-        } else {
-            collector.expected_windows(reference)
+        let expected = match mode {
+            RunMode::Scheduled => collector.expected_windows(reference),
+            RunMode::Manual | RunMode::Exercise(_) => Vec::new(),
         };
         if !expected.is_empty() {
             let windows = self.latest_windows(&reference.account_id).await;
@@ -1145,7 +1316,7 @@ impl AccountLimitsScheduler {
                 row.last_attempt_at_ms = Some(now_ms);
                 row.updated_at_ms = now_ms;
                 self.save_state(&row).await;
-                return CallResult::SkippedFresh;
+                return (CallResult::SkippedFresh, None);
             }
         }
 
@@ -1165,7 +1336,12 @@ impl AccountLimitsScheduler {
             state = match self.collector_state(account, collector).await {
                 Ok(fresh) => fresh,
                 // Unreadable: run nothing rather than risk a second run.
-                Err(_) => return CallResult::Spaced(now_ms.saturating_add(duration_ms(spacing))),
+                Err(_) => {
+                    return (
+                        CallResult::Spaced(now_ms.saturating_add(duration_ms(spacing))),
+                        None,
+                    );
+                }
             };
             if let Some(until) = state
                 .as_ref()
@@ -1173,13 +1349,13 @@ impl AccountLimitsScheduler {
                 .map(|last| last.saturating_add(duration_ms(spacing)))
                 .filter(|until| *until > now_ms)
             {
-                return CallResult::Spaced(until);
+                return (CallResult::Spaced(until), None);
             }
         }
         if let Err(retry_at_ms) =
             self.take_host_slots(&host, Self::slots_of(collector, reference), now_ms)
         {
-            return CallResult::Deferred(retry_at_ms);
+            return (CallResult::Deferred(retry_at_ms), None);
         }
 
         let ctx = CollectContext {
@@ -1203,6 +1379,7 @@ impl AccountLimitsScheduler {
             now_ms,
             finished_ms,
             expected_interval_ms,
+            mode,
         )
         .await
     }
@@ -1219,7 +1396,8 @@ impl AccountLimitsScheduler {
         started_ms: i64,
         finished_ms: i64,
         expected_interval_ms: Option<i64>,
-    ) -> CallResult {
+        mode: RunMode<'_>,
+    ) -> (CallResult, Option<Vec<WindowValues>>) {
         let reference = &account.account;
         let mut row = state.unwrap_or_else(|| empty_state(reference, collector));
         row.last_attempt_at_ms = Some(started_ms);
@@ -1229,12 +1407,53 @@ impl AccountLimitsScheduler {
         };
         // A failure, judged for a breakage report once the state is saved.
         let mut failure = None;
-        let (outcome, windows, can_fall_back) = match result {
-            Ok(collected) => {
+        // The windows of a recorded success, for the fallback exercise.
+        let mut reading = None;
+        let exercise = match mode {
+            RunMode::Exercise(primary) => Some(primary),
+            RunMode::Scheduled | RunMode::Manual => None,
+        };
+        if exercise.is_some() {
+            row.exercise.last_at_ms = Some(started_ms);
+        }
+        let (outcome, windows, can_fall_back) = match (result, exercise) {
+            (Ok(collected), Some(primary)) => {
+                // An exercise's reading is compared and discarded: no
+                // window, history row or fact is written, and the due time
+                // is left alone (the fallback did not serve the account).
+                // The collector's health is recorded as for any run.
+                if let Some(variant) = collected.variant {
+                    note_variant(&mut row, variant);
+                }
+                let backoff_until = collected
+                    .retry_after
+                    .map(|after| started_ms.saturating_add(duration_ms(after)));
+                if let Some(until) = backoff_until {
+                    row.next_due_at_ms =
+                        Some(row.next_due_at_ms.map_or(until, |due| due.max(until)));
+                }
+                row.last_success_at_ms = Some(started_ms);
+                row.consecutive_failures = 0;
+                row.backoff_until_ms = backoff_until;
+                row.last_outcome = Some(CollectorOutcome::Ok);
+                row.last_error_code = None;
+                self.forget_stop(reference, collector);
+                self.throttle_streak(reference, collector, false);
+                self.note_exercise(&mut row, collector, reference, primary, &collected);
+                (CollectorOutcome::Ok, 0, false)
+            }
+            (Ok(collected), None) => {
                 if let Some(variant) = collected.variant {
                     note_variant(&mut row, variant);
                 }
                 let windows = self.record_collected(&collected, finished_ms).await;
+                reading = Some(
+                    collected
+                        .windows
+                        .iter()
+                        .map(|observation| observation.values.clone())
+                        .collect(),
+                );
                 // The interval from the merged windows, observations of other
                 // devices included.
                 let next = self.next_due(account, settings, started_ms, expected_interval_ms).await;
@@ -1251,7 +1470,7 @@ impl AccountLimitsScheduler {
                 self.throttle_streak(reference, collector, false);
                 (CollectorOutcome::Ok, windows, false)
             }
-            Err(error) => {
+            (Err(error), _) => {
                 row.last_error_code = Some(error.code().to_string());
                 failure = Some(error.clone());
                 match error {
@@ -1332,7 +1551,233 @@ impl AccountLimitsScheduler {
         if let Some(error) = failure {
             self.report_failure(collector, reference, error, &row, started_ms);
         }
-        CallResult::Called(outcome, windows, can_fall_back)
+        (CallResult::Called(outcome, windows, can_fall_back), reading)
+    }
+
+    /// Compare an exercised fallback's `collected` reading with the
+    /// `primary`'s and record the outcome in the fallback's `row` (milestone
+    /// AL23). A disagreement is logged at warn level with the window kind,
+    /// the scope and the field name only, never a value.
+    fn note_exercise(
+        &self,
+        row: &mut CollectorStateRow,
+        collector: &dyn AccountLimitCollector,
+        account: &AccountRef,
+        primary: &PrimaryReading,
+        collected: &CollectedLimits,
+    ) {
+        let fallback: Vec<WindowValues> =
+            collected.windows.iter().map(|observation| observation.values.clone()).collect();
+        let comparison = compare(
+            &primary.windows,
+            &fallback,
+            &collector.expected_windows(account),
+            collector.reset_precision(collected.variant),
+        );
+        row.exercise.last_outcome = Some(comparison.outcome);
+        row.exercise.last_primary = Some(primary.collector.to_string());
+        match comparison.outcome {
+            ExerciseOutcome::Agree => {
+                row.exercise.consecutive_disagreements = 0;
+                debug!(
+                    account_id = %account.account_id,
+                    collector = %collector.id(),
+                    primary = primary.collector,
+                    compared = comparison.compared,
+                    rolled_over = comparison.rolled_over,
+                    "account limits: the exercised fallback agrees with the primary collector"
+                );
+            }
+            ExerciseOutcome::Disagree => {
+                row.exercise.consecutive_disagreements =
+                    row.exercise.consecutive_disagreements.saturating_add(1);
+                for difference in &comparison.differences {
+                    warn!(
+                        account_id = %account.account_id,
+                        collector = %collector.id(),
+                        primary = primary.collector,
+                        window_kind = difference.window_kind.as_str(),
+                        scope = difference.scope.as_str(),
+                        field = difference.field.as_str(),
+                        "account limits: the exercised fallback disagrees with the primary \
+                         collector"
+                    );
+                }
+                // Report contract v1 has no class for a disagreement (spec
+                // Open Question 8); until its owner adds one, deployed server
+                // first, disagreements stay local.
+                if super::breakage::REPORT_FALLBACK_DISAGREEMENTS {
+                    if let Some(breakage) = &self.breakage {
+                        breakage.observe_disagreement(collector.id().as_str(), &comparison);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Log the fallback exercise settings' problems when they change.
+    fn log_exercise_problems(&self, settings: &AccountLimitsSettings) {
+        let problems = &settings.fallback_exercise.problems;
+        let mut memory = self.memory.lock().unwrap_or_else(|poison| poison.into_inner());
+        if memory.exercise_problems == *problems {
+            return;
+        }
+        for problem in problems {
+            // Keys and scopes only: the settings never quote a value.
+            warn!(%problem, "account limits: fallback exercise configuration");
+        }
+        memory.exercise_problems = problems.clone();
+    }
+
+    /// Whether another exercise run may start at `now_ms` under
+    /// `max-per-day`, counting the runs of the rolling day before it.
+    fn exercise_budget_left(&self, settings: &AccountLimitsSettings, now_ms: i64) -> bool {
+        let mut memory = self.memory.lock().unwrap_or_else(|poison| poison.into_inner());
+        while memory.exercise_runs.front().is_some_and(|at| *at <= now_ms - EXERCISE_DAY_MS) {
+            memory.exercise_runs.pop_front();
+        }
+        memory.exercise_runs.len() < settings.fallback_exercise.max_per_day as usize
+    }
+
+    /// The fallback exercise's part of an account's turn (module docs): a
+    /// draw after a successful primary `reading`, then the run of the pending
+    /// exercise, if any, when its fallback may run. Returns whether an
+    /// exercise ran.
+    async fn exercise_turn(
+        &self,
+        account: &ScheduledAccount,
+        collectors: &[Arc<dyn AccountLimitCollector>],
+        settings: &AccountLimitsSettings,
+        reading: Option<PrimaryReading>,
+    ) -> bool {
+        let account_id = account.account.account_id.as_str();
+        let ratio = settings.fallback_exercise.ratio;
+        let now_ms = self.deps.clock.now_ms();
+        let pending = {
+            let has_budget = self.exercise_budget_left(settings, now_ms);
+            let mut memory = self.memory.lock().unwrap_or_else(|poison| poison.into_inner());
+            if ratio <= 0.0 || !has_budget {
+                // Turned off, or the day's runs are spent: nothing waits.
+                memory.pending_exercises.remove(account_id);
+                return false;
+            }
+            if let Some(primary) = reading {
+                match memory.pending_exercises.get_mut(account_id) {
+                    // One exercise at a time per account; it compares with
+                    // the newest primary reading.
+                    Some(pending) => pending.primary = primary,
+                    None => {
+                        if self.exercise_draw.draw() < ratio {
+                            memory.pending_exercises.insert(
+                                account_id.to_string(),
+                                PendingExercise {
+                                    drawn_at_ms: now_ms,
+                                    primary,
+                                },
+                            );
+                        }
+                    }
+                }
+            }
+            let Some(pending) = memory.pending_exercises.get(account_id).cloned() else {
+                return false;
+            };
+            if now_ms.saturating_sub(pending.drawn_at_ms) > EXERCISE_MAX_DEFERRAL_MS {
+                memory.pending_exercises.remove(account_id);
+                debug!(
+                    account_id,
+                    "account limits: a fallback exercise waited over an hour; dropped"
+                );
+                return false;
+            }
+            pending
+        };
+        let Some((collector, state)) =
+            self.exercise_candidate(account, collectors, pending.primary.rank, now_ms).await
+        else {
+            self.memory
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .pending_exercises
+                .remove(account_id);
+            return false;
+        };
+        let (result, _) = self
+            .run_collector(
+                account,
+                collector.as_ref(),
+                state,
+                settings,
+                now_ms,
+                RunMode::Exercise(&pending.primary),
+            )
+            .await;
+        let mut memory = self.memory.lock().unwrap_or_else(|poison| poison.into_inner());
+        match result {
+            // The pacing or the host cap holds the fallback back: the
+            // exercise waits (at most an hour after its draw).
+            CallResult::Spaced(_) | CallResult::Deferred(_) => false,
+            CallResult::Called(..) | CallResult::SkippedFresh => {
+                memory.pending_exercises.remove(account_id);
+                let ran = matches!(result, CallResult::Called(..));
+                if ran {
+                    memory.exercise_runs.push_back(now_ms);
+                }
+                ran
+            }
+        }
+    }
+
+    /// The fallback an exercise of `account` runs: of the active collectors
+    /// costlier than the primary's `primary_rank` that this device may run
+    /// (`collectors`, already filtered by the settings) and that support the
+    /// account, those neither stopped nor backing off nor unable to serve it;
+    /// the least recently exercised one (never exercised first), then the
+    /// cheapest. A collector's own pacing does not rule it out: the exercise
+    /// waits for it.
+    async fn exercise_candidate(
+        &self,
+        account: &ScheduledAccount,
+        collectors: &[Arc<dyn AccountLimitCollector>],
+        primary_rank: CollectorRank,
+        now_ms: i64,
+    ) -> Option<(Arc<dyn AccountLimitCollector>, Option<CollectorStateRow>)> {
+        let mut candidates = Vec::new();
+        for collector in collectors {
+            let fallback_rank = matches!(
+                collector.rank(),
+                CollectorRank::AgentScreen | CollectorRank::BrowserPage
+            );
+            if !fallback_rank
+                || collector.rank() <= primary_rank
+                || !collector.supports(&account.account)
+            {
+                continue;
+            }
+            let Ok(state) = self.collector_state(account, collector.as_ref()).await else {
+                continue;
+            };
+            if let Some(row) = &state {
+                let stopped =
+                    matches!(
+                        row.last_outcome,
+                        Some(CollectorOutcome::SignedOut | CollectorOutcome::Invalid)
+                    ) && !self.credential_changed_since_stop(account, collector.as_ref(), row);
+                let backing_off = row.backoff_until_ms.is_some_and(|until| until > now_ms);
+                let cannot_serve = matches!(row.last_outcome, Some(CollectorOutcome::Unsupported))
+                    || row.last_error_code.as_deref()
+                        == Some(CollectError::CredentialExpiredAwaitingAgentRefresh.code());
+                if stopped || backing_off || cannot_serve {
+                    continue;
+                }
+            }
+            let last_exercised = state.as_ref().and_then(|row| row.exercise.last_at_ms);
+            candidates.push((last_exercised, Arc::clone(collector), state));
+        }
+        // `None` (never exercised) sorts first; `collectors` is already in
+        // rank order, and the sort is stable.
+        candidates.sort_by_key(|(last_exercised, _, _)| *last_exercised);
+        candidates.into_iter().next().map(|(_, collector, state)| (collector, state))
     }
 
     /// Count a throttle of `collector` on `account` (or end the streak), and
@@ -1641,8 +2086,16 @@ impl AccountLimitsScheduler {
         for (collector, state) in usable {
             let now_ms = self.deps.clock.now_ms();
             match self
-                .run_collector(&account, collector.as_ref(), state, &settings, now_ms, true)
+                .run_collector(
+                    &account,
+                    collector.as_ref(),
+                    state,
+                    &settings,
+                    now_ms,
+                    RunMode::Manual,
+                )
                 .await
+                .0
             {
                 // A manual refresh never applies rule 5 (`run_collector`).
                 CallResult::SkippedFresh => {}
@@ -1729,6 +2182,7 @@ fn empty_state(account: &AccountRef, collector: &dyn AccountLimitCollector) -> C
         updated_at_ms: 0,
         refused_requests: Vec::new(),
         last_variant: None,
+        exercise: Default::default(),
     }
 }
 
