@@ -3038,9 +3038,18 @@ mod tests {
     #[cfg(unix)]
     static ENV_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 
+    /// The tmux tests' environment lock. They are also
+    /// `#[serial_test::serial(env)]`, which excludes every other test that
+    /// changes or depends on the environment; this lock is what their
+    /// helpers share. A test that fails while holding it poisons it, and that
+    /// failure is its own: the next test takes the lock anyway rather than
+    /// failing with "env lock: PoisonError" for a defect it does not have.
     #[cfg(unix)]
-    fn env_lock() -> &'static Mutex<()> {
-        ENV_LOCK.get_or_init(|| Mutex::new(()))
+    fn lock_env() -> std::sync::MutexGuard<'static, ()> {
+        ENV_LOCK
+            .get_or_init(|| Mutex::new(()))
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     // Only used by Unix-gated tmux tests that mutate process environment.
@@ -3251,8 +3260,8 @@ exit 0
     #[test]
     #[serial_test::serial(env)]
     fn tmux_current_window_target_reads_tmux_display_message() {
-        let _env_guard = env_lock().lock().expect("env lock");
         let _env = crate::test_env::EnvSnapshot::take();
+        let _env_guard = lock_env();
         let (fake_tmux_dir, fake_tmux_log, _path_guard, _fake_log_guard) = setup_fake_tmux();
         let _display_guard =
             EnvVarGuard::set("FAKE_TMUX_DISPLAY_MESSAGE_OUTPUT", "agent-harbor-35:7");
@@ -3277,8 +3286,8 @@ exit 0
     #[test]
     #[serial_test::serial(env)]
     fn create_and_enter_multiplexer_session_outside_tmux_skips_post_attach() {
-        let _env_guard = env_lock().lock().expect("env lock");
         let _env = crate::test_env::EnvSnapshot::take();
+        let _env_guard = lock_env();
         let (fake_tmux_dir, fake_tmux_log, _path_guard, _fake_log_guard) = setup_fake_tmux();
         let _tmux_guard = EnvVarGuard::unset("TMUX");
         let _tmux_pane_guard = EnvVarGuard::unset("TMUX_PANE");
@@ -3347,7 +3356,7 @@ exit 0
             tracing::info!("skipping: no usable TTY available (test runner captures output)");
             return;
         }
-        let _env_guard = env_lock().lock().expect("env lock");
+        let _env_guard = lock_env();
         let (fake_tmux_dir, fake_tmux_log, _path_guard, _fake_log_guard) = setup_fake_tmux();
         let _display_guard =
             EnvVarGuard::set("FAKE_TMUX_DISPLAY_MESSAGE_OUTPUT", "agent-harbor-35:7");
@@ -3428,8 +3437,8 @@ exit 0
     #[test]
     #[serial_test::serial(env)]
     fn create_and_enter_multiplexer_session_inside_tmux_skips_switch_when_target_missing() {
-        let _env_guard = env_lock().lock().expect("env lock");
         let _env = crate::test_env::EnvSnapshot::take();
+        let _env_guard = lock_env();
         let (fake_tmux_dir, fake_tmux_log, _path_guard, _fake_log_guard) = setup_fake_tmux();
         let _display_status_guard = EnvVarGuard::set("FAKE_TMUX_DISPLAY_MESSAGE_STATUS", "1");
         let _display_output_guard = EnvVarGuard::unset("FAKE_TMUX_DISPLAY_MESSAGE_OUTPUT");
@@ -3483,8 +3492,8 @@ exit 0
     #[serial_test::serial(env)]
     #[cfg(unix)]
     fn tmux_binary_from_path_matching_version_prefers_matching_candidate() {
-        let _env_guard = env_lock().lock().expect("env lock");
         let _env = crate::test_env::EnvSnapshot::take();
+        let _env_guard = lock_env();
         let unique = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .expect("valid system time")
@@ -3602,8 +3611,8 @@ exit 0
     #[test]
     #[serial_test::serial(env)]
     fn install_tmux_dashboard_shortcut_sets_global_fallback_and_f1_binding() {
-        let _env_guard = env_lock().lock().expect("env lock");
         let _env = crate::test_env::EnvSnapshot::take();
+        let _env_guard = lock_env();
         let (fake_tmux_dir, fake_tmux_log, _path_guard, _fake_log_guard) = setup_fake_tmux();
 
         let result = TuiArgs::install_tmux_dashboard_shortcut("sess", "1");
@@ -3690,8 +3699,8 @@ exit 0
     #[test]
     #[serial_test::serial(env)]
     fn install_tmux_mouse_bindings_enable_drag_to_select() {
-        let _env_guard = env_lock().lock().expect("env lock");
         let _env = crate::test_env::EnvSnapshot::take();
+        let _env_guard = lock_env();
         let (fake_tmux_dir, fake_tmux_log, _path_guard, _fake_log_guard) = setup_fake_tmux();
 
         let result = TuiArgs::install_tmux_mouse_pane_navigation_bindings("sess");
@@ -3789,8 +3798,8 @@ exit 0
     #[test]
     #[serial_test::serial(env)]
     fn install_truecolor_sets_multiple_entries_when_no_client_attached() {
-        let _env_guard = env_lock().lock().expect("env lock");
         let _env = crate::test_env::EnvSnapshot::take();
+        let _env_guard = lock_env();
         let (fake_tmux_dir, fake_tmux_log, _path_guard, _fake_log_guard) = setup_fake_tmux();
 
         // Simulate running inside a detached tmux session: $TMUX is set (pane

@@ -4399,8 +4399,8 @@ exit 1
     #[test]
     #[serial_test::serial(env)]
     fn system_zfs_gc_runner_falls_back_to_sudo_for_list() {
-        let _env_lock = ENV_LOCK.lock().expect("environment lock");
         let _env = crate::test_env::EnvSnapshot::take();
+        let _env_lock = ENV_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let temp = tempfile::tempdir().expect("tempdir");
         let fake_bin = temp.path().join("bin");
         let argv_log = temp.path().join("argv.log");
@@ -4437,8 +4437,8 @@ exit 1
     #[test]
     #[serial_test::serial(env)]
     fn system_zfs_gc_runner_falls_back_to_sudo_for_destroy() {
-        let _env_lock = ENV_LOCK.lock().expect("environment lock");
         let _env = crate::test_env::EnvSnapshot::take();
+        let _env_lock = ENV_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let temp = tempfile::tempdir().expect("tempdir");
         let fake_bin = temp.path().join("bin");
         let argv_log = temp.path().join("argv.log");
@@ -4469,8 +4469,8 @@ exit 1
     #[test]
     #[serial_test::serial(env)]
     fn system_zfs_gc_runner_requests_exact_authority_values_and_sources() {
-        let _env_lock = ENV_LOCK.lock().expect("environment lock");
         let _env = crate::test_env::EnvSnapshot::take();
+        let _env_lock = ENV_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let temp = tempfile::tempdir().expect("tempdir");
         let fake_bin = temp.path().join("bin");
         let argv_log = temp.path().join("argv.log");
