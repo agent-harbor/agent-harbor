@@ -1585,7 +1585,9 @@ row-encrypted `chat_sessions` in `daemon.sqlite`, since SDS3 has not landed:
   The lowercased 3-grams of the query's indexable words are looked up as keyed
   HMACs in `chat_blind_index`, the candidates (at most 1 000, most recently
   active first; without an indexable word, the 2 000 most recent) are
-  decrypted, passed through the reader's content filter, and indexed in a
+  decrypted (the caps count only conversations of the sources the reader may
+  read, classified by their plaintext columns first, so another source can
+  neither crowd them out nor be measured through them), passed through the reader's content filter, and indexed in a
   private in-memory SQLite database with two FTS5 tables: `unicode61
 remove_diacritics 2` for words, phrases and prefixes, and `trigram` for
   substrings. A conversation matches when every term matches in it (by word,
@@ -1601,7 +1603,12 @@ remove_diacritics 2` for words, phrases and prefixes, and `trigram` for
 - **content is filtered before it is indexed.** The REST layer passes the
   daemon's masking as the filter whenever the read is masked (always for an
   agent), so a masked secret can be neither matched nor quoted in a snippet,
-  and the masked count reaches the audit record;
+  and the masked count reaches the audit record. The filter covers every text
+  field of the model, not only bodies and titles: ids (a message's, its
+  author's, its reply parent and thread), reaction labels, attachment kinds,
+  the partition, the platform and its conversation id; only the
+  conversation's own id (the handle a reader passes back), the fixed
+  vocabulary and the times are left as they are;
 - **sync cursors** are rows of `history_sync_cursors` (source, partition, a
   position sealed under the history key, completion, a count), one per source
   partition. `sync_adapter` drives a `HistoryAdapter` a page at a time and
@@ -1691,9 +1698,16 @@ conversation the `room_id` names (its id or its platform id), both through the
 same governed read path. The "corresponding source" of § "Delivery to agents"
 is read as the conversation-model sources the token lists: today the two
 history sources, and `messages` when SDS9 brings it. A refused history read
-serves no history and says why in `historyError` while the live results are
-still returned. Without a token, or with one that lists no history source,
-the tools answer exactly as before.
+serves no history and says why in `historyError`, without failing the call.
+**A session token is served the history only.** The live buffer
+(`channel_messages`, the team chats a bot relays) is not a source a token can
+list, so for a session `messages` stays empty and the Slack fallback is not
+called; a token that lists no history source is refused with `403
+data-source-not-granted`, as every session token was on these routes before
+SDS8: admitting one would serve a sandboxed session the live buffer, unmasked,
+unbudgeted and unaudited. SDS9's `messages` source is
+where the live buffer gains a grant. Without a token the tools answer exactly
+as before.
 
 **What SDS8 does not do.** Known gaps:
 
@@ -1713,6 +1727,16 @@ the tools answer exactly as before.
   SDS11's background backfill are their first writers. The existing
   `chat_backfill_cursors` of the web LLM backfill stay where they are.
 - **The WebUI and the GUI** still read `/api/v1/chat-history`.
+- **Filters see unmasked fields.** The `participant` and `partition` filters
+  are matched against the stored conversation before it is masked, so a
+  masked reader can confirm a guessed secret-shaped participant name one
+  query at a time
+  ([issue](../issues/2026-10-25-history-filters-match-participants-and-partitions-before-masking.org)).
+- **An empty read is free.** A `404` by id, and a `chat_recent_history` room
+  lookup that finds nothing (a decrypting scan of up to 2 000 conversations),
+  are neither charged nor audited, as on the chat-history tree; a search's
+  candidates are bounded in number, not in bytes
+  ([issue](../issues/2026-10-25-a-history-read-that-finds-nothing-costs-no-budget-and-is-not-audited.org)).
 - **Platforms.** The CLI, MCP and REST parts are platform-neutral and verified
   on Linux, the sandbox path through the real Linux sandbox; macOS and Windows
   have not run them.

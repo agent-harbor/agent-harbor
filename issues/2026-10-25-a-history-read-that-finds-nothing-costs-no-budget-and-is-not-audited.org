@@ -1,0 +1,45 @@
+#+TITLE: A history read that finds nothing costs no budget and is not audited
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-25
+  :observed_in: agent-harbor, SDS8 review (code reading of =crates/ah-rest-server/src/handlers/history.rs= and =crates/ah-local-db/src/history.rs=; not reproduced by a test)
+  :area: crates/ah-rest-server/src/handlers/history.rs (=read_transcript=, =recent_messages_for=), crates/ah-local-db/src/history.rs (=EncryptedHistoryStore::search=, =rank_with_fts5=)
+  :END:
+
+* Observed
+
+  A history read is charged and audited when it is committed, and a read that
+  serves nothing is not committed:
+
+  1. =GET /api/v1/history/conversations/{id}= (and =/thread=) for an id that does
+     not exist or belongs to a source the token does not list answers =404= with
+     no audit record and no charge. An agent can probe ids without limit and
+     without a trace. The answer does not disclose whether the id exists in
+     another source (the same =404=), but the decryption it costs does take
+     longer for an existing id.
+  2. =chat_recent_history= with a session token and a =room_id= that names no
+     conversation decrypts up to =MAX_SCAN= (2 000) conversations looking for a
+     platform id, then returns nothing, uncharged and unaudited. Repeated calls
+     cost the daemon that work each time.
+  3. A search decrypts and indexes up to 1 000 candidates (2 000 when the query
+     has no indexable word) in memory. The counts are bounded, their sizes are
+     not: there is no byte bound on what one query decrypts and indexes.
+
+  The legacy =/api/v1/chat-history/sessions/{id}= has the same not-found
+  behaviour (=ServerError::SessionNotFound= before any commit), so (1) follows
+  the SDS6 convention.
+
+* Expected
+
+  =specs/Sensitive-Data-Sources.md= § "Audit": every agent read of a source is
+  recorded; § "Read budgets" bounds what an agent can make the daemon read.
+
+* Suggested direction
+
+  Audit a refused or empty read as a =deny= / =not-found= record with no
+  content (as budget refusals are), charge a not-found lookup one snippet, find
+  a room by an index of platform ids rather than a decrypting scan, and bound
+  the bytes a search decrypts (stop adding candidates past a byte budget, or
+  index only a window of each long conversation).

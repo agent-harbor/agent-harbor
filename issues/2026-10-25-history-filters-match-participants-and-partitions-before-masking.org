@@ -1,0 +1,44 @@
+#+TITLE: History filters match participants and partitions before masking
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-25
+  :observed_in: agent-harbor, SDS8 review (code reading of =crates/ah-local-db/src/history.rs=; not reproduced by a test)
+  :area: crates/ah-local-db/src/history.rs (=HistoryFilter::admits=, =EncryptedHistoryStore::load_admitted=), crates/ah-rest-server/src/handlers/history.rs
+  :END:
+
+* Observed
+
+  =HistoryFilter::admits= compares the =participant=, =partition= and
+  =platform= filters with the stored, unmasked conversation. The daemon masks
+  the conversation only afterwards (=filter_conversation=,
+  =filter_transcript=), so an agent session whose content is always masked can
+  still test a guess against the unmasked participant names and partition: a
+  conversation is listed or found exactly when a guessed substring of a
+  participant matches. A secret-shaped participant or account name (an
+  author display name, a browser-profile name) is shown masked but can be
+  confirmed one guess at a time through =?participant==.
+
+  Today's participants are the account e-mail or browser profile, the provider
+  and an author display name from a sync page, so secret-shaped values are
+  unlikely. SDS9's adapters bring arbitrary platform display names.
+
+* Expected
+
+  =specs/Sensitive-Data-Sources.md= § "History conversation model and delivery
+  as implemented (SDS8)": "a masked secret can be neither matched nor quoted".
+  For a masked read, a filter should see what the reader sees.
+
+* Suggested direction
+
+  Pass the reader's =ContentFilter= to every store read (not only =search=) and
+  apply the participant and partition filters to the filtered conversation, or
+  refuse a filter value the masking would itself mask. SDS3's store, whose FTS
+  indexes hold the same masked text, is the natural place.
+
+* Related
+
+  - The search side is sound: the blind index only narrows, and the FTS5 index
+    that decides a match is built from masked text
+    (=masked_content_is_neither_matched_nor_quoted=).
