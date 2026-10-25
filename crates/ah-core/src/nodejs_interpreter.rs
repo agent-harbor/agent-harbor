@@ -1091,6 +1091,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(env)]
     fn test_electron_automation_rejects_bare_electron_without_built_app() {
         let _lock = electron_resolution_lock();
         let _guard = EnvCwdGuard::capture();
@@ -1126,6 +1127,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(env)]
     fn test_electron_automation_passes_built_app_to_bare_electron() {
         let _lock = electron_resolution_lock();
         let _guard = EnvCwdGuard::capture();
