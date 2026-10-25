@@ -206,6 +206,17 @@ the exclusion reason in `ah credentials status` and the WebUI. It extends the `p
 changes no existing field; questions 33 to 47 of the data contract list what it needs. Selection
 behavior stays outside AL-AREQ8.
 
+🚧 Proposed, not part of this initiative, pending operator: banked reset credits of Codex
+([Credentials-Management.md § Banked reset credits](Credentials-Management.md#mas-reset-credits)) ask this
+store to keep, per Codex account, the `available_count` that the usage body already carries (defect D2: the
+parsers never read it) and, after an operator decision, the list read with per-credit status and expiry,
+each with its own `as_of_ms`; to read them as a passive reader (no reserve header, no consume call; the
+claim is the planner's action, outside this campaign, `AL-AREQ8` stands); and, as a **proposed extension of
+the display**, to show "N banked resets (next expires in 3 d, as of 20 min ago)" next to the account's
+limit state in `ah credentials status` and the WebUI. It extends the `available_resets` and
+`reset_expiries` fields below and changes no existing one; questions 48 to 57 of the data contract list
+what it needs.
+
 The operator added the next three goals on 2026-10-23, when the follow-ups
 of the Claude manual-refresh path were scheduled. None of them delays the
 first visible limits (AL1-AL12).
