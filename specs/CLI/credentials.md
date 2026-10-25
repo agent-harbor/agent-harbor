@@ -367,7 +367,8 @@ DESCRIPTION
   refresh tokens rotate (a `grok login`, Codex or Claude OAuth login), is recorded with
   `credential_kind` `rotating-token`, is not sealed into the vault, and prints the
   concurrent-use warning plus a note that only `ah credentials push --include-rotating`
-  uploads it. Other imported payloads are sealed on a device with a vault, as `add` does.
+  moves it, by handing it over to the LLM proxy host (it is never sealed for every device,
+  Q50). Other imported payloads are sealed on a device with a vault, as `add` does.
   That includes an `agy` or `gemini` Google login: Google refresh tokens are not replaced on
   refresh and stay valid until revoked or unused for six months
   ([Google: Refresh token expiration](https://developers.google.com/identity/protocols/oauth2#expiration)),
@@ -395,16 +396,18 @@ DESCRIPTION
   Claude Code keeps the login in the login Keychain, which Agent Harbor never modifies. A Claude
   API key or setup token is stored as before.
 
-  On that store, `add` and `import` of an `agy` `consumer` login or a `gemini` "Sign in with
-  Google" login (served without custody: Google refresh tokens do not rotate) record the
-  agent's Google OAuth client in the account (`google_oauth_client`), read from the agent
-  installed on this host (`AH_AGY_BINARY` / `AH_GEMINI_BINARY`, else `agy` / `gemini` on
-  `PATH`), so the proxy can refresh the login; the secret is never part of Agent Harbor
-  itself. When none is found a note says so and the login is stored anyway (the proxy
-  then reports `remote_proxy_google_login_needs_login`, `oauth_client_unavailable`, until
-  the command is run where the agent is installed)
-  ([Remote-LLM-Proxy-Google-Logins.md](../Remote-LLM-Proxy-Google-Logins.md), decisions Q32
-  and Q48).
+  On every store (not only that one), `add` and `import` of an `agy` `consumer` login or a
+  `gemini` "Sign in with Google" login (served without custody: Google refresh tokens do not
+  rotate) record the agent's Google OAuth client in the account (`google_oauth_client`), read
+  from the agent installed on this host (`AH_AGY_BINARY` / `AH_GEMINI_BINARY`, else `agy` /
+  `gemini` on `PATH`), so the proxy can refresh the login; the client travels with the login
+  when it is pushed, and the secret is never part of Agent Harbor itself. When none is found a
+  note says so and the login is stored anyway; on the proxy's store `pull` records a missing
+  client from the agent installed there. Until then the proxy reports
+  `remote_proxy_google_login_needs_login` (`oauth_client_unavailable`), with a message saying
+  that no client is recorded and no refresh was attempted
+  ([Remote-LLM-Proxy-Google-Logins.md](../Remote-LLM-Proxy-Google-Logins.md), decisions Q32,
+  Q48 and Q51).
 
   `import opencode` reads OpenCode's logins as OpenCode does: `OPENCODE_AUTH_CONTENT` when it
   holds JSON, else `$XDG_DATA_HOME/opencode/auth.json` (default
@@ -874,8 +877,14 @@ DESCRIPTION
   waits up to `--wait` seconds (default 900) for an approval, then joins, protects the
   vault with a passphrase of this device's own (`--passphrase`, `AH_VAULT_PASSPHRASE` or a
   prompt), unlocks it and pulls (`--no-pull` skips the pull). It needs `ah login` (or a
-  catalog server) and no vault on the host; a host that already has one is told to use
-  `ah credentials unlock`. `--vault-fingerprint` pins the vault the grant must come from
+  catalog server) and no vault on the host; a host that already is a device of one is told
+  to use `ah credentials unlock`. A host that holds only a copy of a vault (`vault/umk.json`
+  without `vault/this-device.json`, e.g. copied by hand from another device) enrolls into
+  **that** vault the same way: a grant of any other vault is refused before anything is
+  written, and the join replaces the copied `umk.json` with this device's own wrapping under
+  the passphrase given now, keeping the sealed objects, the sync ledger and the registry
+  ([Remote-LLM-Proxy-Held-Login-Custody.md § The proxy host's vault device](../Remote-LLM-Proxy-Held-Login-Custody.md#the-proxy-hosts-vault-device),
+  Q49). `--vault-fingerprint` pins the vault the grant must come from
   (`device list` shows it; at least 16 hex digits); a grant from another vault is refused
   before anything is written.
 
@@ -1028,11 +1037,17 @@ DESCRIPTION
   `AH_VAULT_PASSPHRASE`) because the factor store is encrypted under it, and a `local_only` factor is
   never exported. Rotating OAuth tokens
   (`RotatingToken`) are sealed only when opted in (`mint`/`add` on a device with a
-  vault, or `--include-rotating`) and emit a concurrent-use warning when sealed by
-  `mint`, `add` or `push`. `import` never opts in: an imported login that carries a rotating
-  refresh token is kept out of the vault until `push --include-rotating` (see
-  `ah credentials add / import`). A Google login (`agy`, `gemini`) carries a refresh token
-  that does not rotate, so it syncs by default.
+  vault) and emit a concurrent-use warning when sealed by `mint`, `add` or `push`.
+  `import` never opts in: an imported login that carries a rotating refresh token is kept
+  out of the vault (see `ah credentials add / import`). `--include-rotating` never seals
+  one for every device: it hands it over to the LLM proxy host (below), and where there is
+  no such host of this vault, or the proxy cannot hold the login, it refuses it (`refused`,
+  `rotating_login_has_no_custodian`; nothing is sealed or uploaded; the exit status is that
+  of the rest of the push), because two holders of one rotating refresh token invalidate
+  each other (Q50). A Google login (`agy`, `gemini`) carries a refresh token that does not
+  rotate, so it syncs by default, with the OAuth client `import`/`add` recorded in it
+  (Q51); on the proxy's credential store `pull` records the client of a pulled Google
+  login that has none, from the agent installed there.
 
   Logins held by the remote LLM proxy
   ([Remote-LLM-Proxy-Held-Login-Custody.md § Sync of held logins](../Remote-LLM-Proxy-Held-Login-Custody.md#sync-of-held-logins)):
@@ -1062,7 +1077,7 @@ OPTIONS
   --status                     Show local vs remote object versions without transferring (`sync` only)
   --dry-run                    Preview sync/push/pull actions without mutating state
   --passphrase <P>             Passphrase for vault unlock (flag -> AH_VAULT_PASSPHRASE -> OS keystore -> prompt)
-  --include-rotating           Also seal rotating OAuth credentials that were never opted into sync (`sync`, `push`)
+  --include-rotating           Hand rotating OAuth logins that were never opted into sync over to the LLM proxy host; refused (never sealed for every device) without one (`sync`, `push`)
 ```
 
 ### ah credentials 2fa

@@ -53,7 +53,8 @@ pub struct SyncArgs {
     pub passphrase: Option<String>,
     /// Emit JSON.
     pub json: bool,
-    /// Also seal rotating OAuth credentials that were never opted into sync.
+    /// Hand rotating OAuth credentials that were never opted into sync over
+    /// to the LLM proxy host; without one they are refused (decision Q50).
     pub include_rotating: bool,
 }
 
@@ -249,6 +250,14 @@ pub async fn run_sync_command(
             print_report(&report, Some(&bridge), &server, args.json, "sync")?;
             return Err(error);
         }
+        // On the proxy's store, a Google login pulled without its OAuth
+        // client (pushed by a device that did not record it) gets the one of
+        // the agent installed here, so the proxy can refresh it (Q51).
+        crate::credentials::commands::record_missing_google_oauth_clients(
+            credentials_config,
+            passphrase.as_deref(),
+        )
+        .await;
     }
     vault.lock();
 

@@ -552,12 +552,16 @@ async fn device_a_with_account(relay: &Relay, log: &TestLog) -> Host {
 /// approves it. A wrong fingerprint approves nothing. Returns `b`'s exit output.
 fn enroll_through_relay(a: &Host, b: &Host, log: &TestLog) -> Output {
     b.register_relay_for(a, log);
+    // A fresh joiner has no vault; one holding a copied `umk.json` has one
+    // that is not a device (decision Q49).
+    let had_vault = ah_vault::Vault::open(b.credentials_dir()).is_initialized();
     let mut child = spawn_enroll(b, &[], log);
-    // The joiner is waiting on the relay: it has no vault yet.
+    // The joiner is waiting on the relay: nothing is written before approval.
     let fingerprint = wait_for_pending_fingerprint(a, log);
+    let waiting = ah_vault::Vault::open(b.credentials_dir());
     assert!(
-        !ah_vault::Vault::open(b.credentials_dir()).is_initialized(),
-        "the joiner has no vault before it is approved"
+        waiting.is_initialized() == had_vault && !waiting.is_device(),
+        "the joiner's vault is unchanged before it is approved"
     );
 
     // Operator-present approval: a fingerprint that is not the one the joining
@@ -1348,6 +1352,129 @@ async fn test_enroll_drops_a_saved_request_gone_from_the_server() {
     assert!(saved_pending(&b).is_none(), "the saved request is dropped");
     assert!(!ah_vault::Vault::open(b.credentials_dir()).is_initialized());
     assert!(relay_pending(&a, &log).is_empty());
+}
+
+/// Copy `from`'s `vault/umk.json` (only that file) into `to`: a host that
+/// received the vault key by hand, the way a proxy host was set up before
+/// decision Q49.
+fn copy_umk(from: &Host, to: &Host) {
+    let vault_dir = to.credentials_dir().join("vault");
+    std::fs::create_dir_all(&vault_dir).expect("mkdir the copied vault");
+    std::fs::copy(
+        from.credentials_dir().join("vault").join("umk.json"),
+        vault_dir.join("umk.json"),
+    )
+    .expect("copy umk.json");
+}
+
+/// Decision Q49 (`specs/Remote-LLM-Proxy-Held-Login-Custody.md` § The proxy
+/// host's vault device): a host whose vault came as a copied `umk.json` was
+/// refused by `device enroll` ("already has a vault") and so could never
+/// become the vault device custody needs. Now it enrolls into the vault it
+/// holds like a new host: an enrolled device approves it by fingerprint, it
+/// gets a device record of its own (the one `serve-remote` names in the proxy
+/// store marker), the approving device's roster lists it (what a `push`
+/// handover needs), and the copied key file is replaced by its own wrapping
+/// under its own passphrase. A host holding a copy of another vault is
+/// refused when the grant arrives, and keeps its copy.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial_test::serial]
+async fn test_host_with_a_copied_vault_enrolls_as_a_device() {
+    let log = TestLog::new("copied-umk-enroll");
+    let relay = Relay::start().await;
+    let a = device_a_with_account(&relay, &log).await;
+
+    let b = Host::new("device-b", PASS_B);
+    copy_umk(&a, &b);
+    let copied = ah_vault::Vault::open(b.credentials_dir());
+    assert!(
+        copied.is_initialized() && !copied.is_device(),
+        "a copied umk.json is a vault but not a device"
+    );
+    assert!(
+        ah_credentials::held::this_host_device_id(&b.credentials_config()).is_none(),
+        "a copy has no device id for the proxy store to name"
+    );
+
+    let joined = enroll_through_relay(&a, &b, &log);
+    assert!(
+        joined.status.success(),
+        "a host holding a copy of the vault enrolls; {}",
+        log.context()
+    );
+    let vault = ah_vault::Vault::open(b.credentials_dir());
+    assert!(vault.is_device(), "the host is a device now");
+    let device_id = ah_credentials::held::this_host_device_id(&b.credentials_config())
+        .expect("the device id a proxy store marker names");
+    let roster = a.must_json(&["credentials", "--json", "device", "list"], &log);
+    assert!(
+        roster["devices"]
+            .as_array()
+            .is_some_and(|devices| devices.iter().any(|d| d["id"] == device_id.as_str())),
+        "the approving device's roster lists the new device: {roster}"
+    );
+    {
+        let mut vault = ah_vault::Vault::open(b.credentials_dir());
+        assert!(
+            vault.unlock(PASS_A).is_err(),
+            "the copied key file was replaced"
+        );
+        vault.unlock(PASS_B).expect("the host's own passphrase opens the vault");
+    }
+    assert!(
+        b.registry_names().await.contains(ACCOUNT),
+        "the enrolled host pulled the vault's accounts"
+    );
+
+    // A copy of another vault: the grant of this vault is refused and the
+    // copy is left as it was.
+    let stranger_dir = tempfile::tempdir().expect("stranger vault dir");
+    let stranger = Host::at(
+        "stranger",
+        "stranger-passphrase",
+        stranger_dir.path().join("home"),
+    );
+    {
+        let mut vault = ah_vault::Vault::open(stranger.credentials_dir());
+        vault
+            .create_first_device("stranger-passphrase", "stranger")
+            .expect("another vault");
+    }
+    let c = Host::new("device-c", PASS_B);
+    copy_umk(&stranger, &c);
+    let copied_umk =
+        std::fs::read(c.credentials_dir().join("vault").join("umk.json")).expect("read the copy");
+    c.register_relay_for(&a, &log);
+    let mut child = spawn_enroll(&c, &[], &log);
+    let fingerprint = wait_for_pending_fingerprint(&a, &log);
+    a.must(
+        &[
+            "credentials",
+            "device",
+            "approve",
+            &fingerprint,
+            "--server",
+            RELAY_NAME,
+        ],
+        &log,
+    );
+    let refused = wait_for_exit(&mut child, Duration::from_secs(120), &log);
+    assert!(
+        !refused.status.success(),
+        "a grant of another vault than the copy is refused; {}",
+        log.context()
+    );
+    assert!(
+        String::from_utf8_lossy(&refused.stderr).contains("this host holds the vault"),
+        "the refusal names the vault the host holds; {}",
+        log.context()
+    );
+    assert!(!ah_vault::Vault::open(c.credentials_dir()).is_device());
+    assert_eq!(
+        std::fs::read(c.credentials_dir().join("vault").join("umk.json")).expect("read"),
+        copied_umk,
+        "the copy is unchanged"
+    );
 }
 
 /// Names of the accounts in `host`'s registry, as `name/agent` labels.

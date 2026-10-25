@@ -18,6 +18,16 @@
     }:
     let
       inherit (pkgs.stdenv.hostPlatform) isLinux isDarwin isx86_64;
+      # The cargo flags that link the Secret Service into `ah` and
+      # `llm-api-proxy` on Linux (`ah-cli`'s `vault-os-keychain` feature,
+      # `ah-vault`'s `os-keychain-native`): the vault's `os-keychain` unlock
+      # and the proxy CA keys of RLP-AREQ3 use it where a Secret Service runs
+      # (specs/Remote-LLM-Proxy-Trust.md § CA trust and key custody, decision
+      # Q52). macOS and Windows link their keystore unconditionally.
+      linuxSecretServiceFeatures = pkgs.lib.optionals isLinux [
+        "--features"
+        "ah-cli/vault-os-keychain"
+      ];
       portableLinuxDynamicLinker =
         if pkgs.stdenv.hostPlatform.system == "aarch64-linux" then
           "/lib/ld-linux-aarch64.so.1"
@@ -603,7 +613,9 @@
           "ah-command-relay"
           "--bin"
           "ah-command-relay"
-        ];
+        ]
+        # The Secret Service on Linux, as in `ah-binary` below.
+        ++ linuxSecretServiceFeatures;
         doCheck = false; # Skip tests for faster builds
         meta = with pkgs.lib; {
           description = "Agent Harbor CLI (unwrapped)";
@@ -664,7 +676,15 @@
           "llm-api-proxy"
           "--bin"
           "llm-api-proxy"
-        ];
+        ]
+        # Link the Secret Service on Linux (macOS and Windows always link
+        # their OS keystore). Built in this one cargo invocation, the feature
+        # also reaches `llm-api-proxy`, whose proxy CA keys then go to the
+        # Secret Service where one runs instead of a `ca-key.pem` file
+        # (specs/Remote-LLM-Proxy-Trust.md § CA trust and key custody,
+        # decision Q52). The store's libdbus is vendored (built from source
+        # by `libdbus-sys`), so no system library is added.
+        ++ linuxSecretServiceFeatures;
         doCheck = false; # Skip tests for faster builds
         # Provide default sandbox tools dir to the binary and wrap to set env for runtime discovery
         env = {

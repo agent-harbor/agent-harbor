@@ -319,7 +319,7 @@ These gaps are tracked in
 - [`crates/ah-cli/tests/vault_sync_e2e.rs`](../../crates/ah-cli/tests/vault_sync_e2e.rs):
   `e2e_imported_google_logins_push_without_include_rotating` (an agy and a
   Gemini import are sealed and uploaded by a plain push),
-  `e2e_imported_rotating_logins_stay_local_until_include_rotating` (Codex and
+  `e2e_imported_rotating_logins_never_fan_out_without_a_custodian` (Codex and
   `grok login` imports are held back) and
   `e2e_minted_long_lived_claude_token_syncs_without_include_rotating`.
 - [`crates/ah-cli/src/agent/start_tests.rs`](../../crates/ah-cli/src/agent/start_tests.rs):

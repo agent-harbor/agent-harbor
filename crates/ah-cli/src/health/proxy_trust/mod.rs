@@ -217,9 +217,12 @@ impl CaState {
         };
         if !self.stale && self.cert_pem.is_some() {
             match self.key {
+                // The cause names whether this build links no Secret Service
+                // or the host has none (decision Q52).
                 Some(KeyLocation::File) if self.store_unavailable() => problems.push(format!(
                     "the private key is kept in {key_file}, which any process of this user can \
-                     read, because this host has no OS secret store"
+                     read, because the OS secret store is not available ({})",
+                    self.store_problem.as_ref().map(ToString::to_string).unwrap_or_default()
                 )),
                 Some(KeyLocation::File) => problems.push(format!(
                     "the private key is kept in {key_file}, which any process of this user can \

@@ -313,7 +313,20 @@ fn health_reports_a_file_key_on_linux_without_a_secret_service() {
     );
     let serve = check_of(&report, CaRole::ServeRemote);
     assert_eq!(serve.key_storage, KeyStorage::File);
-    assert!(any_problem(serve, "no OS secret store"), "{serve:?}");
+    assert!(
+        any_problem(serve, "the OS secret store is not available"),
+        "{serve:?}"
+    );
+    // Decision Q52: the entry names the cause (here the store's own reason),
+    // so a build without the Secret Service is told apart from a host
+    // without one.
+    assert!(
+        any_problem(
+            serve,
+            "(the Secret Service is not available on this host: no store exists on this host)"
+        ),
+        "{serve:?}"
+    );
 }
 
 #[test]

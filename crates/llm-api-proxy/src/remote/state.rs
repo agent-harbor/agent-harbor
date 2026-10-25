@@ -559,7 +559,8 @@ impl CaStateDir {
                 path = %path.display(),
                 reason = %error,
                 "the proxy CA key is kept in a key file that any process of this user can read, \
-                 because this host has no OS secret store"
+                 because the OS secret store is not available (no Secret Service on this \
+                 host, or a build that does not link it)"
             ),
             Err(error) => tracing::warn!(
                 path = %path.display(),
@@ -619,7 +620,8 @@ impl CaStateDir {
                     tracing::warn!(
                         path = %self.key_path().display(),
                         reason = %error,
-                        "this host has no OS secret store, so the new proxy CA key is kept in a \
+                        "the OS secret store is not available (no Secret Service on this host, or \
+                         a build that does not link it), so the new proxy CA key is kept in a \
                          key file that any process of this user can read"
                     );
                     false
