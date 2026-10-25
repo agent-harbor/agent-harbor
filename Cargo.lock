@@ -915,6 +915,7 @@ dependencies = [
  "url",
  "uuid",
  "vt100",
+ "wait-timeout",
  "which 6.0.3",
  "windows 0.52.0",
  "zstd",
