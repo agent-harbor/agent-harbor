@@ -1381,7 +1381,23 @@ endpoint's `allowed-providers` and `allowed-accounts`, as for any source.
   `setval`, the large-object functions, `dblink*`, `postgres_fdw*`, the
   functions that run SQL text (`query_to_xml*`, `cursor_to_xml*`, `ts_stat`,
   `ts_rewrite`) and every `pg_*` function except a list of catalog and size
-  helpers are refused outright, quoted or schema-qualified. The fast-path
+  helpers are refused outright, quoted or schema-qualified, and a `U&"…"`
+  name after its escapes are decoded (`U&"set_confi\0067"` is
+  `set_config`); a `UESCAPE` clause is refused as `unparsable`. Other
+  functions are not refused by name: the server's read-only transaction
+  stops their writes, and the residual risk below covers the rest. The
+  settings the lexer relies on are refused on every endpoint, read-only or
+  writable, whatever its allowlist (`protected-setting`): `SET [SESSION |
+LOCAL]` of `standard_conforming_strings` or `client_encoding`, `SET NAMES`
+  and an `UPDATE` of `pg_settings`. With either changed, the server would
+  split a later statement differently from the broker (with
+  `standard_conforming_strings = off`, `SELECT 'x\'' ; UPDATE …; -- '` is one
+  `SELECT` to the broker and a `SELECT` and an `UPDATE` to the server). The
+  relay also watches the server's `ParameterStatus` reports of those two
+  settings and, on a read-only endpoint, of `default_transaction_read_only`
+  (reported by PostgreSQL 14 and later), and closes the connection with a
+  `FATAL` error and a `protected-setting` record when one changes anyway (a
+  user-defined function that calls `set_config`). The fast-path
   `FunctionCall` and every `COPY` sub-protocol message are refused.
 - _Decision_ (`policy::OperationPolicy`). An outright refusal, and a
   statement that is not read-only on a read-only endpoint, are refused with
@@ -1396,9 +1412,13 @@ endpoint's `allowed-providers` and `allowed-accounts`, as for any source.
   are discarded. One deviation from the server: a refusal inside an
   explicit transaction does not abort that transaction upstream.
 - _Budget._ Every `DataRow` is charged (one row, its wire bytes) before it is
-  read; the first row that does not fit ends the connection with a `FATAL`
-  error, so the session receives at most its budget. A statement or
-  `Execute` with no budget left is refused before it is sent.
+  read, and so is every `ErrorResponse`, `NoticeResponse` and
+  `NotificationResponse` (its bytes, no row): server text can carry data
+  (`CAST(secret AS int)` puts the value in the error), and uncharged errors
+  would let a session read past its budget one error at a time. The first
+  message that does not fit ends the connection with a `FATAL` error, so the
+  session receives at most its budget. A statement or `Execute` with no
+  budget left is refused before it is sent.
 
 **HTTP and gRPC.** A reverse proxy (HTTP/1.1, and HTTP/2 with prior
 knowledge, which gRPC clients use for `http://` URLs). The broker removes the
@@ -1406,9 +1426,16 @@ session's token, `proxy-authorization`, the endpoint's `auth-header` and the
 hop-by-hop headers from the request, and injects the credential as
 `authorization: Bearer <secret>` (or the raw secret in `auth-header`),
 marked sensitive. A path the upstream might read differently from the broker
-(`.`, `..` or empty segments, a backslash, an encoded `.`, `/`, `\` or NUL)
-is refused, and so are upgrades and `CONNECT`, which could not be inspected.
-A read-only HTTP endpoint admits only `GET`, `HEAD` and `OPTIONS`. A gRPC call
+(`.`, `..` or empty segments, also with path parameters such as `..;`, which
+Java servlet containers strip before they resolve dot segments, a backslash,
+an encoded `.`, `/`, `\` or NUL) is refused, and so are upgrades and
+`CONNECT`, which could not be inspected. A read-only HTTP endpoint admits
+only `GET`, `HEAD` and `OPTIONS`, and the method-override headers
+(`x-http-method-override`, `x-http-method`, `x-method-override`), which some
+frameworks honour to treat a `GET` as a `DELETE`, are never forwarded. The
+upstream request asks for `accept-encoding: identity`, so the response scan
+below reads the body as sent and a session cannot have the upstream compress
+an echoed credential past it. A gRPC call
 does not say whether it writes, so on a gRPC endpoint (read-only or not) only
 the allowlist or a human admits a call: `read-only` adds nothing there. The
 upstream response is scanned for the injected header value and the bare
@@ -1458,12 +1485,41 @@ returned. It never holds a literal value, a result, or the credential.
 
 - **Functions the role may call.** The classifier refuses the built-in
   functions that reach outside the transaction, and the upstream refuses
-  writes in a read-only transaction; a user-defined function the database
-  lets the role call that itself reaches outside (through `dblink`, say) is
-  not seen. The upstream role should hold only the privileges the endpoint
-  needs.
+  writes in a read-only transaction; a user-defined or extension function the
+  database lets the role call that itself reaches outside the transaction
+  (through `dblink`, an HTTP extension, a `SECURITY DEFINER` function that
+  commits through a background worker) is not seen, and neither is one that
+  calls `set_config` on another setting. **Requirement:** the upstream role
+  of an endpoint must be a least-privilege role, holding only the privileges
+  the endpoint's purpose needs (`SELECT` on the tables it reads for a
+  read-only endpoint; no `CREATE`, no membership in roles that write, no
+  `EXECUTE` on functions with side effects, no `pg_read_server_files` or
+  superuser); the broker is the second guard, not a substitute for it.
+- **Writable endpoints trust the allowlist.** On an endpoint with
+  `read-only = false`, a statement that may write is admitted by any pattern
+  it matches: `SELECT *` admits `SELECT … INTO`. Write the patterns of a
+  writable endpoint as narrowly as its writes.
+- **A pipelined change to a guarded setting.** The relay's
+  `ParameterStatus` check closes the connection after the server reports the
+  change; a client that pipelines a statement behind the change (sends it
+  before the report arrives) has it sent first. Only a function the
+  classifier cannot see makes the change, which the requirement above rules
+  out.
 - **Re-encoded echoes.** An HTTP upstream that returns the credential
-  re-encoded defeats the response scan.
+  re-encoded (base64, JSON-escaped, or compressed although the broker asked
+  for an identity body) defeats the response scan. An HTTP query parameter
+  that some frameworks read as a method override (`_method`) is forwarded,
+  as the query is; such frameworks honour it on `POST` only, which a
+  read-only endpoint refuses.
+- **The digest names the literals.** An audit record's digest is the
+  SHA-256 of the statement's canonical text, literals included, so a reader
+  of the audit log who guesses a low-entropy literal can confirm the guess.
+  The audit view is human-UI-only.
+- **Approval requests are not rate-limited.** Each pending request holds a
+  daemon worker thread until it is answered or times out, and a session can
+  open many connections; a session with `allow-dynamic` can flood the
+  approval surface for the length of the timeout
+  ([issue](../issues/2026-10-24-endpoint-approval-requests-are-not-bounded-per-session.org)).
 - **Same-user processes.** The broker refuses connections without the
   session's token, but a same-user process can read the token from the
   agent's environment, as it can read the vault's files and guess its
