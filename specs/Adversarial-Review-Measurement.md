@@ -199,7 +199,8 @@ Each entry records the answer and the pages it changed.
     calibration-corrected precision, ground-truth recall and the global
     board's canonical ranking they supported. Several models review one
     subject only in production runs the operator configures that way for the
-    review's own sake, which is how RVB-AREQ1 is now met
+    review's own sake, which is how RVB-AREQ1 is now met, a reading the
+    operator approved on 2026-10-25
     ([Rejected for now](Review-Bench/Rejected-For-Now.md),
     [RVB-AREQ1](Review-Bench/Requirements.md#rvb-areq1-one-review-run-can-put-several-models-on-the-same-subject-reproducibly),
     [Supervisor checks](Review-Bench/Supervisor-Checks.md)).
