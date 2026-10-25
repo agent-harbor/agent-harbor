@@ -740,6 +740,24 @@ async fn launch(
     extra_env: &[(&str, &str)],
     log: &mut TestLog,
 ) -> Launch {
+    launch_with_agent_args(device, agent, account, binary, run, extra_env, &[], log).await
+}
+
+/// [`launch`], handing `agent_args` to the agent CLI: with any, through the
+/// direct launcher (`ah <agent> --no-sandbox --fs-snapshots disable … --
+/// <agent_args>`, as `ai --ah-lite` passes them), which takes no
+/// `--session-id`.
+#[allow(clippy::too_many_arguments)]
+async fn launch_with_agent_args(
+    device: &Device,
+    agent: &str,
+    account: &str,
+    binary: &Path,
+    run: &str,
+    extra_env: &[(&str, &str)],
+    agent_args: &[&str],
+    log: &mut TestLog,
+) -> Launch {
     let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_ah"));
     // Free the launch from the test runner's own session and credentials.
     for (name, _) in std::env::vars_os() {
@@ -791,12 +809,15 @@ async fn launch(
         "copilot" => "AH_COPILOT_BINARY",
         _ => "AH_GROK_BINARY",
     };
+    if agent_args.is_empty() {
+        command.args(["agent", "start", "--agent", agent]);
+    } else {
+        // Never `--home-isolation host`: that runs the agent in the real
+        // home of the user running the tests, not in the device's `HOME`.
+        command.arg(agent).args(["--no-sandbox", "--fs-snapshots", "disable"]);
+    }
     command
         .args([
-            "agent",
-            "start",
-            "--agent",
-            agent,
             "--no-record",
             "--non-interactive",
             "--working-copy",
@@ -818,12 +839,22 @@ async fn launch(
             ("copilot", _) => &["--model", KEYED_MODEL][..],
             _ => &[][..],
         })
-        .args([
-            "--session-id",
-            &format!("ses-held-login-{run}"),
-            "--prompt",
-            "Reply with one short sentence.",
-        ])
+        .args(if agent_args.is_empty() {
+            vec![
+                "--session-id".to_string(),
+                format!("ses-held-login-{run}"),
+                "--prompt".to_string(),
+            ]
+        } else {
+            Vec::new()
+        })
+        .arg("Reply with one short sentence.")
+        .args(if agent_args.is_empty() {
+            &[][..]
+        } else {
+            &["--"][..]
+        })
+        .args(agent_args)
         .current_dir(&device.work)
         .env("HOME", &device.home)
         .env("XDG_CONFIG_HOME", device.home.join(".config"))
@@ -847,6 +878,12 @@ async fn launch(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+    // The agy launch adapter reads `AH_ANTIGRAVITY_BINARY` (`AH_AGY_BINARY`
+    // names agy for its OAuth client only); without it the launch would run
+    // whatever agy is on `PATH` instead of the binary under test.
+    if agent == "agy" {
+        command.env("AH_ANTIGRAVITY_BINARY", binary);
+    }
     for (name, value) in OPERATOR_KEYS {
         command.env(name, value);
     }
@@ -1914,6 +1951,234 @@ fn launched_agy_placeholder(device: &Device, before: &[PathBuf], log: &mut TestL
         .unwrap_or(Value::Null)
 }
 
+/// A stand-in agy (`AH_AGY_BINARY`) that looks for its login where agy
+/// does: `$HOME/.gemini/<last --app_data_dir, else antigravity-cli>/
+/// antigravity-oauth-token` (observed with agy 1.2.3 to 1.4.7, decision
+/// Q58). It records the path it read in `<dir>/agy-login-path.txt`; with the
+/// placeholder there it copies it to `<dir>/agy-login.json` and succeeds,
+/// otherwise it starts agy's browser sign-in (prints agy's prompt) and fails.
+fn agy_login_stand_in(dir: &Path) -> PathBuf {
+    let script = dir.join("agy-stand-in");
+    std::fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\ncase \"$1\" in --version) echo 'agy 1.4.7 (stand-in)'; exit 0 ;; esac\n\
+             app_data_dir=antigravity-cli\nnext=\n\
+             for arg in \"$@\"; do\n\
+             \x20 if [ -n \"$next\" ]; then app_data_dir=\"$arg\"; next=; continue; fi\n\
+             \x20 case \"$arg\" in\n\
+             \x20   --app_data_dir=*|-app_data_dir=*) app_data_dir=\"${{arg#*=}}\" ;;\n\
+             \x20   --app_data_dir|-app_data_dir) next=1 ;;\n\
+             \x20 esac\n\
+             done\n\
+             login=\"$HOME/.gemini/$app_data_dir/antigravity-oauth-token\"\n\
+             printf '%s\\n' \"$login\" > {dir}/agy-login-path.txt\n\
+             if grep -q '\"refresh_token\": *\"{PLACEHOLDER}\"' \"$login\" 2>/dev/null; then\n\
+             \x20 cp \"$login\" {dir}/agy-login.json\n\
+             \x20 echo 'stand-in agy: signed in'\n\
+             \x20 exit 0\n\
+             fi\n\
+             echo 'Authentication required. Please visit the URL to log in:' >&2\n\
+             echo '  https://accounts.google.com/o/oauth2/auth?stand-in=1' >&2\n\
+             exit 1\n",
+            dir = shell_words::quote(&dir.to_string_lossy()),
+        ),
+    )
+    .expect("stand-in agy");
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    }
+    script
+}
+
+/// One remote-mode launch of the [`agy_login_stand_in`] on `device` with
+/// `agent_args`: it must succeed without a browser sign-in, having read the
+/// placeholder from `expected_dir` (relative to `HOME`) of the session home
+/// the launch made, which is returned.
+async fn stand_in_agy_launch(
+    device: &Device,
+    probe_dir: &Path,
+    stand_in: &Path,
+    run: &str,
+    agent_args: &[&str],
+    expected_dir: &str,
+    log: &mut TestLog,
+) -> PathBuf {
+    let before = placeholder_homes(device);
+    let _ = std::fs::remove_file(probe_dir.join("agy-login-path.txt"));
+    let _ = std::fs::remove_file(probe_dir.join("agy-login.json"));
+    let launched = launch_with_agent_args(
+        device,
+        "agy",
+        AGY_GOOGLE,
+        stand_in,
+        run,
+        &[("_AH_TEST_RELAY_REFUSE_LOCAL_TUNNELS", "1")],
+        agent_args,
+        log,
+    )
+    .await;
+    log.check(
+        !launched.stderr.contains("Authentication required"),
+        format!("{run}: agy did not start a browser sign-in"),
+    );
+    log.check(
+        launched.status.success(),
+        format!("{run}: the launch succeeded: {}", launched.stderr),
+    );
+    let new: Vec<PathBuf> = placeholder_homes(device)
+        .into_iter()
+        .filter(|dir| !before.contains(dir))
+        .collect();
+    log.check(
+        new.len() == 1,
+        format!("{run}: the launch made one session home: {new:?}"),
+    );
+    let read = std::fs::read_to_string(probe_dir.join("agy-login-path.txt"))
+        .map(|path| PathBuf::from(path.trim()))
+        .unwrap_or_default();
+    log.check(
+        read == new[0].join(expected_dir).join("antigravity-oauth-token"),
+        format!("{run}: agy read its login from the session home's {expected_dir}: {read:?}"),
+    );
+    let login: Value = std::fs::read(probe_dir.join("agy-login.json"))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or(Value::Null);
+    log.check(
+        ah_credentials::held_placeholder::is_placeholder_login(
+            ah_credentials::AgentSoftware::AntiGravity,
+            &login,
+        ),
+        format!("{run}: the login agy read is the placeholder: {login}"),
+    );
+    new[0].clone()
+}
+
+/// Decision Q58 (FC8): agy reads its login from the app data directory its
+/// `--app_data_dir` names, so a remote-mode launch handing agy one
+/// (`ah agy … -- --app_data_dir=antigravity`, as `ai --ah-lite` does) writes
+/// the placeholder there: the launched agy finds it instead of starting a
+/// browser sign-in, and never reads the device's own login in that
+/// directory, which is left unchanged. A directory named out of agy's home
+/// is refused before agy starts.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_agy_placeholder_is_written_where_its_app_data_dir_reads_it() {
+    let mut log = TestLog::new("e2e_agy_placeholder_app_data_dir");
+    let work = tempfile::tempdir().expect("work");
+    let server = Server::start().await;
+    let sim = RotatingProviderSim::start(work.path(), Duration::from_secs(600)).await;
+    let proxy = Proxy::start(&server, &sim, work.path(), &mut log).await;
+    // A fake OAuth client, so the proxy can refresh the login if it must.
+    let client = ah_credentials::google_login::GoogleOauthClient {
+        client_id: "ah-test-agy-client.apps.googleusercontent.com".to_string(),
+        client_secret_candidates: vec![format!(
+            "{}{}",
+            concat!("GOCS", "PX-"),
+            "fakeAgyClientSecretForTest01"
+        )],
+    };
+    sim.set_google_client(&client.client_id, &client.client_secret_candidates);
+    proxy.record_google_oauth_client(AGY_GOOGLE, &client).await;
+
+    let own_login = json!({
+        "auth_method": "consumer",
+        "token": { "access_token": "device-own-access", "refresh_token": "device-own-refresh" },
+    })
+    .to_string();
+    for (run, agent_args, expected_dir) in [
+        (
+            "named",
+            &["--app_data_dir=antigravity"][..],
+            ".gemini/antigravity",
+        ),
+        (
+            "nested",
+            &["--app_data_dir", "first", "-app_data_dir", "sub/dir"][..],
+            ".gemini/sub/dir",
+        ),
+    ] {
+        let device = Device::new(&server, &proxy);
+        let probe_dir = device.dir.path().join("probe");
+        std::fs::create_dir_all(&probe_dir).expect("probe dir");
+        let stand_in = agy_login_stand_in(&probe_dir);
+        let first = stand_in_agy_launch(
+            &device,
+            &probe_dir,
+            &stand_in,
+            &format!("{run}-1"),
+            agent_args,
+            expected_dir,
+            &mut log,
+        )
+        .await;
+        // The session home is `<managed home>/.agent-harbor/held-login/
+        // held-login-<id>`: the device's own agy login goes in the managed
+        // home's directory the arguments name, with its other data.
+        let managed = first.ancestors().nth(3).map(Path::to_path_buf).unwrap_or_default();
+        log.check(
+            first.parent().and_then(Path::parent).and_then(Path::file_name)
+                == Some(std::ffi::OsStr::new(".agent-harbor")),
+            format!("{run}: the session home is in agy's managed home: {first:?}"),
+        );
+        let device_dir = managed.join(expected_dir);
+        std::fs::create_dir_all(device_dir.join("conversations")).expect("own data dir");
+        std::fs::write(device_dir.join("antigravity-oauth-token"), &own_login).expect("own login");
+        let second = stand_in_agy_launch(
+            &device,
+            &probe_dir,
+            &stand_in,
+            &format!("{run}-2"),
+            agent_args,
+            expected_dir,
+            &mut log,
+        )
+        .await;
+        log.check(
+            std::fs::read_to_string(device_dir.join("antigravity-oauth-token")).ok()
+                == Some(own_login.clone()),
+            format!("{run}: the device's own login in {expected_dir} is unchanged"),
+        );
+        let linked = std::fs::read_link(second.join(expected_dir).join("conversations")).ok();
+        log.check(
+            linked == Some(device_dir.join("conversations")),
+            format!("{run}: the directory's other entries are the device's own: {linked:?}"),
+        );
+    }
+
+    // Out of agy's home: refused before agy starts.
+    let device = Device::new(&server, &proxy);
+    let probe_dir = device.dir.path().join("probe");
+    std::fs::create_dir_all(&probe_dir).expect("probe dir");
+    let stand_in = agy_login_stand_in(&probe_dir);
+    let launched = launch_with_agent_args(
+        &device,
+        "agy",
+        AGY_GOOGLE,
+        &stand_in,
+        "outside",
+        &[("_AH_TEST_RELAY_REFUSE_LOCAL_TUNNELS", "1")],
+        &["--app_data_dir=../../outside"],
+        &mut log,
+    )
+    .await;
+    log.check(
+        !launched.status.success()
+            && launched.stderr.contains("--app_data_dir ../../outside")
+            && launched.stderr.contains("outside its home"),
+        format!(
+            "an app data directory out of agy's home is refused: {}",
+            launched.stderr
+        ),
+    );
+    log.check(
+        !probe_dir.join("agy-login-path.txt").exists(),
+        "agy was not started",
+    );
+}
+
 /// Spec § Google OAuth logins (agy), Verification: the real agy (1.4 or
 /// newer), launched in remote mode with the Google login the proxy host
 /// serves, starts from the placeholder `StoredToken` in its session-scoped
@@ -2119,6 +2384,70 @@ async fn e2e_real_agy_runs_on_a_proxy_google_login_and_its_refresh_never_reaches
     log.check(
         login["token"]["refresh_token"] == PLACEHOLDER,
         format!("agy kept the placeholder refresh token: {login}"),
+    );
+
+    // --- 3. Decision Q58 (FC8): agy handed `--app_data_dir=antigravity`
+    // reads its login from `.gemini/antigravity`, where the launch writes the
+    // placeholder too; it completes its turn instead of starting a browser
+    // sign-in. The managed home's `antigravity` directory is one a device's
+    // agy has used: settings and onboarding, no login file (the device's
+    // login is in its keyring).
+    let session_home = placeholder_homes(&device).into_iter().next().unwrap_or_default();
+    let managed = session_home.ancestors().nth(3).map(Path::to_path_buf).unwrap_or_default();
+    let named = managed.join(".gemini/antigravity");
+    std::fs::create_dir_all(named.join("cache")).expect("named app data dir");
+    for file in ["settings.json", "cache/onboarding.json"] {
+        std::fs::copy(
+            managed.join(".gemini/antigravity-cli").join(file),
+            named.join(file),
+        )
+        .unwrap_or_else(|error| panic!("seed {file}: {error}"));
+    }
+    let third_work = work.path().join("third-backend");
+    std::fs::create_dir_all(&third_work).expect("third backend dir");
+    let backend = CloudCodeBackend::start(&third_work, &mut log).await;
+    sim.set_cloud_code_backend(&backend.url());
+    let homes_before = placeholder_homes(&device);
+    let launched = launch_with_agent_args(
+        &device,
+        "agy",
+        AGY_GOOGLE,
+        &agy,
+        "agy-app-data-dir",
+        &seam,
+        &["--app_data_dir=antigravity"],
+        &mut log,
+    )
+    .await;
+    log.check(
+        !launched.stderr.contains("Authentication required"),
+        "agy with --app_data_dir=antigravity did not start a browser sign-in",
+    );
+    log.check(
+        launched.status.success() && launched.stdout.contains(AGY_ANSWER_TEXT),
+        format!(
+            "agy with --app_data_dir=antigravity completed its turn ({})",
+            launched.status
+        ),
+    );
+    let new: Vec<PathBuf> = placeholder_homes(&device)
+        .into_iter()
+        .filter(|dir| !homes_before.contains(dir))
+        .collect();
+    let login: Value = new
+        .first()
+        .and_then(|home| {
+            std::fs::read(home.join(".gemini/antigravity/antigravity-oauth-token")).ok()
+        })
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or(Value::Null);
+    log.check(
+        login["token"]["refresh_token"] == PLACEHOLDER,
+        format!("the named app data directory held the placeholder: {login}"),
+    );
+    log.check(
+        !named.join("antigravity-oauth-token").exists(),
+        "no login was written to the managed home's named directory",
     );
     assert_no_issued_token_on_device(
         &mut log,

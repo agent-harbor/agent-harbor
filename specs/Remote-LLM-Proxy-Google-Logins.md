@@ -189,22 +189,56 @@ placeholder `StoredToken`:
 }
 ```
 
-- **Where.** agy 1.4.5 reads its login from
-  `$HOME/.gemini/antigravity-cli/antigravity-oauth-token` and ignores
-  `GEMINI_DIR` for it (observed; AntiGravity.md), so the placeholder needs
-  a `HOME` of its own. The launch makes a **session-scoped home**
-  (`held-login-<id>`, mode `0700`, under `.agent-harbor/held-login/` of the
-  agent's managed home, as for Codex and grok): every entry of the managed
-  home is linked into it, except `.gemini`, which is rebuilt one level at a
-  time so that the two token files (the CLI file above and
-  `.gemini/jetski-standalone-oauth-token`, which older releases read) are the
-  placeholder and both keyring-unavailable markers
-  (`.gemini/antigravity-cli/cache/` and `.gemini/cache/`) are fresh; every
-  other entry, conversations and settings included, is a link to the managed
-  home's own. `HOME`, `USERPROFILE` and `GEMINI_DIR` point into it. The
-  managed home's own login is never written, so the device's non-remote agy
-  launches keep their lineage, and the placeholder is never imported
-  (`is_placeholder_login`).
+- **Where.** agy reads its login from `antigravity-oauth-token` in its
+  **app data directory**, `$HOME/.gemini/<--app_data_dir>` (default
+  `antigravity-cli`), and ignores `GEMINI_DIR` for it (observed with agy
+  1.2.3, 1.3.5, 1.4.5 and 1.4.7; [AntiGravity.md § Where the app data
+  directory is](3rd-Party-Agents/AntiGravity.md#where-the-app-data-directory-is)),
+  so the placeholder needs a `HOME` of its own. The launch makes a
+  **session-scoped home** (`held-login-<id>`, mode `0700`, under
+  `.agent-harbor/held-login/` of the agent's managed home, as for Codex and
+  grok): every entry of the managed home is linked into it, except
+  `.gemini`, which is rebuilt one level at a time down to every app data
+  directory the launch's arguments may select (below), so that each one's
+  token file is the placeholder and its keyring-unavailable marker
+  (`<directory>/cache/`) is fresh. The jetski file
+  `.gemini/jetski-standalone-oauth-token` (none of the traced releases opened it)
+  is the placeholder too and its marker (`.gemini/cache/`) fresh; every
+  other entry, conversations and settings included, is a link to the
+  managed home's own. `HOME`, `USERPROFILE` and `GEMINI_DIR` point into it.
+  The managed home's own login is never written, so the device's
+  non-remote agy launches keep their lineage, and the placeholder is never
+  imported (`is_placeholder_login`).
+- **Which app data directories** (decision Q58). The default one, and the
+  one each `--app_data_dir` among agy's arguments names — the operator's
+  arguments after `--` (`ah agy … -- --app_data_dir=antigravity`, as
+  `ai --ah-lite` passes them) — read as agy reads them: `--app_data_dir=X`,
+  `-app_data_dir=X`, `--app_data_dir X` and `-app_data_dir X`; the value of
+  another option that takes one (`--add-dir --app_data_dir=x`) and anything
+  after `--` are not occurrences. agy uses the last occurrence; the launch
+  serves every one, so a misread argument can add a directory but never miss
+  the one agy reads. The value is joined to `.gemini` and cleaned lexically
+  as agy cleans it (`a/../b` is `b`, an empty value is `.gemini` itself, `~`
+  is a literal name). An absolute value is passed over: agy refuses to start
+  with it (`must not be absolute`). A value whose `..` components lead out
+  of `HOME` is **refused** before agy starts, naming the value: agy would
+  read its login outside the session-scoped home, where the placeholder
+  cannot be written without writing into a directory the session does not
+  own. The device's own login in a named directory is neither linked nor
+  changed, and no real credential is copied into the session home.
+- **What agy creates in a rebuilt directory stays in the session home**
+  (open). An entry the managed home's counterpart already has is a link,
+  so agy's writes into it (conversations, `brain/`, settings) reach the
+  managed home. An entry it does not have yet, such as the whole content of
+  a named app data directory agy has never used in that home, is created in
+  the session home's rebuilt directory and is removed with it (a later
+  launch removes session homes older than seven days), so the next
+  launch does not see that session's conversations. This held for the
+  default directory before Q58 too. _Fix direction:_ move such entries into
+  the managed home when the session ends, as the host-home projection
+  returns its state (`return_agy_state_to_host`), never replacing an entry
+  the managed home has meanwhile gained and never moving the login file or
+  the markers.
 - **The OS keyring.** agy reads the OS keyring before its token file unless
   a keyring-unavailable marker is less than an hour old, so the fresh
   markers keep it on the placeholder (the existing rule of AntiGravity.md
@@ -398,7 +432,8 @@ and both are served after `rotate-ca`
 `crates/ah-cli/tests/held_login_remote_launch_e2e.rs`,
 `e2e_real_agy_runs_on_a_proxy_google_login_and_its_refresh_never_reaches_google`
 runs the real agy (`AH_AGY_BINARY`, else `PATH`; 1.4 or newer, else
-skipped) through `ah agent start` in remote mode against the simulated token
+skipped; the launch is pointed at it with `AH_ANTIGRAVITY_BINARY`, the
+variable the agy adapter reads) through `ah agent start` in remote mode against the simulated token
 endpoint and Cloud Code (`llm-api-proxy test-server`): no refresh token on
 the device, the turn completes, the proxy refreshes on expiry with the
 client secret recorded from the agy binary under test (the simulator accepts
@@ -420,6 +455,28 @@ Playwright download hosts (`*.azureedge.net`), which did not keep it from
 completing the turn. Simulator note: agy first asks for a conversation title,
 which the Cloud Code test server answers from the scenario, so its scenario
 carries the answer twice.
+
+App data directories (Q58). `held_login_remote_launch_e2e.rs`,
+`e2e_agy_placeholder_is_written_where_its_app_data_dir_reads_it`: a
+stand-in agy that reads its login where agy does (the last
+`--app_data_dir`, else `antigravity-cli`) and prints agy's sign-in prompt
+and fails when the placeholder is not there is launched through `ah agy …
+-- <arguments>` in remote mode with `--app_data_dir=antigravity` and with
+`--app_data_dir first -app_data_dir sub/dir`: it reads the placeholder
+from that directory of the session home, also once the managed home's
+directory holds a login of the device's own, which is unchanged and not
+linked, while the directory's other entries are links to the managed home's;
+`--app_data_dir=../../outside` is refused before agy starts. The real-agy
+check above adds a third launch with `--app_data_dir=antigravity` (the
+managed home's `antigravity` directory holding settings and onboarding but
+no login): the turn completes and no sign-in starts. Observed on 2026-10-25
+with agy 1.4.5 and 1.4.7 (Linux musl releases, loopback-only network
+namespace); with the placeholder written only to `antigravity-cli` the
+same launch printed agy's `Authentication required` prompt and failed.
+Unit tests: `ah_agents::antigravity` (`app_data_dir_values_follow_agy_option_parsing`,
+`app_data_dir_resolves_under_the_home_as_agy_resolves_it`) and
+`held_placeholder` (`agy_placeholder_follows_every_app_data_dir_the_arguments_name`,
+`agy_app_data_dir_outside_its_home_is_refused`).
 
 Gemini CLI (Q48). `remote_google_login.rs`,
 `gemini_google_login_and_api_key_are_served_on_their_own_hosts`: a Gemini
@@ -474,7 +531,7 @@ rejection checks of `google_login_failures_and_the_per_host_ca_rule`.
 ## Decisions
 
 Resolved open questions of this part. The index of every decision
-(Q1-Q52) is in [Remote-LLM-Proxy.md § Decisions](Remote-LLM-Proxy.md#decisions).
+(Q1-Q58) is in [Remote-LLM-Proxy.md § Decisions](Remote-LLM-Proxy.md#decisions).
 
 - **agy's Google login through the proxy.** The proxy refused agy's Google
   OAuth login as rotating because it carries a refresh token, although
@@ -548,3 +605,27 @@ Resolved open questions of this part. The index of every decision
   Keeping the code (rather than adding one) keeps the device's refusal
   classification unchanged; only the message, which is what the operator
   acts on, had to stop pointing at a provider rejection.
+
+- **agy's login under another app data directory** (FC8). The placeholder
+  login was written only to `.gemini/antigravity-cli/`, so an agy launched
+  with any other `--app_data_dir` (`ai --ah-lite` passes
+  `--app_data_dir=antigravity` to share its data with the Antigravity app)
+  found no login there — the session home linked the managed home's
+  directory of that name — and started its browser sign-in, or would have
+  read a login of the device's own kept there.
+
+  _Resolved (Q58, 2026-10-25):_ agy reads its login from
+  `$HOME/.gemini/<--app_data_dir>/antigravity-oauth-token` (traced with agy
+  1.2.3 to 1.4.7; `GEMINI_DIR` and every agy variable that looked related
+  move nothing), so the session-scoped home is rebuilt down to every app
+  data directory agy's arguments may select and the placeholder and a fresh
+  marker are written in each; the operator's argument is not rewritten, so
+  agy's conversations stay in the directory the operator chose. A directory
+  out of `HOME` is refused before agy starts, an absolute one is left to
+  agy's own refusal. (What agy creates in a named directory the managed
+  home does not have yet stays in the session home, an open item of
+  [§ What the device's agy sees](#what-the-devices-agy-sees).) Writing into
+  the operator's directory itself was
+  rejected: it would overwrite or shadow a real login there and leave a
+  placeholder behind for non-remote launches
+  ([§ What the device's agy sees](#what-the-devices-agy-sees)).
