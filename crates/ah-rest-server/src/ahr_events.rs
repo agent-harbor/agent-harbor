@@ -1429,6 +1429,7 @@ mod tests {
     /// removed file open; it must notice the replacement and write the next
     /// record into the new file, not into the unlinked inode.
     #[test]
+    #[serial_test::parallel(env)]
     fn a_cached_writer_follows_a_truncation_by_another_registry() {
         let mut log = FailureLog::new("cached-writer-follows-truncation");
         let tmp = TempDir::new().expect("create AHR tempdir");
