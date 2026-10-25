@@ -702,6 +702,7 @@ mod tests {
     /// real SSE events that reach hub subscribers — a dedicated unit test for the
     /// routing that X8a/X8b previously only had end-to-end coverage for.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn pump_stdout_routes_protocol_lines_to_the_hub() {
         // Subscribe before pumping so this test exercises the live broadcast path;
         // late-join replay is covered independently by `plugin_frames` tests.
@@ -748,6 +749,7 @@ mod tests {
     /// A commercial `activity/item` line is routed only when the deployment is
     /// commercial; on OSS the pump drops it (the activity channel stays silent).
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn pump_stdout_gates_activity_on_commercial() {
         let t = crate::plugin_frames::DEFAULT_TENANT;
         let mut activity_oss = plugin_frame_hub().subscribe_activity(t);

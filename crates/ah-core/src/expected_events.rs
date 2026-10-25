@@ -517,6 +517,7 @@ mod tests {
 
     /// Test creating a timeline and adding events.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_expected_event_timeline_construction() {
         let mut timeline = ExpectedEventTimeline::new("test-session-001".to_string());
 
@@ -581,6 +582,7 @@ mod tests {
 
     /// Test finding events by ID and tool name.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_expected_event_timeline_find() {
         let mut timeline = ExpectedEventTimeline::new("test".to_string());
 
@@ -626,6 +628,7 @@ mod tests {
 
     /// Test serialization and deserialization of ExpectedEvent.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_expected_event_serialization() {
         let event = ExpectedEvent::new(
             "toolu_test123".to_string(),
@@ -652,6 +655,7 @@ mod tests {
 
     /// Test full timeline serialization round-trip.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_expected_event_timeline_serialization() {
         let mut timeline = ExpectedEventTimeline::new("session-456".to_string());
 
@@ -688,6 +692,7 @@ mod tests {
 
     /// Test ToolArgsSignature creation for file paths.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_tool_args_signature_file_path() {
         // read_file with path argument
         let sig = ExpectedEvent::create_signature(
@@ -719,6 +724,7 @@ mod tests {
 
     /// Test ToolArgsSignature creation for command prefixes.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_tool_args_signature_command_prefix() {
         // bash with simple command
         let sig =
@@ -749,6 +755,7 @@ mod tests {
 
     /// Test ToolArgsSignature hash fallback.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_tool_args_signature_hash_fallback() {
         // Unknown tool gets hash signature
         let sig = ExpectedEvent::create_signature(
@@ -774,6 +781,7 @@ mod tests {
 
     /// Test may_modify_fs detection.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_may_modify_fs_detection() {
         // Read-only tools
         assert!(!ExpectedEvent::determine_may_modify_fs("read_file"));
@@ -805,6 +813,7 @@ mod tests {
 
     /// Test fs_modifying_events filter.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_fs_modifying_events_filter() {
         let mut timeline = ExpectedEventTimeline::new("test".to_string());
 
@@ -845,6 +854,7 @@ mod tests {
 
     /// Verifies Cursor source format is represented distinctly from REST formats.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_cursor_api_format() {
         let event = ExpectedEvent::new(
             "cursor-write".to_string(),
@@ -862,6 +872,7 @@ mod tests {
 
     /// Test ToolArgsSignature matching.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_tool_args_signature_matching() {
         let path1 = ToolArgsSignature::FilePath(PathBuf::from("src/main.rs"));
         let path2 = ToolArgsSignature::FilePath(PathBuf::from("src/main.rs"));
@@ -883,6 +894,7 @@ mod tests {
 
     /// Test ApiFormat display.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_api_format_display() {
         assert_eq!(format!("{}", ApiFormat::OpenAi), "openai");
         assert_eq!(format!("{}", ApiFormat::Anthropic), "anthropic");
@@ -892,6 +904,7 @@ mod tests {
 
     /// Test tool name normalization.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_normalize_tool_name() {
         // File reading variations
         assert_eq!(normalize_tool_name("read_file"), "read_file");

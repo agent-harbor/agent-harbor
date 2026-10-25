@@ -420,6 +420,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn populate_and_resolve_each_recipient_kind_from_live_sources() {
         let sources = FakeSources {
             // Two task peers: one reachable, one finished (unreachable).
@@ -518,6 +519,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn org_members_projects_people_roles_and_channel() {
         let toml = r#"
 schema = "ah.org-context.v1"
@@ -561,6 +563,7 @@ roles = ["sre"]
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn session_reachability_excludes_only_terminal_states() {
         for reachable in [
             SessionStatus::Queued,

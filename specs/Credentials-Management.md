@@ -1,4 +1,4 @@
-<!-- cspell:ignore claudeai gpgsign signingkey -->
+<!-- cspell:ignore promax claudeai gpgsign signingkey Theil winsorize winsorized lognormal backtest backtested newsvendor deadband deadbanded achievability Achievability backtests Winsorize Winsorized mathrm mathbf textstyle infty unigrams bigrams multiset statelessly quantiles unregisters -->
 
 # Credentials Management
 
@@ -32,6 +32,8 @@ projection**. The credential _lifecycle-automation_ initiative builds on it:
   [RLP-AREQ1](Remote-LLM-Proxy.md#rlp-areq1-every-agent-ah-launches-is-covered) requires credential
   management, account selection and rollover for every provider and agent `ah` launches; the
   [coverage audit](Remote-LLM-Proxy-Coverage.md) lists the gaps.
+- [Account-Selection-Test-Strategy.md](Account-Selection-Test-Strategy.md) - the proposed test strategy for
+  the account-selection algorithms (simulator, oracles, properties, scenario catalog, mutation gate).
 - **Canonical per-agent detail** (each agent's native credential files, auth modes, headless token)
   lives in `specs/3rd-Party-Agents/<Agent>.md` §Credentials; the docs above are
   cross-cutting _views_ over those per-agent homes.
@@ -164,9 +166,26 @@ XAI_API_KEY=xai-... ah credentials add grok metered-xai
   `opencode auth login`, then `ah credentials import opencode` stores one account per login
   OpenCode keeps in `auth.json` (or `OPENCODE_AUTH_CONTENT`): Zen and Go keys, the Copilot login
   and provider API keys as `opencode` accounts; the ChatGPT and SuperGrok logins, which rotate, as
-  held `codex` and `grok` logins, on the remote LLM proxy host only (decision Q39). See
+  held `codex` and `grok` logins, on the remote LLM proxy host only (decision Q39); custody
+  retires only those two entries of OpenCode's `auth.json`, keeping its other logins. See
   [CLI/credentials.md § add / import](CLI/credentials.md#ah-credentials-add--import) and
   [Remote-LLM-Proxy-Coverage.md](Remote-LLM-Proxy-Coverage.md) G5.
+- **Amp**: no login flow runs. `AMP_API_KEY=sgamp_… ah credentials add amp NAME` (or the key
+  typed on a terminal) stores an Amp API key: static and shareable, the recommended fleet
+  credential. `ah credentials import amp` reads Amp's `secrets.json` for its server
+  (`AMP_URL`, else `https://ampcode.com/`): an API key anywhere; the OAuth login (`amp login`,
+  WorkOS, rotating) only on the remote LLM proxy host, which takes it into custody and retires
+  that server's entries of `secrets.json`. Amp's linked subscriptions (ChatGPT, SuperGrok,
+  Claude, Cursor) live on Amp's servers and ride on the Amp account. See
+  [Remote-LLM-Proxy-Coverage.md](Remote-LLM-Proxy-Coverage.md) G6.
+- **Claude on the remote LLM proxy host** (decision Q40): `ah credentials import claude` (and
+  `add claude`) on the proxy's credential store takes Claude Code's claude.ai login
+  (`claudeAiOauth`, rotating) into custody and retires only that entry of Claude Code's
+  `.credentials.json` (`$CLAUDE_SECURESTORAGE_CONFIG_DIR`, `$CLAUDE_CONFIG_DIR`, `~/.claude`,
+  `~/.config/claude`), keeping its MCP logins, after the per-file confirmation. On a macOS proxy
+  host it is refused: Claude Code keeps the login in the login Keychain, which Agent Harbor never
+  modifies. API keys and setup tokens are imported as before, without custody. See
+  [Remote-LLM-Proxy-Coverage.md](Remote-LLM-Proxy-Coverage.md) G2.
 
 ### `ah credentials list`
 
@@ -548,6 +567,7 @@ directory that holds only the auth file the agent reads:
 | grok     | API key or login         | `GROK_HOME` naming a directory holding the account's `auth.json`; an API key also travels as `XAI_API_KEY`                               |
 | opencode | provider API keys        | `OPENCODE_AUTH_CONTENT`: the account as OpenCode's `auth.json` content, which OpenCode reads instead of its `auth.json`                  |
 | amp      | access token             | `AMP_API_KEY`                                                                                                                            |
+| agy      | Google login             | `HOME` (and `GEMINI_DIR`) naming a mirror of the caller's HOME whose `.gemini` holds the account's two token files and keyring markers   |
 
 Claude Code keeps the caller's HOME and configuration. Codex and Grok run with
 the projected config directory, so for that launch they do not see the
@@ -557,6 +577,29 @@ custom endpoint (`--llm-api`, `--llm-api-proxy-url`) keeps the adapter's own
 API-key home instead, and the account travels as the key or through the
 proxy. OpenCode and Amp keep the caller's HOME and configuration; only the
 credential is the account's.
+
+agy reads its login only under `$HOME/.gemini` (its CLI stack's
+`antigravity-cli/antigravity-oauth-token` and its login and language-server
+stack's `jetski-standalone-oauth-token`; neither follows `GEMINI_DIR`, and
+agy 1.3.5 has no other variable or flag for them, checked by running it) and
+from the OS keyring (service `gemini`, account `antigravity`), which it
+prefers to both files. So a host-home agy launch with a stored account runs
+with a `HOME` of its own, `home/` inside the account's projection directory,
+that mirrors the caller's: every entry of the caller's HOME is a symbolic
+link to it, except `.gemini`, which is a real directory linking every entry
+of the caller's `~/.gemini` (and of its `cache`, `antigravity-cli` and
+`antigravity-cli/cache`) except the two token files, which hold the account
+(0600), and agy's two keyring-unavailable markers, which are fresh, so agy
+neither reads nor writes the keyring. The launcher refreshes the markers
+every ten minutes while it waits for agy. agy and the commands it runs see
+the caller's files through the links. Nothing is written to the caller's agy
+login: its token files and its keyring entry. When the last launch using the
+directory ends, what agy created in the mirror's real directories (new
+entries of HOME, of `~/.gemini` and of `~/.gemini/antigravity-cli`, such as
+conversation state; not caches) is moved into the caller's HOME, where an
+agy without an account would have written it, and an entry the caller's
+HOME has gained meanwhile is kept as the caller's. A token agy rotated is
+re-imported like any other.
 
 What each agent reads, verified against the installed CLIs (2026-10-23):
 OpenCode 1.19.0's `Auth.all` returns `JSON.parse(OPENCODE_AUTH_CONTENT)` when
@@ -581,20 +624,14 @@ that names the agent and the reason:
   change, so a host-home launch of an account holding an `oauth` entry is
   refused; use `--home-isolation isolated`, where that file is the managed
   home's.
-- **AntiGravity (agy).** Its CLI stack reads
-  `<GEMINI_DIR>/antigravity-cli/antigravity-oauth-token`, but its login and
-  language-server stack reads `$HOME/.gemini/jetski-standalone-oauth-token`
-  whatever `GEMINI_DIR` says, and agy 1.4.x prefers the OS keyring (service
-  `gemini`, account `antigravity`) to a token file. Keeping it off the keyring
-  takes marker files under `$HOME/.gemini`. No environment or config-directory
-  carrier reaches both stacks without writing the real HOME, so an explicit
-  `--account` with `--home-isolation host` is refused for agy.
 - **Every other agent** without a carrier in the table (Gemini CLI among
   them) is refused the same way.
 
 Without `--account`, an agent or an account that cannot be projected keeps
-the host login: agy is never auto-selected, and an OpenCode OAuth account the
-launch chose itself is skipped (logged) for the host login. A sandboxed launch
+the host login: an OpenCode OAuth account the launch chose itself is skipped
+(logged) for the host login. (Before HL12 agy had no carrier and was never
+auto-selected; a one-shot agy launch on a host without its own agy login
+then failed with "no login found" although the registry held an account.) A sandboxed launch
 with `--account` is refused too, because the projection directory is released
 only by a launcher that waits for its agent.
 
@@ -689,19 +726,38 @@ precedence above therefore changes in remote mode:
    token family. The check reads the declared credential kind and also
    searches the stored payload for refresh tokens and cookies
    (`CredentialKind::rotates_on_use`). It refuses every OAuth login that
-   carries a refresh token, except the two kinds below. A Gemini CLI Google
-   login is still refused, although its refresh token does not rotate.
+   carries a refresh token, except the kinds below.
 
-   ✓ **agy's Google login.** An agy `consumer` login is served without
-   custody, because Google refresh tokens do not rotate and `ah credentials
+   ✓ **agy's and Gemini CLI's Google logins.** An agy `consumer` login and a
+   Gemini CLI "Sign in with Google" login (`oauth_creds.json`) are served
+   without custody, because Google refresh tokens do not rotate and `ah credentials
 push` syncs it by default
    ([Credential-Automation.md](Credential-Automation.md#credential-kinds-and-multi-executor-sync-strategy)):
    the proxy refreshes its access token itself, keeps it in memory and never
    rewrites the key file, whatever kind the account records
-   ([Remote-LLM-Proxy-Google-Logins.md § Google OAuth logins (agy)](Remote-LLM-Proxy-Google-Logins.md),
-   decision Q32).
+   ([Remote-LLM-Proxy-Google-Logins.md](Remote-LLM-Proxy-Google-Logins.md),
+   decisions Q32 and Q48). The agent's OAuth client is recorded with the
+   login by `ah credentials add` / `import` on the proxy's store, from the
+   agent installed there; Agent Harbor carries no client secret. The
+   device's agent runs with a placeholder login, whose refresh (and, for
+   Gemini CLI, token-info check) the proxy answers.
 
-   ✓ **Held logins.** A Codex ChatGPT or `grok login` OIDC login
+   ✓ **Cursor accounts.** A `cursor-cli` account is served without custody
+   whatever kind it records: a user API key (`CURSOR_API_KEY=… ah credentials
+   add cursor`, or `ah credentials login --provider cursor`) is exchanged for
+   an access token **on the proxy host**, kept in memory and exchanged again
+   when due; a Cursor login (`ah credentials import cursor`) has its stored
+   access token presented until it expires, and its refresh token is never
+   presented (`cursor-agent` never sends a refresh grant). The device's
+   `cursor-agent` runs with the placeholder key in an in-memory credential
+   store, and the proxy answers its exchange of the placeholder itself with a
+   placeholder token, so no Cursor credential reaches the device
+   ([Remote-LLM-Proxy-Cursor.md](Remote-LLM-Proxy-Cursor.md), decisions
+   Q45-Q47). The Cursor GUI is not routed: remote mode refuses a `cursor-gui`
+   launch.
+
+   ✓ **Held logins.** A Codex ChatGPT, `grok login` OIDC, Amp OAuth
+   (WorkOS) or Claude Code claude.ai (`claudeAiOauth`, decision Q40) login
    that the proxy host has taken into custody (`ah credentials add` or `import`
    on the proxy's credential store, or `pull` of a login another device
    handed over with `push`) carries
@@ -714,7 +770,10 @@ push` syncs it by default
    refusal above stays for every rotating login the host does not hold.
    Every other copy is **retired**: an Agent-Harbor-owned copy is renamed
    and its entry gets `status = "retired"` until `ah credentials remove`; a
-   native copy is moved aside only on the operator's confirmation. A held
+   native copy is moved aside only on the operator's confirmation (in a file
+   holding several logins, such as OpenCode's `auth.json` or Amp's
+   `secrets.json`, only the held login's entries are retired; the original
+   file is kept under the retired name). A held
    login is never projected into an AH-managed agent home and a local launch
    that selects it is refused (`credential_held_by_llm_proxy`). The design,
    decisions Q17-Q27 and the tests are in
@@ -722,9 +781,14 @@ push` syncs it by default
 
 5. **A credential is presented only to its own provider's hosts.** An
    Anthropic key is never sent to an OpenAI host, even for an agent that talks
-   to both. OpenCode's own key belongs to `opencode.ai` only. A request to
+   to both. OpenCode's own key belongs to `opencode.ai` only, and an Amp
+   account's key or OAuth access token to `ampcode.com` only. A request to
    an intercepted host that no storable account's credential belongs to is
-   refused with `remote_proxy_no_injection_rule`.
+   refused with `remote_proxy_no_injection_rule`. On its own hosts it is presented
+   only for the requests on the host's allowlist (inference and the normal
+   operation of a session); a credential-minting or account endpoint, and
+   any other request, is refused with `remote_proxy_path_refused` (decision
+   Q42).
 
 The mapping from a stored account to provider headers is the one a local
 launch uses (`ah_credentials::provider_headers`), so an account is presented
@@ -910,6 +974,13 @@ credential. This is the one agent family where the "carry the native credential 
 re-import fresher tokens" rule is replaced by strict isolation, because its token cannot be shared
 without harming the source.
 
+The remote LLM proxy is the one place where the interactive login is shared, and it is shared by
+having a **single holder** (decision Q40,
+[Remote-LLM-Proxy-Held-Logins.md § Decisions](Remote-LLM-Proxy-Held-Logins.md#decisions)): the
+proxy host takes the login into custody, retires Claude Code's own copy (the `claudeAiOauth` entry
+of `.credentials.json`), and refreshes it alone; each device's Claude Code runs on a placeholder
+whose refresh the proxy answers. The isolation rule above still holds for local launches.
+
 ### Git Identity In An AH-Managed Home
 
 The managed home is scoped at _credentials_ — it exists so third-party agents refresh their own
@@ -1047,7 +1118,11 @@ policy must balance four competing objectives:
    provider exposes. Agent Harbor must implement provider-specific telemetry adapters
    gradually. The selection policy must therefore work usefully with _zero_ telemetry (just
    round-robin + a sane concurrency cap), get better as each adapter lands, and never fail
-   closed because one signal is missing.
+   closed because one signal is missing. A daemon database that is unavailable is not a
+   missing signal: a launch that would choose among several accounts then fails with an
+   error naming the database and its repair command
+   ([Local-State-Classes.md § Unavailable stores](Local-State-Classes.md#unavailable-stores),
+   DBISO-AREQ7, proposed).
 
 These goals interact and sometimes conflict. A naive "highest remaining quota" would over-use
 fresh-window accounts at the expense of accounts about to expire. A naive "round-robin" wastes
@@ -1187,9 +1262,2140 @@ default; alternative planners (demand-aware, reserve-holding) plug into the same
 surfaced in the WebUI Credentials page as available-resets + expiries + the planner's
 recommendation.
 
+<a id="model-access-and-reserve-planning"></a>
+
+### Model Access and Reserve Planning (🚧 proposed, awaiting operator approval)
+
+_Status:_ 🚧 Design only. Nothing here is implemented, and nothing in it changes the shipped
+`SelectionStrategy::Auto` until the operator approves it. It extends the capacity planner of
+[Weekly-Limit Resets and Capacity Planning](#weekly-limit-resets-and-capacity-planning-provider-gated),
+which names "demand-aware, reserve-holding" planners as plug-ins, and reads the account limits
+store ([Account-Limits-Dashboard.md](Account-Limits-Dashboard.md)). Every account, model and
+number in this section is an invented fixture (`orion-max` is not a real model).
+
+_How this section is organized._ Two kinds of statement live here and they are kept apart
+([Spec-Driven-Development.md](../ah-lib/guides/Spec-Driven-Development.md#authoritative-requirements-vs-design)):
+
+1. **Authoritative requirements** (`MAS-AREQ1`..`MAS-AREQ5`, and `MAS-AREQ6`, added later and
+   approved separately), the outcomes the operator gets, each with a measure, and the
+   **constraints** and **priority order** that bind every design. No mechanism appears in them.
+   They are `[status:proposed]`: only the developer confirms or changes them.
+2. **Proposed design**: the **design invariants** (structural rules that must hold in any
+   implementation and that tests check directly), and the **mechanisms** (models, formulas,
+   numbers), which are **hypotheses**. Each mechanism has a record in the
+   [Design element register](#mas-register) that names the requirement it serves, why it should
+   work, the tests and experiments that validate it, the acceptance threshold and the fallback if
+   it fails. A better mechanism that serves the same requirements at least as well replaces it.
+
+The test strategy is its own document, [Account-Selection-Test-Strategy.md](Account-Selection-Test-Strategy.md).
+
+#### Problem
+
+Some models are reachable only through some accounts: a plan tier, a provider, or a per-model
+quota decides it. When the last account that reaches a scarce model is depleted, the model is cut
+off until a limit window resets, even though other accounts of the same agent are idle. The
+depletion goal ("leave no quota on the table") pushes the selector toward exactly that outcome:
+the account closest to its reset is the one it drains hardest. Two further costs sit beside it.
+Driving too many sessions through one account hits its 5-hour limit, and a provider that meters
+that window invalidates the prompt caches of **every** session then running on the account, so the
+cost of one over-admission is paid by sessions that did nothing wrong. And an operator who holds
+many accounts wants them drained quickly, because providers occasionally reset every account at
+once and quota drained before such a reset is worth more than quota still on the table after it.
+The selector therefore needs inputs it lacks today: which accounts reach which model, how much of
+each model the fleet will want before the window that restores access, and how fast a session
+about to start will spend the account's 5-hour window.
+
+<a id="mas-areqs"></a>
+<a id="mas-areq1"></a>
+
+#### Authoritative Requirements (`MAS-AREQ1`..`MAS-AREQ5`) `[status:proposed]`
+
+`MAS` is "Multi-Account Selection"; a grep of `specs/`, `milestones/` and `docs/` found no
+existing `MAS-` identifier before `MAS-AREQ1`, and none of `MAS-AREQ2`..`MAS-AREQ5`,
+`MAS-CON1`..`MAS-CON5` or `MAS-INV1`..`MAS-INV15` (the last two series are defined below). IDs are
+never reused. Each requirement is an outcome with a measure; none names a model, a formula or a
+parameter, so any design that meets the measures satisfies it. The measures are checked by the
+simulations and backtests of the [test strategy](Account-Selection-Test-Strategy.md) and, once
+traces exist, on recorded metadata.
+
+- **`MAS-AREQ1` — Model access is kept through the model's limit window**:
+  - _Outcome_: The fleet keeps access to each model it needs throughout that model's limit window,
+    against the demand the fleet can expect for it. For demand that cannot move to another model, at
+    least one account can serve the model at every instant until the window that restores access.
+    When the fleet cannot achieve this, the operator is told so, with the shortfall, instead of
+    being led to believe it.
+  - _Measure_: for each scarce model and limit window, the probability that no instant lacks a
+    serving account while such demand exists is at least $q$ (default 0.9; the operator may set
+    it), measured over simulated and backtested windows to within 0.02; every window in which the
+    fleet cannot reach $q$ is reported as infeasible with the unfunded amount.
+  - _Rationale_: A model reachable through a single account is lost for the rest of a window by one
+    over-eager draw-down, whereas protecting exactly the forecast need costs little.
+  - _Observation_: `ah credentials status` and the WebUI report, per scarce model, whether access
+    is protected or infeasible; the model-outage count is a metric.
+
+<a id="mas-areq2"></a>
+
+- **`MAS-AREQ2` — Launching sessions does not make an account hit its 5-hour limit**:
+  - _Outcome_: Starting sessions on an account does not exhaust that account's 5-hour usage window.
+    Hitting it is costly because it invalidates the provider's prompt caches for every concurrent
+    session on the account, so the harm falls on sessions that did nothing wrong. The operator sets
+    how much headroom to keep in the window (default 15%). The outcome holds whether the operator
+    or an automated run launches the session, and holds more weakly, but measurably, when Agent
+    Harbor's expectation of how fast sessions spend is wrong.
+  - _Measure_: the share of (account, 5-hour window) pairs, among those with at least one launch
+    that Agent Harbor placed by its own choice, in which the account reached its 5-hour limit
+    because of that load, is at most $\beta$ (default 2%) when its expectations are right. When the
+    real spending rate is 3 times or 10 times the expectation, the share on the reference steady
+    workload is at most $5\beta$ and $10\beta$ (the other workloads have their ceilings in the test
+    strategy), is never worse than placing sessions by a concurrency cap alone, and does not
+    decrease as the error grows. Launches the operator forced (a named
+    account, or an explicit override after a warning) and spending outside Agent Harbor are
+    counted and reported apart.
+  - _Rationale_: One over-admission costs every concurrent session's cache, so it is worth more
+    than any scoring preference.
+  - _Observation_: a metric of 5-hour limit events per account window, split by cause (placed by
+    Agent Harbor, forced, outside), and an audit event per forced launch.
+
+<a id="mas-areq3"></a>
+
+- **`MAS-AREQ3` — Subscription capacity is not wasted**:
+  - _Outcome_: Accounts are drawn down as fast as `MAS-AREQ1` and `MAS-AREQ2` allow, so quota
+    unused when a window ends or the provider resets is minimized. The operator can state how
+    fast to deplete (today a typical operator depletes accounts in 2 to 4 days of a 7-day window),
+    and the fleet tells the operator, per account, when that target is unattainable and when it
+    will be attained instead.
+  - _Measure_: with enough work available, the share of an account's window quota unspent at the
+    window's end exceeds the best achievable (the offline optimum that keeps the same 5-hour
+    headroom and the model access of `MAS-AREQ1`) by at most 3 percentage points; an account past its target depletion time is
+    drawn down within 1.5 times the best achievable time; and an unattainable target is reported
+    with the earliest attainable time, never silently chased.
+  - _Rationale_: Money paid for quota that expires is lost, and a fast drain maximizes the value of
+    a provider-wide reset.
+  - _Observation_: the wasted-quota fraction per window and time-to-deplete per account, with the
+    reported attainable depletion time.
+
+<a id="mas-areq4"></a>
+
+- **`MAS-AREQ4` — No launch is stranded by selection**:
+  - _Outcome_: Every launch request gets an account, or a bounded wait whose cause is explained,
+    and the operator can always start an interactive session. A named account, a session's
+    account affinity and the repository LLM policy (RAR-AREQ1..RAR-AREQ8) are never overridden by
+    any of the above, and an automated launch is never silently dropped.
+  - _Measure_: zero launches without an answer; waiting time never exceeds the operator-set bound
+    (default 30 minutes for the first answer and one provider 5-hour window beyond it in total);
+    zero interactive refusals; zero policy, named-account or affinity violations, over every
+    simulated and replayed trace.
+  - _Rationale_: A selection layer that can leave the operator unable to work is worse than none.
+  - _Observation_: each decision carries its reason; a wait carries its cause and expected end.
+
+<a id="mas-areq5"></a>
+
+- **`MAS-AREQ5` — The operator learns when the fleet is mis-balanced** (staged):
+  - _Outcome_: The operator is told when there are too many or too few accounts for efficient
+    development given the CPU and RAM capacity and the backlog of work, and which lever (more
+    work, more or less CPU/RAM, more or fewer accounts) would help, with what it would cost to
+    pull. Stage 1 delivers the diagnosis, stage 2 the recommendation.
+  - _Measure_: on synthetic fleets with a known cause, the diagnosis names the cause within one
+    evaluation day with precision and recall of at least 0.9; it makes no recommendation when its
+    data are insufficient.
+  - _Rationale_: Accounts and hosts are the two things the operator pays for; the fleet should say
+    which one is short.
+  - _Observation_: the capacity-balance report in `ah credentials status` and the WebUI.
+
+<a id="mas-areq6"></a>
+
+#### Added requirement: entitlement gating (`MAS-AREQ6`) `[status:proposed]`
+
+`MAS-AREQ6` was added by the operator after `MAS-AREQ1`..`MAS-AREQ5` and changes none of them: it
+is reported and approved separately, and each of the five keeps its text, measure and status. A
+grep of `specs/`, `milestones/` and `docs/` found no earlier `MAS-AREQ6`, `MAS-INV16`..`MAS-INV21`
+or `E21`..`E24` of this family. The requirement is an outcome with a measure; the mechanism that
+meets it is [Entitlement gating](#mas-entitlement), which is design and replaceable.
+
+- **`MAS-AREQ6` — An account that is not entitled is never selected, and the operator can see
+  why**:
+  - _Outcome_: An account whose **current** plan or entitlement does not grant access to the agent,
+    or to the model the session needs, is never selected for that need, at the local launcher and
+    at the proxy host that selects for a device (gap G1 of
+    [Remote-LLM-Proxy-Account-Selection.md](Remote-LLM-Proxy-Account-Selection.md)), for every
+    provider. A downgrade or an upgrade is detected and selection adapts with no manual directive:
+    nobody has to write "never select this account" for a reason the account's own plan already
+    states. When the entitlement cannot be read, is stale, or names a plan the fleet does not
+    know, selection errs toward not selecting the account for a need that requires a known
+    entitlement, and it never strands an interactive launch: the operator is told why, offered
+    the choice, and nothing is picked silently. The operator can see, in `ah credentials status`
+    and in the WebUI, which accounts are excluded and why (the plan label, the need it fails, the
+    age of the reading). Entitlement is the prerequisite of model access: an account without it
+    does not reach the model, so it is not supply in the model-access map or the reserve plan of
+    `MAS-AREQ1` for that need, and an upgrade or downgrade changes that supply with no manual step.
+  - _Measure_: over simulated and replayed traces, (1) the number of Agent Harbor-placed
+    selections of an account whose entitlement, as the signal reports it, did not grant the need
+    for longer than the detection bound $D$ (default 6 hours, the operator may set it) is zero;
+    selections inside $D$ after a plan change are counted and reported apart as
+    `entitlement_lag`; (2) an upgrade or downgrade that a signal reflects changes the account's
+    eligibility within $D$ of the signal reflecting it, and at once on a token refresh or on a
+    provider answer that denies the agent or model for the plan; (3) every exclusion carries one
+    reason of the [vocabulary](#mas-entitlement-reasons) in `ah credentials status` and the WebUI,
+    and the local and proxy sites give the same reason kind on the same fixture (`MAS-CON1`); (4)
+    zero automated launches on an account whose entitlement is unknown for a need that requires
+    a known one, and zero interactive launches that are silent about it; (5) zero interactive
+    launches without an answer (`MAS-AREQ4`); (6) no raw token, claim object or cookie in any
+    log, row, audit event or answer: only the plan label.
+  - _Rationale_: A selector that sends work to an account the plan cannot serve wastes the launch,
+    the wait and the operator's attention, and a fleet that depends on hand-written exceptions for
+    each downgrade drifts from the truth the moment a plan changes. The motivating case, an
+    invented fixture: four ChatGPT logins for Codex are onboarded to a proxy host's custody store,
+    `codex-lab-3` holds the plan label `free`, and as an interim step a fleet controller was told
+    by hand never to select it. The plan label was in the login all along, so selection should
+    work this out itself, and the hand-written directive stops being needed (and is retired
+    here; an operator preference such as `disabled` or `exclude-models` stays available for
+    reasons that are not a plan).
+  - _Observation_: `ah credentials status` and the WebUI list, per account, the entitlement state,
+    the plan label, the age of the reading and, for an exclusion, its reason; per need, the
+    candidates excluded; metrics for exclusions by reason, `entitlement_lag` events, stale and
+    unknown states and plan changes detected; an audit event per exclusion-set change, per
+    escalation offered and per operator override.
+
+<a id="mas-constraints"></a>
+
+**Constraints on every design** (stated by the operator; they bind with the authority of the
+requirements and are not mechanisms):
+
+- **`MAS-CON1` — Same outcomes at both selection sites.** A launch placed by the local launcher
+  and one placed by the remote proxy host (gap G1 of
+  [Remote-LLM-Proxy-Account-Selection.md](Remote-LLM-Proxy-Account-Selection.md)) get the same
+  answer from the same inputs, up to the transport differences that the test strategy lists, and
+  every requirement above holds at both.
+- **`MAS-CON2` — Metadata only, tenant-scoped, no credentials.** Selection and planning use
+  counts, model ids, account ids and times; they never read a credential, a response, or
+  repository content, and one tenant's inputs never change another tenant's decisions or reveal
+  its usage. The one text-derived input is the description of a task or campaign that the operator
+  typed, and only when the operator enables it: it is reduced on the machine that holds it to keyed
+  hashed counts from which the words cannot be read back, leaves that machine only as those counts
+  (to the same organization's planner owner) and as predicted numbers, and is retained for a
+  bounded time ([Burn estimator](#mas-burn), privacy rules).
+- **`MAS-CON3` — Priority order when outcomes conflict.** Launch liveness and policy
+  (`MAS-AREQ4`) first, then 5-hour safety (`MAS-AREQ2`), then model access (`MAS-AREQ1`), then
+  depletion speed (`MAS-AREQ3`). A preference for depletion, including a boost for an overdue
+  account, never wins against the 5-hour constraint.
+- **`MAS-CON4` — Review-bench inputs are optional.** The planner works without any review-bench
+  forecast ([Extension point](#mas-extension)) and accepts it when present.
+- **`MAS-CON5` — Running sessions are not moved.** An account's prompt cache lives with the
+  account, so no mechanism above moves or evicts a running session; they bind new sessions only
+  (RAR-AREQ6).
+
+<a id="mas-invariants"></a>
+
+#### Design invariants (structural, must hold in any implementation)
+
+These are design, not requirements: they are the structural properties that the requirements and
+constraints force, stated so that they can be tested directly on any implementation
+(`SEL-P-*` and `SEL-T-*` ids are defined in the
+[test strategy](Account-Selection-Test-Strategy.md#sel-properties)).
+
+| ID          | Invariant                                                                                                                                                                                                                                                                                                                                                                    | Serves             |
+| ----------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------ |
+| `MAS-INV1`  | **Lexicographic composition.** A launch is decided in this order: (1) hard exclusions, named account, affinity, repository policy and tenant scope; (2) 5-hour admission; (3) reserve tier; (4) score. A later stage only reorders what the earlier stages left; it never adds a candidate.                                                                                  | CON3, AREQ2, AREQ4 |
+| `MAS-INV2`  | **The 5-hour constraint dominates every boost.** No score term, boost, hold release or concentrate-to-unlock can admit a candidate the admission stage rejected. The only exception is the explicit, reasoned fail-open of `MAS-INV6`.                                                                                                                                       | CON3, AREQ2, AREQ3 |
+| `MAS-INV3`  | **New bindings only.** Admission, holds and boosts decide the account of a session being bound or re-bound; a bound session is never moved, evicted or re-scored by them.                                                                                                                                                                                                    | CON5               |
+| `MAS-INV4`  | **Fail open on missing information.** Missing, stale, unparsable, unauthorized or contradictory input makes a mechanism contribute its documented neutral value; it never refuses a launch by itself. With no usable 5-hour telemetry the per-account concurrency cap is the admission rule.                                                                                 | AREQ4, AREQ2       |
+| `MAS-INV5`  | **Policy and operator choices are never overridden.** A named account, a session-affinity binding and the repository policy are outside every mechanism. A binding made without admission still counts as load for later launches.                                                                                                                                           | AREQ4, CON5        |
+| `MAS-INV6`  | **Liveness shape.** An interactive launch is never refused: when no account passes admission it gets the least harmful choice with a warning. A scheduled or automated launch is queued or moved, with a cause and an expected end, within a bound; after the bound it is launched with a flag.                                                                              | AREQ4              |
+| `MAS-INV7`  | **One library, two sites, deterministic.** Admission, planning and ranking are pure functions of explicit inputs (including the gate-closed rows and the previous holder set) and an injected clock; the local launcher and the proxy host call the same entry points; the same inputs give a byte-identical decision and reason.                                            | CON1               |
+| `MAS-INV8`  | **Every decision is explained and uses metadata only.** The decision names its reason, the plan epoch and the admission outcome; no input is content.                                                                                                                                                                                                                        | CON2               |
+| `MAS-INV9`  | **Quota is counted once.** Reserved quota is subtracted from the discretionary view exactly once, and a reserve never exceeds the account's capacity or the configured share.                                                                                                                                                                                                | AREQ1              |
+| `MAS-INV10` | **Bounded influence.** Every boost has a finite bound; one observation source, one session, or one tenant has a bounded influence on any decision; a fabricated observation cannot add an account to the permitted set.                                                                                                                                                      | CON2, AREQ4        |
+| `MAS-INV11` | **Idempotent plan.** The same inputs produce the same plan; a change below the applied-change threshold is not applied.                                                                                                                                                                                                                                                      | AREQ1              |
+| `MAS-INV12` | **Unreachable targets are reported, not chased.** A depletion target that the 5-hour constraint makes unreachable is reported with its attainable time and the mechanism follows the attainable schedule instead.                                                                                                                                                            | AREQ3              |
+| `MAS-INV13` | **Idempotent opening.** A launch or capture-session opening is idempotent on its AH session id: a repeat returns the existing binding and counts once as load; a denied or deferred attempt changes nothing except the gate row and the audit log. Locally, the admission test and the registration of the admitted session in the live set are one atomic step per account. | AREQ2, AREQ4       |
+| `MAS-INV14` | **Plan lineage is monotone.** A plan carries `(owner, term, epoch)`; a site applies a plan only if its `(term, epoch)` is greater than the one it applied from the same owner or its term is greater, never combines the holds of two owners, and ignores a plan from a superseded term.                                                                                     | AREQ1, CON1        |
+| `MAS-INV15` | **Bounded state, bounded influence of removal.** The selector's state is O(accounts + live sessions + models + queued requests) with a configured queue depth; a removed, disabled or expired account leaves no hold, gate row, plan row or queue reservation after the next event.                                                                                          | AREQ4              |
+
+`MAS-INV4` (fail open on missing information) is refined, for entitlement only, by `MAS-INV17`
+([Entitlement gating](#mas-entitlement)): an unknown entitlement for a need that requires a known
+one is not a neutral input, and the escalation keeps `MAS-INV6` intact for interactive launches.
+
+<a id="mas-design"></a>
+
+#### Proposed design (hypotheses to be validated)
+
+Everything from here to [Verification strategy](#mas-verification) is proposed design. Its numbers
+(0.9, 1.5, 5%, 2 days, the weights) are starting points for the experiments of
+[Experiments](#mas-experiments), not commitments. Each subsection says which requirement it
+serves; the [Design element register](#mas-register) lists the hypothesis, validation, threshold
+and fallback of every mechanism.
+
+<a id="mas-access-map"></a>
+
+#### Model-access map
+
+Serves: MAS-AREQ1.
+
+The **access map** answers "which `(account, model)` pairs can be served, under which window, at
+what plan". One row per `(org_id, account_id, model_id)` in a new `account_model_access` table of
+the daemon database (written in the pattern of the AL tables: `org_id`, Unix-millisecond times,
+`CHECK`ed enumerations):
+
+- `access`: `granted`, `denied` or `unknown`;
+- `window_scope`: the `account_limit_windows.scope` that binds the model, or `''` when the model
+  shares the account-wide window (a shared window couples the model to every other model the
+  account serves);
+- `source`: `operator`, `observed_denial`, `limit_scope`, `observed_use`, `plan_entitlement`;
+- `plan_tier`, `observed_at_ms`, `expires_at_ms` (denials expire after 7 days so that a
+  re-subscribed account is rediscovered without a probe).
+
+Sources, strongest first (the first that applies decides `access`):
+
+1. **Operator**: `models` / `exclude-models` on the account in `accounts.toml`.
+2. **Observed denial**: a model-not-available response through the account (provider error class,
+   never a rate limit), recorded by the proxy and the launchers. Metadata only. A later `2xx` for
+   the model through the account, or a plan-tier change, clears it before its expiry.
+3. **Limit scope**: a per-model window in `account_limit_windows`: Claude `weekly/opus`,
+   `weekly/sonnet`, a Gemini `<modelId>/<tokenType>` bucket, a Codex `additional_rate_limits[]`
+   limit. Its presence grants the model and names `window_scope`.
+4. **Observed use**: a request for the model served `2xx` through the account within 30 days.
+5. **Plan entitlement**: `plan_tier` (from `account_credential_facts` / the AL12 collectors: Codex
+   `plan_type`, Gemini `paidTier.id`, the Claude tier) looked up in a versioned plan-to-model
+   catalog shipped with Agent Harbor. A catalog entry is a hint (`unknown` when the plan is not
+   listed), never a denial.
+   _(Refined by [Entitlement gating](#mas-entitlement): for a fresh label the catalog `denied` is a
+   denial for the `MAS-AREQ6` gate and for supply, while an unlisted plan stays `unknown`.)_
+
+The map is maintained by the daemon next to the limit collectors: it is updated when an
+observation, a plan tier or a served request changes it, and discovery never spends model quota
+([AL-AREQ11](Account-Limits-Dashboard.md#al-areq11-collecting-limits-spends-no-model-quota)).
+
+**Model identity.** `model_id` is a canonical, provider-qualified id (for example
+`anthropic/orion-max`); aliases (`opus`, dated snapshots, a Gemini `modelId`) resolve to it through
+one versioned alias table kept with the plan-entitlement catalog. An unresolvable name is kept
+verbatim as its own id and never merged with another, so a wrong alias costs forecast quality, not
+access. A model that two agents can launch is one `model_id`, and its pool then spans the accounts
+of both agents.
+
+**Eligible pool.** $\text{Pool}(M)$ is the set of accounts with `access = granted` that pass the
+hard exclusions of `Auto` and the repository policy of the session being planned
+(RAR-AREQ1/2: the plan is computed per policy class, see [Placement](#mas-placement)).
+
+**Scarce model.** $M$ is _scarce_ when $|\text{Pool}(M)| \le k$ (`scarce-pool-max`, default 2) or
+when the planner's floor $F_M(\text{now}) > 0$. The first test is a cheap pre-filter that decides
+which models get a forecast; the second is the definition that matters. A model whose floor is
+zero imposes nothing.
+
+**Partial information never fails closed for access.** `unknown` is never an exclusion and never counted as
+supply: it keeps today's behavior for the account, and the reserve is computed on `granted`
+accounts only (conservative for the model, neutral for the others). A model with no `granted`
+account, no calibrated capacity ([Capacity units](#mas-forecast)) or no usable forecast has no
+plan, and selection is exactly the current `Auto`, with the `model_access_unknown` audit note.
+
+<a id="mas-entitlement"></a>
+
+#### Entitlement gating (design for `MAS-AREQ6`)
+
+Serves: MAS-AREQ6, MAS-AREQ1, MAS-AREQ4, MAS-CON1, MAS-CON2, MAS-CON5.
+
+Everything here is proposed design for [`MAS-AREQ6`](#mas-areq6): the contract, the catalog, the
+fail-closed rule, the numbers and the names are hypotheses to be validated by the tests of the
+[test strategy](Account-Selection-Test-Strategy.md#sel-entitlement) and the experiments `X11` and
+`X12`, with records `E21`..`E24` in the [register](#mas-register). The account-limits campaign
+implements the capture, storage, refresh and display
+(its non-goal AL-AREQ8 stands: that campaign supplies the data and shows the reason, and this
+spec owns what selection does with them). Plan labels such as `free`, `plus`, `pro` and `promax` are the labels the operator named for
+ChatGPT; every account name, model name and catalog value below is an invented fixture, and the
+values marked unverified must be confirmed against the providers before they ship.
+
+**Entitlement is the prerequisite of model access.** The [access map](#mas-access-map) answers
+"which `(account, model)` pairs can be served"; entitlement answers the question before it,
+"does this account's plan include this agent, and this model, at all". An account that is not
+entitled to a need does not reach the model, so for that need it is neither a candidate nor
+supply. The two compose: entitlement is a hard eligibility stage in front of every access, 5-hour
+and reserve stage (rule 0 of [Integration into selection](#mas-integration)).
+
+**The entitlement fact**
+
+One logical record per `(org_id, account_id, device_id)`, stored by account-limits next to the
+existing `plan_tier` of `account_credential_facts` (whether as columns or a sibling table is
+[question 37](#data-contract-questions-for-account-limits)):
+
+| Field            | Meaning                                                                                                                                                                                          |
+| ---------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `plan_label`     | The provider's plan name as one short token (`^[a-z][a-z0-9_-]{0,31}$`; anything else is stored as nothing and read as `unreadable`). The only field of a claim, credential or body that is kept |
+| `source`         | `id_token_claim`, `oauth_credential`, `usage_body`, `tier_endpoint`, `model_listing`, `observed_denial`, `operator`                                                                              |
+| `as_of_ms`       | When the signal says the label was true: the id token's `iat`, the poll time of a body, the write time of a credential; never the time we read it                                                |
+| `read_at_ms`     | When Agent Harbor read it. Freshness is computed from `as_of_ms`, because re-reading an old file does not make its label newer                                                                   |
+| `previous_label` | The label before the last change, with `plan_changed_at_ms`, for the status line "plus to free, 3 h ago"                                                                                         |
+
+Privacy ([`MAS-CON2`](#mas-constraints), AL-AREQ6): the claim object of a ChatGPT id token also
+carries account and organization identifiers, and a Claude credential holds the tokens themselves;
+the reader keeps the label and the two times and discards the rest in the same function. A JWT is
+decoded without signature verification, as AL6 does, only to read these fields; the label is
+therefore a hint about the local store, and the provider's own answer to a request (an
+entitlement-class denial) outranks it. No log line, audit event, metric label, answer or status
+output contains a token, a cookie, a claim body or an identifier read from a claim.
+
+**Signal contract per provider**
+
+| Provider (agent)     | Signal                                                                                                                                                                                        | Read from                                                                                                     | As-of                             | Refreshed                                                                                             | Status                                                                                                  |
+| -------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------- | --------------------------------- | ----------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------- |
+| ChatGPT (Codex)      | id token claim `https://api.openai.com/auth`, field `chatgpt_plan_type` (`free`, `plus`, `pro`, `promax`, `team`, ...)                                                                        | The stored Codex login (`auth.json` `tokens.id_token`) or the proxy host's custody copy; AL6 already reads it | `iat` of the id token             | With every token refresh (the refresh answer carries a new id token); also on `ah credentials verify` | Claim named by the operator and read by AL6; label set and change latency unverified (questions 33, 39) |
+| ChatGPT (Codex)      | `plan_type` of the usage poll (`openai_chatgpt.wham_usage`, AL12b) and the `x-codex-*` limit headers already recorded                                                                         | The collector's facts row                                                                                     | The poll or response time         | Every poll (about 10 min while a session runs, otherwise the AL12b cadence)                           | Corroboration and a fresher label; the headers can only contradict, never grant                         |
+| Claude (Claude Code) | `subscriptionType` in the OAuth credential (`claudeAiOauth`)                                                                                                                                  | The stored credential (file, keychain or custody copy)                                                        | Write time of the credential      | At login, and on refresh only if Claude Code rewrites it (unverified, question 34)                    | Read today by AL6; the usage body names no plan                                                         |
+| Claude (setup token) | none: a setup token carries no `subscriptionType`                                                                                                                                             | The credential kind                                                                                           | Mint time                         | Never                                                                                                 | The catalog row for the kind states the grant; unverified (question 44)                                 |
+| xAI (Grok)           | Proposed: (a) a subscription label in the Grok login file or the account endpoint, if one exists; (b) for an API key, the model listing of the key (`models` endpoint), which spends no quota | `$GROK_HOME/auth.json`; the listing request                                                                   | File write time; the listing time | Every poll of the listing                                                                             | **Unverified proposal**: whether either exists is question 35                                           |
+| Google (Gemini CLI)  | Proposed: Code Assist tier from `loadCodeAssist`, `paidTier.id` when present, else `currentTier.id`; for an AI Studio key, the model list                                                     | The collector's facts row (AL12b stores the tier as `plan_tier`)                                              | The call time                     | Every poll                                                                                            | Tier read exists in AL12b; its use as an entitlement and the label set are **unverified** (question 36) |
+| Google (agy), others | none known                                                                                                                                                                                    | not applicable                                                                                                | not applicable                    | not applicable                                                                                        | `not_gated` until a signal is defined (question 44)                                                     |
+
+Providers with no plan signal, and credential kinds for which a plan is not the gate (an API key
+is billed per use), carry `requires_known = false` in the catalog: their state is `not_gated`, which
+selection treats exactly as today, and `ah credentials status` says so instead of implying a
+check. Gating is therefore exact where a signal exists and honestly absent where it does not, for
+every provider in the registry.
+
+**The plan catalog (data, not code)**
+
+A versioned table shipped inside Agent Harbor, with an optional operator overlay file
+(`catalog-overlay`). It maps `(provider, credential_kind, plan_label)` to the agents and models the
+plan grants. Updating it is a data release; selection code does not change when a plan is added.
+An invalid overlay is ignored with an alert and the embedded table decides (a broken overlay never
+strands anything). Values below are an unverified fixture:
+
+```toml
+# entitlements.toml (fixture; every value is unverified until confirmed per provider)
+[catalog]
+version = 1
+
+[[plan]]
+provider = "openai-chatgpt"
+kind = "rotating-token"
+label = "free"
+agents = { codex = "denied" }          # the agent itself is not granted
+verified = false
+
+[[plan]]
+provider = "openai-chatgpt"
+kind = "rotating-token"
+label = "plus"
+agents = { codex = "granted" }
+models = ["orion-mini"]                # granted
+models_denied = ["orion-max"]          # not granted; unlisted models are "unknown"
+verified = false
+
+[[plan]]
+provider = "openai-chatgpt"
+kind = "rotating-token"
+label = "pro"
+agents = { codex = "granted" }
+models = ["orion-mini", "orion-max"]
+verified = false
+
+[[plan]]
+provider = "anthropic"
+kind = "rotating-token"
+label = "pro"
+agents = { claude = "granted" }
+verified = false
+
+[[plan]]
+provider = "anthropic"
+kind = "long-lived-issued-token"
+label = "setup-token"                  # pseudo label: the kind states the grant
+agents = { claude = "granted" }        # only a subscription can mint one (unverified)
+verified = false
+
+[[plan]]
+provider = "openai-chatgpt"
+kind = "static-key"
+label = "*"
+requires_known = false                 # an API key is not gated by a plan
+```
+
+Lookup `Grant(label, need)` returns `granted`, `denied` or `unknown`, in this order: an exact
+`(provider, kind, label)` row, then the `*` row of the kind, else `unknown` (a label the catalog
+does not list is `unknown`, never `granted`). Within a row: `agents[agent]` decides the agent
+(`denied` makes every model `denied`); for a model need, `models_denied` then `models` (glob on the
+canonical `model_id` of the [alias table](#mas-access-map)) decide, and a model in neither list is
+`unknown`.
+
+**Need and state**
+
+A **need** is `(agent, model?)`: the agent always, and the model when one is `requested`
+(`--model`, a repository or agent default, the session's current model). A model that is not named
+is the agent's configured default, and when the session is `substitutable` an entitlement failure
+at model level degrades the need to the agent alone and ranks the account by the model-need term
+instead of excluding it. Whether a need **requires a known entitlement** is a property of the catalog
+row (`requires_known`, default true where a row exists).
+
+The **state** of an account for a need is a pure function of the fact, the catalog, the need, the
+clock and two bounds, `max-age` $A$ (default 24 hours) and `grace` $G$ (default 48 hours), with
+$\text{age} = \max(0, t - \text{as\_of})$ (an `as_of` more than one hour ahead of the clock is
+dropped, as a future-dated reading is):
+
+| Condition (first that applies)                                                   | State                                                                              |
+| -------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------- |
+| `requires_known = false`, or no row and no signal exists for the provider        | `not_gated`                                                                        |
+| An entitlement-class denial through the account for the need, newer than `as_of` | `not_entitled` (source `observed_denial`) until a reading with a later `as_of`     |
+| A request for the need served `2xx` through the account, newer than `as_of`      | `entitled` (observed; contradicts a `denied` label, audit `catalog_contradiction`) |
+| No fact, or `plan_label` unreadable                                              | `unknown` (`no_signal` or `unreadable`)                                            |
+| Label not in the catalog, or `Grant` is `unknown` for the need                   | `unknown` (`plan_unlisted` or `model_unlisted`)                                    |
+| age at most $A$, `Grant` is `granted` or `denied`                                | `entitled` or `not_entitled`                                                       |
+| age in $(A, A+G]$                                                                | `entitled_last_known` or `not_entitled_last_known`                                 |
+| age above $A+G$                                                                  | `unknown` (`stale`)                                                                |
+
+Two sources that disagree on the label are resolved by the newer `as_of`; within 5 minutes of
+each other the more restrictive grant wins and the state carries `contradiction`. Facts from
+several devices of one account (lineages are per executor) are merged by the same rule, because
+the plan is a property of the account, not of the device.
+
+**Fail-closed rule and the escalation that prevents a stranded launch**
+
+The rule is **fail closed for a need that requires a known entitlement, with an explicit way
+through for the operator** (this refines `MAS-INV4` for entitlement only; every other input still
+fails open). By state and launch class:
+
+| State                                     | Automated or scheduled launch                                                                                                                                                             | Interactive launch                                                                         | Named account (`--account`)                                       |
+| ----------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------ | ----------------------------------------------------------------- |
+| `entitled`                                | Candidate                                                                                                                                                                                 | Candidate                                                                                  | Proceeds                                                          |
+| `entitled_last_known`                     | Candidate, ranked after every fresh `entitled` candidate; a re-read is requested                                                                                                          | The same                                                                                   | Proceeds                                                          |
+| `not_gated`                               | Candidate (as today)                                                                                                                                                                      | Candidate (as today)                                                                       | Proceeds                                                          |
+| `unknown` (any cause)                     | Excluded. The launch is `Deferred` with the cause and an expected end (the next re-read), and is reported if it outlives `max-total-deferral`; it is never launched on an unknown account | Never picked while an entitled candidate exists. Otherwise offered (below)                 | Proceeds with a warning, counted as a forced launch               |
+| `not_entitled`, `not_entitled_last_known` | Excluded                                                                                                                                                                                  | Excluded. Never picked and never offered as a default; reachable only by naming it (below) | Proceeds with a warning `entitlement_override`, counted as forced |
+
+**Bounded staleness.** Freshness is only ever lost by age and regained only by a reading with a later
+`as_of`, so a stale label cannot silently become authoritative: an `entitled` label older than
+$A+G$ (72 hours by default) is `unknown`, and so is a `not_entitled` one (the account is then
+offered to an interactive operator with the label and its age shown, never auto-selected). Before
+a stale or last-known state is used, selection requests a re-read of the stored credential, which
+is local and spends no model quota; if the access token is near expiry the existing refresh path
+runs (never a login, never a prompt, AL-AREQ7). One bound serves both directions: a late downgrade and a late upgrade are both limited by the
+re-read interval, and a downgrade that slips through costs one failed launch, which the provider's
+denial turns into `not_entitled` at once.
+
+**Escalation for an interactive launch** (explain, offer, never silently pick), in order:
+
+1. Re-read each excluded `unknown` or last-known account now. If one becomes `entitled`, proceed.
+2. If any candidate is `entitled` or `entitled_last_known`, the normal stages decide among them.
+3. Otherwise the answer is the non-account result `EntitlementUnsatisfied`, which lists every
+   account with its reason ([vocabulary](#mas-entitlement-reasons)), `unknown` accounts first (best
+   last-known first), then `not_entitled`, and offers: (a) **confirm** one `unknown` account
+   (reason `EntitlementUnknownConfirmed`, audit event); (b) **name** any account with `--account`
+   (the operator's own choice, reason `EntitlementOverride`, counted as forced); (c) a
+   **substitute** model or agent when the session is `substitutable`; (d) **wait** for the next
+   re-read, bounded; (e) abort.
+4. An interactive launch (an operator started it) that has no terminal to ask on uses an `unknown`
+   account (best last-known first) with a warning on standard error and an audit event, so it is
+   never stranded by an unreadable label. This is the only automatic use of an `unknown` account;
+   it is audited and counted as forced, and an automated or scheduled launch never takes it (table
+   above). When only `not_entitled` accounts remain, the launch ends with the distinct
+   exit status `no_entitled_account` and the same listing, and `--account NAME` is the way
+   through.
+
+An interactive operator can therefore always start a session, and the one thing that cannot happen
+is the silent choice of an account the plan is known not to serve.
+
+<a id="mas-entitlement-reasons"></a>
+
+**Exclusion reasons shown to the operator**
+
+Fixed vocabulary, payload-free kinds with the payload fields in brackets. `ah credentials status`
+and the WebUI show the kind, the plan label, the need and the age; the same kind is produced at
+both sites.
+
+| Reason                               | State             | Meaning                                                                            |
+| ------------------------------------ | ----------------- | ---------------------------------------------------------------------------------- |
+| `entitlement_plan_lacks_agent`       | `not_entitled`    | The plan [label] does not grant the [agent]                                        |
+| `entitlement_plan_lacks_model`       | `not_entitled`    | The plan grants the agent but not the [model]                                      |
+| `entitlement_denied_observed`        | `not_entitled`    | The provider denied the agent or model through this account [since]                |
+| `entitlement_unknown_no_signal`      | `unknown`         | No label has been read for an account whose provider has a signal                  |
+| `entitlement_unknown_unreadable`     | `unknown`         | The credential or body could not be read, or the label failed the label check      |
+| `entitlement_unknown_stale`          | `unknown`         | The last label is older than $A+G$ [age, last label]                               |
+| `entitlement_unknown_plan_unlisted`  | `unknown`         | The label is not in the catalog [label]                                            |
+| `entitlement_unknown_model_unlisted` | `unknown`         | The plan is listed but says nothing about the [model]                              |
+| `entitlement_contradiction`          | state with a flag | Two sources disagreed within 5 minutes and the more restrictive was used [sources] |
+
+Non-exclusions are shown too: `entitled`, `entitled_last_known [age]`, `entitled_observed` and
+`not_gated [no plan signal]`. `SelectionReason` gains the additive variants
+`EntitlementUnknownConfirmed`, `EntitlementOverride { reason }` and the non-account answer
+`EntitlementUnsatisfied`; the proxy's `Copy` enum gains `entitlement_unknown_confirmed` and
+`entitlement_override`, and the exclusions travel in an optional `selection_excluded` list of
+`{account, reason}` in the capture-session answer. The two enums stay distinct and the parity
+test compares the reason kind.
+
+**Detecting and handling a plan change**
+
+A change is detected by the first of: a token refresh (a new id token or credential), the scheduled
+re-read (`reread-interval`, default 6 hours, which is also the detection bound $D$ of the
+measure, and which runs for every account including an excluded one, because an account that is
+never selected would otherwise never be re-read), a usage poll that names a plan, `ah credentials
+verify`, or a provider denial of the agent or model. Detection is data, not a directive: the
+fact changes, the state function gives a new state, and the next selection sees it.
+
+| Event                                                        | Effect                                                                                                                                                                                                                                                                                                                                                                              |
+| ------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Downgrade** (the new label lacks a need)                   | The account leaves the candidate set of that need at the next selection. Running sessions are not moved (`MAS-CON5`); `ah credentials status` shows how many still run on it. If the provider denies a running session's next request, it is re-bound by the runtime-switch path (RAR-AREQ4) among entitled alternates and the denial is recorded as `entitlement_denied_observed`. |
+| **Upgrade** (the new label grants a need)                    | The account becomes a candidate at the next selection, with no directive. Its `granted` access rows are written (source `plan_entitlement`) and it counts as supply from the next plan run.                                                                                                                                                                                         |
+| **Affinity or `associated_account` on a downgraded account** | The binding cannot serve, so it is not honored as a preference: the session is re-bound by the runtime-switch path with the reason shown (interactive: with confirmation). The prompt cache of an account that cannot serve is already lost.                                                                                                                                        |
+| **Plan flaps** (free, plus, free inside an hour)             | Each reading is applied; hold churn is bounded by the plan's applied-change threshold (`MAS-INV11`), and an upgrade needs a label the catalog lists.                                                                                                                                                                                                                                |
+
+**Composition with the forecast and reserve logic.** The pool $\text{Pool}(M)$ of the
+[access map](#mas-access-map) and every supply figure of [Reserve planning](#mas-reserve) count only accounts
+that are `entitled` (or `entitled_last_known`) for the model. An account that loses a model by a
+downgrade drops out of $\text{Pool}(M)$ at the next plan run and, at once, loses any hold it
+carried for $M$ (`MAS-INV15`); the capacity it contributed to the scarce model is removed, the
+floor is re-placed on the remaining pool, and if the remaining supply cannot meet it the planner
+raises `reserve_infeasible` with the cause `supply_lost_entitlement` (so `MAS-AREQ1`'s promise is
+reported, not assumed). An account that gains a model adds supply from the next plan run, after
+one fresh reading (conservative: lost supply counts at once, gained supply after confirmation).
+The demand history of the model is untouched: a downgrade changes supply, never the observed
+demand. An `unknown` account is not counted as supply for a need that requires a known
+entitlement (`unknown` access in the map keeps its own rule below).
+
+**The access map.** The phrases above refine two statements of the map without changing the map's
+data model. Source 5 (`plan_entitlement`) stays the weakest source of `access`, but a catalog
+`denied` for a **fresh** label is a denial for the entitlement gate and for supply, while the map's
+`unknown` remains neither an exclusion nor supply; and the rule "partial information never fails
+closed" governs `access`, whereas the entitlement state of a need that requires a known entitlement
+follows the fail-closed rule of this section.
+
+**Two selection sites**
+
+Entitlement is evaluated by the same library at both sites (`MAS-INV7`): the local launcher reads
+the facts of its own registry and the account-limits store; the proxy host reads them from its
+custody store and limit book, never from a device's claim (a device's observation can only narrow:
+`entitled` from a device cannot add an account to a set the hard exclusions or the policy removed,
+`MAS-INV10`). The proxy host applies the rule in step 4 of
+[Which account a session gets](Remote-LLM-Proxy-Account-Selection.md#which-account-a-session-gets),
+before the 5-hour admission and the reserve tier, using the `model` hint of the capture-session
+request. Consistent with the capability advertisement of
+[question 27](#data-contract-questions-for-account-limits), the host advertises the capability
+`entitlement` and a device sends `entitlement_aware: true` only to a host that advertises it.
+Answers: the exclusions in `selection_excluded`; for an automated opening that only unknown accounts
+could serve, the existing `409 remote_proxy_admission_deferred` with `cause = entitlement_unknown`
+and the next re-read as `retry_after_ms`; for an opening that nothing entitled can serve, `409
+remote_proxy_entitlement_unsatisfied` with `{kind: no_entitled_account | confirm_unknown,
+candidates: [{account, reason}], retry_after_ms}`, sent only to an `entitlement_aware` device. The
+device runs the escalation above and, on the operator's confirmation, reopens with the account
+named (step 1, never switched, answered with `selection_warning`). A host that does not advertise
+the capability does not gate; `ah credentials status` says "entitlement gating not available on
+this proxy host", and a device that is not `entitlement_aware` is never stranded by an unreadable label: an
+interactive opening with only `unknown` candidates binds the best last-known one with a `selection_warning`, and
+it receives the existing `remote_proxy_no_account` with the
+explanation in its message only when a gating host has nothing but `not_entitled` accounts (`--account` is the way through). Named, affinity and hint
+bindings (steps 1 to 3) are not gated by this stage but are explained as above.
+
+**Review-bench hook**
+
+The optional review-bench inputs ([Extension point](#mas-extension)) must not conflict with
+entitlement: (1) entitlement is evaluated before any `ModelValueWeight` or `ExogenousDemand` is
+read, so no value weight, score or campaign can make a `not_entitled` or `unknown` account
+eligible (`MAS-INV16`); (2) the supply that a bench demand forecast is held against counts
+entitled accounts only, and a campaign whose model has no entitled account is reported
+`unfunded_entitlement`, not as a reserve shortfall; (3) review-bench scores and entitlement
+share the canonical `model_id` of the alias table and nothing else, and a score about a model
+never writes an entitlement fact.
+
+**Invariants of the entitlement design**
+
+| ID          | Invariant                                                                                                                                                                                                                                                                                                                                                                                   | Serves            |
+| ----------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------- |
+| `MAS-INV16` | **Entitlement narrows, never widens.** It acts in stage 1 and only removes candidates; no score, hold, boost, bench weight or device observation makes a `not_entitled` or `unknown` (required) account a candidate. The only ways to such an account are the operator's explicit confirmation or naming.                                                                                   | AREQ6, CON3       |
+| `MAS-INV17` | **Fail closed with a way through.** For a need that requires a known entitlement, an `unknown` account is never taken by an automated or scheduled launch and never picked silently (an interactive launch with no terminal may use one, with a warning and an audit event); an interactive launch is always answered (candidate, offer, or the listed exit), and `--account` always works. | AREQ6, AREQ4      |
+| `MAS-INV18` | **Staleness is monotone.** The state is a pure function of fact, catalog, need and clock; age can only move `entitled` to `entitled_last_known` to `unknown`, and only a reading with a later `as_of` or an observation newer than `as_of` moves it back.                                                                                                                                   | AREQ6             |
+| `MAS-INV19` | **Every exclusion is explained and minimal.** Each exclusion carries one reason of the vocabulary and the same kind at both sites; the only text-derived datum is the plan label, and no token, claim body or identifier appears anywhere.                                                                                                                                                  | AREQ6, CON1, CON2 |
+| `MAS-INV20` | **Entitlement change moves no running session.** A change, by itself, binds new sessions only; a bound session is re-bound only by a provider denial, an operator action or the affinity rule above.                                                                                                                                                                                        | AREQ6, CON5       |
+| `MAS-INV21` | **Supply counts entitled accounts only.** Pools, floors and holds count `entitled` (and last-known) accounts; a lost model removes supply and holds at once, a gained one adds supply after a fresh reading.                                                                                                                                                                                | AREQ6, AREQ1      |
+
+**Operator controls**
+
+```toml
+[credentials.selection.entitlement]
+mode = "enforce"            # off | advise | enforce. advise shows what would be excluded and changes nothing
+max-age = "24h"             # A
+grace = "48h"               # G
+reread-interval = "6h"      # also the detection bound D; every account, selected or not
+unknown-automated = "defer" # defer | allow (an operator may accept unknown for an agent)
+catalog-overlay = "entitlements.toml"
+
+# Escape hatch for a signal that is wrong; the assertion is itself reported as a contradiction when the
+# signal disagrees. This is a plan assertion, not a never-select directive.
+[credentials.accounts.codex-lab-3]
+plan-override = "plus"
+```
+
+`mode` can be set per provider (`[credentials.selection.entitlement.providers.<id>]`), so a
+provider whose signal is still unverified can stay in `advise` while the others `enforce`.
+
+<a id="mas-forecast"></a>
+
+#### Per-model demand forecast
+
+Serves: MAS-AREQ1.
+
+**Inputs** (metadata only, no prompt, response or repository content is read or stored):
+
+- **Session history**: per session, `(model_id, account_id, started/ended, request count, input
+and output token counts, origin)` where `origin` is `interactive`, `scheduled:<campaign>` or
+  `automated`. This is the demand signal. A session with several models contributes to each.
+- **Account limits capture**: AL2 limit headers and AL8 usage bodies, stored in
+  `account_limit_observations`. They give the _supply side_ and the conversion between units:
+  `used_percent`, `used`, `limit_value`, `unit`, `reset_at_ms`, `window_seconds`, per `scope`.
+- **Proxy-observed model field** of each served request (the `model` value only), which fills in
+  attribution where session history has no model.
+
+**Capacity units.** The planner works in one demand unit per model, $u_M$: requests when the
+provider counts requests, otherwise tokens weighted by a fixed per-provider input/output ratio from
+the catalog (an inexact ratio widens $\sigma_L$ below instead of failing). An account's capacity
+for $M$ is $c_a = \min_w\, \text{remaining}_w \cdot \hat L_w$ over the windows $w$ that bind $M$:
+its per-model window when it has one, and the account-wide windows of 24 hours or more (the
+5-hour rolling window stays with `five_hour_risk` and the wait-out rule; it limits the rate, not
+the stock). $\text{remaining}_w$ is the window's unused share (the `Window inputs` rule above) and
+$\hat L_w$ its limit in $u_M$: `limit_value` when counts are reported, otherwise
+$\Delta u / (\Delta \text{used\_percent}/100)$ estimated by a robust (Theil-Sen) regression of the
+account's served units against its `used_percent` movement over at least 5 increments, with the
+fit's spread kept as $\sigma_L$ (added to $\sigma_b$ for that account). `used_percent` also moves
+for usage outside Agent Harbor (the provider's own apps, another org). That residual is a
+background drain the hold cannot stop, so its recent quantile rate enters the safety margin $m$
+([Concurrency](#mas-placement)), and intervals where it dominates are dropped from the
+calibration. No calibration means "capacity unknown", and the model has no plan.
+
+**Shared windows.** Models that share one window share its capacity. Their holds on that account
+add, and when the sum exceeds $c_a$ it is scaled down in proportion to $v_M$ and
+`reserve_infeasible` is raised for the models cut.
+
+**Estimator.** Hourly buckets $d_M(h)$ per model, 168 hour-of-week bins $b(h)$:
+
+1. _Clean._ Winsorize each bucket at the p99 of the model's pooled hourly series of the last 8
+   weeks (a per-bin p99 would be the maximum of at most a dozen samples and clip nothing), so a
+   one-off burst cannot inflate the level, and remove `scheduled:*` sessions from the baseline;
+   they re-enter as known future demand ([Extension point](#mas-extension)).
+2. _Level and shape._ Multiplicative seasonality in the Holt-Winters form: the shape $s_M(b)$ is
+   the per-bin weekly factor, weighted across weeks with half-life 3 weeks, normalized to mean 1
+   over the week, and shrunk toward 1 with $s = (n\,\hat s + \kappa)/(n + \kappa)$, $\kappa = 2$
+   weeks, $n$ the weeks seen. Level $\ell_M$ is the exponentially weighted mean of the last 7 days
+   of cleaned demand divided by that shape (half-life 2 days), so seasonality is not counted
+   twice. The point forecast is $\hat d_M(h) = \ell_M\, s_M(b(h))$ and
+   $\hat D_M(t_0, t_1) = \sum_h \hat d_M(h)$ over the interval.
+3. _Quantile._ Cumulative demand over an interval of $n$ days is lognormal and mean-preserving:
+   $\sigma^2(n) = \sigma_d^2/n + \sigma_b^2$ ($n$ in days, at least 1/24),
+   $Q_q = \hat D \exp(z_q \sigma - \sigma^2/2)$. $\sigma_d$ (daily noise) and $\sigma_b$ (bias)
+   default to 0.6 and 0.25 and are **replaced by backtest values**: each planner run scores the
+   forecasts of the last 8 weeks against the demand that followed, from daily origins and for
+   horizons of 1, 2, 3, 5 and 7 days (many overlapping origins, so a weekly window still gets a
+   usable fit), fits $\sigma$ to the realized log-ratios, and shrinks it toward the defaults when
+   fewer than 20 origins exist; coverage is reported (Observability). The lognormal form assumes
+   demand that is positive most hours. A model with more than half of its hourly buckets at zero
+   (intermittent demand) uses an empirical quantile of whole-day block resamples of the last 8
+   weeks instead, scaled by the level ratio, so that a rare heavy day is not averaged away.
+4. _Horizon._ Each query names its own interval: from now to a checkpoint of the model's pool
+   ([Reserve planning](#mas-reserve)), never a fixed span. A 5-hour window gives an hours-long
+   interval and a weekly window a days-long one, from the same hourly series.
+
+**Cold start and confidence.** `confidence` is $\min(1, \text{weeks of history}/4)$ times the
+share of the last 7 days with data. With 3 to 28 days of history the shape is flat ($s \equiv 1$)
+and $\sigma_d = 0.9$. With less than 3 days the level is the pool's observed consumption rate of
+the last 24 hours attributed to $M$, with the same $\sigma_d$. With no data there is no forecast.
+A plan below `min-confidence` (default 0.3) is advisory ([Operator controls](#mas-controls)). A
+forecast of zero protects nothing: a model the operator needs but that has no history is protected
+only by an explicit `min-hold` or `pin-hold` ([Operator controls](#mas-controls)).
+
+**Retention.** Hourly buckets for 90 days, then dropped; no per-request rows are kept for the
+planner. The stored row is `(org_id, model_id, hour_ms, units, requests, origin)`: a count, never
+content, keyed by model and not by account, so a viewer of a model's forecast learns nothing about
+one account. Calibration of $\hat L$ reads the per-account served units from the session history
+and the limit store, not from these buckets.
+
+<a id="mas-reserve"></a>
+
+#### Reserve planning
+
+Serves: MAS-AREQ1, MAS-AREQ3.
+
+**Floor.** For a scarce $M$ at time $t$, let the _checkpoints_ be the reset instants $r_a > t$ of
+the accounts of $\text{Pool}(M)$ (plus a banked reset when its trigger is confirmed, at its
+expected spend time). $\text{Arr}(t,s)$ is the capacity that arrives strictly before $s$ from the
+resets in $(t, s)$: $\sum_{a:\,r_a<s} \hat L_a$ (the full window of $M$ on that account). An
+account whose window _rolls_ instead of resetting at an instant contributes no checkpoint; it
+returns capacity continuously, $(s-t)\,\hat L_a/W_a$ for a window of length $W_a$, to
+$\text{Arr}(t,s)$. An account with no reliable reset time contributes neither (its capacity is
+counted as in hand only), which is the conservative direction. The **pool floor** is
+
+$$F_M(t) = \max\left(0,\ \max_{s \in \text{checkpoints}} \left[\,Q_q(t,s) - \text{Arr}(t,s)\,\right]\right),$$
+
+where $Q_q$ is the quantile forecast of the _mandatory_ demand for $M$, the part that cannot move to
+another model: $\theta_M$ times the historical forecast of [Forecast](#mas-forecast) ($\theta_M$ observed from
+sessions that kept $M$ after a switch was possible; default 1) plus the planned work of
+[Mandatory demand](#mas-surplus); $Q_q$ below means this mandatory quantile $Q^{\text{man}}_M$.
+The floor is the demand that must be served by quota already in hand: for the first checkpoint, all of its demand; for a later one, its demand minus
+what earlier resets bring. Because $Q_q(t,s)$ is the cumulative demand up to $s$, which only grows
+with the instant, covering the endpoint covers every earlier instant. After the last reset of
+the pool everything is restored and the floor is 0. The floor needs the plan to be re-run at each
+reset (an event trigger, [Placement](#mas-placement)): $\text{Arr}$ assumes the fresh window is
+still intact when it arrives, and the post-reset hold is what keeps it so.
+
+_Probability._ Each checkpoint is covered with probability about $q$ on its own. The model is
+cut off if _any_ checkpoint's demand exceeds the hold, so the joint guarantee lies between
+$1 - K(1-q)$ for $K$ checkpoints (union bound, the worst case) and $q$ (the demands at later
+checkpoints contain the earlier ones, so the events are strongly nested and positively
+correlated). The simulation measures the real figure
+([Verification strategy](#mas-verification)), and the claim of `MAS-AREQ1` is made per binding
+checkpoint, which is the one that sets $F$.
+
+**Where the floor is held.** The floor is a pool-level quantity, placed on accounts by filling in
+order of _latest reset first_ (ties: least-substitutable first, meaning the account whose loss
+shrinks $\text{Pool}(M)$ most; then lowest score). Quota left unspent at a reset is forfeited, so
+the quota worth holding is the one that is forfeited last: holding on the latest-reset account
+leaves the earlier-resetting accounts free to be depleted before their resets, whereas a hold on
+an early-resetting account would idle quota that expires soonest. $h_a(t)$ is the amount placed
+on $a$ ($0 \le h_a \le c_a$). A hold on an account that resets at $r_a$ counts toward a checkpoint
+$s > r_a$ only up to $Q_q(t, r_a)$, the demand that can actually arrive before it expires, so the
+filling spills to the next account instead of counting idle quota twice. If the filling cannot
+fund some checkpoint, or the total would exceed `max-hold-fraction` of $\sum_a c_a$, the hold is
+capped, the shortfall is recorded, and the plan carries `reserve_infeasible`, which is shown and
+audited ([Observability](#mas-integration)); selection still follows rules 1 to 4 on the capped
+hold.
+
+**Draw-down stop schedule.** Traffic is split in two:
+
+- _M-pinned_ traffic (the session needs $M$) may draw the whole of $c_a$;
+- _other_ traffic (it does not need $M$, or can use another model) may draw $a$ only while
+  $c_a - x \ge h_a(t)$.
+
+The stop is therefore a path, not a constant. $F_M(t)$ is recomputed every planner run, and it falls
+as the window closes, because $Q_q(t,s)$ shrinks with the remaining interval. The _cover_ of a
+holder is $N_a(t) = h_a(t)/\lambda_q(t)$ days, where $\lambda_q$ is the quantile demand rate: how
+many days of quantile demand its hold serves. Other traffic stops drawing $a$ at the instant
+$c_a(t) \le h_a(t)$. A holder with a surplus therefore spends the surplus first and then stays at
+the hold while the hold shrinks, so the stop falls in the last days before the checkpoint as the
+remaining demand shrinks with it. At the last checkpoint the hold is 0 and the remainder is free for
+the depletion goal. The hold is continuous in time except where a checkpoint passes (the floor
+then re-targets the next checkpoint, as in the worked example); the planner applies a hold change
+only when it differs from the applied one by more than 5% of $c_a$, so the 10-minute cadence does
+not make routing flap.
+
+**Release rules**, each recomputed on the next run or immediately on the event:
+
+- the checkpoint passes (a window reset): the hold on that account is dropped and recomputed;
+- the forecast drops (lower $Q_q$ or higher confidence): the floor falls;
+- another pool account gains capacity (a reset spent, a plan upgrade): the floor falls;
+- the operator releases it (`ah credentials reserve --release`);
+- the account becomes unusable (`!= Active`, expired): the hold moves to the next account in the
+  placement order, and the pool is re-evaluated.
+
+**Conflict with the depletion goal.** Reserve holding dominates only on accounts of $\text{Pool}(M)$
+for a scarce $M$, and only up to $\min(c_a, F_M)$. Everything above the floor is _surplus_ and is
+depleted as before. The floor reaches 0 at the pool's last checkpoint, so end-of-window depletion is
+preserved: the planner changes _when_ quota is spent, not whether it is.
+The depletion goal is sharpened by the target horizon of [Depletion horizon and pace](#mas-horizon), which applies to this discretionary quota only.
+For routing, `weekly_pressure` (and `new_window_bonus`, which stays as is) is computed for
+non-pinned slots on the **discretionary view**, $(c_a - h_a)/\hat L_a$ in place of the remaining
+fraction, so a holder looks as depleted to the pressure term as it is for those slots. Reserve and
+pressure do not count the same quota twice: the hold is subtracted once, in this view, and rule 2
+below acts only on the account whose discretionary quota cannot cover the slot's draw. $M$-pinned
+sessions use the full view and are never penalized by a hold, so they keep spending the
+earliest-expiring quota of the pool first (the ordinary `Auto` preference) and the hold is the last
+quota they touch.
+
+**Usage-reset tokens.** A banked reset on a pool account counts as an arrival at its expected
+spend time, once its headless trigger is confirmed (open item S6/D6 of
+[Credential-Automation.md](Credential-Automation.md)); until then it counts for 0. Concentrate-to-
+unlock may drive a holder below its hold only when the floor recomputed with the spend as an
+arrival is 0.
+
+**Objective.** The hold minimizes the expected cost
+$J(F) = c_u v_M\, E[(D - F)^+] + c_w \rho\, E[(F - D)^+]$: unmet demand, weighted by the model's
+value $v_M$, against held quota that is never used, weighted by the share $\rho$ of it that cannot
+be recovered (1 when the holder's window closes with the hold unspent; less when the holder keeps
+the quota into a new window, because it is then merely delayed). The minimizer is the newsvendor
+quantile, so the $q$ of the floor is not a free constant:
+
+$$q^\* = \frac{c_u v_M}{c_u v_M + c_w \rho}.$$
+
+Defaults: $c_u / c_w = 9$ gives $q^\* = 0.9$ for $v_M = 1$, $\rho = 1$; $v_M = 3$ gives
+$27/28 \approx 0.964$; a holder that keeps its quota past the checkpoint ($\rho = 0.2$) gives
+$9/(9+0.2) \approx 0.978$. `quantile` in configuration overrides the derived value, and
+$q = q^\*$ is capped at 0.99 because the estimator cannot support tails beyond that. $\rho$ depends
+on the placement, which depends on the floor; the planner breaks the circle by using the previous
+run's placement (the first run uses $\rho = 1$).
+
+**Worked example** (units: `orion-max` requests; the model is reachable only through `agy:a1` and
+`agy:a2`, so it is scarce):
+
+- $a_1$: 300 left, resets in 5 days, window 400. $a_2$: 120 left, resets in 2 days, window 400.
+- Estimator: $\hat D(0,2\text{d}) = 126$, $\sigma = \sqrt{0.36/2+0.0625} = 0.49$, so
+  $Q_{0.9} = 126\, e^{1.2816(0.49) - 0.12} \approx 210$; likewise $Q_{0.9}(0,5\text{d}) = 470$
+  and $Q_{0.9}(2\text{d},5\text{d}) \approx 297$.
+- Checkpoints: $s = 2$ d ($a_2$ resets): $\text{Arr} = 0$, so $210$. $s = 5$ d ($a_1$ resets):
+  $\text{Arr} = 400$ (the fresh $a_2$ window), so $470 - 400 = 70$. $F = \max(210, 70) = 210$.
+- Placement, latest reset first: $h_{a_1} = 210$, $h_{a_2} = 0$. Surplus is
+  $(300 + 120) - 210 = 210$: $a_2$ is drawn to 0 by other traffic (its quota is lost at day 2
+  otherwise), and $a_1$ gives up 90.
+- Without the plan, other traffic can leave both accounts empty on day 1 and `orion-max` is
+  unavailable until day 2. With it, the shortfall probability is about $1 - q = 10\%$, and the
+  held 210 on $a_1$ is not wasted: $a_1$ is not at its checkpoint, so $\rho$ is small and the
+  unused part stays available.
+- On day 1 the floor is $Q_{0.9}(1\text{d},2\text{d}) = 63\,e^{1.2816(0.65)-0.211} \approx 117$ (the
+  later checkpoint gives $385 - 400 < 0$), and the hold on $a_1$ falls with it. At day 2, $a_2$
+  has reset (its next reset is day 9, a 7-day window), so it now resets last; the floor
+  $\max(297,\ 642 - 400) \approx 297$ to $a_1$'s checkpoint is placed on $a_2$ (400 in hand),
+  and $a_1$ is free to be depleted.
+
+<a id="mas-burn"></a>
+
+#### Session burn and total estimator
+
+Serves: MAS-AREQ2 (admission needs the rate at which a session will spend), MAS-AREQ3 and
+MAS-AREQ1 (campaign and scheduled demand).
+
+_Hypothesis_ (to be validated, [register E7/E8](#mas-register)): two questions asked of every
+candidate session can be answered upfront, from the description of its task, by a model so small
+that time and space are negligible, and the first answer is good enough to gate on.
+
+1. **Burn rate** $b$ (units per hour): how fast the session will spend the account. It depends
+   mostly on the project and the workload (a session that waits on a long test suite burns
+   slowly), so it is expected to be predictable.
+2. **Total** $S$ (units): how much it will spend in all. It depends on how complex the task turns
+   out to be, so it is expected to be weakly predictable per session. It is therefore always
+   predicted as a distribution, used as an upper quantile, updated as the session runs, and
+   trusted mostly in aggregate over a campaign.
+
+Units are the capacity units of [Per-model demand forecast](#mas-forecast), converted to the
+account's 5-hour window by the same calibration $\hat C_5$ ([admission](#mas-admission)).
+
+**Interface.** The estimator sits behind a trait so the model can change without touching the
+callers; the rest of this section is one implementation of it.
+
+```text
+trait SessionDemandEstimator {
+    fn predict(&self, launch: &LaunchDescriptor) -> SessionForecast;   // total: never panics, no I/O
+    fn refine(&self, f: &SessionForecast, p: &SessionProgress) -> SessionForecast;
+    fn observe(&mut self, label: &SessionLabel);                        // online update at session end
+    fn calibration(&self) -> CalibrationReport;                         // coverage, pinball loss, n, level
+}
+SessionForecast { burn_p50, burn_p90, total_p50, total_p90, level: Option<Level>, n_train }
+```
+
+`level` says which rung of the ladder below produced the answer; `None` means "no estimate" and
+the consumer falls back (admission by the concurrency cap).
+
+**Implementation under test (hashed linear quantile model).**
+
+- _Features_ $x$ (sparse, signed): hashed unigrams and adjacent bigrams of the task or campaign
+  description (lowercase, split on non-alphanumerics, tokens of 2 to 24 characters, at most 256
+  distinct tokens), hashed with an organization-keyed hash into $D = 2^{15}$ buckets
+  ([feature hashing](https://arxiv.org/abs/0902.2206)); one-hot agent, `model_id`, opaque
+  project-class id, origin, campaign id and a 4-way time-of-week class; $\ln(1+\text{length})$.
+  The description is the text the operator typed for the task or campaign, never repository
+  content or conversation. It is hashed on the machine that holds it; **only the predicted
+  numbers leave that machine** (the `burn_hint` of [Placement](#mas-placement)), and the stored
+  training row keeps the hashed bucket counts, not words. This is a deliberate, bounded widening
+  of "metadata only" and is listed for the reviewer to challenge
+  ([Open design choices](#mas-challenges)). With `features = "project"` only the categorical
+  features are used.
+- _Privacy rules_ for the description features (the bounded widening of `MAS-CON2`, all of them
+  tested by `SEL-T-215` and `SEL-T-909`):
+  1. They are off unless the operator sets `features = "description"`; the default is `project`.
+  2. The hash key is a per-organization random secret of 32 bytes, kept like a credential in the
+     organization's secret store, never logged and never sent to a proxy host. Rotating it resets
+     the description weights only; the categorical weights and the labels' numbers are kept.
+  3. A stored row holds the at most 256 signed bucket counts of the hashed grams, no word, no
+     order beyond adjacent pairs and no text. Collisions at $2^{15}$ buckets merge words. Without the
+     key the counts cannot be tied to words; with the key a word can only be confirmed by
+     guessing it, so the key is the boundary and the rows are protected as the session history is.
+  4. Only numbers go to a proxy host (`burn_hint`). The label row (counts plus numbers) goes only
+     to the planner owner of the same organization over the limits-sync channel, never to another
+     organization, a log, an audit event or a metric.
+  5. Label rows are deleted after 90 days; the weights, an aggregate of $2^{15}$ numbers per head,
+     are kept. Deleting an account or organization deletes its rows.
+- _Model_: for each target $k \in \{b, S\}$ and $\tau \in \{0.5, 0.9\}$ a linear head on the log
+  scale, $\hat y_{k,\tau}(x) = c_{k,\tau} + w_{k,\tau}\cdot x$, trained online with
+  [AdaGrad](https://jmlr.org/papers/v12/duchi11a.html) on the pinball loss
+  $\rho_\tau(u) = u\,(\tau - \mathbf 1[u<0])$. Targets are $y_b = \ln\big(U / \max(\text{span}, 1/6\ \text{h})\big)$
+  and $y_S = \ln(U+1)$ for a finished session of $U$ units. The 0.9 head is lifted to the 0.5 head
+  where they cross. Size: 4 heads $\times$ 2 arrays $\times$ $2^{15}$ f32 = 1 MiB; one prediction
+  touches the session's nonzero features (at most about 600); one update runs at session end.
+- _Ladder_ (the first rung with enough data answers; rung 1 is blended with rung 2 by weight
+  $n/(n+\kappa)$, $\kappa = 20$): (1) the model, once $n \ge 30$ labeled sessions of the agent;
+  (2) the empirical quantiles of the stratum agent $\times$ project class $\times$ origin of the
+  last 90 days, once $\ge 10$ sessions; (3) the agent pool's per-session quantiles of the last 30
+  days; (4) a catalog default; (5) none. The rung-4 default burn is
+  $b_{\text{def}} = (1-\mu)\,\hat C_5 / (W_5\, n_{\text{cap}})$, so that on a fresh window the
+  admission stage admits exactly the $n_{\text{cap}}$ sessions the concurrency cap allows today:
+  an absent estimator reproduces current behavior, and the default total is unbounded.
+- _Progress_: at age $a$ with $s$ units spent, the live session's burn is
+  $b = \max\big(b_{\text{obs}},\ (1-w)\,\hat b_{0.9}\big)$ where $b_{\text{obs}}$ is the larger of its
+  10-minute and 30-minute rates and $w = \min(1, a / 30\ \text{min})$, and its total is
+  $S = \max\big(\hat S_{0.9},\ 1.5\,s\ \text{if}\ s > \hat S_{0.5}\big)$. A session that outlives
+  its median is assumed to have at least a third of its spend still to come.
+- _Labels_ (a killed or crashed session gives a lower bound: it updates the 0.9 heads only if its
+  spend already exceeds the prediction): see the data-contract questions 15 to 18.
+- _Aggregate_: for $N$ near-identical sessions of median $m$ and log-scale spread $\sigma$, with
+  pairwise correlation $\rho = 0.3$ of their log totals, the mean is $M = N\, m\, e^{\sigma^2/2}$
+  and the sum is taken as lognormal with $\sigma_N^2 = \sigma^2\,(\rho + (1-\rho)/N)$, so
+  $Q_q = M\, e^{z_q \sigma_N - \sigma_N^2/2}$. This is what a campaign contributes to scheduled
+  demand ([Mandatory demand](#mas-surplus)).
+
+_Worked example_ (`orion-max` fixtures): a campaign of $N=20$ sessions with $m = 40\,000$ and
+$\sigma = 0.9$ has per-session mean $59\,972$ and $M = 1\,199\,440$; $\sigma_N^2 = 0.81\,(0.3 + 0.035) = 0.27135$, $\sigma_N = 0.5209$;
+$Q_{0.9} = 1\,199\,440\, e^{1.2816(0.5209) - 0.1357} \approx 2.04$ M units. The sum of the 20 per-session 0.9
+quantiles ($40\,000\, e^{1.2816(0.9)} \approx 126\,763$ each) is $\approx 2.54$ M, 24% higher
+than the aggregate figure ($2.54/2.04 = 1.24$); the campaign uses the aggregate, the per-session
+gate the individual quantile.
+
+<a id="mas-surplus"></a>
+
+#### Mandatory and discretionary demand, projected surplus
+
+Serves: MAS-AREQ1, MAS-AREQ3.
+
+Demand on a model $M$ is of two kinds. **Mandatory** demand must be served by $M$: a session whose
+model is named and not substitutable (`ModelIntent.substitutable = false`), such as a planned
+adversarial review on a specific model. **Discretionary** demand can take another account or
+model. The reserve protects the first; the depletion goal spends what is left on the second.
+
+**Mandatory forecast.** Over $(t, s]$ it has two sources:
+
+$$Q^{\text{man}}_M(t,s) = \theta_M\, Q_q^{\text{hist}}(t,s) + \hat D^{\text{plan}}_M(t,s) + z_q\, \sigma^{\text{plan}}_M(t,s)$$
+
+- _Planned work_ (exogenous, deterministic when known): scheduled tasks and campaigns that name
+  the model ([Scheduled-Tasks.md](Scheduled-Tasks.md)), operator-registered runs, and later the
+  review-bench forecast ([Extension point](#mas-extension)). $\hat D^{\text{plan}}$ is the sum of
+  the planned units that fall in the interval, from the aggregate of
+  [the estimator](#mas-burn) for a campaign; $\sigma^{\text{plan}} = 0$ for a run of known size.
+- _Historical mandatory share_: $\theta_M Q_q^{\text{hist}}$, the quantile forecast of
+  [Per-model demand forecast](#mas-forecast) on sessions not planned, times the share
+  $\theta_M$ that cannot move to another model.
+
+The sum of a quantile and a deterministic term is slightly conservative, which is the safe side.
+
+**Projected surplus.** The floor $F_M(t)$ of [Reserve planning](#mas-reserve) is computed from
+$Q^{\text{man}}_M$ in place of $\theta_M Q_q$. The **projected surplus capacity** of $M$ is
+
+$$\Sigma_M(t) = \sum_{a \in \text{Pool}(M)} c_a(t) - F_M(t),$$
+
+the capacity in hand beyond what the mandatory forecast needs. It is reported per model with its
+per-checkpoint profile. It can be zero or negative, and a negative value is the planner saying
+the model is already over-committed: the hold is capped (`max-hold-fraction`), `reserve_infeasible`
+is raised with the unfunded amount $F_M - \sum_a h_a$, and discretionary sessions treat every
+holder of $M$ as last-resort (rule 2 of [Integration](#mas-integration)). Timing matters: planned work
+that falls after a pool reset is funded by the capacity that reset brings ($\text{Arr}$), so the
+same campaign gives a surplus on one day and a deficit on another (worked example below).
+
+**Premature-depletion ledger.** Where earlier weeks show the model ran out before its window
+closed, the forecast is raised. Each cut-off interval is recorded (`model_cut_off`); demand
+during it is censored (the served count equals the capacity), so the realized demand of that week
+is taken as served units plus the denied attempts the proxy and launchers recorded
+([question 5](#data-contract-questions-for-account-limits)), or only as a lower bound when denials
+are unrecorded. When at least 2 of the last 4 weeks were cut off, $Q^{\text{hist}}$ is multiplied by
+$m_M = \max\big(1, \text{median}_w\ \text{realized}_w / \text{forecast}_w\big)$ over those weeks
+(the lower bound when censored, which still raises it), and $m_M$ decays to 1 as clean weeks
+arrive.
+
+**Use in routing.** A discretionary slot scores `weekly_pressure` on the discretionary view
+(already so, [Reserve planning](#mas-reserve)). For a slot that can take several models
+(`likely` with `substitutable`), `w_surplus` adds $w_{\text{surplus}}\,\text{clamp}(\Sigma_M / \sum_a c_a,\,-1,\,1)$
+to the pool accounts of $M$, so discretionary work flows to the model with room. It is a score
+term (stage 4 of `MAS-INV1`): it cannot add or remove a candidate.
+
+_Worked example_ (the pool of the [Reserve planning](#mas-reserve) example, $\theta = 0.6$, a
+planned review campaign of 400 `orion-max` requests, $Q_{0.9}(0,2\text{d}) \approx 210$ and
+$Q_{0.9}(0,5\text{d}) \approx 470$, capacity in hand $300 + 120 = 420$, $a_2$ resets at day 2 with
+a fresh window of 400):
+
+- _Campaign on day 1_ (inside $(0, 2\text{d}]$): checkpoint day 2:
+  $0.6\cdot 210 + 400 = 526$, $\text{Arr} = 0$, so 526; checkpoint day 5: $0.6\cdot 470 + 400 - 400 = 282$.
+  $F = 526$ and $\Sigma = 420 - 526 = -106$. The hold is capped at $0.8 \cdot 420 = 336$
+  (placed latest-reset first: 300 on $a_1$, 36 on $a_2$), `reserve_infeasible` shows the unfunded
+  $526 - 336 = 190$.
+- _Campaign on day 3_ (inside $(2\text{d}, 5\text{d}]$, after $a_2$'s reset): checkpoint day 2:
+  $0.6\cdot 210 = 126$; checkpoint day 5: $0.6\cdot 470 + 400 - 400 = 282$. $F = 282$ and
+  $\Sigma = 420 - 282 = 138$.
+- _No campaign_: checkpoint day 2: 126; day 5: $282 - 400 < 0$; $F = 126$, $\Sigma = 294$.
+
+<a id="mas-admission"></a>
+
+#### Five-hour admission
+
+Serves: MAS-AREQ2, MAS-AREQ4.
+
+_Hypothesis_ (to be validated, [register E9 to E11](#mas-register)): whether a candidate session
+fits an account's remaining 5-hour capacity is a yes/no question with a simple answer, taken
+from the remaining capacity, the time left, and the burn of the live sessions and the
+candidate; asking it for every launch keeps the breach rate under the bound without refusing
+launches the account could take.
+
+**Why a constraint and not a score.** Hitting the 5-hour limit invalidates the provider's prompt
+caches of every concurrent session on the account, so one error costs many sessions. The current
+`five_hour_risk` term only ranks (and a concurrency cap of 2 is both too loose when sessions burn
+fast and too tight when they wait on tests). Admission is therefore a hard filter between the
+exclusions and the scores (`MAS-INV1`). `five_hour_risk` stays as a soft ordering among admitted
+accounts.
+
+**Inputs for account $a$** (all in the account's units): $\hat C_5$, the capacity of its 5-hour
+window (`limit_value`, else calibrated from served units against `used_percent` as in
+[Capacity units](#mas-forecast)); $r_5$, the unused share of the window, with the age
+$\alpha = \text{now} - \text{observed\_at}$; the reset instant $t_r$; for each live session $i$ its
+burn $b_i$, spent $s_i$ and total $S_i$ (from [the estimator](#mas-burn), live sessions refined by
+their own history); and the recent quantile $\delta$ of background drain (usage that did not pass
+through Agent Harbor, [question 12](#data-contract-questions-for-account-limits); 0 if unknown).
+
+**Window state.** If the window is open ($t_r > \text{now}$), $T = t_r - \text{now}$ and
+$R_{\text{eff}} = \max(0,\ r_5\,\hat C_5 - (\textstyle\sum_i b_i + \delta)\,\min(\alpha, \alpha_{\max}))$,
+with $\alpha_{\max}$ = `telemetry-max-age` (a reading older than that makes the gate unavailable
+anyway): the observed remainder, less what the live sessions are assumed to have spent since the
+reading.
+If the window has closed or none is open, a new window opens with the next request:
+$T = W_5 - (\text{now} - t_{\text{first}})$ where $t_{\text{first}}$ is the first request served
+after $t_r$ (else $T = W_5 = 5$ h), and $R_{\text{eff}} = \hat C_5$ less the units served since $t_r$.
+A window with no reset instant (continuously rolling) uses $T = W_5$ and ignores any return of
+capacity, which is conservative.
+
+**Reading hygiene.** Readings of one window come from several oracles (the limit headers of served
+responses, the usage-body collector, the session history) and may lag, repeat, arrive out of order,
+be dated in the future, or disagree. They are taken as follows. Readings are ordered by
+`observed_at`; a duplicate changes nothing. An `observed_at` more than 2 minutes after now is
+clamped to now, and more than 1 hour after is dropped, both with an audit note. Within one window
+(reset instants within 60 s of each other) the used share does not decrease, so a later reading
+below the largest one seen is lag and the largest stays until the window changes. One exception
+covers an early reset or a credit that keeps the old reset instant (a cashed usage-reset token,
+[question 24](#data-contract-questions-for-account-limits)): when the largest reading is older than
+30 minutes and a lower reading is confirmed by a second reading at least 5 minutes after the
+first, the lower value replaces the maximum and `window_credit` is recorded. Until then the
+maximum stands, which is conservative. When two readings
+within 2 minutes of each other differ by more than 20 percentage points, admission uses the larger
+used share and `telemetry_contradiction` is recorded (the horizon terms use the newer one). A
+reading that says `limited` outranks any lower used share until its reset instant. An observation
+for an account outside the org's registry is dropped. A quantity that is not finite or is negative
+makes the reading unusable, so the gate is `Unavailable`, and not clamped; a percentage above 100
+is read as 100. Comparisons carry a relative tolerance of $10^{-9}$ in favor of admission, so an
+exact fit is not lost to rounding (with the rung-4 default, two sessions fit a fresh window
+exactly).
+
+**Projected spend of one session over the window**, with $T$ the time left:
+
+$$E_i = \min\big(b_i\, T,\ \max(0,\ S_i - s_i)\big)$$
+
+(for the candidate $s = 0$ and $b, S$ its upper quantiles, 0.9 by default). The first term assumes
+the session runs to the reset, the second caps it by its total.
+
+_On summing upper quantiles._ The gate adds the per-session 0.9 projections. For independent
+sessions with finite means this overstates the 0.9 quantile of their sum, and the overstatement
+grows with the number of sessions (the campaign example of [the estimator](#mas-burn) is 24% high
+at 20 sessions); for sessions that move together it is exact, not conservative; and for very heavy
+tails (shape near 1) it can understate. The margin $\mu$ absorbs part of this, and experiment X4
+measures the sum against an aggregate quantile of the live set before the sum becomes the shipped
+rule.
+
+**The test.** With $\mu$ the safety margin (default 0.15), the **gate load** of the account is
+
+$$L_a = \frac{\sum_{i \in \text{live}(a)} E_i + E_c + \delta\, T}{(1-\mu)\, R_{\text{eff}}}$$
+
+and the candidate is **admitted** iff $R_{\text{eff}} > 0$ and $L_a \le \theta_a$, with $\theta_a = 1$,
+or $1 - h$ ($h = 0.05$) while the account is _closed_. A denial of a candidate on an account that has
+at least one live session sets `closed_since`; the account is open again when a candidate's load is
+at most $1-h$, after 10 minutes without a denial, when its last live session ends, or when its
+window resets. A denial on an idle account never closes it, so a request that nothing could admit
+cannot lock itself out. The closed state is a small row (`account_gate_state`; in memory at the
+proxy); an absent row means open, so the gate works statelessly and the hysteresis only damps
+flapping. In rate form the test says the live
+burn plus the candidate's must stay under $(1-\mu) R_{\text{eff}}/T$: with 20% of the window left
+(1 h) and 60% of the capacity ($R = 0.6\,\hat C_5$), the allowed rate is $0.85 \cdot 0.6\,\hat C_5 / 1\text{ h}$,
+2.55 times the average rate $\hat C_5/5$ h, so the account takes more concurrent sessions
+than the cap would allow; with 60% of the time left and 20% of the capacity it takes fewer.
+
+**Availability and the concurrency cap.** The gate is _available_ when $\hat C_5$ is known, the
+observation is no older than `telemetry-max-age` (default 15 min), and the candidate has an
+estimator level (any rung; rung 4 is always present once the agent is known). Otherwise
+(`Unavailable`) the per-account cap `max-concurrent-per-account` applies exactly as today
+(`MAS-INV4`). When the gate is available the cap is replaced by `concurrency-ceiling` (default
+8), a sanity bound against a wrong estimate; the cap is conservative where the gate has no
+information, the ceiling where it has. A ceiling above the cap lets a badly under-estimated burst
+place more sessions than the cap would, so if X4 shows that at a tenfold under-estimate the
+ceiling breaches more than the cap alone does (`MAS-AREQ2`), the ceiling is lowered, down to the
+cap, until it does not.
+
+**Several slots.** `select_assignments` for $N$ slots (and concurrent openings, which the proxy
+serializes) places the slots one at a time; each admitted slot joins the live set at its
+predicted burn before the next is tested, so a burst cannot all pass on the same snapshot.
+
+**When no account passes** (the eligible set after `MAS-INV1` stage 1 is nonempty but stage 2 is
+empty), by launch class:
+
+- _Interactive_ (an `ah` launch in a terminal or the TUI): never refused. The ranking offers, in
+  this order, (1) any account that passes (when the operator named an account that fails, the
+  alternate that passes, with the named account kept if the operator insists); (2) otherwise the
+  account with the lowest load $L_a$ (ties: fewest live sessions, then score) with a warning that
+  says by how much the projected spend exceeds the capacity, how many live sessions share the
+  account and would lose their caches, and the earliest estimated admission time; the operator
+  chooses launch, wait, or cancel. Without a terminal the launch proceeds on that account with
+  reason `five_hour_override`. A named `--account` is never refused: it launches with the same
+  warning.
+- _Scheduled or automated_: queued, never dropped. The caller (the scheduler,
+  [Scheduled-Tasks.md](Scheduled-Tasks.md)) receives `Wait { eta, cause }`, where $\text{eta}$ is
+  the earliest instant any permitted account would pass if its live sessions kept their
+  burn and nothing else were admitted, so it is an upper bound on the wait (sessions that end
+  admit earlier). With $B = \sum_i b_i + \delta$, the candidate's $b_c$ and $\theta$ the
+  account's threshold, the load falls to $\theta$ after
+  $\Delta^\* = \dfrac{(B + b_c)\,T - \theta(1-\mu) R_{\text{eff}}}{b_c + (1 - \theta(1-\mu)) B}$
+  ($\theta = 1$ gives $b_c + \mu B$; clamped to $[0, T]$; the window's reset is the upper bound),
+  because the left side shrinks faster than the right. The closed form ignores the totals that
+  cap a session's projection, so the eta is checked by re-evaluating the gate minute by minute and
+  the re-evaluation wins when they differ. The request
+  waits at most `queue-max-wait` (default 30 min), re-tested each minute and on every session end
+  or reset; then, if the eta is later, it is handed back to the scheduler as `deferred` with its
+  next attempt at the eta. After `max-total-deferral` (default 5 h 30 min, one window plus the
+  queue wait) it is launched on the lowest-load account with `five_hour_override` and an audit
+  event. Requests are served in the order of their class (mandatory scheduled work, which names a model
+  it cannot replace, then other scheduled work, then automated work) and, inside a class, of their
+  `deferral_age_ms` (oldest first, so no request waits forever behind newer ones). A smaller
+  request of the same class may start ahead of a blocked larger one (backfill) at most 10 times; a
+  request of a lower class never starts ahead of a blocked request of a higher class. After the
+  10 bypasses the blocked request reserves the account with the earliest eta; the reservation
+  is dropped, and the request re-targeted, when that account is removed, disabled or expired.
+  The waiting set holds at most `queue-max-depth` requests (default 1000); beyond it a new request
+  is handed back at once as `deferred` with its eta, never dropped. A request larger than any
+  account could admit even when idle ($E_c > (1-\mu)\hat C_5$) is tested with $E_c$ clamped to
+  that value, so it waits for an idle account instead of blocking the queue.
+- _At the proxy_: the capture-session opening carries `launch_class` and `deferral_age_ms`. The
+  proxy answers an interactive opening at once (account plus `selection_warning` when overridden),
+  and an opening of another class that fails the gate with `409 remote_proxy_admission_deferred`
+  (`retry_after_ms`, `cause`), which the device's scheduler treats as `Wait`.
+
+**What the gate does not touch.** A named account, a session-affinity binding, a restored or
+forked session's `associated_account`, and the load fallback of step 5 are bound without admission
+(`MAS-INV5`) but join the live set, and their forced overload is counted apart in the metrics of
+`MAS-AREQ2`. A runtime re-bind after a rate limit applies admission to the alternates, and if none
+passes takes the lowest-load alternate: a limited account cannot continue, so the switch never
+fails. The re-bound session is the candidate with its own refined forecast (its observed burn,
+not the launch-time prediction) and a zero spend on the new account, and its first requests
+re-read the whole context into a cold cache
+([question 29](#data-contract-questions-for-account-limits)).
+
+**Observability.** Per account: $R_{\text{eff}}$, $T$, $L_a$ and the live burn sum, the
+admission outcome per launch (`Admitted`, `Denied { load }`, `Unavailable { why }`,
+`Overridden { overshoot }`), queue depth and wait by cause. Audit events `admission_denied`,
+`admission_overridden`, `admission_deferred` carry ids, loads and times, never content.
+
+_Worked examples_ (invented fixture `agy:a1`, $\hat C_5 = 100\,000$ units, $\mu = 0.15$):
+
+1. _Room for more._ $r_5 = 0.6$, 1 h left, so $R = 60\,000$ and the budget is
+   $0.85 \cdot 60\,000 = 51\,000$. Live sessions burn $12\,000$ and $9\,000$ per hour, the
+   candidate $20\,000$. $L = (12\,000 + 9\,000 + 20\,000) / 51\,000 = 0.804$: admitted. A further
+   candidate of $12\,000$ gives $53\,000/51\,000 = 1.039$: denied, eta
+   $\Delta^\* = (53\,000 - 51\,000)/(12\,000 + 0.15 \cdot 41\,000) = 2\,000/18\,150 = 0.110$ h, 6.6 min.
+2. _Same capacity, more time._ $r_5 = 0.6$ with 3 h left: budget $51\,000$ over 3 h is $17\,000$
+   units/h, below the live $21\,000$: every candidate is denied.
+3. _The total caps the projection._ $r_5 = 0.9$, 4 h left, budget $0.85 \cdot 90\,000 = 76\,500$.
+   A live session at $10\,000$/h with 25 000 of its total left projects
+   $\min(40\,000, 25\,000) = 25\,000$; a candidate at $20\,000$/h with total $S_{0.9} = 30\,000$
+   projects $\min(80\,000, 30\,000) = 30\,000$. $L = 55\,000/76\,500 = 0.719$: admitted. Without the
+   totals, $40\,000 + 80\,000 = 120\,000$ gives 1.569.
+4. _Staleness._ The reading is 10 min old with $r_5 = 0.5$ and live burn $18\,000$/h:
+   $R_{\text{eff}} = 50\,000 - 18\,000/6 = 47\,000$, budget $39\,950$. With 2 h left the live projection is
+   $36\,000$ and a candidate at $3\,000$/h adds $6\,000$: $L = 42\,000/39\,950 = 1.051$, denied;
+   without the correction the budget is $42\,500$ and $L = 0.988$ would have admitted it.
+5. _Unavailable._ The reading is 20 min old (older than 15): the gate is unavailable and the
+   cap applies: an account with 2 live sessions is excluded as today.
+
+<a id="mas-horizon"></a>
+
+#### Depletion horizon and pace
+
+Serves: MAS-AREQ3, with MAS-AREQ1 and MAS-AREQ2 as limits.
+
+_Hypothesis_ (to be validated, [register E12 to E15](#mas-register)): shortening the time over
+which quota is "due", bounded by what the 5-hour constraint physically allows, drains accounts
+faster without breaching the reserve or the gate, and a bounded boost for overdue accounts plus a
+pace signal pull idle accounts in without creating oscillation.
+
+**Target depletion horizon.** `horizon` (default 2 days; per agent and per account overrides)
+replaces the full window in the time term of `weekly_pressure` for **unprotected** quota. For
+account $a$ with weekly window $W_a$, $H_a = \min(\text{horizon}, W_a)$. Protected quota keeps its
+reserve: the pressure is computed on the discretionary view $(c_a - h_a)/\hat L_a$, and a hold
+still decays only as [Reserve planning](#mas-reserve) says. Two accounts of one agent can have
+different horizons (a cheap seat drained in 2 days, a scarce one in 4).
+
+**Life anchor.** The horizon is measured from $\tau_a = \max(\text{window start}, \text{last reset event})$,
+not from the window start alone: after a provider's off-schedule reset the account begins a new
+life and its deadline is $\tau_a + H$, so a mass reset never produces an instant overdue state.
+The deadline is $d_a = \min(t_r, \tau_a + H^{\text{eff}}_a)$.
+
+**Achievability.** The 5-hour constraint bounds throughput. With $\lambda_5 = (1-\mu)\hat C_5 / W_5$
+units per hour (the most the gate lets the account spend, assuming back-to-back windows, so an
+upper bound), the earliest the full weekly limit $\hat L_a$ can be spent is
+$H^{\text{ach}}_a = \hat L_a / \lambda_5$ hours; over $H$ days the account can spend at most
+$H \cdot 24/5 \cdot (1-\mu)\hat C_5$. The planner computes
+
+$$H^{\text{eff}}_a = \min\big(W_a,\ \max(H_a,\ H^{\text{ach}}_a)\big)$$
+
+and uses $H^{\text{eff}}$ in place of $H$ (`MAS-INV12`): the schedule it follows is the fastest
+one that the constraint allows, not an unreachable one. It reports per account `target_deplete_at`
+(from $H$), `attainable_deplete_at` ($\tau_a + H^{\text{ach}}_a$, never later than $t_r$),
+`horizon_unreachable` (when $H^{\text{ach}} > H$) and `cannot_deplete_before_reset` with
+`max_depletable_fraction` $= \min(1, W_a \lambda_5 / \hat L_a)$ (when $H^{\text{ach}} \ge W_a$).
+A realized duty factor $\varphi$ (the share of the last 7 days the 5-hour window was in use) gives
+the more honest figure $\hat L_a / (\varphi\lambda_5)$, reported as `projected_deplete_at`.
+
+**Pressure.** $\text{tf}^{\text{eff}} = \text{clamp}\big((d_a - \text{now})/H^{\text{eff}}_a,\ \epsilon,\ 1\big)$ and
+`weekly_pressure` is $W_{\text{pressure}}\,\text{clamp}(\log_2(\text{rf}^{\text{disc}}/\text{tf}^{\text{eff}}), -2, 5)$
+with the other conventions of the shipped term unchanged (0 when the ratio is not positive).
+
+**Overdue boost.** An account is _overdue_ when $\text{now} > d_a$ and its discretionary remainder
+exceeds 2% of $\hat L_a$. It gets $B_a = W_{\text{over}}\,\min(1,\ (\text{now} - d_a)/O_{\text{sat}})$,
+default $W_{\text{over}} = 20$ (the saturated pressure term is $5 \cdot 5 = 25$) and
+$O_{\text{sat}} = 24$ h: bounded, growing with how overdue. It is a score term and applies only among
+accounts that passed stages 1 to 3 of `MAS-INV1`, so it can raise concurrency on an account only up
+to what the gate admits (`MAS-INV2`). An overdue account that fails the gate gets nothing and is
+reported. **Sustained overdue** (overdue for `sustained-overdue-after`, default 12 h, while its
+$\varphi < 1$) raises `horizon_too_aggressive` with the smallest horizon the realized plan
+supports, $\lceil \hat L_a /(\varphi\lambda_5) \rceil$ rounded up to half a day, because the
+cure is a different setting or more work (the [advisor](#mas-advisor)), not a harder chase.
+
+**Pace feedback.** Within the surplus an account may run ahead of or behind its schedule. The
+required rate is $\rho_{\text{req}} = \min\big(\lambda_5,\ \text{rem}_a / \max(d_a - \text{now}, 1\ \text{h})\big)$
+for $\text{rem}_a$ the discretionary remainder in units, the actual rate $\rho_{\text{act}}$ the
+exponentially weighted consumption rate (half-life 6 h, served plus background), and
+$\pi = \rho_{\text{act}} / \rho_{\text{req}}$. With $s = \log_2 \pi$ and a deadband $\mathrm{db} = \log_2 1.15$,
+
+$$P_a = -W_{\text{pace}}\ \text{clamp}\big(s - \text{clip}(s, -\mathrm{db}, \mathrm{db}),\ -2,\ 2\big),$$
+
+so an account _behind_ its pace gets a positive priority and one _ahead_ a negative one, no effect
+inside the deadband, at most $\pm 2 W_{\text{pace}}$ (default $W_{\text{pace}} = 2$). It is
+slow (the rate is smoothed) and bounded, so it cannot oscillate faster than the smoothing.
+
+**Banked usage-reset tokens.** A token whose headless trigger is confirmed does not extend the
+horizon: it is a second life that begins when the first is depleted, with its own anchor
+$\tau = $ the spend time. Depleting the first life early is what makes the token cashable, which
+is the [concentrate-to-unlock](#weekly-limit-resets-and-capacity-planning-provider-gated) bias; the
+two compose by adding scores, and neither can pass the gate. Unconfirmed tokens count for 0. When
+a provider-wide reset is **announced** for $t_m$, every account's deadline is capped at $t_m$ and a
+token is not cashed if the capacity it would restore before $t_m$, $\min(\hat L_a, \lambda_5 (t_m - t_c))$,
+is smaller than the capacity it would forfeit by expiring.
+
+**Mass resets.** A reset is _off-schedule_ when an observation reports a fresh window while
+$\text{now} < t_r - 2\ \text{h}$ (more than the 1 hour by which a daylight-saving change can move a calendar-based reset); a _mass reset_ is one seen on at least two accounts of a provider
+(at least half of them) within 10 minutes. It is an event: holds are re-planned (the checkpoint
+passed), the life anchors move to the event time, the pace averages restart, and the burst of
+demand after it is bounded by the gate on each account, not by a special rule.
+
+_Worked examples_ ($\hat C_5 = 100\,000$, $\mu = 0.15$, so $\lambda_5 = 17\,000$/h;
+$W_a = 7$ d $= 168$ h; $H = 2$ d $= 48$ h):
+
+1. _Horizon against the full window._ $\hat L_a = 600\,000$ gives $H^{\text{ach}} = 35.3$ h, so
+   $H^{\text{eff}} = 48$ h. One day in with 80% left: $\text{tf}^{\text{eff}} = 24/48 = 0.5$, the ratio is
+   1.6, $\log_2 = 0.678$, term $5 \cdot 0.678 = 3.39$. Over the full window, $\text{tf} = 144/168 = 0.857$, ratio
+   0.933, $\log_2 = -0.0995$, term $-0.50$.
+2. _Unreachable horizon._ $\hat L_a = 2\,000\,000$: $H^{\text{ach}} = 117.6$ h $= 4.9$ d, so the 2-day
+   horizon is `horizon_unreachable` and the schedule follows 4.9 days. $\hat L_a = 816\,000$ is
+   exactly the 2-day limit ($48 \cdot 17\,000 = 816\,000$, which is $9.6 \cdot 100\,000 \cdot 0.85$).
+   $\hat L_a = 3\,000\,000$: $H^{\text{ach}} = 176.5$ h $= 7.35$ d $> 7$ d, so
+   `cannot_deplete_before_reset` with $\text{max\_depletable\_fraction} = 168 \cdot 17\,000 / 3\,000\,000 = 0.952$.
+3. _Overdue._ $\hat L_a = 600\,000$, 3 days in, 40% left (240 000 units, above the 2% floor),
+   $d_a$ at day 2: overdue 24 h, boost $20 \cdot \min(1, 24/24) = 20$; at 12 h overdue, 10. The
+   pressure term is saturated at 25. A fresh-window account scores at most $10$ (`new_window_bonus`) $+$ its own pressure.
+4. _Pace._ 320 000 units remain and 20 h to the deadline: $\rho_{\text{req}} = 16\,000$ (below
+   $\lambda_5$). With $\rho_{\text{act}} = 6\,400$, $\pi = 0.4$, $s = -1.322$, $\mathrm{db} = 0.2016$,
+   $P = -2(-1.322 + 0.2016) = +2.24$ (behind). With $\rho_{\text{act}} = 24\,000$, $\pi = 1.5$,
+   $s = 0.585$, $P = -2(0.585 - 0.2016) = -0.77$ (ahead). With $\pi = 1.1$ ($s = 0.1375 < 0.2016$), $P = 0$.
+5. _Mass reset._ The window started at $t_0$ and a mass reset arrives at $t_0 + 84$ h with the
+   new reset 168 h later. Anchored to the window start the deadline $t_0 + 48$ h is 36 h in the
+   past (overdue at once). Anchored to the event, $d = t_0 + 84 + 48 = t_0 + 132$ h.
+
+<a id="mas-integration"></a>
+
+#### Integration into selection
+
+Serves: MAS-AREQ1, MAS-AREQ2, MAS-AREQ3, MAS-AREQ4, RAR-AREQ4, RAR-AREQ6, RAR-AREQ8.
+
+**Composition** (`MAS-INV1`). A launch is decided in four stages, each acting only on what the
+previous one left:
+
+1. _Eligibility_: the hard exclusions of `Auto`, the named account, session affinity, the
+   repository policy, tenant scope, the entitlement exclusion of `MAS-AREQ6` (rule 0 below) and
+   rule 1 below. Nothing after this stage adds a candidate.
+2. _Five-hour admission_ ([Five-hour admission](#mas-admission)): keeps the candidates that fit
+   their account's remaining 5-hour capacity. If none does, the fail-open path of that section
+   applies (interactive: least-harm account with a warning; scheduled: bounded wait; at the proxy
+   as described there), and the stages below rank the least-harm set.
+3. _Reserve tier_ (rule 2): among the admitted, non-holders rank before holders.
+4. _Score_: `Auto`'s components with the changes of rule 4 and the terms of
+   [Depletion horizon and pace](#mas-horizon): `weekly_pressure` on the horizon and the
+   discretionary view, the overdue boost, the pace term, `w_surplus`, `w_model_need`.
+
+So a gate-passing holder beats a non-holder that fails the gate (`ReserveBreached` on the holder),
+and an overdue account that fails the gate is not drawn: the 5-hour constraint is never
+outbid (`MAS-INV2`). Stage 2 binds new sessions only (`MAS-INV3`).
+
+**Inputs added to `select_assignments`.**
+
+- `AdmissionInputs`: per account the 5-hour window reading and its age, $\hat C_5$, the live
+  sessions with their burn, and the gate state; per slot the `SessionForecast` of the
+  [estimator](#mas-burn) and the launch class. Without them, stage 2 is `Unavailable` and the
+  concurrency cap applies.
+- `ReservePlan`: per scarce model, the hold path per account (piecewise in time, see
+  [Staleness](#mas-placement)) and the floor; read-only. `select_assignments` in
+  `crates/ah-credentials/src/selection.rs` returns account names only (`AccountAssignment`), so
+  the reasons below are produced by its callers from the plan the library returns with the
+  ranking.
+- `ModelIntent { requested: Option<ModelId>, likely: Vec<(ModelId, f32)>, substitutable: bool }`,
+  per slot: `requested` from `--model`, a repository or agent default, or the session's current
+  model; `likely` from the agent's configured default and the session's history when none is
+  named; `substitutable` when the session accepts another model.
+
+**Rules**, added to `Auto` and evaluated in this order:
+
+0. _Entitlement exclusion_ (`MAS-AREQ6`, [Entitlement gating](#mas-entitlement)): an account whose
+   entitlement state for the session's need is `not_entitled`, `not_entitled_last_known`, or
+   `unknown` where the need requires a known entitlement, is removed from the candidates before
+   any other rule, for every launch class; the way through is the explicit confirmation or naming
+   of the escalation, never a score. Unlike rule 1 this exclusion does not relax when it would
+   leave no candidate, because its staleness is already bounded by the state function and an
+   interactive launch is answered by the escalation instead. A named account is not removed: it proceeds
+   with a warning.
+1. _Access exclusion_ (narrow): an account the operator excludes for the `requested` model
+   (`exclude-models`) is a hard exclusion. An account whose map says `denied` from an observation
+   is excluded only while another candidate remains; otherwise the exclusion is ignored (audit
+   `model_access_unknown`) so that a stale denial can never leave a launch with no account.
+   `unknown` and `granted` are never excluded.
+2. _Reserve protection_: a slot is _expected to draw_ $d$ units (the median draw of a session of
+   that agent over 30 days, in $u_M$). For a slot that is not $M$-pinned, an account is a
+   **holder** when its discretionary quota $c_a - h_a$ is below $d$; it re-enters the ordinary pool
+   only when $c_a - h_a \ge 1.5\,d$ (a hysteresis band against flapping). A holder is a
+   **last-resort** candidate: ranked below every non-holder candidate, whatever the scores. An
+   account with a hold but enough discretionary quota is an ordinary candidate scored on the
+   discretionary view (rule 4). When only holders remain, the best-scoring holder is drawn anyway
+   and the reason is `ReserveBreached`: the reserve never refuses a launch (the same fail-open
+   rule as `PolicyFallbackMostRecentlyUsed` locally and `load_fallback` at the proxy).
+3. _Model need_: for an $M$-pinned slot, accounts without access are excluded by rule 1 and the
+   remaining pool is scored by the ordinary components on the full view. `w_model_need` adds a
+   bonus to pool accounts for a slot whose `likely` mass on $M$ is high but whose model is not
+   named, so that an unnamed session lands where its probable model is reachable.
+4. _Scoring_: `weekly_pressure` is computed on the discretionary view for non-pinned slots
+   ([Reserve planning](#mas-reserve)); all other components are unchanged.
+
+**New `PolicyWeights`**: `w_reserve` (the soft counterpart of rule 2, used for ordering among
+holders), `w_model_need` (rule 3), `w_surplus`, `w_over`, `w_pace` and the horizon, margin and
+queue settings of [Operator controls](#mas-controls); all default to values chosen with the
+simulation harness ([Experiments](#mas-experiments)).
+Hard exclusions are unchanged: nothing here can add an account to a set the hard exclusions or
+the repository policy removed.
+
+**New `SelectionReason` variants** (additive). There are two enums today, and both change:
+`SelectionReason` in `crates/ah-cli/src/agent/credential_selection.rs` (the local launchers,
+`Display`-formatted) gains `ReserveProtected { model }` (a non-holder was preferred because a hold
+existed), `ModelAccess { model }` (chosen as the account that reaches the model),
+`ReserveBreached { model }`, `ModelAccessUnknown` (planning degraded, current `Auto`),
+`FiveHourAdmitted` (the gate admitted and its load is in the audit event),
+`FiveHourUnavailable { why }` (cap applied), `FiveHourOverride { overshoot }` (nothing passed or
+the operator insisted), and `Deferred { eta, cause }` (the only non-account answer, for scheduled
+or automated launches).
+`SelectionReason` in `crates/llm-api-proxy/src/remote/selection.rs` is `Copy` with a wire
+spelling (`as_str`/`parse`), so it gains payload-free variants `reserve_protected`,
+`model_access`, `reserve_breached`, `model_access_unknown`, `five_hour_admitted`,
+`five_hour_unavailable` and `five_hour_override`, and the model id travels in a
+separate optional `selection_model` field of the capture-session answer (the override's
+`selection_warning` and the deferral's `409 remote_proxy_admission_deferred` are described under
+[Five-hour admission](#mas-admission)). The two enums stay
+distinct; the parity test compares the reason kind and model.
+
+**Mid-session model switches.** The selector is consulted when a session is bound and when the
+runtime switcher re-binds. A session on account $a$ that switches to a model $a$ cannot serve
+(`denied`) is re-bound by the same path as a rate-limit switch (RAR-AREQ4), subject to the
+repository policy, choosing among `Pool(M)` with rule 3; an `unknown` access is tried on the
+current account first. A session that switches to a scarce model counts as an $M$-pinned slot from
+then on.
+
+**Affinity and wait-out.** The hold constrains **new bindings only**: steps 4 and 5 of the proxy
+selection, local `select_assignments`, and a runtime switch's choice of target. A session already
+bound to a holder (RAR-AREQ6 affinity record, `associated_account`, a named `--account`) keeps
+running, and its draw is ordinary consumption of the account; the plan accounts for it in the next
+run. A long bound session can therefore drain a hold below the floor between runs. The next run
+re-places the floor on the remaining pool accounts, raises `reserve_underfunded` when it cannot,
+and never evicts a session; the effect is bounded by the in-flight margin $m$ per run, not
+silently absorbed. At the proxy, step 5 (load fallback) ignores holds, as it ignores the other soft
+terms, and keeps its reason. The wait-out rule (RAR-AREQ8) is unchanged: it compares the reset time to $N$ minutes and
+keeps the associated account. When it decides to _switch_, the alternates are ranked by rules 1 to 4
+above, so a switching non-pinned session avoids holders.
+
+**Observability.** `ah credentials status` and the WebUI Credentials page add, per scarce model:
+the pool, the hold per account and the floor, days to the next checkpoint, the cover $N_a$, the
+forecast $Q_{p50}/Q_{p90}$ against the demand so far this window, `confidence`, plan age, mode, and
+the last decisions (`ReserveProtected` and `ReserveBreached` counts), and `reserve_infeasible`
+or `reserve_underfunded` (holds drained below the floor by bound sessions) when raised. Metrics:
+forecast coverage and pinball loss per model, breaches per day, and `model_cut_off` events (the
+outcome that `MAS-AREQ1` forbids). Audit events `reserve_plan_computed`, `reserve_hold_applied`,
+`reserve_breached` and `reserve_infeasible` carry model id, account id, amounts and plan epoch,
+never content.
+
+<a id="mas-placement"></a>
+
+#### Placement: one planner library, two selection sites
+
+Serves: MAS-AREQ1, MAS-AREQ2, MAS-AREQ4, MAS-CON1, RLP-AREQ1 (gap G1).
+
+**One library.** A pure crate, `ah-capacity-planner` (no I/O; depends on `ah-account-limits` types),
+holds the access-map rules, the estimator, the floor and the placement. `ah-credentials` calls it
+from `select_assignments`; the proxy host calls the same entry points from its step 4 of
+[Remote-LLM-Proxy-Account-Selection.md](Remote-LLM-Proxy-Account-Selection.md#which-account-a-session-gets).
+There is no second implementation of any formula.
+
+**Model intent at the proxy.** The proxy binds an account when the capture session opens, before
+any request carries a model. The opening request therefore gains an optional `model` field (a
+`model_id` only, from `--model`, the repository or the agent default); absent, `likely` comes from
+the host's agent default and the history of the AH session id. A later request for a model the
+bound account denies is a model-not-available fault and re-binds through the runtime switch
+(RAR-AREQ4). This is an addition to the G1 protocol and is listed under the data-contract questions.
+
+**Who computes.** The component that owns the account limits store for the account set: the server
+when the org uses it (multi-device sync, AL17), otherwise the daemon of the device or proxy host
+that holds the accounts. Without a server, an account used from two sites (a device and a proxy
+host that both hold its credential) has two owners that cannot see each other's demand; each plans
+with its own demand and the outcome is claimed per site only. The operator can name the owner
+(`planner-owner`), and the plan then excludes the other site's accounts from its holds. It runs on a timer (every 10 minutes) and on events (a window reset, a
+`limited` observation, an access-map change). The result is a `reserve_plan` row set: `org_id`,
+`model_id`, `owner`, `term`, `epoch`, `computed_at_ms`, `valid_until_ms`, `mode`, `confidence`, and
+per account the hold path `(from_ms, hold)` breakpoints derived from $F_M(t)$ and its placement.
+A site applies a plan only in the order of `(term, epoch)` (`MAS-INV14`): an owner that takes over
+(after a partition or a rename of `planner-owner`) starts a higher `term`, so a delayed plan of the
+previous owner, even with a higher `epoch`, is ignored, and the holds of two owners are never
+merged. A partitioned owner keeps planning for the accounts it can see; the sites it cannot reach
+fall back to their last plan and then to the current `Auto` as under Staleness.
+
+**How each site gets it.**
+
+- _Local launches_ (`ah agent start`, the direct launchers) read the plan from the local daemon
+  database, which is the synced copy when AL17 is on.
+- _The proxy host_ reads it from its own database. When the host is the AL17 server, or a sync
+  device of it, this is the same row set; a host that runs alone computes its own plan from its
+  own limit book and the demand of the devices that route through it.
+- _Demand_ for a model is observed where requests are served; when accounts are used both locally
+  and through the proxy and one owner exists (the server, or a named `planner-owner`), that owner
+  sums both, so the two sites never plan the same account separately.
+
+**Policy classes.** The pool is filtered by repository policy per session (RAR-AREQ1/2), so the
+plan is computed for the full pool and for each distinct policy class seen in the last 7 days
+(`allowed-accounts` sets, kept as opaque class ids, not repository names); a session uses the plan
+of its class, or the full-pool plan with holds restricted to permitted accounts.
+
+**Concurrency.** The hold is a floor in absolute units, not a lock. Two selectors drawing in
+parallel can overshoot by at most their in-flight draw over the staleness bound; the floor adds a
+safety margin $m = n_{\text{sel}} \cdot b_{\max} \cdot \tau$ (selectors, largest per-session burst
+rate, plan staleness bound). The proxy keeps serializing unnamed openings (its existing rule), so
+within one site the cap holds exactly. Locally the admission test and the registration of the
+admitted session in the session registry are one transaction per account, so two `ah agent start`
+processes on one device cannot both pass on the same snapshot (`MAS-INV13`). Sites are different:
+each site that holds the account's credential decides from its own snapshot. For an account
+selected from $n_{\text{sel}} > 1$ sites whose sessions reach each other's live set within the
+reading interval, the gate reduces $R_{\text{eff}}$ by $(n_{\text{sel}} - 1)\,\hat E_{0.9}$, the
+agent's 0.9 projected spend of one session (one candidate in flight per other site). Where the sites
+cannot see each other's sessions, each site tests against $1/n_{\text{sel}}$ of the budget, so
+the sum of what they admit never exceeds it, at the price of an idle share at a quiet site; the
+operator can instead name one admission owner (`planner-owner`) that all sites ask.
+
+**Staleness and fail-open.** The plan carries its hold path, so a stale plan still decays with the
+clock. It is honored until `valid_until_ms` plus a grace of 6 hours, then ignored: selection is the
+current `Auto`, with the audit note `reserve_plan_stale`. A missing, unparsable or unauthorized
+plan is the same case.
+
+**Admission, horizon and pace at both sites.** Stage 2 and the horizon terms are computed by the
+same library at both sites, from the site's own inputs, and are _not_ part of the stored plan: the
+admission reads the live window reading, the live sessions and the estimator at selection time, so
+a stale or missing plan never disables it. Locally the inputs come from the daemon database (limit
+store, session registry, gate state row); at the proxy host from its limit book (every response it
+serves refreshes the 5-hour reading, so its telemetry is usually fresher than a device's), its
+open capture sessions and an in-memory gate state. The estimator's weights are trained where the
+session history lives (the planner owner) and read as a small versioned artifact (`burn_model`,
+at most 1 MiB); a host without one uses rungs 2 to 4. The opening request gains, besides `model`,
+the optional fields `launch_class` (`interactive` by default), `deferral_age_ms`, and `burn_hint`
+(`burn_p90`, `total_p90`, `model_version`), the numbers the device's own estimator computed from
+the task description, so that no description and no feature leaves the device toward the proxy.
+The proxy clamps a hint from below at one fifth of its own 0.9 burn for the stratum and ignores a
+hint with an unknown `model_version`, so a device cannot buy admission with a forged estimate beyond that bound; the
+live burn it observes replaces the hint after 30 minutes. Fail-open is per mechanism: a missing
+reading makes the gate `Unavailable` (the cap), a missing estimate rung 4, a missing plan the
+current `Auto` for holds, and none of the three affects the others.
+
+**Opening protocol.** An opening is idempotent on `(agent, ah_session_id)`: the proxy's affinity
+record (step 2) answers a repeat with the same account and adds no load, and a `409` creates no
+state except the gate row and an audit event, so a retry is a fresh test that carries
+`deferral_age_ms`. The proxy rejects unknown request fields today (`deny_unknown_fields` on
+`CaptureSessionRequest`), so a device sends `model`, `launch_class`, `deferral_age_ms` and
+`burn_hint` only to a proxy host that advertises them
+([question 27](#data-contract-questions-for-account-limits)); a proxy answers `409` only to an
+opening whose `launch_class` is not `interactive`, and only a device that understands the answer
+sends one. The error code follows the `remote_proxy_*` family:
+`remote_proxy_admission_deferred` with `retry_after_ms` and `cause`.
+
+**Cross-tenant safety.** Plan rows, buckets and the access map are `org_id`-scoped like the limit
+store. The proxy answers a device with the bound account and `selection_reason` only, never the
+hold, the floor or another account's usage. A device sees holds only for accounts it may already
+see in the limit store.
+
+<a id="mas-advisor"></a>
+
+#### Capacity-balance advisor (staged)
+
+Serves: MAS-AREQ5.
+
+_Hypothesis_ (to be validated, [register E18/E19](#mas-register)): the two quantities the operator
+pays for, accounts and hosts, leave different fingerprints in the waiting times, so splitting the
+wait by cause says which one is short; and a lever's effect can be estimated by replaying the
+recorded week through the same selection library with the lever applied.
+
+**Inputs from this spec**: the admission outcomes and queue waits (cause `five_hour`), the
+quota use and the projected waste of the [horizon](#mas-horizon), the idle account-hours. **Inputs
+from outside this spec**, which it consumes and does not define: the task backlog, host CPU and
+RAM capacity and utilization, and the reason a queued task waits for resources, all owned by the
+scheduler and fleet specs ([Scheduled-Tasks.md](Scheduled-Tasks.md),
+[Task-Resource-Management.md](Task-Resource-Management.md),
+[Self-Hosted-Fleet.md](Self-Hosted-Fleet.md), [Task-Orchestration-SDK.md](Task-Orchestration-SDK.md)).
+The minimal read interface it needs from them is `FleetLoadSnapshot { queued: [{ class, waiting_since_ms, blocked_on }], host_cpu_used, host_cpu_total, host_ram_used, host_ram_total }`
+with `blocked_on` one of `resources`, `schedule`, `dependency`; the admission wait is added by this
+spec as `five_hour`. Without the snapshot the advisor reports only what the quota side shows.
+
+**Stage 1 (signals only).** Per day and per hour, per agent:
+
+- $W_{\text{5h}}$: minutes launches waited because every permitted account failed admission, per account;
+- $W_{\text{res}}$: minutes launches waited for CPU or RAM (from the scheduler);
+- $u$: served units over the most the gates allow, $\sum_a (1-\mu)\hat C_5 \cdot 24/5$ per day;
+- $w$: the projected wasted fraction at the next resets ([horizon](#mas-horizon));
+- $z$: account-hours with load $L_a < 0.3$ while no launch waited (idle with no work).
+
+Diagnosis (defaults are hypotheses): _accounts short_ when $W_{\text{5h}} \ge 20$ min per account-day and
+$W_{\text{res}} < 10$; _hosts short_ when $W_{\text{res}} \ge 20$ min and $W_{\text{5h}} < 10$ and gate load
+is low; _both short_; _excess quota_ when $u < 0.4$, $w > 0.25$ and no launch waited, for two
+consecutive windows; _balanced_ otherwise; _insufficient data_ below 3 days of signals. Stage 1
+changes nothing and recommends nothing.
+
+**Stage 2 (recommendations).** Each lever has a cost model that the operator fills in
+(`[credentials.capacity-advisor.levers]`; no price is shipped): cost to pull, lead time, whether
+and how fast it reverses, and the effect model.
+
+- _Plan more work_: operator time only; immediate; reversible; absorbs idle quota up to the
+  projected waste.
+- _Raise CPU/RAM_: host-hours at the operator's rate; minutes to hours; reversible by the hour;
+  removes $W_{\text{res}}$ in proportion to the added slots.
+- _Lower CPU/RAM_: saves host-hours; reversible; offered only when utilization is low and
+  $W_{\text{res}} = 0$.
+- _Add an account_: subscription price; a monthly commitment and hours to days of credential
+  onboarding; reversible at a billing boundary; adds $\lambda_5$ per hour and $\hat L$ per window.
+- _Remove an account_: saves its price; effective at the billing boundary; refused when it would
+  leave a scarce model's pool infeasible ([Reserve planning](#mas-reserve)).
+
+The recommendation is the lever with the lowest cost per unit of wait or waste removed, with the
+effect estimated by replaying the last 7 days of recorded metadata through the same library with the
+lever applied, and it is withheld when the data are insufficient or the estimated effect is
+within the replay's own noise.
+
+<a id="mas-extension"></a>
+
+#### Extension point: review-bench
+
+Serves: MAS-CON4, MAS-AREQ1.
+
+A future review-bench campaign is expected to publish per-model review value scores and review
+demand forecasts. The planner defines an optional input and **does not depend on it**:
+
+- `ModelValueWeight { model_id, v }`: multiplies $c_u$ in $q^\*$ (default $v = 1$).
+- `ExogenousDemand { model_id, from_ms, to_ms, units_p50, units_sigma, source }`: added to the
+  usage-based forecast, $\hat D = \hat D_{\text{usage}} + \hat D_{\text{exo}}$, variances summed.
+  Sessions tagged `scheduled:<campaign>` are removed from the baseline so the same demand is not
+  counted twice.
+
+- `ExogenousDemand` also carries `kind`: `mandatory` (the model is required, such as a planned adversarial review on a named model) or `discretionary`. Only `mandatory` enters the floor ([Mandatory demand](#mas-surplus)); a campaign's `units_p50` and `units_sigma` come from the aggregate of the [estimator](#mas-burn) when it was not given.
+
+Absent inputs mean $v = 1$ and $\hat D_{\text{exo}} = 0$, which is the behavior without them.
+A campaign registered by an operator (a scheduled `ah review codebase` run) uses the same record.
+
+<a id="mas-controls"></a>
+
+#### Operator controls and autonomy
+
+Serves: MAS-AREQ1, MAS-AREQ2, MAS-AREQ3, MAS-AREQ5.
+
+```toml
+[credentials.capacity-planner]
+# off: no plan. advise: compute and show "would hold", change nothing.
+# enforce: apply holds. Default: off, until the operator approves enforcement.
+mode = "off"
+quantile = 0.9            # overrides the derived q*; omit to derive it
+scarce-pool-max = 2
+min-confidence = 0.3      # below this a model is advisory even in enforce mode
+max-hold-fraction = 0.8   # total hold of a model never exceeds this share of the pool's capacity
+planner-owner = ""        # device or proxy host that plans, when there is no server
+plan-valid-for = "30m"
+stale-grace = "6h"
+
+[credentials.capacity-planner.models."orion-max"]
+value-weight = 1.0
+mode = "enforce"          # per-model override
+pin-hold = ["agy:a1"]     # operator-chosen holder, until released
+min-hold = 50             # floor in units when the forecast is zero or absent
+```
+
+`ah credentials reserve [--model M]` shows the plan; `--release M` drops it until the next
+checkpoint; `--hold ACCOUNT:UNITS --until TIME` sets a manual hold. Because the plan changes the
+spend pattern, `mode` rides the same autonomy dial as the reset planner
+([Credential-Automation.md](Credential-Automation.md)): off by default, `advise` shows the
+recommendation ("hold 210 on `agy:a1` for `orion-max`"), `enforce` is opt-in.
+
+The new mechanisms have their own switches, each defaulting to `off` until the operator approves
+enforcement, and each with `advise` (compute, show, change nothing):
+
+```toml
+[credentials.admission]
+five-hour-gate = "off"        # off | advise | enforce
+safety-margin = 0.15          # mu
+burn-quantile = 0.9
+telemetry-max-age = "15m"
+concurrency-ceiling = 8       # per-account ceiling while the gate is available; the cap otherwise
+reopen-band = 0.05            # h
+queue-max-wait = "30m"
+max-total-deferral = "5h30m"
+queue-max-depth = 1000        # waiting set; beyond it a request is handed back as deferred
+
+[credentials.burn-estimator]
+features = "project"          # off | project | description (hashed words; numbers only leave the device)
+table-bits = 15
+
+[credentials.depletion]
+horizon = "2d"                # default target; per-agent and per-account overrides below
+overdue-weight = 20
+overdue-saturation = "24h"
+pace-weight = 2
+pace-deadband = 0.15
+sustained-overdue-after = "12h"
+announced-resets = []         # provider-wide reset instants the operator knows
+
+[credentials.depletion.accounts."agy:a1"]
+horizon = "4d"
+
+[credentials.capacity-advisor]
+stage = "off"                 # off | signals | recommend
+```
+
+`ah credentials admission [--account A]` shows each account's load, the live burn and the queue;
+`ah credentials depletion` shows the target, attainable and projected depletion times per account.
+<a id="mas-safety"></a>
+
+#### Threat and safety
+
+- Metadata only: counts, model ids, account ids, times. The planner reads no credential, no prompt
+  and no response body, and runs where the limit store already runs.
+- The plan cannot reveal per-account usage across tenants ([Cross-tenant safety](#mas-placement)).
+- It cannot widen a session's reach: holds only reorder or fall back inside the set the hard
+  exclusions and the repository policy leave (RAR-AREQ1-4).
+- Every decision names its reason (`SelectionReason`) and plan epoch and is logged as an audit
+  event, so a surprising routing can be explained after the fact.
+- A wrong forecast costs capacity, not correctness: the worst cases are an idle hold (bounded by
+  `max-hold-fraction`) and a breach that falls back to current behavior.
+- Admission and the horizon read the same metadata and bind new sessions only; the worst cases are
+  an unnecessary wait or override (bounded by `queue-max-wait` and `max-total-deferral`, never a
+  refusal of an interactive launch) and a breach that the cap would also have allowed.
+- The estimator's description features are hashed with an organization key on the device that holds
+  the text, only the predicted numbers reach a proxy host, the label rows (counts and numbers) reach
+  only the organization's planner owner and are deleted after 90 days, and a forged `burn_hint` is
+  bounded below
+  ([Placement](#mas-placement)); a hostile observation is bounded by `MAS-INV10`.
+
+<a id="mas-register"></a>
+
+#### Design element register
+
+Every mechanism is a hypothesis. Each record names the requirement it serves, why it should work,
+the validation (`SEL-T-*` tests of the [test strategy](Account-Selection-Test-Strategy.md) and the
+[experiments](#mas-experiments) `X1`..`X12`), the acceptance threshold or decision rule, and the
+fallback if it fails. A fallback is always the neutral behavior of `MAS-INV4`: the mechanism
+contributes nothing and the current `Auto` decides.
+
+- **E1 — Model-access map and its source precedence** ([map](#mas-access-map)).
+  _Serves_ AREQ1, AREQ4. _Hypothesis_: five sources in a fixed strength order recover which
+  accounts reach a model without spending quota, and an `unknown` or stale denial is harmless
+  because it is never an exclusion when it would leave no candidate. _Validation_: SEL-T-414,
+  SEL-T-415, SEL-T-701. _Threshold_: precedence table exact; zero launches left without an account
+  by a stale denial. _Fallback_: no `granted` account gives plain `Auto`.
+- **E2 — Seasonal lognormal demand forecast with backtested spread** ([forecast](#mas-forecast)).
+  _Serves_ AREQ1. _Hypothesis_: hourly buckets with a weekly shape and a lognormal cumulative
+  demand give a usable upper quantile at 1 to 7 day horizons. _Validation_: SEL-T-306, SEL-T-307,
+  experiment X2. _Threshold_: coverage of $Q_{0.9}$ within 5 points of 0.9 over the backtest, pinball
+  loss no worse than the empirical-quantile alternative by more than 5%. _Fallback_: the empirical
+  block-resample quantile; failing both, no plan for the model.
+- **E3 — Newsvendor service quantile $q^\*$** ([objective](#mas-reserve)). _Serves_ AREQ1.
+  _Hypothesis_: the cost ratio of unmet demand to idle hold fixes $q$ better than a constant.
+  _Validation_: SEL-T-413, X3. _Threshold_: the derived $q^\*$ beats the fixed 0.9 on expected cost
+  in simulation, or the constant is kept. _Fallback_: the operator's `quantile`, default 0.9.
+- **E4 — Pool-level floor placed on the latest-reset account first** ([placement](#mas-reserve)).
+  _Serves_ AREQ1, AREQ3. _Hypothesis_: holding the quota forfeited last leaves earlier-resetting
+  quota free to deplete, so waste falls without losing reachability. _Validation_: SEL-T-401,
+  SEL-T-409, SEL-T-416, SEL-T-417, X3. _Threshold_: reachability at least $q - 0.02$ per binding
+  checkpoint and waste no worse than the spread alternative by more than 2 points. _Fallback_:
+  spread proportionally to capacity, then a per-account floor.
+- **E5 — Hold change threshold (5%) and holder hysteresis band (1.5 draws)**
+  ([release](#mas-reserve), [rules](#mas-integration)). _Serves_ AREQ1, AREQ4. _Hypothesis_: a
+  deadband stops holder/non-holder flapping on a steady trace at a small cost in reserve accuracy.
+  _Validation_: SEL-T-408, SEL-T-410, X5. _Threshold_: at most 2 transitions per account per window
+  plus 1 per checkpoint on steady traces. _Fallback_: widen the band to 2 draws.
+- **E6 — Mandatory/discretionary split, projected surplus and premature-depletion ledger**
+  ([surplus](#mas-surplus)). _Serves_ AREQ1, AREQ3. _Hypothesis_: planned work plus the historical
+  mandatory share is a better floor input than one share applied to all history, and a ledger of
+  cut-off weeks corrects a systematically low forecast. _Validation_: SEL-T-301..SEL-T-304,
+  SEL-T-310, SEL-T-311. _Threshold_: surplus worked examples exact; with a ledger, model outage
+  probability within the AREQ1 bound on traces with a planted under-forecast. _Fallback_: $\theta_M Q_q$
+  only (the base floor).
+- **E7 — Hashed linear quantile estimator of burn and total** ([estimator](#mas-burn)).
+  _Serves_ AREQ2, AREQ3. _Hypothesis_: a $2^{15}$-bucket model on description words and
+  project/agent/model features predicts the 0.9 quantile of burn within the calibration band after
+  about 100 sessions, and the total only weakly. _Validation_: SEL-T-201..SEL-T-217, X1, X9.
+  _Threshold_: burn 0.9-head coverage in $[0.85, 0.95]$ and pinball skill over the stratum prior
+  at least 0.2 on workloads where classes explain at least 60% of the log variance; total
+  coverage in $[0.85, 0.95]$ and skill at least 0; budgets 1 MiB, 50 microseconds per prediction at
+  600 features. _Fallback_: the per-project exponentially weighted stratum (rung 2), then the
+  agent pool, then the catalog default, then the concurrency cap.
+- **E8 — Progress and live-burn refinement** ([progress](#mas-burn)). _Serves_ AREQ2.
+  _Hypothesis_: observing a session's own rate for 30 minutes beats the launch-time prediction, and
+  a session that outlives its median keeps going. _Validation_: SEL-T-209, SEL-T-210, SEL-T-116.
+  _Threshold_: breach rate with refinement not above that without, in every family of the
+  catalog. _Fallback_: the launch-time upper quantile for the whole session.
+- **E9 — Admission formula** ([admission](#mas-admission)). _Serves_ AREQ2. _Hypothesis_:
+  $\sum E_i + E_c + \delta T \le (1-\mu) R_{\text{eff}}$ with 0.9 burn quantiles bounds the breach
+  rate by $\beta$ at a margin $\mu$ near 0.15 and admits at least 90% of the load a clairvoyant
+  gate would. _Validation_: SEL-T-101..SEL-T-106, SEL-T-109, SEL-T-115..SEL-T-118, X4.
+  _Threshold_: breach $\le \beta = 2\%$ calibrated; ceilings at 3x and 10x error as in the strategy;
+  throughput at least 0.9 of the clairvoyant gate. _Fallback_: `Unavailable`, the concurrency cap.
+- **E10 — Gate hysteresis (closed state, 5% band)** ([admission](#mas-admission)). _Serves_ AREQ2,
+  AREQ4. _Hypothesis_: a sticky denial damps admit/deny flapping under noisy telemetry. _Validation_:
+  SEL-T-107, SEL-T-119, SEL-T-122, X5. _Threshold_: at most 4 admit/deny flips per hour per account
+  at 10% multiplicative noise, with at most 3% of capacity left idle by it; no request waits
+  because of the closed state alone on an idle account. _Fallback_: no state (the pure threshold).
+- **E11 — Interactive offer/warn and scheduled queue** ([admission](#mas-admission)). _Serves_
+  AREQ4, AREQ2. _Hypothesis_: offering a passing account, then a warning, never strands the
+  operator; a bounded queue with backfill never starves. _Validation_: SEL-T-110..SEL-T-114,
+  SEL-T-621, SEL-T-623, X7. _Threshold_: AREQ4's measures; p95 queue wait under 0.8 load at most the
+  smaller of `queue-max-wait` and the eta, plus 60 s; mandatory scheduled work waits no longer
+  under saturating discretionary load than without it, plus 60 s. _Fallback_: launch on the
+  lowest-load account with `five_hour_override`.
+- **E12 — Depletion horizon with achievable relaxation** ([horizon](#mas-horizon)). _Serves_
+  AREQ3. _Hypothesis_: a 2-day horizon in the pressure term, relaxed to the achievable horizon,
+  drains faster than the full window without extra breaches. _Validation_: SEL-T-501..SEL-T-503,
+  SEL-T-511..SEL-T-514, X6. _Threshold_: waste within 3 points of the offline optimum with
+  breach rate unchanged. _Fallback_: the full-window pressure (shipped behavior).
+- **E13 — Overdue boost shape and cap** ([horizon](#mas-horizon)). _Serves_ AREQ3. _Hypothesis_: a
+  linear boost saturating at 24 h pulls overdue accounts in without beating the gate. _Validation_:
+  SEL-T-504, SEL-T-505, SEL-T-511, X6. _Threshold_: overdue accounts drawn down within 1.5 times
+  the optimum; zero admissions beyond the gate. _Fallback_: weight 0.
+- **E14 — Pace-priority function** ([horizon](#mas-horizon)). _Serves_ AREQ3. _Hypothesis_: a
+  smoothed, deadbanded rate ratio lifts accounts behind schedule without oscillation. _Validation_:
+  SEL-T-506, SEL-T-507, X6. _Threshold_: Jain's fairness index of spread among equally-situated
+  accounts at least 0.98, and no oscillation (no sign change of $P_a$ faster than the smoothing).
+  _Fallback_: weight 0.
+- **E15 — Mass-reset and banked-token handling** ([horizon](#mas-horizon)). _Serves_ AREQ3.
+  _Hypothesis_: anchoring the deadline to the latest reset event avoids a false overdue state, and
+  a capped deadline at an announced reset avoids wasted tokens. _Validation_: SEL-T-503,
+  SEL-T-508, SEL-T-509, X10. _Threshold_: zero false overdue accounts after an off-schedule reset;
+  no token cashed below the stated benefit. _Fallback_: ignore announced resets and tokens.
+- **E16 — Planner-owner placement and policy classes** ([placement](#mas-placement)). _Serves_
+  AREQ1, CON1. _Hypothesis_: one owner of the limits store avoids two planners drawing the same
+  account. _Validation_: SEL-T-411, SEL-T-412, SEL-T-620, SEL-T-624, SEL-T-625. _Threshold_: overshoot of the
+  floor at most the margin $m$; overshoot of the 5-hour budget at most $(n_{\text{sel}}-1)\,\hat E_{0.9}$ between sites that see each other, none between sites that do not; a plan of a superseded term is never applied. _Fallback_: each site plans for itself,
+  claimed per site only.
+- **E17 — Capture-session hints: `model`, `launch_class`, `burn_hint`, `deferral_age_ms`**
+  ([placement](#mas-placement)). _Serves_ CON1, AREQ2, AREQ4. _Hypothesis_: three optional fields
+  let the proxy decide as the local launcher does. _Validation_: SEL-T-112, SEL-T-606, SEL-T-708.
+  _Threshold_: parity test passes on every fixture; a hint can lower the proxy's 0.9 burn by no
+  more than a factor 5; a proxy that does not advertise the fields never receives them. _Fallback_: fields absent means the proxy's own estimate and the interactive
+  class.
+- **E18 — Advisor stage 1: signals and diagnosis** ([advisor](#mas-advisor)). _Serves_ AREQ5.
+  _Validation_: SEL-T-801..SEL-T-804, SEL-T-808, X8. _Threshold_: precision and recall at least 0.9
+  on labeled synthetic fleets; stable (no flip under noise within the deadband). _Fallback_: report
+  the raw signals without a diagnosis.
+- **E19 — Advisor stage 2: lever cost models and counterfactual replay** ([advisor](#mas-advisor)).
+  _Serves_ AREQ5. _Validation_: SEL-T-805..SEL-T-807, X8. _Threshold_: the replay's predicted wait
+  and waste change within 20% of the simulated outcome of applying the lever, and no recommendation
+  inside the replay noise. _Fallback_: stage 1 only.
+- **E20 — Concurrency ceiling when the gate is available (default 8)** ([admission](#mas-admission)).
+  _Serves_ AREQ2. _Hypothesis_: a ceiling bounds the damage of a wrong estimate. _Validation_:
+  SEL-T-116, SEL-T-106. _Threshold_: at 10x under-estimation the ceiling cuts the breach rate by
+  at least a third against no ceiling and is no worse than the cap alone (`MAS-AREQ2`).
+  _Fallback_: a lower ceiling, down to the cap.
+
+- **E21 — Entitlement fact, per-provider signal contract and plan catalog**
+  ([entitlement](#mas-entitlement)). _Serves_ AREQ6, CON2. _Hypothesis_: the plan label alone,
+  read from each provider's existing credential or usage surface and looked up in a versioned
+  data catalog, classifies an account's grant of an agent and a model correctly for listed plans,
+  and a label the catalog does not list is `unknown`, never `entitled`. _Validation_: SEL-T-420,
+  SEL-T-421, SEL-T-422, SEL-T-716, experiment X12. _Threshold_: lookup table exact; zero `entitled`
+  from an unlisted label; zero claim-body, token or identifier in any log, row or answer. _Fallback_:
+  a provider whose signal is unverified stays in `advise`; its accounts are `not_gated`.
+- **E22 — Fail-closed state function with bounded staleness ($A$ = 24 h, $G$ = 48 h, re-read 6 h)**
+  ([state](#mas-entitlement)). _Serves_ AREQ6, AREQ4. _Hypothesis_: tiered freshness (fresh,
+  last-known, unknown) with a re-read before use keeps wrong inclusions after a plan change within
+  the detection bound at a small cost in unnecessary exclusions. _Validation_: SEL-T-420, SEL-T-425,
+  SEL-T-430, SEL-T-434, experiment X11. _Threshold_: zero selections of a not-entitled account
+  beyond $D$ after the signal reflects the change; unnecessary exclusions at most 1% of
+  entitled-eligible selections (FM-16). _Fallback_: `advise` mode; the observed-denial path alone.
+- **E23 — Interactive escalation: explain, offer, never silent** ([escalation](#mas-entitlement)).
+  _Serves_ AREQ6, AREQ4. _Hypothesis_: re-read, then candidate, then a listed offer (confirm,
+  name, substitute, wait), with `--account` always available, strands no interactive launch and
+  picks nothing silently. _Validation_: SEL-T-426, SEL-T-631, SEL-T-630. _Threshold_: zero silent
+  picks of an `unknown` or `not_entitled` account; zero unanswered interactive launches; parity
+  of reason kinds at both sites. _Fallback_: the named-account path.
+- **E24 — Transition handling and composition with the reserve plan**
+  ([transitions](#mas-entitlement)). _Serves_ AREQ6, AREQ1, CON5. _Hypothesis_: removing a
+  downgraded account's supply and holds at once, and adding an upgraded account's supply after one
+  fresh reading, keeps the reserve honest without moving a running session. _Validation_:
+  SEL-T-427, SEL-T-428, SEL-T-429, SEL-T-435. _Threshold_: no hold or pool entry on an account that
+  lost the model after the next plan run; `reserve_infeasible` with `supply_lost_entitlement` when
+  supply falls below the floor; zero sessions moved by the change alone. _Fallback_: supply from
+  `observed_denial` only.
+
+<a id="mas-experiments"></a>
+
+#### Experiments
+
+Offline backtests and simulations on synthetic traces now, and on recorded metadata-only traces
+later (the replay input of the [test strategy](Account-Selection-Test-Strategy.md#sel-replay)).
+Each has a question, the alternatives, the metric, and a go/no-go rule; a result that misses its
+rule keeps the fallback of the element and files an issue ([Recording failures](Account-Selection-Test-Strategy.md#sel-issues)).
+
+| ID  | Question                                                         | Alternatives                                                                                                                                  | Metric and go/no-go                                                                                                                                                                      |
+| --- | ---------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| X1  | Is description text worth hashing for burn?                      | hashed BoW; per-project EWMA stratum; agent pool                                                                                              | Pinball loss of the 0.9 burn head after 100 sessions. Go for BoW only if it beats per-project EWMA by at least 10% on workloads with in-class variance; otherwise `features = "project"` |
+| X2  | Which quantile estimator for the forecast?                       | seasonal lognormal; empirical block-resample                                                                                                  | Coverage within 5 points of $q$ and lower pinball loss over the 8-week backtest on seasonal, bursty, step and intermittent traces                                                        |
+| X3  | Pool floor, latest-reset first, or spread, or per-account floor? | three placements; derived $q^\*$ vs fixed 0.9                                                                                                 | Expected cost $J$ and waste at equal reachability; choose the lowest waste whose reachability is at least $q - 0.02$                                                                     |
+| X4  | Margin, burn quantile and ceiling of the gate                    | $\mu \in \{0.05, 0.10, 0.15, 0.25\}$; p80, p90, p95; sum of quantiles vs aggregate; ceiling 4, 8, the cap; observed-rate window 2, 10, 30 min | Smallest $\mu$ with breach at most $\beta$ at 1x and within ceilings at 3x, and throughput at least 0.9 of the clairvoyant gate                                                          |
+| X5  | Hysteresis widths                                                | gate $h \in \{0, 0.03, 0.05, 0.10\}$; holder band 1.2, 1.5, 2.0                                                                               | Flips per hour at 10% noise at most 4 and idle capacity added at most 3%; the narrowest band that meets both                                                                             |
+| X6  | Horizon default and the boost and pace weights                   | horizon 1 to 4 days; $W_{\text{over}}$ 0, 10, 20, 40; $W_{\text{pace}}$ 0, 1, 2, 4                                                            | Waste and time-to-deplete against the offline optimum with breach rate unchanged; fairness at least 0.98; the weights whose result is on the Pareto front                                |
+| X7  | Queue bounds and backfill                                        | `queue-max-wait` 15, 30, 60 min; backfill limit 5, 10, 20                                                                                     | Starvation count zero, p95 wait within the bound at load 0.8, and total override share below 1% of scheduled launches                                                                    |
+| X8  | Advisor thresholds and lever estimates                           | threshold grids; replay vs closed-form effect                                                                                                 | Precision and recall at least 0.9 on labeled fleets; replay error at most 20%                                                                                                            |
+| X9  | Cold start of the estimator                                      | ladder as specified; shorter or longer rung-1 threshold                                                                                       | Sessions until the 0.9-head coverage enters $[0.85, 0.95]$ at most 50 on stationary workloads, with breach rate during the warm-up no worse than the cap                                 |
+| X10 | Mass resets                                                      | anchored vs unanchored deadline; announced-reset token rule                                                                                   | Zero false overdue accounts and no wasted token over simulated mass-reset days                                                                                                           |
+
+**Entitlement experiments** (`MAS-AREQ6`; same rules as above):
+
+| ID  | Question                                                      | Alternatives                                                                                                                                              | Metric and go/no-go                                                                                                                           |
+| --- | ------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------- |
+| X11 | Freshness bounds and re-read cadence of the entitlement state | $A \in \{6, 24, 72\}$ h; $G \in \{24, 48, 96\}$ h; re-read $\in \{1, 6, 24\}$ h; plan-change process (one per account per 60 days) with each signal's lag | Wrong inclusions beyond $D$ must be zero; the widest bounds with unnecessary exclusions at most 1% (FM-16) and the fewest re-reads            |
+| X12 | Does the catalog resolve the labels the fleet really has?     | embedded catalog alone; with overlay; labels replayed from recorded facts                                                                                 | Share of observed `(provider, label)` pairs resolved at least 0.95, else that provider stays in `advise` and the unlisted labels are reported |
+
+**Calibrating defaults.** The defaults in this section (the quantile, the margin, the horizon, the
+hysteresis widths and the weights) stand until an experiment's go/no-go result changes them. On
+synthetic traces the result fixes the shipped default; when recorded traces exist the same
+experiment is rerun on them, a default moves only if the recorded result is better by more than the
+experiment's noise (the 95% interval over seeds), and the decision, the numbers and the trace
+identifier are recorded in the spec.
+
+<a id="mas-verification"></a>
+
+#### Verification strategy
+
+The verification strategy is the separate document
+[Account-Selection-Test-Strategy.md](Account-Selection-Test-Strategy.md) (🚧 proposed, test-first,
+no milestones yet). It derives its safety and liveness properties from `MAS-AREQ1`..`MAS-AREQ5`
+and, in its [entitlement section](Account-Selection-Test-Strategy.md#sel-entitlement), from `MAS-AREQ6`,
+specifies the deterministic simulator, the oracle fixtures, the scenario catalog and the mutation
+gate, and maps every requirement, invariant and design element to the tests that prove it
+(`SEL-T-*`). The earlier names of this section (`test_mas_sim_*`, `test_mas_forecast_*`,
+`test_mas_reserve_*`, `test_mas_access_*`, `test_mas_select_*`, `test_mas_parity_proxy_local`,
+`test_mas_concurrent_overshoot_bounded`) are the Rust names of the tests whose ids the mapping
+table gives.
+
+<a id="data-contract-questions-for-account-limits"></a>
+
+#### Data contract questions for account-limits
+
+Open, to be answered by the account-limits campaign; this design assumes no answer.
+
+1. Per-model window granularity: which providers expose a per-model window (as `scope`) in
+   `account_limit_windows`, and which put every model in the account-wide window? For the second
+   kind, can the store record which models share the window?
+2. Do AL8 usage bodies carry a per-model breakdown (`model_breakdown`, `limits[].scope.model`, a
+   Gemini `buckets[]` `modelId`), and is it stored or dropped today?
+3. Is the unit of each window (requests, messages, tokens, credits) always known, and where a
+   window reports only `used_percent`, can the store keep the paired served units so that capacity
+   in units can be calibrated?
+4. Where does the plan/model entitlement come from for each provider: the usage body, a
+   plan-catalog lookup, or the first denial? Which `plan_tier` values are stable enough to key a
+   catalog on?
+5. How is a model-not-available response distinguished from a rate limit in the proxy's
+   recording, and can it be recorded as an observation?
+6. Does session history attribute model per request (and per mid-session switch), with token and
+   request counts, or only a session-level model?
+7. Retention: AL18 keeps 48 hours / 30 days / 180 days of observations. Are 90 days of hourly
+   per-model demand buckets acceptable as a separate table, and who owns pruning?
+8. Does an observation for a window reset carry a reliable `reset_at_ms` for every provider that
+   scarce models come from, including windows that roll rather than reset at a fixed instant?
+9. Can multi-device sync (AL17) carry derived rows (access map, `reserve_plan`) with the same
+   `org_id` scoping and skew handling as observations?
+10. Can the collectors tell that a banked reset (`available_resets`) is triggerable headlessly (S6/D6),
+    so that the planner may count it as an arrival?
+11. Model identity: what model string does each provider report in limit scopes, usage bodies and
+    error bodies (`weekly/opus`, a Gemini `modelId`, a Codex limit name), and can the store keep
+    the provider's raw string next to a canonical id so that the alias table can be audited?
+12. Can the store tell usage that did not pass through Agent Harbor (movement of `used_percent`
+    with no served request) from usage that did, per account, so that the background drain can be
+    estimated apart from the demand being forecast?
+13. Does any provider report a window that rolls continuously (no reset instant), and how does the
+    store record its length and its refill, given that `reset_at_ms` is then absent or moving?
+14. Is the capture-session opening request of the remote proxy allowed to carry a `model` hint
+    (G1 protocol addition), and does every launcher know the model at that point?
+15. Does the session history keep, per session, the served units in 5-minute buckets (or at least
+    the mean rate, the peak rate and the active span) and the input and output token and request
+    counts, so that a session's burn rate and its upper tail can be labeled (extends questions 3
+    and 6)?
+16. Can the launcher or the scheduler supply, per session, the task or campaign description, a
+    campaign id and an opaque project-class id, and may the hashed word counts (never the words) be
+    stored with the label for 90 days?
+17. How is the end of a session recorded (finished, killed, crashed, switched on a limit, moved to
+    another device), so that a total cut short is a lower bound and not a label?
+18. Can the daemon see the units served in the last 30 minutes by each live session of a local
+    launch that does not pass through the proxy, so that live burn is measured and not only
+    predicted?
+19. Does a provider's 5-hour window open on the first request and report a reset instant from
+    then on, and how does an observation say that no window is open?
+20. Which store holds the planned work (scheduled tasks and campaigns) with the model it requires
+    and its expected size, and can it expose `{ model, from, to, units_p50, units_sigma, kind }`
+    (the planned-work calendar that feeds the mandatory forecast)?
+21. Do the scheduler and fleet specs expose the task backlog (queued launches with the reason each
+    waits: resources, schedule, dependency) and host CPU and RAM use, as the `FleetLoadSnapshot`
+    that the capacity-balance advisor needs?
+22. Does the proxy or the launcher record denied attempts while a model is cut off (a count per
+    model and interval), so that demand during a cut-off is not censored?
+23. Do providers announce a provider-wide reset in advance, and is an off-schedule reset observable
+    (a fresh window while the old `reset_at_ms` is more than two hours away)?
+24. Does cashing a banked usage-reset token restart the account's window clock, or only restore
+    the quota within the old window, and does any provider lower the used share inside a window
+    without changing its reset instant (a credit, a correction)?
+25. May the proxy answer a capture-session opening with `409 remote_proxy_admission_deferred`, and may the
+    opening carry `launch_class`, `deferral_age_ms` and `burn_hint`; does the device scheduler have a
+    retry path for that answer?
+26. Which models draw on the 5-hour window of an account and with what weights, so that one
+    conversion $\hat C_5$ serves every model of the account?
+27. Does the proxy host advertise, before a device opens a capture session, which optional request
+    fields it accepts (`model`, `launch_class`, `deferral_age_ms`, `burn_hint`), given that the
+    request type rejects unknown fields today? Where does a device read it?
+28. Can the session registry attribute the traffic of sub-agents and parallel tool calls to the
+    session that started them, so that a fan-out from one session to many is one session's burn
+    and is seen within the observed-rate window?
+29. What does a session re-bound to another account cost in units on its first requests (the
+    context re-read into a cold cache), and can it be read from the first requests of re-bound
+    sessions in the history?
+30. When one provider account is registered in more than one organization, does each organization
+    see the other's usage only as a movement of `used_percent` (background drain), and may the
+    two organizations plan independently on that basis?
+31. Are the reset instants of the daily and weekly windows fixed in UTC, or tied to a calendar
+    and time zone of the account or provider (so that a reset moves by an hour across a daylight
+    saving change), and how does an observation say so?
+32. Which accounts have a `daily` or `per_minute` window that binds below the 5-hour window (so
+    that the 5-hour admission alone would let a launch exhaust it), and do those bind per model?
+33. ChatGPT entitlement capture: through which path does the daemon see the new id token of every
+    refresh (the AH-managed home refresh, Codex's own refresh, the proxy host's custody refresh),
+    does `chatgpt_plan_type` appear in every refresh answer, is the label updated in a token issued
+    after a real plan change (and how soon), and is the id token's `iat` kept so that `as_of_ms` is
+    the signal's time and not the read time?
+34. Claude entitlement: is `subscriptionType` rewritten when Claude Code refreshes the OAuth
+    credential or only at login; what values exist (`free`, `pro`, `max`, `team`, `enterprise`);
+    is there a quota-free source of the current plan (a profile or account endpoint) for an
+    account whose stored credential predates a change; and does any setup token expose a plan?
+35. xAI signal: does the Grok login file or an xAI account endpoint name a subscription tier, and
+    does the model listing of an API key return only the models that key can use, without
+    spending quota? What are its labels, and how does a team or key restriction appear?
+36. Google signal: are `paidTier.id` and `currentTier.id` of `loadCodeAssist` stable labels that
+    change on an upgrade or downgrade, is `paidTier` reliably present after an upgrade, how do
+    Workspace and enterprise Code Assist tiers appear, and does the AI Studio model list reflect
+    the key's access? Does an agy login expose any plan?
+37. Storage: does the entitlement fact (`plan_label`, `source`, `as_of_ms`, `read_at_ms`,
+    `previous_label`, `plan_changed_at_ms`) extend `account_credential_facts` or live in a sibling
+    table; is it per device with a merge to the account (newest `as_of`, restrictive within 5
+    minutes), and how does AL17 sync carry it under skew?
+38. Refresh and re-read: is the label re-read on every token refresh, on `ah credentials verify`
+    and on `refresh-usage`, and by a scheduled re-read (default 6 hours) that also covers accounts
+    that selection excludes or never uses? Can a selection read the stored credential locally
+    (no network) when its label is older than `max-age`, and what does the re-read cost on a
+    proxy host with a large custody store?
+39. Detection latency: for each provider and signal, how long after a real plan change does the
+    signal reflect it (until the next token refresh for an id token; at the next poll for a usage
+    body), and how can the store measure it, so that `max-age`, `grace` and the re-read interval
+    (experiment X11) rest on data?
+40. Exposure: do `GET /account-limits`, its WebSocket events and `ah credentials status --json`
+    carry, per account and per need, `{state, plan_label, reason, as_of_ms, source,
+previous_label}` and the number of running sessions on an account that has lost a need, as
+    additive fields, so that the exclusion reason is shown in the CLI and the WebUI?
+41. Entitlement-class denials: how does each provider's error body distinguish "the plan does not
+    include this agent or model" from "model not available" (question 5) and from a rate limit,
+    can it be recorded as an observation with the plan label at that time, and is it free of
+    content?
+42. Staleness timestamps: does the store keep `as_of_ms` and `read_at_ms` separately, and `iat` or
+    a credential write time when no `iat` exists, with future-dated values clamped as other
+    readings are, so that freshness is computed from the signal's time?
+43. Organization and team variants: do team, business, enterprise and education plans (ChatGPT
+    `team`, Claude Team and Enterprise, Code Assist enterprise) carry a seat or workspace role
+    that an administrator can change to disable an agent for a seat, does the signal expose it,
+    and how should the catalog key a plan with variants?
+44. Credentials with no plan by design: how does the store represent "no plan signal by design"
+    (an API key, a setup token, an agy login, a browser session) apart from "signal missing", so
+    that status shows `not_gated` for the first and `entitlement_unknown_no_signal` for the second?
+45. Several sources for one label: when the id-token claim and the usage-body `plan_type` (or the
+    `x-codex-*` window set) disagree, is each source stored with its own `as_of_ms`, so that the
+    contradiction rule can be applied and shown?
+46. Privacy audit: does every collector keep only a label that passes the label check, and drop
+    the rest of the claim object (which carries account and organization identifiers) before
+    storage, logging and sync, and is there a canary test for it in the collectors' suites?
+47. Account on several devices or in several organizations: the plan is a property of the account
+    while expiries are per device; is one merged value acceptable for selection at the proxy host,
+    and does each organization read the label from its own copy of the credential only?
+
+<a id="mas-challenges"></a>
+
+#### Open design choices for review
+
+- Placing the floor on the latest-reset account first (cost argument above) against spreading it.
+- The lognormal quantile with backtested $\sigma$ against an empirical-quantile estimator.
+- Pool-level floor with a per-account placement, against a per-account floor.
+- Default `mode = "off"` rather than `advise`.
+- The 5-hour limit as a hard filter with a reasoned fail-open (operator's direction), against a
+  large score weight; and the concurrency ceiling of 8 that replaces the cap while the gate is
+  available.
+- Summing the per-session 0.9 burn quantiles in the gate (conservative) against an aggregate
+  quantile of the live set.
+- Hashed description words as estimator features, which widen "metadata only" to hashed counts
+  of operator-typed text, against project-level features only.
+- Anchoring the depletion deadline to the latest reset event, and relaxing the horizon to the
+  achievable one, against reporting only.
+- Admission applied to the alternates of a runtime re-bind, with the least-load fail-open.
+- A 2-day default horizon, and an overdue boost of 20 saturating in 24 hours.
+- The `burn_hint` clamp (one fifth of the proxy's own 0.9 burn for the stratum) as the limit on a
+  device's influence.
+- The gate hysteresis (closed state, its release conditions), against a stateless threshold.
+- The rule that a lower reading replaces the used-share maximum after 30 minutes and a
+  confirmation, against never lowering it within a window (safe, but it can idle an account after
+  a credit).
+- Strict class order in the queue (mandatory scheduled work first, no backfill across classes),
+  against one queue ordered by age.
+- Admission on the 5-hour window alone, against generalizing it to every window of 24 hours or
+  less ([question 32](#data-contract-questions-for-account-limits)).
+- Subtracting $(n_{\text{sel}}-1)\,\hat E_{0.9}$ (visible sites), or splitting the budget into
+  $1/n_{\text{sel}}$ shares (invisible sites), against a single admission owner that serializes
+  them.
+- Entitlement gating (`MAS-AREQ6`): an automated launch whose only candidates are `unknown` is
+  deferred and reported rather than launched with a flag after the bound (`MAS-INV6` launches after
+  the bound), against launching on the best last-known account after the bound.
+- A named account that is known `not_entitled` proceeds with a warning and is counted as forced,
+  against refusing it with the listing.
+- A session-affinity binding to a downgraded account is re-bound with an explanation, against
+  honoring the affinity (`MAS-INV5`) and letting the provider deny.
+- `mode = "enforce"` as the default once approved, against shipping `advise` for one release.
+- Total staleness of 72 hours (24 h fresh plus 48 h last-known) and a 6-hour re-read, which also
+  fix the detection bound $D$; both rest on experiment X11 and question 39.
+- Whether the interactive measure "zero refusals" of `MAS-AREQ4` also covers a need that no
+  account can serve (answered with the listing and the exit status `no_entitled_account`, with
+  `--account` always available), against a rule that such a launch must proceed on some account.
+- The operator's hand-written never-select directives stay available for reasons that are not a
+  plan; an operator who relied on one for a plan reason can delete it once the account is gated.
+
 <a id="known-gaps"></a>
 
 ### Known Gaps (work in progress)
+
+- **Model access, 5-hour safety and depletion planning (🚧 proposed, awaiting operator approval, `MAS-AREQ1`..`MAS-AREQ5`)**: the selector does not know which accounts reach which model, can deplete the last account for a scarce model, can hit an account's 5-hour limit by admitting too many fast sessions (which invalidates every concurrent session's cache), and drains accounts without a target time or a report of whether it is attainable. The outcomes and constraints are [Authoritative Requirements](#mas-areqs); the proposed design, with its hypotheses, experiments and fallbacks, is [Model Access and Reserve Planning](#model-access-and-reserve-planning), and its verification is [Account-Selection-Test-Strategy.md](Account-Selection-Test-Strategy.md).
+
+- **Entitlement gating (🚧 proposed, awaiting operator approval, `MAS-AREQ6`)**: the selector does not read whether an account's current plan grants the agent or the model, so a downgraded or free-plan account can be chosen and a hand-written "never select" directive is the only guard. The outcome is [`MAS-AREQ6`](#mas-areq6); the signal contract, plan catalog, fail-closed rule, escalation and transition handling are [Entitlement gating](#mas-entitlement); capture, storage, refresh and display of the signal belong to account-limits ([data contract questions 33 to 47](#data-contract-questions-for-account-limits)); its verification is the [entitlement section](Account-Selection-Test-Strategy.md#sel-entitlement) of the test strategy.
 
 - **Explicit window-length telemetry (shipped in AH-Browser M6)**: `RateLimitInfo` carries
   `window_seconds` and `observed_at`, and `SelectionStrategy::Auto` consumes the explicit window
@@ -2416,6 +4622,11 @@ Solution: Run 'ah credentials add claude' to add an account
 - **Credential acquisition**: End-to-end credential capture workflows
 - **Agent provisioning**: Verify correct account selection in `ah agent start`
 - **TUI integration**: Account selection in launch dialogs
+
+### Account-selection algorithms
+
+The selection, admission, forecast and reserve algorithms are verified by the separate strategy in
+[Account-Selection-Test-Strategy.md](Account-Selection-Test-Strategy.md) (proposed).
 
 ### End-to-End Tests
 

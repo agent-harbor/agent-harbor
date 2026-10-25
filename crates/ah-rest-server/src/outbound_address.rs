@@ -465,6 +465,7 @@ mod tests {
     /// Every IPv4 special-purpose range the policy refuses, by a
     /// representative address (and its edges where the prefix is odd).
     #[test]
+    #[serial_test::parallel(env)]
     fn ipv4_special_purpose_ranges_are_not_global() {
         for (address, reason) in [
             ("0.0.0.0", "this network"),
@@ -502,6 +503,7 @@ mod tests {
 
     /// The neighbours of the refused IPv4 ranges are global.
     #[test]
+    #[serial_test::parallel(env)]
     fn ipv4_public_addresses_are_global() {
         for address in [
             "1.1.1.1",
@@ -532,6 +534,7 @@ mod tests {
     /// IPv6 special-purpose ranges, and the forms that embed an IPv4
     /// address, which are judged by the embedded address.
     #[test]
+    #[serial_test::parallel(env)]
     fn ipv6_special_purpose_ranges_and_embedded_ipv4_forms_are_not_global() {
         for (address, reason) in [
             ("::", "unspecified"),
@@ -572,6 +575,7 @@ mod tests {
     /// Public IPv6 addresses, and embedded-IPv4 forms of public IPv4
     /// addresses, are global.
     #[test]
+    #[serial_test::parallel(env)]
     fn ipv6_public_addresses_are_global() {
         for address in [
             "2606:4700:4700::1111",
@@ -591,6 +595,7 @@ mod tests {
     /// are refused too: reserved and unassigned space, the SIIT
     /// IPv4-translated form included.
     #[test]
+    #[serial_test::parallel(env)]
     fn ipv6_outside_global_unicast_is_not_global() {
         for address in [
             "::ffff:0:7f00:1",
@@ -611,6 +616,7 @@ mod tests {
     /// Entries parse as host names, single addresses or CIDR networks; a
     /// malformed one is refused with its text.
     #[test]
+    #[serial_test::parallel(env)]
     fn allow_list_entries_parse_and_match() {
         let list = OutboundAllowList::parse(&[
             "Git.Internal.Example.",
@@ -673,6 +679,7 @@ mod tests {
     /// unless allow-listed, accepts global ones, and trusts an allow-listed
     /// name with all its addresses.
     #[test]
+    #[serial_test::parallel(env)]
     fn vet_host_refuses_any_non_global_address_unless_allow_listed() {
         let resolver = Table(BTreeMap::from([
             ("public.example", vec![ip("140.82.112.3")]),

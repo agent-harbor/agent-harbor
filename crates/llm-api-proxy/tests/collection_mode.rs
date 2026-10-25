@@ -321,6 +321,9 @@ async fn without_collection_mode_the_same_session_reaches_inference() {
 /// `HTTPS_PROXY` (or a provider address the redirector does not know) would,
 /// then dials the collection listener named in `HTTPS_PROXY`, and writes what
 /// each dial did.
+///
+/// Linux-only, as the egress test that runs it is.
+#[cfg(target_os = "linux")]
 const DIRECT_DIAL_AGENT_PY: &str = r#"
 import os, socket, sys
 direct_host, direct_port = sys.argv[2].rsplit(":", 1)

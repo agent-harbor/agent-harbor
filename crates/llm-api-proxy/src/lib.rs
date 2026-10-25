@@ -6,6 +6,7 @@ pub mod account_cache_simulator;
 pub mod account_limits;
 pub mod anti_halting;
 pub mod backends;
+pub mod breakage_outbox;
 pub mod browser_backend;
 pub mod collection_mode;
 pub mod compaction;
@@ -31,6 +32,7 @@ pub mod monitor_bootstrap;
 pub mod notification_injection;
 pub mod notification_socket;
 pub mod openai_responses_types;
+pub mod overload;
 pub mod pattern_backstop;
 pub mod proxy;
 /// RAR5: the wait-out policy, client hold limits, session binding and the

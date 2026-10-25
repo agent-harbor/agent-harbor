@@ -1829,6 +1829,7 @@ mod tests {
 "#;
 
     #[test]
+    #[serial_test::parallel(env)]
     fn complexity_property_is_parsed_and_absent_tolerant() {
         let milestones = parse_milestones(GATE_ORG);
         let m1 = milestones.iter().find(|m| m.id == "M1").unwrap();
@@ -1838,6 +1839,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn set_status_in_content_flips_only_target_milestone() {
         let updated = set_status_in_content(GATE_ORG, "M1", "completed");
         // M1 status flipped
@@ -1863,6 +1865,7 @@ mod tests {
     /// silent by nature, so it needs an explicit regression test rather than
     /// review attention.
     #[test]
+    #[serial_test::parallel(env)]
     fn current_milestone_skips_terminal_statuses_including_superseded() {
         fn ms(id: &str, status: &str) -> Milestone {
             Milestone {
@@ -1909,6 +1912,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn heading_matches_milestone_matches_only_exact_id() {
         assert!(heading_matches_milestone("** M1: Foo", "M1"));
         assert!(heading_matches_milestone("*** M8B: Bar", "M8B"));
@@ -1917,6 +1921,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn set_milestone_status_on_disk_single_file() {
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("plan.milestones.org");
@@ -1934,6 +1939,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn parser_ignores_non_executable_second_level_headings() {
         let content = r#"#+TITLE: Test
 
@@ -1968,6 +1974,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn parser_reads_split_milestone_content_section() {
         let content = r#"#+TITLE: M8B: Persistent MemWalk Storage
 
@@ -2003,6 +2010,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn parser_resolves_wiki_index_pages_in_order() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().join("Implementation.milestones.org");
@@ -2083,6 +2091,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn parser_resolves_wiki_group_tables_in_order() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().join("Implementation.milestones.org");
@@ -2176,6 +2185,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn parser_reads_split_only_directory_by_milestone_order() {
         let tmp = tempfile::tempdir().unwrap();
         let pages = tmp.path().join("milestones/implementation");
@@ -2248,6 +2258,7 @@ mod tests {
     // -------------------------------------------------------------------------
 
     #[test]
+    #[serial_test::parallel(env)]
     fn create_milestone_wiki_produces_index_and_detail_pages() {
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path().to_path_buf();
@@ -2294,6 +2305,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn create_milestone_wiki_detail_pages_parseable_as_milestones() {
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path().to_path_buf();
@@ -2318,6 +2330,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn create_milestone_wiki_fails_if_index_exists() {
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path().to_path_buf();
@@ -2328,6 +2341,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn create_milestone_file_single_layout_still_works() {
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path().to_path_buf();
@@ -2343,6 +2357,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn create_milestone_wiki_index_parseable_via_stubs() {
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path().to_path_buf();
@@ -2363,6 +2378,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn set_milestone_status_on_disk_wiki_stub_layout() {
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path().to_path_buf();
@@ -2400,6 +2416,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn check_milestone_verification_accepts_passing_status() {
         let content = r#"#+TITLE: Passing Status Test
 
@@ -2432,6 +2449,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn check_milestone_verification_accepts_done_alias() {
         let content = r#"#+TITLE: Done Status Test
 

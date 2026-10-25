@@ -1,0 +1,87 @@
+#+TITLE: Leaked safety-harness sandboxes spin a full core for hours and keep ZFS branch snapshot clones busy
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-24
+  :observed_in: a developer host running several agent-harbor checkouts; leaked processes started 2026-10-23/24, before 678697d4c1d
+  :area: tests/safety-harness/tests/layers_fail_closed.rs (layer7_a_case_is_contained_and_reaped, layer7_a_case_that_overruns_is_killed_and_reported), tests/safety-harness/src/bounded.rs, tests/safety-harness/src/lib.rs (SandboxedCommand), crates/sandbox-core (agent-harbor-sandbox-setup)
+  :related: issues/2026-10-18-zfs-branch-snapshots-with-no-branch-workspace-row-are-never-reaped.org
+  :END:
+
+* Observed
+
+  On a Linux host with ZFS branch snapshots of the home-level dataset, the
+  operator found =/home= nearly full. Three leaked =ah_snapshot_branch-*=
+  snapshots from 2026-10-23 could not be destroyed because their clones were
+  busy. They were held by five leaked test sandboxes:
+
+  - each one a child of =agent-harbor-sandbox-setup= running
+    =/bin/sh -c 'while :; do :; done'= (one ran
+    =/bin/sh -c 'printf ran > out; while :; do :; done'=);
+  - 8 to 15 hours old;
+  - each burning a full CPU core;
+  - each with a mount namespace that still had the snapshot clones mounted,
+    so =zfs destroy= reported them busy.
+
+  After the processes were killed, the snapshots could be destroyed and
+  about 270 GB came back, with roughly 90 GB more freed as ZFS finished.
+
+  The command lines match the layer-7 fixtures of =ah-safety-harness=:
+  - =printf ran > out; while :; do :; done= is used only by
+    =layer7_a_case_is_contained_and_reaped=;
+  - =while :; do :; done= under =harness.command(...)= is used only by
+    =layer7_a_case_that_overruns_is_killed_and_reported=.
+
+  Both tests rely entirely on layer 7 to end the loop: the fixture never
+  exits by itself.
+
+  We did not determine which run leaked them, or why the case's reaping
+  did not reach them.
+
+* Partly fixed
+
+  678697d4c1d ("bound every wait on the harness's teardown and launch
+  paths", 2026-10-24) addresses a related leak of orphaned
+  =layers_fail_closed= test processes:
+  - every harness-spawned child now carries
+    =PR_SET_PDEATHSIG(SIGKILL)=;
+  - =reap_stale_cases= removes, at establishment, case cgroups whose
+    harness is gone;
+  - the teardown joins are bounded.
+
+  The leaked sandboxes all predate that commit. Whether it closes this
+  leak is not established:
+  - =PR_SET_PDEATHSIG= binds only the harness's direct child, here the
+    =agent-harbor-sandbox-setup= process. The spinning shell is that
+    process's child (inside its namespaces), so it dies with the harness
+    only if the sandbox setup takes its descendants down when it is
+    killed, for example as the init of a PID namespace.
+  - =reap_stale_cases= runs only when a later harness is established. On
+    the subreaper tier, or when no later run happens, nothing reaps.
+
+* Expected
+
+  Not specified. Proposed:
+
+  1. A test fixture that is meant to be killed must also end by itself.
+     Give the layer-7 loops a condition the harness's teardown removes,
+     such as =while [ -e keep-running ]; do :; done= with the marker in the
+     case's workspace. A missed reap then costs at most one teardown, not a
+     core for hours. Prefer a blocking wait to a busy loop wherever the
+     sandbox =PATH= allows it.
+  2. Killing =agent-harbor-sandbox-setup= must kill everything it started.
+     If the sandbox does not already make it the init of a PID namespace,
+     say so and give it a death signal that propagates. Add a test that
+     SIGKILLs the harness process (not the case) mid-case and asserts that
+     no descendant of the sandbox survives.
+  3. A long-lived sandbox mount namespace should not keep unrelated ZFS
+     snapshot clones mounted. Mounts of other workspaces' branch clones
+     that happen to exist when a sandbox starts should be unmounted inside
+     it (or made private and detached), so a stray process cannot block
+     =zfs destroy= on another workspace's snapshot.
+  4. As already asked in
+     issues/2026-10-18-zfs-branch-snapshots-with-no-branch-workspace-row-are-never-reaped.org:
+     a free-space guard and a reaper that reports clones it cannot destroy
+     because they are busy, naming the PIDs and mount namespaces that hold
+     them.

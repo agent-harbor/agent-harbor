@@ -207,6 +207,7 @@ mod hosted_tests {
     use super::*;
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn hosted_replicas_share_token_and_svid_trust_identity() {
         let db = Arc::new(Database::open_in_memory().await.expect("open db"));
         let donor = SvidIssuer::new_self_signed_ca("shared hosted ca");

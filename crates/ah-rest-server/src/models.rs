@@ -979,6 +979,13 @@ pub trait SessionStore: Send + Sync + ah_local_db::session_git_state::Store {
     /// runs, so a stale concurrent replay cannot recreate a cleared target.
     async fn clear_persisted_delivery_publications(&self, _operation_id: &str) {}
 
+    /// Tell `observer` of every event this store publishes from now on,
+    /// after storing it. Returns whether the store supports observers; the
+    /// default (a store that keeps no live event path of its own) does not.
+    fn add_event_observer(&self, _observer: Arc<dyn SessionEventObserver>) -> bool {
+        false
+    }
+
     /// Optional subscription for live session events (used by mock implementations).
     async fn subscribe_session_events(
         &self,
@@ -1049,6 +1056,44 @@ fn is_legacy_unscoped_session_tenant(org_id: &str) -> bool {
     org_id == "default" || TenantId::new(org_id).is_err()
 }
 
+/// Something told of every event a session store has stored and is
+/// publishing to its live subscribers: the cache-warmth tracker
+/// ([`crate::cache_warmth::CacheWarmthTracker`]) recomputes its estimate from
+/// them. Called on the publishing task, after the event is durable; it must
+/// not block (hand the work to a task of its own).
+pub trait SessionEventObserver: Send + Sync {
+    fn observe(&self, session_id: &str, event: &SessionEvent);
+}
+
+/// The observers of one store; clones share the list, so a store built for
+/// another database principal over the same runtime state notifies them too.
+#[derive(Clone, Default)]
+pub struct SessionEventObservers(Arc<std::sync::RwLock<Vec<Arc<dyn SessionEventObserver>>>>);
+
+impl SessionEventObservers {
+    /// Tell `observer` of every later event.
+    pub fn add(&self, observer: Arc<dyn SessionEventObserver>) {
+        self.0.write().unwrap_or_else(|poison| poison.into_inner()).push(observer);
+    }
+
+    /// Tell every observer of `event`.
+    pub fn notify(&self, session_id: &str, event: &SessionEvent) {
+        // Clone the list out of the lock so an observer cannot deadlock a
+        // concurrent `add`.
+        let observers = self.0.read().unwrap_or_else(|poison| poison.into_inner()).clone();
+        for observer in observers {
+            observer.observe(session_id, event);
+        }
+    }
+}
+
+impl std::fmt::Debug for SessionEventObservers {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let count = self.0.read().map(|list| list.len()).unwrap_or_default();
+        f.debug_struct("SessionEventObservers").field("count", &count).finish()
+    }
+}
+
 /// In-memory session store implementation (for development/testing)
 pub struct InMemorySessionStore {
     inspection: ah_local_db::session_git_state::MemoryStore,
@@ -1058,6 +1103,8 @@ pub struct InMemorySessionStore {
     parent_registry: tokio::sync::RwLock<HashMap<String, BTreeSet<String>>>,
     /// Optional AHR event writer for persisting events to AHR files.
     ahr_event_writers: Option<Arc<AhrEventWriterRegistry>>,
+    /// Told of every published event ([`SessionStore::add_event_observer`]).
+    event_observers: SessionEventObservers,
 }
 
 impl InMemorySessionStore {
@@ -1068,6 +1115,7 @@ impl InMemorySessionStore {
             broadcasters: tokio::sync::RwLock::new(HashMap::new()),
             parent_registry: tokio::sync::RwLock::new(HashMap::new()),
             ahr_event_writers: None,
+            event_observers: SessionEventObservers::default(),
         }
     }
 
@@ -1079,6 +1127,7 @@ impl InMemorySessionStore {
             broadcasters: tokio::sync::RwLock::new(HashMap::new()),
             parent_registry: tokio::sync::RwLock::new(HashMap::new()),
             ahr_event_writers: Some(ahr_event_writers),
+            event_observers: SessionEventObservers::default(),
         }
     }
 }
@@ -1091,6 +1140,11 @@ impl Default for InMemorySessionStore {
 
 #[async_trait::async_trait]
 impl SessionStore for InMemorySessionStore {
+    fn add_event_observer(&self, observer: Arc<dyn SessionEventObserver>) -> bool {
+        self.event_observers.add(observer);
+        true
+    }
+
     async fn create_session(&self, request: &CreateTaskRequest) -> anyhow::Result<Vec<String>> {
         crate::sub_session_workspace::refuse_server_owned_launch_labels(&request.labels)
             .map_err(anyhow::Error::msg)?;
@@ -1444,6 +1498,7 @@ impl SessionStore for InMemorySessionStore {
             );
             let _ = tx.send(event.clone());
         }
+        self.event_observers.notify(session_id, &event);
 
         if !matches!(event, SessionEvent::SubAgent(_)) {
             let parent_ids = self.parent_registry.read().await.get(session_id).cloned();
@@ -1572,6 +1627,7 @@ impl InMemorySessionStore {
             );
             let _ = tx.send(event.clone());
         }
+        self.event_observers.notify(session_id, &event);
 
         // Fan-out to parent session (if registered)
         // Don't fan out SubAgent events to avoid infinite recursion
@@ -1745,6 +1801,9 @@ pub struct DatabaseSessionStore {
     /// ([`Self::with_inbound_message_publisher`]). `None` disables the pointer
     /// events a finalized delivery would publish; nothing else changes.
     inbound_messages: Option<ah_notification_routing::AgentSessionProgress>,
+    /// Told of every published event ([`SessionStore::add_event_observer`]);
+    /// shared with the stores built over the same runtime state.
+    event_observers: SessionEventObservers,
     /// Test-support seam into the session insert (see [`SessionInsertProbe`]).
     #[cfg(feature = "test-support")]
     insert_probe: Option<Arc<dyn SessionInsertProbe>>,
@@ -1986,6 +2045,7 @@ impl DatabaseSessionStore {
             events: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
             event_append_locks: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             delivery_projection_publications: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+            event_observers: SessionEventObservers::default(),
             broadcasters: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
             observed_timelines: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
             sessions: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
@@ -2041,6 +2101,7 @@ impl DatabaseSessionStore {
             events: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
             event_append_locks: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             delivery_projection_publications: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+            event_observers: SessionEventObservers::default(),
             broadcasters: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
             observed_timelines: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
             sessions: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
@@ -2073,6 +2134,7 @@ impl DatabaseSessionStore {
             events: Arc::clone(&self.events),
             event_append_locks: Arc::clone(&self.event_append_locks),
             delivery_projection_publications: Arc::clone(&self.delivery_projection_publications),
+            event_observers: self.event_observers.clone(),
             broadcasters: Arc::clone(&self.broadcasters),
             observed_timelines: Arc::clone(&self.observed_timelines),
             sessions: Arc::clone(&self.sessions),
@@ -2577,9 +2639,18 @@ impl DatabaseSessionStore {
             };
             persisted
         };
-        let refreshed =
-            Self::merge_cached_session_with_persisted(cached_session, persisted_session);
-        self.sessions.write().await.insert(session_id.to_string(), refreshed.clone());
+        // Merge over the entry the cache holds NOW, not over `cached_session`:
+        // that copy was read before the database load above, and an
+        // `update_session` that landed meanwhile (an executor recording the
+        // workspace mount path, say) must not be undone by writing the older
+        // copy back. The cache-only fields (the workspace among them) would be
+        // lost for good, since the durable row does not carry them. Readers
+        // that refresh concurrently with writers are routine: the cache-warmth
+        // tracker reads each session on its first live event.
+        let mut sessions = self.sessions.write().await;
+        let current = sessions.get(session_id).cloned().unwrap_or(cached_session);
+        let refreshed = Self::merge_cached_session_with_persisted(current, persisted_session);
+        sessions.insert(session_id.to_string(), refreshed.clone());
         Ok(refreshed)
     }
 
@@ -2925,6 +2996,7 @@ impl DatabaseSessionStore {
                 "DatabaseSessionStore: no broadcaster found for session"
             );
         }
+        self.event_observers.notify(session_id, &event);
 
         Ok(())
     }
@@ -2944,8 +3016,9 @@ impl DatabaseSessionStore {
                 tool_execution_id = tool_id.as_deref().unwrap_or(""),
                 "REST DatabaseSessionStore: broadcasting uploaded recording event"
             );
-            let _ = sender.send(event);
+            let _ = sender.send(event.clone());
         }
+        self.event_observers.notify(session_id, &event);
     }
 
     /// Persist and publish a parent wrapper in the same order as a normal
@@ -3360,6 +3433,11 @@ where
 
 #[async_trait::async_trait]
 impl SessionStore for DatabaseSessionStore {
+    fn add_event_observer(&self, observer: Arc<dyn SessionEventObserver>) -> bool {
+        self.event_observers.add(observer);
+        true
+    }
+
     fn session_delivery_pool(&self) -> Option<sqlx::AnyPool> {
         matches!(
             self.database_access,
@@ -4792,6 +4870,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn delivery_projection_retries_only_the_failed_publication_target() -> anyhow::Result<()>
     {
         use std::sync::atomic::{AtomicUsize, Ordering};
@@ -4845,6 +4924,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn concurrent_delivery_projection_waits_for_the_real_publication_result()
     -> anyhow::Result<()> {
         use std::sync::atomic::{AtomicUsize, Ordering};
@@ -4918,6 +4998,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn delivery_recovery_rehydrates_parent_fanout_from_the_durable_dag() -> anyhow::Result<()>
     {
         let mut log = TestLog::new("delivery-recovery-durable-parent-fanout")?;
@@ -4990,6 +5071,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn historical_task_launch_agent_config_classifier_is_exact() -> anyhow::Result<()> {
         let mut log = TestLog::new("historical-task-launch-agent-config-classifier")?;
         let accepted = [
@@ -5192,6 +5274,7 @@ mod tests {
     // Real file-backed SQLite and production store/cache/reload. No store,
     // filesystem, database, configuration or wait result is substituted.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn session_output_survives_durable_reload_cache_and_legacy_absence() -> anyhow::Result<()>
     {
         use sqlx::Row;
@@ -5257,6 +5340,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn batch_event_refresh_preserves_an_event_appended_after_the_snapshot() -> anyhow::Result<()> {
         let mut log = TestLog::new("batch-event-refresh-concurrent-append")?;
         let session_id = "session-concurrent-terminal".to_string();
@@ -5312,6 +5396,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn persisted_starting_point_build_is_discarded_when_canonical_identity_differs()
     -> anyhow::Result<()> {
         let mut log = TestLog::new("discard-stale-starting-point-build-metadata")?;
@@ -5341,6 +5426,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn database_store_preserves_from_snapshot_as_starting_point_base() -> anyhow::Result<()> {
         let db = Arc::new(Database::open_in_memory().await?);
         let store = DatabaseSessionStore::new(Arc::clone(&db));
@@ -5387,6 +5473,7 @@ mod tests {
     /// @tag ah-rest-server
     /// @spec specs/Task-Orchestration-SDK.md
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_a_projection_naming_no_parent_does_not_erase_a_recorded_parent()
     -> anyhow::Result<()> {
         let mut log = TestLog::new("projection-must-not-erase-recorded-parentage")?;
@@ -5438,6 +5525,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn database_store_round_trips_filesystem_starting_point_selection_after_cold_reload()
     -> anyhow::Result<()> {
         let mut log = TestLog::new("filesystem-starting-point-selection-cold-reload")?;
@@ -5518,6 +5606,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn database_store_persists_starting_point_fallback_reason_to_rest_session()
     -> anyhow::Result<()> {
         let mut log = TestLog::new("starting-point-fallback-reason-rest-session")?;
@@ -5574,6 +5663,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn database_store_round_trips_starting_point_selection_to_rest_session_after_cold_reload()
     -> anyhow::Result<()> {
         let mut log = TestLog::new("starting-point-selection-rest-session-cold-reload")?;
@@ -5694,6 +5784,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn task_session_info_serializes_starting_point_selection_metadata() -> anyhow::Result<()> {
         let mut log = TestLog::new("task-session-info-starting-point-selection")?;
         let starting_point_id = "sp-m64-task-session";
@@ -5766,6 +5857,7 @@ mod tests {
     /// listing showed it again, and its status change was appended to the
     /// event log, which is what a dormant `GET /sessions/{id}` is rebuilt from.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn database_store_late_update_does_not_resurrect_a_deleted_session() -> anyhow::Result<()>
     {
         let mut log = TestLog::new("late-update-does-not-resurrect-deleted-session")?;
@@ -5814,7 +5906,45 @@ mod tests {
         Ok(())
     }
 
+    /// A read that refreshes the cache while a writer updates the session
+    /// keeps the writer's cache-only fields. The interleaving is the one a
+    /// concurrent `get_session` hits: it copies the cached entry, an
+    /// `update_session` lands (here, the workspace mount path, which the
+    /// durable row does not carry), and only then does the read write its
+    /// merged copy back. Driven step by step through the store's own refresh,
+    /// so the race is reproduced deterministically; real in-memory database.
     #[tokio::test]
+    async fn database_store_refresh_keeps_a_concurrent_update() -> anyhow::Result<()> {
+        let db = Arc::new(Database::open_in_memory().await?);
+        let store = DatabaseSessionStore::new(Arc::clone(&db));
+        let session_id =
+            store.create_session(&test_request(None)).await?.pop().expect("session id");
+
+        // The reader's copy, taken before the update.
+        let reader_copy = store.sessions.read().await.get(&session_id).cloned().expect("cached");
+        let tenant =
+            store.tenant_context_for_session_record(&session_id, Some(&reader_copy)).await?;
+
+        let mut updated = store.get_session(&session_id).await?.expect("the created session");
+        updated.session.workspace.mount_path = "/workspaces/updated".to_string();
+        store.update_session(&session_id, &updated).await?;
+
+        let refreshed =
+            store.refresh_cached_session_from_db(&session_id, reader_copy, &tenant).await?;
+        assert_eq!(
+            refreshed.session.workspace.mount_path,
+            "/workspaces/updated"
+        );
+        let read_back = store.get_session(&session_id).await?.expect("the session");
+        assert_eq!(
+            read_back.session.workspace.mount_path, "/workspaces/updated",
+            "a refresh that raced the update wrote its older copy back"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn database_store_get_session_refreshes_stale_cached_lifecycle_from_db()
     -> anyhow::Result<()> {
         let mut log = TestLog::new("get-session-refreshes-stale-cache")?;
@@ -5847,6 +5977,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn database_store_get_session_for_tenant_refreshes_stale_unscoped_cache_from_db()
     -> anyhow::Result<()> {
         let mut log = TestLog::new("get-session-for-tenant-refreshes-stale-cache")?;
@@ -5873,6 +6004,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn database_store_list_sessions_for_tenant_filters_after_refreshing_stale_cache()
     -> anyhow::Result<()> {
         let mut log = TestLog::new("list-sessions-for-tenant-refreshes-stale-cache")?;
@@ -5931,6 +6063,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn database_store_session_prefix_does_not_readd_another_team_from_warm_cache()
     -> anyhow::Result<()> {
         let mut log = TestLog::new("database-session-prefix-team-cache-isolation")?;
@@ -5984,6 +6117,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn database_store_session_prefix_decodes_only_requested_persisted_rows()
     -> anyhow::Result<()> {
         let mut log = TestLog::new("database-session-prefix-bounds-decoding")?;
@@ -6025,6 +6159,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn database_store_session_prefix_preserves_cache_only_create_race() -> anyhow::Result<()>
     {
         let mut log = TestLog::new("database-session-prefix-cache-only-race")?;
@@ -6054,6 +6189,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn database_store_session_prefix_preserves_task_filtered_cache_only_create_race()
     -> anyhow::Result<()> {
         let mut log = TestLog::new("database-session-prefix-task-cache-only-race")?;
@@ -6116,6 +6252,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn database_store_cache_only_create_race_stays_with_owning_team_before_and_after_row()
     -> anyhow::Result<()> {
         let mut log = TestLog::new("database-session-cache-only-owning-team-race")?;
@@ -6391,6 +6528,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn database_store_session_prefix_rejects_mismatched_org_filter() -> anyhow::Result<()> {
         let mut log = TestLog::new("database-session-prefix-org-filter")?;
         let db = Arc::new(Database::open_in_memory().await?);
@@ -6417,6 +6555,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn session_prefix_sort_is_stable_for_equal_timestamps() -> anyhow::Result<()> {
         let mut log = TestLog::new("session-prefix-stable-equal-timestamps")?;
         let db = Arc::new(Database::open_in_memory().await?);
@@ -6442,6 +6581,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn database_store_db_fallback_preserves_vm_workspace_metadata() -> anyhow::Result<()> {
         let db = Arc::new(Database::open_in_memory().await?);
         let store = DatabaseSessionStore::new(Arc::clone(&db));
@@ -6582,6 +6722,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn database_store_list_sessions_for_tenant_filters_status_from_persisted_rows()
     -> anyhow::Result<()> {
         let mut log = TestLog::new("list-sessions-for-tenant-status-filter")?;
@@ -6628,6 +6769,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn database_store_persists_initial_and_updated_status_events_to_ahr() -> anyhow::Result<()>
     {
         let tmp = tempfile::tempdir()?;
@@ -6661,6 +6803,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn database_store_indexes_session_events_for_default_policy() -> anyhow::Result<()> {
         let mut log = TestLog::new("indexes-session-events-default-policy")?;
         let db = Arc::new(Database::open_in_memory().await?);
@@ -6768,6 +6911,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn database_store_serializes_concurrent_session_event_producers() -> anyhow::Result<()> {
         const PRODUCER_COUNT: usize = 48;
 
@@ -6857,6 +7001,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn shared_runtime_state_delivers_worker_events_to_serving_subscribers()
     -> anyhow::Result<()> {
         let mut log = TestLog::new("shared-runtime-worker-event-delivery")?;
@@ -6894,6 +7039,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn database_store_get_session_events_prefers_durable_sqlite_history_over_stale_cache()
     -> anyhow::Result<()> {
         let mut log = TestLog::new("get-session-events-prefers-durable-history")?;
@@ -6941,6 +7087,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn database_store_keeps_sqlite_event_log_empty_for_ahr_only_policy() -> anyhow::Result<()>
     {
         let mut log = TestLog::new("ahr-only-sqlite-event-log-empty")?;
@@ -6984,6 +7131,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn database_store_delete_session_removes_cached_tenant_session() -> anyhow::Result<()> {
         let mut log = TestLog::new("delete-session-removes-cached-tenant-session")?;
         let db = Arc::new(Database::open_in_memory().await?);
@@ -7029,6 +7177,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn database_store_persists_parent_fanout_events_to_ahr() -> anyhow::Result<()> {
         let tmp = tempfile::tempdir()?;
         let store = recording_store(tmp.path()).await?;
@@ -7071,6 +7220,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn database_store_add_session_log_preserves_history_and_activity() -> anyhow::Result<()> {
         let tmp = tempfile::tempdir()?;
         let store = recording_store(tmp.path()).await?;
@@ -7139,6 +7289,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn database_store_persists_published_parent_fanout_events_to_history_and_ahr()
     -> anyhow::Result<()> {
         let tmp = tempfile::tempdir()?;
@@ -7190,6 +7341,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn database_store_delete_preserves_remaining_parent_fanout() -> anyhow::Result<()> {
         let mut log = TestLog::new("delete-preserves-remaining-parent-fanout")?;
         let tmp = tempfile::tempdir()?;

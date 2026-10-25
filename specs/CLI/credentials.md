@@ -342,8 +342,8 @@ EXIT STATUS
 ### ah credentials add / import
 
 ```text
-ah credentials add <codex|claude|cursor|gemini|grok|agy> [NAME] [--encrypted] [--passphrase <P>]
-ah credentials import <codex|claude|cursor|gemini|grok|agy|opencode> [NAME] [--encrypted] [--passphrase <P>]
+ah credentials add <codex|claude|cursor|gemini|grok|agy|amp> [NAME] [--encrypted] [--passphrase <P>]
+ah credentials import <codex|claude|cursor|gemini|grok|agy|opencode|amp> [NAME] [--encrypted] [--passphrase <P>]
 
 DESCRIPTION
   `add` launches agent-specific acquisition in an isolated temp HOME, extracts credentials,
@@ -378,7 +378,8 @@ DESCRIPTION
 
   On the remote LLM proxy's credential store (a store whose `llm-proxy-store.json`, written
   by `llm-api-proxy serve-remote`, names this host's vault device), `add` and `import` of a
-  Codex ChatGPT login or a `grok login` OIDC login take the login into custody instead of
+  Codex ChatGPT login, a `grok login` OIDC login, an Amp OAuth login or Claude Code's
+  claude.ai login (`claudeAiOauth`; decision Q40) take the login into custody instead of
   sealing it: they retire the other local copies (a native file such as `~/.codex/auth.json`
   only after a per-file confirmation on the terminal; without a terminal nothing is stored
   and the command exits non-zero listing the files), write a holder record into the account
@@ -388,6 +389,22 @@ DESCRIPTION
   `--json`, the output adds `"held": true`. Never retire a Codex copy with `codex logout`:
   it revokes the login at the provider
   ([Remote-LLM-Proxy-Held-Login-Custody.md § How a login reaches the proxy host](../Remote-LLM-Proxy-Held-Login-Custody.md#how-a-login-reaches-the-proxy-host)).
+  For Claude Code the copy retired is the `claudeAiOauth` entry of its `.credentials.json`
+  (`$CLAUDE_SECURESTORAGE_CONFIG_DIR`, `$CLAUDE_CONFIG_DIR`, `~/.claude`, `~/.config/claude`),
+  whose other logins (`mcpOAuth`) stay; on a macOS proxy host custody of it is refused, because
+  Claude Code keeps the login in the login Keychain, which Agent Harbor never modifies. A Claude
+  API key or setup token is stored as before.
+
+  On that store, `add` and `import` of an `agy` `consumer` login or a `gemini` "Sign in with
+  Google" login (served without custody: Google refresh tokens do not rotate) record the
+  agent's Google OAuth client in the account (`google_oauth_client`), read from the agent
+  installed on this host (`AH_AGY_BINARY` / `AH_GEMINI_BINARY`, else `agy` / `gemini` on
+  `PATH`), so the proxy can refresh the login; the secret is never part of Agent Harbor
+  itself. When none is found a note says so and the login is stored anyway (the proxy
+  then reports `remote_proxy_google_login_needs_login`, `oauth_client_unavailable`, until
+  the command is run where the agent is installed)
+  ([Remote-LLM-Proxy-Google-Logins.md](../Remote-LLM-Proxy-Google-Logins.md), decisions Q32
+  and Q48).
 
   `import opencode` reads OpenCode's logins as OpenCode does: `OPENCODE_AUTH_CONTENT` when it
   holds JSON, else `$XDG_DATA_HOME/opencode/auth.json` (default
@@ -401,10 +418,21 @@ DESCRIPTION
   - the ChatGPT login becomes a `codex` account and the SuperGrok login a `grok` account
     (OpenCode signs in with the Codex and grok CLIs' OAuth clients; decision Q39). Both rotate,
     so they are imported only on the remote LLM proxy's credential store, which takes them into
-    custody as a Codex or grok import does; OpenCode's own `auth.json` is a native copy, moved
-    aside only after the per-file confirmation. A held login of either family serves `codex`
-    (or `grok`) and `opencode` sessions alike. Elsewhere they are skipped with a note: a second
-    copy beside OpenCode's would be revoked by the provider's reuse detection.
+    custody as a Codex or grok import does. OpenCode's own `auth.json` is a native copy, and it
+    also holds OpenCode's other logins, so custody retires only the entries it takes (`openai`,
+    `xai`), after the per-file confirmation: the original file is kept, renamed
+    `auth.json.retired-by-agent-harbor-<timestamp>` (mode `0600`, never deleted), and
+    `auth.json` is atomically rewritten without those entries, keeping every other login and
+    mode `0600`. Without a terminal nothing is stored or changed and the command exits
+    non-zero. A held login of either family serves `codex` (or `grok`) and `opencode` sessions
+    alike. Elsewhere they are skipped with a note: a second copy beside OpenCode's would be
+    revoked by the provider's reuse detection.
+  - A name that is taken by an account of another agent serving the same sessions is refused
+    before anything is stored: an OpenCode session names its account by name only, so an
+    `opencode` account and a held `codex` or `grok` login of one name would shadow each other
+    (decision Q39); `import codex` and `import grok` on the proxy store refuse the name of an
+    `opencode` account the same way. The rotating logins are taken into custody before any
+    static account is written, so a failed custody leaves no account of the import behind.
 
   Every other entry (other providers' keys, other OAuth logins, well-known enterprise logins,
   a remote proxy placeholder) is skipped with its reason on stderr; with no servable entry the
@@ -415,6 +443,42 @@ DESCRIPTION
   Console login (`opencode console login`) is not imported: it serves organisation
   configuration, not inference, and stays on the device.
 
+  `add cursor` with `CURSOR_API_KEY` set stores that Cursor user API key (`{"CURSOR_API_KEY":
+  …, "token_kind": "issued-token"}`, static and shareable, sealed like any static key) and runs
+  no login; the remote LLM proxy's placeholder is refused. Without it, `add cursor` acquires
+  the Cursor login as before. On the remote LLM proxy host a Cursor key is exchanged for its
+  access token by the proxy itself, and a Cursor login (`import cursor`) is served without
+  custody until its access token expires
+  ([Remote-LLM-Proxy-Cursor.md](../Remote-LLM-Proxy-Cursor.md), decisions Q45-Q46).
+
+  `add amp` stores an Amp API key (`sgamp_user_…`, `sgamp_sa_…`): from `AMP_API_KEY`, else
+  typed on a terminal without echo; another shape and the remote proxy's placeholder are
+  refused. An API key is static and shareable, the recommended fleet credential: it is sealed
+  for sync like any static key, and the remote LLM proxy presents it on `ampcode.com`. No Amp
+  login flow runs.
+
+  `import amp` reads the login Amp holds for its server (`AMP_URL`, else
+  `https://ampcode.com/`) from `$XDG_DATA_HOME/amp/secrets.json` (default
+  `~/.local/share/amp/secrets.json`): `apiKey@<server>` and `oauth-refresh-token@<server>`.
+  An API key is stored as `add amp` stores it. An OAuth login (`amp login`, WorkOS) rotates
+  its refresh token, so, like OpenCode's ChatGPT login, it is imported only on the remote LLM
+  proxy's credential store, and only for `https://ampcode.com/`: an OAuth login of another
+  server is refused everywhere before anything is fetched or retired, naming why (the proxy
+  serves `ampcode.com` alone, so custody would retire Amp's working copy for a login no session
+  could use). That store takes it into custody with the WorkOS client id and API URL
+  the server's `GET <server>/api/auth/oauth-config` names (fetched trusting
+  `NODE_EXTRA_CA_CERTS`, else `SSL_CERT_FILE`, as Amp does; over TLS only). The API URL
+  receives the refresh token at every refresh, so it must be an `https` origin on the server's
+  own host or one of its subdomains (production: `authapi.ampcode.com`); an answer naming any
+  other host is refused, changing nothing. The remote LLM proxy presents only accounts of
+  `https://ampcode.com/` (another server's key is stored but never served). Custody retires
+  only that server's two entries of `secrets.json` (the original kept as
+  `secrets.json.retired-by-agent-harbor-<timestamp>`, the file rewritten atomically with its
+  other servers' entries) after the per-file confirmation. Elsewhere it is refused, changing
+  nothing, with a pointer to `add amp`. Amp's ChatGPT, SuperGrok, Claude and Cursor
+  subscriptions are linked to the Amp account on Amp's servers, so they need no import
+  ([3rd-Party-Agents/Amp.md § Credentials](../3rd-Party-Agents/Amp.md#credentials)).
+
 OPTIONS
   --encrypted                   Store the new account encrypted at rest.
   --passphrase <P>              Passphrase to use when `--encrypted` is set (prompts if omitted).
@@ -423,9 +487,12 @@ EXAMPLES
   ah credentials add codex "work-codex"
   XAI_API_KEY=xai-... ah credentials add grok "metered-xai"
   ah credentials add cursor --encrypted --passphrase "s3cr3t"
+  CURSOR_API_KEY=key_... ah credentials add cursor fleet-cursor
   ah credentials import claude work-claude
   ah credentials import grok work-grok
   ah credentials import opencode work
+  AMP_API_KEY=sgamp_user_... ah credentials add amp fleet-amp
+  ah credentials import amp work-amp
 ```
 
 ### ah credentials list
@@ -550,7 +617,9 @@ OUTPUT
   no_limit_source.
 
   AVAILABLE is "now", "in 22m" (a held limit), "signed out", "invalid",
-  "limited" (limited with no reset time), "no data yet" or "unknown".
+  "limited" (limited with no reset time), "no data yet" or "unknown". An
+  overage window is never a limit: one the provider rejected reads "extra
+  usage: not available" under OTHER and leaves AVAILABLE as it is.
 
   CREDENTIAL is the coding agent's credential on the newest device: its kind,
   then the expiry that decides whether it still works, rounded down to one
@@ -569,7 +638,9 @@ OUTPUT
     OAuth access · expiry implausible
                                   an access token "expiring" more than 365 days
                                   ahead (see below)
-    signed out, invalid           the signed-in state, when nothing has expired
+  The signed-in state never replaces the badge: "signed out" or "invalid"
+  is shown under AVAILABLE and on the single-account view's "Signed in"
+  line, so a refused credential still says what it is and when it expires.
   OAuth covers both refresh-token kinds (rotating, and Google's reusable
   logins). No expiry more than 365 days ahead is counted down: a Claude
   setup token, the longest-lived credential named here, lasts a year and a
@@ -730,6 +801,16 @@ DESCRIPTION
   reports are recorded in the account limits store of the daemon database
   (`source = provider_api`); `--json` prints the account's usage window from that store
   (its weekly window, else its 5-hour window, else the API-key requests window) as `usage`.
+
+  A Claude setup token (`CLAUDE_CODE_OAUTH_TOKEN`, scope `user:inference` only) is never
+  sent: it can make no metadata call, and an inference call would spend quota. It is
+  checked structurally and by its stated expiry: past it the status is `expired`, otherwise
+  `active` with `api_verified` null (Account-Limits-Dashboard.md § `account_credential_facts`,
+  "Verifying a Claude setup token"). The text output says so: "<account> checked: not probed
+  (setup token); its structure and stated expiry are valid", never "verified successfully",
+  because a revoked setup token passes this check and only a turn shows that it was refused.
+  A success resets the registry status to `active` and clears the failure backoff, so it is
+  also the remedy for an account an older build's verify left `error`.
 ```
 
 ### ah credentials reauth / refresh
@@ -797,6 +878,14 @@ DESCRIPTION
   `ah credentials unlock`. `--vault-fingerprint` pins the vault the grant must come from
   (`device list` shows it; at least 16 hex digits); a grant from another vault is refused
   before anything is written.
+
+  The posted request and its keypair (the private half sealed under the passphrase) are
+  saved on the host, so the approval may come after `enroll` stopped waiting: when
+  `--wait` runs out the request stays on the server, and running `enroll` again (same
+  server, same passphrase) resumes it: it joins at once if the request was approved,
+  waits again if it is still pending, and deletes the saved request with a message if
+  the server no longer has it (requests expire after one hour, or were removed)
+  (Self-Hosted-Fleet.md § 3.6.1).
 
   `pending` lists the requests waiting for approval with their fingerprints.
   `approve` runs on an enrolled device: it unlocks the vault and wraps its key to the

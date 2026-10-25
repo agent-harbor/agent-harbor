@@ -286,14 +286,15 @@ impl AcpAgent {
     ) -> AgentResult<AgentVersion> {
         let resolved_binary = self.resolve_binary_path(&launch.binary)?;
 
-        let output = Command::new(&resolved_binary)
-            .args(&launch.args)
-            .arg("--version")
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .output()
-            .await
-            .map_err(|e| AgentError::VersionDetectionFailed(format!("{}", e)))?;
+        // Bounded, with the probe's process group killed on timeout
+        // (`crate::installed_version::detect_version_output`).
+        let mut command = Command::new(&resolved_binary);
+        command.args(&launch.args).arg("--version");
+        let output = crate::installed_version::detect_version_output(
+            command,
+            &resolved_binary.to_string_lossy(),
+        )
+        .await?;
 
         if !output.status.success() {
             return Err(AgentError::VersionDetectionFailed(format!(
@@ -1128,6 +1129,7 @@ mod tests {
 
     #[cfg(feature = "grok-build")]
     #[tokio::test(flavor = "current_thread")]
+    #[serial_test::parallel(env)]
     async fn acp_prepare_grok_session_launch_returns_direct_session_env() {
         let home = TempDir::new().expect("home tempdir");
         let work = TempDir::new().expect("work tempdir");
@@ -1223,6 +1225,7 @@ mod tests {
 
     /// Verifies version parsing handles noisy output with extra arguments.
     #[tokio::test(flavor = "current_thread")]
+    #[serial_test::parallel(env)]
     async fn acp_version_parses_noisy_output_with_args() {
         let temp = TempDir::new().expect("tempdir");
         let binary_path = create_mock_executable(
@@ -1242,6 +1245,7 @@ mod tests {
 
     /// Verifies version detection respects command from launch config override.
     #[tokio::test(flavor = "current_thread")]
+    #[serial_test::parallel(env)]
     async fn acp_version_honors_launch_config_command() {
         let temp = TempDir::new().expect("tempdir");
         let binary_path = create_mock_executable(
@@ -1264,6 +1268,7 @@ mod tests {
 
     /// Verifies helpful error message when ACP binary is missing.
     #[tokio::test(flavor = "current_thread")]
+    #[serial_test::parallel(env)]
     async fn acp_version_missing_binary_errors_cleanly() {
         let agent = AcpAgent::with_binary("/no/such/acp-agent");
         let err = agent.detect_version().await.unwrap_err();
@@ -1276,6 +1281,7 @@ mod tests {
 
     /// Verifies structured SessionEvent JSON is preferred over raw output parsing.
     #[test]
+    #[serial_test::parallel(env)]
     fn parse_output_prefers_structured_task_events() {
         let agent = AcpAgent::new();
         let task_event = SessionEvent::Thought {
@@ -1293,6 +1299,7 @@ mod tests {
 
     /// Verifies ACP client can dispatch requests to a stub server.
     #[tokio::test(flavor = "current_thread")]
+    #[serial_test::parallel(env)]
     async fn acp_client_basic_dispatch() {
         let local = tokio::task::LocalSet::new();
 

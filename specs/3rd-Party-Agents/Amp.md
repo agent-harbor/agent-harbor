@@ -363,11 +363,11 @@ model call is made by Amp's thread actor on Amp's servers.
 
 **Where model traffic goes.** All of it goes to Amp: the CLI calls `ampcode.com/api/internal?…`,
 `/api/thread-actors` (answering a per-thread `wsToken`) and `/api/user-actor-credentials`, then
-opens a RivetKit gateway WebSocket whose URL the server returns
-([Amp-Recording-Notes.md](Amp-Recording-Notes.md)). The device's long-lived credential is the
+opens the RivetKit thread gateway WebSocket on the same origin (`/actors/gateway/...`; see
+[§ Agent Harbor](#agent-harbor-stored-accounts-and-the-remote-llm-proxy) and
+[Amp-Recording-Notes.md](Amp-Recording-Notes.md)). The device's long-lived credential is the
 bearer on the `ampcode.com` HTTP API; the WebSocket carries the short-lived `wsToken` minted from
-it. `static.ampcode.com` serves update checks and notices (no credential). The gateway host was not
-captured against production.
+it. `static.ampcode.com` serves update checks and notices (no credential).
 
 **Server selection.** `AMP_URL` (or `amp.url` in settings, persisted by `amp login`) selects the
 server; every secret is keyed by it (`apiKey@<url>`), so one file holds logins for several servers.
@@ -391,6 +391,53 @@ token_lifetime: null
 subscription_backed: true # Amp credits; ChatGPT/Grok/Claude subscriptions are linked server-side
 multi_executor: per-executor # the OAuth login; an API key is shareable
 ```
+
+#### Agent Harbor: stored accounts and the remote LLM proxy
+
+Implemented for gap G6 of [Remote-LLM-Proxy-Coverage.md](../Remote-LLM-Proxy-Coverage.md):
+
+- `AMP_API_KEY=sgamp_… ah credentials add amp [NAME]` stores an Amp API key (or prompts for it
+  without echo on a terminal): static and shareable, the recommended fleet credential.
+  `ah credentials import amp [NAME]` reads `secrets.json` for the server (`AMP_URL`, else
+  `https://ampcode.com/`): an API key anywhere; the OAuth login only on the remote LLM proxy
+  host, which takes it into custody with the WorkOS `clientID` and `apiURL` the server's
+  `oauth-config` names, refreshes it with the form-encoded grant above (the access token's JWT
+  `exp` is the deadline), and retires that server's two `secrets.json` entries after a per-file
+  confirmation, keeping the other servers' entries and the original file under a
+  `.retired-by-agent-harbor-<timestamp>` name
+  ([CLI/credentials.md § add / import](../CLI/credentials.md#ah-credentials-add--import)).
+- In remote mode the device's Amp runs with the placeholder `AMP_API_KEY` (an exported key is
+  replaced and an exported `AMP_URL` removed), so it never refreshes and holds no Amp secret. The
+  relay forwards `ampcode.com` and `authapi.ampcode.com` to the proxy for Amp sessions only; the
+  proxy presents the account's key or current access token as `Authorization: Bearer` on
+  `ampcode.com`, the thread gateway WebSocket's upgrade included (below). `static.ampcode.com` is
+  tunnelled from the device without a credential.
+- Real-binary check (0.0.1792022479-ge66e24, Linux, `amp -x` through `ah agent start`): on an
+  API key and on a held OAuth login, every request Amp made (`POST /api/internal`,
+  `/api/telemetry`, `/api/thread-actors`) reached the simulated `ampcode.com` with the proxy
+  host's credential; no placeholder or exported key reached it, no Amp secret was on the device,
+  and no credential-bearing host was tunnelled around the proxy. Amp then opened the gateway
+  WebSocket on `ampcode.com` through the relay and the proxy, which cannot reach the simulator
+  over a WebSocket (its WebSocket upstream trusts the public web PKI only, and the simulator
+  refuses upgrades), and exited non-zero with "WebSocket connection failed": **no turn completes
+  through the proxy** (G6 stays open on it).
+- The gateway WebSocket, observed against a local fake server: whatever `rivetEndpoint` the
+  `POST /api/thread-actors` answer names (with `threadId`, `wsToken`, `ownerUserId`,
+  `threadVersion`, `poolName`), Amp dials its own server's origin,
+  `{AMP_URL}/actors/gateway/threadActor/websocket/?rvt-namespace=default&rvt-method=get&rvt-key=<threadId>&rvt-skip-ready-wait=true`
+  (through `HTTPS_PROXY`, a `CONNECT` to the server's host), with no `Authorization` header and
+  subprotocols `rivet`, `rivet_encoding.bare`, `rivet_skip_ready_wait` and
+  `rivet_conn_params.<URL-encoded JSON: wsToken, clientApplication, interactiveClient, transport
+"json-rpc">`. The socket carries JSON-RPC 2.0 text frames: `ping`/`pong` heartbeats every five
+  seconds (a missing `pong` closes it with 4000 "Pong timeout" and Amp creates a new thread), then
+  the client's `executor_connect` (`clientId`, `handshakeSeq`, `capabilities`, `executorType`
+  `local-client`). An error answer rejects the handshake; a result alone does not complete it
+  (it waits for the thread actor's own messages, `executor_connected`, `message_added`,
+  `agent_state`, …). Their schemas are not recoverable from the binary, which embeds Bun bytecode
+  without source, so the thread actor (Amp's server-side agent loop) is not simulated.
+- The WorkOS `apiURL` of an imported OAuth login must be an `https` origin on the server's host or
+  a subdomain of it, fetched over TLS only and checked on every use, because the proxy host sends
+  the refresh token there; only accounts of the production server are presented on `ampcode.com`.
 
 ### Settings and config paths
 

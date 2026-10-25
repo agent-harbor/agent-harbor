@@ -1643,6 +1643,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[serial_test::parallel(env)]
     fn natural_order_compares_digit_runs_as_numbers() {
         let mut names = vec![
             "profile-12",
@@ -1668,6 +1669,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn profile_lists_stop_after_six() {
         let labels: Vec<String> = (1..=8).map(|i| format!("p{i}")).collect();
         assert_eq!(listed(&labels[..2]), "p1, p2");
@@ -1676,6 +1678,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn profile_labels_put_the_email_first() {
         let browser = Some(BrowserRef {
             browser: "Google Chrome".to_string(),

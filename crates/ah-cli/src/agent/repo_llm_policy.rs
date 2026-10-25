@@ -604,6 +604,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[serial_test::parallel(env)]
     fn t_member_layers_sit_below_the_invocation_scopes() {
         use ah_config_types::policy_floor::{ConfigScopeTier, ScopeRef};
         let view = |tag: &str| ConfigLayerView {
@@ -649,7 +650,9 @@ mod tests {
     /// `<session-root>/.ah-parked/`; `resolve_account` then selects within the
     /// policy.
     #[tokio::test]
+    #[serial_test::serial(env)]
     async fn test_launch_policy_governs_visible_members_and_excludes_parked_ones() {
+        let _env = crate::test_env::EnvSnapshot::take();
         use crate::agent::account_resolution::{
             AccountResolutionConfig, ResolvedCredentials, resolve_account,
         };
@@ -770,7 +773,9 @@ mod tests {
     /// admits exactly its permitted accounts. What does not depend on
     /// accounts (providers that do not intersect) still fails on the device.
     #[tokio::test]
+    #[serial_test::serial(env)]
     async fn test_remote_launch_policy_is_sent_whatever_accounts_the_device_has() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let log = ah_credentials::test_utils::TestLog::new(
             "test_remote_launch_policy_is_sent_whatever_accounts_the_device_has",
         );
@@ -912,7 +917,9 @@ mod tests {
     /// and `.ah-parked/<repo-id>` use), including a nested member, and the
     /// membership entry's own `llm-policy` restricts its repository.
     #[tokio::test]
+    #[serial_test::serial(env)]
     async fn test_launch_policy_keys_members_by_membership_id_and_honours_membership_policy() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let log = ah_credentials::test_utils::TestLog::new(
             "test_launch_policy_keys_members_by_membership_id_and_honours_membership_policy",
         );
@@ -985,7 +992,9 @@ mod tests {
     /// `[manager_agent.llm-policy]` permits — and launches on the workspace
     /// itself once the workspace is compatible.
     #[tokio::test]
+    #[serial_test::serial(env)]
     async fn test_manager_run_triages_a_disjoint_workspace_from_its_manifest_only() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let log = ah_credentials::test_utils::TestLog::new(
             "test_manager_run_triages_a_disjoint_workspace_from_its_manifest_only",
         );
@@ -1089,6 +1098,7 @@ mod tests {
     /// provider, and through a browser profile named after a permitted account
     /// when the governed repositories restrict accounts.
     #[test]
+    #[serial_test::parallel(env)]
     fn t_ask_expert_respects_repository_policy() {
         use crate::cloud_coding::{ChatService, check_ask_expert_repo_policy};
         use ah_config_types::policy_floor::{ConfigScopeTier, ScopeRef};

@@ -1138,6 +1138,7 @@ mod tests {
     ///
     /// Verification requirement: test_codex_session_meta_format
     #[test]
+    #[serial_test::parallel(env)]
     fn test_codex_session_meta_format() {
         let writer = CodexSessionWriter::new("0.130.0".to_string());
         let timeline = create_test_timeline();
@@ -1185,6 +1186,7 @@ mod tests {
     /// it reports a rollout whose header nests them under `payload.meta` as
     /// empty.
     #[test]
+    #[serial_test::parallel(env)]
     fn session_meta_fields_are_flat_under_payload() {
         let writer = CodexSessionWriter::new("0.162.1".to_string());
         let timeline = create_test_timeline();
@@ -1215,6 +1217,7 @@ mod tests {
     /// A header in the nested shape older Agent Harbor writers produced is
     /// still read.
     #[test]
+    #[serial_test::parallel(env)]
     fn legacy_nested_session_meta_is_still_read() {
         let line: CodexRolloutLine = serde_json::from_str(
             r#"{"timestamp":"2025-01-15T12:00:00.000Z","type":"session_meta","payload":{"meta":{"id":"legacy-1","timestamp":"2025-01-15T12:00:00.000Z","cwd":"/workspace","originator":"codex-cli","cli_version":"0.1.0"},"git":{"branch":"main"}}}"#,
@@ -1237,6 +1240,7 @@ mod tests {
     /// kept; anything else gets a fresh UUID, because `codex resume` takes
     /// only a UUID or a thread name. Either way the content reports it.
     #[test]
+    #[serial_test::parallel(env)]
     fn thread_id_is_the_recorded_uuid_or_a_fresh_one() {
         let writer = CodexSessionWriter::new("0.162.1".to_string());
         let recorded = "0199f0a0-1111-7222-8333-444455556666";
@@ -1267,6 +1271,7 @@ mod tests {
     ///
     /// Verification requirement: test_codex_rollout_item_types
     #[test]
+    #[serial_test::parallel(env)]
     fn test_codex_rollout_item_types() {
         let writer = CodexSessionWriter::new("0.130.0".to_string());
         let timeline = create_test_timeline();
@@ -1327,6 +1332,7 @@ mod tests {
     ///
     /// Verification requirement: test_codex_local_shell_call_format
     #[test]
+    #[serial_test::parallel(env)]
     fn test_codex_local_shell_call_format() {
         let writer = CodexSessionWriter::new("0.130.0".to_string());
         let timeline = create_test_timeline();
@@ -1390,6 +1396,7 @@ mod tests {
     ///
     /// Verification requirement: test_codex_function_call_format
     #[test]
+    #[serial_test::parallel(env)]
     fn test_codex_function_call_format() {
         let writer = CodexSessionWriter::new("0.130.0".to_string());
         let timeline = create_test_timeline();
@@ -1452,6 +1459,7 @@ mod tests {
 
     /// Test that CodexSessionWriter generates valid session files.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_codex_session_writer_generation() {
         let writer = CodexSessionWriter::new("0.130.0".to_string());
         let timeline = create_test_timeline();
@@ -1484,6 +1492,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_codex_session_writer_preserves_user_messages() {
         let writer = CodexSessionWriter::new("0.130.0".to_string());
         let metadata = SessionMetadata::new(
@@ -1541,6 +1550,7 @@ mod tests {
 
     /// Test trimming to event index works correctly.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_codex_session_writer_trim_to_event() {
         let writer = CodexSessionWriter::new("0.130.0".to_string());
         let timeline = create_test_timeline();
@@ -1575,6 +1585,7 @@ mod tests {
     /// Trimming a rollout `codex` wrote keeps line types the writer never
     /// emits, verbatim, and reports the header's thread ID.
     #[test]
+    #[serial_test::parallel(env)]
     fn trim_keeps_line_types_the_writer_does_not_model() {
         let writer = CodexSessionWriter::new("0.162.1".to_string());
         let timeline = create_test_timeline();
@@ -1608,6 +1619,7 @@ mod tests {
 
     /// Test message injection works correctly.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_codex_session_writer_inject_message() {
         let writer = CodexSessionWriter::new("0.130.0".to_string());
         let timeline = create_test_timeline();
@@ -1679,6 +1691,7 @@ mod tests {
 
     /// Test generating partial session file.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_generate_partial_session() {
         let writer = CodexSessionWriter::new("0.130.0".to_string());
         let timeline = create_test_timeline();
@@ -1696,6 +1709,7 @@ mod tests {
 
     /// Test generating empty session file (just header).
     #[test]
+    #[serial_test::parallel(env)]
     fn test_generate_empty_session() {
         let writer = CodexSessionWriter::new("0.130.0".to_string());
         let timeline = create_test_timeline();
@@ -1721,6 +1735,7 @@ mod tests {
 
     /// Test error handling for out-of-bounds event index.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_generate_session_out_of_bounds() {
         let writer = CodexSessionWriter::new("0.130.0".to_string());
         let timeline = create_test_timeline();
@@ -1735,6 +1750,7 @@ mod tests {
 
     /// Test file extension.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_file_extension() {
         let writer = CodexSessionWriter::new("0.130.0".to_string());
         assert_eq!(writer.file_extension(), "rollout.jsonl");
@@ -1742,6 +1758,7 @@ mod tests {
 
     /// Test storage pattern.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_storage_pattern() {
         let writer = CodexSessionWriter::new("0.130.0".to_string());
         let pattern = writer.storage_pattern(Path::new("/home/user/project"));
@@ -1758,6 +1775,7 @@ mod tests {
 
     /// Test agent type.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_agent_type() {
         let writer = CodexSessionWriter::new("0.130.0".to_string());
         assert_eq!(writer.agent_type(), AgentType::Codex);
@@ -1765,6 +1783,7 @@ mod tests {
 
     /// Test Clone implementation.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_clone() {
         let writer1 = CodexSessionWriter::new("0.130.0".to_string());
         let writer2 = writer1.clone();
@@ -1822,6 +1841,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn a_fork_keeps_the_cli_version_its_source_session_recorded() {
         let (writer, calls) = fork_writer(Ok("0.999.0"));
         let mut timeline = create_test_timeline();
@@ -1838,6 +1858,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn a_fork_without_a_recorded_cli_version_gets_the_installed_one_asked_once() {
         let (writer, calls) = fork_writer(Ok("0.131.0"));
         let timeline = create_test_timeline();
@@ -1863,6 +1884,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn a_fork_with_no_cli_version_anywhere_is_refused_and_never_stamps_a_placeholder() {
         let (writer, calls) = fork_writer(Err("`codex` was not found on PATH"));
         let timeline = create_test_timeline();
@@ -1887,6 +1909,7 @@ mod tests {
     /// that binary's version; the retired `0.1.0` placeholder never appears.
     #[cfg(unix)]
     #[test]
+    #[serial_test::parallel(env)]
     fn a_fork_writer_probing_a_stand_in_codex_stamps_its_version() {
         use std::os::unix::fs::PermissionsExt;
         let temp = tempfile::tempdir().expect("temp dir");
@@ -1910,6 +1933,7 @@ mod tests {
 
     /// Test thinking messages are preserved.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_thinking_messages_preserved() {
         let writer = CodexSessionWriter::new("0.130.0".to_string());
 
@@ -1981,6 +2005,7 @@ mod tests {
 
     /// Test error tool result format.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_error_tool_result() {
         let writer = CodexSessionWriter::new("0.130.0".to_string());
 
@@ -2028,6 +2053,7 @@ mod tests {
 
     /// Test injecting message into session with only header.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_inject_into_header_only_session() {
         let writer = CodexSessionWriter::new("0.130.0".to_string());
         let timeline = create_test_timeline();
@@ -2061,6 +2087,7 @@ mod tests {
 
     /// Test trimming with fewer entries than requested.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_trim_with_fewer_entries() {
         let writer = CodexSessionWriter::new("0.130.0".to_string());
         let timeline = create_test_timeline();
@@ -2087,6 +2114,7 @@ mod tests {
 
     /// Test trimming file that doesn't exist.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_trim_nonexistent_file() {
         let writer = CodexSessionWriter::new("0.130.0".to_string());
         let timeline = create_test_timeline();
@@ -2102,6 +2130,7 @@ mod tests {
 
     /// Test format_timestamp produces valid ISO 8601 format.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_format_timestamp() {
         let now = Utc::now();
         let formatted = format_timestamp(now);
@@ -2122,6 +2151,7 @@ mod tests {
 
     /// Test generate_call_id format.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_generate_call_id_format() {
         let call_id = generate_call_id();
         assert!(
@@ -2140,6 +2170,7 @@ mod tests {
 
     /// Test TerminalCommand mapping to a Bash function call.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_terminal_command_mapping() {
         let writer = CodexSessionWriter::new("0.130.0".to_string());
 
@@ -2196,6 +2227,7 @@ mod tests {
 
     /// Test CodexRolloutLine serialization roundtrip.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_rollout_line_serialization() {
         let lines = vec![
             CodexRolloutLine::new(CodexRolloutItem::SessionMeta {
@@ -2278,6 +2310,7 @@ mod tests {
 
     /// Test FileModification events are skipped (not represented in Codex format).
     #[test]
+    #[serial_test::parallel(env)]
     fn test_file_modification_events_skipped() {
         let writer = CodexSessionWriter::new("0.130.0".to_string());
 
@@ -2312,6 +2345,7 @@ mod tests {
 
     /// Test that find_dangling_function_call_ids detects unmatched FunctionCall items.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_find_dangling_function_call_ids() {
         let lines = vec![
             CodexRolloutLine::new(CodexRolloutItem::SessionMeta {
@@ -2344,6 +2378,7 @@ mod tests {
 
     /// Test that matched FunctionCall/FunctionCallOutput pairs are not dangling.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_find_dangling_function_call_ids_matched() {
         let lines = vec![
             CodexRolloutLine::new(CodexRolloutItem::FunctionCall {
@@ -2367,6 +2402,7 @@ mod tests {
 
     /// Test that completed FunctionCall generation does not fabricate an error output.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_completed_function_call_does_not_synthesize_error_output() {
         let writer = CodexSessionWriter::new("0.130.0".to_string());
 
@@ -2426,6 +2462,7 @@ mod tests {
 
     /// Test FunctionCallOutput serialization roundtrip.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_function_call_output_serialization() {
         let line = CodexRolloutLine::new(CodexRolloutItem::FunctionCallOutput {
             payload: CodexFunctionCallOutputPayload {

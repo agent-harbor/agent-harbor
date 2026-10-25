@@ -10,14 +10,20 @@
 //! * `ah desktop --substrate native|guiassert` selects the substrate for one
 //!   command (and for `ah desktop mcp-server`, every tool call it serves);
 //!   `AH_DESKTOP_SUBSTRATE` selects it for every command; the flag wins.
-//!   `native` is the default on every platform.
+//!   With neither, the platform default applies ([`PLATFORM_DEFAULT`]):
+//!   `guiassert` on Linux (GA5a, after GuiAssert's Linux parity, GS13/GS15),
+//!   `native` on macOS and Windows until their parity milestones (GS12,
+//!   GS14). `native` stays selectable everywhere until the native backends
+//!   are removed (GA6 / GS16).
 //! * When `guiassert` is selected, each routed verb calls the
 //!   `ah-desktop-guiassert` binding instead of its native branch. The
 //!   functions here only translate arguments and render results; every
 //!   desktop mechanism is a GuiAssert verb.
-//! * An explicit selection never falls back: a verb that is not routed yet is
-//!   refused ([`prepare`]), and a missing or mismatched `guiassert` binary is
-//!   a capability / contract error, not a reason to run natively.
+//! * A selection never falls back, the platform default included: a verb
+//!   that is not routed yet is refused ([`prepare`]), and a missing or
+//!   mismatched `guiassert` binary is a capability / contract error naming
+//!   the fix (the dev shell, the `ah` package, `AH_GUIASSERT_BIN`, or
+//!   `--substrate native`), not a reason to run natively.
 //!
 //! The selection is process-wide state (a [`OnceLock`] set once from the
 //! parsed command line) because the verbs and the MCP server reach the
@@ -55,13 +61,37 @@ pub const SUBSTRATE_ENV: &str = "AH_DESKTOP_SUBSTRATE";
 const SESSION_ENV: &str = "AH_DESKTOP_SESSION";
 
 /// Which implementation runs the desktop mechanisms.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 pub enum DesktopSubstrate {
-    /// Agent Harbor's own per-platform backends (the default).
-    #[default]
+    /// Agent Harbor's own per-platform backends (the default on macOS and
+    /// Windows).
     Native,
-    /// GuiAssert's `guiassert` CLI / `guiassert serve`.
+    /// GuiAssert's `guiassert` CLI / `guiassert serve` (the default on
+    /// Linux).
     Guiassert,
+}
+
+/// The substrate used when neither `--substrate` nor `AH_DESKTOP_SUBSTRATE`
+/// selects one (specs/Computer-Use/GuiAssert-Substrate.md § "Configuration
+/// and selection"). The default flips per platform only after GuiAssert's
+/// parity evidence for that platform: Linux has it (GuiAssert GS13, Agent
+/// Harbor GA5a); macOS waits for GS12 and Windows for GS14.
+#[cfg(target_os = "linux")]
+pub const PLATFORM_DEFAULT: DesktopSubstrate = DesktopSubstrate::Guiassert;
+/// The substrate used when neither `--substrate` nor `AH_DESKTOP_SUBSTRATE`
+/// selects one; see the Linux definition.
+#[cfg(not(target_os = "linux"))]
+pub const PLATFORM_DEFAULT: DesktopSubstrate = DesktopSubstrate::Native;
+
+impl DesktopSubstrate {
+    /// The spelling of `--substrate` and `AH_DESKTOP_SUBSTRATE` (and of the
+    /// `substrate` field `ah desktop doctor` reports).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Native => "native",
+            Self::Guiassert => "guiassert",
+        }
+    }
 }
 
 impl DesktopSubstrate {
@@ -85,17 +115,29 @@ static PREFER_SERVE: OnceLock<()> = OnceLock::new();
 /// call and input is serialized per session across all of them.
 static BINDING: Mutex<Option<GuiAssert>> = Mutex::new(None);
 
-/// Resolve a selection from the flag and the environment value (pure, for
-/// testing). An unknown environment value is a usage error, never `native`.
+/// Resolve a selection from the flag and the environment value, with this
+/// platform's default ([`PLATFORM_DEFAULT`]).
 pub(crate) fn resolve(
     flag: Option<DesktopSubstrate>,
     env: Option<OsString>,
+) -> Result<DesktopSubstrate> {
+    resolve_with_default(flag, env, PLATFORM_DEFAULT)
+}
+
+/// Resolve a selection from the flag, the environment value and a platform
+/// default (pure, so every platform's default is testable on one host). The
+/// flag wins, then a non-empty variable; an unknown variable value is a
+/// usage error, never the default.
+pub(crate) fn resolve_with_default(
+    flag: Option<DesktopSubstrate>,
+    env: Option<OsString>,
+    default: DesktopSubstrate,
 ) -> Result<DesktopSubstrate> {
     if let Some(flag) = flag {
         return Ok(flag);
     }
     match env.filter(|v| !v.is_empty()) {
-        None => Ok(DesktopSubstrate::Native),
+        None => Ok(default),
         Some(raw) => {
             let text = raw.to_string_lossy();
             DesktopSubstrate::parse(&text).ok_or_else(|| {
@@ -110,6 +152,15 @@ pub(crate) fn resolve(
 /// The substrate selected for this process.
 pub fn selected() -> Result<DesktopSubstrate> {
     resolve(FLAG.get().copied(), std::env::var_os(SUBSTRATE_ENV))
+}
+
+/// Select the native substrate for this whole test process, as
+/// `--substrate native` does for a command: for unit tests of the native
+/// paths, which would otherwise run on the Linux default (GuiAssert). A
+/// process-wide choice, like the flag it stands in for.
+#[cfg(test)]
+pub(crate) fn select_native_for_tests() {
+    let _ = FLAG.set(DesktopSubstrate::Native);
 }
 
 /// Make long-running callers (the MCP server) use the serve transport unless
@@ -312,6 +363,26 @@ pub(crate) fn teardown_binding() -> Result<GuiAssert> {
         TransportKind::Cli,
         Some(default_state_dir),
     )?)
+}
+
+/// A binding of its own for an agent-owned (`--lifetime owner`) session
+/// (spec § "Sessions"): always the serve transport over a `--stdio` daemon
+/// that is this process's child, never the shared [`binding`] and never a
+/// socket of another daemon, whatever `AH_GUIASSERT_TRANSPORT` and
+/// `AH_GUIASSERT_SOCKET` say. GuiAssert ties an owner session to its
+/// client's connection, so the session ends when this process does, however
+/// it ends: a killed process closes the daemon's standard input, and the
+/// daemon stops the session (GuiAssert spec §8.7). The other `AH_GUIASSERT_*`
+/// variables apply as for every binding.
+pub(crate) fn owner_binding() -> Result<GuiAssert> {
+    let default_state_dir = super::session::metadata_dir().join("guiassert");
+    let mut config = ah_desktop_guiassert::GuiAssertConfig::from_env(
+        TransportKind::Serve,
+        Some(default_state_dir),
+    )?;
+    config.transport = TransportKind::Serve;
+    config.socket = None;
+    Ok(GuiAssert::new(config))
 }
 
 /// Run a blocking binding call off the async runtime.
@@ -541,6 +612,7 @@ pub(crate) async fn run_action(ga: &GuiAssert, args: &super::actions::DoActionAr
         args.json,
         session.session(),
         outcome,
+        serde_json::json!({ "path": args.path, "action": args.action }),
         &format!("performed {} on {}", args.action, args.path),
     )
 }
@@ -554,19 +626,26 @@ pub(crate) async fn run_focus(ga: &GuiAssert, args: &super::actions::FocusArgs) 
         args.json,
         session.session(),
         outcome,
+        serde_json::json!({ "path": args.path }),
         &format!("focused {}", args.path),
     )
 }
 
+/// Report an element verb: the fields the native verb reports (`fields`,
+/// see [`with_native_fields`]) and the element GuiAssert acted on.
 fn report_node(
     command: &str,
     json: bool,
     session: &str,
     outcome: Result<AccessibilityNode>,
+    fields: serde_json::Value,
     summary: &str,
 ) -> Result<()> {
     let outcome = match outcome {
-        Ok(node) => Ok((serde_json::json!({ "element": node }), summary.to_string())),
+        Ok(node) => Ok((
+            with_native_fields(fields, "element", to_value(&node)),
+            summary.to_string(),
+        )),
         Err(error) => match error.downcast::<GuiAssertError>() {
             Ok(typed) => Err(typed),
             Err(other) => return Err(other),
@@ -575,13 +654,39 @@ fn report_node(
     report(command, json, session, outcome)
 }
 
+/// The `data` of a GuiAssert-routed verb's `--json` result: the fields the
+/// native verb reports (`fields`, an object), so a caller reads the same
+/// keys whichever substrate answered (specs/CLI/desktop.md § "JSON
+/// results"), plus GuiAssert's own report under `key` (`input`, `element`,
+/// and so on). The native implementation details (`provider`,
+/// `injectionPoint`, `tree_confirmed`) are not imitated.
+pub(crate) fn with_native_fields(
+    fields: serde_json::Value,
+    key: &str,
+    report: serde_json::Value,
+) -> serde_json::Value {
+    let mut data = match fields {
+        serde_json::Value::Object(map) => map,
+        _ => serde_json::Map::new(),
+    };
+    data.insert(key.to_string(), report);
+    serde_json::Value::Object(data)
+}
+
+/// The native `x` / `y` of a pointer verb.
+fn native_point(x: f64, y: f64) -> serde_json::Value {
+    serde_json::json!({ "x": x, "y": y })
+}
+
 fn input_outcome(
     outcome: Result<InputReport, GuiAssertError>,
+    fields: impl FnOnce(&InputReport) -> serde_json::Value,
     summary: impl FnOnce(&InputReport) -> String,
 ) -> Result<(serde_json::Value, String), GuiAssertError> {
     outcome.map(|input| {
         let text = summary(&input);
-        (serde_json::json!({ "input": input }), text)
+        let fields = fields(&input);
+        (with_native_fields(fields, "input", to_value(&input)), text)
     })
 }
 
@@ -604,7 +709,8 @@ pub(crate) async fn run_type(ga: &GuiAssert, args: &super::actions::TypeArgs) ->
                 &session,
                 outcome.map(|paced| {
                     (
-                        serde_json::json!({ "input": { "kind": "type", "length": paced.length },
+                        serde_json::json!({ "length": paced.length,
+                                            "input": { "kind": "type", "length": paced.length },
                                             "cadence": paced }),
                         format!(
                             "typed {} character(s) with human cadence ({} keystroke(s), {} \
@@ -621,9 +727,13 @@ pub(crate) async fn run_type(ga: &GuiAssert, args: &super::actions::TypeArgs) ->
         "desktop_type",
         args.json,
         &session,
-        input_outcome(outcome, |input| {
-            format!("typed {} character(s)", input.length.unwrap_or_default())
-        }),
+        // The native verb echoes the text; this one reports only its
+        // length (spec "Secrets are not echoed").
+        input_outcome(
+            outcome,
+            |input| serde_json::json!({ "length": input.length }),
+            |input| format!("typed {} character(s)", input.length.unwrap_or_default()),
+        ),
     )
 }
 
@@ -637,9 +747,11 @@ pub(crate) async fn run_key(ga: &GuiAssert, args: &super::actions::KeyArgs) -> R
         "desktop_key",
         args.json,
         &session,
-        input_outcome(outcome, |input| {
-            format!("pressed {}", input.keys.as_deref().unwrap_or_default())
-        }),
+        input_outcome(
+            outcome,
+            |_| serde_json::json!({ "key": args.key }),
+            |input| format!("pressed {}", input.keys.as_deref().unwrap_or_default()),
+        ),
     )
 }
 
@@ -697,15 +809,25 @@ pub(crate) async fn run_click(ga: &GuiAssert, args: &super::pointer::ClickArgs) 
         "desktop_click",
         args.json,
         &session,
-        input_outcome(outcome, |input| {
-            let at = input.at.unwrap_or_default();
-            format!(
-                "clicked {} at ({}, {})",
-                input.button.as_deref().unwrap_or("left"),
-                at[0],
-                at[1]
-            )
-        }),
+        input_outcome(
+            outcome,
+            |_| {
+                with_native_fields(
+                    native_point(args.x, args.y),
+                    "button",
+                    format!("{:?}", args.button).to_lowercase().into(),
+                )
+            },
+            |input| {
+                let at = input.at.unwrap_or_default();
+                format!(
+                    "clicked {} at ({}, {})",
+                    input.button.as_deref().unwrap_or("left"),
+                    at[0],
+                    at[1]
+                )
+            },
+        ),
     )
 }
 
@@ -774,12 +896,21 @@ pub(crate) async fn run_scroll(ga: &GuiAssert, args: &super::pointer::ScrollArgs
         "desktop_scroll",
         args.json,
         &session,
-        input_outcome(outcome, |_| {
-            format!(
-                "scrolled {:?} by {} at ({}, {})",
-                args.direction, args.amount, args.x, args.y
-            )
-        }),
+        input_outcome(
+            outcome,
+            |_| {
+                let mut fields = native_point(args.x, args.y);
+                fields["direction"] = format!("{:?}", args.direction).to_lowercase().into();
+                fields["amount"] = args.amount.into();
+                fields
+            },
+            |_| {
+                format!(
+                    "scrolled {:?} by {} at ({}, {})",
+                    args.direction, args.amount, args.x, args.y
+                )
+            },
+        ),
     )
 }
 
@@ -820,7 +951,16 @@ pub(crate) async fn run_drag(ga: &GuiAssert, args: &super::pointer::DragArgs) ->
         "desktop_drag",
         args.json,
         &session,
-        input_outcome(outcome, |_| format!("dragged {from:?} -> {to:?}")),
+        input_outcome(
+            outcome,
+            |_| {
+                serde_json::json!({
+                    "from": native_point(from.0, from.1),
+                    "to": native_point(to.0, to.1),
+                })
+            },
+            |_| format!("dragged {from:?} -> {to:?}"),
+        ),
     )
 }
 
@@ -927,6 +1067,7 @@ pub(crate) async fn run_launch(
         env: Vec::new(),
     };
     let outcome = blocking(move || ga.app_launch(&request)).await.map(|launched| {
+        let data = launch_data(&args.command, &args.args, &launched);
         let summary = match &launched.window {
             Some(window) => format!(
                 "launched {} (pid {}) with window \"{}\"",
@@ -936,9 +1077,36 @@ pub(crate) async fn run_launch(
             ),
             None => format!("launched {} (pid {})", launched.app.name, launched.app.pid),
         };
-        (to_value(&launched), summary)
+        (data, summary)
     });
     report("desktop_launch", args.json, &session, outcome)
+}
+
+/// The `data` of `ah desktop launch --json` on this substrate: the fields
+/// the native verb reports (`launched`, `args`, `pid`, `launch_method`,
+/// `app_name`, `app_id`; specs/CLI/desktop.md § "JSON results"), with
+/// `launch_method` `guiassert`, and GuiAssert's own `app` and `window`.
+/// `app_id` is the window's application id, else the process's.
+pub(crate) fn launch_data(
+    command: &str,
+    args: &[String],
+    launched: &ah_desktop_guiassert::contract::AppLaunchData,
+) -> serde_json::Value {
+    let app_id = launched
+        .window
+        .as_ref()
+        .and_then(|w| w.app_id.clone())
+        .or_else(|| launched.app.app_id.clone());
+    serde_json::json!({
+        "launched": command,
+        "args": args,
+        "pid": launched.app.pid,
+        "launch_method": "guiassert",
+        "app_name": launched.app.name,
+        "app_id": app_id,
+        "app": launched.app,
+        "window": launched.window,
+    })
 }
 
 /// `ah desktop screenshot`, rendered as the native capture manifest.
@@ -1255,6 +1423,7 @@ pub(crate) async fn run_doctor(ga: &GuiAssert, args: &super::doctor::DoctorArgs)
             version.contract.major,
             version.contract.minor
         ),
+        substrate: DesktopSubstrate::Guiassert.as_str(),
         capabilities: doctor_entries(&capabilities.features),
     };
     if args.json {
@@ -1427,33 +1596,114 @@ mod tests {
     use super::*;
 
     #[test]
-    fn native_is_the_default_and_the_flag_wins() {
-        assert_eq!(resolve(None, None).unwrap(), DesktopSubstrate::Native);
-        assert_eq!(
-            resolve(None, Some("".into())).unwrap(),
-            DesktopSubstrate::Native
-        );
-        assert_eq!(
-            resolve(None, Some("guiassert".into())).unwrap(),
+    #[serial_test::parallel(env)]
+    fn the_default_is_per_platform_and_guiassert_on_linux() {
+        // The platform default: GuiAssert on Linux (GA5a), native elsewhere
+        // until GS12 (macOS) and GS14 (Windows).
+        let expected = if cfg!(target_os = "linux") {
             DesktopSubstrate::Guiassert
-        );
-        assert_eq!(
-            resolve(Some(DesktopSubstrate::Native), Some("guiassert".into())).unwrap(),
+        } else {
             DesktopSubstrate::Native
-        );
-        assert_eq!(
-            resolve(Some(DesktopSubstrate::Guiassert), None).unwrap(),
-            DesktopSubstrate::Guiassert
-        );
+        };
+        assert_eq!(PLATFORM_DEFAULT, expected);
+        assert_eq!(resolve(None, None).unwrap(), expected);
+        assert_eq!(resolve(None, Some("".into())).unwrap(), expected);
+        // The default is only a default: either substrate can be selected
+        // over it, by the variable and by the flag.
+        for default in [DesktopSubstrate::Native, DesktopSubstrate::Guiassert] {
+            assert_eq!(resolve_with_default(None, None, default).unwrap(), default);
+            assert_eq!(
+                resolve_with_default(None, Some("native".into()), default).unwrap(),
+                DesktopSubstrate::Native
+            );
+            assert_eq!(
+                resolve_with_default(None, Some("guiassert".into()), default).unwrap(),
+                DesktopSubstrate::Guiassert
+            );
+            assert_eq!(
+                resolve_with_default(
+                    Some(DesktopSubstrate::Native),
+                    Some("guiassert".into()),
+                    default
+                )
+                .unwrap(),
+                DesktopSubstrate::Native
+            );
+            assert_eq!(
+                resolve_with_default(
+                    Some(DesktopSubstrate::Guiassert),
+                    Some("native".into()),
+                    default
+                )
+                .unwrap(),
+                DesktopSubstrate::Guiassert
+            );
+        }
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn an_unknown_environment_value_is_an_error_not_native() {
         let err = resolve(None, Some("gosti".into())).unwrap_err();
         assert!(err.to_string().contains(SUBSTRATE_ENV), "{err}");
     }
 
     #[test]
+    #[serial_test::parallel(env)]
+    fn launch_json_carries_the_native_fields() {
+        let launched: ah_desktop_guiassert::contract::AppLaunchData =
+            serde_json::from_value(serde_json::json!({
+                "app": {"pid": 4711, "name": "ledger-app", "bundleId": null, "appId": null,
+                        "frontmost": true, "hidden": false, "accessible": true},
+                "window": {"id": "w1", "pid": 4711, "app": "ledger-app",
+                           "appId": "org.invented.Ledger", "title": "Ledger", "document": null,
+                           "bounds": [0, 0, 640, 480], "display": "HEADLESS-1", "layer": 0,
+                           "onScreen": true, "focused": true, "minimized": false}
+            }))
+            .unwrap();
+        let args = vec!["--profile=demo".to_string()];
+        let data = launch_data("/opt/invented/ledger-app", &args, &launched);
+        assert_eq!(data["launched"], "/opt/invented/ledger-app");
+        assert_eq!(data["args"], serde_json::json!(["--profile=demo"]));
+        assert_eq!(data["pid"], 4711);
+        assert_eq!(data["launch_method"], "guiassert");
+        assert_eq!(data["app_name"], "ledger-app");
+        // The window's application id wins over the (absent) process one.
+        assert_eq!(data["app_id"], "org.invented.Ledger");
+        assert_eq!(data["app"]["pid"], 4711);
+        assert_eq!(data["window"]["id"], "w1");
+
+        let windowless = ah_desktop_guiassert::contract::AppLaunchData {
+            window: None,
+            ..launched
+        };
+        let data = launch_data("ledger-app", &[], &windowless);
+        assert_eq!(data["app_id"], serde_json::Value::Null);
+        assert_eq!(data["window"], serde_json::Value::Null);
+        assert_eq!(data["args"], serde_json::json!([]));
+    }
+
+    #[test]
+    #[serial_test::parallel(env)]
+    fn native_fields_sit_beside_the_guiassert_report() {
+        let data = with_native_fields(
+            serde_json::json!({"x": 1.0, "y": 2.0}),
+            "input",
+            serde_json::json!({"kind": "click"}),
+        );
+        assert_eq!(
+            data,
+            serde_json::json!({"x": 1.0, "y": 2.0, "input": {"kind": "click"}})
+        );
+        // Non-object fields degrade to the report alone, never a panic.
+        assert_eq!(
+            with_native_fields(serde_json::Value::Null, "element", 1.into()),
+            serde_json::json!({"element": 1})
+        );
+    }
+
+    #[test]
+    #[serial_test::parallel(env)]
     fn double_click_is_a_left_click_counted_twice() {
         let request = click_request(
             10.4,
@@ -1486,6 +1736,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn doctor_reports_agent_harbors_feature_keys_derived_from_guiassert() {
         use super::super::doctor::{CapabilityEntry, CapabilityState};
         use ah_desktop_guiassert::contract::FeatureState as G;
@@ -1559,6 +1810,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn a_degraded_source_degrades_the_derived_feature() {
         use super::super::doctor::CapabilityState;
         use ah_desktop_guiassert::contract::FeatureState as G;
@@ -1601,6 +1853,7 @@ mod tests {
     /// them, against GuiAssert's built-in fixture form (a `Name` text field,
     /// a protected `Password` field, a `Submit` button).
     #[test]
+    #[serial_test::parallel(env)]
     fn mcp_find_matches_agent_harbors_role_names() {
         let Some((ga, _state)) = fixture_binding("mcp_find_matches_agent_harbors_role_names")
         else {

@@ -489,6 +489,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn authorize_url_has_pkce_params() {
         let url = build_authorize_url(
             "https://platform.example/",
@@ -507,6 +508,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn parse_request_line_extracts_target() {
         assert_eq!(
             parse_request_line("GET /callback?code=abc&state=xyz HTTP/1.1"),
@@ -517,6 +519,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn query_parsing_and_decoding() {
         let params = parse_query("code=ab%2Dc&state=x%20y");
         assert_eq!(params.get("code").map(String::as_str), Some("ab-c"));
@@ -524,18 +527,21 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn percent_roundtrip_for_loopback_uri() {
         let uri = "http://127.0.0.1:54321/callback";
         assert_eq!(percent_decode(&percent_encode(uri)), uri);
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn split_target_separates_path_and_query() {
         assert_eq!(split_target("/callback?a=1"), ("/callback", "a=1"));
         assert_eq!(split_target("/callback"), ("/callback", ""));
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn token_exchange_error_redacts_sensitive_response_body() {
         let (base_url, handle) = start_bad_token_server().await;
 
@@ -559,6 +565,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn loopback_error_query_redacts_unsafe_oauth_error() {
         let log_path = write_test_log(
             "loopback_error_query_redacts_unsafe_oauth_error",

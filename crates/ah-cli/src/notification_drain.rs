@@ -1085,6 +1085,7 @@ mod tests {
     /// @tag security
     /// @tag unit
     #[test]
+    #[serial_test::parallel(env)]
     fn the_wire_request_admits_no_field_that_chooses_a_queue() {
         let admitted: DrainRequest =
             serde_json::from_str(r#"{"protocol":1}"#).expect("the documented shape must parse");
@@ -1122,6 +1123,7 @@ mod tests {
     /// @tag agent-notification-channel
     /// @tag unit
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn the_write_probe_changes_nothing_and_holds_no_lock() {
         use sqlx::Connection as _;
         for journal in ["DELETE", "WAL"] {
@@ -1208,6 +1210,7 @@ mod tests {
     /// @tag unit
     #[cfg(unix)]
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn the_write_probe_tells_a_read_only_database_from_a_writable_one() {
         use std::os::unix::fs::PermissionsExt as _;
         let scratch = tempfile::tempdir().expect("tempdir");
@@ -1266,6 +1269,7 @@ mod tests {
     /// @tag security
     /// @tag unit
     #[test]
+    #[serial_test::parallel(env)]
     fn a_sandbox_job_never_takes_its_drain_scope_from_the_request_environment() {
         let job = ah_rest_server::sandbox_jobs::JOB_ID_ENV;
         let request_org = || "org-from-request".to_string();
@@ -1376,6 +1380,7 @@ mod tests {
     /// @tag agent-notification-channel
     /// @tag unit
     #[test]
+    #[serial_test::parallel(env)]
     fn an_inherited_endpoint_is_reused_only_for_its_own_session() {
         let socket = ah_test_paths::platform_absolute("/run/user/1/ah/drn-x/drain.sock");
         let handed = [
@@ -1435,6 +1440,7 @@ mod tests {
     /// @tag agent-notification-channel
     /// @tag unit
     #[test]
+    #[serial_test::parallel(env)]
     fn each_reader_is_handed_its_own_endpoint() {
         let proxy = ah_test_paths::platform_absolute("/run/x/proxy.sock");
         let handed = [

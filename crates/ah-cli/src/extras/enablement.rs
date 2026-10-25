@@ -380,6 +380,7 @@ mod tests {
     /// unrelated keys survive, the emptied tables are pruned, and an edit made
     /// in an editor inside the race window is kept.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_extensions_clear_keeps_comments_and_a_concurrent_edit() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("config.toml");

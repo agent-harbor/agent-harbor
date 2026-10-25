@@ -169,6 +169,7 @@ mod tests {
     /// Verifies unknown capability flags emit warnings while preserving known fields.
     #[traced_test]
     #[test]
+    #[serial_test::parallel(env)]
     fn unknown_capabilities_emit_warnings_and_preserve_known_fields() {
         let noisy = json!({
             "capabilities": {
@@ -217,6 +218,7 @@ mod tests {
 
     /// Verifies UDS config advertises stdio transport in negotiated capabilities.
     #[test]
+    #[serial_test::parallel(env)]
     fn uds_transport_advertises_stdio() {
         let cfg = AcpConfig {
             enabled: true,

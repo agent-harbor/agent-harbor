@@ -252,9 +252,75 @@ impl Deadline {
     }
 }
 
+/// How often [`join_within`] looks at the clock while a thread finishes.
+const JOIN_POLL: Duration = Duration::from_millis(10);
+
+/// Join `handle` within `budget`, or give up and say so.
+///
+/// `std::thread::JoinHandle::join` is an **unbounded** wait: it blocks in
+/// `pthread_join` (a `futex` wait on the thread's TID word) for as long as
+/// the thread takes, which is forever if the thread is itself wedged. A
+/// process that owns a worker thread and joins it on the teardown path
+/// therefore has an unbounded wait on its *normal* path — and that is how a
+/// test process comes to sit in `futex_do_wait` for days with nobody left to
+/// wake it. (Measured: 22 orphaned `layers_fail_closed` test processes, all
+/// single-threaded, State S, `futex_do_wait`; see `milestones/
+/// 2026-10-17-Agent-Safety-Prompts.milestones.org` § S4.)
+///
+/// This waits on [`std::thread::JoinHandle::is_finished`] with a deadline
+/// instead, and only then joins — a join after `is_finished` returns as soon
+/// as the kernel task is reaped, which the kernel guarantees, rather than
+/// waiting on work that may never end.
+///
+/// # Errors
+///
+/// - The thread panicked: `Err` naming `what`, so a swallowed panic in a
+///   worker becomes a visible failure rather than a silent one.
+/// - The thread had not finished within `budget`: `Err` naming `what` and the
+///   budget. The handle is **dropped** (the thread detached), so the caller
+///   cannot be tempted to wait on it again; the caller is expected to treat
+///   this as a failure, never as "carry on without it".
+///
+/// # Examples
+///
+/// ```
+/// use std::time::Duration;
+/// use ah_proc_contain::timeout::join_within;
+///
+/// let done = std::thread::spawn(|| 7);
+/// assert_eq!(join_within(done, Duration::from_secs(5), "a finished thread"), Ok(7));
+///
+/// let wedged = std::thread::spawn(|| std::thread::sleep(Duration::from_secs(600)));
+/// let error = join_within(wedged, Duration::from_millis(50), "a wedged thread")
+///     .expect_err("a wedged thread was joined");
+/// assert!(error.contains("a wedged thread"), "{error}");
+/// ```
+pub fn join_within<T>(
+    handle: std::thread::JoinHandle<T>,
+    budget: Duration,
+    what: &str,
+) -> Result<T, String> {
+    let deadline = Deadline::from_duration(budget);
+    while !handle.is_finished() {
+        let Some(left) = deadline.remaining() else {
+            // Detached rather than joined: an unbounded join here is the
+            // defect this function exists to make impossible.
+            drop(handle);
+            return Err(format!(
+                "{what} did not finish within {budget:?}; it has been detached rather than \
+                 waited on, because an unbounded join would block this process forever"
+            ));
+        };
+        std::thread::sleep(JOIN_POLL.min(left));
+    }
+    handle.join().map_err(|_| format!("{what} panicked"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::thread;
 
     /// Test basic deadline creation and expiration.
@@ -357,6 +423,69 @@ mod tests {
         // Should contain "Deadline" and "end"
         assert!(debug_str.contains("Deadline"));
         assert!(debug_str.contains("end"));
+    }
+
+    /// A thread that will not finish is **not** waited on past the budget.
+    ///
+    /// This is the regression test for the unbounded `JoinHandle::join` that
+    /// left 22 orphaned safety-harness test processes parked in
+    /// `futex_do_wait` for nearly three days. Remove the deadline from
+    /// [`join_within`] (join the handle directly) and this test does not
+    /// fail with an assertion — it hangs, and the runner's own slow-test
+    /// timeout reports it, which is exactly the symptom being guarded
+    /// against.
+    #[test]
+    fn a_wedged_thread_is_not_joined_past_the_budget() {
+        let stop = Arc::new(AtomicBool::new(false));
+        let wedged = {
+            let stop = Arc::clone(&stop);
+            thread::spawn(move || {
+                while !stop.load(Ordering::SeqCst) {
+                    thread::sleep(Duration::from_millis(10));
+                }
+            })
+        };
+        let budget = Duration::from_millis(200);
+        let started = Instant::now();
+        let error = join_within(wedged, budget, "the wedged worker")
+            .expect_err("a thread that never finished was reported as joined");
+        let waited = started.elapsed();
+        // Let the thread go, so this test leaves nothing behind.
+        stop.store(true, Ordering::SeqCst);
+        assert!(error.contains("the wedged worker"), "{error}");
+        assert!(error.contains("detached"), "{error}");
+        assert!(
+            waited < budget * 10,
+            "waited {waited:?}, which is not bounded by the {budget:?} budget"
+        );
+    }
+
+    /// A thread that finished is joined, and its value returned, with no
+    /// measurable wait.
+    #[test]
+    fn a_finished_thread_is_joined_and_its_value_returned() {
+        let done = thread::spawn(|| 41 + 1);
+        assert_eq!(
+            join_within(done, Duration::from_secs(10), "the finished worker"),
+            Ok(42)
+        );
+    }
+
+    /// A worker that panicked is reported as a failure. A bounded join must
+    /// not become a quieter join: `let _ = handle.join()` is how a panic in a
+    /// worker thread disappears.
+    #[test]
+    fn a_panicking_thread_is_reported_rather_than_swallowed() {
+        // nextest runs each test in its own process, so silencing the hook
+        // here cannot hide another test's panic — and the expected panic's
+        // backtrace would otherwise be noise in a passing run.
+        let previous = std::panic::take_hook();
+        std::panic::set_hook(Box::new(|_| {}));
+        let boom = thread::spawn(|| panic!("the worker's own failure"));
+        let error = join_within(boom, Duration::from_secs(10), "the panicking worker")
+            .expect_err("a panicking thread was reported as a clean join");
+        std::panic::set_hook(previous);
+        assert_eq!(error, "the panicking worker panicked");
     }
 
     /// Test that deadline with same instant compares correctly in min.

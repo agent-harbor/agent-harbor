@@ -382,7 +382,9 @@ mod tests {
     /// When no embedded assets exist and `AH_WEBUI_DIR` is not set, the
     /// fallback handler should return a helpful "not available" page.
     #[tokio::test]
+    #[serial_test::serial(env)]
     async fn test_no_assets_returns_helpful_html() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let _env_guard = ENV_LOCK.lock().await;
         let mut log = TestLog::new("no_assets_returns_helpful_html");
 
@@ -436,7 +438,9 @@ mod tests {
     /// Verify that the `AH_WEBUI_DIR` override serves files from the
     /// filesystem instead of the embedded assets.
     #[tokio::test]
+    #[serial_test::serial(env)]
     async fn test_webui_dir_override_serves_from_filesystem() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let _env_guard = ENV_LOCK.lock().await;
         let mut log = TestLog::new("webui_dir_override");
 
@@ -522,7 +526,9 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::serial(env)]
     async fn test_webui_dir_override_serves_vinxi_build_assets() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let _env_guard = ENV_LOCK.lock().await;
         let mut log = TestLog::new("webui_dir_override_vinxi_assets");
 
@@ -561,7 +567,9 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::serial(env)]
     async fn test_webui_dir_override_missing_build_asset_returns_404() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let _env_guard = ENV_LOCK.lock().await;
         let mut log = TestLog::new("webui_dir_override_missing_build_asset");
 
@@ -582,6 +590,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_normalize_webui_path_maps_vinxi_build_prefix() {
         assert_eq!(
             normalize_webui_path("_build/assets/runtime.js"),
@@ -597,6 +606,7 @@ mod tests {
     /// Verify that `has_embedded_assets()` returns a boolean without panicking,
     /// regardless of whether the webui has been built.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_has_embedded_assets_does_not_panic() {
         let mut log = TestLog::new("has_embedded_assets");
         let result = has_embedded_assets();
@@ -608,6 +618,7 @@ mod tests {
     /// Verify that the embedded asset struct compiles and iterates without
     /// errors even when the folder is missing.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_embedded_asset_iteration_is_safe() {
         let mut log = TestLog::new("embedded_asset_iteration");
         let count = WebUiAssets::iter().count();

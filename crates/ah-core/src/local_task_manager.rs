@@ -4285,6 +4285,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn zfs_session_command_exec_wrapper_owns_full_agent_lifetime() {
         let mut log = TestLog::new("zfs_session_command_exec_wrapper_owns_full_agent_lifetime");
         let workspace = WorkspacePrepareOutput {
@@ -4326,6 +4327,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn prepared_session_pins_daemon_ledger_path_before_workspace_cwd_switch() {
         let mut log =
             TestLog::new("prepared_session_pins_daemon_ledger_path_before_workspace_cwd_switch");
@@ -4354,6 +4356,7 @@ mod tests {
     /// producer, never a recorder.
     #[cfg(target_os = "linux")]
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn only_an_unsandboxed_recorder_registers_and_a_live_one_is_kept() {
         use super::{
             GenericLocalTaskManager, PromptSubscriberRegistry, RecorderOwners, TaskManagerListener,
@@ -4536,6 +4539,7 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
+    #[serial_test::serial(env)]
     async fn task_workspace_rollback_executes_exact_production_cleanup_command() {
         use std::os::unix::fs::PermissionsExt as _;
 
@@ -4648,6 +4652,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn pty_line_extractor_splits_lines_and_strips_ansi() {
         let mut log = TestLog::new("pty_line_extractor_splits_lines_and_strips_ansi");
         let mut extractor = PtyLineExtractor::default();
@@ -4659,6 +4664,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn pty_line_extractor_handles_partial_lines_across_chunks() {
         let mut log = TestLog::new("pty_line_extractor_handles_partial_lines_across_chunks");
         let mut extractor = PtyLineExtractor::default();
@@ -4675,6 +4681,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn pty_line_extractor_emits_partial_status_lines_without_newline() {
         let mut log = TestLog::new("pty_line_extractor_emits_partial_status_lines_without_newline");
         let mut extractor = PtyLineExtractor::default();
@@ -4704,6 +4711,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn pty_line_extractor_resets_partial_status_dedup_after_newline_flush() {
         let mut log =
             TestLog::new("pty_line_extractor_resets_partial_status_dedup_after_newline_flush");
@@ -4736,6 +4744,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn pty_line_extractor_keeps_tail_when_partial_buffer_exceeds_limit() {
         let mut log =
             TestLog::new("pty_line_extractor_keeps_tail_when_partial_buffer_exceeds_limit");
@@ -4771,6 +4780,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn expand_user_shell_template_replaces_workspace() {
         let mut log = TestLog::new("expand_user_shell_template_replaces_workspace");
         let workspace = PathBuf::from("workspace with space");
@@ -4783,6 +4793,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(env)]
     fn resolve_user_shell_prefers_template() {
         let mut log = TestLog::new("resolve_user_shell_prefers_template");
         let _guard = EnvVarGuard::new("SHELL", Some("/bin/should-not-use"));
@@ -4796,6 +4807,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(env)]
     fn resolve_user_shell_falls_back_to_env() {
         let mut log = TestLog::new("resolve_user_shell_falls_back_to_env");
         let _guard = EnvVarGuard::new("SHELL", Some("/bin/fish"));
@@ -4806,6 +4818,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn shell_escape_handles_special_characters() {
         let mut log = TestLog::new("shell_escape_handles_special_characters");
 
@@ -4836,6 +4849,7 @@ mod tests {
     /// home being writable — on NixOS CI runners, the passwd home may live
     /// on a read-only filesystem (error code 30, EROFS).
     #[test]
+    #[serial_test::serial(env)]
     #[cfg(unix)]
     fn prefer_user_bin_dirs_in_path_promotes_local_bin() {
         let mut log = TestLog::new("prefer_user_bin_dirs_in_path_promotes_local_bin");
@@ -4883,6 +4897,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn recorder_exit_status_marks_session_completed() {
         let mut log = TestLog::new("recorder_exit_status_marks_session_completed");
 
@@ -4946,6 +4961,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn recorder_register_runner_marks_session_completed() {
         let mut log = TestLog::new("recorder_register_runner_marks_session_completed");
 
@@ -5014,6 +5030,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn event_runner_terminal_publication_waits_for_clean_eof() {
         let mut log = TestLog::new("event_runner_terminal_publication_waits_for_clean_eof");
         let (server, mut client) = tokio::io::duplex(4096);
@@ -5130,6 +5147,7 @@ mod tests {
     /// The connection deliberately stays open for the whole assertion, so this
     /// cannot accidentally pass via the legacy EOF path.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn event_runner_terminal_publication_honors_explicit_producer_drain() {
         let mut log =
             TestLog::new("event_runner_terminal_publication_honors_explicit_producer_drain");
@@ -5247,6 +5265,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn event_runner_disconnect_preserves_recorder_control_and_live_status() {
         let mut log =
             TestLog::new("event_runner_disconnect_preserves_recorder_control_and_live_status");
@@ -5313,6 +5332,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn superseded_recorder_cleanup_preserves_new_control_sender() {
         let mut log = TestLog::new("superseded_recorder_cleanup_preserves_new_control_sender");
         let session_id = "recorder-reconnect".to_string();
@@ -5377,6 +5397,7 @@ mod tests {
     /// @tag cli
     /// @tag unit
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_a_session_started_empty_accepts_a_prompt_on_the_ordinary_path() {
         let mut log = TestLog::new("a_session_started_empty_accepts_a_prompt_on_the_ordinary_path");
         let (_ah_home, manager) = isolated_local_task_manager(
@@ -5493,6 +5514,7 @@ mod tests {
     /// select a dead capability and turn an otherwise pre-send rejection into
     /// an ambiguous transport attempt.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn prompt_subscriber_eof_unregisters_without_waiting_for_heartbeat() {
         let mut log =
             TestLog::new("prompt_subscriber_eof_unregisters_without_waiting_for_heartbeat");
@@ -5543,6 +5565,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn stop_requested_exit_maps_to_cancelled() {
         let mut log = TestLog::new("stop_requested_exit_maps_to_cancelled");
 
@@ -5609,6 +5632,7 @@ mod tests {
     /// death event appears in the structured log file (not just the TUI channel).
     /// See: 3 agents died silently on 2026-02-10 with zero tracing evidence.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn nonzero_exit_status_marks_session_failed() {
         let mut log = TestLog::new("nonzero_exit_status_marks_session_failed");
 
@@ -5689,6 +5713,7 @@ mod tests {
     /// death event was written to the structured log.
     #[cfg(unix)]
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn recorder_disconnect_without_exit_marks_failed() {
         let mut log = TestLog::new("recorder_disconnect_without_exit_marks_failed");
 
@@ -5760,6 +5785,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn send_prompt_never_falls_back_to_primary_recorder() {
         let mut log = TestLog::new("send_prompt_never_falls_back_to_primary_recorder");
         let (_ah_home, manager) =
@@ -5793,6 +5819,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn empty_typed_prompt_subscriber_registration_is_rejected() {
         let mut log = TestLog::new("empty_typed_prompt_subscriber_registration_is_rejected");
         let (mut client, server) = tokio::io::duplex(256);
@@ -5819,6 +5846,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    #[serial_test::parallel(env)]
     async fn stalled_connection_registration_is_bounded() {
         let mut log = TestLog::new("stalled_connection_registration_is_bounded");
         let (server, _client) = tokio::io::duplex(64);
@@ -5851,6 +5879,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn stop_task_sends_interrupt_only() {
         let mut log = TestLog::new("stop_task_sends_interrupt_only");
 
@@ -5891,6 +5920,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn clear_task_sends_terminate_then_kill() {
         let mut log = TestLog::new("clear_task_sends_terminate_then_kill");
 
@@ -5936,6 +5966,7 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn recorder_disconnect_marks_session_failed() {
         let mut log = TestLog::new("recorder_disconnect_marks_session_failed");
 
@@ -6002,6 +6033,7 @@ mod tests {
     // classification logic lives in the local task manager.
 
     #[test]
+    #[serial_test::parallel(env)]
     fn pty_classifier_login_prompt_marks_paused() {
         let mut log = TestLog::new("pty_classifier_login_prompt_marks_paused");
         let mut classifier = PtyStatusClassifier::new(TaskState::Running);
@@ -6017,6 +6049,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn pty_classifier_codex_login_prompt_marks_paused() {
         let mut log = TestLog::new("pty_classifier_codex_login_prompt_marks_paused");
         let mut classifier = PtyStatusClassifier::new(TaskState::Running);
@@ -6032,6 +6065,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn pty_classifier_waiting_for_reprompt_marks_paused() {
         let mut log = TestLog::new("pty_classifier_waiting_for_reprompt_marks_paused");
         let mut classifier = PtyStatusClassifier::new(TaskState::Running);
@@ -6046,6 +6080,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn pty_classifier_answer_then_shortcuts_marks_paused() {
         let mut log = TestLog::new("pty_classifier_answer_then_shortcuts_marks_paused");
         let mut classifier = PtyStatusClassifier::new(TaskState::Running);
@@ -6068,6 +6103,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn pty_classifier_merged_working_and_shortcuts_after_answer_marks_paused() {
         let mut log =
             TestLog::new("pty_classifier_merged_working_and_shortcuts_after_answer_marks_paused");
@@ -6090,6 +6126,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn pty_classifier_shortcuts_without_answer_context_stays_running() {
         let mut log = TestLog::new("pty_classifier_shortcuts_without_answer_context_stays_running");
         let mut classifier = PtyStatusClassifier::new(TaskState::Running);
@@ -6106,6 +6143,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn pty_classifier_shortcuts_after_user_prompt_marks_paused() {
         let mut log = TestLog::new("pty_classifier_shortcuts_after_user_prompt_marks_paused");
         let mut classifier = PtyStatusClassifier::new(TaskState::Running);
@@ -6125,6 +6163,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn pty_classifier_merged_working_and_shortcuts_after_user_prompt_marks_paused() {
         let mut log = TestLog::new(
             "pty_classifier_merged_working_and_shortcuts_after_user_prompt_marks_paused",
@@ -6148,6 +6187,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn pty_classifier_bare_running_marker_after_idle_stays_paused() {
         let mut log = TestLog::new("pty_classifier_bare_running_marker_after_idle_stays_paused");
         let mut classifier = PtyStatusClassifier::new(TaskState::Running);
@@ -6170,6 +6210,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn pty_classifier_activity_prefixed_spinner_after_idle_resumes() {
         let mut log = TestLog::new("pty_classifier_activity_prefixed_spinner_after_idle_resumes");
         let mut classifier = PtyStatusClassifier::new(TaskState::Running);
@@ -6191,6 +6232,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn pty_classifier_warning_prefixed_spinner_after_idle_resumes() {
         let mut log = TestLog::new("pty_classifier_warning_prefixed_spinner_after_idle_resumes");
         let mut classifier = PtyStatusClassifier::new(TaskState::Running);
@@ -6213,6 +6255,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn pty_classifier_fresh_reprompt_then_running_marker_resumes() {
         let mut log = TestLog::new("pty_classifier_fresh_reprompt_then_running_marker_resumes");
         let mut classifier = PtyStatusClassifier::new(TaskState::Running);
@@ -6238,6 +6281,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn pty_classifier_merged_running_with_new_prompt_signature_resumes() {
         let mut log =
             TestLog::new("pty_classifier_merged_running_with_new_prompt_signature_resumes");
@@ -6260,6 +6304,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn pty_classifier_merged_running_same_signature_after_idle_prompt_resumes() {
         let mut log =
             TestLog::new("pty_classifier_merged_running_same_signature_after_idle_prompt_resumes");
@@ -6286,6 +6331,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn pty_classifier_merged_running_same_signature_after_answer_stays_idle() {
         let mut log =
             TestLog::new("pty_classifier_merged_running_same_signature_after_answer_stays_idle");
@@ -6305,6 +6351,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn pty_classifier_combined_answer_and_shortcuts_marks_paused() {
         let mut log = TestLog::new("pty_classifier_combined_answer_and_shortcuts_marks_paused");
         let mut classifier = PtyStatusClassifier::new(TaskState::Running);
@@ -6322,6 +6369,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn pty_classifier_duplicate_active_lines_with_matching_signatures_stay_running() {
         let mut log = TestLog::new(
             "pty_classifier_duplicate_active_lines_with_matching_signatures_stay_running",
@@ -6357,6 +6405,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn pty_classifier_paused_to_paused_is_idempotent() {
         let mut log = TestLog::new("pty_classifier_paused_to_paused_is_idempotent");
         let mut classifier = PtyStatusClassifier::new(TaskState::Running);
@@ -6374,6 +6423,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn pty_classifier_claude_status_bar_does_not_trigger_paused() {
         let mut log = TestLog::new("pty_classifier_claude_status_bar_does_not_trigger_paused");
         let mut classifier = PtyStatusClassifier::new(TaskState::Running);
@@ -6398,6 +6448,7 @@ mod tests {
     // - Horizontal separator `───...` between turns (Codex doesn't have this)
 
     #[test]
+    #[serial_test::parallel(env)]
     fn claude_code_answer_then_prompt_marks_idle() {
         let mut log = TestLog::new("claude_code_answer_then_prompt_marks_idle");
         let mut classifier = PtyStatusClassifier::new(TaskState::Running);
@@ -6418,6 +6469,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn claude_code_answer_separator_prompt_marks_idle() {
         let mut log = TestLog::new("claude_code_answer_separator_prompt_marks_idle");
         let mut classifier = PtyStatusClassifier::new(TaskState::Running);
@@ -6443,6 +6495,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn claude_code_prompt_character_detected_as_user_prompt() {
         let mut log = TestLog::new("claude_code_prompt_character_detected_as_user_prompt");
 
@@ -6459,6 +6512,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn claude_code_running_to_idle_on_answer() {
         let mut log = TestLog::new("claude_code_running_to_idle_on_answer");
         let mut classifier = PtyStatusClassifier::new(TaskState::Running);
@@ -6483,6 +6537,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn claude_code_idle_to_running_on_reprompt_activity() {
         let mut log = TestLog::new("claude_code_idle_to_running_on_reprompt_activity");
         let mut classifier = PtyStatusClassifier::new(TaskState::Running);
@@ -6504,6 +6559,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn pty_classifier_bullet_activity_without_spinner_resumes_after_idle() {
         let mut log =
             TestLog::new("pty_classifier_bullet_activity_without_spinner_resumes_after_idle");
@@ -6530,6 +6586,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn pty_classifier_answer_bullet_after_idle_stays_paused() {
         let mut log = TestLog::new("pty_classifier_answer_bullet_after_idle_stays_paused");
         let mut classifier = PtyStatusClassifier::new(TaskState::Running);
@@ -6555,6 +6612,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn pty_classifier_bare_bullet_after_idle_stays_paused() {
         let mut log = TestLog::new("pty_classifier_bare_bullet_after_idle_stays_paused");
         let mut classifier = PtyStatusClassifier::new(TaskState::Running);
@@ -6577,6 +6635,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn pty_classifier_full_codex_cycle_one_running_one_paused() {
         let mut log = TestLog::new("pty_classifier_full_codex_cycle_one_running_one_paused");
         let mut classifier = PtyStatusClassifier::new(TaskState::Running);
@@ -6630,6 +6689,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn pty_classifier_claude_code_bullet_activity_resumes_after_idle() {
         let mut log = TestLog::new("pty_classifier_claude_code_bullet_activity_resumes_after_idle");
         let mut classifier = PtyStatusClassifier::new(TaskState::Running);
@@ -6662,6 +6722,7 @@ mod tests {
     //          previous line wasn't ●-prefixed or a separator
 
     #[test]
+    #[serial_test::parallel(env)]
     fn claude_code_brewed_for_does_not_trigger_running() {
         let mut log = TestLog::new("claude_code_brewed_for_does_not_trigger_running");
         let mut classifier = PtyStatusClassifier::new(TaskState::Running);
@@ -6684,6 +6745,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn claude_code_brewed_for_is_completion_summary() {
         let mut log = TestLog::new("claude_code_brewed_for_is_completion_summary");
 
@@ -6707,6 +6769,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn claude_code_status_bar_does_not_trigger_running() {
         let mut log = TestLog::new("claude_code_status_bar_does_not_trigger_running");
         let mut classifier = PtyStatusClassifier::new(TaskState::Running);
@@ -6729,6 +6792,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn claude_code_status_bar_is_detected() {
         let mut log = TestLog::new("claude_code_status_bar_is_detected");
 
@@ -6754,6 +6818,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn claude_code_standalone_prompt_triggers_paused_regardless_of_prev() {
         let mut log =
             TestLog::new("claude_code_standalone_prompt_triggers_paused_regardless_of_prev");
@@ -6785,6 +6850,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn claude_code_live_bug_full_sequence_no_stuck_running() {
         // Reproduces the exact PTY line sequence from the live "terminal benchmark"
         // session that left the card stuck on Running.
@@ -6853,6 +6919,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn claude_code_no_oscillation_during_screen_redraw() {
         // Reproduces the rapid Paused→Running→Paused oscillation from the
         // live session at 14:13:59 where the status bar caused a false Running.
@@ -6885,6 +6952,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn claude_code_genuine_activity_still_triggers_running() {
         // Verify that real Claude Code activity markers still trigger Running
         // after the status bar fix.
@@ -6923,6 +6991,7 @@ mod tests {
     // method suppresses Paused from such merged partial lines.
 
     #[test]
+    #[serial_test::parallel(env)]
     fn partial_line_merged_activity_and_prompt_stays_running() {
         let mut log = TestLog::new("partial_line_merged_activity_and_prompt_stays_running");
         let mut classifier = PtyStatusClassifier::new(TaskState::Running);
@@ -6970,6 +7039,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn partial_line_mixed_answer_continuation_with_prompt_stays_running() {
         let mut log =
             TestLog::new("partial_line_mixed_answer_continuation_with_prompt_stays_running");
@@ -6995,6 +7065,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn partial_line_merged_spinner_and_prompt_stays_running() {
         let mut log = TestLog::new("partial_line_merged_spinner_and_prompt_stays_running");
         let mut classifier = PtyStatusClassifier::new(TaskState::Running);
@@ -7016,6 +7087,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn partial_line_pure_prompt_triggers_paused() {
         let mut log = TestLog::new("partial_line_pure_prompt_triggers_paused");
         let mut classifier = PtyStatusClassifier::new(TaskState::Running);
@@ -7035,6 +7107,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn codex_prompt_line_without_shortcuts_after_answer_triggers_paused() {
         let mut log =
             TestLog::new("codex_prompt_line_without_shortcuts_after_answer_triggers_paused");
@@ -7062,6 +7135,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn codex_prompt_line_after_wrapped_answer_continuation_triggers_paused() {
         let mut log =
             TestLog::new("codex_prompt_line_after_wrapped_answer_continuation_triggers_paused");
@@ -7085,6 +7159,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn codex_merged_prompt_hint_on_wrapped_continuation_triggers_paused() {
         let mut log =
             TestLog::new("codex_merged_prompt_hint_on_wrapped_continuation_triggers_paused");
@@ -7105,6 +7180,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn codex_truncated_context_hint_on_wrapped_continuation_triggers_paused() {
         let mut log =
             TestLog::new("codex_truncated_context_hint_on_wrapped_continuation_triggers_paused");
@@ -7124,6 +7200,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn partial_line_claude_code_pure_prompt_triggers_paused() {
         let mut log = TestLog::new("partial_line_claude_code_pure_prompt_triggers_paused");
         let mut classifier = PtyStatusClassifier::new(TaskState::Running);
@@ -7140,6 +7217,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn partial_line_running_transition_always_allowed() {
         let mut log = TestLog::new("partial_line_running_transition_always_allowed");
         let mut classifier = PtyStatusClassifier::new(TaskState::Running);
@@ -7159,6 +7237,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn partial_line_no_flapping_in_codex_active_work() {
         let mut log = TestLog::new("partial_line_no_flapping_in_codex_active_work");
         let mut classifier = PtyStatusClassifier::new(TaskState::Running);
@@ -7217,6 +7296,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn partial_line_stale_artifact_suppresses_running() {
         let mut log = TestLog::new("partial_line_stale_artifact_suppresses_running");
         let mut classifier = PtyStatusClassifier::new(TaskState::Running);
@@ -7282,6 +7362,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn partial_running_is_stale_artifact_unit() {
         let mut log = TestLog::new("partial_running_is_stale_artifact_unit");
 
@@ -7349,6 +7430,7 @@ mod tests {
     /// the merged partial buffer contains `• Hi!...›New suggestion? for shortcuts`.
     /// The original prompt was "hi", so the suggestion is different → fresh idle.
     #[test]
+    #[serial_test::parallel(env)]
     fn mixed_partial_with_different_prompt_emits_paused() {
         let mut log = TestLog::new("mixed_partial_with_different_prompt_emits_paused");
         let mut classifier = PtyStatusClassifier::new(TaskState::Running);
@@ -7397,6 +7479,7 @@ mod tests {
     /// Verifies that a mixed-content partial with the SAME prompt signature as
     /// the last idle is suppressed (stale prompt from previous idle screen).
     #[test]
+    #[serial_test::parallel(env)]
     fn mixed_partial_with_same_prompt_suppressed() {
         let mut log = TestLog::new("mixed_partial_with_same_prompt_suppressed");
         let mut classifier = PtyStatusClassifier::new(TaskState::Running);
@@ -7447,6 +7530,7 @@ mod tests {
     /// not fire in that case, so stale-prompt stability must still transition to
     /// Paused after the threshold when activity markers are absent.
     #[test]
+    #[serial_test::parallel(env)]
     fn mixed_partial_same_prompt_stable_without_exact_repeat_emits_paused() {
         let mut log =
             TestLog::new("mixed_partial_same_prompt_stable_without_exact_repeat_emits_paused");
@@ -7488,6 +7572,7 @@ mod tests {
     /// Verifies that when no previous idle exists (first task launch), mixed
     /// content partials are treated as fresh idle signals.
     #[test]
+    #[serial_test::parallel(env)]
     fn mixed_partial_no_prior_idle_emits_paused() {
         let mut log = TestLog::new("mixed_partial_no_prior_idle_emits_paused");
         let mut classifier = PtyStatusClassifier::new(TaskState::Running);
@@ -7523,6 +7608,7 @@ mod tests {
     /// With repeat partial detection, the second consecutive identical partial
     /// signals a stable screen (idle) and bypasses Rule 3.
     #[test]
+    #[serial_test::parallel(env)]
     fn repeat_partial_bypasses_stale_prompt_rule3_in_narrow_pane() {
         let mut log = TestLog::new("repeat_partial_bypasses_stale_prompt_rule3_in_narrow_pane");
         let mut classifier = PtyStatusClassifier::new(TaskState::Running);
@@ -7594,6 +7680,7 @@ mod tests {
     /// Even if the screen shows the same content twice, if it contains "esc to
     /// interrupt" or "Working(", the agent is still working — not idle.
     #[test]
+    #[serial_test::parallel(env)]
     fn repeat_partial_does_not_bypass_activity_marker_suppression() {
         let mut log = TestLog::new("repeat_partial_does_not_bypass_activity_marker_suppression");
         let mut classifier = PtyStatusClassifier::new(TaskState::Running);
@@ -7627,6 +7714,7 @@ mod tests {
     /// (`Working(... esc to interrupt)`) even after turn completion. Treat repeated
     /// stale-marker partials as idle once stability threshold is met.
     #[test]
+    #[serial_test::parallel(env)]
     fn repeat_partial_with_stale_running_marker_emits_paused() {
         let mut log = TestLog::new("repeat_partial_with_stale_running_marker_emits_paused");
         let mut classifier = PtyStatusClassifier::new(TaskState::Running);
@@ -7651,6 +7739,7 @@ mod tests {
     /// End-to-end test combining `PtyLineExtractor` repeat detection with
     /// `PtyStatusClassifier` to verify the full pipeline works.
     #[test]
+    #[serial_test::parallel(env)]
     fn extractor_repeat_feeds_classifier_bypass() {
         let mut log = TestLog::new("extractor_repeat_feeds_classifier_bypass");
         let mut extractor = PtyLineExtractor::default();
@@ -7717,6 +7806,7 @@ mod tests {
     ///
     /// Observed in live testing with `• hello world›Find and fix a100% context le`.
     #[test]
+    #[serial_test::parallel(env)]
     fn repeat_partial_no_oscillation_after_fast_path_paused() {
         let mut log = TestLog::new("repeat_partial_no_oscillation_after_fast_path_paused");
         let mut classifier = PtyStatusClassifier::new(TaskState::Running);
@@ -7774,6 +7864,7 @@ mod tests {
     /// This test verifies the capacity by sending 1000 events without any
     /// receiver reading — a `Lagged` error would prove the buffer is too small.
     #[test]
+    #[serial_test::parallel(env)]
     fn broadcast_buffer_capacity_prevents_lagged() {
         // Reproduce the exact channel creation from run_agent_session (line ~2368).
         let (tx, mut rx) = tokio::sync::broadcast::channel::<SessionEvent>(1000);
@@ -7814,6 +7905,7 @@ mod tests {
     /// sending multiple rapid status updates through a watch channel always
     /// delivers the latest value to a slow receiver.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn watch_channel_provides_latest_status_after_lag() {
         use tokio::sync::watch;
 
@@ -7848,6 +7940,7 @@ mod tests {
     /// directory populated. Uses InPlace mode so we don't shell out to
     /// `ah agent workspace prepare`.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn prepare_session_returns_populated_prepared_session() {
         use crate::task_manager::StartingPoint;
         use ah_domain_types::AgentSoftwareBuild;
@@ -7918,6 +8011,7 @@ mod tests {
 
     /// M13c N3a: `prepare_session` rejects multi-session params in Pass A.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn prepare_session_rejects_multi_session() {
         use crate::task_manager::StartingPoint;
         use ah_domain_types::AgentSoftwareBuild;
@@ -7970,6 +8064,7 @@ mod tests {
     /// task manager's internal state so it shows up in `get_initial_tasks`
     /// and event subscribers see a Status::Running event.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn register_external_session_records_session_visible_in_initial_tasks() {
         use ah_domain_types::AgentSoftwareBuild;
 

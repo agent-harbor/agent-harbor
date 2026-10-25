@@ -85,6 +85,7 @@ use async_trait::async_trait;
 use tokio::sync::watch;
 use tracing::{debug, info, warn};
 
+use super::breakage::{BreakageOutbox, FailedCollection, SchedulerBreakage};
 pub use super::settings::SettingsSource;
 
 /// How often the daemon's scheduler task looks for due work. Each account's
@@ -673,6 +674,10 @@ struct Memory {
     stopped_at_generation: HashMap<(String, &'static str), u64>,
     /// The start times of the calls of the last minute, by host.
     host_calls: HashMap<String, VecDeque<i64>>,
+    /// Consecutive throttles of a collector on an account, by
+    /// `(account_id, collector)` (the `http_429` rule of the breakage
+    /// reports, milestone AL22). A restart starts the count over.
+    throttle_streak: HashMap<(String, &'static str), u32>,
 }
 
 /// What [`AccountLimitsScheduler::run_collector`] decided.
@@ -694,6 +699,9 @@ enum CallResult {
 pub struct AccountLimitsScheduler {
     deps: SchedulerDeps,
     memory: Mutex<Memory>,
+    /// Breakage reporting into the daemon's outbox (milestone AL22), when
+    /// the daemon holds one.
+    breakage: Option<Arc<SchedulerBreakage>>,
     host_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     /// Ticks completed, for observers (tests, diagnostics).
     completed_ticks: AtomicU64,
@@ -721,9 +729,29 @@ impl AccountLimitsScheduler {
         Self {
             deps,
             memory: Mutex::new(Memory::default()),
+            breakage: None,
             host_locks: Mutex::new(HashMap::new()),
             completed_ticks: AtomicU64::new(0),
         }
+    }
+
+    /// Report this scheduler's reportable failures into `outbox` (milestone
+    /// AL22; [`super::breakage`]): every drift, and the HTTP statuses under
+    /// the breakage handoff's persistence rules, each only while the consent
+    /// gate says reporting is on.
+    #[must_use]
+    pub fn with_breakage(mut self, outbox: Arc<dyn BreakageOutbox>) -> Self {
+        self.breakage = Some(Arc::new(SchedulerBreakage::new(
+            outbox,
+            Arc::clone(&self.deps.database),
+            self.deps.org_id.clone(),
+        )));
+        self
+    }
+
+    /// The breakage reporting, when installed ([`Self::with_breakage`]).
+    pub fn breakage(&self) -> Option<&Arc<SchedulerBreakage>> {
+        self.breakage.as_ref()
     }
 
     fn store(&self) -> AccountLimitStore<'_> {
@@ -1199,8 +1227,13 @@ impl AccountLimitsScheduler {
         let failures = |row: &CollectorStateRow| {
             u32::try_from(row.consecutive_failures.saturating_add(1)).unwrap_or(u32::MAX)
         };
+        // A failure, judged for a breakage report once the state is saved.
+        let mut failure = None;
         let (outcome, windows, can_fall_back) = match result {
             Ok(collected) => {
+                if let Some(variant) = collected.variant {
+                    note_variant(&mut row, variant);
+                }
                 let windows = self.record_collected(&collected, finished_ms).await;
                 // The interval from the merged windows, observations of other
                 // devices included.
@@ -1215,10 +1248,12 @@ impl AccountLimitsScheduler {
                 row.last_outcome = Some(CollectorOutcome::Ok);
                 row.last_error_code = None;
                 self.forget_stop(reference, collector);
+                self.throttle_streak(reference, collector, false);
                 (CollectorOutcome::Ok, windows, false)
             }
             Err(error) => {
                 row.last_error_code = Some(error.code().to_string());
+                failure = Some(error.clone());
                 match error {
                     CollectError::Throttled { retry_after } => {
                         let failures = failures(&row);
@@ -1237,13 +1272,16 @@ impl AccountLimitsScheduler {
                         row.last_outcome = Some(CollectorOutcome::Error);
                         (CollectorOutcome::Error, 0, false)
                     }
-                    CollectError::Drift { .. } => {
+                    CollectError::Drift { detail, .. } => {
+                        // The recognised variant whose parse failed, or
+                        // `unknown`; no window is recorded (rule 5).
+                        note_variant(&mut row, detail.variant);
                         row.consecutive_failures = i64::from(failures(&row));
                         self.back_off(&mut row, started_ms, DRIFT_BACKOFF_MS);
                         row.last_outcome = Some(CollectorOutcome::Drift);
                         (CollectorOutcome::Drift, 0, false)
                     }
-                    CollectError::SignedOut | CollectError::Invalid => {
+                    CollectError::SignedOut | CollectError::Invalid { .. } => {
                         let (outcome, signed_in) = if error == CollectError::SignedOut {
                             (CollectorOutcome::SignedOut, SignedInState::SignedOut)
                         } else {
@@ -1291,7 +1329,71 @@ impl AccountLimitsScheduler {
             }
         };
         self.save_state(&row).await;
+        if let Some(error) = failure {
+            self.report_failure(collector, reference, error, &row, started_ms);
+        }
         CallResult::Called(outcome, windows, can_fall_back)
+    }
+
+    /// Count a throttle of `collector` on `account` (or end the streak), and
+    /// return the streak, this collection included.
+    fn throttle_streak(
+        &self,
+        account: &AccountRef,
+        collector: &dyn AccountLimitCollector,
+        throttled: bool,
+    ) -> u32 {
+        let mut memory = self.memory.lock().unwrap_or_else(|poison| poison.into_inner());
+        let key = (account.account_id.clone(), collector.id().as_str());
+        if throttled {
+            let streak = memory.throttle_streak.entry(key).or_insert(0);
+            *streak = streak.saturating_add(1);
+            *streak
+        } else {
+            memory.throttle_streak.remove(&key);
+            0
+        }
+    }
+
+    /// Hand a failed collection to the breakage reporting, which judges it
+    /// off this path ([`super::breakage`]).
+    fn report_failure(
+        &self,
+        collector: &dyn AccountLimitCollector,
+        account: &AccountRef,
+        error: CollectError,
+        row: &CollectorStateRow,
+        started_ms: i64,
+    ) {
+        let streak = self.throttle_streak(
+            account,
+            collector,
+            matches!(error, CollectError::Throttled { .. }),
+        );
+        let Some(breakage) = &self.breakage else {
+            return;
+        };
+        let Some(collector) = self
+            .deps
+            .collectors
+            .iter()
+            .find(|candidate| candidate.id() == collector.id())
+            .cloned()
+        else {
+            return;
+        };
+        let backoff_ms =
+            row.backoff_until_ms.map(|until| until.saturating_sub(started_ms)).unwrap_or(0);
+        breakage.observe(
+            collector,
+            FailedCollection {
+                account: account.clone(),
+                error,
+                consecutive_throttles: streak,
+                backoff_ms,
+                started_ms,
+            },
+        );
     }
 
     fn back_off(&self, row: &mut CollectorStateRow, now_ms: i64, delay_ms: i64) {
@@ -1626,7 +1728,28 @@ fn empty_state(account: &AccountRef, collector: &dyn AccountLimitCollector) -> C
         last_error_code: None,
         updated_at_ms: 0,
         refused_requests: Vec::new(),
+        last_variant: None,
     }
+}
+
+/// Record `variant` as the collector's `last_variant` (spec § Collector
+/// health, "Variant recognition", rule 6). A change of variant for an
+/// account is logged at info level with the two ids only: on a provider A/B
+/// test or canary, the accounts on each arm show which shape they get.
+fn note_variant(row: &mut CollectorStateRow, variant: &'static str) {
+    if row.last_variant.as_deref() == Some(variant) {
+        return;
+    }
+    if let Some(previous) = row.last_variant.as_deref() {
+        info!(
+            account_id = %row.account_id,
+            collector = %row.collector,
+            previous,
+            variant,
+            "account limits: the collector's answer is another variant"
+        );
+    }
+    row.last_variant = Some(variant.to_string());
 }
 
 fn duration_ms(duration: Duration) -> i64 {
@@ -1819,6 +1942,7 @@ mod tests {
                 }],
                 facts: None,
                 retry_after: None,
+                variant: None,
             })
         }
     }
@@ -1922,6 +2046,7 @@ mod tests {
     /// interval schedules reset + 30 s; an idle account below 50 % gets
     /// 2 hours, and its freshness budget becomes 4 hours.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_scheduler_shortens_interval_near_limit_and_targets_reset() {
         let far = Some(NOW + 3 * 24 * HOUR);
         let reset = NOW + 20 * MINUTE;

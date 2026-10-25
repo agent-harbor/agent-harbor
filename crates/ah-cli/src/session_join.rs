@@ -146,6 +146,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[serial_test::parallel(env)]
     fn classify_full_permalink_yields_remote_share_with_origin() {
         let flags = JoinFlags::default();
         let got =
@@ -162,6 +163,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn classify_bare_s_fragment_is_treated_as_permalink() {
         // A string that only *contains* `/s/` still routes through the permalink
         // parser (it must still be a well-formed URL to parse).
@@ -183,6 +185,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn classify_ah_scheme_with_host() {
         let flags = JoinFlags::default();
         let got = classify_target(
@@ -202,6 +205,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn classify_ah_scheme_without_host_falls_back_to_server_flag() {
         let flags = JoinFlags {
             server: Some("https://fallback.example.com".to_string()),
@@ -221,6 +225,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn classify_ah_scheme_without_host_or_server_leaves_base_url_none() {
         let flags = JoinFlags::default();
         let got = classify_target("agent-harbor://shared/01ABCSESSION?st=tok", &flags).unwrap();
@@ -231,6 +236,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn classify_id_and_token_with_server_yields_remote_share() {
         let flags = JoinFlags {
             token: Some("tok".to_string()),
@@ -250,6 +256,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn classify_id_and_token_without_server_errors() {
         let flags = JoinFlags {
             token: Some("tok".to_string()),
@@ -263,6 +270,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn classify_bare_string_is_local_session() {
         let flags = JoinFlags::default();
         assert_eq!(
@@ -274,6 +282,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn classify_malformed_url_errors() {
         let flags = JoinFlags::default();
         // Looks like a permalink (https + /s/ + ?st=) but has an invalid port,
@@ -285,6 +294,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn classify_bad_session_id_in_permalink_surfaces_parse_error() {
         let flags = JoinFlags::default();
         assert_eq!(

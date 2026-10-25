@@ -504,6 +504,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn local_vm_and_cloud_vm_artifacts_fail_before_devcontainer_launcher() {
         let mut log =
             TestLog::create("local_vm_and_cloud_vm_artifacts_fail_before_devcontainer_launcher");
@@ -577,6 +578,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn local_vm_route_selects_local_launcher_without_devcontainer_fallback() {
         let mut log =
             TestLog::create("local_vm_route_selects_local_launcher_without_devcontainer_fallback");
@@ -654,6 +656,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn cloud_vm_route_selects_cloud_launcher_without_devcontainer_or_local_fallback() {
         let mut log = TestLog::create(
             "cloud_vm_route_selects_cloud_launcher_without_devcontainer_or_local_fallback",
@@ -741,6 +744,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn cleanup_after_successful_cloud_route_invokes_only_owner() {
         let mut log = TestLog::create("cleanup_after_successful_cloud_route_invokes_only_owner");
         let devcontainer = Arc::new(FakeImageLauncher::new(
@@ -811,6 +815,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn successful_owned_cleanup_releases_route_lock() {
         let mut log = TestLog::create("successful_owned_cleanup_releases_route_lock");
         let owner = Arc::new(FakeImageLauncher::new(
@@ -863,6 +868,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn unknown_cleanup_tries_routes_and_requires_true_removal() {
         let mut log = TestLog::create("unknown_cleanup_tries_routes_and_requires_true_removal");
         let first = Arc::new(FakeImageLauncher::new(

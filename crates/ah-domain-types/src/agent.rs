@@ -1163,10 +1163,17 @@ impl AgentSoftware {
             // upstream.
             ProviderHost::forward_only("auth.x.ai", Prod),
         ];
-        // Amp speaks its own Rivet wire on `ampcode.com`; production does not
-        // connect-redirect it yet (the matrix cell is `#[ignore]`d) so its host
-        // is `HermeticTestOnly` — routed only to keep un-gated cells hermetic.
-        const AMP: &[ProviderHost] = &[ProviderHost::new("ampcode.com", TestOnly)];
+        // Amp's HTTP API on `ampcode.com` carries the Amp account's
+        // credential (an API key or the WorkOS access token) as a bearer
+        // (`specs/Remote-LLM-Proxy-Coverage.md` G6). Its model turns run on
+        // Amp's servers behind the thread gateway WebSocket, which Amp
+        // 0.0.1792022479 opens on the same origin
+        // (`wss://ampcode.com/actors/gateway/...`, a per-thread `wsToken` in
+        // its subprotocol), so it passes through this route too;
+        // `static.ampcode.com` (update checks) is not routed. In
+        // remote mode `ampcode.com` is session-scoped
+        // ([`REMOTE_PROXY_SESSION_SCOPED_HOSTS`]).
+        const AMP: &[ProviderHost] = &[ProviderHost::new(REMOTE_PROXY_AMP_HOST, Prod)];
         // Copilot is GitHub-hosted; production does not connect-redirect it yet
         // (the matrix cell is `#[ignore]`d), so its hosts are `HermeticTestOnly`.
         const COPILOT: &[ProviderHost] = &[
@@ -1525,16 +1532,48 @@ pub enum ProviderHostScope {
 
 /// The token endpoint hosts of the logins a remote LLM proxy refreshes for
 /// its devices: the rotating logins it holds (Codex ChatGPT logins at
-/// `auth.openai.com`, `grok login` OIDC logins at `auth.x.ai`) and agy's
-/// Google login (`oauth2.googleapis.com`, decision Q32).
+/// `auth.openai.com`, `grok login` OIDC logins at `auth.x.ai`, Amp OAuth
+/// logins at `authapi.ampcode.com`, Claude Code's claude.ai logins at
+/// `platform.claude.com`, decision Q40) and agy's and Gemini CLI's Google logins
+/// (`oauth2.googleapis.com`, decisions Q32 and Q48).
 ///
 /// The remote proxy intercepts them although it injects no credential there:
 /// it answers a device agent's refresh grant that carries the placeholder
 /// refresh token itself and refuses every other login request
 /// (`specs/Remote-LLM-Proxy-Placeholder-Logins.md` § What the device's agent sees, decision
 /// Q26), so the agent's own refresh never reaches the provider.
-pub const REMOTE_PROXY_AUTH_HOSTS: [&str; 3] =
-    ["auth.openai.com", "auth.x.ai", "oauth2.googleapis.com"];
+pub const REMOTE_PROXY_AUTH_HOSTS: [&str; 5] = [
+    "auth.openai.com",
+    "auth.x.ai",
+    "oauth2.googleapis.com",
+    REMOTE_PROXY_AMP_AUTH_HOST,
+    REMOTE_PROXY_CLAUDE_AUTH_HOST,
+];
+
+/// The token endpoint host of Claude Code's claude.ai subscription login
+/// (`POST /v1/oauth/token`, Claude Code's `TOKEN_URL` since at least
+/// 2.1.77; `specs/Remote-LLM-Proxy-Coverage.md` G2, decision Q40). One of
+/// [`REMOTE_PROXY_AUTH_HOSTS`], and session-scoped
+/// ([`REMOTE_PROXY_SESSION_SCOPED_HOSTS`]): the host also serves the
+/// Claude Console and the OAuth authorization pages, which every other
+/// session's processes keep reaching directly. An optional CA host
+/// ([`remote_proxy_optional_ca_hosts`]): a CA from before G2 refuses a
+/// held Claude login with `remote_proxy_ca_rotation_required`.
+pub const REMOTE_PROXY_CLAUDE_AUTH_HOST: &str = "platform.claude.com";
+
+/// Amp's HTTP API host, where the proxy presents an Amp account's
+/// credential (`specs/Remote-LLM-Proxy-Coverage.md` G6). Session-scoped
+/// ([`REMOTE_PROXY_SESSION_SCOPED_HOSTS`]): only the `amp` agent uses it, and
+/// an `amp` started from another agent's session keeps its own login. An
+/// optional CA host ([`remote_proxy_optional_ca_hosts`]): it joined the
+/// intercepted set after the first proxy CAs were generated.
+pub const REMOTE_PROXY_AMP_HOST: &str = "ampcode.com";
+
+/// The token endpoint host of Amp's OAuth login (WorkOS User Management,
+/// `POST /user_management/authenticate`; `specs/3rd-Party-Agents/Amp.md`
+/// § Credentials). One of [`REMOTE_PROXY_AUTH_HOSTS`], and session-scoped
+/// like [`REMOTE_PROXY_AMP_HOST`].
+pub const REMOTE_PROXY_AMP_AUTH_HOST: &str = "authapi.ampcode.com";
 
 /// The hosts a remote LLM proxy intercepts so that an agent can look up the
 /// identity of the login the proxy serves, with that login's own token:
@@ -1565,13 +1604,13 @@ pub fn remote_proxy_optional_ca_hosts() -> impl Iterator<Item = &'static str> {
     REMOTE_PROXY_AUTH_HOSTS
         .into_iter()
         .chain(REMOTE_PROXY_IDENTITY_HOSTS)
-        .chain([REMOTE_PROXY_GITHUB_COPILOT_HOST])
+        .chain([REMOTE_PROXY_GITHUB_COPILOT_HOST, REMOTE_PROXY_AMP_HOST])
 }
 
 /// The intercepted hosts the device relay forwards to the remote proxy only
-/// for a session whose placeholder login needs them (agy's Google login:
-/// its token endpoint and its identity host, decision Q32), and otherwise
-/// tunnels from the device like any other host.
+/// for a session whose placeholder login needs them (the Google logins of agy
+/// and Gemini CLI: their token endpoint and identity host, decisions Q32 and
+/// Q48), and otherwise tunnels from the device like any other host.
 ///
 /// Google's OAuth and API hosts are used by far more than the agents the
 /// proxy serves: any process the agent starts (`gcloud`, Google client
@@ -1586,10 +1625,21 @@ pub fn remote_proxy_optional_ca_hosts() -> impl Iterator<Item = &'static str> {
 /// Copilot login) is session-scoped for the same reason: the `copilot` agent,
 /// editors and `gh` extensions reach it with the device's own GitHub login,
 /// which the proxy does not hold.
-pub const REMOTE_PROXY_SESSION_SCOPED_HOSTS: [&str; 3] = [
+///
+/// Amp's API and token hosts ([`REMOTE_PROXY_AMP_HOST`],
+/// [`REMOTE_PROXY_AMP_AUTH_HOST`]) are forwarded for `amp` sessions only
+/// (G6): an `amp` another agent runs keeps reaching them with its own login.
+///
+/// Claude Code's token host ([`REMOTE_PROXY_CLAUDE_AUTH_HOST`]) is forwarded
+/// for sessions on a held Claude login only (G2, Q40): it is also the
+/// Claude Console, which a `claude /login` or a browser reaches directly.
+pub const REMOTE_PROXY_SESSION_SCOPED_HOSTS: [&str; 6] = [
     "oauth2.googleapis.com",
     "www.googleapis.com",
     REMOTE_PROXY_GITHUB_COPILOT_HOST,
+    REMOTE_PROXY_AMP_HOST,
+    REMOTE_PROXY_AMP_AUTH_HOST,
+    REMOTE_PROXY_CLAUDE_AUTH_HOST,
 ];
 
 /// The hosts the device relay of one session forwards to the remote proxy:
@@ -2714,10 +2764,10 @@ mod tests {
             prod_host_names(&AgentSoftware::Grok.provider_model()),
             vec!["cli-chat-proxy.grok.com", "api.x.ai", "auth.x.ai"]
         );
-        // Amp and Copilot are not connect-redirected in production yet.
+        // Amp's HTTP API (G6); Copilot is not connect-redirected yet.
         assert_eq!(
             prod_host_names(&AgentSoftware::Amp.provider_model()),
-            Vec::<&str>::new()
+            vec!["ampcode.com"]
         );
         assert_eq!(
             prod_host_names(&AgentSoftware::Copilot.provider_model()),
@@ -2773,6 +2823,9 @@ mod tests {
         assert_eq!(
             hosts,
             vec![
+                // Amp's HTTP API (G6); session-scoped and an optional CA
+                // host.
+                "ampcode.com",
                 "api.anthropic.com",
                 // OpenCode's Copilot login (G5); session-scoped and an
                 // optional CA host.
@@ -2820,7 +2873,9 @@ mod tests {
             "auth.x.ai",
             "oauth2.googleapis.com",
             "www.googleapis.com",
-            "ampcode.com",
+            "authapi.ampcode.com",
+            "static.ampcode.com",
+            "platform.claude.com",
         ] {
             assert!(
                 !hosts.contains(&excluded),
@@ -2863,12 +2918,38 @@ mod tests {
 
         let agy =
             super::remote_proxy_relay_hosts(&[" OAuth2.googleapis.com", "www.googleapis.com"]);
-        let all_but_copilot: Vec<&str> = all
+        let all_but_copilot_and_amp: Vec<&str> = all
             .iter()
             .copied()
-            .filter(|host| *host != super::REMOTE_PROXY_GITHUB_COPILOT_HOST)
+            .filter(|host| {
+                ![
+                    super::REMOTE_PROXY_GITHUB_COPILOT_HOST,
+                    super::REMOTE_PROXY_AMP_HOST,
+                    super::REMOTE_PROXY_AMP_AUTH_HOST,
+                    super::REMOTE_PROXY_CLAUDE_AUTH_HOST,
+                ]
+                .contains(host)
+            })
             .collect();
-        assert_eq!(agy, all_but_copilot);
+        assert_eq!(agy, all_but_copilot_and_amp);
+        // Amp's hosts (G6): forwarded for amp sessions only.
+        assert!(!unscoped.contains(&super::REMOTE_PROXY_AMP_HOST));
+        assert!(!unscoped.contains(&super::REMOTE_PROXY_AMP_AUTH_HOST));
+        let amp = super::remote_proxy_relay_hosts(&[
+            super::REMOTE_PROXY_AMP_HOST,
+            super::REMOTE_PROXY_AMP_AUTH_HOST,
+        ]);
+        assert!(amp.contains(&super::REMOTE_PROXY_AMP_HOST));
+        assert!(amp.contains(&super::REMOTE_PROXY_AMP_AUTH_HOST));
+        assert!(!amp.contains(&super::REMOTE_PROXY_GITHUB_COPILOT_HOST));
+        // Claude Code's token host (G2, Q40): forwarded for sessions on a
+        // held Claude login only.
+        assert!(!unscoped.contains(&super::REMOTE_PROXY_CLAUDE_AUTH_HOST));
+        assert!(all.contains(&super::REMOTE_PROXY_CLAUDE_AUTH_HOST));
+        let claude = super::remote_proxy_relay_hosts(&[super::REMOTE_PROXY_CLAUDE_AUTH_HOST]);
+        assert!(claude.contains(&super::REMOTE_PROXY_CLAUDE_AUTH_HOST));
+        assert!(claude.contains(&"api.anthropic.com"));
+        assert!(!claude.contains(&super::REMOTE_PROXY_AMP_HOST));
         // OpenCode's Copilot login (G5): Copilot's API is forwarded for its
         // sessions only.
         assert!(!unscoped.contains(&super::REMOTE_PROXY_GITHUB_COPILOT_HOST));

@@ -381,6 +381,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[serial_test::parallel(env)]
     fn the_login_url_names_the_exchange_route() {
         assert_eq!(
             login_url_for("http://127.0.0.1:3001/", "invented-code"),
@@ -391,6 +392,7 @@ mod tests {
     /// SDS5: the login link reaches the browser through an owner-only file
     /// (never a command line), and expired links from earlier runs are swept.
     #[test]
+    #[serial_test::parallel(env)]
     fn the_login_redirect_file_is_owner_only_and_expired_ones_are_swept() {
         let root = tempfile::tempdir().expect("tempdir");
         let dir = root.path().join("login");

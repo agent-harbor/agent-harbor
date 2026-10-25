@@ -454,9 +454,10 @@ pub(crate) const AGENT_VERSION_PROBE_TIMEOUT: std::time::Duration =
 ///
 /// The probe runs `<agent> --version` in the launcher's own environment,
 /// before the session's sandbox or interposition is applied — as `ah health`
-/// does — because it runs before the session exists. The adapters spawn it
-/// with `kill_on_drop`, so a probe abandoned at the timeout does not leave the
-/// binary running.
+/// does — because it runs before the session exists. The adapters bound the
+/// probe themselves and kill it, with its process group, when it does not
+/// answer (`ah_agents::installed_version`), so a probe abandoned here does not
+/// leave the binary running.
 pub(crate) async fn probe_agent_version(
     executor: &dyn AgentExecutor,
     timeout: std::time::Duration,
@@ -487,6 +488,17 @@ pub(crate) async fn probe_agent_version(
 }
 
 /// The capability-record agent type of `agent`, for the agents that have one.
+/// Whether a built launch configuration is one-shot: not interactive, or
+/// [`ah_agents::one_shot::is_one_shot_launch`] for its arguments after `--`.
+pub(crate) fn launch_config_is_one_shot(agent: AgentSoftware, config: &AgentLaunchConfig) -> bool {
+    !config.interactive
+        || ah_agents::one_shot::is_one_shot_launch(
+            agent,
+            config.output_config.non_interactive,
+            &config.passthrough_args,
+        )
+}
+
 pub(crate) fn notification_agent_type(agent: AgentSoftware) -> Option<ah_core::AgentType> {
     use ah_core::AgentType;
     Some(match agent {
@@ -2780,6 +2792,12 @@ pub struct LaunchAffinityState {
     /// [`LimitIngestLeaseConnection`]): held with the launch, so the daemon
     /// revokes the token when the launch ends.
     pub account_limits_ingest_lease: Option<LimitIngestLeaseConnection>,
+    /// The breakage outbox coordinates of a launch whose capture wrapper runs
+    /// on the host (Account Limits Dashboard AL22): set only while reporting
+    /// is on and a daemon runs, and held with the launch, so the daemon
+    /// revokes the token when the launch ends. A sandboxed launch never has
+    /// one.
+    pub breakage_outbox_lease: Option<crate::breakage_reports_cmd::BreakageOutboxLease>,
 }
 
 /// Where a launched session's durable row lives.
@@ -4301,22 +4319,120 @@ impl AgentStartArgs {
         })
     }
 
-    /// How a captured Codex launch built from `config` authenticates.
+    /// How a captured Codex launch authenticates.
     ///
-    /// A scenario key chosen with `AH_REQUEST_CAPTURE_CODEX_API_KEY` keeps the
-    /// hermetic placeholder route. Otherwise a launch with a credential of its
-    /// own ([`ah_agents::codex::launch_has_native_credential`]) keeps it, and
-    /// only a launch with nothing to keep gets the placeholder.
-    async fn codex_capture_auth(
+    /// Only a hermetic test's scenario key (`AH_REQUEST_CAPTURE_CODEX_API_KEY`)
+    /// takes the pinned-key route. Every other launch keeps whatever it has:
+    /// its own credential, or nothing, in which case capture adds only the
+    /// proxy environment and the CA (`specs/LLM-Request-Capture.md` § "Codex
+    /// keeps its own authentication"). A placeholder key used to fill that
+    /// gap and reached OpenAI as a 401 in the first fleet matrix (HL11); a
+    /// one-shot launch with nothing is refused before it starts instead
+    /// ([`Self::one_shot_prelaunch_checks`]).
+    /// Whether this launch is one-shot
+    /// ([`ah_agents::one_shot::is_one_shot_launch`]): `--non-interactive`, or
+    /// arguments after `--` that select the agent's one-shot mode.
+    pub(crate) fn launch_is_one_shot(&self, agent_software: AgentSoftware) -> bool {
+        ah_agents::one_shot::is_one_shot_launch(
+            agent_software,
+            self.non_interactive,
+            &self.passthrough_args,
+        )
+    }
+
+    /// The checks a one-shot launch gets before its agent starts
+    /// (`specs/CLI/direct-launchers.md` § "One-shot launches fail fast"). They
+    /// run here, at the one point every local launch passes through, only for
+    /// a one-shot launch ([`ah_agents::one_shot::is_one_shot_launch`]): an
+    /// interactive agent can show its own login to the person at it.
+    ///
+    /// A launch with nothing to log in with is refused with a message naming
+    /// what was checked and how to log in, instead of being sent to the
+    /// provider (a 401) or left at a login prompt nobody answers until the
+    /// caller's timeout, which is what the first fleet matrix measured (HL11).
+    async fn one_shot_prelaunch_checks(
+        &self,
+        agent_software: AgentSoftware,
         config: &AgentLaunchConfig,
-    ) -> crate::agent_launchers::CodexCaptureAuth {
+    ) -> anyhow::Result<()> {
+        if !launch_config_is_one_shot(agent_software, config) {
+            return Ok(());
+        }
+        // A hermetic test's scenario key is the test's own capture route.
+        if matches!(
+            agent_software,
+            AgentSoftware::Codex | AgentSoftware::CloudCodex
+        ) && crate::agent_launchers::request_capture_codex_api_key().is_none()
+        {
+            if let Some(refusal) = ah_agents::codex::one_shot_login_refusal(config).await {
+                anyhow::bail!(refusal);
+            }
+        }
+        // agy keeps its host login with the host HOME (it has no carrier; an
+        // isolated launch reads its managed home instead). It is refused only
+        // when it definitively has none: a keyring that is locked, slow or not
+        // Agent Harbor's to read may hold it, and a keyring-only login is
+        // never refused. Its own `--llm-api` backend is not checked.
+        if agent_software == AgentSoftware::AntiGravity
+            && !config.uses_isolated_home()
+            && config.api_server.is_none()
+        {
+            use ah_agents::antigravity::{
+                AgyCredentialLocations, AgyCredentialResolver, AgyLoginPresence,
+            };
+            // A projected stored account gives agy a HOME of its own, kept off
+            // the keyring: its token files there are the whole login.
+            let projected_home = config
+                .env_vars
+                .iter()
+                .rev()
+                .find(|(key, _)| key == "HOME")
+                .map(|(_, home)| PathBuf::from(home));
+            let presence = match projected_home {
+                Some(home) => {
+                    AgyCredentialResolver::new(None, AgyCredentialLocations::under_home(&home))
+                        .login_presence()
+                        .await
+                }
+                None => AgyCredentialResolver::system().login_presence().await,
+            };
+            match presence {
+                AgyLoginPresence::Absent(not_found) => {
+                    anyhow::bail!(ah_agents::antigravity::one_shot_no_login_refusal(
+                        &not_found
+                    ));
+                }
+                AgyLoginPresence::Unknown(reason) => tracing::info!(
+                    %reason,
+                    "agy login presence is unknown; launching (the output watch covers a login \
+                     prompt)"
+                ),
+                AgyLoginPresence::Present(location) => {
+                    tracing::debug!(%location, "agy login found")
+                }
+            }
+        }
+        // OpenCode without a provider credential is a valid setup (OpenCode
+        // Zen's free models), so it is only said, not refused.
+        if agent_software == AgentSoftware::Opencode
+            && !ah_agents::opencode::launch_has_provider_credential(config)
+        {
+            // The user's notice, not log noise: the "CLI user interface
+            // output" escape hatch of `specs/Logging-Guidelines.md`.
+            #[allow(clippy::disallowed_methods)]
+            {
+                eprintln!("{}", ah_agents::opencode::NO_PROVIDER_CREDENTIAL_WARNING);
+            }
+        }
+        Ok(())
+    }
+
+    fn codex_capture_auth() -> crate::agent_launchers::CodexCaptureAuth {
         use crate::agent_launchers::CodexCaptureAuth;
-        let auth = if crate::agent_launchers::request_capture_codex_scenario_api_key().is_some() {
-            CodexCaptureAuth::Placeholder
-        } else if ah_agents::codex::launch_has_native_credential(config).await {
-            CodexCaptureAuth::Native
+        let auth = if crate::agent_launchers::request_capture_codex_api_key().is_some() {
+            CodexCaptureAuth::ScenarioKey
         } else {
-            CodexCaptureAuth::Placeholder
+            CodexCaptureAuth::Native
         };
         tracing::info!(
             ?auth,
@@ -4325,8 +4441,8 @@ impl AgentStartArgs {
         auth
     }
 
-    /// The fresh, AH-owned `CODEX_HOME` of a placeholder-authenticated
-    /// captured Codex launch ([`crate::agent_launchers::CodexCaptureAuth::Placeholder`]).
+    /// The fresh, AH-owned `CODEX_HOME` of a captured Codex launch on a test's
+    /// scenario key ([`crate::agent_launchers::CodexCaptureAuth::ScenarioKey`]).
     fn request_capture_codex_home(session_id: &str) -> anyhow::Result<PathBuf> {
         let sanitized_session_id: String = session_id
             .chars()
@@ -4500,6 +4616,9 @@ impl AgentStartArgs {
             .await?;
             return Ok((command, true));
         }
+        // Behind the remote proxy (above) the credential is the proxy's, so
+        // only a launch that authenticates locally is checked.
+        self.one_shot_prelaunch_checks(agent_software, &config).await?;
         let capture_requested = self.request_capture_should_wrap_agent(agent_software);
         let codex_capture = capture_requested
             && matches!(
@@ -4507,24 +4626,25 @@ impl AgentStartArgs {
                 AgentSoftware::Codex | AgentSoftware::CloudCodex
             );
         let codex_auth = if codex_capture {
-            Self::codex_capture_auth(&config).await
+            Self::codex_capture_auth()
         } else {
-            crate::agent_launchers::CodexCaptureAuth::Placeholder
+            crate::agent_launchers::CodexCaptureAuth::Native
         };
-        // A Codex launch with a credential of its own keeps it, its
+        // A Codex launch keeps its own credential (or none), its
         // `CODEX_HOME` and its provider origin; the wrapper only routes it
-        // through the MITM's `HTTPS_PROXY` interface.
-        let codex_placeholder_capture =
-            codex_capture && codex_auth == crate::agent_launchers::CodexCaptureAuth::Placeholder;
-        if codex_placeholder_capture {
+        // through the MITM's `HTTPS_PROXY` interface. Only a hermetic test's
+        // scenario key is pinned.
+        let codex_scenario_key = (codex_capture
+            && codex_auth == crate::agent_launchers::CodexCaptureAuth::ScenarioKey)
+            .then(crate::agent_launchers::request_capture_codex_api_key)
+            .flatten();
+        let codex_placeholder_capture = codex_scenario_key.is_some();
+        if let Some(codex_api_key) = &codex_scenario_key {
             // Prepare Codex for the OpenAI-compatible provider origin before
             // building the command so transparent capture can route traffic to
-            // the raw MITM. Do not disable WebSockets here: the MITM records
-            // upgraded Responses streams as semantic request-capture events.
-            // The key is intentionally non-secret: if redirect setup is
-            // broken, the real provider rejects the request. Tests may override
-            // it with a mock-scenario key such as `test-key-main_agent`.
-            let codex_api_key = crate::agent_launchers::request_capture_codex_api_key();
+            // the test's capture backend. Do not disable WebSockets here: the
+            // MITM records upgraded Responses streams as semantic
+            // request-capture events.
             for (key, value) in [
                 ("OPENAI_BASE_URL", "https://api.openai.com/v1"),
                 ("OPENAI_API_BASE", "https://api.openai.com/v1"),
@@ -4532,8 +4652,8 @@ impl AgentStartArgs {
             ] {
                 std::env::set_var(key, value);
             }
-            std::env::set_var("OPENAI_API_KEY", &codex_api_key);
-            std::env::set_var("CODEX_API_KEY", &codex_api_key);
+            std::env::set_var("OPENAI_API_KEY", codex_api_key);
+            std::env::set_var("CODEX_API_KEY", codex_api_key);
         }
 
         let session_id = self
@@ -4643,9 +4763,20 @@ impl AgentStartArgs {
         );
         // AL2c: a sandboxed launch's recorder gets its ingest coordinates in
         // the wrapper's environment, set after the agent's own below.
-        let account_limits_env = crate::agent_launchers::with_account_limits_env(
+        let mut account_limits_env = crate::agent_launchers::with_account_limits_env(
             self.launch_affinity.account_limits_recording.as_ref(),
         );
+        // AL22: a wrapper on the host (sink (a)) gets the breakage outbox
+        // coordinates too, while reporting is on; a sandboxed one never does.
+        if let (Some(lease), Some(crate::agent_launchers::AccountLimitsSink::Database(_))) = (
+            self.launch_affinity.breakage_outbox_lease.as_ref(),
+            self.launch_affinity
+                .account_limits_recording
+                .as_ref()
+                .map(|recording| &recording.sink),
+        ) {
+            account_limits_env.extend(lease.wrapper_env());
+        }
 
         let mut wrapper = tokio::process::Command::new(proxy_program);
         wrapper.args(proxy_args);
@@ -7775,6 +7906,16 @@ impl AgentStartArgs {
         } else {
             None
         };
+        // The variables the agent must not inherit from this process
+        // (GuiAssert's `Session.envUnset`, specs/Computer-Use/GuiAssert-Substrate.md
+        // § "Sessions"; empty on the native substrate and without a desktop).
+        // Removed from the prepared agent command on both Linux launch paths
+        // that keep the lifecycle alive: the namespace sandbox and spawn+wait.
+        #[cfg(target_os = "linux")]
+        let desktop_env_unset: Vec<String> = _desktop_lifecycle
+            .as_ref()
+            .map(crate::use_cmd::desktop::lifecycle::DesktopSessionLifecycle::env_unset)
+            .unwrap_or_default();
 
         #[cfg(not(target_os = "linux"))]
         if self.with_desktop.is_some() {
@@ -8058,12 +8199,32 @@ impl AgentStartArgs {
         let proxied = self.remote_llm_proxy.is_none()
             && (self.llm_api_proxy_url.is_some()
                 || self.request_capture_should_wrap_agent(agent_software));
+        // A one-shot launch (`claude -p`, `codex exec`, `--non-interactive`,
+        // ...) takes one turn and exits, and its output is its caller's
+        // result. Nothing may give it another turn or add Agent Harbor text to
+        // its answer (`specs/CLI/direct-launchers.md` § "One-shot launches
+        // end after the answer"): the monitor bootstrap leaves a watch running
+        // whose expiry and events Claude Code's print mode answers with more
+        // turns (the second fleet matrix measured 77 s of them after "hi"), the
+        // proxy note appends to the answer, and TUI injection types a new
+        // turn. Only the notification hook, which adds context to a tool call
+        // of the running turn, stays.
+        let one_shot = self.launch_is_one_shot(agent_software);
+        let turn_delivery = proxied && !one_shot;
+        if one_shot && proxied {
+            tracing::info!(
+                component = "ah-cli",
+                operation = "one_shot_delivery",
+                agent = agent.name(),
+                "a one-shot launch gets no monitor bootstrap, proxy note or TUI injection"
+            );
+        }
         self.monitor_bootstrap = match monitor_bootstrap_for_launch(
             agent_software,
             agent.as_ref(),
             std::env::current_exe().ok(),
             session_binding.as_ref(),
-            proxied,
+            turn_delivery,
             config.notification_hook.as_ref().map(|hook| hook.agent_version.clone()),
         )
         .await
@@ -8081,7 +8242,7 @@ impl AgentStartArgs {
             agent_software,
             agent.as_ref(),
             session_binding.as_ref(),
-            proxied,
+            turn_delivery,
             config
                 .notification_hook
                 .as_ref()
@@ -8104,7 +8265,7 @@ impl AgentStartArgs {
             agent.as_ref(),
             session_binding.as_ref(),
             proxied || std::env::var("AH_REQUEST_CAPTURE_ACTIVE").ok().as_deref() == Some("1"),
-            !self.non_interactive,
+            !one_shot,
             config.uses_isolated_home(),
             config.notification_hook.as_ref().map(|hook| hook.agent_version.clone()),
         )
@@ -8822,13 +8983,19 @@ impl AgentStartArgs {
                 // request capture's exact --out-dir, including its generated
                 // default, is writable inside the sandbox.
                 tracing::debug!("Linux sandbox: preparing agent launch command");
-                let (cmd, capture_wrapped) = self
+                let (mut cmd, capture_wrapped) = self
                     .prepare_agent_command_with_optional_request_capture(
                         agent.as_ref(),
                         agent_software,
                         config.clone(),
                     )
                     .await?;
+                // The desktop session's `envUnset` (empty without
+                // --with-desktop) is never inherited by the agent; the
+                // sandbox environment built below honours a removed variable.
+                for name in &desktop_env_unset {
+                    cmd.env_remove(name);
+                }
 
                 // Create sandbox configuration from CLI parameters
                 tracing::debug!("Linux sandbox: creating sandbox configuration");
@@ -9803,6 +9970,10 @@ impl AgentStartArgs {
                         config,
                     )
                     .await?;
+                // The desktop session's `envUnset` is never inherited.
+                for name in &desktop_env_unset {
+                    command.env_remove(name);
+                }
                 let mut wait = LaunchWait::prepare(self.adopted_session_row.as_ref()).await?;
                 let mut child = wait.spawn(&mut command).await?;
                 launch_preparation.handoff();
@@ -10149,12 +10320,21 @@ impl AgentStartArgs {
         match self.execution_target() {
             // Sink (a): the wrapper runs on the host and writes the daemon
             // database (milestone AL2b).
-            ExecutionTarget::Host => crate::agent_launchers::AccountLimitsRecording::for_launch(
-                agent_software,
-                projected_account,
-                self.launch_affinity.daemon_database.as_deref(),
-                Self::proxy_limit_device_id,
-            ),
+            ExecutionTarget::Host => {
+                let recording = crate::agent_launchers::AccountLimitsRecording::for_launch(
+                    agent_software,
+                    projected_account,
+                    self.launch_affinity.daemon_database.as_deref(),
+                    Self::proxy_limit_device_id,
+                );
+                // AL22: the wrapper on the host also reports breakage over the
+                // daemon's outbox route, while reporting is on.
+                if recording.is_some() {
+                    self.launch_affinity.breakage_outbox_lease =
+                        crate::breakage_reports_cmd::breakage_outbox_lease_for_launch().await;
+                }
+                recording
+            }
             // Sink (b): the wrapper runs inside the sandbox, which hides
             // `daemon.sqlite` (SDS1), so it posts to the daemon's session
             // listener instead (milestone AL2c). The Linux arm carries the
@@ -10557,6 +10737,8 @@ impl AgentStartArgs {
             ProxyProviderKind::GitHub => &["copilot"],
             ProxyProviderKind::Cursor => &["cursor", "gpt"],
             ProxyProviderKind::OpenRouter => &["gpt"],
+            // Amp's model turns run on Amp's servers; no model maps to it.
+            ProxyProviderKind::Amp => &[],
         };
         patterns
             .iter()
@@ -12183,6 +12365,13 @@ impl AgentStartArgs {
             );
         }
         let projected = self.project_account_for_host_home(account).await?;
+        if account.agent == AgentSoftware::AntiGravity {
+            // agy reads its login only from `$HOME/.gemini` and the OS
+            // keyring, so it runs with a HOME of its own that mirrors the
+            // caller's (`host_home_projection::mirror_host_home_for_agy`).
+            host_home_projection::mirror_host_home_for_agy(&projected.home, &config.home_dir)
+                .await?;
+        }
         tracing::info!(
             account = %account.name,
             agent = ?account.agent,
@@ -12363,6 +12552,20 @@ impl AgentStartArgs {
                         serde_json::Value::Object(content).to_string(),
                     );
                 }
+            }
+            AgentSoftware::AntiGravity => {
+                // agy's HOME is the projection's mirror of the caller's
+                // (`host_home_projection::mirror_host_home_for_agy`): the
+                // caller's files through links, the account's login and the
+                // keyring markers its own. The adapter applies these after
+                // its own `HOME`.
+                let agy_home = host_home_projection::agy_launch_home(home);
+                let agy_home = agy_home.to_string_lossy().to_string();
+                config =
+                    config.env("HOME", agy_home.clone()).env("USERPROFILE", agy_home.clone()).env(
+                        "GEMINI_DIR",
+                        Path::new(&agy_home).join(".gemini").to_string_lossy().to_string(),
+                    );
             }
             _ => {}
         }

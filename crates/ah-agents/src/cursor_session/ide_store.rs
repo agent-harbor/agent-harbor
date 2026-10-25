@@ -450,6 +450,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn composers_are_read_from_bubbles_state_or_inline_and_drafts_are_empty() {
         let dir = tempfile::tempdir().expect("tempdir");
         let user = dir.path().join("Cursor").join("User");
@@ -550,6 +551,7 @@ mod tests {
     /// its conversations creates and writes no file beside it (FSA2m class
     /// M6).
     #[test]
+    #[serial_test::parallel(env)]
     fn reading_the_store_creates_and_writes_no_file_beside_it() {
         let dir = tempfile::tempdir().expect("tempdir");
         let user = dir.path().join("Cursor").join("User");

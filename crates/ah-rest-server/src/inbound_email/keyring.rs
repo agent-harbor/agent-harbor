@@ -189,6 +189,7 @@ mod tests {
     const SECRET: &str = "0123456789abcdef0123456789abcdef";
 
     #[test]
+    #[serial_test::parallel(env)]
     fn parses_keys_and_revocations() {
         let keyring = InboundEmailKeyring::from_env_values(
             Some(&format!(" cf-2026={SECRET}, cf-2025={SECRET}x ")),
@@ -206,6 +207,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn empty_variables_give_an_empty_keyring() {
         let keyring = InboundEmailKeyring::from_env_values(None, Some("")).expect("parses");
         assert!(keyring.is_empty());
@@ -213,6 +215,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn refuses_malformed_entries() {
         // A base64 secret pasted without its key id splits at its padding;
         // the error must not quote what precedes the `=`.

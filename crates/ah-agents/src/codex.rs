@@ -714,7 +714,12 @@ async fn ensure_noninteractive_codex_launch_uses_real_auth(
     api_key: Option<&str>,
 ) -> AgentResult<()> {
     let unattended = config.output_config.non_interactive || !config.interactive;
-    if !unattended || api_server.is_some() {
+    // Only an endpoint of the caller's own exempts the launch. OpenAI's own
+    // origins named as a base URL are still the real provider: that is the
+    // route the fleet matrix's mock key took to a 401
+    // (`specs/LLM-Request-Capture.md` § "Codex keeps its own authentication").
+    let custom_api_server = api_server.filter(|server| !is_openai_provider_origin(server));
+    if !unattended || custom_api_server.is_some() {
         return Ok(());
     }
 
@@ -733,6 +738,50 @@ async fn ensure_noninteractive_codex_launch_uses_real_auth(
     }
 
     Ok(())
+}
+
+/// Whether `api_server` is one of Codex's own provider origins:
+/// `api.openai.com` (API-key authentication) or `chatgpt.com` (a ChatGPT
+/// login). Naming one of them as a base URL does not make an endpoint of the
+/// caller's own; requests still reach the real provider.
+pub fn is_openai_provider_origin(api_server: &str) -> bool {
+    url::Url::parse(api_server.trim())
+        .ok()
+        .and_then(|url| url.host_str().map(str::to_ascii_lowercase))
+        .is_some_and(|host| matches!(host.as_str(), "api.openai.com" | "chatgpt.com"))
+}
+
+/// Whether a launch built from `config` talks to the real OpenAI provider:
+/// neither the launch nor the inherited environment names an endpoint other
+/// than OpenAI's own origins ([`is_openai_provider_origin`]).
+pub fn launch_targets_openai_provider(config: &AgentLaunchConfig) -> bool {
+    let own_endpoint = |server: &Option<String>| {
+        server.as_deref().is_some_and(|server| !is_openai_provider_origin(server))
+    };
+    !own_endpoint(&config.api_server) && !own_endpoint(&CodexAgent::inherited_api_server())
+}
+
+/// The refusal of a one-shot Codex launch with no credential
+/// (`specs/CLI/direct-launchers.md` § "One-shot launches fail fast").
+pub const NO_LOGIN_REFUSAL: &str = "codex: no login found (checked OPENAI_API_KEY/CODEX_API_KEY, \
+     $CODEX_HOME/auth.json or ~/.codex/auth.json, registry accounts); run `codex login` or \
+     `ah credentials add codex`";
+
+/// The refusal a one-shot launch built from `config` gets before it starts,
+/// or `None` when it may start.
+///
+/// A launch against the real provider with no credential of its own
+/// ([`launch_has_native_credential`]: no usable key, no `auth.json` login in
+/// the Codex home it reads, and no registry account, which `ah agent start`
+/// would already have projected into that home) can only fail at the
+/// provider, or stop at a login nobody answers. An endpoint of the caller's
+/// own (`--llm-api`, a base URL other than OpenAI's) authenticates however
+/// that endpoint does, so it is never refused here.
+pub async fn one_shot_login_refusal(config: &AgentLaunchConfig) -> Option<&'static str> {
+    if !launch_targets_openai_provider(config) || launch_has_native_credential(config).await {
+        return None;
+    }
+    Some(NO_LOGIN_REFUSAL)
 }
 
 fn host_home_custom_api_codex_home(home_dir: &Path) -> AgentResult<PathBuf> {
@@ -1708,24 +1757,12 @@ impl AgentExecutor for CodexAgent {
     async fn detect_version(&self) -> AgentResult<AgentVersion> {
         debug!("Detecting Codex CLI version");
 
-        // `kill_on_drop`: a caller that bounds this probe with a timeout
-        // (`ah agent start` does) must not leave a hung binary running after
-        // it gives up on it.
-        let output = crate::binary_resolver::agent_command(&self.binary_path)
-            .arg("--version")
-            .kill_on_drop(true)
-            .output()
-            .await
-            .map_err(|e| {
-                if e.kind() == std::io::ErrorKind::NotFound {
-                    AgentError::AgentNotFound(self.binary_path.clone())
-                } else {
-                    AgentError::VersionDetectionFailed(format!(
-                        "Failed to execute version command: {}",
-                        e
-                    ))
-                }
-            })?;
+        // Bounded, with the probe's process group killed on timeout
+        // (`crate::installed_version::detect_version_output`).
+        let mut command = crate::binary_resolver::agent_command(&self.binary_path);
+        command.arg("--version");
+        let output =
+            crate::installed_version::detect_version_output(command, &self.binary_path).await?;
 
         let stdout = String::from_utf8_lossy(&output.stdout);
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -1925,7 +1962,12 @@ impl AgentExecutor for CodexAgent {
             // It is therefore written only when the operator exported nothing
             // of their own. A key they exported is theirs, and reaches the
             // endpoint above verbatim.
-            if config.api_key.is_none() && Self::inherited_api_key().is_none() {
+            // Never for OpenAI's own origins: there the placeholder would be
+            // presented to the real provider, which only answers 401.
+            if !is_openai_provider_origin(api_server)
+                && config.api_key.is_none()
+                && Self::inherited_api_key().is_none()
+            {
                 cmd.env("OPENAI_API_KEY", CODEX_PLACEHOLDER_API_KEY);
                 cmd.env("CODEX_API_KEY", CODEX_PLACEHOLDER_API_KEY);
             }
@@ -2509,6 +2551,7 @@ mod tests {
 
     /// Verifies version parsing from "codex X.Y.Z" format.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_version() {
         let output = "codex 0.46.0";
         let result = CodexAgent::parse_version(output);
@@ -2519,6 +2562,7 @@ mod tests {
 
     /// Verifies version parsing from bare version number string.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_version_simple() {
         let output = "0.46.0";
         let result = CodexAgent::parse_version(output);
@@ -2531,6 +2575,7 @@ mod tests {
     /// `0.162.1-alpha.2` would pass the notification hook's version pin
     /// (verified for 0.162.1 only) although its contract was never checked.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_version_keeps_the_pre_release() {
         let version = CodexAgent::parse_version("codex-cli 0.162.1-alpha.2\n").expect("parses");
         assert_eq!(version.version, "0.162.1-alpha.2");
@@ -2543,12 +2588,14 @@ mod tests {
 
     /// Verifies agent name returns "codex".
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_agent_name() {
         let agent = CodexAgent::new();
         assert_eq!(agent.name(), "codex");
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn auth_mode_detection_accepts_current_codex_chatgpt_spellings() {
         assert!(CodexAgent::auth_mode_is_chatgpt_subscription("chatgpt"));
         assert!(CodexAgent::auth_mode_is_chatgpt_subscription(
@@ -2565,6 +2612,7 @@ mod tests {
 
     /// Verifies config directory is ~/.config/codex under home.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_config_dir() {
         let agent = CodexAgent::new();
         let home = PathBuf::from("/home/user");
@@ -2893,6 +2941,111 @@ mod tests {
             message.contains(&auth_path.display().to_string()),
             "error should identify the rejected credential file, got {message}"
         );
+    }
+
+    /// HL11 (the first fleet matrix): an unattended launch whose base URL is
+    /// one of OpenAI's own origins is still a launch against the real
+    /// provider. Before the fix any base URL exempted the launch from the
+    /// placeholder guard, so capture's `api.openai.com` plus `ah-mock-api-key`
+    /// reached OpenAI and failed with 401; and the custom-endpoint branch
+    /// wrote that placeholder itself for an official origin.
+    #[tokio::test]
+    #[serial_test::serial(env)]
+    async fn unattended_launch_never_sends_a_placeholder_to_openai() {
+        use tempfile::TempDir;
+
+        assert!(is_openai_provider_origin("https://api.openai.com/v1"));
+        assert!(is_openai_provider_origin(
+            "https://chatgpt.com/backend-api/codex"
+        ));
+        assert!(is_openai_provider_origin(" HTTPS://API.OPENAI.COM "));
+        assert!(!is_openai_provider_origin("http://127.0.0.1:52795/v1"));
+        assert!(!is_openai_provider_origin(
+            "https://api.openai.com.example/v1"
+        ));
+        assert!(!is_openai_provider_origin("not a url"));
+
+        let host_home = TempDir::new().unwrap();
+        let work_dir = TempDir::new().unwrap();
+        let _home = EnvVarGuard::set_home(host_home.path().as_os_str());
+        let _codex_home = EnvVarGuard::remove("CODEX_HOME");
+        let _openai_api_base = EnvVarGuard::remove("OPENAI_API_BASE");
+        let _codex_api_base = EnvVarGuard::remove("CODEX_API_BASE");
+        let agent = CodexAgent {
+            binary_path: "true".to_string(),
+        };
+        let unattended = || {
+            AgentLaunchConfig::new(host_home.path())
+                .working_dir(work_dir.path())
+                .copy_credentials(false)
+                .interactive(false)
+                .prompt("hello")
+        };
+
+        // Inherited, as transparent capture used to export them.
+        {
+            let _base = EnvVarGuard::set("OPENAI_BASE_URL", "https://api.openai.com/v1");
+            let _openai_key = EnvVarGuard::set("OPENAI_API_KEY", CODEX_PLACEHOLDER_API_KEY);
+            let _codex_key = EnvVarGuard::set("CODEX_API_KEY", CODEX_PLACEHOLDER_API_KEY);
+            assert!(launch_targets_openai_provider(&unattended()));
+            let error = agent
+                .prepare_launch(unattended())
+                .await
+                .expect_err("the mock key must not be sent to api.openai.com");
+            assert!(
+                matches!(error, AgentError::ConfigurationError(_))
+                    && error.to_string().contains("known placeholder API key"),
+                "{error}"
+            );
+        }
+
+        // Configured for the launch, with the ChatGPT origin.
+        let _base = EnvVarGuard::remove("OPENAI_BASE_URL");
+        let _openai_key = EnvVarGuard::remove("OPENAI_API_KEY");
+        let _codex_key = EnvVarGuard::remove("CODEX_API_KEY");
+        let error = agent
+            .prepare_launch(
+                unattended()
+                    .api_server("https://chatgpt.com/backend-api/codex")
+                    .api_key(CODEX_PLACEHOLDER_API_KEY),
+            )
+            .await
+            .expect_err("the mock key must not be sent to chatgpt.com");
+        assert!(
+            matches!(error, AgentError::ConfigurationError(_)),
+            "{error}"
+        );
+
+        // An interactive launch is not refused, but it is not given the
+        // placeholder for an official origin either.
+        let cmd = agent
+            .prepare_launch(
+                AgentLaunchConfig::new(host_home.path())
+                    .working_dir(work_dir.path())
+                    .copy_credentials(false)
+                    .interactive(true)
+                    .api_server("https://api.openai.com/v1"),
+            )
+            .await
+            .expect("an interactive launch prepares");
+        let placeholder_keys: Vec<String> = cmd
+            .as_std()
+            .get_envs()
+            .filter_map(|(key, value)| {
+                let value = value?.to_string_lossy().into_owned();
+                crate::llm_credentials::is_known_placeholder_api_key(&value)
+                    .then(|| key.to_string_lossy().into_owned())
+            })
+            .collect();
+        assert!(
+            placeholder_keys.is_empty(),
+            "no placeholder for OpenAI's own origin: {placeholder_keys:?}"
+        );
+
+        // A loopback endpoint of the caller's own keeps its placeholder.
+        assert!(!launch_targets_openai_provider(
+            &unattended().api_server("http://127.0.0.1:52795/v1")
+        ));
     }
 
     #[tokio::test]
@@ -3227,6 +3380,7 @@ mod tests {
             monitor_bootstrap: None,
             passthrough_args: Vec::new(),
             resumed_session_file: None,
+            credential_helpers_disabled: false,
         };
 
         let cmd = agent.prepare_launch(config).await.unwrap();
@@ -3290,6 +3444,7 @@ mod tests {
             monitor_bootstrap: None,
             passthrough_args: Vec::new(),
             resumed_session_file: None,
+            credential_helpers_disabled: false,
         };
 
         let cmd = agent.prepare_launch(config).await.unwrap();
@@ -3461,8 +3616,11 @@ mod tests {
         let _openai_api_base_guard =
             EnvVarGuard::set("OPENAI_API_BASE", "https://api.openai.com/v1");
         let _codex_api_base_guard = EnvVarGuard::set("CODEX_API_BASE", "https://api.openai.com/v1");
-        let _openai_guard = EnvVarGuard::set("OPENAI_API_KEY", "ah-mock-api-key");
-        let _codex_guard = EnvVarGuard::set("CODEX_API_KEY", "ah-mock-api-key");
+        // The hermetic capture route's shape: a scenario key a test chose
+        // (`AH_REQUEST_CAPTURE_CODEX_API_KEY`). A known placeholder here is
+        // refused (`unattended_launch_never_sends_a_placeholder_to_openai`).
+        let _openai_guard = EnvVarGuard::set("OPENAI_API_KEY", "test-key-main_agent");
+        let _codex_guard = EnvVarGuard::set("CODEX_API_KEY", "test-key-main_agent");
 
         let agent = CodexAgent {
             binary_path: "true".to_string(),
@@ -3714,6 +3872,7 @@ Options:
 
     /// The probe parser accepts `--no-daemon` only as a listed option word.
     #[test]
+    #[serial_test::parallel(env)]
     fn codex_help_probe_detects_no_daemon_as_a_whole_word() {
         assert!(codex_help_lists_flag(
             CODEX_0_159_HELP_EXCERPT,
@@ -3752,6 +3911,7 @@ Options:
 
     /// The interactive argv carries `--no-daemon` exactly when it is supported.
     #[test]
+    #[serial_test::parallel(env)]
     fn codex_interactive_daemon_args_follow_the_probe() {
         assert_eq!(codex_interactive_daemon_args(true), ["--no-daemon"]);
         assert!(codex_interactive_daemon_args(false).is_empty());
@@ -3881,6 +4041,7 @@ Options:
     /// every launch; after the upgrade back, a stale "unsupported" would bring
     /// the startup failure back.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     #[cfg(unix)]
     async fn no_daemon_probe_is_redone_when_the_codex_binary_changes() {
         use tempfile::TempDir;
@@ -4180,6 +4341,7 @@ Options:
     /// after Codex consumes it, avoiding durable prompt residue in the isolated
     /// home directory.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     async fn test_prompt_stdin_wrapper_feeds_prompt_and_cleans_file() {
         use tempfile::TempDir;
@@ -4221,6 +4383,7 @@ Options:
     /// neither step. Without the marker, Codex starts with empty stdin and never
     /// issues an inference request, so transparent capture records nothing.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     #[cfg(windows)]
     async fn test_prompt_stdin_wrapper_advertises_prompt_file_for_relaunch() {
         use tempfile::TempDir;
@@ -4243,6 +4406,7 @@ Options:
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn codex_parent_task_complete_detection_ignores_subagent_rollouts() {
         use std::io::Write as _;
         use tempfile::TempDir;
@@ -4303,6 +4467,7 @@ Options:
     /// mid-turn and reported exit 0 with no output: an `ah implement` phase that
     /// reports through a file then reads a file its session never got to write.
     #[test]
+    #[serial_test::parallel(env)]
     fn a_rollout_completed_before_the_launch_is_not_this_launchs_completion() {
         use tempfile::TempDir;
 
@@ -4366,6 +4531,7 @@ Options:
     /// own child — the behaviour that predates the watchdog. The alternative,
     /// guessing, kills a live session five seconds after its sibling finishes.
     #[test]
+    #[serial_test::parallel(env)]
     fn concurrent_launches_sharing_a_codex_home_do_not_claim_each_others_completion() {
         use tempfile::TempDir;
 
@@ -4396,6 +4562,7 @@ Options:
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     #[cfg(unix)]
     async fn supervised_codex_exec_exits_after_parent_task_complete_when_child_hangs() {
         use std::os::unix::fs::PermissionsExt as _;
@@ -4495,6 +4662,7 @@ exit 17
     }
 
     #[tokio::test(flavor = "current_thread")]
+    #[serial_test::parallel(env)]
     async fn test_prepare_launch_does_not_log_prompt_content() {
         use std::io;
         use std::sync::{Arc, Mutex};
@@ -4751,6 +4919,7 @@ exit 17
     /// Malformed OAuth containers cannot be mistaken for absence of OAuth;
     /// unknown modes stay native even when a key field happens to be present.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_native_auth_api_key_projection_guard_is_conservative() {
         let log = CodexTestLog::new("native-auth-api-key-projection-guard");
         for value in [
@@ -4939,6 +5108,7 @@ exit 17
             monitor_bootstrap: None,
             passthrough_args: Vec::new(),
             resumed_session_file: None,
+            credential_helpers_disabled: false,
         };
 
         let cmd = agent.prepare_launch(config).await.unwrap();
@@ -5108,6 +5278,7 @@ exit 17
 
     /// Verifies status handles version detection timeout gracefully.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_get_codex_status_timeout() {
         use std::time::Duration;
         use tokio::time::sleep;
@@ -5166,6 +5337,7 @@ exit 17
 
     /// Verifies OPENAI_API_KEY detected as auth method.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_detect_auth_method_openai_api_key() {
         // Mock agent that simulates OPENAI_API_KEY environment variable
         struct TestCodexAgent;
@@ -5185,6 +5357,7 @@ exit 17
 
     /// Verifies OPENAI_API_KEY_FILE detected as auth method.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_detect_auth_method_openai_api_key_file() {
         // Mock agent that simulates OPENAI_API_KEY_FILE environment variable
         struct TestCodexAgent;
@@ -5204,6 +5377,7 @@ exit 17
 
     /// Verifies CODEX_API_KEY detected as auth method.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_detect_auth_method_codex_api_key() {
         // Mock agent that simulates CODEX_API_KEY environment variable
         struct TestCodexAgent;
@@ -5223,6 +5397,7 @@ exit 17
 
     /// Verifies OAuth token exchange detected from auth.json file.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_detect_auth_method_oauth_token() {
         use std::fs;
         use tempfile::TempDir;
@@ -5281,6 +5456,7 @@ exit 17
 
     /// Verifies "Unknown" returned when no auth methods available.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_detect_auth_method_unknown() {
         // Mock agent that simulates no environment variables or auth files
         struct TestCodexAgent;
@@ -5300,6 +5476,7 @@ exit 17
 
     /// Verifies OPENAI_API_KEY detected as auth source.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_detect_auth_source_openai_api_key() {
         // Mock agent that simulates OPENAI_API_KEY environment variable
         struct TestCodexAgent;
@@ -5319,6 +5496,7 @@ exit 17
 
     /// Verifies file path detected as OPENAI_API_KEY_FILE auth source.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_detect_auth_source_openai_api_key_file() {
         // Mock agent that simulates OPENAI_API_KEY_FILE environment variable
         struct TestCodexAgent;
@@ -5338,6 +5516,7 @@ exit 17
 
     /// Verifies CODEX_API_KEY detected as auth source.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_detect_auth_source_codex_api_key() {
         // Mock agent that simulates CODEX_API_KEY environment variable
         struct TestCodexAgent;
@@ -5357,6 +5536,7 @@ exit 17
 
     /// Verifies OAuth credentials file path detected as auth source.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_detect_auth_source_oauth_credentials() {
         use std::fs;
         use tempfile::TempDir;
@@ -5416,6 +5596,7 @@ exit 17
 
     /// Verifies "Unknown" returned when no auth sources available.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_detect_auth_source_unknown() {
         // Mock agent that simulates no environment variables and no auth file
         struct TestCodexAgent;
@@ -5436,6 +5617,7 @@ exit 17
 
     /// Verifies successful status with version and authentication details.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_get_codex_status_successful_with_auth() {
         // Create a test agent that mocks successful version detection and authentication
         struct TestCodexAgent {}
@@ -5523,6 +5705,7 @@ exit 17
 
     /// Verifies status shows available but not authenticated without API key.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_get_codex_status_no_auth() {
         struct TestCodexAgentNoAuth;
 

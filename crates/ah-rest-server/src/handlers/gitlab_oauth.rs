@@ -1023,6 +1023,7 @@ mod platform_base_url_tests {
     /// internal names; a public literal passes. Literals only, so the test
     /// does not depend on the host's resolver.
     #[test]
+    #[serial_test::parallel(env)]
     fn platform_base_url_refuses_non_global_literals() {
         for refused in [
             "https://127.0.0.1/",

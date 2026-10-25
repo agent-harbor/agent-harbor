@@ -256,8 +256,9 @@ mod tests {
     /// Concurrent LoginRequests each own an isolated surface entry keyed by
     /// request id, with no global collision (normative decision 4).
     #[test]
-    #[serial_test::serial(login_surface_registry)]
+    #[serial_test::serial(env, login_surface_registry)]
     fn test_surface_registry_keyed_by_request_id() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let _guard = RegistryDirGuard::new();
 
         // Two concurrent requests (different providers), each registered.
@@ -293,8 +294,9 @@ mod tests {
     /// Every registered LoginSurface, regardless of provider class, is hosted in
     /// a real system Chromium and never in Electron (normative engine decision).
     #[test]
-    #[serial_test::serial(login_surface_registry)]
+    #[serial_test::serial(env, login_surface_registry)]
     fn test_login_surface_engine_is_real_chromium_for_all_providers() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let _guard = RegistryDirGuard::new();
 
         for (id, provider) in [
@@ -325,8 +327,9 @@ mod tests {
     /// terminal transition, with no timeout-driven teardown (normative
     /// decision 3).
     #[test]
-    #[serial_test::serial(login_surface_registry)]
+    #[serial_test::serial(env, login_surface_registry)]
     fn test_surface_torn_down_on_terminal_transition() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let _guard = RegistryDirGuard::new();
 
         // Created when the request enters Pending — alive.
@@ -353,8 +356,9 @@ mod tests {
     /// A surface stays alive past any former `AH_LOGIN_TIMEOUT_SECS` bound as
     /// long as the request remains Pending — there is no clock-based teardown.
     #[test]
-    #[serial_test::serial(login_surface_registry)]
+    #[serial_test::serial(env, login_surface_registry)]
     fn e2e_login_surface_outlives_arbitrary_timeout() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let _guard = RegistryDirGuard::new();
 
         // Even with a (removed) timeout env var set to a tiny value, the surface
@@ -381,8 +385,9 @@ mod tests {
     }
 
     #[test]
-    #[serial_test::serial(login_surface_registry)]
+    #[serial_test::serial(env, login_surface_registry)]
     fn entry_path_rejects_path_traversal_ids() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let _guard = RegistryDirGuard::new();
         for bad in ["../escape", "a/b", "..", ".", ""] {
             assert!(
@@ -395,8 +400,9 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    #[serial_test::serial(login_surface_registry)]
+    #[serial_test::serial(env, login_surface_registry)]
     fn register_surface_refuses_symlinked_entry_path() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let _guard = RegistryDirGuard::new();
         let dir = registry_dir();
         std::fs::create_dir_all(&dir).unwrap();

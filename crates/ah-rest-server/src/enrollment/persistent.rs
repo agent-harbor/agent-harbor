@@ -444,6 +444,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn ca_is_generated_private_then_reloaded_with_the_same_identity() {
         let dir = tempfile::tempdir().expect("tempdir");
         let cert = dir.path().join("identity/ca.crt");
@@ -499,6 +500,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn pre_existing_operator_ca_is_used_unchanged() {
         // The pre-M3 durable path: an operator-provisioned CA pair passed with
         // --server-ca-cert/--server-ca-key. Upgrading must reuse it as is.
@@ -523,6 +525,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn missing_certificate_is_rederived_from_the_key() {
         let dir = tempfile::tempdir().expect("tempdir");
         let cert = dir.path().join("ca.crt");
@@ -550,6 +553,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn certificate_without_key_fails_closed() {
         let dir = tempfile::tempdir().expect("tempdir");
         let cert = dir.path().join("ca.crt");
@@ -572,6 +576,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn require_existing_never_generates() {
         let dir = tempfile::tempdir().expect("tempdir");
         let cert = dir.path().join("ca.crt");
@@ -586,6 +591,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn same_path_for_cert_and_key_is_rejected() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("ca.pem");
@@ -595,6 +601,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn token_key_is_generated_private_and_survives_a_restart() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("state/token.key");
@@ -625,6 +632,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn token_key_derivations_are_domain_separated() {
         let key = TokenSigningKey::from_material(vec![7u8; 32]).expect("key");
         let session = key.session_jwt_secret();
@@ -642,6 +650,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn short_or_empty_token_key_is_rejected() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("token.key");
@@ -657,6 +666,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn operator_provisioned_token_key_is_trimmed() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("token.key");
@@ -671,6 +681,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn debug_output_redacts_the_token_key() {
         let key = TokenSigningKey::from_material(b"a-very-secret-token-key-material-0001".to_vec())
             .expect("key");
@@ -680,6 +691,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn create_private_file_never_replaces_an_existing_file() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("secret");

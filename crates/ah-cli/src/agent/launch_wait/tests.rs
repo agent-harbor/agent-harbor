@@ -49,6 +49,7 @@ fn from(signal: libc::c_int, origin: SignalOrigin) -> ReceivedSignal {
 /// @tag unit
 /// @spec specs/CLI/server.md#signals-and-exit-status
 #[test]
+#[serial_test::parallel(env)]
 fn test_a_signal_the_agent_received_by_itself_is_not_forwarded() {
     for signal in [libc::SIGTERM, libc::SIGHUP, libc::SIGINT] {
         for leads in [false, true] {
@@ -169,6 +170,11 @@ fn queue_to_self(signal: libc::c_int, code: libc::c_int, value: usize) {
 /// @spec specs/CLI/server.md#signals-and-exit-status
 #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
 #[tokio::test]
+// Signals this whole test process and changes its signal handling, which
+// every test shares under a plain `cargo test`: runs alone (`serial(env)`,
+// see `crate::test_env`), so no concurrent test spawns a child that inherits
+// a disposition set here or has its own listener take these signals.
+#[serial_test::serial(env)]
 async fn test_the_listener_reads_each_signal_s_origin() {
     assert_eq!(
         std::mem::size_of::<Queued>(),
@@ -222,6 +228,7 @@ async fn test_the_listener_reads_each_signal_s_origin() {
 /// @tag unit
 /// @spec specs/CLI/server.md#signals-and-exit-status
 #[test]
+#[serial_test::parallel(env)]
 fn test_waited_agent_exit_code_is_the_agents_own() {
     use crate::session_priority::AdoptedRunEnd;
     let waited = |raw: i32, stop_signal: Option<libc::c_int>| WaitedAgent {
@@ -305,7 +312,8 @@ impl NotingChild {
     /// Wait until the child has noted `count` signals: its traps have
     /// run, so a further delivery of the same signal is a separate one
     /// (a standard signal sent while another is still pending merges
-    /// with it and could not be counted).
+    /// with it and could not be counted). Only the Linux tests use it.
+    #[cfg(target_os = "linux")]
     async fn wait_noted(&self, count: usize) {
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
         while self.signals().len() < count {
@@ -355,6 +363,7 @@ fn log_path(name: &str) -> PathBuf {
 /// @tag unit
 /// @spec specs/CLI/server.md#signals-and-exit-status
 #[tokio::test]
+#[serial_test::parallel(env)]
 async fn test_wait_forwards_a_sigterm_sent_to_the_launch_alone_once() {
     let log = log_path("test_wait_forwards_a_sigterm_sent_to_the_launch_alone_once");
     let mut agent = NotingChild::spawn("exit 143", "0.5").await;
@@ -383,6 +392,7 @@ async fn test_wait_forwards_a_sigterm_sent_to_the_launch_alone_once() {
 /// @spec specs/CLI/server.md#signals-and-exit-status
 #[cfg(target_os = "linux")]
 #[tokio::test]
+#[serial_test::parallel(env)]
 async fn test_wait_does_not_forward_a_tree_wide_sigterm() {
     let log = log_path("test_wait_does_not_forward_a_tree_wide_sigterm");
     let mut agent = NotingChild::spawn("exit 143", "0.5").await;
@@ -414,6 +424,7 @@ async fn test_wait_does_not_forward_a_tree_wide_sigterm() {
 /// @tag unit
 /// @spec specs/CLI/server.md#signals-and-exit-status
 #[tokio::test]
+#[serial_test::parallel(env)]
 async fn test_wait_settles_then_kills_an_agent_that_outlives_the_grace() {
     let log = log_path("test_wait_settles_then_kills_an_agent_that_outlives_the_grace");
     // Notes the signal, then keeps running for 30 s.
@@ -466,6 +477,7 @@ async fn test_wait_settles_then_kills_an_agent_that_outlives_the_grace() {
 /// @spec specs/CLI/server.md#signals-and-exit-status
 #[cfg(target_os = "linux")]
 #[tokio::test]
+#[serial_test::parallel(env)]
 async fn test_wait_forwards_sigint_only_when_the_agent_did_not_get_it() {
     let log = log_path("test_wait_forwards_sigint_only_when_the_agent_did_not_get_it");
     let mut agent = NotingChild::spawn("exit 3", "0.5").await;
@@ -516,6 +528,7 @@ async fn test_wait_forwards_sigint_only_when_the_agent_did_not_get_it() {
 /// @tag unit
 /// @spec specs/CLI/server.md#signals-and-exit-status
 #[tokio::test]
+#[serial_test::parallel(env)]
 async fn test_wait_without_a_signal_returns_the_agents_status() {
     let mut child = tokio::process::Command::new("/bin/sh")
         .arg("-c")
@@ -542,6 +555,7 @@ async fn test_wait_without_a_signal_returns_the_agents_status() {
 /// @tag unit
 /// @spec specs/CLI/server.md#signals-and-exit-status
 #[test]
+#[serial_test::parallel(env)]
 fn test_a_kill_from_the_supervisor_reads_as_tree_wide() {
     assert_eq!(killed_by(4242, 4242), SignalOrigin::TreeWide);
     assert_eq!(killed_by(4243, 4242), SignalOrigin::Sent);
@@ -600,6 +614,7 @@ fn allow_core_dumps() {
 /// @tag unit
 /// @spec specs/CLI/server.md#signals-and-exit-status
 #[test]
+#[serial_test::parallel(env)]
 fn test_a_launch_ends_as_its_agent_did() {
     if let Ok(raw) = std::env::var(EXIT_LIKE_ENV) {
         // The re-run: end as an agent whose wait(2) status is `raw` ended.
@@ -666,6 +681,7 @@ const CRASHED_AGENT_ENV: &str = "AH_LAUNCH_WAIT_TEST_CRASHED_AGENT";
 /// @tag unit
 /// @spec specs/CLI/server.md#signals-and-exit-status
 #[test]
+#[serial_test::parallel(env)]
 fn test_a_launch_whose_agent_crashed_dies_by_its_signal_without_a_core() {
     if let Ok(probe) = std::env::var(CRASHED_AGENT_ENV) {
         let (signal, noted) = probe.split_once(':').expect("signal:path");
@@ -758,6 +774,7 @@ const LATE_PRCTL_ENV: &str = "AH_LAUNCH_WAIT_TEST_LATE_PRCTL";
 /// @spec specs/CLI/server.md#signals-and-exit-status
 #[cfg(target_os = "linux")]
 #[test]
+#[serial_test::parallel(env)]
 fn test_an_agent_whose_launch_died_before_its_prctl_kills_itself() {
     if let Ok(noted) = std::env::var(LATE_PRCTL_ENV) {
         // The re-run stands for the launch. Its agent's first `pre_exec` step
@@ -878,6 +895,7 @@ fn test_an_agent_whose_launch_died_before_its_prctl_kills_itself() {
 /// @tag unit
 /// @spec specs/CLI/server.md#signals-and-exit-status
 #[tokio::test]
+#[serial_test::parallel(env)]
 async fn test_a_rerun_settles_the_row_from_how_it_ended() {
     let code = |code: i32| ExitStatus::from_raw(code << 8);
     let died = ExitStatus::from_raw;
@@ -970,6 +988,7 @@ fn proc_state(pid: libc::pid_t) -> Option<char> {
 /// @spec specs/CLI/server.md#signals-and-exit-status
 #[cfg(target_os = "linux")]
 #[test]
+#[serial_test::parallel(env)]
 fn test_the_agent_dies_with_its_launch() {
     if let Ok(dir) = std::env::var(ORPHAN_PROBE_ENV) {
         // The re-run stands for the launch: it spawns its agent (a long
@@ -1046,9 +1065,38 @@ fn test_the_agent_dies_with_its_launch() {
 /// @spec specs/CLI/server.md#signals-and-exit-status
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[tokio::test]
+// Signals this whole test process and changes its signal handling, which
+// every test shares under a plain `cargo test`: runs alone (`serial(env)`,
+// see `crate::test_env`), so no concurrent test spawns a child that inherits
+// a disposition set here or has its own listener take these signals.
+#[serial_test::serial(env)]
 async fn test_a_signal_inherited_ignored_stays_ignored() {
-    // SAFETY: this test process (nextest runs each test in one of its own)
-    // starts as `nohup` would have started it.
+    /// Puts back the `SIGHUP` action this test found, even when it fails. Not
+    /// `SIG_DFL`: an earlier test's listener may have installed
+    /// `signal_hook_registry`'s handler, which the registry believes is still
+    /// in place (it never reinstalls it), and with the default action a later
+    /// `SIGHUP` would end the whole test process. `SIG_IGN` is set once more
+    /// first, which discards a `SIGHUP` this test raised that is still
+    /// pending (POSIX `sigaction`), so the restored action never receives it.
+    struct RestoreSighup(libc::sigaction);
+    impl Drop for RestoreSighup {
+        fn drop(&mut self) {
+            // SAFETY: plain syscalls on this process's own action for SIGHUP.
+            unsafe {
+                libc::signal(libc::SIGHUP, libc::SIG_IGN);
+                libc::sigaction(libc::SIGHUP, &self.0, std::ptr::null_mut());
+            }
+        }
+    }
+    // SAFETY: reads this process's action for SIGHUP into a zeroed struct.
+    let found = unsafe {
+        let mut found: libc::sigaction = std::mem::zeroed();
+        libc::sigaction(libc::SIGHUP, std::ptr::null(), &mut found);
+        found
+    };
+    let _restore = RestoreSighup(found);
+    // SAFETY: this test process starts as `nohup` would have started it;
+    // the test runs alone (`serial(env)`), and `_restore` puts the action back.
     unsafe { libc::signal(libc::SIGHUP, libc::SIG_IGN) };
     let (listener, mut signals) = StopSignalListener::install().expect("install");
     assert!(
@@ -1084,8 +1132,6 @@ async fn test_a_signal_inherited_ignored_stays_ignored() {
         "the ignored SIGHUP leaves no record; SIGTERM is handled"
     );
     drop(listener);
-    // SAFETY: as above; the registry holds no action for SIGHUP.
-    unsafe { libc::signal(libc::SIGHUP, libc::SIG_DFL) };
 }
 
 /// A terminal hangup to a launch that leads its session is forwarded with
@@ -1099,6 +1145,7 @@ async fn test_a_signal_inherited_ignored_stays_ignored() {
 /// @spec specs/CLI/server.md#signals-and-exit-status
 #[cfg(target_os = "linux")]
 #[tokio::test]
+#[serial_test::parallel(env)]
 async fn test_a_terminal_hangup_is_forwarded_with_its_sigcont() {
     let log = log_path("test_a_terminal_hangup_is_forwarded_with_its_sigcont");
     let mut agent = NotingChild::spawn("exit 129", "0").await;
@@ -1147,6 +1194,7 @@ async fn test_a_terminal_hangup_is_forwarded_with_its_sigcont() {
 /// @tag unit
 /// @spec specs/CLI/server.md#signals-and-exit-status
 #[tokio::test]
+#[serial_test::parallel(env)]
 async fn test_a_damaged_record_is_dropped_whole() {
     use std::os::fd::AsRawFd as _;
     let (writer, mut reader) = record_channel().expect("the record channel");
@@ -1186,6 +1234,11 @@ const EARLY_STOP_ENV: &str = "AH_LAUNCH_WAIT_TEST_EARLY_STOP";
 /// @spec specs/CLI/server.md#signals-and-exit-status
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[tokio::test]
+// Signals this whole test process and changes its signal handling, which
+// every test shares under a plain `cargo test`: runs alone (`serial(env)`,
+// see `crate::test_env`), so no concurrent test spawns a child that inherits
+// a disposition set here or has its own listener take these signals.
+#[serial_test::serial(env)]
 async fn test_a_stop_signal_before_the_spawn_ends_the_launch() {
     // SAFETY (both branches): plain signals to this process, whose stop
     // signals are handled.

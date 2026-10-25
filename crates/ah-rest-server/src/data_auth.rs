@@ -1395,6 +1395,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[serial_test::parallel(env)]
     fn only_the_history_tree_is_a_data_endpoint() {
         for path in [
             "/api/v1/chat-history",
@@ -1421,6 +1422,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn the_account_limits_tree_is_a_data_endpoint_of_its_own_source() {
         for path in [
             "/api/v1/account-limits",
@@ -1454,6 +1456,7 @@ mod tests {
     /// state only there and only with `X-AH-Requested-With: webui` (Option A
     /// of the spec's open question 1).
     #[test]
+    #[serial_test::parallel(env)]
     fn only_the_two_refresh_posts_are_account_limits_refreshes() {
         for path in [
             "/api/v1/account-limits/refresh",
@@ -1508,6 +1511,7 @@ mod tests {
     /// requires no read grant (the handler authorizes each account), for
     /// `POST` on its exact path only; the rest of the tree keeps its source.
     #[test]
+    #[serial_test::parallel(env)]
     fn the_observations_ingest_requires_no_read_grant_and_only_for_its_post() {
         assert!(is_observations_ingest(
             &Method::POST,
@@ -1536,6 +1540,7 @@ mod tests {
     /// accounts, so they are data endpoints of the `account-limits` source;
     /// the M12 actions on the same paths are not.
     #[test]
+    #[serial_test::parallel(env)]
     fn the_credentials_reads_are_data_endpoints_of_the_account_limits_source() {
         let reads = [
             "/api/v1/credentials",
@@ -1575,6 +1580,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn a_login_code_is_single_use_and_is_not_a_session() {
         let auth = UiAuth::new();
         let code = auth.mint(UiCredentialKind::LoginCode).expect("mint");
@@ -1602,6 +1608,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn a_gui_token_authenticates_and_an_unknown_secret_does_not() {
         let auth = UiAuth::new();
         let token = auth.mint(UiCredentialKind::GuiToken).expect("mint");
@@ -1619,6 +1626,7 @@ mod tests {
     /// and stops counting against the cap: a client that mints and revokes
     /// far more than `MAX_OUTSTANDING_UI_SECRETS` times is never refused.
     #[test]
+    #[serial_test::parallel(env)]
     fn a_revoked_token_is_refused_and_frees_its_place_under_the_cap() {
         let auth = UiAuth::new();
         let kept = auth.mint(UiCredentialKind::GuiToken).expect("mint");
@@ -1641,6 +1649,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn expired_secrets_are_refused() {
         let auth = UiAuth::new();
         let token = auth.insert(SecretKind::UiSession, Duration::ZERO).expect("insert");
@@ -1650,6 +1659,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn session_capability_tokens_and_sdk_tokens_are_not_interchangeable() {
         let issuer = crate::sdk_auth::SdkTokenIssuer::with_secret(b"k".repeat(32));
         let sources = vec![LLM_CHAT_HISTORY_SOURCE.to_string()];
@@ -1676,6 +1686,7 @@ mod tests {
     /// the sources the configuration offers to agents; an unset grant and the
     /// default policy grant nothing.
     #[test]
+    #[serial_test::parallel(env)]
     fn the_launch_environment_lists_only_granted_and_offered_sources() {
         use ah_config_types::data_sources::{DataAccessPolicy, SourceAgentPolicy};
         let issuer = std::sync::Arc::new(crate::sdk_auth::SdkTokenIssuer::with_secret(

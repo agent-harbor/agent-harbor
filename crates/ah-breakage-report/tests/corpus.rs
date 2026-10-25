@@ -31,7 +31,8 @@ use serde_json::json;
 /// positions as `*`). Read from `crates/ah-account-limits/src/bodies.rs`:
 /// `parse_anthropic_oauth_usage`, `parse_chatgpt_wham_usage` (with
 /// `chatgpt_rate_limit` for each `RateLimitStatusDetails`) and
-/// `parse_gemini_retrieve_user_quota`.
+/// `parse_gemini_retrieve_user_quota`; `parse_copilot_internal_user` and
+/// `parse_openrouter_key` (milestone AL14).
 const BODY_PATHS: &[(&str, &[&str])] = &[
     (
         "anthropic.oauth_usage",
@@ -116,6 +117,46 @@ const BODY_PATHS: &[(&str, &[&str])] = &[
             "buckets[].tokenType",
         ],
     ),
+    // Milestone AL14.
+    (
+        "github_copilot.copilot_internal_user",
+        &[
+            "quota_reset_date",
+            "quota_snapshots",
+            "quota_snapshots.chat",
+            "quota_snapshots.chat.entitlement",
+            "quota_snapshots.chat.percent_remaining",
+            "quota_snapshots.chat.remaining",
+            "quota_snapshots.chat.unlimited",
+            "quota_snapshots.completions",
+            "quota_snapshots.completions.entitlement",
+            "quota_snapshots.completions.percent_remaining",
+            "quota_snapshots.completions.remaining",
+            "quota_snapshots.completions.unlimited",
+            "quota_snapshots.premium_interactions",
+            "quota_snapshots.premium_interactions.entitlement",
+            "quota_snapshots.premium_interactions.percent_remaining",
+            "quota_snapshots.premium_interactions.remaining",
+            "quota_snapshots.premium_interactions.unlimited",
+        ],
+    ),
+    (
+        "openrouter.key",
+        &[
+            "data",
+            "data.limit",
+            "data.limit_remaining",
+            "data.limit_reset",
+            "data.usage",
+            "data.usage_daily",
+            "data.usage_weekly",
+            "data.usage_monthly",
+            "data.free_model_daily_requests",
+            "data.free_model_daily_requests.limit",
+            "data.free_model_daily_requests.remaining",
+            "data.free_model_daily_requests.used",
+        ],
+    ),
 ];
 
 /// Every header name of the header table in
@@ -172,6 +213,8 @@ fn test_bi1_detectors_accept_every_known_parser_path() {
         let provider = match *surface {
             "anthropic.oauth_usage" => "anthropic",
             "openai_chatgpt.wham_usage" => "openai-chatgpt",
+            "github_copilot.copilot_internal_user" => "github-copilot",
+            "openrouter.key" => "openrouter",
             _ => "google-code-assist",
         };
         for collection_path in ["proxy_body", "provider_api"] {

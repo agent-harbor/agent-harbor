@@ -462,6 +462,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[serial_test::parallel(env)]
     fn source_declarations_parse_and_reject_unknown_keys() {
         let parse = |text: &str| toml::from_str::<crate::workspace::WorkspaceConfig>(text);
         assert_eq!(
@@ -515,6 +516,7 @@ mod tests {
     /// for an unpinned revision, a commit the repository lacks, and a path the
     /// pinned tree lacks — and never falls back to the root's file.
     #[test]
+    #[serial_test::parallel(env)]
     fn unreadable_dedicated_sources_are_reported_not_substituted() {
         use ah_repo::test_helpers::multi_repo::WorkspaceFixture;
         let fixture = WorkspaceFixture::builder().member("cfg").build().expect("fixture");
@@ -565,6 +567,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn declared_paths_must_stay_inside_the_workspace() {
         assert!(relative_path("cfg").is_ok());
         assert!(relative_path("nested/cfg/").is_ok());

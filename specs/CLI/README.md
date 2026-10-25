@@ -138,6 +138,7 @@ The subcommands of `ah` are detailed in dedicated specification documents:
 | `ah ssh` / `ah winrm`                                                           | [ssh.md](./ssh.md)                             | Remote session launchers over SSH and WinRM                                                            |
 | `ah team` / `ah grants`                                                         | [team.md](./team.md)                           | Organization teams, membership, and BYOS authorization grants                                          |
 | `ah sandbox`                                                                    | [sandbox.md](./sandbox.md)                     | Command execution inside isolated Linux/macOS/Windows sandboxes, in-process or as a daemon sandbox job |
+| `ah db`                                                                         | [db.md](./db.md)                               | Explicit repair of an unrecognized local database and import of other databases                        |
 
 ## Local State
 

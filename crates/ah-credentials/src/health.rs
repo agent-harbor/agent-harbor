@@ -687,6 +687,18 @@ async fn probe_claude_credentials(
             });
         }
 
+        // A `claude setup-token` credential (`CLAUDE_CODE_OAUTH_TOKEN`) is
+        // granted only `user:inference`: it can make no metadata or profile
+        // call, and an inference call would spend model quota
+        // (specs/Account-Limits-Dashboard.md AL-AREQ11, Open Question 2). So
+        // it is never sent; it is checked structurally and by the expiry the
+        // stored payload states. Before AL-INVALID-FIX this shape fell
+        // through to "missing required credential fields" and was recorded
+        // `invalid` with status `error`, although the token served inference.
+        if crate::provider_headers::claude_setup_token(credential_data).is_some() {
+            return probe_claude_setup_token(credential_data, Utc::now());
+        }
+
         // Check for session token (Claude Code uses this)
         let has_session = credential_data
             .get("sessionKey")
@@ -706,6 +718,32 @@ async fn probe_claude_credentials(
             ))
         }
     }
+}
+
+/// The structural check of a Claude setup-token payload at `now`: its stated
+/// `expires_at` (RFC 3339 or epoch seconds/milliseconds, as
+/// [`crate::login_driver::setup_token_credential_json`] and the importers
+/// write it) is recorded, and a past one is `expired`. No request is made, so
+/// the outcome is never provider-verified.
+fn probe_claude_setup_token(
+    credential_data: &serde_json::Value,
+    now: DateTime<Utc>,
+) -> std::result::Result<ApiProbeOutcome, ApiProbeError> {
+    let expires_at = credential_data
+        .get("expires_at")
+        .and_then(crate::vault_payload::parse_timestamp);
+    if expires_at.is_some_and(|expires_at| expires_at <= now) {
+        return Err(ApiProbeError::Expired {
+            message: "Claude setup token is past its stated expiry".to_string(),
+            provider_attempted: false,
+        });
+    }
+    debug!("Claude setup token structurally validated; it is never sent by verify");
+    Ok(ApiProbeOutcome::structural(ApiProbeTelemetry {
+        expires_at,
+        expires_at_observed: expires_at.is_some(),
+        ..Default::default()
+    }))
 }
 
 async fn probe_claude_api_key(
@@ -1554,6 +1592,96 @@ mod tests {
                 .expect("recorded mock requests")
                 .is_empty(),
             "structural OAuth verification must not make an API-key HTTP probe"
+        );
+    }
+
+    /// AL-INVALID-FIX: `ah credentials verify` of a Claude setup token
+    /// (`CLAUDE_CODE_OAUTH_TOKEN`, scope `user:inference` only) recorded
+    /// `invalid` and status `error` for a token that served inference: the
+    /// payload has none of `api_key`, `claudeAiOauth` or `sessionKey`, so the
+    /// probe fell through to "missing required credential fields". The
+    /// token can make no metadata call, and an inference call would spend
+    /// quota, so it is checked structurally (and by its stated expiry) with
+    /// no request at all.
+    #[tokio::test]
+    async fn test_health_check_accepts_claude_setup_token_without_http_probe() {
+        let _log = TestLog::new("health_check_claude_setup_token");
+        let mock_server = MockServer::start().await;
+        let (config, _temp_dir) = create_test_config();
+        let mut account = create_test_account("test-setup-token", AgentSoftware::Claude);
+        let token = "sk-ant-oat01-INVENTED-VERIFY-0001";
+        let credential_data = serde_json::json!({
+            "CLAUDE_CODE_OAUTH_TOKEN": token,
+            "token_kind": "setup-token",
+            "expires_at": "2099-01-01T00:00:00Z",
+        });
+        crate::storage::write_account_credentials(&config, &account, &credential_data, None, None)
+            .await
+            .expect("write setup-token credentials");
+
+        let options = HealthCheckOptions {
+            provider_probe: claude_probe_config_for(&mock_server),
+            ..Default::default()
+        };
+        let result = check_account_health(&config, &mut account, &options).await;
+
+        assert!(result.error.is_none(), "error: {:?}", result.error);
+        assert_eq!(result.api_verified, None, "no provider request is made");
+        assert_eq!(result.new_status, AccountStatus::Active);
+        assert_eq!(account.status, AccountStatus::Active);
+        assert_eq!(
+            result.telemetry.last_verify_result,
+            Some(VerifyResult::Success)
+        );
+        assert_eq!(
+            result.telemetry.expires_at,
+            Some("2099-01-01T00:00:00Z".parse::<DateTime<Utc>>().unwrap())
+        );
+        assert!(
+            !result.telemetry.verify_notes.as_deref().unwrap_or_default().contains(token),
+            "telemetry must not expose the token"
+        );
+        assert!(
+            mock_server
+                .received_requests()
+                .await
+                .expect("recorded mock requests")
+                .is_empty(),
+            "a setup token must never be sent by verify"
+        );
+    }
+
+    /// A setup token past its stated expiry is `expired`, not `invalid`,
+    /// and still makes no request.
+    #[tokio::test]
+    async fn test_health_check_marks_expired_claude_setup_token_expired() {
+        let _log = TestLog::new("health_check_expired_claude_setup_token");
+        let mock_server = MockServer::start().await;
+        let (config, _temp_dir) = create_test_config();
+        let mut account = create_test_account("test-setup-token-expired", AgentSoftware::Claude);
+        let credential_data = serde_json::json!({
+            "CLAUDE_CODE_OAUTH_TOKEN": "sk-ant-oat01-INVENTED-VERIFY-0002",
+            "token_kind": "setup-token",
+            "expires_at": "2001-01-01T00:00:00Z",
+        });
+        crate::storage::write_account_credentials(&config, &account, &credential_data, None, None)
+            .await
+            .expect("write setup-token credentials");
+
+        let options = HealthCheckOptions {
+            provider_probe: claude_probe_config_for(&mock_server),
+            ..Default::default()
+        };
+        let result = check_account_health(&config, &mut account, &options).await;
+
+        assert_eq!(result.new_status, AccountStatus::Expired);
+        assert_eq!(
+            result.telemetry.last_verify_result,
+            Some(VerifyResult::Expired)
+        );
+        assert!(
+            mock_server.received_requests().await.expect("recorded").is_empty(),
+            "an expired setup token makes no request either"
         );
     }
 

@@ -143,6 +143,8 @@ pub mod table_utils;
 pub mod task;
 pub mod team_cmd;
 pub mod test_config;
+#[cfg(test)]
+pub(crate) mod test_env;
 pub mod threads;
 pub(crate) mod tmux_binary;
 pub mod transport;

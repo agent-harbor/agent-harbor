@@ -278,6 +278,60 @@ impl DaemonClient {
     }
 }
 
+/// The coordinates a capture wrapper on the host reports breakage with
+/// (Account Limits Dashboard AL22; `llm_api_proxy::breakage_outbox`): the
+/// running daemon's REST base URL and a GUI token bound to a control
+/// connection this lease holds. The daemon revokes the token when the
+/// connection closes, so it lives exactly as long as the launch holding the
+/// lease. Clones share the one connection.
+#[derive(Clone)]
+pub struct BreakageOutboxLease {
+    base_url: String,
+    token: Arc<Zeroizing<String>>,
+    _control: Arc<std::sync::Mutex<ah_ipc::BoxedIpcStream>>,
+}
+
+impl std::fmt::Debug for BreakageOutboxLease {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BreakageOutboxLease")
+            .field("base_url", &self.base_url)
+            .field("token", &"<redacted>")
+            .finish()
+    }
+}
+
+impl BreakageOutboxLease {
+    /// The wrapper's environment: the outbox URL and the token
+    /// (`AH_BREAKAGE_OUTBOX_URL`, `AH_BREAKAGE_OUTBOX_TOKEN`). The wrapper
+    /// removes both from its agent's environment.
+    pub fn wrapper_env(&self) -> Vec<(&'static str, String)> {
+        use llm_api_proxy::breakage_outbox::{BREAKAGE_OUTBOX_TOKEN_ENV, BREAKAGE_OUTBOX_URL_ENV};
+        vec![
+            (BREAKAGE_OUTBOX_URL_ENV, self.base_url.clone()),
+            (BREAKAGE_OUTBOX_TOKEN_ENV, self.token.as_str().to_string()),
+        ]
+    }
+}
+
+/// The lease of a launch whose capture wrapper runs on the host, when
+/// reporting is on (the consent gate, as the daemon decides it: sending or
+/// dry-run) and a daemon runs. `None` otherwise: no daemon is started for
+/// it, and a wrapper without the coordinates builds no breakage event.
+pub async fn breakage_outbox_lease_for_launch() -> Option<BreakageOutboxLease> {
+    let config = crate::config::load_config(None, None, None).ok()?;
+    let gate = gate_from_config(&config).ok()?;
+    let record = state_store().ok().and_then(|store| store.load().ok().flatten());
+    if let GateMode::Off(_) = gate.decide(record.as_ref().map(|record| &record.consent)).mode() {
+        return None;
+    }
+    let client = DaemonClient::connect_running().await.ok().flatten()?;
+    Some(BreakageOutboxLease {
+        base_url: client.base.trim_end_matches('/').to_string(),
+        token: Arc::new(client.token),
+        _control: Arc::new(std::sync::Mutex::new(client._control)),
+    })
+}
+
 /// The running daemon's preview, `None` when no daemon runs.
 async fn daemon_preview() -> Result<Option<Value>> {
     match DaemonClient::connect_running().await? {
@@ -664,8 +718,29 @@ async fn run_disable(
 // ---------------------------------------------------------------------------
 
 /// The spec's invented example report (§ Report contract v1, Example), in
-/// the canonical serialization, validated at its own hour.
+/// the canonical serialization, dated the current hour and validated against
+/// the system clock.
+///
+/// The spec's own example names a fixed hour (2026-10-23T14:00:00Z), which
+/// the service refuses as `timestamp_out_of_range` once it is more than
+/// 7 days old (§ Fields, `window_start`). The sample exists to be inspected
+/// and, in the BI7 live checks, submitted as it is, so it carries the hour
+/// it was printed in instead: every other member is the spec's.
 fn example_report() -> Result<Vec<u8>> {
+    example_report_at(ah_breakage_report::Clock::now_unix(
+        &ah_breakage_report::SystemClock,
+    ))
+}
+
+/// The sample of `ah breakage-reports preview --example` at `now_unix`: the
+/// spec's example with `window_start` the start of the hour containing
+/// `now_unix`, validated at `now_unix` as the service validates it on
+/// arrival, in the canonical serialization. Public for the integration test
+/// (`tests/breakage_reports_cli.rs`), which checks it at a fixed time.
+pub fn example_report_at(now_unix: i64) -> Result<Vec<u8>> {
+    let window_start =
+        ah_breakage_report::format_window_start(ah_breakage_report::hour_start(now_unix))
+            .ok_or_else(|| anyhow!("the current hour cannot be written as window_start"))?;
     let example = json!({
         "schema_version": 1,
         "subsystem": "account-limits",
@@ -679,13 +754,11 @@ fn example_report() -> Result<Vec<u8>> {
             { "path": "limits[].resets_at", "expected": "string", "observed": "missing" }
         ],
         "client": { "app_version": "0.7.3", "component": "daemon", "os_family": "linux" },
-        "window_start": "2026-10-23T14:00:00Z",
+        "window_start": window_start,
         "occurrences": 10
     });
     let bytes = serde_json::to_vec(&example)?;
-    let at = ah_breakage_report::parse_window_start("2026-10-23T14:00:00Z")
-        .ok_or_else(|| anyhow!("the example's hour does not parse"))?;
-    let validated = ah_breakage_report::validate_report_at(&bytes, at)
+    let validated = ah_breakage_report::validate_report_at(&bytes, now_unix)
         .map_err(|rejection| anyhow!("the example report is refused: {rejection}"))?;
     Ok(validated.to_json_bytes()?)
 }
@@ -864,12 +937,14 @@ mod tests {
     use super::*;
 
     #[test]
+    #[serial_test::parallel(env)]
     fn the_example_is_a_valid_report() {
         let bytes = example_report().expect("valid");
         assert!(bytes.starts_with(b"{\"schema_version\":1,"));
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn report_lines_are_the_exact_bytes() {
         let body = r#"{"schema_version":1,"subsystem":"account-limits"}"#;
         let mut out = Vec::new();
@@ -878,6 +953,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn every_off_reason_has_a_sentence() {
         for reason in [
             "kill_switch",

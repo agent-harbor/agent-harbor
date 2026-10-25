@@ -1377,6 +1377,7 @@ mod tests {
     /// parser; this pins the `(display_name, email)` contract it relied on
     /// before the parser moved into `browser_credentials_migration`.
     #[test]
+    #[serial_test::parallel(env)]
     fn local_state_info_trims_blanks_and_tolerates_missing_or_malformed_files() {
         let dir = tempfile::TempDir::new().unwrap();
         // Missing file.

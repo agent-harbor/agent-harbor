@@ -2,10 +2,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: M2 server-side warmth estimate (REST cacheWarmth + cache_warmth SSE over ah_llm_cost::warmth, injectable clock, activity-only source with a catalog activity-margin, persisted gap samples); M1 leftovers in its Outstanding Tasks (endpoint hosts unconfirmed by captures, effort exception on 5.5-family models, Kimi TTL locked at first write); M0 leftovers (ah review / ah agent record carry no --priority)
+  :next_steps: M3 Claude Code status-line source (agent-reported warmth outranking capture, fed into crates/ah-rest-server/src/cache_warmth.rs); then M4 selector over CacheWarmthTracker::estimate (stake) and cacheWarmth; M2 leftovers in its Outstanding Tasks (no model/effort/tool-set change events fed to the estimate, Claude capture reports 127.0.0.1 as provider host, cross-process plan-state changes picked up at the next request, tracker sessions never evicted and the first list's sequential history loads); M1 and M0 leftovers in their Outstanding Tasks
   :last_updated: 2026-10-24
-  :current_milestone: M2
-  :executive_summary: M0 done: user-set session priority on every surface. M1 done: a 33-row surface catalog mirroring the lifetime table (overlap/evidence-checked) and the pure ah_llm_cost::warmth estimate (anchor, directive/learned/default lifetime, fixed vs sliding, invalidation, idle compaction, plan flip, price-free stake); OpenRouter's class cell now reads estimated. Next: M2 REST cacheWarmth.
+  :current_milestone: M3
+  :executive_summary: M0 done: user-set session priority on every surface. M1 done: surface catalog and the pure ah_llm_cost::warmth estimate. M2 done: the REST server keeps every session's estimate (cacheWarmth on list/detail, cache_warmth SSE with timed expiring/cold, injectable clock, activity-only fallback with a 60 s catalog margin, persisted learned samples, no stake on the wire); the executor's passthrough recorder now forwards captured requests. Deviations: one wake-up at the next transition, separate SSE event type, one-turn e2e. Next: M3 status line.
   :END:
 
 * Introduction
@@ -627,7 +627,7 @@
     - [ ] Effort changes always invalidate (as the spec says), although the Anthropic dossier (§ 4.4) notes effort changes do not break the cache on 5.5-family and Fable 5.1 models; settle against the spec and add a catalog field if confirmed.
     - [ ] Kimi K3's lifetime is "locked at first write": a later request asking for another TTL does not change it. The estimate uses the anchor request's directive.
     - [ ] Rows the table gives two model-dependent lifetimes (Copilot: 1 h, 24 h for OpenAI models; Cursor: 5 min on Claude, 30 on GPT-5.6) use the shorter one; per-rule lifetimes would need a catalog field.
-    - [ ] The catalog has no =activity-margin= yet: M2's activity-only source adds it with its first consumer.
+    - [x] The catalog has no =activity-margin= yet: M2's activity-only source adds it with its first consumer (=activity_margin_secs = 60=, M2).
 
 *** Deviations
     - specs/3rd-Party-Agents/Prompt-Caching.md: OpenRouter's Class cell read "as upstream, capped", which is none of the five timer classes the table defines and the catalog needs one per row. It now reads "estimated (as upstream, capped)": the deadline follows from documented rules (the upstream's lifetime, capped at 10 minutes) but the upstream is not known from the host. The catalog row uses a 5-minute default and a 10-minute cap.
@@ -645,34 +645,119 @@
 
 ** M2: Server-side warmth estimate
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: M1
    :complexity: medium
    :END:
 
 *** Deliverables
-    - [ ] The REST server keeps a CacheWarmth per stopped session, recomputed on every LlmRequest event, status change and plan-state change, using an injectable clock.
-    - [ ] cacheWarmth on session list and detail responses; a cache_warmth SSE event when the state or deadline changes, including the timed warm-to-cold transition (no per-second pushes).
-    - [ ] Sources in precedence order: provider-reported expiry, captured traffic, learned, activity-only (anchor at the last activity event, deadline moved earlier by the catalog's activity-margin, confidence at most estimated). The agent-reported source arrives in M3.
-    - [ ] Learned-lifetime samples persisted per installation and fed to the fit.
-    - [ ] The stake is never serialized to clients.
+    - [x] The REST server keeps a CacheWarmth per stopped session, recomputed on every LlmRequest event, status change and plan-state change, using an injectable clock.
+    - [x] cacheWarmth on session list and detail responses; a cache_warmth SSE event when the state or deadline changes, including the timed warm-to-cold transition (no per-second pushes).
+    - [x] Sources in precedence order: provider-reported expiry, captured traffic, learned, activity-only (anchor at the last activity event, deadline moved earlier by the catalog's activity-margin, confidence at most estimated). The agent-reported source arrives in M3.
+    - [x] Learned-lifetime samples persisted per installation and fed to the fit.
+    - [x] The stake is never serialized to clients.
 
 *** Verification
     - test_name: test_warmth_store_recomputes_on_llm_request_and_status
-      description: Unit, crates/ah-rest-server/src. The per-session store recomputes on an LlmRequest event, a status change and a plan-state change, and schedules exactly one wake-up at the deadline.
-      status: pending
+      file: crates/ah-rest-server/src/cache_warmth_tests.rs
+      description: Unit, crates/ah-rest-server/src. The per-session store recomputes on an LlmRequest event, a status change and a plan-state change, and schedules exactly one wake-up at the deadline. (The one pending wake-up is at the session's next transition: where the reach margin begins while warm, then the deadline; see Deviations.) With a clock whose timer never fires, so each trigger is seen on its own: a subscription request publishes warm at anchor + 1 h; the account's windows then showing usage credits (ah-credentials' real InMemoryLimitSnapshots, read by draws_on_usage_credits) and plan_state_changed republish it at anchor + 5 min on claude-code-short (another account's change publishes nothing); time passing the deadline publishes nothing until a status change recomputes it cold; the next request's read re-warms it from the new anchor. On the ManualWarmthClock: one wake-up at deadline - 60 s + 1 ms, expiring published there with the one wake-up moved to the deadline, cold published at the deadline with none left, nothing more an hour later.
+      status: passing 2026-10-24
+      falsifying_mutation: Dropping status events from the tracker's relevant events (is_relevant without SessionEvent::Status) turns it red at the status step (applied 2026-10-24: "exactly one cache_warmth update, got none"); never scheduling a wake-up (wake_at = None) turns it red ([] instead of [("s-sub", 2027-01-15T08:57:00.001Z)]); both reverted
     - test_name: e2e_rest_cache_warmth_follows_captured_turns
-      description: Higher layer, acp-client-runs-scenario REST harness (new rest_cache_warmth.rs). A real agent behind the LLM API Proxy, whose scenario returns Anthropic usage with cache fields; after each turn the published cacheWarmth has the expected anchor, deadline and state; advancing the server clock past the deadline produces one cache_warmth SSE event to cold.
-      status: pending
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/rest_cache_warmth.rs
+      description: Higher layer, acp-client-runs-scenario REST harness (new rest_cache_warmth.rs). A real agent behind the LLM API Proxy, whose scenario returns Anthropic usage with cache fields; after each turn the published cacheWarmth has the expected anchor, deadline and state; advancing the server clock past the deadline produces one cache_warmth SSE event to cold. Real Claude Code 2.1.272 through the REST server's production executor (ah agent record -- ah claude --no-record) with transparent request capture to the scenario mock (tests/e2e-tests/acp-client-runs-scenario/scenarios/cache_warmth/claude_cache_turn.yaml, a 5-minute cache write): the turn's captured, session-tied LlmRequest (with its cache observation) anchors cacheWarmth, which is warm, capture, exact, claude-code-short, ttl 300 s and deadline anchor + 300 s, with no stake. After the session's stream has gone quiet, the first frame once the server clock is past the deadline is the cold cache_warmth event, and it is the only cold one up to a sentinel event pushed through the same store. One turn: see Deviations.
+      status: passing 2026-10-24
       allowed_mocks: LLM API Proxy scenario mock for the LLM; the server's injectable clock instead of waiting out real lifetimes
-      vacuity_guard: Asserts the warm-to-cold SSE event was received
+      vacuity_guard: Asserts the warm-to-cold SSE event was received, as the first frame after the clock moved (a late status event of the executor's would otherwise recompute it; never scheduling a wake-up, wake_at = None, turned it red, "no frame after the deadline", applied 2026-10-24 and reverted)
     - test_name: e2e_rest_cache_warmth_activity_only_fallback
-      description: Same scaffolding with capture disabled; the deadline comes from the last activity event, moved earlier by the margin, with confidence estimated and source activity.
-      status: pending
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/rest_cache_warmth.rs
+      description: Same scaffolding with capture disabled; the deadline comes from the last activity event, moved earlier by the margin, with confidence estimated and source activity. Capture off (AH_REQUEST_CAPTURE=off, the agent reaches the mock by ANTHROPIC_BASE_URL): no LlmRequest event exists, and cacheWarmth is anchored at the turn's last agent activity event (here the stop hook's session_awaiting_input), deadline anchor + 300 s - 60 s, estimated, activity, claude-code-short; one cold event past the deadline.
+      status: passing 2026-10-24
+      falsifying_mutation: Never scheduling a wake-up turns it red ("no frame after the deadline", applied 2026-10-24 together with the run above; reverted)
     - test_name: test_rest_session_json_has_no_stake
-      description: Session list and detail JSON, and the cache_warmth SSE payload, carry no stake or cost field.
-      status: pending
-      falsifying_mutation: Serializing the stake fails the test
+      file: crates/ah-rest-server/tests/cache_warmth_rest.rs
+      description: Session list and detail JSON, and the cache_warmth SSE payload, carry no stake or cost field. Crate integration over the real server and database (RestHarness, tracker wired as in production, ManualWarmthClock): a captured Claude API request pushed through the session store; no key containing stake, cost, price, usd, equivalent or prefill anywhere in the warm and cold SSE payloads, the detail or the list, while the server's own estimate of the session has a TokenEquivalents stake (vacuity guard); list and detail carry the same cacheWarmth.
+      status: passing 2026-10-24
+      falsifying_mutation: Serializing the stake fails the test (applied 2026-10-24: a stake field on SessionCacheWarmth filled by public_warmth; red on "the warm cache_warmth SSE payload carries [\"stake\"]"; reverted)
+    - test_name: test_warmth_activity_only_fallback
+      file: crates/ah-llm-cost/src/warmth_tests.rs
+      description: Unit, ah-llm-cost. Without a captured session-tied request the shared estimate falls back to the activity anchor: claude-code-short, ttl 300, deadline anchor + 240 s, estimated, activity, no prefix or stake, expiring 60 s before and cold at the deadline; a later model switch invalidates; a learned row (xAI) stays learned; an unknown host is unknown with the anchor; a captured request outranks the activity.
+      status: passing 2026-10-24
+    - test_name: test_warmth_store_learns_gap_samples_from_history_once
+      file: crates/ah-rest-server/src/cache_warmth_tests.rs
+      description: Unit, ah-rest-server, real in-memory database. A tracker installing an xAI (learned) session from its history (write, hit 60 s later, miss 900 s after) records the samples (900, miss) and (60, hit) in cache_gap_samples, and a second tracker replaying the same history adds none.
+      status: passing 2026-10-24
+    - test_name: test_cache_gap_samples_round_trip_once_per_request
+      file: crates/ah-local-db/src/cache_gap_samples.rs
+      description: Unit, ah-local-db. A sample is stored once per request, read back newest first, and kept apart per organization.
+      status: passing 2026-10-24
+    - test_name: llm_request_timestamp_is_the_request_start
+      file: crates/ah-tui/src/record.rs
+      description: Unit, ah-tui. The recorder stamps a captured LlmRequest with the request's start (the warmth anchor), and with the response's arrival only when the capture measured no start.
+      status: passing 2026-10-24
+    - test_name: captured_requests_buffered_at_stop_are_all_forwarded
+      file: crates/ah-tui/src/record.rs
+      description: Unit, ah-tui, real IPC socket and the forwarder's real channels. Four captured requests are written to the notification socket; the recording feed (capacity 1, unread until stop) holds the passthrough forwarder on the second, so the last two are provably unread when the recorder signals stop. All four reach the session sink and the recording, in order (the last request of a turn is the warmth anchor).
+      status: passing 2026-10-25
+      falsifying_mutation: Returning on stop without the drain turns it red (applied 2026-10-25: ["model-0", "model-1"] instead of all four); reverted
+    - test_name: database_store_refresh_keeps_a_concurrent_update
+      file: crates/ah-rest-server/src/models.rs
+      description: Unit, ah-rest-server, real in-memory database. A cache refresh that copied a session's cached entry before an update_session landed (the interleaving of a concurrent get_session, which the tracker's hydration now makes routine) keeps the update's cache-only workspace mount path instead of writing its older copy back.
+      status: passing 2026-10-25
+      falsifying_mutation: Merging over the reader's copy again (the old code) turns it red (applied 2026-10-25: "/tmp/workspace" instead of "/workspaces/updated"); reverted
+    - test_name: recorder_auto_socket_covers_direct_capture_launchers
+      file: crates/ah-tui/src/record.rs
+      description: Unit, ah-tui. A recorded direct launcher of a capturable agent (ah claude --no-record ...) gets the recorder's notification socket; other commands do not.
+      status: passing 2026-10-24
+
+*** Implementation Details
+    - Tracker: =CacheWarmthTracker= (crates/ah-rest-server/src/cache_warmth.rs), in =AppState.cache_warmth=. One worker task applies every change in order (live events, history installs, plan-state changes, clock wake-ups); handlers read under a short std mutex. Each session keeps the shared function's =SessionObservations= (requests appended in place, capped at 1,000), the capture's provider host, the serving account, its auth mode and plan state, the last agent activity time, what was last broadcast and its one pending wake-up. It computes with =ah_llm_cost::warmth= at the clock's now; nothing time-dependent is cached.
+    - Event intake: the session stores now take observers (=SessionStore::add_event_observer=, =SessionEventObservers=, implemented by =DatabaseSessionStore= at its append and broadcast points, shared with the background store built over the same runtime state, and by =InMemorySessionStore=). The production dependencies and the crate's RestHarness wire the tracker as one (=watch_store=); test AppState literals get =CacheWarmthTracker::default()=, which estimates only from what list and detail hand it. A session the tracker has not seen is installed from its whole history (=handlers::sessions::load_session_history=: the store's events merged with its AHR recording, factored out of =load_session_events_with_ahr=) on its first live event or read; an install that raced a live event is redone (generation count). That hydration reads the session through =get_session= while the executor may be updating it, which exposed a lost update in =DatabaseSessionStore::refresh_cached_session_from_db=: it wrote back a merge of the cache entry it had copied before its database load, undoing a concurrent =update_session='s cache-only fields (the workspace mount path; cross_agent_server_m3 failed about half its runs with M2, never on base). The refresh now merges over the entry the cache holds when it writes. Relevant events: =LlmRequest=, =Status=, and agent activity (thought, tool use and result, file edit and read, plan, turn completion, =session_awaiting_input=, =agent_question=; logs are not, a native transcript is ingested after the turn).
+    - Context: host = the capture's provider host, else the session's =llmProvider.baseUrl= host, else the agent's first production provider host (=AgentSoftware::provider_model=); a bare loopback capture host is Agent Harbor's own listener (issue below) and falls back the same way. Auth = API key for a session with its own endpoint, else the serving account's mode (=RegistryAuthModes=: the registry account's limit provider via =account_ref_for=, when the server has a credential registry), else API key when =execution.agent_env_overrides= hands the agent its provider's key variable (=ANTHROPIC_API_KEY= ...). Plan state = =DatabasePlanStates= (=StoreLimitSnapshots::load_account= + =draws_on_usage_credits=), re-read on every captured request of the account and on this process's =AccountLimitChanges= notifications (=plan_state_changed=). Agent version only when it parses (=AgentVersion::parse=).
+    - Publishing and timing: =public_warmth= is the only conversion to the wire shape (=SessionCacheWarmth= has no stake field). A =cache_warmth= update is broadcast when state or deadline differ from the last broadcast; =next_transition= gives the one wake-up: deadline - reach margin + 1 ms while warm (the first instant it reads expiring), the deadline while expiring, none otherwise. The wake-up is set before the update goes out. Clocks: =WarmthClock= (=now=, =sleep_until=); =SystemWarmthClock= (tokio timer, so paused tokio time drives it) and =ManualWarmthClock= (watch channel; =set=/=advance= wake sleepers); =use_clock= swaps it (the REST harness's =warmth_clock=). =settled()= answers once every earlier command is applied.
+    - Activity-only source: =ah_llm_cost::ActivityAnchor= on =SessionObservations.activity=, used only when no session-tied request was captured: the row the configured host, model, agent and account identify (no request caching or retention), lifetime = learned fit on a learned row else the row default (capped), deadline = anchor + lifetime - min(margin, lifetime), provider expiry still wins, compaction and model switches invalidate, confidence capped at estimated, no prefix, stake or idle compaction, prefix assumed stored. The catalog gained =activity_margin_secs= (60, shipped catalog version 2026-10-24.2; =DEFAULT_ACTIVITY_MARGIN_SECS= when absent).
+    - Learned samples: when a session-tied request follows another on a learned row and the session has shown caching (this request read, or an earlier one billed a read or write), the pair (gap between starts, hit = cache read > 0) is kept in memory per organization (newest 5,000, keyed by request time and session) and persisted through =DatabaseGapSamples= into the new =cache_gap_samples= table (migration =20261024000600_cache_gap_samples=, SQLite and PostgreSQL, primary key org + session + request time, so a replayed history records nothing twice; manifest and pinned hash updated). The org's persisted samples are loaded before its first install. Not persisted on the real-hosted plane (the table is in =UNSERVED_TENANT_TABLES= / =REAL_HOSTED_UNSERVED_TENANT_TABLES=, like the account limits tables).
+    - REST and SSE: =list_sessions= (the returned page) and =get_session= attach =cacheWarmth= (=SessionActivity.cache_warmth=, flattened into the session object). =build_session_event_sse= merges the tracker's updates for the session into the live stream as frames of event type =cache_warmth= (no id, not persisted or replayed); the merged stream ends with the timeline stream. Contract: =SessionCacheWarmth=, =CacheWarmthState/Confidence/Source=, =SessionCacheWarmthEvent=, =CACHE_WARMTH_SSE_EVENT=; registered in both ApiDocs; public-repo/api/openapi.json gained exactly these (126 added lines; the contract golden matches the generated schema).
+    - Capture reaching the server (found by the e2e test): the REST executor's =ah agent record --passthrough --headless -- ah claude --no-record ...= had no notification socket (the recorder allocated one only for =ah agent start --agent X=) and the passthrough recorder had no listener, so no executor-launched session ever got an =LlmRequest= event. The recorder now allocates and exports one for the direct capture launchers too (=command_is_ah_capture_launcher=, factored into =recorder_notification_socket=, shared by both recorders), and the passthrough recorder forwards each =LlmApiCall= as an =LlmRequest= into its recording and to the task-manager socket (=forward_captured_llm_requests=, joined before the terminal status). Once the recorder signals stop, the forwarder drains the requests still buffered on the socket (until it has been quiet 200 ms or closes) before it returns, and its one socket read survives the ticks that poll stop, since =recv_request= is not cancel-safe. The recorder now stamps =LlmRequest.timestamp= with the request's start (=request_started_at_ns=) when the capture measured it (=llm_request_timestamp_secs=), the warmth anchor.
+    - Spec changes: specs/Inbox-Prioritization.md (status line; "Where it lives": inputs, identification, timed transitions, wire shape, activity margin, learned samples), specs/REST-Service/API.md (Cache Warmth section), specs/LLM-Request-Capture.md (the direct launchers' socket, passthrough forwarding, the request-start timestamp). Issue recorded: issues/2026-10-24-a-claude-code-capture-reports-the-loopback-listener-as-its-provider-host.org.
+    - Test runs (2026-10-24, through scripts/run-test-suite.sh, workspace binaries rebuilt): every M2 test above plus ah-llm-cost, migration_policy, public_contract_tests (the OpenAPI golden passes with the M2 additions; no RAR6 drift showed in this tree) and the ah-tui recorder tests, 59/59. Full suites of ah-llm-cost, ah-local-db, ah-migrate, ah-rest-api-contract, ah-rest-server, ah-tui and ah-rest-client: 5890 run, 5873 passed, 17 failed. 12 fail identically on base 0edc309dc11 (run 2026-10-24 with the M2 changes removed): ah-tui's model-default tests (8, "fable" instead of "opus"), devcontainer_oci_image_task_launch_live_uses_production_rest_client_real_ah_target, snapshot_indicator_cursor_transparent_request_capture, snapshot_indicator_cursor_agent_start_transparent_request_capture and snapshot_indicator_goose. The other 5 (login_mailboxes_api, inbound_login_replicas) failed only inside the concurrent full run ("failed to decode finalized delivery event for projection") and pass alone with M2 (12/12) and on base. acp-client-runs-scenario REST binaries and lib: 404 run, 397 passed; rest_api_sandbox_matrix (5) fail and rest_multi_participant_moderated_approve times out, the same on base (rerun 2026-10-24; the sandbox matrix logs of 2026-10-18 show the same failures). rest_sandbox_properties test_zfs_snapshot_isolation failed in that run but is flaky: it passed on base and passed 2/2 with M2 on rerun. cargo fmt, clippy -D warnings (all targets of the touched crates), prek on every changed file and ah lint --check-tests --check-paths are clean.
+    - Test runs after review 1 (2026-10-25, same wrappers, workspace binaries rebuilt): the M2 tests above, both rest_cache_warmth e2e included, 18/18; captured_requests_buffered_at_stop_are_all_forwarded 20/20 in a row. ah-tui full suite: 2131 run, 2120 passed, 11 failed, all among the 12 base failures above (devcontainer_oci passed this time); forced_recorded_stop_signals_only_supervisor timed out once in the recorder-only run and passed in the full suite and 2/2 alone. ah-local-db and ah-rest-server: 3380 run, 3373 passed, 7 failed: devcontainer_oci (base), the 5 login-mailbox tests (concurrent-run only; 12/12 alone) and account_limits_api e2e_account_limits_responses_contain_no_secret_bytes ("no SSE frame within 3 s after write 1"), which failed the same on base 0edc309dc11 (2/2 on 2026-10-25) though it passed in the earlier runs, so it depends on the time or the host, not on M2. Before the session-store fix, cross_agent_server_m3 failed about half its runs with M2 and never on base (6/6); after it, 8/8 runs and the full suite pass. cargo fmt, clippy -D warnings, prek on the touched files, lint-specs and ah lint --check-tests --check-paths are clean.
+
+*** Key Source Files
+    - crates/ah-rest-server/src/cache_warmth.rs - =CacheWarmthTracker=, clocks, injected sources (gap samples, plan states, auth modes), =public_warmth=, =next_transition=, the worker
+    - crates/ah-rest-server/src/cache_warmth_tests.rs - tracker unit tests
+    - crates/ah-rest-server/src/models.rs - =SessionEventObserver=, =SessionEventObservers=, =SessionStore::add_event_observer=
+    - crates/ah-rest-server/src/handlers/sessions.rs - =cacheWarmth= on list and detail, the =cache_warmth= SSE frames, =load_session_history=
+    - crates/ah-rest-server/src/dependencies.rs - production wiring of the tracker
+    - crates/ah-rest-server/src/test_harness/rest_harness.rs - the crate RestHarness's tracker (=cache_warmth=)
+    - crates/ah-rest-server/tests/cache_warmth_rest.rs - no-stake REST test
+    - crates/ah-rest-api-contract/src/types.rs - =SessionCacheWarmth=, =SessionCacheWarmthEvent=, =SessionActivity.cache_warmth=
+    - crates/ah-llm-cost/src/warmth.rs - =ActivityAnchor=, the activity-only fallback (=activity_warmth=)
+    - crates/ah-llm-cost/src/surfaces.rs - =SurfaceCatalog.activity_margin_secs=
+    - crates/ah-llm-cost/data/cache-surfaces.toml - =activity_margin_secs = 60=
+    - crates/ah-local-db/src/cache_gap_samples.rs - =CacheGapSampleStore=
+    - crates/ah-local-db/migrations/20261024000600_cache_gap_samples.up.sql - the samples table (PostgreSQL copy under migrations/postgres/)
+    - crates/ah-tui/src/record.rs - =recorder_notification_socket=, =command_is_ah_capture_launcher=, =forward_captured_llm_requests=, =llm_request_timestamp_secs=
+    - tests/e2e-tests/acp-client-runs-scenario/tests/rest_cache_warmth.rs - real Claude Code capture and activity e2e
+    - tests/e2e-tests/acp-client-runs-scenario/src/rest_task_harness.rs - =RestTaskHarnessBuilder::model=, =warmth_clock=, =RestTaskHarness::app_state=
+
+*** Outstanding Tasks
+    - [ ] Model, effort, tool-set and agent-version changes are not fed to the estimate from REST events (=SessionObservations.changes= stays empty): no session event carries them yet; a captured request's own model is used as its anchor's.
+    - [ ] A session no event or read touched since the server started has no wake-up until it is read (list, detail) or gets an event; a subscriber that only opens its SSE stream does not hydrate it.
+    - [ ] The capture reports Claude Code's provider host as =127.0.0.1= (issue 2026-10-24-a-claude-code-capture-reports-the-loopback-listener-as-its-provider-host); the tracker works around it.
+    - [ ] Plan-state changes written by another process (the capture proxy's limit recorder) are picked up at the account's next captured request, not when written (=AccountLimitChanges::subscribe= is in-process; the polling watcher was not started for this).
+    - [ ] The tracker never evicts a session: every session it has hydrated or seen an event of stays in memory for the server's lifetime.
+    - [ ] The first session list after a server start hydrates each listed session the tracker has not seen by loading its full history, one session after another (=CacheWarmthTracker::attach=): a known cost on a server with many long sessions, not addressed in M2.
+    - [ ] =RegistryAuthModes= (subscription vs API key from the credential registry) has no test of its own; the tests use =FixedAuthModes= and the agent-environment rule.
+
+*** Deviations
+    - Wake-ups: "schedules exactly one wake-up at the deadline" is one pending wake-up per session at its next state change: where the reach margin begins while warm, then the deadline. A single wake-up at the deadline would leave the warm-to-expiring change unpublished, though it is a state change the spec says is pushed.
+    - The SSE update is a frame of its own event type, =cache_warmth=, on the session's event stream rather than a =SessionEvent= variant inside =session= frames: the estimate is derived state, so it is neither persisted on the timeline nor replayed, and existing clients, which fail on an unknown =session= frame type (ah-rest-client), skip it.
+    - "Per stopped session": the estimate is kept for every session with something to estimate from; while the agent works, each request moves the anchor, so the estimate stays right and only changes when a request changes it. Whether an item is stopped is the inbox selector's (M4) concern. Status changes are recompute triggers.
+    - "After each turn" in e2e_rest_cache_warmth_follows_captured_turns: the test drives one turn. A native Claude Code session run by the REST executor takes no second prompt (=POST /sessions/{id}/prompt= answered =structured_prompt_unavailable=, observed 2026-10-24); the next request moving the anchor is covered by the unit test.
+    - "Learned-lifetime samples persisted per installation": persisted per organization (the database's tenant key), which is the installation's single default organization locally; pooling organizations of a hosted deployment would leak one tenant's timing into another's estimates.
+    - The activity anchor counts the agent's parking for the user (=session_awaiting_input=, =agent_question=) as activity: native Claude Code sessions report no thought or turn-completion events over REST, and their transcript logs are ingested after the turn.
+    - Two production gaps had to be closed for the captured-traffic source to reach the server at all (the passthrough recorder's missing notification listener and socket; the request-start timestamp); see Implementation Details.
 
 *** Modules to Study & Entry Points
     - crates/ah-domain-types/src/session_event.rs - SessionEvent::LlmRequest (usage, is_session_tied, ts)

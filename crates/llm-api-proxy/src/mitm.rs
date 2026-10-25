@@ -205,7 +205,8 @@ fn record_account_cache_exchange(
 }
 
 /// Record the limit headers of an upstream inference response, successful or
-/// not (Account Limits Dashboard AL2, spec § Rank 1), attributed to the
+/// not, except one that refused the credential (401 or 403;
+/// AL-INVALID-FIX) (Account Limits Dashboard AL2, spec § Rank 1), attributed to the
 /// account whose credential the request carried: the rewriter's active
 /// profile, else the launcher's `--credential-account`. Nothing is recorded
 /// without a recorder or an account. The write is spawned off the response
@@ -213,6 +214,7 @@ fn record_account_cache_exchange(
 fn record_account_limit_headers<'h>(
     context: &MitmProxyContext,
     inference_endpoint: bool,
+    status: u16,
     active: Option<&ActiveAccountCredential>,
     headers: impl IntoIterator<Item = (&'h str, &'h str)>,
 ) {
@@ -220,6 +222,11 @@ fn record_account_limit_headers<'h>(
     else {
         return;
     };
+    // A response that refused the credential records nothing
+    // (`crate::account_limits::response_refuses_credential`; AL-INVALID-FIX).
+    if crate::account_limits::response_refuses_credential(status) {
+        return;
+    }
     if let Some(account) = limit_attributed_account(context, active) {
         recorder.record_response(account, None, headers);
     }
@@ -808,6 +815,7 @@ impl MitmInterceptor {
                 tunnel_host: None,
                 upstream_hooks: None,
                 collection_mode: config.collection_mode,
+                overload_policy: crate::overload::OverloadPolicy::default(),
             },
         })
     }
@@ -816,6 +824,14 @@ impl MitmInterceptor {
     #[must_use]
     pub(crate) fn fold_notes_recorded_in(mut self, ledger: impl Into<std::path::PathBuf>) -> Self {
         self.context.recorded_notes = Some(Arc::new(LedgerNotes::read_only(ledger)));
+        self
+    }
+
+    /// Absorb provider overloads of OpenAI Responses inference requests under
+    /// `policy` instead of the default ([`crate::overload::OverloadPolicy`]).
+    #[must_use]
+    pub(crate) fn with_overload_policy(mut self, policy: crate::overload::OverloadPolicy) -> Self {
+        self.context.overload_policy = policy;
         self
     }
 
@@ -930,6 +946,15 @@ impl TlsMitmProxy {
     #[must_use]
     pub fn fold_notes_recorded_in(mut self, ledger: impl Into<std::path::PathBuf>) -> Self {
         self.interceptor = self.interceptor.fold_notes_recorded_in(ledger);
+        self
+    }
+
+    /// Absorb provider overloads of OpenAI Responses inference requests under
+    /// `policy` instead of [`crate::overload::OverloadPolicy::default`]
+    /// (`specs/Halt-Discovery.md` § "Provider overload absorption").
+    #[must_use]
+    pub fn with_overload_policy(mut self, policy: crate::overload::OverloadPolicy) -> Self {
+        self.interceptor = self.interceptor.with_overload_policy(policy);
         self
     }
 
@@ -1228,6 +1253,10 @@ struct MitmProxyContext {
     upstream_hooks: Option<Arc<dyn UpstreamRequestHooks>>,
     /// Collection mode's allow-list ([`TlsMitmConfig::collection_mode`]).
     collection_mode: Option<Arc<crate::collection_mode::CollectionGuard>>,
+    /// Provider overload absorption for OpenAI Responses inference requests
+    /// ([`crate::overload`]; `specs/Halt-Discovery.md` § "Provider overload
+    /// absorption").
+    overload_policy: crate::overload::OverloadPolicy,
 }
 
 /// Per-connection rewriting of what an intercepted request presents upstream,
@@ -1240,6 +1269,24 @@ pub(crate) trait UpstreamRequestHooks: Send + Sync {
     /// Rewrite the upstream URL before it is dialed (the remote proxy drops
     /// query-string credentials such as `?key=`).
     fn rewrite_upstream_url(&self, url: &mut reqwest::Url);
+
+    /// Refuse a request by its method and the upstream URL it would be sent
+    /// to (after [`UpstreamRequestHooks::rewrite_upstream_url`], so the path
+    /// is the one the provider would see, its dot segments resolved):
+    /// `Some(refusal)` is written to the agent and nothing is looked up or
+    /// forwarded. Called before every other stage, with the request body
+    /// unread. The remote proxy refuses here the paths of an injected host
+    /// that are not on that host's allowlist (`crate::remote::path_policy`);
+    /// the refusal's body must be secret-free. `None` (the default) refuses
+    /// nothing.
+    fn refuse_upstream_request(
+        &self,
+        _origin_host: &str,
+        _method: &str,
+        _upstream_url: &reqwest::Url,
+    ) -> Option<UpstreamRefusal> {
+        None
+    }
 
     /// Answer a request without sending anything upstream: `Some(answer)` is
     /// written to the agent as the response and nothing is forwarded; `None`
@@ -1461,6 +1508,409 @@ async fn buffer_fault_body(
         }
     }
     Ok((rebuild(reqwest::Body::from(body.clone())), Some(body)))
+}
+
+/// Whether a request is an OpenAI Responses inference call (`POST
+/// …/responses`, api.openai.com's `/v1/responses` and chatgpt.com's
+/// `/backend-api/codex/responses`), the traffic whose provider overloads the
+/// MITM absorbs. The unary `/responses/compact` call is not one.
+fn is_responses_inference_request(method: &str, target: &str) -> bool {
+    method.eq_ignore_ascii_case("POST")
+        && request_path(target).trim_end_matches('/').ends_with("/responses")
+}
+
+/// What overload absorption did for one MITM request (`specs/Halt-Discovery.md`
+/// § "Provider overload absorption").
+#[derive(Debug, Default, Clone)]
+struct MitmOverloadOutcome {
+    /// Transparent retries (each one an absorbed overload).
+    retries: u32,
+    /// Time spent waiting between them.
+    waited: std::time::Duration,
+    /// The overload was handed to the agent at the end of the budget: it
+    /// reached the agent, so nothing of this request was a prevented halt.
+    handed_off: bool,
+    /// Overload failures rewritten after output was forwarded, so the agent
+    /// retries itself. Shared with the response body stream, which counts
+    /// them as it forwards, and read once the stream has ended.
+    rewritten_after_output: Arc<std::sync::atomic::AtomicU32>,
+}
+
+impl MitmOverloadOutcome {
+    /// Overloads absorbed for this request (prevented halts), read after the
+    /// response stream ended. Retries count only when the request then
+    /// succeeded (`status` is the answer forwarded to the agent) and the
+    /// overload was not handed over in the end: the prevented-halts metric
+    /// counts a throttle "retried transparently until success"
+    /// (`specs/Prevented-Halts-Metric.md`), matching the request-rewriting
+    /// path, which publishes nothing for a request that failed.
+    fn absorbed(&self, status: u16) -> u32 {
+        if self.handed_off || !(200..300).contains(&status) {
+            return 0;
+        }
+        self.retries
+            .saturating_add(self.rewritten_after_output.load(std::sync::atomic::Ordering::SeqCst))
+    }
+}
+
+/// What to do with one upstream answer to a Responses inference request.
+enum OverloadInspection {
+    /// Forward this answer (possibly rebuilt around held or rewritten bytes).
+    PassOn(reqwest::Response),
+    /// Forward this answer: the overload the proxy stopped absorbing, recoded
+    /// as a retryable error with a retry delay (the hand-off).
+    HandOff(reqwest::Response),
+    /// The answer was an overload nothing of which reached the agent: wait
+    /// this long and send the request again.
+    Retry(std::time::Duration),
+}
+
+/// [`send_upstream_with_replays`], absorbing provider overloads of an OpenAI
+/// Responses inference request the way the request-rewriting path does
+/// ([`crate::overload`]):
+///
+/// - a `503` naming `server_is_overloaded` is retried with exponential
+///   backoff within the context's overload budget;
+/// - a `200` event stream is held back until its first output event (or the
+///   hold-back byte budget); an overload `response.failed` before that is
+///   retried like the `503`;
+/// - an overload `response.failed` after output is rewritten as it is
+///   forwarded, adding a retry delay to its `error.headers`;
+/// - when the budget runs out, the overload is forwarded with a
+///   `Retry-After` (a header on the `503`, the rewritten event in a stream).
+///
+/// Every other answer is forwarded unchanged. Requests that are not Responses
+/// inference calls take [`send_upstream_with_replays`] alone.
+#[allow(clippy::too_many_arguments)]
+async fn send_upstream_absorbing_overload(
+    context: &MitmProxyContext,
+    origin_host: &str,
+    method: &str,
+    upstream_url: &reqwest::Url,
+    agent_headers: &[(String, String)],
+    request_body: &[u8],
+    first: (RewrittenHeaders, Option<u64>),
+    what: &'static str,
+    responses_inference: bool,
+) -> Result<(UpstreamSend, MitmOverloadOutcome)> {
+    let mut outcome = MitmOverloadOutcome::default();
+    let mut sent = send_upstream_with_replays(
+        context,
+        origin_host,
+        method,
+        upstream_url,
+        agent_headers,
+        request_body,
+        first,
+        what,
+    )
+    .await?;
+    if !responses_inference {
+        return Ok((sent, outcome));
+    }
+    let mut retry = crate::overload::OverloadRetry::new(context.overload_policy);
+    loop {
+        let UpstreamSend::Response {
+            response,
+            forwarded_headers,
+            active_credential,
+        } = sent
+        else {
+            return Ok((sent, outcome));
+        };
+        let inspection = inspect_responses_answer(
+            response,
+            &context.overload_policy,
+            &mut retry,
+            &outcome.rewritten_after_output,
+        )
+        .await?;
+        let wait = match inspection {
+            OverloadInspection::PassOn(response) => {
+                return Ok((
+                    UpstreamSend::Response {
+                        response,
+                        forwarded_headers,
+                        active_credential,
+                    },
+                    outcome,
+                ));
+            }
+            OverloadInspection::HandOff(response) => {
+                outcome.handed_off = true;
+                return Ok((
+                    UpstreamSend::Response {
+                        response,
+                        forwarded_headers,
+                        active_credential,
+                    },
+                    outcome,
+                ));
+            }
+            OverloadInspection::Retry(wait) => wait,
+        };
+        tracing::warn!(
+            origin_host,
+            attempt = retry.attempts(),
+            wait_ms = wait.as_millis(),
+            cumulative_wait_ms = retry.waited().as_millis(),
+            "Provider overloaded (server_is_overloaded); holding the request and retrying"
+        );
+        tokio::time::sleep(wait).await;
+        outcome.retries += 1;
+        outcome.waited = outcome.waited.saturating_add(wait);
+        let next = match forwarded_request_headers(context, origin_host, agent_headers).await {
+            Ok(rewritten) => rewritten,
+            Err(refusal) => return Ok((UpstreamSend::Refused(refusal), outcome)),
+        };
+        sent = send_upstream_with_replays(
+            context,
+            origin_host,
+            method,
+            upstream_url,
+            agent_headers,
+            request_body,
+            next,
+            what,
+        )
+        .await?;
+    }
+}
+
+/// Inspect one upstream answer to a Responses inference request for the
+/// overload signals (see [`send_upstream_absorbing_overload`]).
+async fn inspect_responses_answer(
+    response: reqwest::Response,
+    policy: &crate::overload::OverloadPolicy,
+    retry: &mut crate::overload::OverloadRetry,
+    rewritten_after_output: &Arc<std::sync::atomic::AtomicU32>,
+) -> Result<OverloadInspection> {
+    use crate::overload::{HoldBackVerdict, StreamHoldBack};
+
+    let status = response.status();
+    if status.as_u16() == 503 {
+        let (response, body) = buffer_fault_body(response).await?;
+        let overloaded = body
+            .as_deref()
+            .is_some_and(|body| crate::overload::is_overload_error_response(503, body));
+        if !overloaded {
+            return Ok(OverloadInspection::PassOn(response));
+        }
+        if let Some(wait) = retry.next_wait() {
+            return Ok(OverloadInspection::Retry(wait));
+        }
+        // Budget spent: hand the overload to the agent as a retryable server
+        // error with a delay (keeping one the provider supplied), so its own
+        // bounded retries apply ([`crate::overload::RETRYABLE_HANDOFF_CODE`]).
+        let secs = response
+            .headers()
+            .get(http::header::RETRY_AFTER)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.trim().parse::<u64>().ok())
+            .filter(|secs| *secs > 0)
+            .unwrap_or_else(|| retry.handoff_retry_after_secs());
+        let body = body
+            .as_deref()
+            .and_then(|body| crate::overload::retryable_overload_error_body(body, secs))
+            .unwrap_or_default();
+        let mut headers = response.headers().clone();
+        headers.insert(http::header::RETRY_AFTER, HeaderValue::from(secs));
+        headers.insert(http::header::CONTENT_LENGTH, HeaderValue::from(body.len()));
+        let mut handed = http::Response::new(reqwest::Body::from(body));
+        *handed.status_mut() = response.status();
+        *handed.version_mut() = response.version();
+        *handed.headers_mut() = headers;
+        tracing::warn!(
+            attempts = retry.attempts(),
+            retry_after_secs = secs,
+            "Overload retry budget exhausted; handing the overload to the agent as a retryable error with Retry-After"
+        );
+        return Ok(OverloadInspection::HandOff(reqwest::Response::from(handed)));
+    }
+    if !status.is_success() || !response_is_event_stream(response.headers()) {
+        return Ok(OverloadInspection::PassOn(response));
+    }
+
+    let version = response.version();
+    let mut headers = response.headers().clone();
+    let mut upstream = Box::pin(response.bytes_stream());
+    let mut hold_back = StreamHoldBack::new(policy.hold_back_bytes);
+    let mut verdict = HoldBackVerdict::Holding;
+    while verdict == HoldBackVerdict::Holding {
+        match upstream.next().await {
+            Some(chunk) => {
+                let chunk = chunk.context("read a held-back upstream Responses stream")?;
+                verdict = hold_back.push(&chunk);
+            }
+            None => verdict = hold_back.finish(),
+        }
+    }
+    // The delay handed over by a rewrite: the backoff the proxy would have
+    // waited next.
+    let retry_after_secs = retry.handoff_retry_after_secs();
+    let handoff = verdict == HoldBackVerdict::OverloadBeforeOutput;
+    if handoff {
+        if let Some(wait) = retry.next_wait() {
+            return Ok(OverloadInspection::Retry(wait));
+        }
+        tracing::warn!(
+            attempts = retry.attempts(),
+            "Overload retry budget exhausted; handing the stream's overload to the agent with a retry delay"
+        );
+    }
+
+    // Forward the held bytes and the rest of the stream through the rewrite.
+    // A rewrite after a hand-off is the hand-off itself, not an absorbed
+    // overload, so only post-output rewrites are counted.
+    let rewriter = crate::overload::OverloadFailedRewriter::new(retry_after_secs);
+    let counter = (!handoff).then(|| rewritten_after_output.clone());
+    let body = rewritten_stream_body(hold_back.into_held(), upstream, rewriter, counter);
+    // The rewrite can change the body's length.
+    headers.remove(http::header::CONTENT_LENGTH);
+    let mut rebuilt = http::Response::new(body);
+    *rebuilt.status_mut() = status;
+    *rebuilt.version_mut() = version;
+    *rebuilt.headers_mut() = headers;
+    let rebuilt = reqwest::Response::from(rebuilt);
+    Ok(if handoff {
+        OverloadInspection::HandOff(rebuilt)
+    } else {
+        OverloadInspection::PassOn(rebuilt)
+    })
+}
+
+/// A response body forwarding `held` and then `upstream`, both through
+/// `rewriter`; `counter`, when given, accumulates the rewrites made.
+fn rewritten_stream_body<S>(
+    held: Vec<u8>,
+    upstream: std::pin::Pin<Box<S>>,
+    rewriter: crate::overload::OverloadFailedRewriter,
+    counter: Option<Arc<std::sync::atomic::AtomicU32>>,
+) -> reqwest::Body
+where
+    S: futures::Stream<Item = reqwest::Result<Bytes>> + Send + 'static,
+{
+    struct State<S: futures::Stream> {
+        held: Option<Vec<u8>>,
+        upstream: std::pin::Pin<Box<S>>,
+        rewriter: crate::overload::OverloadFailedRewriter,
+        counter: Option<Arc<std::sync::atomic::AtomicU32>>,
+        counted: u32,
+        done: bool,
+    }
+    impl<S: futures::Stream> State<S> {
+        fn count(&mut self) {
+            let rewritten = self.rewriter.rewritten();
+            if let Some(counter) = &self.counter {
+                counter.fetch_add(
+                    rewritten - self.counted,
+                    std::sync::atomic::Ordering::SeqCst,
+                );
+            }
+            self.counted = rewritten;
+        }
+    }
+    let state = State {
+        held: Some(held),
+        upstream,
+        rewriter,
+        counter,
+        counted: 0,
+        done: false,
+    };
+    let stream = futures::stream::unfold(state, |mut state| async move {
+        loop {
+            if let Some(held) = state.held.take() {
+                let out = state.rewriter.push(&held);
+                state.count();
+                if !out.is_empty() {
+                    return Some((Ok::<Bytes, reqwest::Error>(Bytes::from(out)), state));
+                }
+                continue;
+            }
+            if state.done {
+                return None;
+            }
+            match state.upstream.next().await {
+                Some(Ok(chunk)) => {
+                    let out = state.rewriter.push(&chunk);
+                    state.count();
+                    if !out.is_empty() {
+                        return Some((Ok(Bytes::from(out)), state));
+                    }
+                }
+                Some(Err(error)) => {
+                    state.done = true;
+                    return Some((Err(error), state));
+                }
+                None => {
+                    state.done = true;
+                    let out = state.rewriter.finish();
+                    state.count();
+                    if !out.is_empty() {
+                        return Some((Ok(Bytes::from(out)), state));
+                    }
+                }
+            }
+        }
+    });
+    reqwest::Body::wrap_stream(stream)
+}
+
+/// Publish the prevented-halt evidence of one MITM request whose provider
+/// overloads were absorbed, for the recorder to write as an AHR
+/// `ProxyRateLimitAbsorbed` event.
+fn emit_overload_absorbed(
+    context: &MitmProxyContext,
+    capture: &MitmCapture,
+    outcome: &MitmOverloadOutcome,
+) {
+    emit_overload_absorbed_event(
+        context,
+        format!(
+            "{}{}@{}",
+            capture.origin_host, capture.path, capture.timing.request_started_at_ns
+        ),
+        outcome.absorbed(capture.status),
+        outcome.waited,
+    );
+}
+
+/// Publish one request's (or WebSocket turn's) absorbed-overload episode:
+/// `attempts` overloads absorbed, `waited` spent retrying. Nothing is sent
+/// for an episode without absorbed overloads or without a listener.
+fn emit_overload_absorbed_event(
+    context: &MitmProxyContext,
+    upstream_request_id: String,
+    attempts: u32,
+    waited: std::time::Duration,
+) {
+    let Some(tx) = context.event_tx.as_ref().filter(|_| attempts > 0) else {
+        return;
+    };
+    let session_id = context.cost_capture.attribution.ah_session_id.clone().unwrap_or_default();
+    let event = crate::notification_socket::RateLimitAbsorbedData {
+        session_id: session_id.into_bytes(),
+        upstream_request_id: upstream_request_id.into_bytes(),
+        attempts,
+        cumulative_wait_ms: waited.as_millis() as u64,
+        received_at_ns: now_unix_nanos(),
+    };
+    if let Err(error) = crate::notification_socket::send_rate_limit_absorbed_event(tx, event) {
+        tracing::warn!(%error, "Could not publish the absorbed-overload notification");
+    }
+}
+
+/// The frame with a retry delay added, when it is a Responses overload event
+/// (see [`crate::overload::make_overload_event_retryable`]); `None` for
+/// every other frame, which is forwarded as received.
+fn websocket_overload_with_retry_after(
+    message: &WsMessage,
+    retry_after_secs: u64,
+) -> Option<WsMessage> {
+    let mut value = websocket_payload_json(message)?;
+    crate::overload::make_overload_event_retryable(&mut value, retry_after_secs)
+        .then(|| WsMessage::Text(value.to_string()))
 }
 
 /// What [`UpstreamRequestHooks::rewrite_upstream_headers`] presents upstream.
@@ -1714,6 +2164,12 @@ where
     if context.pin_upstream_origin {
         ensure_route_origin(route, &upstream_url)?;
     }
+    if let Some(refusal) = context.upstream_hooks.as_ref().and_then(|hooks| {
+        hooks.refuse_upstream_request(&origin_host, &request.method, &upstream_url)
+    }) {
+        refusal.write_http11(stream).await?;
+        return Ok(());
+    }
     if let Some(refusal) =
         collection_refusal(&context, &origin_host, &request.method, &request.target)
     {
@@ -1854,7 +2310,7 @@ where
     // the emitted `LlmApiCallData` carries real timing, not zeros.
     let request_started_at_ns = now_unix_nanos();
     let request_started = std::time::Instant::now();
-    let sent = send_upstream_with_replays(
+    let (sent, overload) = send_upstream_absorbing_overload(
         &context,
         &origin_host,
         &request.method,
@@ -1863,6 +2319,7 @@ where
         &request_body,
         first_headers,
         "forward upstream request",
+        inference_endpoint && is_responses_inference_request(&request.method, &request.target),
     )
     .await?;
     if let Some(deferred_tool_results) = deferred_tool_results {
@@ -1886,6 +2343,7 @@ where
     record_account_limit_headers(
         &context,
         inference_endpoint,
+        status.as_u16(),
         active_credential.as_ref(),
         header_pairs(&headers),
     );
@@ -1927,12 +2385,13 @@ where
         timing: RequestTiming {
             request_started_at_ns,
             latency_ms,
-            // The raw TLS forward performs a single send with no transparent
-            // credential/rate-limit recovery, so no proxy-wait is attributable.
+            // No credential recovery happens on this path; the only
+            // proxy-attributable wait is overload absorption's.
             credential_wait_ms: 0,
-            rate_limit_wait_ms: 0,
+            rate_limit_wait_ms: overload.waited.as_millis() as u64,
         },
     };
+    emit_overload_absorbed(&context, &capture, &overload);
     // Account Limits Dashboard AL8: an agent's own usage call.
     record_account_usage_body(
         &context,
@@ -2048,6 +2507,14 @@ async fn handle_h2_request(
     }
     if context.pin_upstream_origin {
         ensure_route_origin(route, &upstream_url)?;
+    }
+    if let Some(refusal) = context
+        .upstream_hooks
+        .as_ref()
+        .and_then(|hooks| hooks.refuse_upstream_request(&origin_host, &method, &upstream_url))
+    {
+        refusal.send_h2(&mut respond)?;
+        return Ok(());
     }
     if let Some(refusal) = collection_refusal(&context, &origin_host, &method, target) {
         refusal.send_h2(&mut respond)?;
@@ -2182,7 +2649,7 @@ async fn handle_h2_request(
     // Session-Analytics M0 agent-wait-time capture (see the HTTP/1.1 path).
     let request_started_at_ns = now_unix_nanos();
     let request_started = std::time::Instant::now();
-    let sent = send_upstream_with_replays(
+    let (sent, overload) = send_upstream_absorbing_overload(
         &context,
         &origin_host,
         &method,
@@ -2191,6 +2658,7 @@ async fn handle_h2_request(
         &request_body,
         first_headers,
         "forward upstream h2 request",
+        inference_endpoint && is_responses_inference_request(&method, target),
     )
     .await?;
     if let Some(deferred_tool_results) = deferred_tool_results {
@@ -2214,6 +2682,7 @@ async fn handle_h2_request(
     record_account_limit_headers(
         &context,
         inference_endpoint,
+        status.as_u16(),
         active_credential.as_ref(),
         header_pairs(&headers),
     );
@@ -2263,9 +2732,10 @@ async fn handle_h2_request(
             request_started_at_ns,
             latency_ms,
             credential_wait_ms: 0,
-            rate_limit_wait_ms: 0,
+            rate_limit_wait_ms: overload.waited.as_millis() as u64,
         },
     };
+    emit_overload_absorbed(&context, &capture, &overload);
     // Account Limits Dashboard AL8: an agent's own usage call.
     record_account_usage_body(
         &context,
@@ -2428,6 +2898,7 @@ where
     record_account_limit_headers(
         &context,
         inference_endpoint,
+        upstream_response.status().as_u16(),
         active_credential.as_ref(),
         header_pairs(upstream_response.headers()),
     );
@@ -2484,8 +2955,15 @@ where
     // Agent Notification Channel M5: the note of the response the last
     // `response.create` armed, if any (`WebSocketNoter`).
     let mut ws_note: Option<WebSocketNoter> = None;
+    // Overload absorption state of the turn in flight (see the upstream arm).
+    let mut ws_hold_back =
+        crate::overload::FrameHoldBack::idle(context.overload_policy.hold_back_bytes);
+    let mut ws_retry = crate::overload::OverloadRetry::new(context.overload_policy);
+    let mut ws_turn_create: Option<WsMessage> = None;
+    let mut ws_absorbed: u32 = 0;
+    let mut ws_waited = std::time::Duration::ZERO;
 
-    loop {
+    'relay: loop {
         tokio::select! {
             downstream = downstream_ws.next() => {
                 let message = match downstream {
@@ -2520,6 +2998,16 @@ where
                 );
                 if websocket_response_create(&message) {
                     latest_request_payload = websocket_payload_bytes(&message);
+                    if inference_endpoint {
+                        ws_turn_create = Some(message.clone());
+                        ws_hold_back.start_turn();
+                        ws_retry = crate::overload::OverloadRetry::new(context.overload_policy);
+                        // A new turn: retries of an earlier turn that never
+                        // completed (handed over, or abandoned) are not
+                        // carried into this one's episode.
+                        ws_absorbed = 0;
+                        ws_waited = std::time::Duration::ZERO;
+                    }
                 }
                 if inference_endpoint {
                     emit_websocket_tool_results(
@@ -2551,90 +3039,194 @@ where
                         break;
                     }
                 };
-                write_websocket_plaintext_payload(&mut plaintext_response_body, &message)
-                    .await
-                    .context("write plaintext WebSocket response frame")?;
-                // Agent Notification Channel M5: the note's own messages go
-                // before the event its boundary precedes.
-                if let (Some(noter), Some(injector), Ok(text)) =
-                    (ws_note.as_mut(), context.notification_injector.as_ref(), message.to_text())
-                {
-                    if let Some(boundary) = noter.observe(text) {
-                        ws_note = None;
-                        for event in injector.websocket_note_at(&boundary).await.unwrap_or_default() {
-                            if let Err(err) = downstream_ws.send(WsMessage::Text(event)).await {
-                                tracing::debug!(error = %err, "downstream websocket write ended");
-                                break;
+                // Overload absorption on the Responses-over-WebSocket
+                // transport (`specs/Halt-Discovery.md` § "Provider overload
+                // absorption"): hold the turn's frames until its first output,
+                // re-send its `response.create` on an overload before that,
+                // and give a later overload a retry delay.
+                let mut ws_rewrites: u32 = 0;
+                let frames: Vec<WsMessage> = if !inference_endpoint {
+                    vec![message]
+                } else {
+                    let kind = websocket_payload_json(&message)
+                        .as_ref()
+                        .map(crate::overload::classify_responses_event_value)
+                        .unwrap_or(crate::overload::ResponsesEventKind::Other);
+                    let len = websocket_payload_bytes(&message).len();
+                    match ws_hold_back.push(message, len, kind) {
+                        crate::overload::FrameDecision::Hold => Vec::new(),
+                        crate::overload::FrameDecision::Forward(frames) => frames
+                            .into_iter()
+                            .map(|frame| {
+                                match websocket_overload_with_retry_after(
+                                    &frame,
+                                    ws_retry.handoff_retry_after_secs(),
+                                ) {
+                                    Some(rewritten) => {
+                                        ws_rewrites += 1;
+                                        rewritten
+                                    }
+                                    None => frame,
+                                }
+                            })
+                            .collect(),
+                        crate::overload::FrameDecision::OverloadBeforeOutput(frame) => {
+                            match (ws_turn_create.clone(), ws_retry.next_wait()) {
+                                (Some(create), Some(wait)) => {
+                                    ws_hold_back.discard();
+                                    tracing::warn!(
+                                        origin_host = %origin_host,
+                                        attempt = ws_retry.attempts(),
+                                        wait_ms = wait.as_millis(),
+                                        "Provider overloaded (server_is_overloaded) on the WebSocket; re-sending response.create"
+                                    );
+                                    tokio::time::sleep(wait).await;
+                                    ws_absorbed += 1;
+                                    ws_waited = ws_waited.saturating_add(wait);
+                                    if let Err(err) = upstream_ws.send(create).await {
+                                        tracing::debug!(error = %err, "upstream websocket write ended");
+                                        break 'relay;
+                                    }
+                                    Vec::new()
+                                }
+                                _ => {
+                                    tracing::warn!(
+                                        origin_host = %origin_host,
+                                        attempts = ws_retry.attempts(),
+                                        "Overload retry budget exhausted; handing the WebSocket overload to the agent with a retry delay"
+                                    );
+                                    // The overload reaches the agent: this turn's
+                                    // retries prevented no halt.
+                                    ws_absorbed = 0;
+                                    ws_waited = std::time::Duration::ZERO;
+                                    let handed = websocket_overload_with_retry_after(
+                                        &frame,
+                                        ws_retry.handoff_retry_after_secs(),
+                                    )
+                                    .unwrap_or(frame);
+                                    ws_hold_back.release(handed)
+                                }
                             }
                         }
                     }
-                }
-                track_websocket_payload(
-                    &message,
-                    &mut response_body_bytes,
-                    &mut response_summary,
-                );
-                if inference_endpoint {
-                    emit_websocket_response_events(
-                        context.event_tx.as_ref(),
-                        &context.expected_tools,
-                        &message,
-                        &origin_host,
-                        &path,
+                };
+                // An overload rewritten after output is its own episode: Codex
+                // re-sends the request, possibly on a new socket.
+                if ws_rewrites > 0 {
+                    emit_overload_absorbed_event(
+                        &context,
+                        format!("{origin_host}{path}@{}", now_unix_nanos()),
+                        ws_rewrites,
+                        std::time::Duration::ZERO,
                     );
-                    if websocket_response_completed(&message) {
-                        let completed_payload = websocket_payload_bytes(&message);
-                        let turn_request = if latest_request_payload.is_empty() {
-                            &request_summary
-                        } else {
-                            &latest_request_payload
-                        };
-                        emit_websocket_llm_api_call(
-                            context.event_tx.as_ref(),
-                            &origin_host,
-                            &ws_url,
-                            &path,
-                            request_body_bytes,
-                            response_body_bytes,
-                            turn_request,
-                            &completed_payload,
-                            Some(&context.cost_capture),
-                        );
-                        // One `response.completed` is one served turn: ledger
-                        // it as a 200 exchange of this socket.
-                        record_account_cache_exchange(
-                            &context,
-                            inference_endpoint,
-                            AccountCacheExchange {
-                                capture: &MitmCapture {
-                                    origin_host: origin_host.clone(),
-                                    upstream_url: ws_url.clone(),
-                                    method: request.method.clone(),
-                                    path: path.clone(),
-                                    status: reqwest::StatusCode::OK.as_u16(),
-                                    request_body_bytes: turn_request.len(),
-                                    response_body_bytes: completed_payload.len(),
-                                    timing: RequestTiming::default(),
-                                },
-                                active: active_credential.as_ref(),
-                                forwarded_headers: &forwarded_headers,
-                                request_body: turn_request,
-                                response_body: &completed_payload,
-                                retry_after: None,
-                            },
-                        );
+                }
+                for message in frames {
+                    write_websocket_plaintext_payload(&mut plaintext_response_body, &message)
+                        .await
+                        .context("write plaintext WebSocket response frame")?;
+                    // Agent Notification Channel M5: the note's own messages go
+                    // before the event its boundary precedes.
+                    if let (Some(noter), Some(injector), Ok(text)) =
+                        (ws_note.as_mut(), context.notification_injector.as_ref(), message.to_text())
+                    {
+                        if let Some(boundary) = noter.observe(text) {
+                            ws_note = None;
+                            for event in injector.websocket_note_at(&boundary).await.unwrap_or_default() {
+                                if let Err(err) = downstream_ws.send(WsMessage::Text(event)).await {
+                                    tracing::debug!(error = %err, "downstream websocket write ended");
+                                    break;
+                                }
+                            }
+                        }
                     }
-                }
-                let is_close = message.is_close();
-                if let Err(err) = downstream_ws.send(message).await {
-                    tracing::debug!(error = %err, "downstream websocket write ended");
-                    break;
-                }
-                if is_close {
-                    break;
+                    track_websocket_payload(
+                        &message,
+                        &mut response_body_bytes,
+                        &mut response_summary,
+                    );
+                    if inference_endpoint {
+                        emit_websocket_response_events(
+                            context.event_tx.as_ref(),
+                            &context.expected_tools,
+                            &message,
+                            &origin_host,
+                            &path,
+                        );
+                        if websocket_response_completed(&message) {
+                            if ws_absorbed > 0 {
+                                emit_overload_absorbed_event(
+                                    &context,
+                                    format!("{origin_host}{path}@{}", now_unix_nanos()),
+                                    ws_absorbed,
+                                    ws_waited,
+                                );
+                                ws_absorbed = 0;
+                                ws_waited = std::time::Duration::ZERO;
+                            }
+                            let completed_payload = websocket_payload_bytes(&message);
+                            let turn_request = if latest_request_payload.is_empty() {
+                                &request_summary
+                            } else {
+                                &latest_request_payload
+                            };
+                            emit_websocket_llm_api_call(
+                                context.event_tx.as_ref(),
+                                &origin_host,
+                                &ws_url,
+                                &path,
+                                request_body_bytes,
+                                response_body_bytes,
+                                turn_request,
+                                &completed_payload,
+                                Some(&context.cost_capture),
+                            );
+                            // One `response.completed` is one served turn: ledger
+                            // it as a 200 exchange of this socket.
+                            record_account_cache_exchange(
+                                &context,
+                                inference_endpoint,
+                                AccountCacheExchange {
+                                    capture: &MitmCapture {
+                                        origin_host: origin_host.clone(),
+                                        upstream_url: ws_url.clone(),
+                                        method: request.method.clone(),
+                                        path: path.clone(),
+                                        status: reqwest::StatusCode::OK.as_u16(),
+                                        request_body_bytes: turn_request.len(),
+                                        response_body_bytes: completed_payload.len(),
+                                        timing: RequestTiming::default(),
+                                    },
+                                    active: active_credential.as_ref(),
+                                    forwarded_headers: &forwarded_headers,
+                                    request_body: turn_request,
+                                    response_body: &completed_payload,
+                                    retry_after: None,
+                                },
+                            );
+                        }
+                    }
+                    let is_close = message.is_close();
+                    if let Err(err) = downstream_ws.send(message).await {
+                        tracing::debug!(error = %err, "downstream websocket write ended");
+                        break 'relay;
+                    }
+                    if is_close {
+                        break 'relay;
+                    }
                 }
             }
         }
+    }
+
+    // Retries of a turn the socket closed on before it completed are not
+    // published: the turn never succeeded, so no halt was prevented
+    // (`specs/Prevented-Halts-Metric.md`, "retried transparently until
+    // success").
+    if ws_absorbed > 0 {
+        tracing::debug!(
+            absorbed = ws_absorbed,
+            "WebSocket closed before the retried turn completed; no prevented halt recorded"
+        );
     }
 
     let capture = MitmCapture {
@@ -4640,13 +5232,23 @@ where
 }
 
 fn build_upstream_client(upstream_ca_cert_path: Option<&Path>) -> Result<reqwest::Client> {
-    let mut builder = reqwest::Client::builder().use_rustls_tls();
+    // Tests set the outbound guard (`ah_credentials::outbound_guard`): a host
+    // they did not route to a simulator is refused, never reached.
+    let mut builder =
+        ah_credentials::outbound_guard::guard(reqwest::Client::builder().use_rustls_tls());
     if let Some(path) = upstream_ca_cert_path {
         let pem = std::fs::read(path)
             .with_context(|| format!("read upstream CA cert {}", path.display()))?;
-        let cert = reqwest::Certificate::from_pem(&pem)
+        // The file may hold several CAs (simulated providers with CAs of
+        // their own), as the refresh and issuer clients read it.
+        let certs = reqwest::Certificate::from_pem_bundle(&pem)
             .with_context(|| format!("parse upstream CA cert {}", path.display()))?;
-        builder = builder.add_root_certificate(cert);
+        if certs.is_empty() {
+            bail!("no certificate in upstream CA cert {}", path.display());
+        }
+        for cert in certs {
+            builder = builder.add_root_certificate(cert);
+        }
     }
     builder.build().context("build upstream HTTP client")
 }
@@ -6749,6 +7351,7 @@ mod tests {
             recorded_notes: None,
             upstream_hooks: None,
             collection_mode: None,
+            overload_policy: crate::overload::OverloadPolicy::default(),
         };
 
         let (client_io, server_io) = tokio::io::duplex(1024 * 1024);
@@ -6987,6 +7590,7 @@ mod tests {
             recorded_notes: None,
             upstream_hooks: None,
             collection_mode: None,
+            overload_policy: crate::overload::OverloadPolicy::default(),
         };
 
         let (client_io, server_io) = tokio::io::duplex(1024 * 1024);
@@ -9428,6 +10032,7 @@ data: [DONE]
             recorded_notes: None,
             upstream_hooks: None,
             collection_mode: None,
+            overload_policy: crate::overload::OverloadPolicy::default(),
         }
     }
 
@@ -10187,5 +10792,42 @@ mod credential_broker_seam_tests {
         let usage = ah_llm_cost::response_usage(&body).expect("usage survives");
         assert_eq!(usage["output_tokens"], 4242);
         assert_eq!(usage["cache_read_input_tokens"], 5000);
+    }
+}
+
+#[cfg(test)]
+mod upstream_ca_tests {
+    //! No mocks: real certificates generated with `rcgen`, read from a real
+    //! file.
+
+    use super::build_upstream_client;
+
+    fn ca_pem(name: &str) -> String {
+        let mut params = rcgen::CertificateParams::new(vec![name.to_string()]).expect("params");
+        params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        let key = rcgen::KeyPair::generate().expect("key");
+        params.self_signed(&key).expect("self-signed").pem()
+    }
+
+    /// `--upstream-ca-cert` holds several simulated providers' CAs, and a
+    /// file with no certificate is a start failure, not a client that
+    /// silently trusts only the public roots.
+    #[test]
+    fn upstream_ca_file_may_hold_several_cas_and_must_hold_one() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let bundle = dir.path().join("cas.pem");
+        std::fs::write(
+            &bundle,
+            format!("{}\n{}", ca_pem("first.test"), ca_pem("second.test")),
+        )
+        .expect("bundle");
+        assert!(build_upstream_client(Some(&bundle)).is_ok());
+        let empty = dir.path().join("empty.pem");
+        std::fs::write(&empty, "not a certificate\n").expect("empty");
+        let error = build_upstream_client(Some(&empty)).expect_err("no certificate").to_string();
+        assert!(
+            error.contains("no certificate") || error.contains("parse upstream CA cert"),
+            "{error}"
+        );
     }
 }

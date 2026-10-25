@@ -19,7 +19,18 @@
 #   hard  (Tier 2b) decrypts the full roster (hard refs included) on the
 #         locked-down `cred-live` runner and runs
 #           * e2e_live_unattended_relogin_all_providers
-#         with AH_LIVE_CRED_TESTS=1.
+#             (crates/ah-cli/tests/e2e_live_hard_recovery_m15.rs)
+#         with AH_LIVE_CRED_TESTS=1. It recovers each account through the
+#         production path (`ah credentials login --provider …`, and for Claude
+#         the email-channel login plus the consent mint), so it also needs the
+#         per-account runner variables AH_CRED_LIVE_<ID>_BASE_URL and _EMAIL
+#         (plus _CLIENT_ID / _REDIRECT_URI / _SERVER_URL / _CONSENT_URL where
+#         the provider needs them) and a display for the visible browser
+#         window. A present secret with a missing variable is a HARD failure,
+#         never a skip. Gemini is operator-required and is reported, not
+#         counted as a recovery. The hermetic counterpart
+#         (e2e_hermetic_hard_recovery_*, same file) runs first as a no-secrets
+#         precondition.
 #
 # These are NOT run on every PR: they are gated behind a `run-cred-live` label
 # (per-PR opt-in), a nightly cron, and release-tag pushes (pre-release
@@ -233,6 +244,14 @@ jobs:
         with:
           submodules: recursive
 
+      # The same recovery pipeline over invented accounts and the vendor
+      # fixtures: if it fails, nothing is decrypted.
+      - name: Hermetic Tier-2b precondition (no secrets)
+        run: |
+          dev-exec just test-rust-package-focused ah-cli \
+            --test e2e_live_hard_recovery_m15 \
+            -E 'test(e2e_hermetic_hard_recovery)'
+
       # Decrypt the per-provider live secrets from the sibling `infra` repo into
       # a per-run tmpfs directory. This step is the ONLY place hard secrets touch
       # a runner; it exists only on the trusted `cred-live` runner. If the agenix
@@ -260,7 +279,8 @@ jobs:
         run: |
           # Reads AH_LIVE_CRED_TESTS + AH_CRED_LIVE_DIR and self-skips when the
           # hard secrets are absent. `--no-capture` surfaces the literal SKIP lines.
-          dev-exec just test-rust-package-focused browser-credentials-migration \
+          dev-exec just test-rust-package-focused ah-cli \
+            --test e2e_live_hard_recovery_m15 \
             -E 'test(e2e_live_unattended_relogin_all_providers)' \
             --no-capture
 

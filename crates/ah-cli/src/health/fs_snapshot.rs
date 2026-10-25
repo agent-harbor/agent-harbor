@@ -173,6 +173,7 @@ mod tests {
 
     /// Tests FS snapshot health collection for current working directory (auto-detection).
     #[test]
+    #[serial_test::parallel(env)]
     fn test_collect_fs_snapshot_health_current_dir() {
         let path = std::env::current_dir().unwrap();
         let status = collect_fs_snapshot_health(&path, None);
@@ -190,6 +191,7 @@ mod tests {
     /// Uses the real providers on the real temp directory: what is asserted is
     /// that health loses nothing the probe found, whatever the host offers.
     #[test]
+    #[serial_test::parallel(env)]
     fn auto_detection_reports_every_probed_provider() {
         let temp = tempfile::tempdir().expect("tempdir");
         let probed = ah_fs_snapshots::probe_all_providers(temp.path()).expect("probe");
@@ -231,6 +233,7 @@ mod tests {
 
     /// Tests FS snapshot health collection for system temp directory (auto-detection).
     #[test]
+    #[serial_test::parallel(env)]
     fn test_collect_fs_snapshot_health_temp_dir() {
         let temp_dir = std::env::temp_dir();
         let status = collect_fs_snapshot_health(&temp_dir, None);
@@ -241,6 +244,7 @@ mod tests {
 
     /// Tests FS snapshot health returns error status for invalid paths.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_collect_fs_snapshot_health_invalid_path() {
         let invalid_path = PathBuf::from("/nonexistent/path/that/does/not/exist");
         let status = collect_fs_snapshot_health(&invalid_path, None);
@@ -258,6 +262,7 @@ mod tests {
     /// must fail the test rather than pass vacuously.
     #[cfg(target_os = "linux")]
     #[test]
+    #[serial_test::parallel(env)]
     fn test_detect_filesystem_type() {
         let path = std::env::current_dir().unwrap();
         let fs_type =
@@ -279,6 +284,7 @@ mod tests {
     /// of the queried path — the property a textual prefix match can violate.
     #[cfg(target_os = "linux")]
     #[test]
+    #[serial_test::parallel(env)]
     fn test_detect_mount_point() {
         let path = std::env::current_dir().unwrap();
         let mount_point = detect_mount_point(&path).expect("mount point is detectable on Linux");
@@ -295,6 +301,7 @@ mod tests {
     /// Verifies that provider_data is populated when the Git provider is explicitly selected
     /// for a path inside a git repository.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_collect_fs_snapshot_health_has_provider_data() {
         let path = std::env::current_dir().unwrap();
         // Explicitly select the Git provider so we always get Git diagnostics
@@ -328,6 +335,7 @@ mod tests {
 
     /// Verifies that explicit provider selection bypasses auto-detection scoring.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_explicit_git_provider_selection() {
         let path = std::env::current_dir().unwrap();
         let status = collect_fs_snapshot_health(&path, Some(&FsSnapshotsType::Git));
@@ -342,6 +350,7 @@ mod tests {
 
     /// Verifies that Auto mode falls through to auto-detection.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_auto_mode_uses_auto_detection() {
         let path = std::env::current_dir().unwrap();
         let status_auto = collect_fs_snapshot_health(&path, Some(&FsSnapshotsType::Auto));
@@ -356,6 +365,7 @@ mod tests {
 
     /// Verifies that Disable mode returns an error status.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_disable_mode_returns_error() {
         let path = std::env::current_dir().unwrap();
         let status = collect_fs_snapshot_health(&path, Some(&FsSnapshotsType::Disable));

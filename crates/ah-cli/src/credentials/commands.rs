@@ -913,6 +913,10 @@ pub enum AgentKind {
     /// and stores one account per login it can serve; `add` is not
     /// supported (sign in with `opencode auth login`, then import).
     Opencode,
+    /// Amp: `add` stores an API key (`sgamp_…`, from `AMP_API_KEY` or typed
+    /// on a terminal); `import` reads Amp's `secrets.json` (an OAuth login
+    /// only on the remote LLM proxy host, which takes it into custody).
+    Amp,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -2658,6 +2662,12 @@ async fn add_account(
     let proxy_device = proxy_store_device_for(config, agent_software);
     refuse_encrypted_on_proxy_store(proxy_device.as_deref(), encrypted, agent_software)?;
 
+    // `add cursor` stores a user API key when `CURSOR_API_KEY` holds one.
+    let cursor_key = if matches!(agent, AgentKind::Cursor) {
+        cursor_api_key_from_env()?
+    } else {
+        None
+    };
     let acquisition = match agent {
         // OpenCode has no login flow Agent Harbor drives: its logins are made
         // with OpenCode's own `opencode auth login` and imported
@@ -2666,6 +2676,19 @@ async fn add_account(
             "`ah credentials add opencode` is not supported: sign in with `opencode auth login` \
              (or `/connect` in OpenCode), then run `ah credentials import opencode`"
         ),
+        // An Amp API key, supplied by the operator (G6): no login flow runs.
+        AgentKind::Amp => {
+            let payload = crate::credentials::amp::api_key_payload_for_add()?;
+            crate::credentials::AcquisitionService::new(config.clone())
+                .store_supplied(
+                    &account_name,
+                    agent_software,
+                    payload,
+                    encrypted,
+                    passphrase,
+                )
+                .await?
+        }
         AgentKind::Codex => {
             acquire(
                 &CodexAgent::new(),
@@ -2685,6 +2708,24 @@ async fn add_account(
                 config,
             )
             .await?
+        }
+        // A Cursor user API key from `CURSOR_API_KEY` is stored as supplied
+        // (static and shareable; the remote LLM proxy exchanges it itself,
+        // decision Q45). Without it, the Cursor login is acquired as before.
+        AgentKind::Cursor if cursor_key.is_some() => {
+            let key = cursor_key.unwrap_or_default();
+            crate::credentials::AcquisitionService::new(config.clone())
+                .store_supplied(
+                    &account_name,
+                    agent_software,
+                    serde_json::json!({
+                        ah_credentials::provider_login::CURSOR_API_KEY_ENV: key,
+                        "token_kind": "issued-token",
+                    }),
+                    encrypted,
+                    passphrase,
+                )
+                .await?
         }
         AgentKind::Cursor => {
             acquire(
@@ -2743,7 +2784,7 @@ async fn add_account(
             .await;
         }
     }
-    record_agy_google_oauth_client(config, &acquisition.account, passphrase).await;
+    record_google_oauth_client(config, &acquisition.account, passphrase).await;
 
     // `add` seals whatever the kind: running a fresh login for Agent Harbor
     // on a vault-enrolled device is the opt-in into sync, as it is for `mint`
@@ -2825,6 +2866,26 @@ async fn acquire_with_options<A: CredentialAcquirer>(
     Ok(stored)
 }
 
+/// The Cursor user API key `add cursor` stores, from `CURSOR_API_KEY`
+/// (`None` when unset or blank, so the login is acquired instead). The remote
+/// LLM proxy's placeholder is refused: the proxy host holds the real key
+/// (`specs/Remote-LLM-Proxy-Cursor.md`).
+fn cursor_api_key_from_env() -> anyhow::Result<Option<String>> {
+    use ah_credentials::cursor_login::PLACEHOLDER_API_KEY;
+    let key = std::env::var(ah_credentials::provider_login::CURSOR_API_KEY_ENV)
+        .ok()
+        .map(|key| key.trim().to_string())
+        .filter(|key| !key.is_empty());
+    if key.as_deref() == Some(PLACEHOLDER_API_KEY) {
+        anyhow::bail!(
+            "{} holds the remote LLM proxy's placeholder (`{PLACEHOLDER_API_KEY}`), not a Cursor \
+             API key: the proxy host holds the real one",
+            ah_credentials::provider_login::CURSOR_API_KEY_ENV
+        );
+    }
+    Ok(key)
+}
+
 /// Convert CLI AgentKind to AgentSoftware
 fn agent_kind_to_software(agent: &AgentKind) -> ah_credentials::AgentSoftware {
     match agent {
@@ -2836,6 +2897,7 @@ fn agent_kind_to_software(agent: &AgentKind) -> ah_credentials::AgentSoftware {
         AgentKind::Agy => ah_credentials::AgentSoftware::AntiGravity,
         AgentKind::Antigravity => ah_credentials::AgentSoftware::Antigravity,
         AgentKind::Opencode => ah_credentials::AgentSoftware::Opencode,
+        AgentKind::Amp => ah_credentials::AgentSoftware::Amp,
     }
 }
 
@@ -2967,6 +3029,12 @@ async fn import_account(
         }
         // Imported above, one account per login (`import_opencode`).
         AgentKind::Opencode => anyhow::bail!("OpenCode logins are imported per login"),
+        // Amp's login for its server; an OAuth login only on the proxy's
+        // store, which takes it into custody below (G6).
+        AgentKind::Amp => (
+            crate::credentials::amp::import_payload(proxy_device.is_some()).await?,
+            ah_credentials::AgentSoftware::Amp,
+        ),
     };
 
     // A remote-proxy placeholder login carries no credential: the proxy host
@@ -3025,7 +3093,7 @@ async fn import_account(
 
     let credential_file =
         write_account_credentials(config, &account, &credentials, passphrase, kdf).await?;
-    record_agy_google_oauth_client(config, &account, passphrase).await;
+    record_google_oauth_client(config, &account, passphrase).await;
 
     // Seal the imported credential for sync when this device has a vault,
     // unless it is executor-scoped (a rotating OAuth login). Sealing it here
@@ -3478,7 +3546,7 @@ async fn verify_account(
             ))?
         );
     } else if verified {
-        println!("{} verified successfully", account.name.as_str().green());
+        println!("{}", verify_success_line(&account, &health));
     }
 
     if health.skipped {
@@ -3982,6 +4050,26 @@ fn usage_observation_json(usage: Option<&ah_credentials::RateLimitInfo>) -> serd
     })
 }
 
+/// The line `ah credentials verify` prints for a verified account.
+///
+/// A Claude setup token (`CredentialKind::LongLivedIssuedToken`) is never
+/// sent by verify: `check_account_health` checks its structure and stated
+/// expiry only and reports `api_verified` null (AL-INVALID-FIX). The line
+/// says so, so nobody reads "verified" as "the provider accepted it": a
+/// revoked setup token passes this check, and only a turn tells.
+fn verify_success_line(account: &ah_credentials::Account, health: &AccountHealthResult) -> String {
+    let setup_token = account.agent == AgentSoftware::Claude
+        && account.credential_kind == Some(ah_credentials::CredentialKind::LongLivedIssuedToken);
+    if setup_token && health.api_verified.is_none() {
+        format!(
+            "{} checked: not probed (setup token); its structure and stated expiry are valid",
+            account.name.as_str().green()
+        )
+    } else {
+        format!("{} verified successfully", account.name.as_str().green())
+    }
+}
+
 fn verify_output_json(
     account: &ah_credentials::Account,
     health: &AccountHealthResult,
@@ -4046,6 +4134,7 @@ mod tests {
     /// configured Agent Harbor home, never the default one (AL19 review: a
     /// test run used to open, and migrate, the developer's own database).
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn verify_usage_uses_the_configured_home_database() -> Result<()> {
         let temp_dir = tempfile::TempDir::new().expect("temp credentials dir");
         let config = test_credentials_config(&temp_dir);
@@ -4116,6 +4205,7 @@ mod tests {
     /// retired copy's holder (`specs/Remote-LLM-Proxy-Held-Logins.md` § Failure
     /// behaviour of held logins).
     #[test]
+    #[serial_test::parallel(env)]
     fn list_labels_show_held_and_retired_accounts() {
         let mut account = Account::new("work".into(), AgentSoftware::Codex);
         assert_eq!(list_status_label(&account, true), "active");
@@ -4139,6 +4229,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn remove_by_alias_deletes_exact_same_name_agent_account() -> Result<()> {
         let log_path = ah_credentials::test_utils::setup_test_logging(
             "credentials_remove_exact_same_name_agent",
@@ -4207,7 +4298,103 @@ mod tests {
         Ok(())
     }
 
+    /// AL-INVALID-FIX: `ah credentials verify <setup-token account>` on an
+    /// account a previous verify had marked `invalid` / `error` (the
+    /// operator's report, invented names). The setup token is checked without
+    /// a request (it can make no metadata call and an inference call would
+    /// spend quota), so verify succeeds, the registry records `success` and
+    /// status `active`, and `ah credentials list` no longer shows `[error]`.
     #[tokio::test]
+    async fn verify_of_a_setup_token_succeeds_without_a_request_and_clears_error() -> Result<()> {
+        let temp_dir = tempfile::TempDir::new().expect("temp credentials dir");
+        let config = test_credentials_config(&temp_dir);
+        let mut account = Account::new("invented-setup".to_string(), AgentSoftware::Claude);
+        account.credential_kind = Some(ah_credentials::CredentialKind::LongLivedIssuedToken);
+        account.status = AccountStatus::Error;
+        account
+            .telemetry
+            .record_failure(ah_credentials::VerifyResult::Invalid, Some("stale".into()));
+        let expires_at = (Utc::now() + chrono::Duration::days(352)).to_rfc3339();
+        store_account(
+            &config,
+            account,
+            serde_json::json!({
+                "CLAUDE_CODE_OAUTH_TOKEN": "sk-ant-oat01-INVENTED-CLI-VERIFY-0001",
+                "token_kind": "setup-token",
+                "expires_at": expires_at,
+            }),
+        )
+        .await?;
+        // Backoff from the stale failure would otherwise not matter: verify
+        // forces.
+        verify_account(
+            &config,
+            "invented-setup",
+            None,
+            ReauthMethod::Native,
+            "default",
+            0,
+            false,
+        )
+        .await
+        .expect("verify of a setup token succeeds");
+
+        let registry = AccountRegistry::new(config.clone());
+        registry.load().await?;
+        let stored = registry
+            .find_account_by_name_and_agent("invented-setup", &AgentSoftware::Claude)
+            .await
+            .expect("the account is still registered");
+        assert_eq!(stored.status, AccountStatus::Active);
+        assert_eq!(
+            stored.telemetry.last_verify_result,
+            Some(ah_credentials::VerifyResult::Success)
+        );
+        assert!(
+            stored.telemetry.expires_at.is_some(),
+            "the stated expiry is recorded"
+        );
+        // Review: the stale failure's backoff is gone too, so nothing keeps
+        // the account out of selection or of the next scheduled verify (the
+        // operator's remedy for an account an older build left `error`).
+        assert_eq!(stored.telemetry.next_verify_after, None);
+        assert_eq!(stored.telemetry.consecutive_failures, 0);
+        Ok(())
+    }
+
+    /// Review (AL-INVALID-FIX): verify never sends a setup token, so its
+    /// success line says "not probed (setup token)" rather than claiming the
+    /// provider verified it; a provider-verified account keeps the old line.
+    #[test]
+    fn verify_success_line_says_a_setup_token_was_not_probed() {
+        let mut account = Account::new("invented-setup".to_string(), AgentSoftware::Claude);
+        account.credential_kind = Some(ah_credentials::CredentialKind::LongLivedIssuedToken);
+        let mut health = AccountHealthResult {
+            name: account.name.clone(),
+            agent: account.agent,
+            credential_readable: true,
+            credential_valid: true,
+            api_verified: None,
+            new_status: AccountStatus::Active,
+            telemetry: account.telemetry.clone(),
+            error: None,
+            skipped: false,
+            skip_reason: None,
+            limit_windows: Vec::new(),
+        };
+        let line = verify_success_line(&account, &health);
+        assert!(line.contains("not probed (setup token)"), "{line}");
+        assert!(!line.contains("verified successfully"), "{line}");
+
+        health.api_verified = Some(true);
+        account.credential_kind = Some(ah_credentials::CredentialKind::StaticKey);
+        let line = verify_success_line(&account, &health);
+        assert!(line.contains("verified successfully"), "{line}");
+        assert!(!line.contains("not probed"), "{line}");
+    }
+
+    #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn verify_by_alias_updates_exact_same_name_agent_account() -> Result<()> {
         let log_path = ah_credentials::test_utils::setup_test_logging(
             "credentials_verify_exact_same_name_agent",
@@ -4300,6 +4487,25 @@ mod tests {
 
         Ok(())
     }
+
+    /// G2 (Q40): on macOS Claude Code's login lives in the Keychain, which
+    /// Agent Harbor never modifies, so custody of it is refused there, naming
+    /// why; elsewhere, and for the other agents, custody proceeds.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn claude_custody_is_refused_on_macos_only() {
+        let error = refuse_keychain_custody_on(true, AgentSoftware::Claude, "imported")
+            .expect_err("refused on macOS");
+        let message = error.to_string();
+        assert!(
+            message.contains("Keychain") && message.contains("nothing was imported"),
+            "{message}"
+        );
+        refuse_keychain_custody_on(false, AgentSoftware::Claude, "imported")
+            .expect("Linux takes custody");
+        refuse_keychain_custody_on(true, AgentSoftware::Codex, "added")
+            .expect("Codex keeps its login in a file on macOS too");
+    }
 }
 
 #[cfg(test)]
@@ -4323,6 +4529,7 @@ mod unlock_method_show_tests {
     /// operator-private — which is the exact claim the
     /// `local_native_operator_private` consent copy rests on.
     #[test]
+    #[serial_test::parallel(env)]
     fn unlock_method_show_reports_operator_privacy_defects() {
         let config = UnlockConfig {
             entries: vec![
@@ -4399,31 +4606,35 @@ fn proxy_store_device_for(config: &CredentialsConfig, agent: AgentSoftware) -> O
     ah_credentials::proxy_store::proxy_store_device(config)
 }
 
-/// On the proxy's credential store, record the agy Google OAuth client
-/// (its secret candidates, scanned from the installed agy binary) alongside
-/// a stored agy `consumer` login, so the remote proxy can refresh the Google
-/// access token without a hard-coded secret (`specs/Remote-LLM-Proxy-Google-Logins.md`
-/// § Google OAuth logins (agy), decision Q32). A no-op unless this is a proxy
-/// store and the stored login is a servable agy Google login. Never fails the
-/// command: when no agy binary or secret is found it prints a diagnostic and
-/// leaves the login stored (the proxy then answers
-/// `remote_proxy_google_login_needs_login`, reason `oauth_client_unavailable`,
-/// until the client is recorded).
-async fn record_agy_google_oauth_client(
+/// On the proxy's credential store, record the Google OAuth client of a
+/// stored agy `consumer` login or Gemini CLI "Sign in with Google" login (its
+/// secret candidates, read from the installed agy binary or Gemini CLI
+/// package), so the remote proxy can refresh the Google access token without
+/// a hard-coded secret (`specs/Remote-LLM-Proxy-Google-Logins.md`, decisions
+/// Q32 and Q48). A no-op unless this is a proxy store and the stored login
+/// is a servable Google login. Never fails the command: when no installed
+/// agent or secret is found it prints a diagnostic and leaves the login
+/// stored (the proxy then answers `remote_proxy_google_login_needs_login`,
+/// reason `oauth_client_unavailable`, until the client is recorded).
+async fn record_google_oauth_client(
     config: &CredentialsConfig,
     account: &ah_credentials::Account,
     passphrase: Option<&str>,
 ) {
-    if account.agent != AgentSoftware::AntiGravity
-        || ah_credentials::proxy_store::proxy_store_device(config).is_none()
-    {
+    let (name, binary_var) = match account.agent {
+        AgentSoftware::AntiGravity => ("agy", "AH_AGY_BINARY"),
+        AgentSoftware::Gemini => ("gemini", "AH_GEMINI_BINARY"),
+        _ => return,
+    };
+    if ah_credentials::proxy_store::proxy_store_device(config).is_none() {
         return;
     }
     let Ok(mut payload) = read_account_credentials(config, account, passphrase).await else {
         return;
     };
-    // Only a servable (`consumer`) Google login needs the client; a `gcp`
-    // login is not served, and recording a secret on it would be misleading.
+    // Only a servable Google login needs the client; an agy `gcp` login or a
+    // Gemini API key is not one, and recording a secret on it would be
+    // misleading.
     if !matches!(
         ah_credentials::google_login::GoogleLogin::of(account.agent, &payload),
         Some(Ok(_))
@@ -4432,29 +4643,33 @@ async fn record_agy_google_oauth_client(
     }
     if account.encrypted {
         eprintln!(
-            "  Note: the remote LLM proxy cannot open an encrypted account, so this agy login \
+            "  Note: the remote LLM proxy cannot open an encrypted account, so this {name} login \
              cannot be served through it"
         );
         return;
     }
-    match ah_agents::antigravity::agy_google_oauth_client() {
+    let client = match account.agent {
+        AgentSoftware::Gemini => ah_agents::gemini::gemini_google_oauth_client(),
+        _ => ah_agents::antigravity::agy_google_oauth_client(),
+    };
+    match client {
         Some(client) => {
             client.record_into(&mut payload);
             let kdf = config.kdf_params().ok().filter(|_| account.encrypted);
             if let Err(error) =
                 write_account_credentials(config, account, &payload, passphrase, kdf).await
             {
-                eprintln!("  Note: could not record the agy OAuth client: {error}");
+                eprintln!("  Note: could not record the {name} OAuth client: {error}");
             } else {
                 eprintln!(
-                    "  Recorded the agy Google OAuth client from the installed agy binary, so \
-                     the remote LLM proxy can refresh this login."
+                    "  Recorded the {name} Google OAuth client from the installed {name}, so the \
+                     remote LLM proxy can refresh this login."
                 );
             }
         }
         None => eprintln!(
-            "  Note: could not read the agy Google OAuth client secret from an installed agy \
-             binary (set AH_AGY_BINARY, or run `ah credentials import agy` where agy is \
+            "  Note: could not read the {name} Google OAuth client secret from an installed \
+             {name} (set {binary_var}, or run `ah credentials import {name}` where {name} is \
              installed). The remote LLM proxy will report it needs a login until the client is \
              recorded."
         ),
@@ -4479,6 +4694,32 @@ fn refuse_encrypted_on_proxy_store(
     Ok(())
 }
 
+/// Refuse custody of a Claude Code claude.ai login on macOS
+/// (`specs/Remote-LLM-Proxy-Coverage.md` G2, decision Q40). Claude Code on
+/// macOS keeps its login in the login Keychain (`Claude Code-credentials`),
+/// with `.credentials.json` only as a fallback, and Agent Harbor retires a
+/// copy by moving a file aside: it never modifies the Keychain. Taking
+/// custody there would leave Claude Code's own copy live, and the first
+/// refresh by either holder would revoke the other's.
+fn refuse_keychain_custody(agent: AgentSoftware, action: &str) -> Result<()> {
+    refuse_keychain_custody_on(cfg!(target_os = "macos"), agent, action)
+}
+
+/// [`refuse_keychain_custody`] for a host that is (`macos`) or is not macOS.
+fn refuse_keychain_custody_on(macos: bool, agent: AgentSoftware, action: &str) -> Result<()> {
+    if macos && agent == AgentSoftware::Claude {
+        anyhow::bail!(
+            "a Claude Code subscription login cannot be taken into custody on macOS: Claude Code \
+             keeps it in the login Keychain (`Claude Code-credentials`), which Agent Harbor never \
+             modifies, so Claude Code's own copy would stay live and the first refresh by either \
+             holder would revoke the other's. Take custody on a Linux proxy host, where the login \
+             is `~/.claude/.credentials.json`, or serve a setup token \
+             (`ah credentials mint claude`) or an API key (nothing was {action} as a held login)"
+        );
+    }
+    Ok(())
+}
+
 /// Take custody of `payload` as `account` on the proxy's store (`add` and
 /// `import`), confirming native copies first, and report it.
 async fn finish_with_custody(
@@ -4492,6 +4733,28 @@ async fn finish_with_custody(
 ) -> Result<()> {
     use crate::credentials::custody;
     use anyhow::Context as _;
+    refuse_keychain_custody(account.agent, action)?;
+    // A held Codex or grok login also serves OpenCode sessions, which name
+    // their account by name only: an account of another agent with this
+    // name serving the same sessions would shadow it (or be shadowed), so
+    // the name is refused before anything changes (the check
+    // `import opencode` makes, from this side).
+    let registry = AccountRegistry::new(config.clone());
+    registry.load().await?;
+    if let Some(other) = ah_credentials::held::family_name_conflict(
+        &registry.all_accounts().await,
+        &account.name,
+        account.agent,
+        true,
+    ) {
+        anyhow::bail!(
+            "Account '{}' already exists for {} agent, and both would serve {} sessions, which \
+             name their account by name only; pass another NAME (nothing was {action})",
+            account.name,
+            other.agent.cli_arg(),
+            ah_credentials::AgentSoftware::Opencode.cli_arg(),
+        );
+    }
     let sha = ah_credentials::custody::refresh_token_sha256(account.agent, &payload)
         .context("a holdable login has a refresh token")?;
     let copies = custody::find_local_copies(account.agent, &sha);

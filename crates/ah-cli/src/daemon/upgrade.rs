@@ -468,7 +468,9 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(env)]
     fn readiness_signal_failure_log_does_not_expose_ready_token() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let sentinel = "AH_READY_SENTINEL_TOKEN_NEVER_LOGGED_8e7e9efb";
         let _env = EnvGuard::set(ah_server::client::READY_TOKEN_ENV, sentinel);
         let traces = SharedTraceBuffer::new();

@@ -70,6 +70,7 @@ impl DynamicRouter {
             security: Default::default(),
             scenario: Default::default(),
             backends: None,
+            overload: Default::default(),
         };
 
         let config = std::sync::Arc::new(tokio::sync::RwLock::new(temp_config));

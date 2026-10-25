@@ -916,7 +916,10 @@ async fn remote_capture_log_attributes_requests_to_capture_session() {
             format!("/p/{PROVIDER_HOST}/v1/messages/count_tokens"),
         ),
         (&auth_two, format!("/p/{PROVIDER_HOST}/v1/messages")),
-        (&auth_two, format!("/p/{PROVIDER_HOST}/v1/models")),
+        (
+            &auth_two,
+            format!("/p/{PROVIDER_HOST}/v1/messages/count_tokens"),
+        ),
     ] {
         let response = fetch(
             proxy.addr(),
@@ -1156,13 +1159,17 @@ async fn remote_injection_refuses_hosts_without_injection_rule() {
         "no refused request opened a provider connection",
     );
 
-    // Vacuity guard: the same sessions are served at their own hosts.
-    for (auth, host) in [(&claude, PROVIDER_HOST), (&codex, OPENAI_HOST)] {
+    // Vacuity guard: the same sessions are served at their own hosts, on a
+    // path each host's allowlist names (decision Q42).
+    for (auth, host, path) in [
+        (&claude, PROVIDER_HOST, "/v1/messages"),
+        (&codex, OPENAI_HOST, "/v1/chat/completions"),
+    ] {
         let response = fetch(
             proxy.addr(),
             &ca_pem,
             &post_with(
-                &format!("/p/{host}/v1/chat/completions"),
+                &format!("/p/{host}{path}"),
                 PUBLIC_NAME,
                 Some(auth),
                 agent_headers,

@@ -849,6 +849,7 @@ mod tests {
     #[test]
     #[serial_test::serial(env)]
     fn validated_starting_point_image_cannot_be_replaced_by_environment_override() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let log_path = std::env::temp_dir().join(format!(
             "ah-vm-launcher-validated-image-{}.log",
             uuid::Uuid::new_v4()
@@ -883,6 +884,7 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial(env)]
     async fn cloud_init_launcher_uses_base_image_identity_and_teardown() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let _cpus = EnvGuard::set("AH_VM_SESSION_CPUS", "4");
         let _memory = EnvGuard::set("AH_VM_SESSION_MEMORY_MB", "8192");
         let _disk = EnvGuard::set("AH_VM_SESSION_DISK_GB", "160");
@@ -1007,6 +1009,7 @@ mod tests {
     /// can reap it if the daemon dies mid-session. Arming it from the request
     /// token would leak the gosti VM.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn cloud_init_launcher_arms_watchdog_with_gosti_when_backend_is_gosti() {
         let image = "ah-linux-nixos-24.11-agent-harbor:startingpoint-test";
         // A gosti-backed launcher, modeled by a mock whose id is "gosti".
@@ -1047,6 +1050,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn cloud_init_launcher_rejects_explicit_kvm_denial() {
         let image = "ah-linux-nixos-24.11-agent-harbor:startingpoint-test";
         let mock = Arc::new(MockVmOrchestrator::new().with_image(image));
@@ -1079,6 +1083,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn cloud_init_launcher_accepts_gosti_request_token() {
         // GOSTI opt-in: when the daemon wraps a gosti orchestrator in this
         // launcher, a request whose token is `gosti` (or `qemu`/`auto`) must be
@@ -1106,6 +1111,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn cloud_init_launcher_rejects_unsupported_orchestrator_token() {
         let image = "ah-linux-nixos-24.11-agent-harbor:startingpoint-test";
         let mock = Arc::new(MockVmOrchestrator::new().with_image(image));
@@ -1133,6 +1139,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn cloud_init_runtime_env_writes_systemd_dropin_for_ci_shell() {
         let mut spec = sample_spec();
         spec.runtime_env.insert("AH_NIX_DEVSHELL".to_string(), "ci".to_string());
@@ -1195,6 +1202,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn cloud_init_runtime_env_rejects_multiline_values() {
         let mut env = BTreeMap::new();
         env.insert("AH_NIX_DEVSHELL".to_string(), "ci\nBAD=1".to_string());
@@ -1208,6 +1216,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn active_vm_map_rejects_duplicate_session_without_replacing_original() {
         let log_path = {
             let dir = PathBuf::from("target/test-logs/ah-cli-vm-session-launcher");
@@ -1291,6 +1300,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn cloud_init_launcher_preserves_diagnostics_before_delete_on_start_failure() {
         let image = "ah-linux-nixos-24.11-agent-harbor:startingpoint-test";
         let diagnostics_root = tempfile::tempdir().expect("diagnostics root");
@@ -1339,6 +1349,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn bootstrap_payload_identity_is_not_base_image() {
         let spec = sample_spec();
         let payload = build_bootstrap_payload(&spec, "ah", "test purpose");
@@ -1356,6 +1367,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn cleanup_watchdog_cancel_file_stays_under_runtime_root() {
         let root = PathBuf::from("/tmp/ah-watchdog-root");
         let path = vm_session_cleanup_watchdog_cancel_file(&root, "../../vm/id with spaces", 99);

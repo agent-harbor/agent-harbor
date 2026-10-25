@@ -320,10 +320,24 @@ fn window_header_reset(headers: &LowercaseHeaders<'_>, now_ms: u64) -> Option<Li
 /// The account-wide `rolling_5h` and `weekly` windows are
 /// [`LimitWindow::FiveHour`] and [`LimitWindow::SevenDay`]; every other
 /// window is labelled by its provider name (`7d_oi`, `requests`, …).
+///
+/// An `overage` window counts only when no plan window is exhausted: extra
+/// usage is an alternative to the plan, so with a plan window spent the
+/// account is usable again when that window resets, not when a rejected
+/// overage resets at the start of next month
+/// (`ah_account_limits::is_plan_limit`; AL-INVALID-FIX).
 fn exhausted_windows(windows: &[HeaderWindow]) -> Vec<ExhaustedWindow> {
+    let spent = |window: &&HeaderWindow| {
+        window.status == WindowStatus::Limited && window.reset_at_ms.is_some()
+    };
+    let plan_spent = windows
+        .iter()
+        .filter(spent)
+        .any(|window| window.window_kind != WindowKind::Overage);
     windows
         .iter()
         .filter(|window| window.status == WindowStatus::Limited)
+        .filter(|window| !(plan_spent && window.window_kind == WindowKind::Overage))
         .filter_map(|window| {
             let reset_at_ms = u64::try_from(window.reset_at_ms?).ok()?;
             let limit_window = match (window.window_kind, window.scope.as_str()) {
@@ -683,6 +697,17 @@ mod tests {
                 ]),
             ),
             (
+                // With no plan window spent, a rejected overage is the only
+                // reset the response names.
+                "unified overage rejected alone",
+                headers(&[
+                    ("anthropic-ratelimit-unified-5h-status", "allowed"),
+                    ("anthropic-ratelimit-unified-5h-utilization", "0.2"),
+                    ("anthropic-ratelimit-unified-overage-status", "rejected"),
+                    ("anthropic-ratelimit-unified-overage-reset", &secs(9_000)),
+                ]),
+            ),
+            (
                 "unified aggregate with a claim",
                 headers(&[
                     ("anthropic-ratelimit-unified-status", "rejected"),
@@ -806,9 +831,10 @@ mod tests {
         let mut expected = match fixture {
             "unified 5h rejected, 7d allowed" => vec![at("5h", 480)],
             "unified 5h and 7d rejected" => vec![at("5h", 480), at("7d", 600)],
-            "unified 7d_oi and overage rejected, 5h warning" => {
-                vec![at("7d_oi", 5_000), at("overage", 9_000)]
-            }
+            // The plan window decides; the later overage reset is not waited
+            // for (AL-INVALID-FIX).
+            "unified 7d_oi and overage rejected, 5h warning" => vec![at("7d_oi", 5_000)],
+            "unified overage rejected alone" => vec![at("overage", 9_000)],
             "unified aggregate with a claim" => vec![at("5h", 700)],
             "unified aggregate without a claim" => vec![at("unified", 700)],
             "codex primary exhausted" => vec![at("5h", 480)],
@@ -835,6 +861,41 @@ mod tests {
         pairs
     }
 
+    /// AL-INVALID-FIX (issue 2026-10-21, a rejected overage read as an
+    /// exhausted limit): a 429 whose 5-hour window is spent and whose extra
+    /// usage is rejected until the start of next month waits for the 5-hour
+    /// reset, not for the month; with no plan window spent, the overage
+    /// reset is the one the response names.
+    #[test]
+    fn a_rejected_overage_beside_a_spent_plan_window_is_not_waited_for() {
+        let spent_plan = headers(&[
+            ("anthropic-ratelimit-unified-5h-status", "rejected"),
+            ("anthropic-ratelimit-unified-5h-reset", &secs(480)),
+            ("anthropic-ratelimit-unified-overage-status", "rejected"),
+            (
+                "anthropic-ratelimit-unified-overage-reset",
+                &secs(20 * 86_400),
+            ),
+        ]);
+        let reset = reset_of(classify_upstream_fault(429, &spent_plan, "", NOW_MS, None));
+        assert_eq!(reset.reset_at_ms, NOW_MS + 480 * 1000);
+        assert_eq!(reset.limiting_window(), Some(&LimitWindow::FiveHour));
+
+        let overage_only = headers(&[
+            ("anthropic-ratelimit-unified-5h-status", "allowed"),
+            ("anthropic-ratelimit-unified-overage-status", "rejected"),
+            ("anthropic-ratelimit-unified-overage-reset", &secs(9_000)),
+        ]);
+        let reset = reset_of(classify_upstream_fault(
+            429,
+            &overage_only,
+            "",
+            NOW_MS,
+            None,
+        ));
+        assert_eq!(reset.reset_at_ms, NOW_MS + 9_000 * 1000);
+    }
+
     /// AL2: the fault classifier and the passive limit recorder read one
     /// header table. For every fixture, the windows `classify_upstream_fault`
     /// reports exhausted on a 429 are exactly the `parse_limit_headers`
@@ -847,10 +908,19 @@ mod tests {
         let mut fixtures_with_exhausted_windows = 0;
         for (name, fixture) in header_fixtures() {
             let parsed = parse_limit_headers(LimitProvider::Unknown, &fixture, NOW_MS as i64);
+            // An overage beside a spent plan window is not waited for, on
+            // either side (`ah_account_limits::latest_held_window` skips it on
+            // the read side; AL-INVALID-FIX).
+            let plan_spent = parsed.iter().any(|window| {
+                window.status == WindowStatus::Limited
+                    && window.reset_at_ms.is_some()
+                    && window.window_kind != WindowKind::Overage
+            });
             let recorded_limited: Vec<(String, u64)> = sorted(
                 parsed
                     .iter()
                     .filter(|window| window.status == WindowStatus::Limited)
+                    .filter(|window| !(plan_spent && window.window_kind == WindowKind::Overage))
                     .filter_map(|window| {
                         Some(ExhaustedWindow {
                             window: match (window.window_kind, window.scope.as_str()) {
@@ -878,12 +948,12 @@ mod tests {
         }
         // Vacuity guard: most fixtures do report exhausted windows, so the
         // equality is not satisfied by two empty lists.
-        assert_eq!(fixtures_with_exhausted_windows, 12);
+        assert_eq!(fixtures_with_exhausted_windows, 13);
 
         // The two named windows keep their switcher labels.
         let five_hour = reset_of(classify_upstream_fault(
             429,
-            &header_fixtures()[3].1,
+            &header_fixtures()[4].1,
             "",
             NOW_MS,
             None,

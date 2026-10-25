@@ -6,7 +6,9 @@
 //! `milestones/2026-10-21-Account-Limits-Dashboard.milestones.org`).
 //!
 //! Every provider response the proxy relays, successful or not, carries the
-//! account's limit state in its headers at no extra request cost. An
+//! account's limit state in its headers at no extra request cost. A response
+//! that refused the credential (401 or 403) is not recorded
+//! ([`response_refuses_credential`]; AL-INVALID-FIX). An
 //! [`AccountLimitRecorder`] reads them with the shared header table
 //! ([`ah_account_limits::parse_limit_headers`]), attributes the windows to the
 //! account the proxy injected for that request, and hands them to an
@@ -42,6 +44,14 @@
 //! Only the header table's and the body parsers' numbers, statuses and window
 //! names are recorded; no authorization header, cookie, identifier or body
 //! text reaches the sink.
+//!
+//! **Breakage** (milestone AL22). A recorder given a
+//! [`BreakageSubmitter`] ([`AccountLimitRecorder::with_breakage`], only on
+//! the host, never inside a sandbox) reports a usage body that drifted
+//! (`proxy_body`) and a header value the table read and rejected
+//! (`proxy_header`) as breakage events, built from the parsers' drift
+//! detail (identifiers and type names, never a value) and only while the
+//! submitter says reporting is on ([`crate::breakage_outbox`]).
 
 use std::borrow::Cow;
 use std::fmt;
@@ -50,9 +60,11 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
+use ah_account_limits::breakage::Breakage;
 use ah_account_limits::{
-    CredentialShape, LimitSource, ObservedAccount, UsageBodyError, UsageEndpoint,
+    CredentialShape, HeaderDrift, LimitSource, ObservedAccount, UsageBodyError, UsageEndpoint,
     WindowObservation, WindowValues, account_id, limit_provider_for, parse_limit_headers,
+    read_limit_headers,
 };
 use ah_domain_types::{AgentSoftware, account_label};
 use ah_local_db::{AccountLimitStore, Database, PoolConfig};
@@ -61,6 +73,7 @@ use futures::future::BoxFuture;
 use tokio_util::task::TaskTracker;
 use tracing::debug;
 
+use crate::breakage_outbox::BreakageSubmitter;
 use crate::rate_limit_wait::SessionAccountBinding;
 
 /// Where the observations of a proxy session go (spec § Rank 1, "Sink").
@@ -456,6 +469,10 @@ pub struct AccountLimitRecorder {
     sink: Arc<dyn AccountLimitSink>,
     agent: AgentSoftware,
     device_id: String,
+    /// Where drifted bodies and rejected header values are reported
+    /// (milestone AL22); `None` reports nothing, as for every recorder
+    /// inside a sandbox (sink (b)).
+    breakage: Option<Arc<dyn BreakageSubmitter>>,
     /// The writes [`Self::spawn_record`] spawned that have not finished.
     pending: TaskTracker,
 }
@@ -468,7 +485,54 @@ impl AccountLimitRecorder {
             sink,
             agent,
             device_id,
+            breakage: None,
             pending: TaskTracker::new(),
+        }
+    }
+
+    /// Report this recorder's breakage through `submitter` (milestone AL22,
+    /// [`crate::breakage_outbox`]): a usage body that drifted and a header
+    /// value the table read and rejected, each as a breakage event, built
+    /// only while the submitter says reporting is on. Only an unsandboxed
+    /// recorder is given one.
+    #[must_use]
+    pub fn with_breakage(mut self, submitter: Arc<dyn BreakageSubmitter>) -> Self {
+        self.breakage = Some(submitter);
+        self
+    }
+
+    /// Whether this recorder reports breakage at all.
+    pub fn reports_breakage(&self) -> bool {
+        self.breakage.is_some()
+    }
+
+    /// Hand `breakages`, observed through `source` at `now_ms`, to the
+    /// submitter: nothing when there is none or reporting is off (no event
+    /// is built then). An event that cannot be built is logged at debug
+    /// level by its surface alone.
+    fn report_breakage(
+        &self,
+        breakages: impl IntoIterator<Item = Breakage>,
+        source: LimitSource,
+        now_ms: i64,
+    ) {
+        let Some(submitter) = &self.breakage else {
+            return;
+        };
+        if !submitter.enabled() {
+            return;
+        }
+        for breakage in breakages {
+            match breakage.event(source, None) {
+                Ok(event) => {
+                    submitter.submit(&event, now_ms);
+                }
+                Err(error) => debug!(
+                    %error,
+                    surface = breakage.surface(),
+                    "account limits: no breakage event for a passive drift"
+                ),
+            }
         }
     }
 
@@ -582,7 +646,21 @@ impl AccountLimitRecorder {
         N: AsRef<str>,
         V: AsRef<str>,
     {
-        let observations = self.observations(account, shape, headers, unix_now_ms());
+        let now_ms = unix_now_ms();
+        let observed = self.observed_account(account, shape);
+        let reading = read_limit_headers(observed.limit_provider, headers, now_ms);
+        if !reading.drifts.is_empty() {
+            self.report_breakage(
+                reading.drifts.iter().map(HeaderDrift::breakage),
+                LimitSource::ProxyHeader,
+                now_ms,
+            );
+        }
+        let observations = reading
+            .windows
+            .into_iter()
+            .map(|window| window.into_observation(&observed, &self.device_id, now_ms))
+            .collect();
         self.spawn_record(observations, "the limit headers of a proxied response");
     }
 
@@ -641,15 +719,26 @@ impl AccountLimitRecorder {
             );
             return;
         };
-        match self.usage_body_observations(account, endpoint, &decoded, unix_now_ms()) {
+        let now_ms = unix_now_ms();
+        match self.usage_body_observations(account, endpoint, &decoded, now_ms) {
             Ok(observations) => {
                 self.spawn_record(observations, "the windows of an agent's usage call");
             }
-            Err(error) => debug!(
-                %error,
-                endpoint = endpoint.path(),
-                "account limits: an agent's usage call has an unknown body shape"
-            ),
+            Err(error) => {
+                debug!(
+                    %error,
+                    endpoint = endpoint.path(),
+                    "account limits: an agent's usage call has an unknown body shape"
+                );
+                self.report_breakage(
+                    [Breakage::Drift {
+                        surface: error.surface(),
+                        detail: error.detail(),
+                    }],
+                    LimitSource::ProxyBody,
+                    now_ms,
+                );
+            }
         }
     }
 
@@ -671,6 +760,18 @@ impl AccountLimitRecorder {
             }
         });
     }
+}
+
+/// Whether an upstream response of HTTP `status` refused the credential it
+/// carried (401 or 403). Its limit headers are not recorded: whatever they
+/// say, no row may suggest that the provider accepted a refused credential,
+/// because a `proxy_header` row newer than an `invalid` verdict is read as
+/// proof that the credential works
+/// (`ah_account_limits::signed_in_given_evidence`; AL-INVALID-FIX). Every
+/// other status is recorded, a 429 included: the provider authenticated the
+/// account to report its limits.
+pub fn response_refuses_credential(status: u16) -> bool {
+    status == 401 || status == 403
 }
 
 /// The read side of a proxy session's account limits store: the cached reset
@@ -830,6 +931,18 @@ mod tests {
         AccountLimitRecorder::new(Arc::new(MemorySink::default()), agent, "device-a".into())
     }
 
+    /// AL-INVALID-FIX: only an authentication refusal is left unrecorded;
+    /// a 2xx and a 429 (the provider knew the account) are recorded.
+    #[test]
+    fn only_a_refused_credential_is_left_unrecorded() {
+        for status in [401, 403] {
+            assert!(response_refuses_credential(status), "{status}");
+        }
+        for status in [200, 201, 400, 404, 429, 500, 529] {
+            assert!(!response_refuses_credential(status), "{status}");
+        }
+    }
+
     #[test]
     fn observations_name_the_qualified_account_and_its_provider() {
         let claude = recorder(AgentSoftware::Claude);
@@ -926,9 +1039,66 @@ mod tests {
                 5_000
             ),
             Err(UsageBodyError::Drift {
-                surface: UsageEndpoint::ChatgptWhamUsage.surface()
+                surface: UsageEndpoint::ChatgptWhamUsage.surface(),
+                error: ah_account_limits::variants::VariantError::UnknownVariant {
+                    matched: Vec::new()
+                },
             })
         );
+    }
+
+    /// Account Limits Dashboard AL14 review: every `proxy_body` source the
+    /// coverage table (`ah_account_limits::coverage`) lists for an agent is
+    /// one this recorder attributes. The recorder knows the session's agent
+    /// but not the stored credential's shape, so a body is recorded only
+    /// when the agent's shapeless provider is the endpoint's; the table must
+    /// not claim a body source the proxy drops (it did for OpenCode's
+    /// Copilot login and OpenRouter key).
+    #[test]
+    fn coverage_proxy_body_sources_are_bodies_this_recorder_attributes() {
+        use ah_account_limits::coverage::{CoverageSource, LimitSourceDecision, decide};
+        use ah_account_limits::{CredentialAuth as Auth, CredentialKindFact};
+
+        let mut shapes = vec![None];
+        for family in CredentialFamily::ALL {
+            for auth in Auth::ALL {
+                shapes.push(Some(CredentialShape {
+                    family: *family,
+                    auth: *auth,
+                }));
+            }
+        }
+        let kinds = std::iter::once(None).chain(CredentialKindFact::ALL.iter().copied().map(Some));
+        let kinds: Vec<_> = kinds.collect();
+        let mut listed = 0;
+        for agent in AgentSoftware::all() {
+            let attributed = recorder(*agent).observed_account("work-a", None).limit_provider;
+            for shape in &shapes {
+                for kind in &kinds {
+                    let Some(coverage) = decide(*agent, *shape, *kind) else {
+                        continue;
+                    };
+                    let LimitSourceDecision::Sources(sources) = coverage.decision else {
+                        continue;
+                    };
+                    for source in sources.iter().filter(|s| s.source == CoverageSource::ProxyBody) {
+                        listed += 1;
+                        let endpoint = UsageEndpoint::ALL
+                            .iter()
+                            .find(|endpoint| endpoint.surface() == source.surface)
+                            .expect("a proxy_body source names a matched endpoint");
+                        assert_eq!(
+                            attributed,
+                            endpoint.limit_provider(),
+                            "{agent:?} {shape:?} {kind:?}: the table lists {} but the proxy \
+                             attributes this agent's bodies to {attributed}",
+                            source.surface
+                        );
+                    }
+                }
+            }
+        }
+        assert!(listed > 0, "the table lists some proxy_body source");
     }
 
     #[test]

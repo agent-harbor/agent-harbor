@@ -717,6 +717,7 @@ mod tests {
     /// answers `503 history-unavailable` with the reason, and the store is
     /// never opened (so nothing is ever sealed under a constant key).
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_chat_history_handler_refuses_without_key() {
         let keys = Arc::new(FailingKeys::default());
         let state = state_with_keys(keys.clone()).await;
@@ -768,6 +769,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn unconfigured_servers_report_history_unavailable() {
         let state = state_with_keys(crate::state::unconfigured_chat_history_keys()).await;
         let (status, body) = get(&router(state), "/api/v1/chat-history/sessions").await;
@@ -782,6 +784,7 @@ mod tests {
     /// link can carry a token in its query string. The token is an invented
     /// fixture.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn masking_covers_the_source_url_of_items_and_transcripts() {
         const URL_TOKEN: &str = "ghp_Z9y8X7w6V5u4T3s2R1q0P9o8N7m6L5k4J3i2";
         let db = Database::open_in_memory().await.expect("in-memory DB");
@@ -842,6 +845,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_chat_history_rest_list_search_and_detail() {
         let db = Database::open_in_memory().await.expect("in-memory DB");
         let master_key = SymmetricKey::from_bytes([0x5A; 32]);

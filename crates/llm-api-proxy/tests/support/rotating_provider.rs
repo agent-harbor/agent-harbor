@@ -27,10 +27,45 @@
 //!   valid token is forwarded to the Cloud Code backend when one is set
 //!   ([`RotatingProviderSim::set_cloud_code_backend`], the
 //!   `llm-api-proxy test-server` for a real agy), else answered `{"ok":true}`.
+//!   Gemini CLI's Google login (decision Q48) is the same style with Gemini
+//!   CLI's client: the token endpoint accepts every client the test
+//!   registered ([`RotatingProviderSim::set_google_client`]).
+//! - **Gemini API** (`generativelanguage.googleapis.com`, a Gemini CLI API
+//!   key; `/v1beta/...`): a request whose `x-goog-api-key` carries a key the
+//!   test accepted ([`RotatingProviderSim::add_gemini_key`]) is served
+//!   (forwarded to the Gemini API backend when one is set,
+//!   [`RotatingProviderSim::set_gemini_api_backend`], else a one-candidate
+//!   answer); the key is recorded ([`RotatingProviderSim::gemini_api_requests`]).
 //! - **OpenCode gateway** (`opencode.ai/zen/...`): a request whose credential
 //!   header carries a static key the test accepted
 //!   ([`RotatingProviderSim::add_gateway_key`]) is served like a model
 //!   request; the header and key are recorded.
+//! - **Amp style** (`specs/Remote-LLM-Proxy-Coverage.md` G6): `GET
+//!   /api/auth/oauth-config` answers the simulated WorkOS client
+//!   ([`AMP_CLIENT_ID`]) and API URL, as `ampcode.com` does; `POST
+//!   /user_management/authenticate` takes WorkOS's form-encoded refresh
+//!   grant, as `authapi.ampcode.com` does, and answers WorkOS's shape (a
+//!   `user`, a JWT access token and a new refresh token, no `expires_in`). A
+//!   retired refresh token answers `400 {"error": "invalid_grant"}`. Every
+//!   other `/api/...` request is Amp's HTTP API: it is served for a current
+//!   Amp access token or an accepted static API key
+//!   ([`RotatingProviderSim::add_amp_key`]), with the answers the real
+//!   `amp -x` needs to start a thread ([`amp_api_answer`]).
+//! - **Claude style** (`specs/Remote-LLM-Proxy-Coverage.md` G2, decision
+//!   Q40): `POST /v1/oauth/token` takes Claude Code's JSON refresh grant
+//!   (`grant_type`, `refresh_token`, its `client_id` [`CLAUDE_CLIENT_ID`] and
+//!   a `scope`), as `platform.claude.com` does, and answers a new access and
+//!   refresh token with `expires_in` and `scope`. A retired refresh token
+//!   answers `400 {"error": "invalid_grant"}`. A request with an
+//!   `anthropic-version` or `anthropic-beta` header, an `x-api-key`, or a
+//!   `/v1/messages` or `/api/oauth/...` path is Anthropic's API: it is served
+//!   for a current Claude access token or an accepted static key
+//!   ([`RotatingProviderSim::add_claude_key`]: an API key in `x-api-key`, a
+//!   setup token as a bearer). `GET /api/oauth/profile` answers a profile of
+//!   a Max plan; `POST /v1/messages` is forwarded to the Anthropic backend
+//!   when one is set ([`RotatingProviderSim::set_anthropic_backend`], the
+//!   `llm-api-proxy test-server` for a real Claude Code), else answered with
+//!   one assistant message.
 //! - **Inference**: every other path is a model request (`/backend-api/...`
 //!   is Codex's ChatGPT backend, anything else Grok's API). It answers `200`
 //!   only for an access token the simulator issued, whose family is not
@@ -72,6 +107,18 @@ pub const CODEX_CLIENT_ID: &str = "app_EMoamEEZ73f0CkXaXp7hrann";
 pub const GROK_CLIENT_ID: &str = "b1a00492-073a-47ea-816f-4c329264a828";
 /// The ChatGPT account id of the simulated Codex logins.
 pub const CHATGPT_ACCOUNT_ID: &str = "fake-chatgpt-account-id";
+/// The WorkOS client id of the simulated Amp logins (a fake value; the
+/// simulated `oauth-config` answers it).
+pub const AMP_CLIENT_ID: &str = "client_sim_amp_test";
+/// The WorkOS API URL the simulated `oauth-config` answers by default:
+/// production's origin, which a proxy `--route` sends here.
+pub const AMP_API_URL: &str = "https://authapi.ampcode.com";
+/// Claude Code's OAuth client id, which the Claude-style endpoint requires
+/// (`ah_credentials::claude::CLAUDE_OAUTH_CLIENT_ID`).
+pub const CLAUDE_CLIENT_ID: &str = "9d1c250a-e61b-44d9-88ed-5944d1962f5e";
+/// The scopes of the simulated Claude logins.
+pub const CLAUDE_SCOPES: &str =
+    "user:profile user:inference user:sessions:claude_code user:mcp_servers user:file_upload";
 
 /// Which login shape a family or request belongs to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -80,6 +127,10 @@ pub enum Style {
     Grok,
     /// agy's Google login (non-rotating refresh tokens).
     Google,
+    /// Amp's OAuth login (WorkOS; rotating).
+    Amp,
+    /// Claude Code's claude.ai login (rotating) and Anthropic's API.
+    Claude,
 }
 
 /// The e-mail of the simulated Google account: an address at the reserved
@@ -187,6 +238,21 @@ impl IssuedLogin {
         })
     }
 
+    /// The Gemini CLI `oauth_creds.json` of this login, as `ah credentials
+    /// import gemini` stores it (under the file's name).
+    pub fn gemini_stored_login(&self) -> serde_json::Value {
+        let expires = chrono::Utc::now() + chrono::Duration::seconds(self.expires_in);
+        serde_json::json!({
+            "oauth_creds.json": {
+                "access_token": self.access_token,
+                "refresh_token": self.refresh_token,
+                "scope": "https://www.googleapis.com/auth/cloud-platform https://www.googleapis.com/auth/userinfo.email https://www.googleapis.com/auth/userinfo.profile",
+                "token_type": "Bearer",
+                "expiry_date": expires.timestamp_millis(),
+            }
+        })
+    }
+
     /// The token answer of this login, as a refresh would return it.
     pub fn token_answer(&self, style: Style) -> serde_json::Value {
         match style {
@@ -207,7 +273,58 @@ impl IssuedLogin {
                 "refresh_token": self.refresh_token,
                 "expires_in": self.expires_in,
             }),
+            // WorkOS User Management's `authenticate` answer.
+            Style::Amp => serde_json::json!({
+                "user": { "id": "user_sim_amp", "object": "user" },
+                "access_token": self.access_token,
+                "refresh_token": self.refresh_token,
+            }),
+            // `platform.claude.com`'s refresh answer.
+            Style::Claude => serde_json::json!({
+                "token_type": "Bearer",
+                "access_token": self.access_token,
+                "refresh_token": self.refresh_token,
+                "expires_in": self.expires_in,
+                "scope": CLAUDE_SCOPES,
+            }),
         }
+    }
+
+    /// Claude Code's `.credentials.json` holding this login (as `ah
+    /// credentials import claude` stores it), a Max plan.
+    pub fn claude_credentials_json(&self) -> serde_json::Value {
+        let expires = chrono::Utc::now() + chrono::Duration::seconds(self.expires_in);
+        serde_json::json!({
+            "claudeAiOauth": {
+                "accessToken": self.access_token,
+                "refreshToken": self.refresh_token,
+                "expiresAt": expires.timestamp_millis(),
+                "scopes": CLAUDE_SCOPES.split(' ').collect::<Vec<_>>(),
+                "subscriptionType": "max",
+                "rateLimitTier": "default_claude_max_20x",
+            }
+        })
+    }
+
+    /// The stored payload of an `amp` account holding this login
+    /// (`ah_credentials::amp_login`), with the simulated client.
+    pub fn amp_stored_login(&self) -> serde_json::Value {
+        serde_json::json!({
+            "auth_mode": "workos",
+            "server_url": "https://ampcode.com/",
+            "access_token": self.access_token,
+            "refresh_token": self.refresh_token,
+            "client_id": AMP_CLIENT_ID,
+            "api_url": AMP_API_URL,
+        })
+    }
+
+    /// Amp's `secrets.json` holding this login for `https://ampcode.com/`.
+    pub fn amp_secrets_json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "apiKey@https://ampcode.com/": self.access_token,
+            "oauth-refresh-token@https://ampcode.com/": self.refresh_token,
+        })
     }
 }
 
@@ -237,15 +354,35 @@ struct State {
     serial: usize,
     /// Where Google-style Cloud Code requests with a valid token go.
     cloud_code_backend: Option<String>,
-    /// The Google OAuth client (id, accepted secrets) the token endpoint
-    /// accepts; the secret is a fake test value, or the candidates a test
-    /// extracted from the agy binary under test. Any other client is
+    /// The Google OAuth clients (id -> accepted secrets) the token endpoint
+    /// accepts; the secrets are fake test values, or the candidates a test
+    /// extracted from the agent under test. Any other client is
     /// `invalid_client` (so the proxy's candidate-trying is exercised).
-    google_client: Option<(String, HashSet<String>)>,
+    google_clients: HashMap<String, HashSet<String>>,
+    /// The static keys the Gemini API (`/v1beta/...`) accepts.
+    gemini_keys: HashSet<String>,
+    /// Every Gemini API request received so far.
+    gemini_api_requests: Vec<GatewayRecord>,
+    /// Where Gemini API requests with an accepted key go.
+    gemini_api_backend: Option<String>,
     /// The static keys OpenCode's gateway (`/zen/...`) accepts.
     gateway_keys: HashSet<String>,
     /// Every gateway request received so far.
     gateway_requests: Vec<GatewayRecord>,
+    /// The static Amp API keys Amp's API accepts.
+    amp_keys: HashSet<String>,
+    /// The `apiURL` the simulated `oauth-config` answers (default
+    /// [`AMP_API_URL`]).
+    amp_api_url: Option<String>,
+    /// The `CONNECT` targets of the forward-proxy entry.
+    connect_targets: Vec<String>,
+    /// The static Anthropic keys the simulated API accepts (an API key in
+    /// `x-api-key`, a setup token as a bearer).
+    claude_keys: HashSet<String>,
+    /// Where `POST /v1/messages` with a valid credential goes.
+    anthropic_backend: Option<String>,
+    /// The `scope` of every Claude-style refresh grant received.
+    claude_grant_scopes: Vec<String>,
 }
 
 /// One request to the simulated OpenCode gateway (`opencode.ai/zen/...`).
@@ -264,16 +401,35 @@ pub struct GatewayRecord {
 /// The simulator.
 pub struct RotatingProviderSim {
     pub addr: SocketAddr,
+    /// A plain-HTTP forward-proxy entry: every `CONNECT host:port` is
+    /// answered `200` and the tunnel is served by this simulator, whatever
+    /// host it names ([`Self::https_proxy_url`]). It lets a client that
+    /// honours `HTTPS_PROXY` (reqwest's default) reach a provider's
+    /// production host name with nothing leaving the test host.
+    pub connect_addr: SocketAddr,
     pub ca_path: PathBuf,
     state: Arc<Mutex<State>>,
     task: tokio::task::JoinHandle<()>,
+    connect_task: tokio::task::JoinHandle<()>,
 }
 
 impl Drop for RotatingProviderSim {
     fn drop(&mut self) {
         self.task.abort();
+        self.connect_task.abort();
     }
 }
+
+/// The production host names the simulator's certificate also covers, so a
+/// client reaching it through [`RotatingProviderSim::connect_addr`] under
+/// the real name verifies it against the simulator's CA (never a public
+/// one: the CA is a throwaway the test trusts explicitly).
+pub const PRODUCTION_HOST_NAMES: [&str; 4] = [
+    "ampcode.com",
+    "authapi.ampcode.com",
+    "api.anthropic.com",
+    "platform.claude.com",
+];
 
 fn b64(value: &serde_json::Value) -> String {
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(value.to_string().as_bytes())
@@ -294,6 +450,20 @@ impl State {
         entry.generation += 1;
         let generation = entry.generation;
         let (access_token, id_token, refresh_token) = match entry.style {
+            Style::Amp => {
+                let header = b64(&serde_json::json!({ "alg": "none" }));
+                (
+                    format!(
+                        "{header}.{}.sim-signature",
+                        b64(&serde_json::json!({
+                            "exp": exp,
+                            "jti": format!("amp-at-{family}-{generation}-{serial}"),
+                        }))
+                    ),
+                    String::new(),
+                    format!("amp-rt-{family}-{generation}-{serial}"),
+                )
+            }
             Style::Codex => {
                 let header = b64(&serde_json::json!({ "alg": "none" }));
                 let access = format!(
@@ -319,6 +489,12 @@ impl State {
                 format!("grok-at-{family}-{generation}-{serial}"),
                 String::new(),
                 format!("grok-rt-{family}-{generation}-{serial}"),
+            ),
+            // Opaque tokens in Anthropic's shapes (fake test values).
+            Style::Claude => (
+                format!("sk-ant-oat01-sim-{family}-{generation}-{serial}"),
+                String::new(),
+                format!("sk-ant-ort01-sim-{family}-{generation}-{serial}"),
             ),
             // The refresh token is issued once and never rotates.
             Style::Google => (
@@ -381,7 +557,9 @@ impl State {
                     }}),
                     "reuse",
                 ),
-                Style::Grok | Style::Google => (400, invalid_grant(), "reuse"),
+                Style::Grok | Style::Google | Style::Amp | Style::Claude => {
+                    (400, invalid_grant(), "reuse")
+                }
             };
         }
         entry.retired.insert(presented.to_string());
@@ -399,8 +577,12 @@ impl RotatingProviderSim {
     /// `lifetime`.
     pub async fn start(dir: &Path, lifetime: Duration) -> Self {
         let ca = generate_ca("agent-harbor-test-rotating-provider-ca").expect("provider CA");
-        let leaf = issue_server_certificate(&ca.cert_pem, &ca.key_pem, &["localhost".to_string()])
-            .expect("provider leaf");
+        let names: Vec<String> = std::iter::once("localhost")
+            .chain(PRODUCTION_HOST_NAMES)
+            .map(str::to_string)
+            .collect();
+        let leaf =
+            issue_server_certificate(&ca.cert_pem, &ca.key_pem, &names).expect("provider leaf");
         let ca_path = dir.join("rotating-provider-ca.pem");
         std::fs::write(&ca_path, ca.cert_pem.as_bytes()).expect("write provider CA");
         let tls = ServerConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
@@ -423,9 +605,10 @@ impl RotatingProviderSim {
             ..State::default()
         }));
         let shared = state.clone();
+        let tls_acceptor = acceptor.clone();
         let task = tokio::spawn(async move {
             while let Ok((stream, _)) = listener.accept().await {
-                let acceptor = acceptor.clone();
+                let acceptor = tls_acceptor.clone();
                 let state = shared.clone();
                 tokio::spawn(async move {
                     if let Ok(mut stream) = acceptor.accept(stream).await {
@@ -434,12 +617,58 @@ impl RotatingProviderSim {
                 });
             }
         });
+        let connect_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind connect");
+        let connect_addr = connect_listener.local_addr().expect("connect addr");
+        let shared = state.clone();
+        let connect_task = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = connect_listener.accept().await {
+                let acceptor = acceptor.clone();
+                let state = shared.clone();
+                tokio::spawn(async move {
+                    let Some((head, _)) = read_request(&mut stream).await else {
+                        return;
+                    };
+                    let line = head.lines().next().unwrap_or("").to_string();
+                    let mut words = line.split_whitespace();
+                    if words.next() != Some("CONNECT") {
+                        let _ =
+                            stream.write_all(b"HTTP/1.1 405 X\r\ncontent-length: 0\r\n\r\n").await;
+                        return;
+                    }
+                    let target = words.next().unwrap_or("").to_string();
+                    State::lock(&state).connect_targets.push(target);
+                    if stream
+                        .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                    if let Ok(mut stream) = acceptor.accept(stream).await {
+                        Self::serve_one(&mut stream, &state).await;
+                    }
+                });
+            }
+        });
         Self {
             addr,
+            connect_addr,
             ca_path,
             state,
             task,
+            connect_task,
         }
+    }
+
+    /// `HTTPS_PROXY` for a client that must reach a production host name
+    /// here ([`Self::connect_addr`]).
+    pub fn https_proxy_url(&self) -> String {
+        format!("http://{}", self.connect_addr)
+    }
+
+    /// The `host:port` targets of every `CONNECT` received so far.
+    pub fn connect_targets(&self) -> Vec<String> {
+        State::lock(&self.state).connect_targets.clone()
     }
 
     /// The `--route` arguments sending the Codex and Grok hosts (inference
@@ -483,8 +712,83 @@ impl RotatingProviderSim {
     /// values or candidates extracted from the agy binary; no secret is
     /// hard-coded in the tests.
     pub fn set_google_client(&self, client_id: &str, secrets: &[String]) {
-        State::lock(&self.state).google_client =
-            Some((client_id.to_string(), secrets.iter().cloned().collect()));
+        State::lock(&self.state)
+            .google_clients
+            .insert(client_id.to_string(), secrets.iter().cloned().collect());
+    }
+
+    /// The `--route` argument sending the Gemini API here.
+    pub fn gemini_route_args(&self) -> Vec<String> {
+        vec![format!(
+            "generativelanguage.googleapis.com=https://localhost:{}",
+            self.addr.port()
+        )]
+    }
+
+    /// Accept `key` on the Gemini API (`x-goog-api-key`).
+    pub fn add_gemini_key(&self, key: &str) {
+        State::lock(&self.state).gemini_keys.insert(key.to_string());
+    }
+
+    /// Forward Gemini API requests with an accepted key to `base_url` (an
+    /// `http://` origin; the real Gemini CLI test's `llm-api-proxy
+    /// test-server`).
+    pub fn set_gemini_api_backend(&self, base_url: &str) {
+        State::lock(&self.state).gemini_api_backend = Some(base_url.trim_end_matches('/').into());
+    }
+
+    /// Every Gemini API request received so far.
+    pub fn gemini_api_requests(&self) -> Vec<GatewayRecord> {
+        State::lock(&self.state).gemini_api_requests.clone()
+    }
+
+    /// The Gemini API: a request whose `x-goog-api-key` carries an accepted
+    /// key is served (a one-candidate `generateContent` answer, or a small
+    /// JSON object), anything else is `400` as Google answers a bad key.
+    fn gemini_api(
+        state: &Arc<Mutex<State>>,
+        request: &ObservedRequest,
+        path: &str,
+    ) -> (u16, &'static str, String) {
+        let method = request.request_line().split_whitespace().next().unwrap_or("").to_string();
+        let key = request.header_values("x-goog-api-key").into_iter().next();
+        let mut state = State::lock(state);
+        let status = if key.as_ref().is_some_and(|key| state.gemini_keys.contains(key)) {
+            200
+        } else {
+            400
+        };
+        state.gemini_api_requests.push(GatewayRecord {
+            method,
+            path: path.to_string(),
+            header: key.as_ref().map(|_| "x-goog-api-key".to_string()),
+            key: key.unwrap_or_default(),
+            status,
+        });
+        if status != 200 {
+            return (
+                400,
+                "application/json",
+                serde_json::json!({ "error": {
+                    "code": 400,
+                    "message": "API key not valid. Please pass a valid API key.",
+                    "status": "INVALID_ARGUMENT",
+                }})
+                .to_string(),
+            );
+        }
+        (
+            200,
+            "application/json",
+            serde_json::json!({
+                "candidates": [{
+                    "content": { "role": "model", "parts": [{ "text": SIM_ANSWER_TEXT }] },
+                    "finishReason": "STOP",
+                    "index": 0,
+                }],
+            })
+            .to_string(),
+        )
     }
 
     /// A new login family of `style` (what `codex login` / `grok login` on
@@ -561,6 +865,52 @@ impl RotatingProviderSim {
     /// Send the answers withheld by [`Inject::HoldAnswer`].
     pub fn release_answers(&self) {
         State::lock(&self.state).answers_released = true;
+    }
+
+    /// The `--route` arguments sending Amp's API and WorkOS token host here.
+    pub fn amp_route_args(&self) -> Vec<String> {
+        ["ampcode.com", "authapi.ampcode.com"]
+            .iter()
+            .map(|host| format!("{host}=https://localhost:{}", self.addr.port()))
+            .collect()
+    }
+
+    /// Accept `key` on Amp's API: a static API key (`sgamp_…`).
+    pub fn add_amp_key(&self, key: &str) {
+        State::lock(&self.state).amp_keys.insert(key.to_string());
+    }
+
+    /// Make the simulated `oauth-config` answer `api_url` (this simulator's
+    /// own origin, for an import that must not reach the real host).
+    pub fn set_amp_api_url(&self, api_url: &str) {
+        State::lock(&self.state).amp_api_url = Some(api_url.trim_end_matches('/').to_string());
+    }
+
+    /// The `--route` arguments sending Anthropic's API and Claude Code's
+    /// token host here.
+    pub fn claude_route_args(&self) -> Vec<String> {
+        ["api.anthropic.com", "platform.claude.com"]
+            .iter()
+            .map(|host| format!("{host}=https://localhost:{}", self.addr.port()))
+            .collect()
+    }
+
+    /// Accept `key` on Anthropic's API: an API key (in `x-api-key`) or a
+    /// setup token (as a bearer).
+    pub fn add_claude_key(&self, key: &str) {
+        State::lock(&self.state).claude_keys.insert(key.to_string());
+    }
+
+    /// Forward `POST /v1/messages` with a valid credential to `base_url`
+    /// (the `llm-api-proxy test-server`).
+    pub fn set_anthropic_backend(&self, base_url: &str) {
+        State::lock(&self.state).anthropic_backend =
+            Some(base_url.trim_end_matches('/').to_string());
+    }
+
+    /// The `scope` of every Claude-style refresh grant received so far.
+    pub fn claude_grant_scopes(&self) -> Vec<String> {
+        State::lock(&self.state).claude_grant_scopes.clone()
     }
 
     /// The `--route` arguments sending OpenCode's gateway here.
@@ -697,17 +1047,67 @@ impl RotatingProviderSim {
             }
             ("POST", "/token") => {
                 let form: HashMap<String, String> = url_form(&body);
-                let client = State::lock(state).google_client.clone();
-                let client_ok = client.is_some_and(|(id, secrets)| {
-                    form.get("client_id").map(String::as_str) == Some(id.as_str())
-                        && form.get("client_secret").is_some_and(|secret| secrets.contains(secret))
-                });
+                let client_ok = {
+                    let state = State::lock(state);
+                    form.get("client_id").and_then(|id| state.google_clients.get(id)).is_some_and(
+                        |secrets| {
+                            form.get("client_secret").is_some_and(|secret| secrets.contains(secret))
+                        },
+                    )
+                };
                 if form.get("grant_type").map(String::as_str) != Some("refresh_token") || !client_ok
                 {
                     (401, serde_json::json!({ "error": "invalid_client" }))
                 } else {
                     let presented = form.get("refresh_token").cloned().unwrap_or_default();
                     match Self::grant(state, Style::Google, &presented).await {
+                        Some(answer) => answer,
+                        None => return,
+                    }
+                }
+            }
+            ("GET", "/api/auth/oauth-config") => {
+                let api_url = State::lock(state)
+                    .amp_api_url
+                    .clone()
+                    .unwrap_or_else(|| AMP_API_URL.to_string());
+                (
+                    200,
+                    serde_json::json!({
+                        "clientID": AMP_CLIENT_ID,
+                        "apiURL": api_url,
+                        "defaultLoginMethod": "oauth",
+                    }),
+                )
+            }
+            ("POST", "/user_management/authenticate") => {
+                let form: HashMap<String, String> = url_form(&body);
+                if form.get("client_id").map(String::as_str) != Some(AMP_CLIENT_ID)
+                    || form.get("grant_type").map(String::as_str) != Some("refresh_token")
+                {
+                    (400, serde_json::json!({ "error": "invalid_request" }))
+                } else {
+                    let presented = form.get("refresh_token").cloned().unwrap_or_default();
+                    match Self::grant(state, Style::Amp, &presented).await {
+                        Some(answer) => answer,
+                        None => return,
+                    }
+                }
+            }
+            ("POST", "/v1/oauth/token") => {
+                let grant: serde_json::Value =
+                    serde_json::from_slice(&body).unwrap_or(serde_json::Value::Null);
+                if grant["client_id"] != CLAUDE_CLIENT_ID
+                    || grant["grant_type"] != "refresh_token"
+                    || !grant["scope"].is_string()
+                {
+                    (400, serde_json::json!({ "error": "invalid_request" }))
+                } else {
+                    State::lock(state)
+                        .claude_grant_scopes
+                        .push(grant["scope"].as_str().unwrap_or_default().to_string());
+                    let presented = grant["refresh_token"].as_str().unwrap_or("").to_string();
+                    match Self::grant(state, Style::Claude, &presented).await {
                         Some(answer) => answer,
                         None => return,
                     }
@@ -729,10 +1129,16 @@ impl RotatingProviderSim {
             }
             _ => {
                 let (status, content_type, body) = Self::inference(state, &observed, &path);
-                let backend = State::lock(state).cloud_code_backend.clone();
-                if let (200, Some(backend), true) =
-                    (status, backend, path.starts_with("/v1internal:"))
-                {
+                let backend = if path.starts_with("/v1internal:") {
+                    State::lock(state).cloud_code_backend.clone()
+                } else if path.starts_with("/v1beta/") {
+                    State::lock(state).gemini_api_backend.clone()
+                } else if method == "POST" && path.starts_with("/v1/messages") {
+                    State::lock(state).anthropic_backend.clone()
+                } else {
+                    None
+                };
+                if let (200, Some(backend)) = (status, backend) {
                     let (status, content_type, forwarded) =
                         forward_to_backend(&backend, &method, &target, &observed).await;
                     let mut response = format!(
@@ -850,7 +1256,20 @@ impl RotatingProviderSim {
         if path.starts_with("/zen/") {
             return Self::gateway(state, request, path);
         }
-        let style = if path.starts_with("/backend-api/") {
+        if path.starts_with("/v1beta/") {
+            return Self::gemini_api(state, request, path);
+        }
+        let anthropic = path.starts_with("/v1/messages")
+            || path.starts_with("/api/oauth/")
+            || path.starts_with("/api/claude")
+            || ["anthropic-version", "anthropic-beta", "x-api-key"]
+                .iter()
+                .any(|name| !request.header_values(name).is_empty());
+        let style = if anthropic {
+            Style::Claude
+        } else if path.starts_with("/api/") {
+            Style::Amp
+        } else if path.starts_with("/backend-api/") {
             Style::Codex
         } else if path.starts_with("/v1internal:") || path.starts_with("/oauth2/") {
             Style::Google
@@ -859,6 +1278,7 @@ impl RotatingProviderSim {
         };
         let method = request.request_line().split_whitespace().next().unwrap_or("").to_string();
         let authorization = request.header_values("authorization").join(",");
+        let api_key = request.header_values("x-api-key").into_iter().next().unwrap_or_default();
         let token = authorization.strip_prefix("Bearer ").unwrap_or("").to_string();
         let upgrade = request
             .header_values("upgrade")
@@ -867,7 +1287,10 @@ impl RotatingProviderSim {
         let mut state = State::lock(state);
         let now = chrono::Utc::now().timestamp();
         let mut generation = None;
-        let mut valid = false;
+        // An Amp API key is static: valid while the test accepts it.
+        let mut valid = (style == Style::Amp && state.amp_keys.contains(&token))
+            || (style == Style::Claude
+                && (state.claude_keys.contains(&token) || state.claude_keys.contains(&api_key)));
         for family in state.families.iter().filter(|family| family.style == style) {
             if let Some((issued_generation, exp)) = family.access.get(&token) {
                 generation = Some((*issued_generation, family.generation));
@@ -881,7 +1304,9 @@ impl RotatingProviderSim {
             && !upgrade
             && (path.ends_with("/responses")
                 || path.ends_with("/chat/completions")
-                || path.starts_with("/v1internal:"));
+                || path.starts_with("/v1internal:")
+                || (style == Style::Amp && path.starts_with("/api/"))
+                || (style == Style::Claude && path.starts_with("/v1/messages")));
         let forced = model_request
             .then(|| {
                 state.force_401.get_mut(&style).filter(|count| **count > 0).map(|count| {
@@ -906,9 +1331,61 @@ impl RotatingProviderSim {
             path: path.to_string(),
         });
         match status {
+            200 if style == Style::Amp => {
+                state.serial += 1;
+                let query = request.target().split_once('?').map(|(_, query)| query.to_string());
+                (
+                    200,
+                    "application/json",
+                    amp_api_answer(&method, path, query.as_deref(), state.serial).to_string(),
+                )
+            }
             200 if method == "POST" && path.ends_with("/responses") => {
                 state.serial += 1;
                 (200, "text/event-stream", responses_sse(state.serial))
+            }
+            // Claude Code's profile lookup, as Anthropic answers it for a
+            // Max plan (non-personal fake values).
+            200 if style == Style::Claude && method == "GET" && path == "/api/oauth/profile" => (
+                200,
+                "application/json",
+                serde_json::json!({
+                    "account": {
+                        "uuid": "00000000-0000-4000-8000-00000000c1a0",
+                        "email": concat!("claude-test-user", "@", "example.com"),
+                        "display_name": "Simulated",
+                        "has_claude_max": true,
+                        "has_claude_pro": false,
+                    },
+                    "organization": {
+                        "uuid": "00000000-0000-4000-8000-00000000c1a1",
+                        "organization_type": "claude_max",
+                        "rate_limit_tier": "default_claude_max_20x",
+                        "billing_type": "stripe_subscription",
+                    },
+                })
+                .to_string(),
+            ),
+            200 if style == Style::Claude
+                && method == "POST"
+                && path.starts_with("/v1/messages") =>
+            {
+                state.serial += 1;
+                (
+                    200,
+                    "application/json",
+                    serde_json::json!({
+                        "id": format!("msg_sim_{}", state.serial),
+                        "type": "message",
+                        "role": "assistant",
+                        "model": "claude-sim",
+                        "content": [{ "type": "text", "text": SIM_ANSWER_TEXT }],
+                        "stop_reason": "end_turn",
+                        "stop_sequence": null,
+                        "usage": { "input_tokens": 1, "output_tokens": 1 },
+                    })
+                    .to_string(),
+                )
             }
             // Codex's workspace routing discovery: the accounts of the access
             // token's user, as ChatGPT's backend lists them.
@@ -965,6 +1442,55 @@ impl RotatingProviderSim {
                 serde_json::json!({ "error": { "code": "token_expired" } }).to_string(),
             ),
         }
+    }
+}
+
+/// The `rivetEndpoint` the simulated Amp API answers: a reserved (RFC 2606)
+/// host. Amp 0.0.1792022479 reads the field but, observed against a local
+/// fake server, dials the thread gateway on its own server's origin
+/// instead (`{AMP_URL}/actors/gateway/threadActor/websocket/?rvt-namespace=default&rvt-method=get&rvt-key=<threadId>&rvt-skip-ready-wait=true`,
+/// the answer's `wsToken` in the `rivet_conn_params.` subprotocol), so this
+/// host is never contacted (`specs/3rd-Party-Agents/Amp.md` § Credentials).
+pub const AMP_SIM_GATEWAY: &str = "https://rivet-gateway.example.test";
+
+/// The answer of Amp's HTTP API to an authenticated request: for the calls
+/// `amp -x` makes before its thread's gateway WebSocket, the shape the CLI
+/// reads (`specs/3rd-Party-Agents/Amp-Recording-Notes.md`); anything else a
+/// small JSON object. The thread actor's gateway is never answered: the
+/// test only needs Amp's credential-bearing HTTP requests.
+pub fn amp_api_answer(
+    method: &str,
+    path: &str,
+    query: Option<&str>,
+    serial: usize,
+) -> serde_json::Value {
+    let call = query.unwrap_or("").split('&').next().unwrap_or("");
+    match (method, path, call) {
+        (_, "/api/internal", "getUserInfo") => serde_json::json!({
+            "ok": true,
+            "result": {
+                "id": "user_sim_amp",
+                "email": concat!("amp-test-user", "@", "example.com"),
+                "username": "amp-test-user",
+                "features": [],
+            },
+        }),
+        (_, "/api/internal", _) => serde_json::json!({ "ok": true, "result": [] }),
+        ("POST", "/api/thread-actors", _) => serde_json::json!({
+            "threadId": format!("T-sim-{serial}"),
+            "wsToken": format!("sim-ws-token-{serial}"),
+            "ownerUserId": "user_sim_amp",
+            "threadVersion": 1,
+            "rivetEndpoint": AMP_SIM_GATEWAY,
+            "poolName": "sim-pool",
+        }),
+        (_, "/api/user-actor-credentials", _) => serde_json::json!({
+            "userId": "user_sim_amp",
+            "wsToken": format!("sim-ws-token-{serial}"),
+            "poolName": "sim-pool",
+            "rivetEndpoint": AMP_SIM_GATEWAY,
+        }),
+        _ => serde_json::json!({ "ok": true, "source": "rotating-provider" }),
     }
 }
 
@@ -1036,7 +1562,13 @@ async fn forward_to_backend(
     let client = reqwest::Client::builder().no_proxy().build().expect("backend client");
     let method = reqwest::Method::from_bytes(method.as_bytes()).unwrap_or(reqwest::Method::POST);
     let mut builder = client.request(method, format!("{backend}{target}"));
-    for name in ["content-type", "accept", "user-agent"] {
+    for name in [
+        "content-type",
+        "accept",
+        "user-agent",
+        "anthropic-version",
+        "anthropic-beta",
+    ] {
         for value in request.header_values(name) {
             builder = builder.header(name, value);
         }

@@ -1,7 +1,7 @@
 ---
 title: Fleet Session Archive — Importing Native Sessions into the Central Server
 status: Draft
-last_updated: 2026-10-22
+last_updated: 2026-10-25
 ---
 
 # Fleet Session Archive: Importing Native Sessions into the Central Server
@@ -42,7 +42,7 @@ so the body is in the session that opened the PR.
 | Import dry-run over real stores (`ah session-file audit`)              | ✓      | FSA1, first audit of 8 Linux hosts 2026-10-21               |
 | Converter fixes found by importing real stores                         | ☐      | FSA2 (Linux) completed 2026-10-22; FSA2m, FSA2w in progress |
 | Faithful import: provenance metadata, sub-agents, original timestamps  | ✓      | FSA3                                                        |
-| Server: imported-session registration + recording upload               | ☐      | Planned (FSA4)                                              |
+| Server: imported-session registration + recording upload               | ✓      | FSA4                                                        |
 | Server: full-content session index and `GET /api/v1/search/sessions`   | ☐      | Planned (FSA5)                                              |
 | Bulk and incremental import from a host (`ah session import --upload`) | ☐      | Planned (FSA6)                                              |
 | Resume an archived session on any executor (`resume-ahr`)              | ☐      | Planned (FSA7)                                              |
@@ -130,11 +130,13 @@ for each session file:
                                 ◄───────────  {session_id, action,
                                                acknowledged_seq,
                                                converter_version,
-                                               native_len, native_sha256}
+                                               native_len, native_sha256,
+                                               recording_generation}
   POST …/{id}/recording/append  ───────────►  standard append (frames past
-       (frames past the ack)                  the high-water mark)
+       (frames past the ack,                  the high-water mark), refused
+        X-AH-Recording-Generation)            for another generation
   POST …/{id}/recording/finalize ──────────►  standard finalize → index the
-                                              full recording
+       (X-AH-Recording-Generation)            full recording
 ```
 
 - **Registration** (`POST /api/v1/sessions/import`) creates a session row
@@ -142,18 +144,45 @@ for each session file:
   records the provenance fields and `VcsInfo` (repo, branch) where the
   native file has them.
   - The `sessions` table has no kind column. The kind `imported` is the
-    presence of the session's row in a new `imported_sessions` table, which
-    holds the provenance (origin node, agent, agent version, native session
-    id, native path, `converter_version`, and `native_len` and
-    `native_sha256`, the length and hash of the native bytes the recording
-    was converted from) and the unique key below. `VcsInfo`,
-    `parent_session_ids` and `continues_from` use the columns `sessions`
-    already has. A side table leaves the `sessions` column lists, which every
-    session query reads in both database dialects, unchanged.
-  - Creating a session today goes through `SessionStore::create_session`,
-    which takes a task request and queues the agent for placement.
-    Registration needs a store method of its own that writes the row with a
-    terminal status and no placement (FSA4).
+    presence of the session's row in the `imported_sessions` table, which
+    holds the provenance (origin node, agent, agent version, model, native
+    session id, native path, the importing host's name, `converter_version`,
+    and `native_len` and `native_sha256`, the length and hash of the native
+    bytes the recording was converted from), the native links (below), the
+    owner and the unique key below. `parent_session_ids` and
+    `continues_from` use the columns `sessions` already has. `VcsInfo` is
+    not a `sessions` column: an API session reads it from the session's
+    `task_launch_params` row (`repo_url`, `branch`, `commit`), so the
+    registration writes one, with an empty prompt (an imported session had
+    no Agent Harbor task). A side table leaves the `sessions` column lists,
+    which every session query reads in both database dialects, unchanged.
+  - Creating a session through `SessionStore::create_session` takes a task
+    request and queues the agent for placement. Registration writes the
+    `sessions` row (status `completed`, the cwd as its workspace path, the
+    first and last native record times as its start and end, and the agent
+    as its `agent_config` when the server knows the agent's name), the
+    `task_launch_params` row and the `imported_sessions` row in one signed
+    tenant transaction, with no placement: no executor claims a terminal
+    session (`ah_local_db::ImportedSessions`).
+  - The session's owner is `imported_sessions.owner_user_id` (Authentication
+    below; `NULL` is the deployment owner of a single-user server): `sessions`
+    has no owner column, and `tasks.created_by_user_id` belongs to a task an
+    imported session does not have.
+  - **Request and response.** The request is JSON
+    (`ah_rest_api_contract::SessionImportRequest`): `agent`,
+    `native_session_id`, `converter_version`, `native_len`, `native_sha256`
+    (required); `native_prefix`, `prefix_stable` (default `true`), and the
+    optional provenance `device_id` (Authentication below), `origin_host`,
+    `native_path`, `agent_version`, `model`, `cwd`, `vcs`, `started_at`,
+    `ended_at`, `parent_native_session_id` with `parent_relation`, and
+    `continued_in_native_session_id`. The response
+    (`SessionImportResponse`) is `session_id`, `action`,
+    `acknowledged_seq`, the stored `converter_version`, `native_len` and
+    `native_sha256`, `origin_node`, and `recording_generation`, which the
+    upload names (Upload format below). A malformed request (an agent name
+    that is not 1–64 ASCII letters, digits, `-`, `_` or `.`, an empty id, a
+    hash that is not 64 lowercase hex digits, a parent id without its
+    relation) is `400`.
 - **The key** is `(origin_node, agent, native_session_id)`, unique within
   the tenant (`org_id`).
   - `native_session_id` is the converter's source identity (the native
@@ -170,9 +199,14 @@ for each session file:
     server truncate the recording and accept a full re-upload. The
     recordings index has no truncate operation yet; FSA4 adds one, and it
     also drops the cached writer of `AhrEventWriterRegistry` for the session.
+    A writer that another server process sharing the recordings directory
+    cached still holds the removed file open, so a cached writer is reused
+    only while `events.ahr` is the file it opened (same device and inode, or
+    volume and file index on Windows), and is reopened otherwise.
   - A lower `converter_version` than the stored one is refused with `409`
     and changes nothing, so a host running an older `ah` cannot undo a
-    re-import made by a newer one.
+    re-import made by a newer one. The body names the stored
+    `converter_version`.
   - Registering an existing key whose recording is finalized reopens the
     recording, for imported sessions only, so that a native file that grew
     can append its new events (Goal 4). The standard append route refuses
@@ -193,6 +227,20 @@ for each session file:
   registration carries it, and the server resolves it under the same
   `origin_node` and agent to the parent's session id for
   `parent_session_ids` (FSA4).
+  - The two sessions may register in either order: registering a session
+    links it to its parent when the parent is imported already, and links
+    the imported sessions that name it as their parent, so the link is made
+    by whichever registers second (`ImportedSessions::resolve_links`). A
+    session with the same parent id from another origin node or agent is not
+    linked.
+  - A session that was continued in another names its continuation
+    (Claude Code 2.1.280's `continued-in` record, `continuedInSessionId`,
+    which the conversion carries raw): the registration carries it as
+    `continued_in_native_session_id`, and the server resolves it the same
+    way, in either order, to the continuation's `continues_from`. The record
+    is appended to the old session's transcript when it is continued, so it
+    usually arrives with an `append` registration after both sessions were
+    imported; links are refreshed on `created`, `append` and `reimport`.
   - Claude Code: a sub-agent's transcript is
     `<slug>/<session-id>/subagents/agent-<id>.jsonl`. Its records carry the
     parent's `sessionId`, so the sub-agent's native session id is the file
@@ -266,6 +314,37 @@ for each session file:
     `reimport`. The prefix matches when its `len` equals the stored length
     and its `sha256` equals the stored hash.
 
+  - The registration says whether the session's conversion is
+    prefix-stable (`prefix_stable`, default `true`; FSA3's conversion result
+    has the value). A session that is not (a store session) and whose prefix
+    matches with a larger `native_len` answers `reimport`, not `append`: a
+    frame it already uploaded may differ from the one the grown session
+    converts to.
+  - `reimport` is crash-safe and taken once. The server first stores a
+    placeholder hash that no native file has (64 zeros, which a request may
+    not carry). Then, in one transaction, it compare-and-sets the
+    placeholder to the new values, truncates the recording (removes
+    `events.ahr` and drops its cached writer) and resets the index row. The
+    compare-and-set comes first: it locks the row and proves the
+    placeholder is still there, so of two registrations that both stored it
+    only the first truncates, and the other is answered `409` without
+    touching a recording the first one's client may already be uploading. A
+    crash before the commit leaves the placeholder, so the next registration
+    re-imports again. The same transaction raises the session's
+    `recording_generation` by one (`imported_sessions.recording_generation`,
+    1 at creation), so the new generation and the empty recording commit or
+    roll back together. The server takes the session's events lock (below)
+    before that transaction and releases it after the commit. `append`
+    reopens a finalized recording before it stores the grown values, for the
+    same reason as the placeholder, and raises the generation in the
+    transaction that stores them, holding the events lock across both. A
+    finalize of the earlier upload still in flight would otherwise mark the
+    reopened recording final again after the reopen; the grown values being
+    stored, no later registration would reopen it, and the new frames would
+    be refused. Each store is a
+    compare-and-set on the values read, and a registration that loses it to
+    a concurrent one is answered `409`; the client registers again.
+
   - The values are stored at registration, before the upload. An upload
     interrupted after that is resumed by the next run: the prefix matches,
     and the frames past `acknowledged_seq` are exactly the missing ones.
@@ -275,9 +354,47 @@ for each session file:
     unchanged is skipped without a request; the server's stored values are
     authoritative whenever the two disagree.
 
+- **Recording generation.** A re-import or an append supersedes an upload
+  that may still be running: a client that registered before it (or that
+  registers concurrently and loses) can still be sending frames or the
+  finalize of the old one. Each upload therefore names the generation it belongs to:
+  - Every `recording/append` and `recording/finalize` request of an
+    imported session carries the header `X-AH-Recording-Generation` (decimal
+    `u64`), the `recording_generation` of the registration response the
+    client is uploading for. One without it is `400`.
+  - When it is not the stored generation, the request is `409`, and it
+    changes neither `events.ahr` nor the index row. The body names the
+    stored generation and the one received, for example
+    `{"error": "stale recording generation", "recording_generation": 2, "received_recording_generation": 1}`.
+    The client stops that upload and registers again, then follows the
+    action of the new response.
+  - The check and the request's effect are serialized with the truncation by
+    the session's events lock, the advisory lock on `events.ahr.lock` that
+    every writer of the session's `events.ahr` takes
+    (`AhrEventWriterRegistry::lock_session`). An append holds it from the
+    generation check until its high-water mark is stored, a finalize until
+    the recording is marked final, a re-import from before its transaction
+    until after the commit, and an append registration from before its
+    reopen until its grown values and generation are committed. An append that holds the lock first
+    completes in the old recording, whose frames the truncation then
+    removes; one that waits for it reads the committed generation and is
+    refused. The lock is a file lock, so the order also holds between server
+    processes that share the recordings directory. Every holder takes it
+    before any database lock.
+  - Live sessions are not affected: their recording routes neither require
+    nor read the header and take no lock across a request.
+  - The HTTP routes above are the only upload path of an imported session.
+    The QUIC ingest helper (`quic_recording_ingest::ingest_recording_stream`,
+    the same append over a stream of frames) carries no generation, so it
+    refuses a session that is imported in its caller's tenant before it
+    reads a frame. No route or enrollment stream invokes the helper today:
+    the enrollment connection's streams carry heartbeats and control
+    messages only. The refusal keeps a later wiring from bypassing the
+    generation check.
 - **Upload format.** The import uploads the AHR as the live uploader does:
   length-prefixed record frames with the frame-count and last-sequence
-  headers. Two properties of the standard routes bind it:
+  headers, plus the recording generation above. Two properties of the
+  standard routes bind it:
   - Frame sequence numbers start at 1. The server drops every frame whose
     sequence is at or below `acknowledged_seq`, which starts at 0.
   - The recording's `AgentEvent` payloads are `SessionEvent` JSON
@@ -335,9 +452,16 @@ for each session file:
   with the file format.
 - **Authentication.**
   - On a single-user server, the API key the client is configured with for
-    that server. The session belongs to the key's user when the key maps to
-    one, and otherwise to the deployment owner, as for every other request
-    on a single-user server.
+    that server (or any credential the server accepts, as for every other
+    request there; a server with no authentication configured accepts the
+    request without one). The request carries the machine's `device_id`,
+    from which the server derives the origin node; one without it is `400`.
+    The session belongs to the key's user when the key maps to one, and
+    otherwise to the deployment owner, as for every other request on a
+    single-user server.
+  - A multi-tenant server registers imported sessions only with the
+    `session_import` token below: a user's credential is refused with `403`,
+    because a hosted user's machine imports through its enrollment.
   - On any server, including multi-tenant (hosted) servers, the executor's
     enrollment, through a recording-upload token with the `session_import`
     scope. The executor holds no REST credential: its enrollment is an SVID
@@ -364,12 +488,22 @@ for each session file:
       refuses it.
     - It accepts it in both deployment modes. On a multi-tenant server the
       tenant context is the token's organization, so an import can reach
-      only its own tenant's sessions. The `recording_upload` scope keeps
+      only its own tenant's sessions; on a single-user server it is tenant
+      zero, as for every request there. The `recording_upload` scope keeps
       today's rule: single-user servers only.
+    - The recording handlers admit the token only on a session whose
+      `imported_sessions` row, in the request's tenant, has the token's
+      executor id as `origin_node`; a live session, another executor's
+      import, or another tenant's session is `403`.
     - The imported session belongs to the token's `owner_user_id`. When the
       SVID has no owner, the session belongs to the deployment owner on a
       single-user server, and the gateway refuses the token on a
-      multi-tenant one.
+      multi-tenant one. The gateway recognises a multi-tenant server as it
+      recognises a hosted one when it resolves the SVID's tenant
+      (`authoritative_executor_tenant`): its store is PostgreSQL. The tenant
+      middleware also refuses an ownerless token on a multi-tenant server.
+      An SVID serial the store does not know (development certificates,
+      which only a single-user hub accepts) has no owner.
   - `ah session import --upload` runs as the user, not inside the
     enrollment daemon (`ah server enrollment-agent`) that holds the fleet
     connection. The recorder's uploader gets its token from the connection
@@ -766,15 +900,30 @@ names what does not exist yet and the milestone that builds it.
   - The client side: the daemon's uploader in `crates/ah-server/src/uploader.rs`
     (batching, retries, the acknowledged-sequence marker) over
     `ah-rest-client`.
-  - _Not there:_ a truncate or reopen operation on the index row (FSA4).
+  - Imported sessions (FSA4): `RecordingsIndexStore::truncate` and
+    `reopen`, and `AhrEventWriterRegistry::truncate_session`, which drops
+    the cached writer and removes `events.ahr`; the recording generation's
+    lock, `AhrEventWriterRegistry::lock_session` and `SessionEventsGuard`
+    (`ahr_events.rs`), and its checks, `append_imported` and
+    `require_current_generation` in `handlers/recording.rs`.
 - **Sessions (§3).** `SessionStore` and `DatabaseSessionStore` in
   `crates/ah-rest-server/src/models.rs`; the API object `Session`, with
   `vcs: VcsInfo` (`repo_url`, `branch`, `commit`), `parent_session_ids` and
   `continues_from`, in `crates/ah-rest-api-contract/src/types.rs`;
   `SessionRecord` in `crates/ah-local-db/src/models.rs`. The `sessions`
   table already has `parent_session_ids` (a JSON array) and `continues_from`.
-  _Not there:_ a session kind, `imported_sessions`, the registration store
-  method and `POST /api/v1/sessions/import` (FSA4).
+  Imported sessions (FSA4): `ImportedSessions` and its records in
+  `crates/ah-local-db/src/imported_sessions.rs`, over the `imported_sessions`
+  table (migrations `20261024000500_imported_sessions` and
+  `20261025000100_imported_sessions_recording_generation`, both dialects;
+  request-signed in hosted mode, `REQUEST_SIGNED_TENANT_TABLES` in
+  `crates/ah-migrate/src/lib.rs`); the route
+  `handlers::session_import::import_session` in
+  `crates/ah-rest-server/src/handlers/session_import.rs` with its action
+  rule `decide`; the wire types `SessionImportRequest`,
+  `SessionImportResponse`, `SessionImportAction`, `NativePrefix`,
+  `ImportParentRelation` and `RECORDING_GENERATION_HEADER` in
+  `crates/ah-rest-api-contract/src/recording.rs`.
 - **Migrations (§3).** SQLite in `crates/ah-local-db/migrations/`,
   PostgreSQL in `crates/ah-local-db/migrations/postgres/`, embedded by
   `crates/ah-local-db/src/migrations.rs` and applied by
@@ -797,9 +946,13 @@ names what does not exist yet and the milestone that builds it.
   `crates/ah-rest-server/src/handlers/executor_enrollment.rs`, over
   `ah_device_id::DeviceId` (`crates/ah-device-id`). The enrollment daemon's
   control socket: `ControlRequest` and `ControlResponse` in
-  `crates/ah-cli/src/enroll/control_protocol.rs`. _Not there:_ the
-  `session_import` scope and `IssueSessionImportToken` (FSA4); the
-  `import-token` control request (FSA6).
+  `crates/ah-cli/src/enroll/control_protocol.rs`. The `session_import`
+  scope (FSA4): `RecordingUploadScope`, `mint_session_import`,
+  `session_import_route`, `issue_session_import_token` and the imported
+  half of `authorize_recording_upload` in `recording_upload_auth.rs`;
+  `ControlMessage::IssueSessionImportToken` in `control_messages.rs`; the
+  gateway's `issue_session_import_token` in `access_point.rs`. _Not there:_
+  the `import-token` control request (FSA6).
 - **Conversion (§3, §6).** The import pipeline is
   `crates/ah-cli/src/session_import.rs` (FSA3): `convert_native_session`
   returns a `ConvertedSession` (frames, `ImportProvenance`, `ImportStats`,

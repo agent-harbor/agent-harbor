@@ -717,6 +717,7 @@ mod tests {
     /// This verifies the core matching functionality when an observed event
     /// corresponds to an expected event from the LLM.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_filtered_snapshot_policy_matching() {
         let policy = FilteredSnapshotPolicy::new(MatchingConfig::default());
 
@@ -757,6 +758,7 @@ mod tests {
     /// This verifies that internal agent behavior (health checks, etc.) is
     /// filtered out when there's no matching expected event.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_filtered_snapshot_policy_rejects_spurious() {
         let policy = FilteredSnapshotPolicy::new(MatchingConfig::default());
 
@@ -794,6 +796,7 @@ mod tests {
     /// This verifies the fallback behavior when the LLM proxy integration
     /// is unavailable or when debugging.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_policy_disabled_snapshots_all() {
         let mut policy = FilteredSnapshotPolicy::new(MatchingConfig::default());
 
@@ -846,6 +849,7 @@ mod tests {
     /// This verifies that the add_expected_event method properly populates
     /// the timeline for later matching.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_policy_add_expected_event() {
         let policy = FilteredSnapshotPolicy::new(MatchingConfig::default());
 
@@ -883,6 +887,7 @@ mod tests {
     /// This verifies that FS-modifying events get High priority while
     /// read-only events get Normal priority.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_snapshot_priority_levels() {
         let policy = FilteredSnapshotPolicy::new(MatchingConfig::default());
 
@@ -947,6 +952,7 @@ mod tests {
     /// FileModification events from the shim should be eligible for matching
     /// and should always be considered FS-modifying.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_file_modification_events() {
         let mut policy = FilteredSnapshotPolicy::new(MatchingConfig::default());
 
@@ -978,6 +984,7 @@ mod tests {
     /// AgentMessage events are for logging purposes and don't represent
     /// state changes that need snapshots.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_agent_message_events_skipped() {
         let policy = FilteredSnapshotPolicy::new(MatchingConfig::default());
 
@@ -1004,6 +1011,7 @@ mod tests {
     ///
     /// This verifies that the min_confidence threshold is respected.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_matching_config_confidence_threshold() {
         // Create policy with strict confidence requirement
         let policy = FilteredSnapshotPolicy::new(MatchingConfig::strict());
@@ -1058,6 +1066,7 @@ mod tests {
 
     /// Test clearing expected events.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_clear_expected_events() {
         let policy = FilteredSnapshotPolicy::new(MatchingConfig::default());
 
@@ -1085,6 +1094,7 @@ mod tests {
 
     /// Test with shared timeline.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_with_shared_timeline() {
         let shared_timeline = Arc::new(RwLock::new(ExpectedEventTimeline::new(
             "session-123".to_string(),
@@ -1125,6 +1135,7 @@ mod tests {
 
     /// Test terminal command FS modification detection.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_terminal_command_fs_modification() {
         let mut policy = FilteredSnapshotPolicy::new(MatchingConfig::default());
         policy.set_enabled(false); // Test the FS modification detection directly
@@ -1175,6 +1186,7 @@ mod tests {
 
     /// Test MatchingConfig builder methods.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_matching_config_builder() {
         let config = MatchingConfig::new().with_min_confidence(0.8).with_require_exact_id(true);
 
@@ -1191,6 +1203,7 @@ mod tests {
 
     /// Test SnapshotPriority ordering.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_snapshot_priority_ordering() {
         assert!(SnapshotPriority::Low < SnapshotPriority::Normal);
         assert!(SnapshotPriority::Normal < SnapshotPriority::High);
@@ -1199,6 +1212,7 @@ mod tests {
 
     /// Test Display implementations.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_display_implementations() {
         assert_eq!(format!("{}", SnapshotPriority::Low), "low");
         assert_eq!(format!("{}", SnapshotPriority::Normal), "normal");
@@ -1233,6 +1247,7 @@ mod tests {
     /// LlmRequest events represent LLM API interactions, not filesystem
     /// operations, and should never trigger snapshots.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_llm_request_events_skipped() {
         let policy = FilteredSnapshotPolicy::new(MatchingConfig::default());
 
@@ -1262,6 +1277,7 @@ mod tests {
     /// Test that LlmRequest events are not considered FS-modifying even
     /// when filtering is disabled.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_llm_request_no_fs_modification() {
         let mut policy = FilteredSnapshotPolicy::new(MatchingConfig::default());
         policy.set_enabled(false);
@@ -1291,6 +1307,7 @@ mod tests {
 
     /// Test empty timeline behavior.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_empty_timeline_behavior() {
         let policy = FilteredSnapshotPolicy::new(MatchingConfig::default());
 
@@ -1313,6 +1330,7 @@ mod tests {
 
     /// Test exact ID matching when required.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_exact_id_matching_by_policy() {
         let policy = FilteredSnapshotPolicy::new(MatchingConfig::default());
 

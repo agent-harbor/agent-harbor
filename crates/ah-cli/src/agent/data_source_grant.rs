@@ -214,6 +214,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn grants_hide_expose_and_govern_directories() {
         let root = tempfile::tempdir().expect("tempdir");
         let finance = root.path().join("finance");

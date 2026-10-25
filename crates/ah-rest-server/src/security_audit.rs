@@ -403,6 +403,7 @@ mod tests {
     use ah_local_db::{AuditEventFilter, Database, TenantId};
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_audit_log_auth_success() {
         let db = Database::open_in_memory().await.unwrap();
         let tenant_ctx = TenantContext::default();
@@ -426,6 +427,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_audit_log_auth_failure() {
         let db = Database::open_in_memory().await.unwrap();
         let tenant_ctx = TenantContext::default();
@@ -449,6 +451,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_audit_log_completeness() {
         // test_audit_log_completeness: All security operations create audit entries
         let db = Database::open_in_memory().await.unwrap();
@@ -534,6 +537,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_audit_log_tenant_isolation() {
         // Verify audit logs are scoped to their tenant
         let db = Database::open_in_memory().await.unwrap();

@@ -221,6 +221,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn replay_applies_set_push_and_delete_in_order() {
         let bytes = log(&[
             json!({"kind": 0, "v": {"version": 3, "sessionId": "s", "requests": [], "inputState": {"x": 1}}}),
@@ -249,6 +250,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn a_later_initial_entry_replaces_the_state_and_bad_lines_are_counted() {
         let mut bytes = log(&[
             json!({"kind": 0, "v": {"requests": [1]}}),
@@ -264,6 +266,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn a_log_without_an_initial_entry_has_no_state() {
         assert_eq!(replay(b"\n \n"), Err(ReplayError::Empty));
         let bytes = log(&[json!({"kind": 1, "k": ["a"], "v": 1})]);

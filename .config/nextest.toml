@@ -1969,6 +1969,17 @@ slow-timeout = { period = "90s", terminate-after = 5, grace-period = "10s" }
 filter = 'package(acp-client-runs-scenario) & (test(/^matrix_/) | test(/^session_format_/) | test(/^test_real_agents_/) | test(/harness_parity/) | test(/rest_api_.*matrix/) | binary(/native_tui/) | binary(/^(matrix_llm_response|matrix_agent_actions)$/))'
 slow-timeout = { period = "120s", terminate-after = 5, grace-period = "30s" }
 
+# Halt-Discovery H1: each overload-absorption test runs the real Codex CLI
+# against the scenario LLM mock up to four times (the no-proxy baseline, then
+# the request-rewriting, MITM-HTTP and MITM-WebSocket paths), and Codex's own
+# retries wait real time. Alone the binary's 25 tests finish in about 130s
+# with every test well under a minute; the wider ceiling keeps that true
+# under full-suite load without hiding a hang (each Codex run is itself
+# capped at 90s).
+[[profile.default.overrides]]
+filter = 'package(llm-api-proxy) & binary(codex_overload_absorption)'
+slow-timeout = { period = "120s", terminate-after = 3, grace-period = "10s" }
+
 # Agent-Question-Automation M3/M8: the real-agent Manager-reply / auto-answer E2E
 # tests run several real coding agents (Codex/ClaudeCode) sequentially across the
 # matrix, each parking on a blocking question and continuing after the answer is

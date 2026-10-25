@@ -1,0 +1,106 @@
+#+TITLE: A ZFS branch clone that survives but is left unmounted (e.g. after a reboot or a cleared /tmp) makes dormant-session resume fail, though the work is intact
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-25
+  :observed_in: a local build of `agents`; source read at `fix/ah-subagent-ux` off `agents` 58b77f911db; live ZFS state observed on the development host
+  :area: `crates/ah-rest-server/src/resume_machinery.rs` (resume provider resolution / workspace brancher), `crates/ah-fs-snapshots/src/lib.rs` (`provider_for`), `crates/ah-fs-snapshots-daemon/src/operations.rs` (clone mount)
+  :END:
+
+* Observed
+
+  AH's ZFS branch clones are mounted under =/tmp/ah-zfs-clones/= (the daemon's
+  =DEFAULT_ZFS_MOUNT_ROOT=). =/tmp= is tmpfs or is cleared on reboot on many
+  hosts, and a ZFS dataset whose mountpoint is under a vanished directory is
+  not remounted automatically. The clone *dataset* (and all the session's
+  working-tree changes in it) survives; only the mount is gone.
+
+  Observed live on the development host — three branch clones exist, one
+  unmounted:
+
+  #+begin_example
+  zfs_root/root/home-ah_branch_branch-2c99c099-…   /tmp/ah-zfs-clones/…   mounted=yes
+  zfs_root/root/home-ah_branch_branch-49c5fbca-…   /tmp/ah-zfs-clones/…   mounted=no
+  zfs_root/root/home-ah_branch_branch-e99a6164-…   /tmp/ah-zfs-clones/…   mounted=yes
+  #+end_example
+
+  Resuming the session whose workspace is the =49c5fbca= clone fails: the
+  resume resolves a snapshot provider from the persisted =mountPath=, the path
+  does not exist (the dataset is not mounted there), so provider detection
+  scores the ZFS provider 0 and the resume aborts with
+  =no snapshot provider for workspace <mountPath>: …=. A single
+  =zfs mount zfs_root/root/home-ah_branch_branch-49c5fbca-…= would make the
+  path — and the session's work — available again.
+
+* Expected
+
+  [[file:../specs/Session-Lifecycle.md][Session-Lifecycle.md]] (the =Dormant=
+  state and unified delivery contract) and
+  [[file:../specs/Task-Resource-Management.md][Task-Resource-Management.md]]
+  § 8.4 "Resume from a fenced snapshot, not from live state": delivery to a
+  dormant session must materialize a live agent from durable state. A clone
+  dataset that still exists is durable state; resume must make it available
+  (re-mount it) rather than treating a missing *mount* as a missing
+  *workspace*. The session's work must not be stranded behind a lost tmp mount.
+
+* Evidence (code)
+
+  - The persisted =WorkspaceInfo= (=crates/ah-rest-api-contract/src/types.rs=)
+    records =mount_path= but not the clone dataset name;
+    =ResumeContext::from_internal= (=resume_machinery.rs:117=) takes the path
+    verbatim.
+  - =ProductionResumeMachinery::build_forker= (=resume_machinery.rs:683=)
+    resolves =provider_for(workspace)= *first*; =provider_for=
+    (=crates/ah-fs-snapshots/src/lib.rs:244=) probes providers against the path
+    and fails when it is not a mounted ZFS filesystem. The ZFS re-allocation in
+    the brancher (=resume_machinery.rs:728=) is unreachable past that failure,
+    and in any case mints a *new* =branch-resume-<uuid>= rather than adopting
+    the existing clone.
+  - The daemon already knows how to re-mount an owned clone:
+    =ensure_zfs_dataset_mounted_at= (=operations.rs:471=) runs
+    =zfs set canmount=on= + =zfs mount= when a dataset reports =mounted != yes=,
+    and the clone handler reaches it through
+    =mount_zfs_dataset_at_temporary_mountpoint= (=operations.rs:519-533=).
+    Re-issuing =clone_zfs_owned= for an existing clone adopts it and mounts it
+    at a fresh temporary mountpoint, returning the new path. So the capability
+    exists; the resume path simply never routes an unmounted clone through it.
+
+* Suggested direction
+
+  In the resume path, when the workspace =mount_path= does not resolve to a
+  mounted filesystem, recognise it as a (possibly unmounted) AH ZFS clone and
+  make the daemon mount it before provider resolution, then proceed with the
+  returned mountpoint:
+
+  1. Find the clone dataset for the =mount_path=. The clone dataset's
+     =mountpoint= property equals the clone root (a prefix of =mount_path=); a
+     read-only =zfs list -H -o name,mountpoint,mounted= locates it. The branch
+     uuid is also embedded in the clone dataset name
+     (=…-ah_branch_branch-<uuid>=).
+  2. If such a dataset exists and is =mounted=no=, trigger the daemon's
+     existing mount path (adopt via =clone_zfs_owned= with the reconstructed
+     origin snapshot =…@ah_snapshot_branch-<uuid>=, clone name and the
+     =resource_intents= identity for that branch; or expose a narrow
+     "ensure this owned clone is mounted" op over =ensure_zfs_dataset_mounted_at=).
+  3. Re-resolve the provider against the (new) mountpoint and continue the
+     resume with the workspace path the daemon returned.
+
+  Non-destructive: it only mounts an existing owned dataset; it never creates
+  or destroys state. Regression test (fake-ZFS): a dormant resume whose clone
+  dataset exists but is unmounted must re-mount and resume rather than reject.
+
+  Independently, consider mounting clones under a reboot-stable root instead of
+  =/tmp= (or persisting a =canmount=noauto= + boot-time remount), so the mount
+  is not lost in the first place. That is a separate hardening item.
+
+* Related
+
+  - [[file:2026-09-30-rest-dormant-session-resume-rejects-git-provider.org][2026-09-30-rest-dormant-session-resume-rejects-git-provider.org]]:
+    the same resume path, the Git-provider face, and the shared root cause
+    (resume discards the workspace's provider identity / mode).
+  - [[file:2026-10-18-zfs-branch-snapshots-with-no-branch-workspace-row-are-never-reaped.org][2026-10-18-zfs-branch-snapshots-with-no-branch-workspace-row-are-never-reaped.org]]:
+    the reaper side; note the distinction — there the pair is *gone*, here the
+    clone dataset *survives* and only its mount is lost.
+  - [[file:../specs/Session-Lifecycle.md][Session-Lifecycle.md]],
+    [[file:../specs/Task-Resource-Management.md][Task-Resource-Management.md]] § 8.4.

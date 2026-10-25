@@ -21,7 +21,9 @@
 #                     decrypts ONLY these, onto a runner with no hard
 #                     credentials mounted.
 #   hard_secret_refs  account-takeover factors only a full unattended login
-#                     needs: `*-totp-seed`, `*-soft-passkey`, `*-email-channel`.
+#                     needs: `*-password` (first factor), `*-totp-seed`,
+#                     `*-soft-passkey`, `*-email-channel` (the API credential
+#                     of the account's login-mailbox server).
 #                     Only Tier 2b (`AH_LIVE_CRED_TESTS=1`) decrypts them, on the
 #                     locked-down `cred-live` runner.
 #
@@ -45,7 +47,9 @@ provider = "anthropic"
 # the email link is the (semi-attended) factor.
 login_class = "email"
 soft_secret_refs = ["claude-setup-token", "claude-browser-session"]
-hard_secret_refs = ["claude-totp-seed"]
+# Passwordless: the email link is the factor (M23). The ref is the API
+# credential of the login-mailbox server that receives the forwarded mail.
+hard_secret_refs = ["claude-email-channel"]
 
 # --- M8: Codex / ChatGPT (consumer OAuth lineage JSON + captured web session) ---
 [[accounts]]
@@ -55,7 +59,7 @@ login_class = "password"
 # The consumer lineage rotates its refresh token: Tier 2a syncs it only with
 # AH_LIVE_SOFT_CRED_INCLUDE_ROTATING=1 (the `push --include-rotating` opt-in).
 soft_secret_refs = ["codex-consumer-lineage", "chatgpt-browser-session"]
-hard_secret_refs = ["codex-totp-seed"]
+hard_secret_refs = ["codex-password", "codex-totp-seed"]
 
 # --- M15: remaining providers (full live matrix) ---
 [[accounts]]
@@ -63,21 +67,21 @@ id = "cursor"
 provider = "cursor"
 login_class = "password"
 soft_secret_refs = ["cursor-api-key", "cursor-browser-session"]
-hard_secret_refs = ["cursor-totp-seed"]
+hard_secret_refs = ["cursor-password", "cursor-totp-seed"]
 
 [[accounts]]
 id = "copilot"
 provider = "github-copilot"
 login_class = "oauth"
 soft_secret_refs = ["copilot-pat"]
-hard_secret_refs = []
+hard_secret_refs = ["copilot-password"]
 
 [[accounts]]
 id = "grok"
 provider = "xai"
 login_class = "password"
 soft_secret_refs = ["grok-xai-key", "grok-browser-session"]
-hard_secret_refs = ["grok-totp-seed"]
+hard_secret_refs = ["grok-password", "grok-totp-seed"]
 
 [[accounts]]
 id = "gemini"
@@ -87,4 +91,6 @@ provider = "google"
 # BOUND, so Tier 2a structurally refuses to propagate it (re-auth on target).
 login_class = "webauthn"
 soft_secret_refs = ["gemini-session"]
+# No hard reference BY DESIGN: Agent Harbor never types a Google credential, so
+# Tier 2b classifies this account as operator-required, never as recovered.
 hard_secret_refs = []

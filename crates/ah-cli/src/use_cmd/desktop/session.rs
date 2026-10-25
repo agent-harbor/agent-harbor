@@ -1832,6 +1832,35 @@ pub(crate) fn register_current_process_session(
         .map_err(Into::into)
 }
 
+/// Register Agent Harbor session `id`, whose desktop is GuiAssert session
+/// `guiassert_id`, as owned by this process (an agent-owned session, `ah
+/// agent start --with-desktop`): the entry lives exactly as long as this
+/// process, is never idle-reaped, and resolves to the GuiAssert session like
+/// one `session new` registered (`profile` [`GUIASSERT_PROFILE`],
+/// `rpc_endpoint` `guiassert:<id>`).
+pub(crate) fn register_current_process_guiassert_session(
+    id: &str,
+    name: Option<String>,
+    guiassert_id: &str,
+) -> Result<Entity> {
+    let registry = Registry::open(EntityKind::Desktop)?;
+    let self_ref = self_process_ref()?;
+    let owner = owner_process_ref().unwrap_or(self_ref);
+    registry
+        .register(NewEntity {
+            id: id.to_string(),
+            name,
+            profile: GUIASSERT_PROFILE.to_string(),
+            pid: self_ref.pid,
+            pid_start_time: self_ref.start_time,
+            owner_pid: owner.pid,
+            owner_pid_start_time: owner.start_time,
+            rpc_endpoint: Some(format!("{GUIASSERT_ENDPOINT_PREFIX}{guiassert_id}")),
+            idle_timeout: Duration::ZERO,
+        })
+        .map_err(Into::into)
+}
+
 pub(crate) fn unregister_session(id: &str) {
     if let Ok(registry) = Registry::open(EntityKind::Desktop) {
         let _ = registry.remove(id);
@@ -2663,6 +2692,7 @@ mod tests {
     /// `convenience::apply_target_environment` would set that pair *and remove
     /// `DISPLAY`*, so such a session could not launch an application at all.
     #[test]
+    #[serial_test::parallel(env)]
     fn a_session_handle_names_a_display_only_when_it_is_one() {
         let x11 = |value: &str| Some(SessionDisplay::X11(value.to_string()));
         let wayland = |value: &str| Some(SessionDisplay::Wayland(value.to_string()));
@@ -2723,6 +2753,7 @@ mod tests {
     /// server, which is exactly the third assertion below.
     #[cfg(unix)]
     #[test]
+    #[serial_test::parallel(env)]
     fn a_displays_liveness_is_answered_only_where_there_is_something_to_look_at() {
         let x11_dir = tempfile::tempdir().expect("X11 socket dir");
         let runtime_dir = tempfile::tempdir().expect("a session's runtime dir");
@@ -2842,6 +2873,7 @@ mod tests {
     /// produces the errno under a blocking connect.
     #[cfg(unix)]
     #[test]
+    #[serial_test::parallel(env)]
     fn only_an_absent_or_unlistened_socket_reads_as_a_dead_display() {
         for errno in [libc::ENOENT, libc::ECONNREFUSED] {
             assert_eq!(
@@ -2894,6 +2926,7 @@ mod tests {
     /// that fixes the stall would be unguarded exactly where it was written.
     #[cfg(unix)]
     #[test]
+    #[serial_test::parallel(env)]
     fn the_probes_socket_cannot_block() {
         use std::os::fd::AsRawFd;
 
@@ -2930,6 +2963,7 @@ mod tests {
     /// session carries [`MACOS_DISPLAY`] and is never probed.
     #[cfg(unix)]
     #[test]
+    #[serial_test::parallel(env)]
     fn a_listener_that_never_accepts_is_not_a_dead_display() {
         use std::os::fd::AsRawFd;
 
@@ -3066,6 +3100,7 @@ mod tests {
     /// demoted to `Degraded`, and every other session comes back untouched.
     #[cfg(unix)]
     #[test]
+    #[serial_test::parallel(env)]
     fn a_session_whose_display_died_is_reported_degraded_and_blind() {
         let x11_dir = tempfile::tempdir().expect("X11 socket dir");
         let runtime_dir = tempfile::tempdir().expect("a session's runtime dir");
@@ -3149,8 +3184,9 @@ mod tests {
     /// which go through the raw one, cannot persist the suppression.
     #[cfg(unix)]
     #[test]
-    #[serial_test::serial(desktop_session_env)]
+    #[serial_test::serial(env, desktop_session_env)]
     fn the_loader_consumers_call_hands_them_the_suppressed_handle() {
+        let _env = crate::test_env::EnvSnapshot::take();
         use super::super::remote_view_registry::tests::{MetadataDirGuard, X11SocketDirGuard};
 
         let _metadata = MetadataDirGuard::new();
@@ -3223,8 +3259,9 @@ mod tests {
     /// possible if it was still there to see.
     #[cfg(unix)]
     #[test]
-    #[serial_test::serial(desktop_session_env)]
+    #[serial_test::serial(env, desktop_session_env)]
     fn binding_a_session_whose_display_is_down_must_not_erase_its_display() {
+        let _env = crate::test_env::EnvSnapshot::take();
         use super::super::remote_view_registry::tests::{MetadataDirGuard, X11SocketDirGuard};
 
         let _metadata = MetadataDirGuard::new();
@@ -3319,8 +3356,9 @@ mod tests {
     /// can no longer even resolve the id.
     #[cfg(unix)]
     #[test]
-    #[serial_test::serial(desktop_remote_view_registry, desktop_session_env)]
+    #[serial_test::serial(env, desktop_remote_view_registry, desktop_session_env)]
     fn killing_a_session_tears_down_its_remote_view_surface() {
+        let _env = crate::test_env::EnvSnapshot::take();
         use super::super::remote_view_registry::tests::{
             RegistryDirGuard, RustdeskBinGuard, SessionsDirGuard, child_exited, write_fake_host,
         };
@@ -3415,8 +3453,9 @@ mod tests {
     /// it. Asserted against a real detached host for the same reason as above.
     #[cfg(unix)]
     #[test]
-    #[serial_test::serial(desktop_remote_view_registry, desktop_session_env)]
+    #[serial_test::serial(env, desktop_remote_view_registry, desktop_session_env)]
     fn unregistering_a_session_tears_down_its_remote_view_surface() {
+        let _env = crate::test_env::EnvSnapshot::take();
         use super::super::remote_view_registry::tests::{
             RegistryDirGuard, RustdeskBinGuard, SessionsDirGuard, child_exited, write_fake_host,
         };
@@ -3464,6 +3503,7 @@ mod tests {
     /// macOS session ends up talking to another session's Appium server — or,
     /// as observed, to no server at all.
     #[test]
+    #[serial_test::parallel(env)]
     fn every_backend_tag_round_trips_through_the_registry_endpoint() {
         for backend in [
             DesktopSessionBackend::Real,
@@ -3490,6 +3530,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn a_session_without_a_recorded_endpoint_falls_back() {
         let entity = Entity {
             rpc_endpoint: None,
@@ -3529,7 +3570,9 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::serial(env)]
     async fn bind_creates_metadata_file_and_show_reads_it() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let _dir = isolated_metadata_dir();
         let sid = "sess-m10-bind-show";
 
@@ -3572,7 +3615,9 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::serial(env)]
     async fn bind_appends_to_existing_session() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let _dir = isolated_metadata_dir();
         let sid = "sess-m10-multi-bind";
 
@@ -3613,7 +3658,9 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::serial(env)]
     async fn bind_requires_locale_and_timezone_for_fingerprint() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let _dir = isolated_metadata_dir();
         let sid = "sess-m10-fp-validation";
 

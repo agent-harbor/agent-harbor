@@ -184,6 +184,17 @@ pub struct AgentLaunchConfig {
     /// [`Self::passthrough_args`] find it ([`crate::resumed_session`]).
     /// Adapters of agents that cannot resume ignore it.
     pub resumed_session_file: Option<PathBuf>,
+
+    /// The agent must authenticate with the login of the login store this
+    /// launch names, never with a credential a settings-level helper
+    /// produces. Set for a remote-mode launch on a login the remote LLM
+    /// proxy holds (`specs/Remote-LLM-Proxy-Placeholder-Logins.md` § What
+    /// the device's agent sees, decision Q44): Claude Code's `apiKeyHelper`
+    /// outranks its stored claude.ai login, so the adapter passes an empty
+    /// `apiKeyHelper` for this process only (`--settings`), which unsets a
+    /// helper of the user, project or local settings. Adapters of agents
+    /// without such helpers ignore it.
+    pub credential_helpers_disabled: bool,
 }
 
 /// A system prompt and the channel it travels on.
@@ -589,6 +600,7 @@ impl AgentLaunchConfig {
             monitor_bootstrap: None,
             passthrough_args: Vec::new(),
             resumed_session_file: None,
+            credential_helpers_disabled: false,
         }
     }
 
@@ -596,6 +608,13 @@ impl AgentLaunchConfig {
     /// before the agent starts (see [`Self::resumed_session_file`]).
     pub fn resumed_session_file(mut self, path: Option<PathBuf>) -> Self {
         self.resumed_session_file = path;
+        self
+    }
+
+    /// Disable settings-level credential helpers for this launch (see
+    /// [`Self::credential_helpers_disabled`]).
+    pub fn credential_helpers_disabled(mut self, disabled: bool) -> Self {
+        self.credential_helpers_disabled = disabled;
         self
     }
 
@@ -951,6 +970,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[serial_test::parallel(env)]
     fn cursor_non_interactive_exec_pipes_stdio() {
         let mut config = AgentLaunchConfig::new("/tmp/agent-home");
         config.output_config.non_interactive = true;
@@ -960,6 +980,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn cursor_interactive_exec_keeps_stdin() {
         let config = AgentLaunchConfig::new("/tmp/agent-home").interactive(true);
 
@@ -969,6 +990,7 @@ mod tests {
     /// A placeholder and a configured credential are different things, and the
     /// launch config says which it is holding.
     #[test]
+    #[serial_test::parallel(env)]
     fn a_placeholder_is_not_a_configured_credential() {
         use crate::llm_credentials::AgentCredential;
 
@@ -1006,6 +1028,7 @@ mod tests {
     /// or the agent is handed a fake credential in one alias of a role and a
     /// real one in another and picks whichever it prefers.
     #[test]
+    #[serial_test::parallel(env)]
     fn a_launchs_own_env_vars_count_as_the_operators_credential() {
         let config = AgentLaunchConfig::new("/tmp/h")
             .placeholder_api_key("ah-proxy-managed")
@@ -1038,6 +1061,7 @@ mod tests {
     /// credentials. Only an in-process builder that generated the stand-in may
     /// set the provenance bit and receive placeholder precedence.
     #[test]
+    #[serial_test::parallel(env)]
     fn placeholder_provenance_requires_the_trusted_builder_path() {
         use crate::llm_credentials::AgentCredential;
 
@@ -1065,6 +1089,7 @@ mod tests {
     /// `OPENAI_API_KEY` would make "nothing is supplied" untrue for reasons
     /// that have nothing to do with the code under test.
     #[test]
+    #[serial_test::parallel(env)]
     fn a_launch_env_credential_counts_as_an_explicit_auth_input() {
         let config = AgentLaunchConfig::new("/tmp/h").env("CODEX_API_KEY", "theirs");
         assert!(config.has_operator_auth_env("codex"));

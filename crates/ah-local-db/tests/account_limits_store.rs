@@ -497,6 +497,7 @@ async fn exercise_round_trip(log: &mut TestLog, db: &Database) {
         last_error_code: Some("http_429".into()),
         updated_at_ms: NOW,
         refused_requests: Vec::new(),
+        last_variant: None,
     };
     store.upsert_collector_state(&org, &state).await.expect("collector state");
     assert_eq!(
@@ -552,6 +553,43 @@ async fn exercise_round_trip(log: &mut TestLog, db: &Database) {
             .expect("a row")
             .refused_requests,
         Vec::new()
+    );
+
+    // Milestone AL24: the last variant round-trips, `unknown` included; a
+    // value outside the registry's variant grammar is refused, so the column
+    // holds identifiers only.
+    let mut variant = recovered.clone();
+    for id in ["v1", "unknown", "claude_dom_meters_v1"] {
+        variant.last_variant = Some(id.into());
+        store.upsert_collector_state(&org, &variant).await.expect("variant state");
+        assert_eq!(
+            store
+                .collector_state(&org, account, "anthropic.oauth_usage")
+                .await
+                .expect("read state")
+                .expect("a row")
+                .last_variant
+                .as_deref(),
+            Some(id)
+        );
+    }
+    for refused_id in ["V1", "five_hour: 42%", "", "abcdefghijklmnopqrstuvwxy"] {
+        variant.last_variant = Some(refused_id.into());
+        assert!(
+            store.upsert_collector_state(&org, &variant).await.is_err(),
+            "{refused_id:?} is not a variant id"
+        );
+    }
+    assert_eq!(
+        store
+            .collector_state(&org, account, "anthropic.oauth_usage")
+            .await
+            .expect("read state")
+            .expect("a row")
+            .last_variant
+            .as_deref(),
+        Some("claude_dom_meters_v1"),
+        "a refused write changes nothing"
     );
 }
 
@@ -1263,6 +1301,11 @@ async fn test_credential_facts_never_store_secret_bytes() {
     browser.credential_kind = Some(CredentialKind::BrowserSession);
     let mut sealed = account("marker-sealed", AgentSoftware::Claude);
     sealed.encrypted = true;
+    // AL14: OpenCode's GitHub Copilot login (a `gho_` GitHub token) and an
+    // OpenCode OpenRouter key (`sk-or-`), the credentials the Copilot and
+    // OpenRouter collectors present.
+    let copilot = account("marker-copilot", AgentSoftware::Opencode);
+    let openrouter = account("marker-openrouter", AgentSoftware::Opencode);
 
     let codex_access = al6_jwt(json!({
         "exp": codex_expiry.timestamp(),
@@ -1323,6 +1366,19 @@ async fn test_credential_facts_never_store_secret_bytes() {
                 "expiresAt": claude_expiry.timestamp_millis()
             }}),
         ),
+        (
+            &copilot,
+            json!({"github-copilot": {
+                "type": "oauth",
+                "refresh": "gho_AL6MARKER-copilot-token",
+                "access": "gho_AL6MARKER-copilot-token",
+                "expires": 0
+            }}),
+        ),
+        (
+            &openrouter,
+            json!({"openrouter": {"type": "api", "key": "sk-or-v1-AL6MARKER-openrouter-key"}}),
+        ),
     ];
     let mut registry = ah_credentials::types::AccountRegistry::new();
     for (account, _) in &payloads {
@@ -1376,6 +1432,8 @@ async fn test_credential_facts_never_store_secret_bytes() {
     for expected in [
         "claude:marker-claude".to_string(),
         "codex:marker-codex".to_string(),
+        "opencode:marker-copilot".to_string(),
+        "opencode:marker-openrouter".to_string(),
         "credential_metadata".to_string(),
         claude_expiry.timestamp_millis().to_string(),
         (codex_expiry.timestamp() * 1000).to_string(),
@@ -1391,6 +1449,8 @@ async fn test_credential_facts_never_store_secret_bytes() {
         AL6_TOTP_SEED,
         "ya29.",
         "sk-ant-",
+        "gho_",
+        "sk-or-",
         "eyJ",
     ] {
         assert!(

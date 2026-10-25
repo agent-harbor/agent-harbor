@@ -3216,6 +3216,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn typed_context_accounting_uses_delivered_identity_and_read_only_scope() {
         let (store, session_id) = delivery_test_session(SessionStatus::Running).await;
         let session = store.get_session(&session_id).await.unwrap().unwrap().session;
@@ -3382,6 +3383,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn human_prompt_history_is_typed_once_across_retry_and_cold_restart() {
         let log = FailureLog::new("human-prompt-typed-history-retry-restart");
         let temp = tempfile::tempdir().expect("create real SQLite fixture");
@@ -3523,6 +3525,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn nonhuman_delivery_retains_log_and_participant_role_precedence() {
         let mut peer = Participant::from_deliverer(SessionDeliverer::System);
         peer.kind = ah_rest_api_contract::ParticipantKind::PeerAgent;
@@ -3573,6 +3576,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn live_bridge_reports_snapshot_but_revalidates_prompt_at_send_boundary() {
         let log = FailureLog::new("live-bridge-structured-capability");
         let recording = Arc::new(DeliveryRecordingController::default());
@@ -3602,6 +3606,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn attributed_delivery_restores_roster_and_records_repeat_sender_active() {
         let log = FailureLog::new("attributed-delivery-restores-roster");
         let (store, session_id) = delivery_test_session(SessionStatus::Running).await;
@@ -3671,6 +3676,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn rejected_attributed_delivery_does_not_notify_lifecycle_observer() {
         let log = FailureLog::new("rejected-attributed-delivery-no-observer-events");
         let (store, session_id) = delivery_test_session(SessionStatus::Running).await;
@@ -3708,6 +3714,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn pretransport_history_freeze_failure_closes_the_live_claim() {
         let log = FailureLog::new("pretransport-history-freeze-closes-claim");
         let (store, session_id) = delivery_test_session(SessionStatus::Running).await;
@@ -3757,6 +3764,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn explicit_direct_rejection_is_not_silently_drained_after_registration() {
         let log = FailureLog::new("direct-rejection-no-later-auto-delivery");
         let (store, session_id) = delivery_test_session(SessionStatus::Running).await;
@@ -3830,6 +3838,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn cancelled_dormant_request_claim_expires_rejected_without_later_delivery() {
         let log = FailureLog::new("cancelled-dormant-request-no-later-delivery");
         let (store, session_id) = delivery_test_session(SessionStatus::Paused).await;
@@ -3960,6 +3969,7 @@ mod tests {
     /// The terminal write is the delivery, and the row, the canonical history
     /// and the durable operation still finalize in one transaction.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn live_feedback_answer_without_prompt_consumer_is_delivered_through_the_terminal() {
         let log = FailureLog::new("feedback-response-delivered-through-terminal");
         let (session_store, session_id) = delivery_test_session(SessionStatus::Running).await;
@@ -4084,6 +4094,7 @@ mod tests {
     /// first caller's immutable durable payload rather than its own
     /// regenerated wall-clock metadata.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn rejected_feedback_answer_retry_adopts_the_original_durable_payload() {
         let log = FailureLog::new("feedback-response-retry-adopts-original-payload");
         let (session_store, session_id) = delivery_test_session(SessionStatus::Running).await;
@@ -4258,6 +4269,7 @@ mod tests {
     /// honest error naming both causes -- never a silent drop and never a
     /// finalized row.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn live_delivery_without_consumer_or_terminal_is_rejected_without_history() {
         let log = FailureLog::new("feedback-response-unreachable-session");
         let (session_store, session_id) = delivery_test_session(SessionStatus::Running).await;
@@ -4358,6 +4370,7 @@ mod tests {
     /// quarantined for explicit reconciliation instead of being consumed by
     /// the pending request.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn ambiguous_feedback_transport_stays_uncertain_and_pending() {
         let log = FailureLog::new("feedback-ambiguous-transport-stays-uncertain");
         let (session_store, session_id) = delivery_test_session(SessionStatus::Running).await;
@@ -4449,6 +4462,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn concurrent_exact_retry_adopts_the_winning_generated_history() {
         let log = FailureLog::new("concurrent-exact-retry-generated-history");
         let (session_store, session_id) = delivery_test_session(SessionStatus::Running).await;
@@ -4517,6 +4531,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn running_enqueue_claim_cannot_be_stolen_by_registration_watermark_drain() {
         let log = FailureLog::new("running-enqueue-registration-claim-fence");
         let (session_store, session_id) = delivery_test_session(SessionStatus::Running).await;
@@ -4752,6 +4767,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn delivery_reroutes_dormant_to_live_after_boundary_refresh() {
         let log = FailureLog::new("post-refresh-dormant-to-live");
         let (inner, session_id) = delivery_test_session(SessionStatus::Stopped).await;
@@ -4791,6 +4807,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn delivery_reroutes_live_to_dormant_after_boundary_refresh() {
         let log = FailureLog::new("post-refresh-live-to-dormant");
         let (inner, session_id) = delivery_test_session(SessionStatus::Running).await;
@@ -4834,6 +4851,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn dormant_resume_waits_for_delayed_structured_prompt_registration() {
         let log = FailureLog::new("dormant-resume-delayed-prompt-registration");
         let (store, session_id) = delivery_test_session(SessionStatus::Stopped).await;
@@ -4880,6 +4898,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn delivery_keeps_single_acked_live_route_when_status_changes_at_transport_boundary() {
         let log = FailureLog::new("transport-boundary-live-to-dormant");
         let (inner, session_id) = delivery_test_session(SessionStatus::Running).await;
@@ -4915,6 +4934,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn late_live_status_rejection_closes_pretransport_claim_immediately() {
         let log = FailureLog::new("late-live-status-closes-claim");
         let (store, session_id) = delivery_test_session(SessionStatus::Running).await;
@@ -4986,6 +5006,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn delivery_finishes_reserved_resume_when_running_is_published_at_activation_boundary() {
         let log = FailureLog::new("transport-boundary-dormant-to-live");
         let (inner, session_id) = delivery_test_session(SessionStatus::Stopped).await;
@@ -5021,6 +5042,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn manager_delivery_preserves_typed_pre_transport_conflict() {
         let log = FailureLog::new("manager-typed-routing-conflict");
         let mapped = map_delivery_error(DeliveryError::Delivery(RunningAgentError::not_running(
@@ -5037,6 +5059,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn delivery_refreshes_stale_dormant_observation_to_live_transport() {
         let log = FailureLog::new("stale-dormant-to-live");
         let (store, session_id) = delivery_test_session(SessionStatus::Running).await;
@@ -5073,6 +5096,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn delivery_refreshes_stale_live_observation_to_stopped_resume() {
         let log = FailureLog::new("stale-live-to-stopped");
         let (store, session_id) = delivery_test_session(SessionStatus::Stopped).await;
@@ -5118,6 +5142,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn delivery_routes_stable_persisted_statuses_once_for_controller_owned_runtimes() {
         use SessionDeliveryOutcome::{PushedToLive, ResumedAndConsumed};
         use SessionStatus::{
@@ -5174,6 +5199,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn inflight_materialization_queues_durably_without_false_history() {
         let log = FailureLog::new("inflight-materialization-durable-queue");
 
@@ -5228,6 +5254,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn controller_owned_resume_cleans_up_when_continuation_is_undeliverable() {
         let log = FailureLog::new("controller-owned-resume-undeliverable-cleanup");
         let (store, session_id) = delivery_test_session(SessionStatus::Stopped).await;
@@ -5278,6 +5305,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn delivery_does_not_fall_back_to_resume_after_live_injection_refusal() {
         let log = FailureLog::new("live-refusal-no-resume-fallback");
         let (store, session_id) = delivery_test_session(SessionStatus::Running).await;
@@ -5316,6 +5344,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn delivery_does_not_fall_back_to_live_injection_after_resume_refusal() {
         let log = FailureLog::new("resume-refusal-no-live-fallback");
         let (store, session_id) = delivery_test_session(SessionStatus::Stopped).await;
@@ -5431,6 +5460,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn production_resume_launcher_hands_exact_config_to_runtime_controller() {
         let path = std::path::PathBuf::from("target/test-logs/ah-rest-server").join(format!(
             "production-resume-launcher-{}-{}.log",
@@ -5467,6 +5497,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn durable_resume_identity_survives_failed_retry_and_store_restart() {
         let path = std::path::PathBuf::from("target/test-logs/ah-rest-server").join(format!(
             "durable-resume-generation-restart-{}-{}.log",
@@ -5579,6 +5610,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn startup_replays_sql_finalization_to_ahr_and_cache_exactly_once() {
         let log = FailureLog::new("delivery-projection-restart-replay");
         let temp = tempfile::tempdir().expect("create projection replay tempdir");
@@ -5719,6 +5751,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn startup_periodic_recovery_quarantines_expired_in_flight_claims() {
         let log = FailureLog::new("delivery-startup-periodic-lease-recovery");
         let (session_store, session_id) = delivery_test_session(SessionStatus::Running).await;
@@ -5811,6 +5844,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn multi_event_delivery_projection_publishes_each_event_once() {
         let log = FailureLog::new("delivery-projection-multi-event-publication");
         let (session_store, session_id) = delivery_test_session(SessionStatus::Running).await;

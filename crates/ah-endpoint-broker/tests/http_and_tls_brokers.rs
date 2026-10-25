@@ -542,13 +542,11 @@ fn pki() -> Pki {
 /// A TLS server that requires a client certificate from the fixture CA and
 /// answers each line `PING` with `PONG`.
 async fn tls_upstream(pki: &Pki) -> SocketAddr {
-    use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+    use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let mut roots = rustls::RootCertStore::empty();
     roots
-        .add(CertificateDer::from(
-            rustls_pemfile::certs(&mut pki.ca_pem.as_bytes()).next().unwrap().unwrap(),
-        ))
+        .add(rustls_pemfile::certs(&mut pki.ca_pem.as_bytes()).next().unwrap().unwrap())
         .unwrap();
     let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
         Arc::new(roots),

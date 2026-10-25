@@ -293,6 +293,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn exact_footer_draft_round_trips_crud_and_fresh_router_reload() {
         let state = state().await;
         let app = router(state.clone());
@@ -477,6 +478,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn draft_create_rejects_url_less_git_instead_of_persisting_an_invalid_draft() {
         let app = router(state().await);
         let response = app
@@ -497,6 +499,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn legacy_git_draft_remains_readable_through_the_complete_wire_shape() {
         let state = state().await;
         let tenant = TenantContext::default();
@@ -555,6 +558,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn malformed_persisted_envelope_fails_closed() {
         let state = state().await;
         let tenant = TenantContext::default();

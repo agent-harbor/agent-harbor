@@ -1463,6 +1463,7 @@ mod tests {
 
     /// Test that NativeExecutor returns the correct type.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_native_executor_type() {
         let executor = NativeExecutor::new();
         assert_eq!(executor.executor_type(), TaskExecutorEngine::Native);
@@ -1472,6 +1473,7 @@ mod tests {
     /// Test that AgentHarborExecutor returns the correct type.
     /// Note: This test may fail if no Node.js interpreter is available.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_agent_harbor_executor_type() {
         // Try to create an executor - this may fail if no interpreter is available
         let result = AgentHarborExecutor::new(&NodejsInterpreter::Auto, None);
@@ -1492,6 +1494,7 @@ mod tests {
 
     /// Test creating a native executor via the factory function.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_create_executor_native() {
         let result = create_executor(TaskExecutorEngine::Native, &NodejsInterpreter::Auto);
         assert!(result.is_ok());
@@ -1502,6 +1505,7 @@ mod tests {
 
     /// Test creating an agent-harbor executor via the factory function.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_create_executor_agent_harbor() {
         let result = create_executor(TaskExecutorEngine::AgentHarbor, &NodejsInterpreter::Auto);
 
@@ -1520,6 +1524,7 @@ mod tests {
 
     /// Test that the Agent Harbor executor leaves strategy selection to the loop driver.
     #[test]
+    #[serial_test::parallel(env)]
     fn agent_harbor_executor_uses_auto_loop_strategy() {
         let executor = AgentHarborExecutor {
             nodejs_command: NodejsCommand::new(PathBuf::from("node")),
@@ -1591,6 +1596,7 @@ mod tests {
     /// so its Manager enforces the requested consent boundary; an empty set omits
     /// the flag entirely (legacy permissive mode).
     #[test]
+    #[serial_test::parallel(env)]
     fn agent_harbor_executor_forwards_auto_answer_categories() {
         use ah_domain_types::AutoAnswerCategory;
 
@@ -1641,6 +1647,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(env)]
     fn resolves_development_loop_driver_cli_from_repo_root() {
         let _lock = loop_driver_resolution_lock();
         let _guard = EnvCwdGuard::capture();
@@ -1664,6 +1671,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(env)]
     fn missing_explicit_loop_driver_override_returns_config_error() {
         let _lock = loop_driver_resolution_lock();
         let _guard = EnvCwdGuard::capture();
@@ -1689,6 +1697,7 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn wait_for_executor_command_kills_process_group_when_cancelled() {
         use tokio::time::{Duration, sleep};
 
@@ -1739,6 +1748,7 @@ mod tests {
 
     /// Test ExecutorConfigBuilder with required fields.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_executor_config_builder() {
         let config = ExecutorConfig::builder()
             .working_dir(PathBuf::from("/tmp/test"))
@@ -1756,6 +1766,7 @@ mod tests {
 
     /// Test ExecutorConfigBuilder fails without required fields.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_executor_config_builder_missing_fields() {
         // Missing working_dir
         let result = ExecutorConfig::builder()
@@ -1781,6 +1792,7 @@ mod tests {
 
     /// Test ExecutorConfigBuilder with all optional fields.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_executor_config_builder_all_fields() {
         let config = ExecutorConfig::builder()
             .working_dir(PathBuf::from("/tmp/test"))
@@ -1823,6 +1835,7 @@ mod tests {
 
     /// Test ExecutorOutput helper methods.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_executor_output() {
         let success = ExecutorOutput::success();
         assert!(success.is_success());
@@ -1841,6 +1854,7 @@ mod tests {
 
     /// Test NativeExecutor can be cloned.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_native_executor_clone() {
         let executor = NativeExecutor::new();
         let cloned = executor.clone();
@@ -1849,6 +1863,7 @@ mod tests {
 
     /// Test AgentHarborExecutor accessors.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_agent_harbor_executor_accessors() {
         let result = AgentHarborExecutor::new(&NodejsInterpreter::Auto, Some(8080));
 
@@ -1868,6 +1883,7 @@ mod tests {
 
     /// Test create_executor_with_options.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_create_executor_with_options() {
         // Native executor ignores server_port
         let native = create_executor_with_options(

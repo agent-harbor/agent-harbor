@@ -841,6 +841,7 @@ mod tests {
     /// A result kept without its call carries the call's ID where a reader
     /// finds it, and no other `ToolExecution` is mistaken for one.
     #[test]
+    #[serial_test::parallel(env)]
     fn tool_result_without_call_names_its_call() {
         let kind = ObservedEventKind::tool_result_without_call(
             UNNAMED_TOOL,
@@ -875,6 +876,7 @@ mod tests {
     /// without its call says nothing of where the call is, and a call whose
     /// own arguments happen to use the same keys is not mistaken for one.
     #[test]
+    #[serial_test::parallel(env)]
     fn a_result_whose_call_is_outside_its_file_says_where_it_is() {
         let kind = ObservedEventKind::tool_result_without_call(
             UNNAMED_TOOL,
@@ -941,6 +943,7 @@ mod tests {
 
     /// Test creating a timeline and adding events.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_observed_event_timeline_construction() {
         // Create session metadata
         let metadata = SessionMetadata::new(
@@ -1041,6 +1044,7 @@ mod tests {
 
     /// Test that all ObservedEventKind variants serialize and deserialize correctly.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_observed_event_kinds_serialization() {
         // Test ToolExecution
         let tool_exec = ObservedEventKind::ToolExecution {
@@ -1204,6 +1208,7 @@ mod tests {
     /// Test serialization of new ObservedEventKind variants (UserMessage, SessionInfo,
     /// SubAgentStart, SubAgentEnd).
     #[test]
+    #[serial_test::parallel(env)]
     fn test_new_event_kinds_serialization() {
         // Test UserMessage
         let user_msg = ObservedEventKind::UserMessage {
@@ -1312,6 +1317,7 @@ mod tests {
 
     /// Test LlmRequest serialization roundtrip.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_llm_request_serialization() {
         let llm_request = ObservedEventKind::LlmRequest {
             model: "claude-sonnet-4-20250514".to_string(),
@@ -1370,6 +1376,7 @@ mod tests {
 
     /// Test ObservedEvent cwd field.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_observed_event_cwd() {
         let event = ObservedEvent::new(
             "test-cwd".to_string(),
@@ -1410,6 +1417,7 @@ mod tests {
 
     /// Test ToolResult helper methods.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_tool_result_helpers() {
         let success = ToolResult::success("Operation completed");
         assert_eq!(success.content, "Operation completed");
@@ -1422,6 +1430,7 @@ mod tests {
 
     /// Test ObservedEvent methods.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_observed_event_methods() {
         let mut event = ObservedEvent::new(
             "test-event".to_string(),
@@ -1456,6 +1465,7 @@ mod tests {
 
     /// Test AgentType methods.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_agent_type_methods() {
         assert_eq!(AgentType::ClaudeCode.display_name(), "Claude Code");
         assert_eq!(AgentType::Codex.display_name(), "Codex");
@@ -1479,6 +1489,7 @@ mod tests {
 
     /// Test AgentType serialization.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_agent_type_serialization() {
         let agents = vec![
             AgentType::ClaudeCode,
@@ -1500,6 +1511,7 @@ mod tests {
 
     /// Test FileModificationType serialization.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_file_modification_type_serialization() {
         let types = vec![
             FileModificationType::Created,
@@ -1521,6 +1533,7 @@ mod tests {
 
     /// Test timeline matched/unmatched event filtering.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_timeline_event_filtering() {
         let metadata = SessionMetadata::new("test".to_string(), PathBuf::from("/tmp"));
         let mut timeline = ObservedEventTimeline::new(AgentType::MockAgent, metadata);
@@ -1572,6 +1585,7 @@ mod tests {
 
     /// Test full ObservedEventTimeline serialization round-trip.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_full_timeline_serialization() {
         let metadata = SessionMetadata::new("session-123".to_string(), PathBuf::from("/workspace"))
             .with_agent_version("2.0.0")

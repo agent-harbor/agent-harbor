@@ -585,6 +585,7 @@ mod tests {
     /// A deployment-configured credential is the deployment's choice and beats
     /// anything the operator exported.
     #[test]
+    #[serial_test::parallel(env)]
     fn a_configured_credential_displaces_the_operators() {
         let exported = lookup(&[("ANTHROPIC_API_KEY", "sk-ant-the-operators-own")]);
         assert_eq!(
@@ -605,6 +606,7 @@ mod tests {
     /// proxy never saw the credential the operator explicitly chose and
     /// bring-your-own-key through the proxy was impossible by construction.
     #[test]
+    #[serial_test::parallel(env)]
     fn a_placeholder_never_displaces_the_operators_credential() {
         let exported = lookup(&[("ANTHROPIC_API_KEY", "sk-ant-the-operators-own")]);
         assert_eq!(
@@ -645,6 +647,7 @@ mod tests {
     /// fake credential in the environment of a session that is already
     /// authenticated, which is exactly the untransparency being removed.
     #[test]
+    #[serial_test::parallel(env)]
     fn an_alternative_credential_form_satisfies_the_role() {
         for form in [
             "ANTHROPIC_AUTH_TOKEN",
@@ -673,6 +676,7 @@ mod tests {
     /// Copying their key across the group takes the CLI's preference order out
     /// of the answer entirely.
     #[test]
+    #[serial_test::parallel(env)]
     fn aliases_for_one_credential_are_decided_as_a_group() {
         for alias in ["GEMINI_API_KEY", "GOOGLE_API_KEY"] {
             let env = credential_env(
@@ -701,6 +705,7 @@ mod tests {
     /// exported has satisfied its GitHub identity and NOT its BYOK provider
     /// key, and Copilot refuses to start without the latter.
     #[test]
+    #[serial_test::parallel(env)]
     fn copilots_github_identity_and_byok_key_are_separate_roles() {
         assert!(credential_names_share_role(
             "copilot",
@@ -744,6 +749,7 @@ mod tests {
     /// injected anyway, because an agent handed `AMP_API_KEY="   "` does not
     /// start any better than one handed nothing.
     #[test]
+    #[serial_test::parallel(env)]
     fn a_blank_variable_does_not_count_as_an_exported_credential() {
         assert_eq!(
             credential_env(
@@ -757,6 +763,7 @@ mod tests {
 
     /// With no proxy credential at all, nothing key-shaped is invented.
     #[test]
+    #[serial_test::parallel(env)]
     fn inherit_writes_nothing() {
         for agent in AGENTS_WITH_KNOWN_CREDENTIALS {
             assert!(credential_env(agent, &AgentCredential::Inherit, &lookup(&[])).is_empty());
@@ -765,6 +772,7 @@ mod tests {
 
     /// An agent with no known mapping gets nothing rather than a guess.
     #[test]
+    #[serial_test::parallel(env)]
     fn an_unknown_agent_has_no_credential_variables() {
         assert!(credential_roles("bogus-agent").is_empty());
         assert!(
@@ -783,6 +791,7 @@ mod tests {
     /// operator's real credential, be shipped to a remote executor as if it
     /// were usable, and pass the Codex real-provider fence.
     #[test]
+    #[serial_test::parallel(env)]
     fn every_ah_issued_placeholder_is_a_known_placeholder() {
         for issued in AH_ISSUED_PLACEHOLDER_API_KEYS {
             assert!(
@@ -810,6 +819,7 @@ mod tests {
     /// The copy fence asks the SAME table as the variable decision, so an
     /// alternative credential form counts for both.
     #[test]
+    #[serial_test::parallel(env)]
     fn an_operator_credential_in_any_form_counts_as_supplied() {
         for form in [
             "ANTHROPIC_API_KEY",
@@ -853,6 +863,7 @@ mod tests {
 
     /// The roster and the table say the same thing.
     #[test]
+    #[serial_test::parallel(env)]
     fn every_listed_agent_has_roles_and_every_role_belongs_to_a_listed_agent() {
         for agent in AGENTS_WITH_KNOWN_CREDENTIALS {
             assert!(
@@ -899,6 +910,7 @@ mod tests {
     /// table knows, so a credential cannot be added to a role and forgotten
     /// here.
     #[test]
+    #[serial_test::parallel(env)]
     fn a_scrubbed_launch_keeps_only_the_agents_own_credentials() {
         let agents = [
             "claude",

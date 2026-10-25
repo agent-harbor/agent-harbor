@@ -660,7 +660,6 @@ fn layer_label(scope: Scope) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serial_test::serial;
     use std::path::Path;
 
     /// Writes one layer file, or none for `None`, and returns its path.
@@ -716,7 +715,7 @@ mod tests {
     /// @tag inbox-prioritization
     /// @spec specs/Inbox-Prioritization.md#surfaces
     #[test]
-    #[serial]
+    #[serial_test::serial(env)]
     fn test_priority_resolution_precedence() {
         use SessionPriority::*;
         let dir = tempfile::tempdir().expect("tempdir");
@@ -831,8 +830,9 @@ mod tests {
     /// @tag inbox-prioritization
     /// @spec specs/Inbox-Prioritization.md#lifecycle
     #[test]
-    #[serial]
+    #[serial_test::serial(env)]
     fn test_priority_resolution_names_its_source() {
+        let _env = crate::test_env::EnvSnapshot::take();
         use SessionPriority::*;
         let dir = tempfile::tempdir().expect("tempdir");
         let dir = dir.path();
@@ -945,6 +945,7 @@ mod tests {
     /// @tag inbox-prioritization
     /// @spec specs/Inbox-Prioritization.md#lifecycle
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_an_unreadable_daemon_row_is_not_registered_over() {
         let directory = tempfile::tempdir().expect("tempdir");
         let session_id = "6f1e5b0e-0000-4000-8000-0000000000a4";

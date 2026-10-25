@@ -27,7 +27,9 @@
 //!   builds (never a refresh token);
 //! * the collectors (`collectors()`): the rank-2 `anthropic.oauth_usage`
 //!   (milestones AL10/AL12), `openai_chatgpt.wham_usage` and
-//!   `google_code_assist.retrieve_user_quota` (AL12b), and the rank-3
+//!   `google_code_assist.retrieve_user_quota` (AL12b),
+//!   `github_copilot.copilot_internal_user` and `openrouter.key` (AL14), and
+//!   the rank-3
 //!   `agent_screen` (AL19, on Unix; it runs only with
 //!   `credentials.account-limits.agent-screen-enabled`), and the rank-4
 //!   `browser_page` (AL13; it runs only with
@@ -54,10 +56,23 @@ use tracing::warn;
 
 /// Start the scheduler against the daemon database at `database_path`.
 /// `None` (logged) when it cannot be set up; the daemon serves on.
-pub async fn start(database_path: &Path) -> Option<AccountLimitsSchedulerHandle> {
+///
+/// With the daemon's breakage-reports outbox (`breakage_reports`, BI5b), the
+/// scheduler reports its collectors' drift and persistent HTTP statuses into
+/// it while the operator's consent gate says reporting is on (milestone
+/// AL22, `ah_rest_server::account_limits::breakage`).
+pub async fn start(
+    database_path: &Path,
+    breakage_reports: Option<Arc<ah_breakage_report::client::OutboxService>>,
+) -> Option<AccountLimitsSchedulerHandle> {
     match build(database_path).await {
         Ok(scheduler) => Some(spawn_account_limits_scheduler(
-            Arc::new(scheduler),
+            Arc::new(match breakage_reports {
+                Some(service) => scheduler.with_breakage(Arc::new(
+                    ah_rest_server::account_limits::breakage::DaemonOutbox(service),
+                )),
+                None => scheduler,
+            }),
             DEFAULT_TICK_PERIOD,
         )),
         Err(error) => {
@@ -134,6 +149,8 @@ fn collectors(
         Arc::new(ah_account_limits::AnthropicOauthUsageCollector::for_daemon()),
         Arc::new(ah_account_limits::ChatgptWhamUsageCollector::for_daemon()),
         Arc::new(ah_account_limits::GoogleCodeAssistQuotaCollector::for_daemon()),
+        Arc::new(ah_account_limits::GithubCopilotUserCollector::for_daemon()),
+        Arc::new(ah_account_limits::OpenRouterKeyCollector::for_daemon()),
     ];
     #[cfg(unix)]
     collectors.push(Arc::new(
@@ -153,10 +170,12 @@ fn collectors(
 mod tests {
     use super::*;
 
-    /// Milestone AL12b: the daemon registers the three rank-2 collectors;
+    /// Milestone AL12b: the daemon registers the rank-2 collectors (AL14 adds
+    /// Copilot and OpenRouter);
     /// AL19 adds the agent-screen collector on Unix, AL13 the browser
     /// collector, the costliest.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn the_daemon_registers_every_provider_api_collector() {
         let registry = ah_credentials::CredentialsConfig::default();
         let dir = tempfile::tempdir().expect("tempdir");
@@ -176,6 +195,8 @@ mod tests {
             "anthropic.oauth_usage",
             "openai_chatgpt.wham_usage",
             "google_code_assist.retrieve_user_quota",
+            "github_copilot.copilot_internal_user",
+            "openrouter.key",
         ];
         if cfg!(unix) {
             expected.push("agent_screen");

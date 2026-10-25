@@ -182,6 +182,11 @@ pub fn openapi_schema() -> utoipa::openapi::OpenApi {
             SessionPriorityChangedEvent,
             ah_domain_types::SessionPriority,
             UpdateSessionRequest,
+            CacheWarmthState,
+            CacheWarmthConfidence,
+            CacheWarmthSource,
+            SessionCacheWarmth,
+            SessionCacheWarmthEvent,
             SessionEvent,
             // M4 click-to-open source map + resolve-path fallback
             LinkTarget,

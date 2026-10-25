@@ -2771,6 +2771,68 @@ fn scenario_role_is_compaction(scenario: &Scenario, role: &str) -> bool {
         .is_some_and(|config| config.is_compaction_role())
 }
 
+/// A scripted OpenAI Responses stream ending in `response.failed` instead of
+/// `response.completed`: the provider's shape for a failure inside a `200`
+/// stream (see `codex-rs/codex-api/src/sse/responses_error.rs`, which
+/// classifies it by `response.error.code` and reads a retry delay from
+/// `response.error.headers`).
+///
+/// The output scripted before the error reaches the client first as deltas,
+/// and the failure interrupts it: every `*.done` event (output text, content
+/// part, output item) and the terminal `response.completed` are dropped, as
+/// is the `[DONE]` marker, because the failure ends the stream.
+fn responses_stream_failed_instead_of_completed(sse: &str, error: &ErrorData) -> String {
+    let mut out = String::with_capacity(sse.len() + 256);
+    let mut envelope = json!({"object": "response", "status": "failed", "output": []});
+    let mut next_sequence = 0u64;
+    for event in sse.split_inclusive("\n\n") {
+        let data = event.lines().find_map(|line| line.strip_prefix("data: "));
+        if data == Some("[DONE]") {
+            continue;
+        }
+        let parsed = data.and_then(|data| serde_json::from_str::<JsonValue>(data).ok());
+        let kind = parsed.as_ref().and_then(|value| value.get("type")).and_then(JsonValue::as_str);
+        // The failure interrupts the output it follows: the deltas were sent,
+        // but no part or item is ever completed (nor the response).
+        if kind.is_some_and(|kind| kind == "response.completed" || kind.ends_with(".done")) {
+            continue;
+        }
+        if kind == Some("response.created") {
+            if let Some(response) = parsed.as_ref().and_then(|value| value.get("response")) {
+                for key in ["id", "created_at", "model"] {
+                    if let Some(value) = response.get(key) {
+                        envelope[key] = value.clone();
+                    }
+                }
+            }
+        }
+        if let Some(sequence) = parsed
+            .as_ref()
+            .and_then(|value| value.get("sequence_number"))
+            .and_then(JsonValue::as_u64)
+        {
+            next_sequence = sequence + 1;
+        }
+        out.push_str(event);
+    }
+    let mut failure = json!({
+        "type": error.error_type,
+        "code": error.code.clone().unwrap_or_else(|| error.error_type.clone()),
+        "message": error.message,
+    });
+    if let Some(seconds) = error.retry_after_seconds {
+        failure["headers"] = json!({"retry-after": seconds.to_string()});
+    }
+    envelope["error"] = failure;
+    let failed = json!({
+        "type": "response.failed",
+        "sequence_number": next_sequence,
+        "response": envelope,
+    });
+    out.push_str(&format!("event: response.failed\ndata: {failed}\n\n"));
+    out
+}
+
 /// A mock provider's answer to a remote compaction (EP16): one `compaction`
 /// output item carrying `text` as its opaque `encrypted_content`.
 ///
@@ -2813,6 +2875,7 @@ fn remote_compaction_response(
         sse_data: None,
         serving_credential_account: None,
         provider_original: None,
+        rate_limit_absorbed: None,
     };
     match (kind, streaming) {
         (RemoteCompaction::CompactEndpoint, _) => json_response(json!({"output": [item]})),
@@ -2861,6 +2924,7 @@ fn remote_compaction_response(
                 sse_data: Some(sse_data),
                 serving_credential_account: None,
                 provider_original: None,
+                rate_limit_absorbed: None,
             }
         }
     }
@@ -3807,7 +3871,13 @@ impl ScenarioSession {
                                 // production proxy's retry after honoring
                                 // Retry-After) sees the next timeline entry.
                                 self.current_event_index = next_idx + 1;
-                                return self.generate_error_response(error.clone(), client_format);
+                                return self.generate_scripted_error(
+                                    error.clone(),
+                                    response_parts,
+                                    request,
+                                    client_format,
+                                    streaming,
+                                );
                             }
                             _ => {
                                 let part = self.response_element_to_response_part(element)?;
@@ -4819,7 +4889,13 @@ impl ScenarioSession {
                                 // timeline entry instead of replaying this
                                 // error indefinitely.
                                 self.current_event_index += 1;
-                                return self.generate_error_response(error.clone(), client_format);
+                                return self.generate_scripted_error(
+                                    error.clone(),
+                                    response_parts,
+                                    request,
+                                    client_format,
+                                    streaming,
+                                );
                             }
                             _ => {
                                 let part = self.response_element_to_response_part(element)?;
@@ -5521,6 +5597,7 @@ impl ScenarioSession {
                     sse_data: None,
                     serving_credential_account: None,
                     provider_original: None,
+                    rate_limit_absorbed: None,
                 })
             }
             crate::converters::ApiFormat::OpenAI => {
@@ -5551,6 +5628,7 @@ impl ScenarioSession {
                     sse_data: None,
                     serving_credential_account: None,
                     provider_original: None,
+                    rate_limit_absorbed: None,
                 })
             }
             crate::converters::ApiFormat::OpenAIResponses => {
@@ -5581,6 +5659,7 @@ impl ScenarioSession {
                     sse_data: None,
                     serving_credential_account: None,
                     provider_original: None,
+                    rate_limit_absorbed: None,
                 })
             }
         }
@@ -5628,6 +5707,7 @@ impl ScenarioSession {
                     sse_data: None,
                     serving_credential_account: None,
                     provider_original: None,
+                    rate_limit_absorbed: None,
                 })
             }
             crate::converters::ApiFormat::OpenAI => {
@@ -5658,6 +5738,7 @@ impl ScenarioSession {
                     sse_data: None,
                     serving_credential_account: None,
                     provider_original: None,
+                    rate_limit_absorbed: None,
                 })
             }
             crate::converters::ApiFormat::OpenAIResponses => {
@@ -5688,6 +5769,7 @@ impl ScenarioSession {
                     sse_data: None,
                     serving_credential_account: None,
                     provider_original: None,
+                    rate_limit_absorbed: None,
                 })
             }
         }
@@ -6150,6 +6232,7 @@ impl ScenarioSession {
             sse_data: None,
             serving_credential_account: None,
             provider_original: None,
+            rate_limit_absorbed: None,
         })
     }
 
@@ -6216,6 +6299,7 @@ impl ScenarioSession {
             sse_data: None,
             serving_credential_account: None,
             provider_original: None,
+            rate_limit_absorbed: None,
         })
     }
 
@@ -6275,6 +6359,7 @@ impl ScenarioSession {
             sse_data: None,
             serving_credential_account: None,
             provider_original: None,
+            rate_limit_absorbed: None,
         })
     }
 
@@ -6319,6 +6404,38 @@ impl ScenarioSession {
         }
     }
 
+    /// Answer a scripted `error` element.
+    ///
+    /// `parts_before` is the output the same `llmResponse` scripts before the
+    /// error. An `inStream` error for a streaming OpenAI Responses client is
+    /// delivered the way the provider delivers a mid-stream failure: a `200`
+    /// event stream carrying that output followed by `response.failed`
+    /// (`specs/Scenario-Format.md` § error). Every other error is an HTTP
+    /// error status and the earlier parts are not sent.
+    fn generate_scripted_error(
+        &self,
+        error_data: ErrorData,
+        parts_before: Vec<ResponsePart>,
+        request: Option<&ProxyRequest>,
+        client_format: crate::converters::ApiFormat,
+        streaming: bool,
+    ) -> Result<ProxyResponse> {
+        if !(error_data.in_stream
+            && streaming
+            && client_format == crate::converters::ApiFormat::OpenAIResponses)
+        {
+            return self.generate_error_response(error_data, client_format);
+        }
+        let aggregated = self.process_response_parts(parts_before, request)?;
+        let mut response = self.generate_streaming_response(aggregated, client_format)?;
+        let sse = response.sse_data.take().unwrap_or_default();
+        response.sse_data = Some(responses_stream_failed_instead_of_completed(
+            &sse,
+            &error_data,
+        ));
+        Ok(response)
+    }
+
     /// Generate error response from error data
     fn generate_error_response(
         &self,
@@ -6344,13 +6461,19 @@ impl ScenarioSession {
             }
             crate::converters::ApiFormat::OpenAI
             | crate::converters::ApiFormat::OpenAIResponses => {
-                serde_json::json!({
+                let mut payload = serde_json::json!({
                     "error": {
                         "type": error_data.error_type,
                         "message": error_data.message,
                         "details": error_data.details
                     }
-                })
+                });
+                // OpenAI clients (Codex among them) classify a failure by
+                // `error.code`, so a scripted code is carried there.
+                if let Some(code) = &error_data.code {
+                    payload["error"]["code"] = serde_json::json!(code);
+                }
+                payload
             }
         };
 
@@ -6361,6 +6484,7 @@ impl ScenarioSession {
             sse_data: None,
             serving_credential_account: None,
             provider_original: None,
+            rate_limit_absorbed: None,
         })
     }
 
@@ -7076,6 +7200,7 @@ impl ScenarioSession {
             sse_data: Some(sse_data),
             serving_credential_account: None,
             provider_original: None,
+            rate_limit_absorbed: None,
         })
     }
 
@@ -10437,6 +10562,80 @@ timeline:
                 "required": ["path"]
             }
         })
+    }
+
+    /// An `inStream` error turns a scripted Responses stream into the
+    /// provider's mid-stream failure: the deltas stay, nothing is completed,
+    /// and `response.failed` carries the scripted code, message and delay.
+    #[test]
+    fn in_stream_error_interrupts_the_scripted_stream() {
+        let event = |kind: &str, extra: JsonValue| {
+            let mut value = json!({"type": kind, "sequence_number": 0});
+            for (key, field) in extra.as_object().unwrap() {
+                value[key] = field.clone();
+            }
+            format!("event: {kind}\ndata: {value}\n\n")
+        };
+        let sse = [
+            event(
+                "response.created",
+                json!({"response": {"id": "resp-1", "model": "m"}}),
+            ),
+            event(
+                "response.output_text.delta",
+                json!({"delta": "partial", "sequence_number": 1}),
+            ),
+            event(
+                "response.output_text.done",
+                json!({"text": "partial", "sequence_number": 2}),
+            ),
+            event(
+                "response.output_item.done",
+                json!({"item": {}, "sequence_number": 3}),
+            ),
+            event(
+                "response.completed",
+                json!({"response": {"id": "resp-1"}, "sequence_number": 4}),
+            ),
+            "data: [DONE]\n\n".to_string(),
+        ]
+        .concat();
+        let error = ErrorData {
+            error_type: "server_error".to_string(),
+            status_code: None,
+            message: "busy".to_string(),
+            details: None,
+            retry_after_seconds: Some(3),
+            code: Some("server_is_overloaded".to_string()),
+            in_stream: true,
+        };
+        let failed = responses_stream_failed_instead_of_completed(&sse, &error);
+        assert!(failed.contains("response.output_text.delta"), "{failed}");
+        for absent in [
+            "output_text.done",
+            "output_item.done",
+            "response.completed",
+            "[DONE]",
+        ] {
+            assert!(
+                !failed.contains(absent),
+                "{absent} must be dropped: {failed}"
+            );
+        }
+        let last = failed.trim_end().rsplit("\n\n").next().unwrap();
+        assert!(last.starts_with("event: response.failed\n"), "{last}");
+        let data: JsonValue =
+            serde_json::from_str(last.lines().find_map(|l| l.strip_prefix("data: ")).unwrap())
+                .unwrap();
+        assert_eq!(data["response"]["id"], "resp-1");
+        assert_eq!(data["response"]["status"], "failed");
+        assert_eq!(data["response"]["error"]["code"], "server_is_overloaded");
+        assert_eq!(data["response"]["error"]["message"], "busy");
+        assert_eq!(data["response"]["error"]["headers"]["retry-after"], "3");
+        assert_eq!(
+            data["sequence_number"], 2,
+            "contiguous with the events kept"
+        );
     }
 
     /// Codex 0.144 moved its WebSocket tool catalog from the request root to a

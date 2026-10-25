@@ -782,6 +782,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[serial_test::parallel(env)]
     fn internal_errors_do_not_expose_diagnostic_detail_to_clients() {
         let upstream = "POST https://gitlab.internal/oauth/token: connection refused";
         let problem = ServerError::Internal(upstream.to_string()).to_problem();

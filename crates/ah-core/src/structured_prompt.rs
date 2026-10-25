@@ -583,6 +583,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn launcher_replay_cache_deduplicates_terminal_operations_and_bounds_memory() {
         let mut log = FailureLog::new("launcher-replay-cache");
         let cache = PromptOperationReplayCache::with_capacity(2);
@@ -640,6 +641,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn launcher_replay_cache_recovers_from_mutex_poisoning() {
         let mut log = FailureLog::new("launcher-replay-cache-poison");
         let cache = PromptOperationReplayCache::with_capacity(2);
@@ -666,6 +668,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn missing_prompt_subscriber_is_unavailable() {
         let mut log = FailureLog::new("missing-subscriber");
         let registry = PromptSubscriberRegistry::new();
@@ -682,6 +685,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn closed_prompt_subscriber_is_pruned_and_unavailable() {
         let mut log = FailureLog::new("closed-subscriber");
         let registry = PromptSubscriberRegistry::new();
@@ -700,6 +704,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn revoked_prompt_subscriber_drops_the_launcher_readiness_lease() {
         let mut log = FailureLog::new("revoked-subscriber");
         let registry = PromptSubscriberRegistry::new();
@@ -730,6 +735,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn prompt_subscriber_write_failure_propagates_and_is_pruned() {
         let mut log = FailureLog::new("write-failure");
         let registry = PromptSubscriberRegistry::new();
@@ -754,6 +760,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    #[serial_test::parallel(env)]
     async fn unacknowledged_prompt_subscriber_is_bounded_and_pruned() {
         let mut log = FailureLog::new("unacknowledged-subscriber");
         let registry = PromptSubscriberRegistry::new();
@@ -779,6 +786,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    #[serial_test::parallel(env)]
     async fn stalled_prompt_socket_write_is_bounded_and_acknowledged_as_failure() {
         let mut log = FailureLog::new("stalled-socket-write");
         let (mut writer, _unread_peer) = tokio::io::duplex(16);
@@ -809,6 +817,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn malformed_prompt_ack_is_ambiguous_not_retryable_rejection() {
         let mut log = FailureLog::new("malformed-ack");
         let (mut server, mut consumer) = tokio::io::duplex(4096);
@@ -852,6 +861,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn post_dispatch_uncertainty_ack_cannot_become_retryable_rejection() {
         let mut log = FailureLog::new("uncertain-ack");
         let (mut server, mut consumer) = tokio::io::duplex(4096);
@@ -896,6 +906,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn replacement_subscriber_is_exclusive_and_cannot_duplicate_delivery() {
         let mut log = FailureLog::new("exclusive-replacement");
         let registry = PromptSubscriberRegistry::new();
@@ -932,6 +943,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn replacement_during_in_flight_delivery_finishes_old_then_uses_new_exclusively() {
         let mut log = FailureLog::new("exclusive-in-flight-replacement");
         let registry = PromptSubscriberRegistry::new();
@@ -992,6 +1004,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    #[serial_test::parallel(env)]
     async fn concurrent_prompts_are_serialized_before_ack_deadlines_start() {
         let mut log = FailureLog::new("concurrent-delivery-serialization");
         let registry = PromptSubscriberRegistry::new();

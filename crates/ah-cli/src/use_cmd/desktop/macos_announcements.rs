@@ -379,6 +379,7 @@ mod tests {
     /// `c.is_whitespace()` alone: the control-character cases fail with the
     /// `\u{1}` still embedded in the text.
     #[test]
+    #[serial_test::parallel(env)]
     fn announcements_normalize_control_characters_and_whitespace_runs() {
         assert_eq!(
             normalize_announcement("Status:  Saved"),
@@ -415,6 +416,7 @@ mod tests {
     /// "Alert: the selected row was deleted" case fails with
     /// `left: State, right: Alert`.
     #[test]
+    #[serial_test::parallel(env)]
     fn announcement_kinds_match_the_shared_classifier_precedence() {
         assert_eq!(
             classify_kind("Alert: changes were saved"),
@@ -453,6 +455,7 @@ mod tests {
     /// exported symbols, so the string literals *are* the binding: nothing at
     /// link time would notice a typo, and the capture would simply never fire.
     #[test]
+    #[serial_test::parallel(env)]
     fn the_ax_notification_constants_match_the_sdk_spelling() {
         assert_eq!(
             AX_ANNOUNCEMENT_REQUESTED_NOTIFICATION, "AXAnnouncementRequested",

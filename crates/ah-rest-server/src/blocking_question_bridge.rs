@@ -422,6 +422,7 @@ mod tests {
 
     /// The registry records the allow option and correlates it by request id.
     #[test]
+    #[serial_test::parallel(env)]
     fn registry_records_allow_option() {
         let registry = ParkedQuestionRegistry::new();
         registry.park("sess-1", "req-1", &confirmation_question());
@@ -434,6 +435,7 @@ mod tests {
     /// session routes to the bridge, which releases the held RPC by selecting the
     /// allow option. This is the connected pipe M8 wires end-to-end.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn deliver_releases_parked_question_via_answer_question() {
         // A real RestAcpClient in non-auto-approve mode holds the RPC.
         let acp = RestAcpClient::with_config(crate::acp_client::RestAcpClientConfig {

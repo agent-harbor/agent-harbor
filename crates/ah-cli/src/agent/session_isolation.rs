@@ -551,6 +551,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[serial_test::parallel(env)]
     fn default_config_is_conservative() {
         let c = SessionIsolationConfig::default();
         assert!(
@@ -563,6 +564,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn default_untrusted_gets_fresh_per_session_boundary() {
         let c = SessionIsolationConfig::default();
         let d = decide_isolation(&c, TenantTrust::MutuallyUntrusted, "tenant-a");
@@ -586,6 +588,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn relaxed_untrusted_warns() {
         let c = SessionIsolationConfig {
             allow_cross_tenant_bare_executor_sharing: true,
@@ -597,6 +600,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn relaxed_trusted_same_org_no_warn() {
         let c = SessionIsolationConfig {
             allow_cross_tenant_bare_executor_sharing: true,
@@ -611,6 +615,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn is_truthy_accepts_common_forms() {
         for v in ["1", "true", "TRUE", "Yes", "on"] {
             assert!(is_truthy(v), "{v} should be truthy");
@@ -625,6 +630,7 @@ mod tests {
     /// session access uses a short-lived capability, not a long-lived machine
     /// identity.
     #[test]
+    #[serial_test::parallel(env)]
     fn hosted_untrusted_tenants_never_share_bare_executor() {
         // Even with the relaxation knob explicitly ON and "trusted same-org"
         // asserted, hosted mode forces the fresh per-session boundary for BOTH

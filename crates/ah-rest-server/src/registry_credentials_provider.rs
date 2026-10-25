@@ -473,6 +473,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn the_worst_window_is_the_limiting_one_else_the_fullest() {
         // Nothing to choose: no windows, or only a credits balance.
         assert_eq!(worst_window(&[]), None);

@@ -456,6 +456,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[serial_test::parallel(env)]
     fn relay_secrets_parse_and_redact() {
         let secrets = RelaySecrets::from_env_values(
             Some("key-0123456789abcdef"),
@@ -503,6 +504,7 @@ mod tests {
     /// not normalise it); any change to the timestamp, the body or the key
     /// fails, and so does a malformed signature.
     #[test]
+    #[serial_test::parallel(env)]
     fn sendgrid_ecdsa_signature_verifies_and_rejects_tampering() {
         use p256::ecdsa::signature::Signer as _;
         let signing = sendgrid_test_key();

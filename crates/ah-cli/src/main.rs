@@ -316,7 +316,17 @@ async fn run() -> Result<()> {
                     {
                         use std::io::Write as _;
                         let mut stdout = std::io::stdout();
-                        writeln!(stdout, "{}", lifecycle.session_id())?;
+                        // Line 1: the session id. Line 2: the environment
+                        // the agent would receive, for the tests of the
+                        // agent-owned session. One write, so a reader that
+                        // takes only the first line and closes the pipe
+                        // cannot make the second one fail.
+                        let set: std::collections::BTreeMap<String, String> =
+                            lifecycle.env_pairs().into_iter().collect();
+                        let env = serde_json::json!({"set": set, "unset": lifecycle.env_unset()});
+                        stdout
+                            .write_all(format!("{}\n{env}\n", lifecycle.session_id()).as_bytes())?;
+                        stdout.flush()?;
                     }
                     let hold_ms = std::env::var("AH_AGENT_START_WITH_DESKTOP_PROBE_HOLD_MS")
                         .ok()

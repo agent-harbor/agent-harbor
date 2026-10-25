@@ -136,12 +136,14 @@ mod tests {
     /// fails if a drive-qualified `HOME` is not taken for an absolute one (the
     /// managed home then kept every build cache).
     #[test]
+    #[serial_test::parallel(env)]
     fn unset_xdg_cache_home_resolves_to_the_launchers_home_cache() {
         let env = as_map(developer_cache_env(env_of(&[("HOME", &abs("/home/dev"))])));
         assert_eq!(env, xdg_cache_home("/home/dev/.cache"));
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn explicit_launcher_locations_are_passed_on() {
         let env = as_map(developer_cache_env(env_of(&[
             ("HOME", &abs("/home/dev")),
@@ -164,6 +166,7 @@ mod tests {
     /// tools would agree on; it is dropped rather than resolved against the
     /// agent's working directory.
     #[test]
+    #[serial_test::parallel(env)]
     fn relative_values_are_not_passed_on() {
         let env = as_map(developer_cache_env(env_of(&[
             ("HOME", &abs("/home/dev")),
@@ -174,6 +177,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn no_home_and_no_cache_dir_sets_nothing() {
         assert!(developer_cache_env(env_of(&[])).is_empty());
     }

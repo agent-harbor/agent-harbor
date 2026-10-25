@@ -47,6 +47,10 @@ pub struct DoctorArgs {
 pub struct CapabilityReport {
     pub host: String,
     pub execution_mode: String,
+    /// The desktop substrate that answered: `native` or `guiassert`
+    /// (specs/Computer-Use/Computer-Use.md § "Capability Discovery"), so a
+    /// caller can tell which implementation the platform default selected.
+    pub substrate: &'static str,
     pub capabilities: Vec<CapabilityEntry>,
 }
 
@@ -286,6 +290,7 @@ fn build_linux_report() -> CapabilityReport {
     CapabilityReport {
         host,
         execution_mode,
+        substrate: super::substrate::DesktopSubstrate::Native.as_str(),
         capabilities: caps,
     }
 }
@@ -443,6 +448,7 @@ pub(crate) fn render_human(report: &CapabilityReport) {
     println!("========================");
     println!("Host:            {}", report.host);
     println!("Execution mode:  {}", report.execution_mode);
+    println!("Substrate:       {}", report.substrate);
     println!();
     println!("{:<25} {:<14} DETAILS", "FEATURE", "STATE");
     println!("{}", "-".repeat(70));
@@ -490,6 +496,7 @@ impl DoctorArgs {
                 let report = CapabilityReport {
                     host: std::env::consts::OS.to_string(),
                     execution_mode: "native".to_string(),
+                    substrate: super::substrate::DesktopSubstrate::Native.as_str(),
                     capabilities: vec![],
                 };
                 println!("{}", serde_json::to_string_pretty(&report)?);
@@ -571,6 +578,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn ffmpeg_formats_parser_requires_input_demuxer_token() {
         let formats = "\
  D  x11grab         X11 screen capture\n\
@@ -590,6 +598,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn appium_driver_parser_requires_linux_driver_key() {
         assert!(appium_driver_list_has_linux_driver(
             r#"{"linux":{"pkgName":"selenium-webdriver-at-spi"}}"#
@@ -602,6 +611,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn tree_dependencies_report_linux_atspi_runtime_name() {
         let entry = build_entry(
             "tree.read",
@@ -626,6 +636,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn build_entry_reports_all_missing_dependencies() {
         let entry = build_entry(
             "screenshot",
@@ -641,6 +652,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn build_entry_reports_stopped_appium_server_as_service_not_running() {
         let entry = build_entry(
             "tree.read",
@@ -659,8 +671,9 @@ mod tests {
     }
 
     #[test]
-    #[serial_test::serial(desktop_doctor_env)]
+    #[serial_test::serial(env, desktop_doctor_env)]
     fn managed_desktop_session_satisfies_appium_server_probe() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let log = write_test_log(
             "managed-desktop-session-appium-probe",
             "verifies ah desktop doctor treats a live managed WebDriver endpoint as tree service availability\n",
@@ -715,8 +728,9 @@ mod tests {
     }
 
     #[test]
-    #[serial_test::serial(desktop_doctor_env)]
+    #[serial_test::serial(env, desktop_doctor_env)]
     fn managed_desktop_session_without_seat0_degrades_tree_write() {
+        let _env = crate::test_env::EnvSnapshot::take();
         use std::os::unix::fs::PermissionsExt;
 
         let log = write_test_log(
@@ -891,6 +905,7 @@ fn build_macos_report() -> CapabilityReport {
     CapabilityReport {
         host: "macos".to_string(),
         execution_mode: "local".to_string(),
+        substrate: super::substrate::DesktopSubstrate::Native.as_str(),
         capabilities,
     }
 }

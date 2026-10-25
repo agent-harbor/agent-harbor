@@ -759,6 +759,7 @@ dependencies = [
 name = "ah-account-limits"
 version = "0.6.16"
 dependencies = [
+ "ah-breakage-report",
  "ah-cred-test-server",
  "ah-domain-types",
  "async-trait",
@@ -1613,6 +1614,7 @@ dependencies = [
  "llm-api-proxy",
  "nix 0.29.0",
  "portable-pty",
+ "reqwest 0.12.28",
  "rustls-pemfile 2.2.0",
  "serde",
  "serde_json",
@@ -1623,6 +1625,7 @@ dependencies = [
  "toml 0.8.2",
  "tracing",
  "tracing-subscriber",
+ "which 7.0.3",
  "windows-sys 0.60.2",
 ]
 
@@ -1813,6 +1816,7 @@ dependencies = [
  "sandbox-proto",
  "serde",
  "serde_json",
+ "serial_test",
  "sha2 0.10.9",
  "sqlx",
  "tempfile",
@@ -3468,6 +3472,7 @@ dependencies = [
  "ah-domain-types",
  "ah-egress-broker",
  "ah-endpoint-broker",
+ "ah-enroll-config",
  "ah-execution-profiles",
  "ah-executor-control-proto",
  "ah-extensions",
@@ -3556,6 +3561,7 @@ dependencies = [
  "rustls 0.23.40",
  "rustls-native-certs 0.8.4",
  "rustls-pemfile 2.2.0",
+ "same-file",
  "serde",
  "serde_json",
  "serde_yaml",
@@ -12041,6 +12047,7 @@ version = "0.6.16"
 dependencies = [
  "ah-account-limits",
  "ah-agents",
+ "ah-breakage-report",
  "ah-cmdtrace-allowlist",
  "ah-command-trace-proto",
  "ah-command-trace-server",

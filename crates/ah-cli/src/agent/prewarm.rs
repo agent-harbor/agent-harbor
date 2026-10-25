@@ -474,6 +474,7 @@ mod tests {
     /// against a FIXED instant (no wall clock, no DB) so the boundaries are
     /// deterministic: a task is warmed iff `now ∈ [fire - lead, fire)`.
     #[test]
+    #[serial_test::parallel(env)]
     fn within_lead_window_logic() {
         let lead = ChronoDuration::minutes(5);
         let fire = DateTime::parse_from_rfc3339("2026-06-11T01:00:00Z")
@@ -627,6 +628,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn cloud_warm_pool_creates_agent_ssh_user_vm() {
         let cloud = Arc::new(RecordingCloudOrchestrator::default());
         let orchestrator: Arc<dyn CloudOrchestrator> = cloud.clone();

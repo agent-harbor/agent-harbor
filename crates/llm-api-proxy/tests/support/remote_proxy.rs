@@ -615,6 +615,9 @@ impl ProxySetup {
             // The key stays in ca-key.pem (debug builds only): a test never
             // touches the login Keychain or the Secret Service (RLP-AREQ3).
             .env(ah_proxy_ca_custody::TEST_KEY_IN_FILE_ENV, "1")
+            // Nothing the proxy calls itself may reach a real provider: a host
+            // not routed to a simulator is refused (ah_credentials::outbound_guard).
+            .env(ah_credentials::outbound_guard::LOOPBACK_ONLY_ENV, "1")
             .args(["--listen", "127.0.0.1:0"])
             .arg("--state-dir")
             .arg(&self.state_dir)
@@ -661,6 +664,9 @@ impl ProxySetup {
     pub fn rotate_ca(&self, log: &mut TestLog) {
         let output = Command::new(proxy_binary())
             .env(ah_proxy_ca_custody::TEST_KEY_IN_FILE_ENV, "1")
+            // Nothing the proxy calls itself may reach a real provider: a host
+            // not routed to a simulator is refused (ah_credentials::outbound_guard).
+            .env(ah_credentials::outbound_guard::LOOPBACK_ONLY_ENV, "1")
             .args(["serve-remote", "rotate-ca", "--state-dir"])
             .arg(&self.state_dir)
             .args(["--public-name", PUBLIC_NAME])

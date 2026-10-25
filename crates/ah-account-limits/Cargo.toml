@@ -18,13 +18,21 @@ repository.workspace = true
 # dependency closure.
 
 [features]
-# Honours `AH_ACCOUNT_LIMITS_TEST_ANTHROPIC_BASE_URL` (a loopback fixture in
-# place of `api.anthropic.com`) in `AnthropicOauthUsageCollector::for_daemon`.
+# Honours the `AH_ACCOUNT_LIMITS_TEST_*_BASE_URL` overrides (a loopback fixture
+# in place of each provider origin; `api_collectors::BASE_URL_OVERRIDE_ENVS`) in
+# the collectors' `for_daemon` constructors.
 # Only test builds enable it (`ah-cli`'s dev-dependency): a shipped daemon
 # sends an account's OAuth token to the provider's origin and nowhere else.
 test-support = []
 
 [dependencies]
+# The breakage report contract (milestone AL22): the field path builder and
+# the event builder a drift detail is made with, and the registry its
+# surfaces are checked against. Default features only, which are pure (no
+# I/O, no network) and reach no credential crate
+# (`tests/dependency_closure.rs`); the outbox and the sender stay with the
+# daemon.
+ah-breakage-report = { workspace = true }
 # `AgentSoftware`, the agent half of an account id and of `limit_provider_for`.
 ah-domain-types = { workspace = true }
 # The `AccountLimitCollector` trait (milestone AL10).

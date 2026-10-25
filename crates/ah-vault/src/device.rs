@@ -432,6 +432,123 @@ pub fn generate_device() -> GeneratedDevice {
     }
 }
 
+/// On-disk format version of [`PendingDeviceEnrollment`].
+const PENDING_ENROLLMENT_FORMAT_VERSION: u8 = 1;
+/// Length of a pending enrollment's own Secret Key and Argon2id salt (the
+/// sizes `umk.json` uses).
+const PENDING_SECRET_KEY_LEN: usize = 32;
+const PENDING_SALT_LEN: usize = 16;
+
+/// A device enrollment request this host posted to a server's relay and has
+/// not joined with yet (`vault/pending-enrollment.json`), so that a later
+/// `ah credentials device enroll` resumes it instead of posting another one
+/// (`specs/Self-Hosted-Fleet.md` § 3.6.1).
+///
+/// The device keypair's private half is protected exactly as a joined
+/// device's is in `this-device.json` and `umk.json`: wrapped under a Root
+/// Unlock Key derived from the passphrase the operator chose for this device
+/// (Argon2id Two-Secret Key Derivation with a Secret Key and salt of its own,
+/// stored beside it), in an owner-only file in the owner-only vault directory.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PendingDeviceEnrollment {
+    /// On-disk format version.
+    pub version: u8,
+    /// The server whose relay holds the request (its base URL).
+    pub server: String,
+    /// The request as posted (public keys, name, fingerprint, self-signature).
+    pub request: EnrollmentRequest,
+    /// The `--vault-fingerprint` pin the request was posted with, kept so that
+    /// resuming without it still refuses a grant from another vault.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expect_vault_fingerprint: Option<String>,
+    /// When this host posted the request (Unix milliseconds).
+    pub posted_at_ms: i64,
+    /// Argon2id parameters (cost and salt) of the Root Unlock Key.
+    pub kdf: Argon2Params,
+    /// The Secret Key half of the Two-Secret Key Derivation.
+    #[serde(with = "crate::hex::vec")]
+    pub secret_key: Vec<u8>,
+    /// The device X25519 private key wrapped under the Root Unlock Key.
+    #[serde(with = "crate::hex::vec")]
+    pub wrapped_x25519_secret: Vec<u8>,
+    /// The device Ed25519 signing seed wrapped under the Root Unlock Key.
+    #[serde(with = "crate::hex::vec")]
+    pub wrapped_ed25519_seed: Vec<u8>,
+}
+
+impl PendingDeviceEnrollment {
+    /// Seal `generated` (whose posted request is `request`) under `passphrase`.
+    pub fn seal(
+        generated: &GeneratedDevice,
+        request: &EnrollmentRequest,
+        server: &str,
+        expect_vault_fingerprint: Option<&str>,
+        posted_at_ms: i64,
+        passphrase: &str,
+    ) -> Result<Self> {
+        if request.id != generated.id
+            || request.x25519_public != generated.x25519_public()
+            || request.ed25519_public != generated.ed25519_public()
+        {
+            return Err(VaultError::Malformed(
+                "the enrollment request is for another device keypair",
+            ));
+        }
+        let mut secret_key = vec![0u8; PENDING_SECRET_KEY_LEN];
+        OsRng.fill_bytes(&mut secret_key);
+        let mut salt = vec![0u8; PENDING_SALT_LEN];
+        OsRng.fill_bytes(&mut salt);
+        let kdf = Argon2Params::recommended(salt);
+        let ruk = derive_root_unlock_key(passphrase.as_bytes(), &secret_key, &kdf)?;
+        let wrapped_x25519_secret =
+            wrap_dek(&ruk, &SymmetricKey::from_bytes(*generated.x25519_secret))?;
+        let wrapped_ed25519_seed =
+            wrap_dek(&ruk, &SymmetricKey::from_bytes(*generated.ed25519_seed))?;
+        Ok(Self {
+            version: PENDING_ENROLLMENT_FORMAT_VERSION,
+            server: server.to_string(),
+            request: request.clone(),
+            expect_vault_fingerprint: expect_vault_fingerprint.map(str::to_string),
+            posted_at_ms,
+            kdf,
+            secret_key,
+            wrapped_x25519_secret,
+            wrapped_ed25519_seed,
+        })
+    }
+
+    /// Open the sealed keypair with `passphrase`. A wrong passphrase fails
+    /// with `Crypto(Decryption)`; keys that do not regenerate the request's
+    /// public keys fail as malformed.
+    pub fn open(&self, passphrase: &str) -> Result<GeneratedDevice> {
+        if self.version != PENDING_ENROLLMENT_FORMAT_VERSION {
+            return Err(VaultError::Malformed(
+                "unsupported pending enrollment version",
+            ));
+        }
+        let ruk = derive_root_unlock_key(passphrase.as_bytes(), &self.secret_key, &self.kdf)?;
+        let x25519_secret = unwrap_dek(&ruk, &self.wrapped_x25519_secret)?;
+        let ed25519_seed = unwrap_dek(&ruk, &self.wrapped_ed25519_seed)?;
+        let generated = GeneratedDevice {
+            id: self.request.id.clone(),
+            keypair: DeviceKeypair {
+                x25519: RecipientKeypair::from_secret_bytes(*x25519_secret.as_bytes()),
+                ed25519: ProvenanceSigner::from_seed(*ed25519_seed.as_bytes()),
+            },
+            x25519_secret: Zeroizing::new(*x25519_secret.as_bytes()),
+            ed25519_seed: Zeroizing::new(*ed25519_seed.as_bytes()),
+        };
+        if generated.x25519_public() != self.request.x25519_public
+            || generated.ed25519_public() != self.request.ed25519_public
+        {
+            return Err(VaultError::Malformed(
+                "the pending enrollment's keys do not match its request",
+            ));
+        }
+        Ok(generated)
+    }
+}
+
 // =============================================================================
 // Enrollment request / upload payloads
 // =============================================================================
@@ -641,6 +758,65 @@ mod tests {
     use crate::vault::Vault;
     use ah_vault_crypto::CryptoError;
     use ah_vault_crypto::wrap::unwrap_with_recipient as unwrap_umk_with_device;
+
+    /// A pending enrollment opens, with the passphrase it was sealed under, to
+    /// the same device (id and both keys); another passphrase opens nothing; a
+    /// request for other keys is never sealed with this keypair; and the vault
+    /// saves it owner-only, reads it back and clears it.
+    #[test]
+    fn pending_enrollment_round_trips_under_its_passphrase_only() {
+        let generated = generate_device();
+        let request = new_enrollment_request(&generated, "joiner");
+        let pending = PendingDeviceEnrollment::seal(
+            &generated,
+            &request,
+            "https://hub.example.test",
+            Some("ABCD:ABCD:ABCD:ABCD"),
+            1,
+            "joiner-passphrase",
+        )
+        .expect("seal");
+        let opened = pending.open("joiner-passphrase").expect("open");
+        assert_eq!(opened.id, generated.id);
+        assert_eq!(opened.x25519_public(), generated.x25519_public());
+        assert_eq!(opened.ed25519_public(), generated.ed25519_public());
+        assert!(matches!(
+            pending.open("another-passphrase"),
+            Err(VaultError::Crypto(CryptoError::Decryption))
+        ));
+        let other = new_enrollment_request(&generate_device(), "other");
+        assert!(
+            PendingDeviceEnrollment::seal(&generated, &other, "s", None, 1, "p").is_err(),
+            "a request for other keys is refused"
+        );
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let vault = Vault::open(dir.path().join("credentials"));
+        assert!(vault.pending_enrollment().expect("read").is_none());
+        vault.save_pending_enrollment(&pending).expect("save");
+        let read = vault.pending_enrollment().expect("read").expect("saved");
+        assert_eq!(read.request.id, request.id);
+        assert_eq!(
+            read.expect_vault_fingerprint.as_deref(),
+            Some("ABCD:ABCD:ABCD:ABCD")
+        );
+        assert_eq!(
+            read.open("joiner-passphrase").expect("open").id,
+            generated.id
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(vault.pending_enrollment_path())
+                .expect("stat")
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        vault.clear_pending_enrollment().expect("clear");
+        vault.clear_pending_enrollment().expect("clearing twice is fine");
+        assert!(vault.pending_enrollment().expect("read").is_none());
+    }
 
     /// A realistic registry payload reused across device tests.
     fn payload() -> Vec<u8> {

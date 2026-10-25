@@ -350,6 +350,7 @@ mod tests {
 
     /// Test MessageAwareConfig creation.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_config_creation() {
         let config = MessageAwareConfig::new(AgentType::ClaudeCode);
         assert!(config.detection_enabled);
@@ -361,6 +362,7 @@ mod tests {
 
     /// Test conversion functions.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_to_session_event() {
         let msg = DetectedAgentMessage::new("Test message".to_string(), 100, 200);
 
@@ -382,6 +384,7 @@ mod tests {
 
     /// Test observed event kind conversion.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_to_observed_event_kind() {
         let msg = DetectedAgentMessage::new("Test".to_string(), 0, 10).with_thinking(true);
 
@@ -400,6 +403,7 @@ mod tests {
 
     /// Test full observed event creation.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_to_observed_event() {
         let msg = DetectedAgentMessage::new("Content".to_string(), 50, 100);
 

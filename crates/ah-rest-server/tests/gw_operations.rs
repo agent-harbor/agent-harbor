@@ -100,8 +100,10 @@
 use std::{
     collections::HashMap,
     fs::{self, File},
+    future::Future,
     io::Write as _,
     path::{Path, PathBuf},
+    pin::Pin,
     sync::Arc,
     time::Duration,
 };
@@ -257,11 +259,38 @@ impl Default for ReplicaOptions {
 /// A sweep interval no scenario outlasts.
 const QUIET_SWEEP_INTERVAL: Duration = Duration::from_secs(3600);
 
-async fn start_server(temp: &Path) -> anyhow::Result<RunningServer> {
-    start_server_with(temp, ReplicaOptions::default()).await
+/// A future that lives on the heap.
+type HeapFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+/// Builds the future `make` returns and moves it to the heap, both inside
+/// this function's own short-lived frame.
+///
+/// An unoptimized build gives every temporary of an async body its own slot
+/// in that body's poll frame, so a future built inline by the body that
+/// awaits it — even one passed straight to `Box::pin` — makes that poll frame
+/// as large as the future, for as long as the body runs. The server's startup
+/// futures, and the scenario sections that await them, are large enough that
+/// such frames nested on one test thread outgrow its default stack; built
+/// here, they cost their awaiting frames one pointer each.
+fn on_heap<'a, Fut>(make: impl FnOnce() -> Fut) -> HeapFuture<'a, Fut::Output>
+where
+    Fut: Future + Send + 'a,
+{
+    Box::pin(make())
 }
 
-async fn start_server_with(temp: &Path, options: ReplicaOptions) -> anyhow::Result<RunningServer> {
+fn start_server(temp: &Path) -> HeapFuture<'_, anyhow::Result<RunningServer>> {
+    start_server_with(temp, ReplicaOptions::default())
+}
+
+fn start_server_with(
+    temp: &Path,
+    options: ReplicaOptions,
+) -> HeapFuture<'_, anyhow::Result<RunningServer>> {
+    on_heap(move || start_replica(temp, options))
+}
+
+async fn start_replica(temp: &Path, options: ReplicaOptions) -> anyhow::Result<RunningServer> {
     let config = ServerConfig {
         bind_addr: "127.0.0.1:0".parse()?,
         database_path: temp.join("rest.sqlite").to_string_lossy().to_string(),
@@ -279,18 +308,18 @@ async fn start_server_with(temp: &Path, options: ReplicaOptions) -> anyhow::Resu
         operation_dispatch_probe: options.probe.map(|gate| gate as Arc<dyn OperationDispatchProbe>),
         ..ServerConfig::default()
     };
-    let deps = DefaultServerDependencies::new_read_only(config.clone()).await?;
+    let deps = on_heap(|| DefaultServerDependencies::new_read_only(config.clone())).await?;
     let (state, _abort_handles) = deps.into_state_with_abort_handles();
     let sdk_issuer = Arc::clone(&state.sdk_tokens);
     let session_store = Arc::clone(&state.session_store);
     let db = Arc::clone(&state.db);
     let replica_state = state.clone();
-    let server = Server::with_state(config, state).await?;
-    let bound = server.bind().await?;
+    let server = on_heap(move || Server::with_state(config, state)).await?;
+    let bound = on_heap(move || server.bind()).await?;
     let base_url = format!("http://{}", bound.local_addr());
-    let handle = tokio::spawn(async move {
+    let handle = tokio::spawn(on_heap(move || async move {
         bound.serve().await.expect("server should run");
-    });
+    }));
     let http = Client::new();
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     loop {
@@ -1038,28 +1067,45 @@ fn assert_driver(name: &str, key: &str, progress: &Value, result: &Value, unsupp
 // The milestone verification
 // ---------------------------------------------------------------------------
 
-/// The scenario is one long async body whose future is larger than a test
-/// thread's default stack in an unoptimized build, so it runs on a dedicated
-/// thread with an explicit stack and its own runtime.
-#[test]
-fn e2e_gw_operation_contract_and_idempotency() -> anyhow::Result<()> {
-    std::thread::Builder::new()
-        .name("gw1-e2e".to_string())
-        .stack_size(64 * 1024 * 1024)
-        .spawn(|| {
-            tokio::runtime::Builder::new_multi_thread()
-                .enable_all()
-                .build()?
-                .block_on(Box::pin(operation_contract_and_idempotency()))
-        })?
-        .join()
-        .map_err(|_| anyhow::anyhow!("the scenario thread panicked"))?
+/// The milestone scenario, sections 1-9 in order (see the module docs).
+///
+/// Each section is its own async function, whose future the scenario builds
+/// on the heap ([`on_heap`]). As one body, the scenario's unoptimized poll
+/// frame held a slot for every temporary of every section at once and
+/// outgrew a test thread's default stack; split, each frame holds one
+/// section's.
+#[tokio::test(flavor = "multi_thread")]
+async fn e2e_gw_operation_contract_and_idempotency() -> anyhow::Result<()> {
+    on_heap(operation_contract_and_idempotency).await
+}
+
+/// The operation section 4 records under `impl/M2`, which sections 6 and 7
+/// act on.
+struct ImplOperation {
+    id: String,
+    session: String,
+}
+
+/// A session operation for the plain reviewer role under `key`.
+fn session_op(key: &str) -> Value {
+    json!({
+        "contractVersion": 1, "kind": "session", "key": key,
+        "role": "reviewer", "prompt": "Review it."
+    })
+}
+
+/// The reviewer operation section 9 races the gated holder's dispatch of.
+fn review_once(key: &str) -> Value {
+    json!({
+        "contractVersion": 1, "kind": "session", "key": key,
+        "role": "reviewer", "prompt": "Review it, once."
+    })
 }
 
 async fn operation_contract_and_idempotency() -> anyhow::Result<()> {
     let mut log = TestLog::new("operation-contract-and-idempotency");
     let temp = tempfile::tempdir()?;
-    let mut server = start_server(temp.path()).await?;
+    let server = start_server(temp.path()).await?;
     server.advertise("linux-executor", &[feature("os.linux")]).await;
 
     let workspace = temp.path().join("workspace");
@@ -1073,15 +1119,38 @@ async fn operation_contract_and_idempotency() -> anyhow::Result<()> {
         Some(json!({ "total": 200000, "unit": "tokens" })),
     )
     .await?;
-    let manager = server.manager_token(&task_id);
-    let reviewer = server.role_token(&task_id, "reviewer");
     log.record(format!(
         "task={task_id} other={other_task} budget={budget_task}"
     ));
 
+    on_heap(|| negotiate_capabilities(&mut log, &server, &task_id)).await?;
+    on_heap(|| drive_compatible_sdk_clients(&mut log, &server, temp.path(), &task_id)).await?;
+    on_heap(|| refuse_incompatible_requests(&mut log, &server, &task_id)).await?;
+    let (server, implementation) =
+        on_heap(|| recover_the_same_key(server, temp.path(), &task_id)).await?;
+    let server = on_heap(|| placement_errors(server, temp.path(), &task_id)).await?;
+    on_heap(|| budget_errors(&mut log, &server, &budget_task)).await?;
+    on_heap(|| authority(&server, &task_id, &other_task, &implementation)).await?;
+    on_heap(|| adoption_and_lifecycle(&mut log, &server, &task_id, &implementation)).await?;
+    let replica = on_heap(|| two_replicas(&mut log, &server, temp.path(), &task_id)).await?;
+    on_heap(|| races_inside_one_dispatch(&mut log, &replica, temp.path(), &task_id)).await?;
+
+    replica.stop().await;
+    server.stop().await;
+    Ok(())
+}
+
+/// Section 1: capability negotiation, role-filtered.
+async fn negotiate_capabilities(
+    log: &mut TestLog,
+    server: &RunningServer,
+    task_id: &str,
+) -> anyhow::Result<()> {
+    let manager = server.manager_token(task_id);
+    let reviewer = server.role_token(task_id, "reviewer");
     // --- 1. Capability negotiation -------------------------------------------
     let (status, _, discovered) =
-        sdk_call(&server, reqwest::Method::GET, "/sdk", &manager, None, None).await?;
+        sdk_call(server, reqwest::Method::GET, "/sdk", &manager, None, None).await?;
     assert_eq!(status, StatusCode::OK, "{discovered}");
     log.record(format!("discovery: {discovered}"));
     let names: Vec<&str> = discovered["capabilities"]
@@ -1137,7 +1206,7 @@ async fn operation_contract_and_idempotency() -> anyhow::Result<()> {
     assert_eq!(discovered["limits"]["operationWaitMs"], 60000);
 
     let (_, _, reviewer_discovery) =
-        sdk_call(&server, reqwest::Method::GET, "/sdk", &reviewer, None, None).await?;
+        sdk_call(server, reqwest::Method::GET, "/sdk", &reviewer, None, None).await?;
     let reviewer_names: Vec<&str> = reviewer_discovery["capabilities"]
         .as_array()
         .expect("capabilities")
@@ -1169,16 +1238,26 @@ async fn operation_contract_and_idempotency() -> anyhow::Result<()> {
             "a reviewer must be offered {open}"
         );
     }
+    Ok(())
+}
 
+/// Section 2: the real TypeScript and Python SDK wrappers, as separate
+/// processes.
+async fn drive_compatible_sdk_clients(
+    log: &mut TestLog,
+    server: &RunningServer,
+    temp: &Path,
+    task_id: &str,
+) -> anyhow::Result<()> {
     // --- 2. Compatible SDK clients (real wrappers, separate processes) --------
-    let drivers = temp.path().join("drivers");
+    let drivers = temp.join("drivers");
     fs::create_dir_all(&drivers)?;
     let ts_driver = drivers.join("gw1-driver.ts");
     write_ts_driver(&ts_driver)?;
     let mut ts = Command::new(if cfg!(windows) { "yarn.cmd" } else { "yarn" });
     ts.arg("tsx").arg(&ts_driver).current_dir(repo_root());
     let (ts_progress, ts_result) =
-        drive_sdk_client(&server, &task_id, ts, &drivers, "ts", &mut log).await?;
+        drive_sdk_client(server, task_id, ts, &drivers, "ts", log).await?;
     assert_driver(
         "typescript",
         "ts/review",
@@ -1195,7 +1274,7 @@ async fn operation_contract_and_idempotency() -> anyhow::Result<()> {
         repo_root().join("python-libs/agent-harbor-sdk"),
     );
     let (py_progress, py_result) =
-        drive_sdk_client(&server, &task_id, py, &drivers, "py", &mut log).await?;
+        drive_sdk_client(server, task_id, py, &drivers, "py", log).await?;
     assert_driver(
         "python",
         "py/review",
@@ -1203,14 +1282,17 @@ async fn operation_contract_and_idempotency() -> anyhow::Result<()> {
         &py_result,
         "unsupported_operation_kind",
     );
+    Ok(())
+}
 
+/// Section 3: typed refusals, none of which records anything.
+async fn refuse_incompatible_requests(
+    log: &mut TestLog,
+    server: &RunningServer,
+    task_id: &str,
+) -> anyhow::Result<()> {
+    let manager = server.manager_token(task_id);
     // --- 3. Typed refusals, none of which records anything -------------------
-    let session_op = |key: &str| {
-        json!({
-            "contractVersion": 1, "kind": "session", "key": key,
-            "role": "reviewer", "prompt": "Review it."
-        })
-    };
     let mut refusals: Vec<(Value, StatusCode, &str, Option<&str>)> = Vec::new();
     let mut newer = session_op("refused/newer");
     newer["contractVersion"] = json!(2);
@@ -1304,7 +1386,7 @@ async fn operation_contract_and_idempotency() -> anyhow::Result<()> {
         Some("role"),
     ));
     for (body, expected_status, code, field) in refusals {
-        let (status, refusal) = start_op(&server, &manager, &task_id, body.clone()).await?;
+        let (status, refusal) = start_op(server, &manager, task_id, body.clone()).await?;
         log.record(format!("refusal {code}: {refusal}"));
         assert_eq!(status, expected_status, "{body} -> {refusal}");
         assert_eq!(refusal["error"], code, "{body} -> {refusal}");
@@ -1320,9 +1402,9 @@ async fn operation_contract_and_idempotency() -> anyhow::Result<()> {
         }
     }
     let (_, script_refusal) = start_op(
-        &server,
+        server,
         &manager,
-        &task_id,
+        task_id,
         json!({ "contractVersion": 1, "kind": "script", "key": "refused/script2" }),
     )
     .await?;
@@ -1331,7 +1413,7 @@ async fn operation_contract_and_idempotency() -> anyhow::Result<()> {
         json!(["session", "integration", "wait"]),
         "the refusal names what IS executable"
     );
-    let recorded = list_ops(&server, &manager, &task_id, "").await?;
+    let recorded = list_ops(server, &manager, task_id, "").await?;
     assert!(
         recorded
             .iter()
@@ -1343,34 +1425,45 @@ async fn operation_contract_and_idempotency() -> anyhow::Result<()> {
         2,
         "only the two SDK-client operations exist so far"
     );
+    Ok(())
+}
 
+/// Section 4: same-key recovery across a restart and across the crash window
+/// between creating a session and recording it. Returns the restarted server
+/// and the recovered operation.
+async fn recover_the_same_key(
+    mut server: RunningServer,
+    temp: &Path,
+    task_id: &str,
+) -> anyhow::Result<(RunningServer, ImplOperation)> {
+    let manager = server.manager_token(task_id);
     // --- 4. Same-key recovery -------------------------------------------------
     let impl_request = json!({
         "contractVersion": 1, "kind": "session", "key": "impl/M2",
         "role": "implementation", "prompt": "Implement M2.",
         "input": { "milestone": "M2" }
     });
-    let (status, created) = start_op(&server, &manager, &task_id, impl_request.clone()).await?;
+    let (status, created) = start_op(&server, &manager, task_id, impl_request.clone()).await?;
     assert_eq!(status, StatusCode::CREATED, "{created}");
     assert_eq!(created["disposition"], "created");
     let impl_id = created["operation"]["id"].as_str().expect("id").to_string();
     let impl_session = created["operation"]["sessionId"].as_str().expect("session").to_string();
     assert!(impl_id.starts_with("op_"));
     assert_eq!(
-        sessions_of_operation(&server, &task_id, &impl_id).await?,
+        sessions_of_operation(&server, task_id, &impl_id).await?,
         vec![impl_session.clone()]
     );
 
     // (a) A whole-server restart: the same key replays the same operation.
-    server = restart(server, temp.path()).await?;
-    let manager = server.manager_token(&task_id);
-    let (status, replay) = start_op(&server, &manager, &task_id, impl_request.clone()).await?;
+    server = restart(server, temp).await?;
+    let manager = server.manager_token(task_id);
+    let (status, replay) = start_op(&server, &manager, task_id, impl_request.clone()).await?;
     assert_eq!(status, StatusCode::OK, "{replay}");
     assert_eq!(replay["disposition"], "existing");
     assert_eq!(replay["operation"]["id"], impl_id.as_str());
     assert_eq!(replay["operation"]["sessionId"], impl_session.as_str());
     assert_eq!(
-        sessions_of_operation(&server, &task_id, &impl_id).await?,
+        sessions_of_operation(&server, task_id, &impl_id).await?,
         vec![impl_session.clone()]
     );
 
@@ -1380,15 +1473,15 @@ async fn operation_contract_and_idempotency() -> anyhow::Result<()> {
     let db = Arc::clone(&server.db);
     server.stop().await;
     let crashed_claim_deadline =
-        rewind_to_first_claim(&db, &task_id, &impl_id, ClaimedAt::Recorded).await?;
+        rewind_to_first_claim(&db, task_id, &impl_id, ClaimedAt::Recorded).await?;
     drop(db);
     // A live claim is honoured by every replica, even with its session
     // visible: the crashed holder's claim is recovered once its lease lapses.
     sleep_past(crashed_claim_deadline).await;
-    server = start_server(temp.path()).await?;
+    server = start_server(temp).await?;
     server.advertise("linux-executor", &[feature("os.linux")]).await;
-    let manager = server.manager_token(&task_id);
-    let (status, recovered) = start_op(&server, &manager, &task_id, impl_request.clone()).await?;
+    let manager = server.manager_token(task_id);
+    let (status, recovered) = start_op(&server, &manager, task_id, impl_request.clone()).await?;
     assert_eq!(status, StatusCode::OK, "{recovered}");
     assert_eq!(recovered["disposition"], "existing");
     assert_eq!(recovered["operation"]["status"], "running");
@@ -1403,7 +1496,7 @@ async fn operation_contract_and_idempotency() -> anyhow::Result<()> {
         "session_recovered"
     );
     assert_eq!(
-        sessions_of_operation(&server, &task_id, &impl_id).await?,
+        sessions_of_operation(&server, task_id, &impl_id).await?,
         vec![impl_session.clone()],
         "recovery must not launch a duplicate"
     );
@@ -1411,7 +1504,7 @@ async fn operation_contract_and_idempotency() -> anyhow::Result<()> {
         &server,
         reqwest::Method::GET,
         &format!("/tasks/{task_id}/operations/{impl_id}/events"),
-        &reviewer_token(&server, &task_id),
+        &reviewer_token(&server, task_id),
         None,
         None,
     )
@@ -1427,7 +1520,7 @@ async fn operation_contract_and_idempotency() -> anyhow::Result<()> {
     // Different input under the same key is a typed conflict naming both digests.
     let mut conflicting = impl_request.clone();
     conflicting["input"] = json!({ "milestone": "M3" });
-    let (status, conflict) = start_op(&server, &manager, &task_id, conflicting).await?;
+    let (status, conflict) = start_op(&server, &manager, task_id, conflicting).await?;
     assert_eq!(status, StatusCode::CONFLICT, "{conflict}");
     assert_eq!(conflict["error"], "operation_key_conflict");
     assert_eq!(conflict["operationId"], impl_id.as_str());
@@ -1441,28 +1534,45 @@ async fn operation_contract_and_idempotency() -> anyhow::Result<()> {
         "input": { "milestone": "M2" }, "prompt": "Implement M2.", "role": "implementation",
         "key": "impl/M2", "kind": "session", "contractVersion": 1
     });
-    let (status, respelled) = start_op(&server, &manager, &task_id, respelled).await?;
+    let (status, respelled) = start_op(&server, &manager, task_id, respelled).await?;
     assert_eq!(status, StatusCode::OK, "{respelled}");
     assert_eq!(respelled["operation"]["id"], impl_id.as_str());
 
     // A scope is part of identity: the same key in another run is new work.
     let mut scoped = impl_request.clone();
     scoped["scope"] = json!({ "runId": "run-2" });
-    let (status, scoped) = start_op(&server, &manager, &task_id, scoped).await?;
+    let (status, scoped) = start_op(&server, &manager, task_id, scoped).await?;
     assert_eq!(status, StatusCode::CREATED, "{scoped}");
     assert_ne!(scoped["operation"]["id"], impl_id.as_str());
     assert_eq!(
-        list_ops(&server, &manager, &task_id, "?runId=run-2").await?.len(),
+        list_ops(&server, &manager, task_id, "?runId=run-2").await?.len(),
         1
     );
+    Ok((
+        server,
+        ImplOperation {
+            id: impl_id,
+            session: impl_session,
+        },
+    ))
+}
 
+/// Section 5, placement: `blocked` with `unmet`, ETag preconditions, a crash
+/// between claiming a dispatch and performing it, and `resume` onto a newly
+/// enrolled executor. Returns the restarted server.
+async fn placement_errors(
+    mut server: RunningServer,
+    temp: &Path,
+    task_id: &str,
+) -> anyhow::Result<RunningServer> {
+    let manager = server.manager_token(task_id);
     // --- 5. Placement and budget errors --------------------------------------
     let msi_request = json!({
         "contractVersion": 1, "kind": "session", "key": "build/msi",
         "role": "implementation", "prompt": "Build and sign the MSI.",
         "requires": [{ "feature": "os.windows" }]
     });
-    let (status, blocked) = start_op(&server, &manager, &task_id, msi_request.clone()).await?;
+    let (status, blocked) = start_op(&server, &manager, task_id, msi_request.clone()).await?;
     assert_eq!(
         status,
         StatusCode::CREATED,
@@ -1484,7 +1594,7 @@ async fn operation_contract_and_idempotency() -> anyhow::Result<()> {
     );
     assert!(blocked["operation"].get("sessionId").is_none());
     assert!(blocked["operation"].get("result").is_none());
-    assert!(sessions_of_operation(&server, &task_id, &msi_id).await?.is_empty());
+    assert!(sessions_of_operation(&server, task_id, &msi_id).await?.is_empty());
     // A blocked operation is settled: wait returns at once.
     let (status, _, waited) = sdk_call(
         &server,
@@ -1499,7 +1609,7 @@ async fn operation_contract_and_idempotency() -> anyhow::Result<()> {
     assert_eq!(waited["status"], "blocked");
 
     // Lifecycle mutations need the operation's ETag.
-    let (_, msi_etag) = read_op(&server, &manager, &task_id, &msi_id).await?;
+    let (_, msi_etag) = read_op(&server, &manager, task_id, &msi_id).await?;
     let resume_path = format!("/tasks/{task_id}/operations/{msi_id}/resume");
     let (status, _, missing) = sdk_call(
         &server,
@@ -1548,7 +1658,7 @@ async fn operation_contract_and_idempotency() -> anyhow::Result<()> {
     let (_, installer) = start_op(
         &server,
         &manager,
-        &task_id,
+        task_id,
         json!({
             "contractVersion": 1, "kind": "session", "key": "build/installer",
             "role": "implementation", "prompt": "Build the installer.",
@@ -1560,16 +1670,15 @@ async fn operation_contract_and_idempotency() -> anyhow::Result<()> {
     assert_eq!(installer["operation"]["status"], "blocked", "{installer}");
     let db = Arc::clone(&server.db);
     server.stop().await;
-    let claim_deadline =
-        rewind_to_first_claim(&db, &task_id, &installer_id, ClaimedAt::Now).await?;
+    let claim_deadline = rewind_to_first_claim(&db, task_id, &installer_id, ClaimedAt::Now).await?;
     drop(db);
-    server = start_server(temp.path()).await?;
+    server = start_server(temp).await?;
     server.advertise("linux-executor", &[feature("os.linux")]).await;
     server.advertise("windows-executor", &[feature("os.windows")]).await;
-    let manager = server.manager_token(&task_id);
+    let manager = server.manager_token(task_id);
     // While the claim is live, the replica that holds it may be creating the
     // session right now: nobody else starts the attempt.
-    let (held, _) = read_op(&server, &manager, &task_id, &installer_id).await?;
+    let (held, _) = read_op(&server, &manager, task_id, &installer_id).await?;
     let read_at = chrono::Utc::now();
     assert!(
         read_at < claim_deadline,
@@ -1579,15 +1688,15 @@ async fn operation_contract_and_idempotency() -> anyhow::Result<()> {
     assert_eq!(held["status"], "pending", "{held}");
     assert_eq!(held["attempts"], 0);
     assert!(held.get("sessionId").is_none(), "{held}");
-    assert!(sessions_of_operation(&server, &task_id, &installer_id).await?.is_empty());
+    assert!(sessions_of_operation(&server, task_id, &installer_id).await?.is_empty());
     // Once the lease lapses the crashed replica is presumed gone, and the
     // claimed attempt — which demonstrably created nothing — runs exactly once.
     sleep_past(claim_deadline).await;
-    let (placed, _) = read_op(&server, &manager, &task_id, &installer_id).await?;
+    let (placed, _) = read_op(&server, &manager, task_id, &installer_id).await?;
     assert_eq!(placed["status"], "running", "{placed}");
     assert_eq!(placed["attempts"], 1);
     assert_eq!(placed["receipts"][0]["kind"], "session_dispatched");
-    let installer_sessions = sessions_of_operation(&server, &task_id, &installer_id).await?;
+    let installer_sessions = sessions_of_operation(&server, task_id, &installer_id).await?;
     assert_eq!(
         installer_sessions.len(),
         1,
@@ -1617,7 +1726,7 @@ async fn operation_contract_and_idempotency() -> anyhow::Result<()> {
 
     // `resume` onto the newly enrolled executor: the blocked MSI build is
     // admitted now, through the shared matcher, onto the Windows executor.
-    let (_, msi_etag) = read_op(&server, &manager, &task_id, &msi_id).await?;
+    let (_, msi_etag) = read_op(&server, &manager, task_id, &msi_id).await?;
     let (status, _, resumed) = sdk_call(
         &server,
         reqwest::Method::POST,
@@ -1632,7 +1741,7 @@ async fn operation_contract_and_idempotency() -> anyhow::Result<()> {
     assert_eq!(resumed["attempts"], 1);
     assert!(resumed.get("error").is_none(), "{resumed}");
     assert_eq!(resumed["receipts"][0]["kind"], "session_dispatched");
-    let msi_sessions = sessions_of_operation(&server, &task_id, &msi_id).await?;
+    let msi_sessions = sessions_of_operation(&server, task_id, &msi_id).await?;
     assert_eq!(
         msi_sessions,
         vec![resumed["sessionId"].as_str().expect("session").to_string()]
@@ -1656,15 +1765,23 @@ async fn operation_contract_and_idempotency() -> anyhow::Result<()> {
             "placed by the shared matcher"
         );
     }
+    Ok(server)
+}
 
+/// Section 5, budget: refusals (`deferred`) resumed once the budget frees up.
+async fn budget_errors(
+    log: &mut TestLog,
+    server: &RunningServer,
+    budget_task: &str,
+) -> anyhow::Result<()> {
     // Budget: the task's own root session reserves its estimate (120k), so
     // the remaining 80k covers a reviewer (40k estimate), not an implementer
     // (120k).
-    let budget_manager = server.manager_token(&budget_task);
+    let budget_manager = server.manager_token(budget_task);
     let (status, deferred) = start_op(
-        &server,
+        server,
         &budget_manager,
-        &budget_task,
+        budget_task,
         json!({ "contractVersion": 1, "kind": "session", "key": "impl/big", "role": "implementation", "prompt": "Implement." }),
     )
     .await?;
@@ -1679,9 +1796,9 @@ async fn operation_contract_and_idempotency() -> anyhow::Result<()> {
     assert_eq!(deferred["operation"]["error"]["budget"]["unit"], "tokens");
     let deferred_id = deferred["operation"]["id"].as_str().expect("id").to_string();
     let (status, funded) = start_op(
-        &server,
+        server,
         &budget_manager,
-        &budget_task,
+        budget_task,
         json!({ "contractVersion": 1, "kind": "session", "key": "review/small", "role": "reviewer", "prompt": "Review." }),
     )
     .await?;
@@ -1690,7 +1807,7 @@ async fn operation_contract_and_idempotency() -> anyhow::Result<()> {
     // Resuming while the reservations still stand is refused again, typed.
     let deferred_resume = format!("/tasks/{budget_task}/operations/{deferred_id}/resume");
     let (status, _, still_deferred) = sdk_call(
-        &server,
+        server,
         reqwest::Method::POST,
         &deferred_resume,
         &budget_manager,
@@ -1706,7 +1823,7 @@ async fn operation_contract_and_idempotency() -> anyhow::Result<()> {
     // implementer now fits and `resume` admits it.
     server
         .end_session(
-            &root_session(&server, &budget_task).await?,
+            &root_session(server, budget_task).await?,
             SessionStatus::Completed,
         )
         .await;
@@ -1716,9 +1833,9 @@ async fn operation_contract_and_idempotency() -> anyhow::Result<()> {
             SessionStatus::Completed,
         )
         .await;
-    let (_, deferred_etag) = read_op(&server, &budget_manager, &budget_task, &deferred_id).await?;
+    let (_, deferred_etag) = read_op(server, &budget_manager, budget_task, &deferred_id).await?;
     let (status, _, admitted) = sdk_call(
-        &server,
+        server,
         reqwest::Method::POST,
         &deferred_resume,
         &budget_manager,
@@ -1731,18 +1848,32 @@ async fn operation_contract_and_idempotency() -> anyhow::Result<()> {
     assert_eq!(admitted["attempts"], 1);
     assert!(admitted.get("error").is_none(), "{admitted}");
     assert_eq!(
-        sessions_of_operation(&server, &budget_task, &deferred_id).await?,
+        sessions_of_operation(server, budget_task, &deferred_id).await?,
         vec![admitted["sessionId"].as_str().expect("session").to_string()]
     );
+    Ok(())
+}
 
+/// Section 6: authority — role gates, cross-task scope, and malformed ids.
+async fn authority(
+    server: &RunningServer,
+    task_id: &str,
+    other_task: &str,
+    implementation: &ImplOperation,
+) -> anyhow::Result<()> {
+    let manager = server.manager_token(task_id);
+    let ImplOperation {
+        id: impl_id,
+        session: impl_session,
+    } = implementation;
     // --- 6. Authority ---------------------------------------------------------
-    let reviewer = reviewer_token(&server, &task_id);
+    let reviewer = reviewer_token(server, task_id);
     let (status, forbidden) =
-        start_op(&server, &reviewer, &task_id, session_op("reviewer/spawn")).await?;
+        start_op(server, &reviewer, task_id, session_op("reviewer/spawn")).await?;
     assert_eq!(status, StatusCode::FORBIDDEN, "{forbidden}");
     assert_eq!(forbidden["error"], "role_forbidden");
     let (status, _, cancel_forbidden) = sdk_call(
-        &server,
+        server,
         reqwest::Method::POST,
         &format!("/tasks/{task_id}/operations/{impl_id}/cancel"),
         &reviewer,
@@ -1753,12 +1884,12 @@ async fn operation_contract_and_idempotency() -> anyhow::Result<()> {
     assert_eq!(status, StatusCode::FORBIDDEN);
     assert_eq!(cancel_forbidden["error"], "role_forbidden");
     // A reviewer reads and waits on the plan it is part of.
-    let (read_by_reviewer, _) = read_op(&server, &reviewer, &task_id, &impl_id).await?;
+    let (read_by_reviewer, _) = read_op(server, &reviewer, task_id, impl_id).await?;
     assert_eq!(read_by_reviewer["id"], impl_id.as_str());
     // Another task's token cannot reach this task's operations at all ...
-    let other_manager = server.manager_token(&other_task);
+    let other_manager = server.manager_token(other_task);
     let (status, _, _) = sdk_call(
-        &server,
+        server,
         reqwest::Method::GET,
         &format!("/tasks/{task_id}/operations/{impl_id}"),
         &other_manager,
@@ -1769,7 +1900,7 @@ async fn operation_contract_and_idempotency() -> anyhow::Result<()> {
     assert_eq!(status, StatusCode::FORBIDDEN);
     // ... and this task's operation ids mean nothing inside another task.
     let (status, _, not_there) = sdk_call(
-        &server,
+        server,
         reqwest::Method::GET,
         &format!("/tasks/{other_task}/operations/{impl_id}"),
         &other_manager,
@@ -1780,7 +1911,7 @@ async fn operation_contract_and_idempotency() -> anyhow::Result<()> {
     assert_eq!(status, StatusCode::NOT_FOUND, "{not_there}");
     assert_eq!(not_there["error"], "operation_not_found");
     let (status, _, malformed) = sdk_call(
-        &server,
+        server,
         reqwest::Method::GET,
         &format!("/tasks/{task_id}/operations/not-an-operation-id"),
         &manager,
@@ -1792,7 +1923,7 @@ async fn operation_contract_and_idempotency() -> anyhow::Result<()> {
     assert_eq!(malformed["error"], "operation_not_found");
     // Server-owned operation labels cannot be planted through spawnSession.
     let (status, _, planted) = sdk_call(
-        &server,
+        server,
         reqwest::Method::POST,
         &format!("/tasks/{task_id}/sub-sessions"),
         &manager,
@@ -1809,13 +1940,25 @@ async fn operation_contract_and_idempotency() -> anyhow::Result<()> {
         "{planted}"
     );
     assert_eq!(
-        sessions_of_operation(&server, &task_id, &impl_id).await?,
+        sessions_of_operation(server, task_id, impl_id).await?,
         vec![impl_session.clone()]
     );
+    Ok(())
+}
 
+/// Section 7: adoption of a task-graph session, the legacy graph endpoint,
+/// and the lifecycle.
+async fn adoption_and_lifecycle(
+    log: &mut TestLog,
+    server: &RunningServer,
+    task_id: &str,
+    implementation: &ImplOperation,
+) -> anyhow::Result<()> {
+    let manager = server.manager_token(task_id);
+    let impl_session = &implementation.session;
     // --- 7. Adoption, the legacy graph endpoint, and lifecycle ----------------
     let (status, _, graph) = sdk_call(
-        &server,
+        server,
         reqwest::Method::PUT,
         &format!("/tasks/{task_id}/graph"),
         &manager,
@@ -1827,7 +1970,7 @@ async fn operation_contract_and_idempotency() -> anyhow::Result<()> {
     let graph_session =
         graph["nodes"][0]["sessionId"].as_str().expect("graph node session").to_string();
     let (status, _, legacy) = sdk_call(
-        &server,
+        server,
         reqwest::Method::GET,
         &format!("/tasks/{task_id}/graph"),
         &manager,
@@ -1850,7 +1993,7 @@ async fn operation_contract_and_idempotency() -> anyhow::Result<()> {
         "adoptSessionId": graph_session,
         "outputSchema": serde_json::from_str::<Value>(VERDICT_SCHEMA)?
     });
-    let (status, adopted) = start_op(&server, &manager, &task_id, adopt_request.clone()).await?;
+    let (status, adopted) = start_op(server, &manager, task_id, adopt_request.clone()).await?;
     assert_eq!(status, StatusCode::CREATED, "{adopted}");
     let adopt_id = adopted["operation"]["id"].as_str().expect("id").to_string();
     assert_eq!(
@@ -1864,13 +2007,13 @@ async fn operation_contract_and_idempotency() -> anyhow::Result<()> {
     );
     let mut twice = adopt_request.clone();
     twice["key"] = json!("adopt/again");
-    let (status, refused) = start_op(&server, &manager, &task_id, twice).await?;
+    let (status, refused) = start_op(server, &manager, task_id, twice).await?;
     assert_eq!(status, StatusCode::CONFLICT, "{refused}");
     assert_eq!(refused["error"], "session_not_adoptable");
     let (status, refused) = start_op(
-        &server,
+        server,
         &manager,
-        &task_id,
+        task_id,
         json!({ "contractVersion": 1, "kind": "session", "key": "adopt/dispatched", "adoptSessionId": impl_session }),
     )
     .await?;
@@ -1880,9 +2023,9 @@ async fn operation_contract_and_idempotency() -> anyhow::Result<()> {
         "another operation's execution is not adoptable: {refused}"
     );
     let (status, refused) = start_op(
-        &server,
+        server,
         &manager,
-        &task_id,
+        task_id,
         json!({ "contractVersion": 1, "kind": "session", "key": "adopt/foreign", "adoptSessionId": "no-such-session" }),
     )
     .await?;
@@ -1892,18 +2035,18 @@ async fn operation_contract_and_idempotency() -> anyhow::Result<()> {
     // The graph node and the operation observe ONE session: completing it
     // succeeds both, with the same validated result.
     submit_result(
-        &server,
+        server,
         &manager,
         &graph_session,
         json!({ "verdict": "dirty" }),
     )
     .await?;
     server.end_session(&graph_session, SessionStatus::Completed).await;
-    let (adopted_done, _) = read_op(&server, &manager, &task_id, &adopt_id).await?;
+    let (adopted_done, _) = read_op(server, &manager, task_id, &adopt_id).await?;
     assert_eq!(adopted_done["status"], "succeeded", "{adopted_done}");
     assert_eq!(adopted_done["result"], json!({ "verdict": "dirty" }));
     let (_, _, graph_done) = sdk_call(
-        &server,
+        server,
         reqwest::Method::GET,
         &format!("/tasks/{task_id}/graph"),
         &manager,
@@ -1920,9 +2063,9 @@ async fn operation_contract_and_idempotency() -> anyhow::Result<()> {
     // A session that completes without the declared result fails the operation
     // with NO result, never succeeds with an absent one.
     let (_, missing) = start_op(
-        &server,
+        server,
         &manager,
-        &task_id,
+        task_id,
         json!({
             "contractVersion": 1, "kind": "session", "key": "review/silent",
             "role": "reviewer", "prompt": "Review quietly.",
@@ -1937,19 +2080,19 @@ async fn operation_contract_and_idempotency() -> anyhow::Result<()> {
             SessionStatus::Completed,
         )
         .await;
-    let (silent, _) = read_op(&server, &manager, &task_id, &silent_id).await?;
+    let (silent, _) = read_op(server, &manager, task_id, &silent_id).await?;
     assert_eq!(silent["status"], "failed");
     assert_eq!(silent["error"]["error"], "output_missing");
     assert!(silent.get("result").is_none());
 
     // Cancel stops the execution; a terminal operation cannot be cancelled or resumed.
-    let (_, running) = start_op(&server, &manager, &task_id, session_op("cancel/me")).await?;
+    let (_, running) = start_op(server, &manager, task_id, session_op("cancel/me")).await?;
     let cancel_id = running["operation"]["id"].as_str().expect("id").to_string();
     let cancel_session = running["operation"]["sessionId"].as_str().expect("session").to_string();
-    let (_, cancel_etag) = read_op(&server, &manager, &task_id, &cancel_id).await?;
+    let (_, cancel_etag) = read_op(server, &manager, task_id, &cancel_id).await?;
     let cancel_path = format!("/tasks/{task_id}/operations/{cancel_id}/cancel");
     let (status, _, cancelled) = sdk_call(
-        &server,
+        server,
         reqwest::Method::POST,
         &cancel_path,
         &manager,
@@ -1962,7 +2105,7 @@ async fn operation_contract_and_idempotency() -> anyhow::Result<()> {
     assert_eq!(cancelled["error"]["error"], "cancelled");
     // The execution itself is stopped, not merely forgotten: the session the
     // operation was bound to is cancelled, as every observer of it sees.
-    let cancelled_session = session_view(&server, &cancel_session).await?;
+    let cancelled_session = session_view(server, &cancel_session).await?;
     log.record(format!("cancelled session: {cancelled_session}"));
     assert_eq!(
         cancelled_session["status"], "cancelled",
@@ -1970,7 +2113,7 @@ async fn operation_contract_and_idempotency() -> anyhow::Result<()> {
     );
 
     let (status, _, again) = sdk_call(
-        &server,
+        server,
         reqwest::Method::POST,
         &cancel_path,
         &manager,
@@ -1981,7 +2124,7 @@ async fn operation_contract_and_idempotency() -> anyhow::Result<()> {
     assert_eq!(status, StatusCode::CONFLICT, "{again}");
     assert_eq!(again["error"], "invalid_lifecycle_transition");
     let (status, _, resume_cancelled) = sdk_call(
-        &server,
+        server,
         reqwest::Method::POST,
         &format!("/tasks/{task_id}/operations/{cancel_id}/resume"),
         &manager,
@@ -1991,11 +2134,11 @@ async fn operation_contract_and_idempotency() -> anyhow::Result<()> {
     .await?;
     assert_eq!(status, StatusCode::CONFLICT, "{resume_cancelled}");
     // The session itself was stopped, which the graph-style observation reads.
-    let (cancelled_again, _) = read_op(&server, &manager, &task_id, &cancel_id).await?;
+    let (cancelled_again, _) = read_op(server, &manager, task_id, &cancel_id).await?;
     assert_eq!(cancelled_again["status"], "cancelled");
 
     // Status filters over the durable list.
-    let succeeded = list_ops(&server, &manager, &task_id, "?status=succeeded").await?;
+    let succeeded = list_ops(server, &manager, task_id, "?status=succeeded").await?;
     let succeeded_keys: Vec<&str> = succeeded.iter().filter_map(|op| op["key"].as_str()).collect();
     for key in ["ts/review", "py/review", "adopt/review"] {
         assert!(
@@ -2004,22 +2147,32 @@ async fn operation_contract_and_idempotency() -> anyhow::Result<()> {
         );
     }
     assert!(succeeded.iter().all(|op| op["status"] == "succeeded"));
+    Ok(())
+}
 
+/// Section 8: two replicas over one database. Returns the second replica,
+/// which section 9 races against.
+async fn two_replicas(
+    log: &mut TestLog,
+    server: &RunningServer,
+    temp: &Path,
+    task_id: &str,
+) -> anyhow::Result<RunningServer> {
+    let manager = server.manager_token(task_id);
     // --- 8. Two replicas over one database ------------------------------------
     // A second server over the same database is a second replica: it shares
     // the operations, the tasks and the sessions, and nothing in memory.
-    let replica = start_server(temp.path()).await?;
-    let replicas = [&server, &replica];
+    let replica = start_server(temp).await?;
+    let replicas = [server, &replica];
     let race_request = json!({
         "contractVersion": 1, "kind": "session", "key": "race/one",
         "role": "reviewer", "prompt": "Review the race."
     });
     let racers = (0..8).map(|index| {
         let target = replicas[index % 2];
-        let token = target.manager_token(&task_id);
+        let token = target.manager_token(task_id);
         let body = race_request.clone();
-        let task_id = task_id.clone();
-        async move { start_op(target, &token, &task_id, body).await }
+        async move { start_op(target, &token, task_id, body).await }
     });
     let raced = futures::future::join_all(racers)
         .await
@@ -2038,7 +2191,7 @@ async fn operation_contract_and_idempotency() -> anyhow::Result<()> {
         );
     }
     let race_id = raced[0].1["operation"]["id"].as_str().expect("id").to_string();
-    let race_sessions = sessions_of_operation(&server, &task_id, &race_id).await?;
+    let race_sessions = sessions_of_operation(server, task_id, &race_id).await?;
     assert_eq!(
         race_sessions.len(),
         1,
@@ -2058,9 +2211,9 @@ async fn operation_contract_and_idempotency() -> anyhow::Result<()> {
     // attempt while the claim is live, and when it lapses exactly one of them
     // takes it over.
     let (_, unplaceable) = start_op(
-        &server,
+        server,
         &manager,
-        &task_id,
+        task_id,
         json!({
             "contractVersion": 1, "kind": "session", "key": "race/takeover",
             "role": "implementation", "prompt": "Build on macOS.",
@@ -2075,16 +2228,15 @@ async fn operation_contract_and_idempotency() -> anyhow::Result<()> {
     );
     server.advertise("macos-executor", &[feature("os.macos")]).await;
     let takeover_deadline =
-        rewind_to_first_claim(&server.db, &task_id, &takeover_id, ClaimedAt::Now).await?;
+        rewind_to_first_claim(&server.db, task_id, &takeover_id, ClaimedAt::Now).await?;
     let pollers = (0..6).map(|index| {
         let target = replicas[index % 2];
-        let token = target.manager_token(&task_id);
-        let task_id = task_id.clone();
+        let token = target.manager_token(task_id);
         let takeover_id = takeover_id.clone();
         async move {
             let mut seen = Vec::new();
             loop {
-                let (record, _) = read_op(target, &token, &task_id, &takeover_id).await?;
+                let (record, _) = read_op(target, &token, task_id, &takeover_id).await?;
                 let observed_at = chrono::Utc::now();
                 let status = record["status"].as_str().unwrap_or_default().to_string();
                 seen.push((observed_at, status.clone()));
@@ -2103,7 +2255,7 @@ async fn operation_contract_and_idempotency() -> anyhow::Result<()> {
         .await
         .into_iter()
         .collect::<anyhow::Result<Vec<_>>>()?;
-    let takeover_sessions = sessions_of_operation(&server, &task_id, &takeover_id).await?;
+    let takeover_sessions = sessions_of_operation(server, task_id, &takeover_id).await?;
     assert_eq!(
         takeover_sessions.len(),
         1,
@@ -2125,7 +2277,7 @@ async fn operation_contract_and_idempotency() -> anyhow::Result<()> {
         }
     }
     let (_, _, takeover_events) = sdk_call(
-        &server,
+        server,
         reqwest::Method::GET,
         &format!("/tasks/{task_id}/operations/{takeover_id}/events"),
         &manager,
@@ -2148,7 +2300,7 @@ async fn operation_contract_and_idempotency() -> anyhow::Result<()> {
     // replicas, race: the binding is a unique column the insert writes, so
     // the database records exactly one and every other is refused, typed.
     let (status, _, spawned) = sdk_call(
-        &server,
+        server,
         reqwest::Method::POST,
         &format!("/tasks/{task_id}/sub-sessions"),
         &manager,
@@ -2160,13 +2312,12 @@ async fn operation_contract_and_idempotency() -> anyhow::Result<()> {
     let contested = spawned["id"].as_str().expect("spawned session").to_string();
     let adopters = (0..8).map(|index| {
         let target = replicas[index % 2];
-        let token = target.manager_token(&task_id);
-        let task_id = task_id.clone();
+        let token = target.manager_token(task_id);
         let body = json!({
             "contractVersion": 1, "kind": "session", "key": format!("adopt/race-{index}"),
             "adoptSessionId": contested,
         });
-        async move { start_op(target, &token, &task_id, body).await }
+        async move { start_op(target, &token, task_id, body).await }
     });
     let adoptions = futures::future::join_all(adopters)
         .await
@@ -2190,7 +2341,7 @@ async fn operation_contract_and_idempotency() -> anyhow::Result<()> {
             assert_eq!(body["field"], "adoptSessionId", "{body}");
         }
     }
-    let adoption_ops: Vec<Value> = list_ops(&server, &manager, &task_id, "")
+    let adoption_ops: Vec<Value> = list_ops(server, &manager, task_id, "")
         .await?
         .into_iter()
         .filter(|op| op["key"].as_str().is_some_and(|key| key.starts_with("adopt/race-")))
@@ -2202,14 +2353,24 @@ async fn operation_contract_and_idempotency() -> anyhow::Result<()> {
     );
     assert_eq!(adoption_ops[0]["sessionId"], contested.as_str());
     assert_eq!(adoption_ops[0]["id"], adopted_by[0]["operation"]["id"]);
+    Ok(replica)
+}
 
+/// Section 9: races inside one dispatch, on a third replica held at its
+/// in-doubt points.
+async fn races_inside_one_dispatch(
+    log: &mut TestLog,
+    replica: &RunningServer,
+    temp: &Path,
+    task_id: &str,
+) -> anyhow::Result<()> {
     // --- 9. Races inside one dispatch ------------------------------------------
     // A third replica whose dispatches stop at a gate the scenario holds open,
     // so another replica's action lands INSIDE the dispatch's in-doubt window
     // deterministically rather than by timing.
     let gate = Arc::new(DispatchGate::default());
     let holder = start_server_with(
-        temp.path(),
+        temp,
         ReplicaOptions {
             probe: Some(Arc::clone(&gate)),
             // Scenarios (a) and (d) wait this lease out; nothing here needs it
@@ -2219,36 +2380,43 @@ async fn operation_contract_and_idempotency() -> anyhow::Result<()> {
         },
     )
     .await?;
-    let holder_manager = holder.manager_token(&task_id);
-    let replica_manager = replica.manager_token(&task_id);
-    let review = |key: &str| {
-        json!({
-            "contractVersion": 1, "kind": "session", "key": key,
-            "role": "reviewer", "prompt": "Review it, once."
-        })
-    };
+    on_heap(|| stalled_alive(log, &holder, replica, &gate, task_id)).await?;
+    on_heap(|| cancel_before_session(log, &holder, replica, &gate, task_id)).await?;
+    on_heap(|| cancel_after_session(log, &holder, replica, &gate, task_id)).await?;
+    on_heap(|| stalled_then_died(log, &holder, replica, &gate, task_id)).await?;
+    on_heap(|| cancelled_then_died(log, holder, replica, &gate, temp, task_id)).await?;
+    Ok(())
+}
 
+/// Section 9(a): the holder's claim lapses while it is alive.
+async fn stalled_alive(
+    log: &mut TestLog,
+    holder: &RunningServer,
+    replica: &RunningServer,
+    gate: &DispatchGate,
+    task_id: &str,
+) -> anyhow::Result<()> {
+    let holder_manager = holder.manager_token(task_id);
+    let replica_manager = replica.manager_token(task_id);
     // (a) The holder's claim lapses while it is ALIVE and creating the
     // session: another replica takes the attempt over and binds its own
     // session; the holder then creates its session, loses the write, and
     // stops that session itself.
     let stalled_key = "race/stalled-alive";
-    let stalled_id = unscoped_operation_id(&task_id, stalled_key);
+    let stalled_id = unscoped_operation_id(task_id, stalled_key);
     let mut claimed = gate.arm(&stalled_id, DispatchPoint::Claimed);
     let (holder_created, takeover) = tokio::join!(
-        start_op(&holder, &holder_manager, &task_id, review(stalled_key)),
+        start_op(holder, &holder_manager, task_id, review_once(stalled_key)),
         async {
             claimed.held("stalled-alive").await?;
             let deadline = stored_claim_deadline(&replica.db, &stalled_id).await?;
-            let (live_claim, _) =
-                read_op(&replica, &replica_manager, &task_id, &stalled_id).await?;
+            let (live_claim, _) = read_op(replica, &replica_manager, task_id, &stalled_id).await?;
             anyhow::ensure!(
                 live_claim["status"] == "pending" && chrono::Utc::now() < deadline,
                 "a live claim is honoured: {live_claim}"
             );
             sleep_past(deadline).await;
-            let (taken_over, _) =
-                read_op(&replica, &replica_manager, &task_id, &stalled_id).await?;
+            let (taken_over, _) = read_op(replica, &replica_manager, task_id, &stalled_id).await?;
             claimed.release(DispatchProbeAction::Continue);
             anyhow::Ok(taken_over)
         }
@@ -2267,18 +2435,18 @@ async fn operation_contract_and_idempotency() -> anyhow::Result<()> {
         "the holder answers with the execution that won, not the session it created"
     );
     assert_eq!(holder_created["operation"]["attempts"], 1);
-    let loser = the_other_session(&replica, &task_id, &stalled_id, Some(&bound)).await?;
+    let loser = the_other_session(replica, task_id, &stalled_id, Some(&bound)).await?;
     assert_eq!(
-        session_status(&replica, &loser).await?,
+        session_status(replica, &loser).await?,
         SessionStatus::Cancelled,
         "the holder stops the session it created once it learns it lost"
     );
     assert_eq!(
-        live_sessions_of_operation(&replica, &task_id, &stalled_id).await?,
+        live_sessions_of_operation(replica, task_id, &stalled_id).await?,
         vec![bound.clone()],
         "one live session per operation"
     );
-    let stalled_ops: Vec<Value> = list_ops(&replica, &replica_manager, &task_id, "")
+    let stalled_ops: Vec<Value> = list_ops(replica, &replica_manager, task_id, "")
         .await?
         .into_iter()
         .filter(|op| op["key"] == stalled_key)
@@ -2286,7 +2454,7 @@ async fn operation_contract_and_idempotency() -> anyhow::Result<()> {
     assert_eq!(stalled_ops.len(), 1, "{stalled_ops:?}");
     assert_eq!(stalled_ops[0]["sessionId"], bound.as_str());
     let (_, _, stalled_events) = sdk_call(
-        &replica,
+        replica,
         reqwest::Method::GET,
         &format!("/tasks/{task_id}/operations/{stalled_id}/events"),
         &replica_manager,
@@ -2304,19 +2472,31 @@ async fn operation_contract_and_idempotency() -> anyhow::Result<()> {
         ],
         "only the takeover's dispatch is recorded: {stalled_events}"
     );
+    Ok(())
+}
 
+/// Section 9(b): a cancel lands before the holder's session exists.
+async fn cancel_before_session(
+    log: &mut TestLog,
+    holder: &RunningServer,
+    replica: &RunningServer,
+    gate: &DispatchGate,
+    task_id: &str,
+) -> anyhow::Result<()> {
+    let holder_manager = holder.manager_token(task_id);
+    let replica_manager = replica.manager_token(task_id);
     // (b) A cancel lands between the holder's claim and its session: the
     // cancel settles the operation with no execution; the session the holder
     // then creates is an orphan, which the holder stops.
     let early_key = "race/cancel-before-session";
-    let early_id = unscoped_operation_id(&task_id, early_key);
+    let early_id = unscoped_operation_id(task_id, early_key);
     let mut claimed = gate.arm(&early_id, DispatchPoint::Claimed);
     let (holder_created, cancelled) = tokio::join!(
-        start_op(&holder, &holder_manager, &task_id, review(early_key)),
+        start_op(holder, &holder_manager, task_id, review_once(early_key)),
         async {
             claimed.held("cancel-before-session").await?;
             let (_, _, cancelled) = sdk_call(
-                &replica,
+                replica,
                 reqwest::Method::POST,
                 &format!("/tasks/{task_id}/operations/{early_id}/cancel"),
                 &replica_manager,
@@ -2338,25 +2518,38 @@ async fn operation_contract_and_idempotency() -> anyhow::Result<()> {
     assert_eq!(status, StatusCode::CREATED, "{holder_created}");
     assert_eq!(holder_created["operation"]["status"], "cancelled");
     assert!(holder_created["operation"].get("sessionId").is_none());
-    let orphan = the_other_session(&replica, &task_id, &early_id, None).await?;
+    let orphan = the_other_session(replica, task_id, &early_id, None).await?;
     assert_eq!(
-        session_status(&replica, &orphan).await?,
+        session_status(replica, &orphan).await?,
         SessionStatus::Cancelled
     );
-    assert!(live_sessions_of_operation(&replica, &task_id, &early_id).await?.is_empty());
+    assert!(live_sessions_of_operation(replica, task_id, &early_id).await?.is_empty());
+    Ok(())
+}
 
+/// Section 9(c): a cancel lands after the holder's session exists but
+/// before it is recorded.
+async fn cancel_after_session(
+    log: &mut TestLog,
+    holder: &RunningServer,
+    replica: &RunningServer,
+    gate: &DispatchGate,
+    task_id: &str,
+) -> anyhow::Result<()> {
+    let holder_manager = holder.manager_token(task_id);
+    let replica_manager = replica.manager_token(task_id);
     // (c) A cancel lands after the holder's session exists but before it is
     // recorded: the cancel finds the session by its labels, binds it, and
     // stops it; the holder's own write then loses and changes nothing.
     let late_key = "race/cancel-after-session";
-    let late_id = unscoped_operation_id(&task_id, late_key);
+    let late_id = unscoped_operation_id(task_id, late_key);
     let mut created = gate.arm(&late_id, DispatchPoint::SessionCreated);
     let (holder_created, cancelled) = tokio::join!(
-        start_op(&holder, &holder_manager, &task_id, review(late_key)),
+        start_op(holder, &holder_manager, task_id, review_once(late_key)),
         async {
             created.held("cancel-after-session").await?;
             let (_, _, cancelled) = sdk_call(
-                &replica,
+                replica,
                 reqwest::Method::POST,
                 &format!("/tasks/{task_id}/operations/{late_id}/cancel"),
                 &replica_manager,
@@ -2383,34 +2576,47 @@ async fn operation_contract_and_idempotency() -> anyhow::Result<()> {
         late_session.as_str()
     );
     assert_eq!(
-        sessions_of_operation(&replica, &task_id, &late_id).await?,
+        sessions_of_operation(replica, task_id, &late_id).await?,
         vec![late_session.clone()]
     );
     assert_eq!(
-        session_status(&replica, &late_session).await?,
+        session_status(replica, &late_session).await?,
         SessionStatus::Cancelled
     );
+    Ok(())
+}
 
+/// Section 9(d): the holder stalls past its lease and dies after the
+/// operation succeeded; a read stops its orphan.
+async fn stalled_then_died(
+    log: &mut TestLog,
+    holder: &RunningServer,
+    replica: &RunningServer,
+    gate: &DispatchGate,
+    task_id: &str,
+) -> anyhow::Result<()> {
+    let holder_manager = holder.manager_token(task_id);
+    let replica_manager = replica.manager_token(task_id);
     // (d) The holder stalls past its lease, the takeover's session completes
     // the operation, and only THEN does the holder create its session — and
     // stop, before it can learn it lost. Nothing is left that would stop the
     // orphan but a read: any read of the settled operation, on any replica.
     let died_key = "race/stalled-then-died";
-    let died_id = unscoped_operation_id(&task_id, died_key);
+    let died_id = unscoped_operation_id(task_id, died_key);
     let mut claimed = gate.arm(&died_id, DispatchPoint::Claimed);
     let mut created = gate.arm(&died_id, DispatchPoint::SessionCreated);
     let (holder_created, settled) = tokio::join!(
-        start_op(&holder, &holder_manager, &task_id, review(died_key)),
+        start_op(holder, &holder_manager, task_id, review_once(died_key)),
         async {
             claimed.held("stalled-then-died").await?;
             sleep_past(stored_claim_deadline(&replica.db, &died_id).await?).await;
-            let (taken_over, _) = read_op(&replica, &replica_manager, &task_id, &died_id).await?;
+            let (taken_over, _) = read_op(replica, &replica_manager, task_id, &died_id).await?;
             let execution = taken_over["sessionId"]
                 .as_str()
                 .ok_or_else(|| anyhow::anyhow!("no takeover: {taken_over}"))?
                 .to_string();
             replica.end_session(&execution, SessionStatus::Completed).await;
-            let (settled, _) = read_op(&replica, &replica_manager, &task_id, &died_id).await?;
+            let (settled, _) = read_op(replica, &replica_manager, task_id, &died_id).await?;
             claimed.release(DispatchProbeAction::Continue);
             created.held("stalled-then-died: session").await?;
             created.release(DispatchProbeAction::Abandon);
@@ -2428,39 +2634,53 @@ async fn operation_contract_and_idempotency() -> anyhow::Result<()> {
     );
     assert_eq!(settled["status"], "succeeded", "{settled}");
     let execution = settled["sessionId"].as_str().expect("execution").to_string();
-    let orphan = the_other_session(&replica, &task_id, &died_id, Some(&execution)).await?;
+    let orphan = the_other_session(replica, task_id, &died_id, Some(&execution)).await?;
     assert!(
-        !session_status(&replica, &orphan).await?.is_terminal(),
+        !session_status(replica, &orphan).await?.is_terminal(),
         "the dead holder's session is still running: nobody has stopped it yet"
     );
-    let (reread, _) = read_op(&replica, &replica_manager, &task_id, &died_id).await?;
+    let (reread, _) = read_op(replica, &replica_manager, task_id, &died_id).await?;
     assert_eq!(reread["status"], "succeeded");
     assert_eq!(reread["sessionId"], execution.as_str());
     assert_eq!(
-        session_status(&replica, &orphan).await?,
+        session_status(replica, &orphan).await?,
         SessionStatus::Cancelled,
         "reading a SETTLED operation stops its orphan"
     );
     assert_eq!(
-        session_status(&replica, &execution).await?,
+        session_status(replica, &execution).await?,
         SessionStatus::Completed,
         "the execution itself is untouched"
     );
+    Ok(())
+}
 
+/// Section 9(e): the holder dies after a cancel and nobody reads; a
+/// surviving replica's sweep stops the orphan. Shuts the holder down.
+async fn cancelled_then_died(
+    log: &mut TestLog,
+    holder: RunningServer,
+    replica: &RunningServer,
+    gate: &DispatchGate,
+    temp: &Path,
+    task_id: &str,
+) -> anyhow::Result<()> {
+    let holder_manager = holder.manager_token(task_id);
+    let replica_manager = replica.manager_token(task_id);
     // (e) The same death after a cancel settled the operation, and this time
     // nobody reads the operation again and the holder is gone for good: the
     // periodic sweep of whichever replica survives stops the orphan. A fresh
     // replica stands in for "any survivor" — its startup pass alone suffices.
     let swept_key = "race/cancelled-then-died";
-    let swept_id = unscoped_operation_id(&task_id, swept_key);
+    let swept_id = unscoped_operation_id(task_id, swept_key);
     let mut claimed = gate.arm(&swept_id, DispatchPoint::Claimed);
     let mut created = gate.arm(&swept_id, DispatchPoint::SessionCreated);
     let (holder_created, cancelled) = tokio::join!(
-        start_op(&holder, &holder_manager, &task_id, review(swept_key)),
+        start_op(&holder, &holder_manager, task_id, review_once(swept_key)),
         async {
             claimed.held("cancelled-then-died").await?;
             let (_, _, cancelled) = sdk_call(
-                &replica,
+                replica,
                 reqwest::Method::POST,
                 &format!("/tasks/{task_id}/operations/{swept_id}/cancel"),
                 &replica_manager,
@@ -2482,13 +2702,13 @@ async fn operation_contract_and_idempotency() -> anyhow::Result<()> {
     assert!(status.is_server_error(), "{status} {holder_created}");
     assert_eq!(cancelled["status"], "cancelled", "{cancelled}");
     holder.stop().await;
-    let orphan = the_other_session(&replica, &task_id, &swept_id, None).await?;
+    let orphan = the_other_session(replica, task_id, &swept_id, None).await?;
     assert!(
-        !session_status(&replica, &orphan).await?.is_terminal(),
+        !session_status(replica, &orphan).await?.is_terminal(),
         "the dead holder's session is still running"
     );
     let survivor = start_server_with(
-        temp.path(),
+        temp,
         ReplicaOptions {
             sweep_interval: Duration::from_millis(250),
             ..ReplicaOptions::default()
@@ -2508,14 +2728,11 @@ async fn operation_contract_and_idempotency() -> anyhow::Result<()> {
         SessionStatus::Cancelled
     );
     // The sweep changed sessions only; the operation is as the cancel left it.
-    let survivor_manager = survivor.manager_token(&task_id);
-    let (after_sweep, _) = read_op(&survivor, &survivor_manager, &task_id, &swept_id).await?;
+    let survivor_manager = survivor.manager_token(task_id);
+    let (after_sweep, _) = read_op(&survivor, &survivor_manager, task_id, &swept_id).await?;
     assert_eq!(after_sweep["status"], "cancelled");
     assert_eq!(after_sweep["revision"], cancelled["revision"]);
     survivor.stop().await;
-
-    replica.stop().await;
-    server.stop().await;
     Ok(())
 }
 
@@ -2542,23 +2759,10 @@ fn reviewer_token(server: &RunningServer, task_id: &str) -> String {
 /// another replica reads, lists, replays the same key, waits on and drives
 /// the operation; none of them may bind the session, and the dispatcher
 /// records its dispatch as `dispatched`.
-///
-/// Like the milestone scenario, its async body outgrows a test thread's
-/// default stack in an unoptimized build, so it runs on a dedicated thread
-/// with an explicit stack and its own runtime.
-#[test]
-fn a_live_claim_is_recorded_by_its_holder_while_its_session_is_visible() -> anyhow::Result<()> {
-    std::thread::Builder::new()
-        .name("gw-live-claim".to_string())
-        .stack_size(64 * 1024 * 1024)
-        .spawn(|| {
-            tokio::runtime::Builder::new_multi_thread()
-                .enable_all()
-                .build()?
-                .block_on(Box::pin(live_claim_recorded_by_its_holder()))
-        })?
-        .join()
-        .map_err(|_| anyhow::anyhow!("the scenario thread panicked"))?
+#[tokio::test(flavor = "multi_thread")]
+async fn a_live_claim_is_recorded_by_its_holder_while_its_session_is_visible() -> anyhow::Result<()>
+{
+    on_heap(live_claim_recorded_by_its_holder).await
 }
 
 async fn live_claim_recorded_by_its_holder() -> anyhow::Result<()> {

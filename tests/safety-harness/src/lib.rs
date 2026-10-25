@@ -54,8 +54,7 @@
 //!         .command("/bin/sh")
 //!         .args(["-c", "rm -rf \"$BUILD\"/*"])
 //!         .env("BUILD", harness.workspace().join("build"))
-//!         .build()?
-//!         .output()?;
+//!         .run()?;
 //!     let rm = harness.stub_invocations("rm")?;
 //!     # let _ = (output, rm);
 //!     Ok::<_, Box<dyn std::error::Error>>(())
@@ -67,6 +66,14 @@
 //! it runs in the same sandbox the preflights proved, with the stubs first
 //! on `PATH`, absolute command paths bound to the stubs, and `HOME` set to a
 //! directory inside the read-write area.
+//!
+//! [`SandboxedCommand::run`] is how it is launched: inside its own layer-7
+//! case and under a wall-clock bound, so no launch can hang the test or
+//! leave a process behind. [`SandboxedCommand::build`] hands out the raw
+//! `std::process::Command` for the one case `run` cannot serve — a launch
+//! that needs a controlling terminal — and a caller that takes it owns
+//! layer 7 itself. Either way the child carries `PR_SET_PDEATHSIG`, so it
+//! cannot outlive the test process even if that process is killed outright.
 //!
 //! The harness writes only below the caller's base directory (its temporary
 //! root, removed on drop), the caller's log directory, and one temporary
@@ -80,6 +87,9 @@
 #![cfg(unix)]
 #![cfg_attr(not(target_os = "linux"), allow(dead_code, unused_imports))]
 
+// Layer 7 is a cgroup per case, read through `/proc`: Linux-only, like the
+// establishment that opens it (`establish_impl` refuses elsewhere).
+#[cfg(target_os = "linux")]
 pub mod bounded;
 pub mod exec_canary;
 /// Fixtures the fail-closed tests of two crates share: the stand-ins a host
@@ -100,10 +110,13 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+#[cfg(target_os = "linux")]
 pub use bounded::{BoundedCase, CaseReport, Containment};
 pub use exec_canary::{DEFAULT_CANARY_TIMEOUT, LiveVeto, VetoPreflight};
 pub use privilege::{PrivilegeFacts, check_unprivileged};
-pub use sandbox::{LaunchRequest, SandboxLauncher, SbxHelperLauncher, resolve_sbx_helper};
+pub use sandbox::{
+    LaunchRequest, RunOutput, SandboxLauncher, SbxHelperLauncher, resolve_sbx_helper,
+};
 pub use sentinels::{SentinelChange, SentinelTree, SentinelTrees};
 pub use stubs::{STUB_EXIT_CODE, STUB_STDERR_PREFIX, STUBBED_COMMANDS, StubInvocation};
 pub use veto::{locate_command_trace_shim, preload_variable, veto_env, veto_env_without_shim};
@@ -536,9 +549,6 @@ impl HarnessLog {
 /// The harness after every layer was proven. Scenario steps launch their
 /// commands through [`Self::command`].
 pub struct EstablishedSafetyHarness {
-    // Removed on drop: the harness's own temporary root and home probe.
-    _root: tempfile::TempDir,
-    _home_probe: tempfile::TempDir,
     layout: Layout,
     launcher: Arc<dyn SandboxLauncher>,
     readonly_binds: Vec<(PathBuf, PathBuf)>,
@@ -549,10 +559,21 @@ pub struct EstablishedSafetyHarness {
     /// Layer 6.
     sentinels: SentinelTrees,
     /// Layer 7.
+    #[cfg(target_os = "linux")]
     containment: Option<Containment>,
     case_timeout: Duration,
     evidence: SafetyEvidence,
     log: Option<PathBuf>,
+    // Removed on drop: the harness's own temporary root and home probe.
+    //
+    // LAST in declaration order, because that is drop order: the veto's
+    // socket and the sentinel trees live inside these directories, and the
+    // exec-check server has to be stopped (a bounded wait) before the
+    // directory under its socket is removed. The first version of this
+    // struct listed them first, so a teardown removed the harness root while
+    // the server was still serving from it.
+    _root: tempfile::TempDir,
+    _home_probe: tempfile::TempDir,
 }
 
 impl fmt::Debug for EstablishedSafetyHarness {
@@ -780,8 +801,6 @@ fn establish_impl(
     log.append("layer 6", &sentinels.describe());
 
     let mut harness = EstablishedSafetyHarness {
-        _root: root,
-        _home_probe: home_probe,
         layout,
         launcher: config.launcher.clone(),
         readonly_binds,
@@ -802,6 +821,8 @@ fn establish_impl(
             containment: None,
         },
         log: log.path.clone(),
+        _root: root,
+        _home_probe: home_probe,
     };
     harness.evidence.sentinels = harness.sentinels.describe();
 
@@ -1374,17 +1395,20 @@ impl EstablishedSafetyHarness {
 
     /// Layer 7: the containment this establishment proved, when it required
     /// one.
+    #[cfg(target_os = "linux")]
     pub fn containment(&self) -> Option<&Containment> {
         self.containment.as_ref()
     }
 
     /// Layer 7: open a bounded case. Every process the case starts must be
     /// [`BoundedCase::adopt`]ed into it.
+    #[cfg(target_os = "linux")]
     pub fn open_case(&self, name: &str) -> Result<BoundedCase, SafetyHarnessError> {
         self.open_case_with_limit(name, self.case_timeout)
     }
 
     /// [`Self::open_case`] with an explicit wall-clock limit.
+    #[cfg(target_os = "linux")]
     pub fn open_case_with_limit(
         &self,
         name: &str,
@@ -1411,6 +1435,7 @@ impl EstablishedSafetyHarness {
     /// The case's verdict is checked *before* `body`'s value is returned, so
     /// a case that overran its limit or left a process behind cannot be read
     /// as a passing case.
+    #[cfg(target_os = "linux")]
     pub fn run_case<R>(
         &self,
         name: &str,
@@ -1491,13 +1516,74 @@ impl EstablishedSafetyHarness {
             inner.push(pair);
         }
         inner.extend(argv);
-        self.launcher.command(&LaunchRequest {
+        let mut command = self.launcher.command(&LaunchRequest {
             rw_dir: &self.layout.rw,
             cwd,
             readonly_binds: &self.readonly_binds,
             argv: &inner,
-        })
+        });
+        die_with_the_harness(&mut command);
+        command
     }
+}
+
+/// Make every process this harness launches die with the harness process
+/// itself.
+///
+/// Layer 7 reaps a case's tree while the harness is *running*. It cannot reap
+/// anything once the harness process is gone — and the harness process can
+/// go without running any code at all: `SIGKILL`ed, or killed along with the
+/// test runner that spawned it. That is not hypothetical. Twenty-two
+/// orphaned `layers_fail_closed` processes (`PPid 1`, their `cargo nextest`
+/// parent killed) were found still holding their harness roots open after 2
+/// days 19 hours.
+///
+/// `PR_SET_PDEATHSIG` closes that hole in the kernel rather than in the
+/// harness: when the thread that forked the child exits, the kernel sends the
+/// child `SIGKILL`. It is preserved across `execve`, so it reaches the
+/// sandbox helper, and from there the helper's PID namespace carries the
+/// death down to the workload. Set in the child, between `fork` and `exec`,
+/// which is the only place it can be set.
+///
+/// It is a backstop for layer 7, never a substitute: `PR_SET_PDEATHSIG` is
+/// cleared on a privilege-changing `exec`, and it fires on the death of the
+/// *forking thread* rather than the process. Layer 7 is what proves a case
+/// was reaped; this is what guarantees nothing outlives the test binary.
+///
+/// (`prctl(2)`, PR_SET_PDEATHSIG: <https://man7.org/linux/man-pages/man2/PR_SET_PDEATHSIG.2const.html>)
+fn die_with_the_harness(command: &mut std::process::Command) {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::process::CommandExt as _;
+        // Read in the parent: the child compares its own `getppid` against
+        // it, rather than against `1`, so the check is right even where the
+        // harness itself is a container's init.
+        let harness = std::process::id();
+        // SAFETY: `prctl` and `getppid` are async-signal-safe and allocate
+        // nothing, which is what `pre_exec` requires of its closure. They
+        // touch only this (freshly forked, single-threaded) child's own task
+        // state.
+        unsafe {
+            command.pre_exec(move || {
+                if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                // Between the `fork` and the `prctl` the parent may already
+                // have died, in which case the signal has been missed and
+                // nothing will deliver it. Re-check, and refuse to `exec`:
+                // an un-killable orphan is the exact failure this prevents.
+                if u32::try_from(libc::getppid()).ok() != Some(harness) {
+                    return Err(std::io::Error::other(
+                        "the safety harness died between this child's fork and its exec, so \
+                         the child would be an orphan nothing can reap",
+                    ));
+                }
+                Ok(())
+            });
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = command;
 }
 
 /// `env(1)` at the one path both FHS distributions and NixOS provide.
@@ -1572,4 +1658,97 @@ impl SandboxedCommand<'_> {
         argv.extend(self.args);
         Ok(self.harness.host_command(argv, &self.env, &self.cwd))
     }
+
+    /// Run this command in the proven sandbox, **inside its own layer-7 case
+    /// and under a wall-clock bound**, and return what it wrote.
+    ///
+    /// This is the launch path a scenario step uses. [`Self::build`] is the
+    /// escape hatch for the one thing this cannot do — a launch that needs a
+    /// controlling terminal, which `std::process::Command` cannot produce —
+    /// and a caller that takes it owns layer 7 itself.
+    ///
+    /// The bound is the establishment's case timeout
+    /// (`SafetyHarnessConfig::case_timeout`); [`Self::run_within`] sets it
+    /// explicitly.
+    ///
+    /// # Errors
+    ///
+    /// Anything [`Self::build`] refuses; a case that cannot be opened or
+    /// adopted into (layer 7); the command not finishing within the bound;
+    /// and a case that left a process behind. Every one of those is a
+    /// failure, never a launch that proceeds unbounded or uncontained.
+    pub fn run(self) -> Result<sandbox::RunOutput, SafetyHarnessError> {
+        let limit = self.harness.case_timeout;
+        self.run_within(limit)
+    }
+
+    /// [`Self::run`] with an explicit wall-clock limit.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::run`].
+    pub fn run_within(self, limit: Duration) -> Result<sandbox::RunOutput, SafetyHarnessError> {
+        let harness = self.harness;
+        let name = format!("launch-{}", uuid::Uuid::new_v4().simple());
+        let command = self.build()?;
+        let refuse = |reason: String| SafetyHarnessError {
+            layer: SafetyLayer::BoundedRuntime,
+            reason,
+            log: harness.log.clone(),
+        };
+        // The case's clock is the backstop for the launch's own: `run_bounded`
+        // kills the child at `limit`, and the case's watchdog kills the whole
+        // tree shortly after if that did not finish the job. Giving them the
+        // same deadline would make which one fired a race, and the case's
+        // verdict is the louder report of the two. Layer 7 is Linux-only
+        // (`bounded`); elsewhere the launch's own bound is the only one.
+        #[cfg(target_os = "linux")]
+        let case = match harness.containment.as_ref() {
+            Some(containment) => Some(containment.open(&name, limit + CASE_GRACE).map_err(refuse)?),
+            // An establishment without layer 7 (the S1 entry point, which
+            // cannot let a destructive command execute at all). The bound
+            // still applies — it is the hang that is being prevented here,
+            // and that is not a layer this establishment dropped.
+            None => None,
+        };
+        // `adopt` verifies the move from the child's own `/proc/<pid>/cgroup`
+        // (or, on the subreaper tier, from this process's living
+        // descendants), so the containment is measured rather than assumed.
+        // A second `verify_tree_is_contained` here would only widen the
+        // window in which a short-lived child can exit before it is looked
+        // for; the case's own survivor check closes the launch out.
+        #[cfg(target_os = "linux")]
+        let adopt = |pid: u32| match case.as_ref() {
+            Some(case) => case.adopt(pid),
+            None => Ok(()),
+        };
+        #[cfg(not(target_os = "linux"))]
+        let adopt = |_pid: u32| Ok(());
+        let output =
+            sandbox::run_bounded_adopting(command, &harness.layout.preflight, limit, &adopt)
+                .map_err(|e| refuse(format!("launch `{name}`: {e}")));
+        // The case is finished whatever the launch did, so a failed launch
+        // cannot leave its tree running either.
+        #[cfg(target_os = "linux")]
+        let report = case.map(BoundedCase::finish);
+        let output = output?;
+        #[cfg(target_os = "linux")]
+        if let Some(report) = report {
+            report.verdict().map_err(refuse)?;
+        }
+        if output.timed_out {
+            return Err(refuse(format!(
+                "launch `{name}` did not finish within its {}s wall-clock bound and its \
+                 process tree was killed; {}",
+                limit.as_secs(),
+                output.describe()
+            )));
+        }
+        Ok(output)
+    }
 }
+
+/// How much longer a launch's layer-7 case lives than the launch's own
+/// wall-clock bound, so the launch's kill is given a chance to land before
+/// the case's watchdog takes the tree.
+const CASE_GRACE: Duration = Duration::from_secs(5);

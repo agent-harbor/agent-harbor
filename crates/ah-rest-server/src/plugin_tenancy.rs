@@ -448,7 +448,9 @@ mod tests {
     use super::*;
 
     #[test]
+    #[serial_test::serial(env)]
     fn enable_disable_is_per_tenant_and_serializes() {
+        let _env = crate::test_env::EnvSnapshot::take();
         // Isolated to this process (nextest runs each test in its own process), so
         // the shared registry is clean here.
         let tmp = std::env::temp_dir().join(format!("ah-enablement-{}.json", std::process::id()));

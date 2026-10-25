@@ -11,7 +11,10 @@
 //!   never does.
 //! * [`settings`]: where the scheduler re-reads `[credentials.account-limits]`
 //!   on every tick.
+//! * [`breakage`]: the scheduler's breakage reporting into the daemon's
+//!   outbox (milestone AL22).
 
+pub mod breakage;
 pub mod manual;
 pub mod scheduler;
 pub mod settings;

@@ -1153,12 +1153,22 @@ fn siginfo_origin(
     }
 }
 
+/// Darwin's `SI_USER`, the `si_code` xnu's `bsd/sys/signal.h` defines for a
+/// signal sent with `kill(2)`
+/// (<https://github.com/apple-oss-distributions/xnu/blob/main/bsd/sys/signal.h>).
+/// The `libc` crate defines `SI_USER` for Linux but not for Apple targets, so
+/// the macOS build names it here. Darwin 25 was measured delivering
+/// `si_code` 0 for a `kill(2)`, so this comparison does not yet match there:
+/// `issues/2026-10-24-macos-reports-si-code-0-for-kill-so-every-stop-signal-reads-as-unknown.org`.
+#[cfg(target_os = "macos")]
+const DARWIN_SI_USER: libc::c_int = 0x10001;
+
 /// The origin and sender of a delivery, read in the signal handler.
 /// Async-signal-safe. Darwin fills in `si_code` and `si_pid` for `kill(2)`
 /// only.
 #[cfg(target_os = "macos")]
 fn siginfo_origin(info: &libc::siginfo_t, tree_sender: libc::pid_t) -> (SignalOrigin, libc::pid_t) {
-    if info.si_code == libc::SI_USER {
+    if info.si_code == DARWIN_SI_USER {
         (killed_by(info.si_pid, tree_sender), info.si_pid)
     } else {
         (SignalOrigin::Unknown, 0)

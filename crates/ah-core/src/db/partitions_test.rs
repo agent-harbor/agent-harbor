@@ -42,6 +42,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_create_tenant_partition_no_partitioned_tables() {
         // Skip if not in PostgreSQL test environment
         let Some(pool) = get_test_pool().await else {
@@ -64,6 +65,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_partition_name_generation() {
         let org_id = TenantId::new("123e4567-e89b-12d3-a456-426614174000").unwrap();
 
@@ -81,6 +83,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_drop_tenant_partition_idempotent() {
         // Skip if not in PostgreSQL test environment
         let Some(pool) = get_test_pool().await else {
@@ -110,6 +113,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_create_and_drop_partition_lifecycle() {
         // Skip if not in PostgreSQL test environment
         let Some(pool) = get_test_pool().await else {
@@ -131,6 +135,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_partition_name_valid_postgres_identifier() {
         let org_id = TenantId::new("123e4567-e89b-12d3-a456-426614174000").unwrap();
         let tables = vec![
@@ -170,6 +175,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_default_tenant_partition() {
         let org_id = TenantId::default(); // 00000000-0000-0000-0000-000000000000
         let partition_name = partition_name_for_tenant(&org_id, "tasks");

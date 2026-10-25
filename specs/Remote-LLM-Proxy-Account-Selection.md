@@ -39,6 +39,23 @@ The `201` answer names the bound `account` (always set now) and its
 `selection_reason`: `named`, `session_affinity`, `associated_account`,
 `only_account`, `policy` or `load_fallback`. The body limit is 64 KiB.
 
+🚧 Proposed, with the reserve and admission stages of step 4 below: the request gains the optional
+`model` (a model id), `launch_class` (`interactive`, the default, or a scheduled or automated
+class), `deferral_age_ms` and `burn_hint` (`burn_p90`, `total_p90`, `model_version`), and the
+answer may add `selection_warning` and `selection_model`. The request type rejects unknown fields
+today, so a device sends them only to a proxy host that advertises them. A non-interactive
+opening that nothing admits is answered `409 remote_proxy_admission_deferred` with
+`retry_after_ms` and `cause`. The whole design is in
+[Credentials-Management.md § Placement](Credentials-Management.md#mas-placement).
+
+🚧 Proposed, with the entitlement gate of `MAS-AREQ6`: the request may also carry `entitlement_aware`
+(a boolean), and the host advertises the capability `entitlement` next to the fields above. The answer
+may add `selection_excluded` (a list of `{account, reason}`, reasons from the fixed vocabulary of
+[Credentials-Management.md § Entitlement gating](Credentials-Management.md#mas-entitlement)); an
+opening that no entitled account can serve is answered `409 remote_proxy_entitlement_unsatisfied`
+only to an `entitlement_aware` device. An older device is never stranded by an unreadable label (an interactive opening with only unknown candidates binds the best last-known one with a `selection_warning`) and receives `remote_proxy_no_account` with
+the explanation only when nothing but known-not-entitled accounts remain. A host that does not advertise the capability does not gate.
+
 ## Which account a session gets
 
 Serves: RLP-AREQ1, RAR-AREQ4, RAR-AREQ6.
@@ -73,6 +90,29 @@ In order; the first that applies wins:
      proxy host's `[credentials] default-accounts` entry for the agent (a
      preference, never a pin), then the rest;
    - the reason is `only_account` when one candidate is left, else `policy`.
+   - 🚧 Proposed: the proxy host also applies the model-access map and reserve plan of
+     [Credentials-Management.md § Model Access and Reserve Planning](Credentials-Management.md#model-access-and-reserve-planning)
+     (`MAS-AREQ1`) here, through the same planner library; it changes new bindings only, and the
+     opening request may carry a `model` hint for it. Step 5 ignores holds.
+   - 🚧 Proposed: before every stage below, an entitlement gate (`MAS-AREQ6`) removes the candidates whose
+     current plan does not grant the agent or the requested `model`, or whose entitlement is unknown
+     for a need that requires a known one, reading the proxy host's own custody store and limit book
+     (never a device's claim). Named, affinity and hint bindings (steps 1 to 3) are explained, not
+     gated. An interactive opening is never stranded: the device runs the confirm-or-name escalation
+     of [Credentials-Management.md § Entitlement gating](Credentials-Management.md#mas-entitlement),
+     and a named account then binds at step 1 with a `selection_warning`.
+   - 🚧 Proposed: before the score, a 5-hour admission stage keeps the candidates that fit their
+     account's remaining 5-hour capacity (`MAS-AREQ2`,
+     [Credentials-Management.md § Five-hour admission](Credentials-Management.md#mas-admission)).
+     The opening request may also carry `launch_class`, `deferral_age_ms` and `burn_hint`; an
+     interactive opening is never refused (an override carries a `selection_warning`), and an
+     opening of another class that nothing admits is answered `409 remote_proxy_admission_deferred`
+     with `retry_after_ms`. The request type rejects unknown fields today, so a device sends the
+     added fields (`model`, `launch_class`, `deferral_age_ms`, `burn_hint`) only to a proxy host
+     that advertises them, and only a device that sends a non-interactive `launch_class` can
+     receive the `409`; a repeated opening of one AH session id is answered by step 2 and adds no
+     load. Named, affinity and hint bindings (steps 1 to 3) skip admission but count as
+     load, and step 5 keeps its reason.
 5. **Load fallback.** When every permitted candidate is at the cap, backed
    off or limited, the least-loaded permitted active account is bound
    (ties: preference tier, then name), reason `load_fallback`. Load never

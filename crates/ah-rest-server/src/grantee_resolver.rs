@@ -540,6 +540,7 @@ mod tests {
     // (a) solo default: default tenant + no principal ⇒ Owner + unrestricted, so
     //     drive+mint are authorized.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn solo_default_is_owner_and_unrestricted() {
         let r = resolver().await;
         let (role, auth) = r.resolve(None, &TenantContext::default(), None, None).await;
@@ -554,6 +555,7 @@ mod tests {
 
     // (b) real tenant + no principal ⇒ Viewer, unbound (capped at view, no mint).
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn real_tenant_anonymous_is_fail_closed_viewer() {
         let r = resolver().await;
         let (role, auth) = r
@@ -574,6 +576,7 @@ mod tests {
     //     Operator + holds(TaskSteer). Authority comes from the org fragment, not
     //     any workspace file (workspace_root is None).
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn account_match_with_wildcard_is_operator() {
         let org_id = "11111111-1111-1111-1111-111111111111";
         let (r, _db) = resolver_with_org(org_id).await;
@@ -594,6 +597,7 @@ mod tests {
     //     person's grants. `sam` is not in any `ah-user-ids`, so the account match
     //     misses and the binding fallback resolves the Slack id to `sam`.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn binding_fallback_resolves_person_grants() {
         let db = Arc::new(ah_local_db::Database::open_in_memory().await.expect("db"));
         let org_id = "22222222-2222-2222-2222-222222222222";
@@ -618,6 +622,7 @@ mod tests {
     /// A raw/background store can return the same row on SQLite, so the provider
     /// count is the assertion that distinguishes the secure constructor path.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn binding_fallback_establishes_typed_tenant_context() {
         let mut log = TestLog::new("binding_fallback_establishes_typed_tenant_context");
         let established = Arc::new(AtomicUsize::new(0));
@@ -654,6 +659,7 @@ mod tests {
     // (e) authenticated non-owner (a bound person WITHOUT task.steer) ⇒ Viewer,
     //     cannot mint, capped at view.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn bound_person_without_task_steer_is_viewer() {
         let org_id = "33333333-3333-3333-3333-333333333333";
         let (r, _db) = resolver_with_org(org_id).await;
@@ -668,6 +674,7 @@ mod tests {
     // A signed-in principal who resolves to NO person is authenticated but unbound
     // (unknown-person Viewer from `OrgContext::resolve`).
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn unknown_principal_is_authenticated_but_unbound() {
         let org_id = "44444444-4444-4444-4444-444444444444";
         let (r, _db) = resolver_with_org(org_id).await;
@@ -681,6 +688,7 @@ mod tests {
     // No `[org]` sections but an authenticated principal carrying a task.steer
     // role ⇒ Operator via the role-derivation branch.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn no_org_config_derives_from_roles() {
         let r = resolver().await;
         let (role, auth) = r
@@ -697,6 +705,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn no_org_config_requires_an_exact_task_steer_role() {
         let mut log = TestLog::new("grantee-exact-task-steer-role");
         let r = resolver().await;
@@ -747,6 +756,7 @@ mod tests {
     // org configuration, with the org/team fragment authoritative — a pinned org
     // fragment wins over a conflicting in-tree `[org]` section in the workspace.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_resolver_reads_org_from_merged_config() {
         let org_id = "66666666-6666-6666-6666-666666666666";
         let db = Arc::new(ah_local_db::Database::open_in_memory().await.expect("db"));
@@ -795,6 +805,7 @@ ah-user-ids = ["acct-zahary"]
     // CFG4 verification: real-tenant + no-principal, and broken/absent org
     // configuration, still fail closed to a viewer (never a 500, never widened).
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_resolver_fail_closed_preserved_without_org_config() {
         // (1) Real tenant + no authenticated principal ⇒ fail-closed viewer.
         let r = resolver().await;
@@ -896,6 +907,7 @@ ah-user-ids = ["acct-zahary"]
     /// org-context grant, and membership NEVER widens that grant. Asserts both
     /// directions.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_team_membership_and_gate_composes_with_authority() {
         let db = Arc::new(ah_local_db::Database::open_in_memory().await.expect("db"));
         let org = "11111111-1111-1111-1111-111111111111";

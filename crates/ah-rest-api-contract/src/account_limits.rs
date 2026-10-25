@@ -214,6 +214,13 @@ pub struct AccountLimitCollector {
     /// Never a body, a header or a query string.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub refused_requests: Vec<AccountLimitRefusedRequest>,
+    /// The id of the known variant the collector's last parsed answer
+    /// matched (a breakage-registry variant id such as `v1` or
+    /// `claude_dom_meters_v1`), or `unknown` when none did; `null` until a
+    /// run parsed an answer (spec § Collector health, "Variant
+    /// recognition", rule 6; milestone AL24). Never text of an answer.
+    #[serde(default)]
+    pub last_variant: Option<String>,
 }
 
 /// One request a collection refused locally (spec § Collectors, "Rank 3,

@@ -393,6 +393,15 @@ pub struct RestTaskHarness {
     /// leave this unset and use the executor's real subscriber registry.
     task_controller_override: Option<Arc<dyn ah_rest_server::dependencies::TaskController>>,
 
+    /// The model the session runs, instead of the default (`test-model`, or
+    /// the LLM provider's model). The cache-warmth estimate identifies a
+    /// surface by the model, so a test of it names a real one.
+    model_override: Option<String>,
+
+    /// The server's injectable cache-warmth clock
+    /// (`ah_rest_server::cache_warmth`), installed before the server starts.
+    warmth_clock: Option<Arc<dyn ah_rest_server::cache_warmth::WarmthClock>>,
+
     /// The session's provisioned workspace mount path, captured from
     /// `get_session` after task creation (the resolver's org.toml root).
     mount_path: Option<PathBuf>,
@@ -871,6 +880,8 @@ impl RestTaskHarness {
             participants: HashMap::new(),
             app_state: None,
             task_controller_override: None,
+            model_override: None,
+            warmth_clock: None,
             mount_path: None,
         }
     }
@@ -919,6 +930,8 @@ impl RestTaskHarness {
             participants: HashMap::new(),
             app_state: None,
             task_controller_override: None,
+            model_override: None,
+            warmth_clock: None,
             mount_path: None,
         }
     }
@@ -1074,11 +1087,16 @@ impl RestTaskHarness {
         if let Some(controller) = &self.task_controller_override {
             state.task_controller = Some(controller.clone());
         }
+        if let Some(clock) = &self.warmth_clock {
+            state.cache_warmth.use_clock(Arc::clone(clock));
+        }
 
         // Retain a handle to the REAL AppState in multi-participant mode so the
         // runner can read the audit records the handlers actually wrote (via
         // `AuditEventStore::list_by_session`) — the audit store is never mocked.
-        if self.jwt_secret.is_some() {
+        // A cache-warmth test reads the server's tracker (to wait for it to
+        // settle) through it as well.
+        if self.jwt_secret.is_some() || self.warmth_clock.is_some() {
             self.app_state = Some(state.clone());
         }
 
@@ -1145,9 +1163,9 @@ impl RestTaskHarness {
             .then(|| self.build_launch_command())
             .transpose()?;
         let model = self
-            .llm_provider
-            .as_ref()
-            .and_then(|provider| provider.model.clone())
+            .model_override
+            .clone()
+            .or_else(|| self.llm_provider.as_ref().and_then(|provider| provider.model.clone()))
             .or_else(|| acp_launch_cmd.as_ref().map(model_for_acp_launch_command))
             .unwrap_or_else(|| "test-model".to_string());
 
@@ -2033,6 +2051,12 @@ impl RestTaskHarness {
         Ok(())
     }
 
+    /// The REAL server state, retained in multi-participant mode and when a
+    /// cache-warmth clock is installed; `None` otherwise.
+    pub fn app_state(&self) -> Option<&AppState> {
+        self.app_state.as_ref()
+    }
+
     /// The session's provisioned workspace mount path (the resolver's org.toml
     /// root), captured from `get_session` after launch.
     pub fn mount_path(&self) -> Option<&PathBuf> {
@@ -2211,6 +2235,12 @@ pub struct RestTaskHarnessBuilder {
 
     /// Explicit test-only override for the live structured-delivery backend.
     task_controller_override: Option<Arc<dyn ah_rest_server::dependencies::TaskController>>,
+
+    /// See [`RestTaskHarnessBuilder::model`].
+    model_override: Option<String>,
+
+    /// See [`RestTaskHarnessBuilder::warmth_clock`].
+    warmth_clock: Option<Arc<dyn ah_rest_server::cache_warmth::WarmthClock>>,
 }
 
 impl RestTaskHarnessBuilder {
@@ -2234,6 +2264,8 @@ impl RestTaskHarnessBuilder {
             jwt_secret: None,
             org_id: None,
             task_controller_override: None,
+            model_override: None,
+            warmth_clock: None,
         }
     }
 
@@ -2273,6 +2305,8 @@ impl RestTaskHarnessBuilder {
             jwt_secret: None,
             org_id: None,
             task_controller_override: None,
+            model_override: None,
+            warmth_clock: None,
         }
     }
 
@@ -2294,6 +2328,8 @@ impl RestTaskHarnessBuilder {
             jwt_secret: None,
             org_id: None,
             task_controller_override: None,
+            model_override: None,
+            warmth_clock: None,
         }
     }
 
@@ -2439,6 +2475,24 @@ impl RestTaskHarnessBuilder {
         self
     }
 
+    /// Run the session on `model` instead of the default (the LLM provider's
+    /// model, else `test-model`). The cache-warmth estimate identifies a
+    /// cache surface by the model, so a test of it names a real one.
+    pub fn model(mut self, model: impl Into<String>) -> Self {
+        self.model_override = Some(model.into());
+        self
+    }
+
+    /// Install `clock` as the server's cache-warmth clock, so a test moves
+    /// time past a cache deadline instead of waiting it out.
+    pub fn warmth_clock(
+        mut self,
+        clock: Arc<dyn ah_rest_server::cache_warmth::WarmthClock>,
+    ) -> Self {
+        self.warmth_clock = Some(clock);
+        self
+    }
+
     /// Set LLM provider configuration for agent execution.
     ///
     /// When set, the REST server configures the agent with appropriate environment
@@ -2576,6 +2630,8 @@ impl RestTaskHarnessBuilder {
                     participants: HashMap::new(),
                     app_state: None,
                     task_controller_override: self.task_controller_override,
+                    model_override: self.model_override.clone(),
+                    warmth_clock: self.warmth_clock.clone(),
                     mount_path: None,
                 })
             }
@@ -2622,6 +2678,8 @@ impl RestTaskHarnessBuilder {
                     participants: HashMap::new(),
                     app_state: None,
                     task_controller_override: self.task_controller_override,
+                    model_override: self.model_override.clone(),
+                    warmth_clock: self.warmth_clock.clone(),
                     mount_path: None,
                 })
             }

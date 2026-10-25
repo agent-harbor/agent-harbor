@@ -573,7 +573,20 @@ async fn e2e_browser_collector_reads_chatgpt_cursor_and_grok_usage() {
         "no limit source is not an error"
     );
 
-    // An unknown layout: drift, no window.
+    // Milestone AL24: each account's collector state names the variant its
+    // last page read through, the DOM fallback a variant of its own.
+    for (account, variant) in [
+        ("codex:work-b", "chatgpt_dom_meters_v1"),
+        ("cursor-cli:work-c", "cursor_dom_meters_v1"),
+    ] {
+        assert_eq!(
+            daemon.state(account).await.last_variant.as_deref(),
+            Some(variant),
+            "{account}"
+        );
+    }
+
+    // An unknown layout: drift, no window, an unknown variant.
     let outcome = daemon.scheduler.refresh_account("claude:work-e").await;
     assert_eq!(
         called(&outcome),
@@ -581,9 +594,78 @@ async fn e2e_browser_collector_reads_chatgpt_cursor_and_grok_usage() {
         "{outcome:?}"
     );
     assert!(daemon.windows("claude:work-e").await.is_empty());
+    assert_eq!(
+        daemon.state("claude:work-e").await.last_variant.as_deref(),
+        Some("unknown")
+    );
     assert_eq!(world.instances_left(), 0);
 }
 
+/// Milestone AL24 (spec § Collector health, "Variant recognition"): real
+/// Chromium through the automation host on an unknown-variant fixture page
+/// yields `Drift` with `unknown_variant`, writes no window and sets
+/// `last_variant` to `unknown`; the known-variant page in the same run
+/// records its windows and its variant id. The unknown pages: claude.ai's
+/// organization lookup answering an unknown JSON shape (the runtime answers
+/// `unknown_variant` rather than falling back to the DOM) and grok.com's
+/// usage JSON of an unknown shape (the daemon's variants refuse it). A page
+/// of an unknown layout (the DOM leg) is
+/// `e2e_browser_collector_reads_chatgpt_cursor_and_grok_usage`'s last step.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_browser_collector_refuses_an_unknown_page_variant() {
+    require_automation_host!("e2e_browser_collector_refuses_an_unknown_page_variant");
+    let world = World::new(&[
+        (AgentSoftware::Claude, "work-a", "work-a-profile"),
+        (AgentSoftware::Claude, "work-e", "work-e-profile"),
+        (AgentSoftware::Grok, "work-d", "work-d-profile"),
+    ])
+    .await;
+    let daemon = Daemon::start(&world, world.collector(Arc::new(world.runner())), false);
+
+    // The known variant: the page's usage JSON.
+    let outcome = daemon.scheduler.refresh_account("claude:work-a").await;
+    assert_eq!(called(&outcome), (CollectorOutcome::Ok, 3), "{outcome:?}");
+    assert_eq!(daemon.windows("claude:work-a").await.len(), 3);
+    assert_eq!(
+        daemon.state("claude:work-a").await.last_variant.as_deref(),
+        Some("claude_json_v1")
+    );
+
+    // claude.ai's unknown lookup JSON, then Grok's unknown usage JSON:
+    // drift, no window, `unknown`.
+    for (site, account, mode) in [
+        (BrowserSite::Claude, "claude:work-e", PageMode::DriftedJson),
+        (BrowserSite::Grok, "grok:work-d", PageMode::DriftedJson),
+    ] {
+        world.script(BrowserUsageScript::default().with(site, mode));
+        daemon.clock.advance(Duration::from_secs(16 * 60));
+        let outcome = daemon.scheduler.refresh_account(account).await;
+        assert_eq!(
+            called(&outcome),
+            (CollectorOutcome::Drift, 0),
+            "{mode:?}: {outcome:?}"
+        );
+        assert!(
+            daemon.windows(account).await.is_empty(),
+            "{mode:?}: no window"
+        );
+        let state = daemon.state(account).await;
+        assert_eq!(
+            state.last_outcome,
+            Some(CollectorOutcome::Drift),
+            "{mode:?}"
+        );
+        assert_eq!(state.last_error_code.as_deref(), Some("drift"), "{mode:?}");
+        assert_eq!(state.last_variant.as_deref(), Some("unknown"), "{mode:?}");
+        // The drifted account's state is its own: `work-a` keeps its variant.
+        assert_eq!(
+            daemon.state("claude:work-a").await.last_variant.as_deref(),
+            Some("claude_json_v1"),
+            "{mode:?}"
+        );
+    }
+    assert_eq!(world.instances_left(), 0);
+}
 /// A fixture that redirects to a login page yields `SignedOut`. The login
 /// page records no input event and no form submission.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

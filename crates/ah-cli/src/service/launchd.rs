@@ -259,6 +259,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn plist_lists_the_program_then_every_argument() {
         let p = render_plist(&spec());
         assert!(
@@ -271,6 +272,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn plist_xml_escapes_arguments() {
         let p = render_plist(&spec());
         assert!(p.contains("<string>/var/lib/ah &amp; co</string>"), "{p}");
@@ -278,6 +280,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn plist_omits_keepalive_so_lr1_idle_shutdown_still_works() {
         let p = render_plist(&spec());
         assert!(
@@ -289,6 +292,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn service_target_matches_the_activator_shape() {
         let t = service_target(&spec());
         assert!(t.ends_with("/com.agent-harbor.enrollment-daemon"), "{t}");
@@ -300,6 +304,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn print_state_mapping_is_pinned() {
         assert_eq!(
             parse_print_state("  state = running\n"),
@@ -321,6 +326,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn already_loaded_recognizes_the_common_phrasings() {
         assert!(already_loaded("Bootstrap failed: 5: Input/output error"));
         assert!(already_loaded("service already loaded"));
@@ -328,6 +334,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn xml_escape_covers_the_five_predefined_entities() {
         assert_eq!(xml_escape("&<>\"'"), "&amp;&lt;&gt;&quot;&apos;");
     }
@@ -341,7 +348,9 @@ mod tests {
     /// starts nothing. `dirs::home_dir()` read `$HOME` first on unix, so it had
     /// exactly that failure mode.
     #[test]
+    #[serial_test::serial(env)]
     fn plist_path_ignores_an_ambient_home_override() {
+        let _env = crate::test_env::EnvSnapshot::take();
         if running_as_root() {
             // The root branch returns /Library/LaunchDaemons and never consults
             // a home at all.

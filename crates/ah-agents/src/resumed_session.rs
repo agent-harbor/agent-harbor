@@ -732,6 +732,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn install_creates_keeps_a_continuation_and_refuses_other_content() {
         let temp = tempfile::tempdir().expect("tempdir");
         let destination = temp.path().join("a/b/session.jsonl");
@@ -751,6 +752,7 @@ mod tests {
     /// directory: not one outside it, not one reached through `..`, and not
     /// one inside it that is a symlink to a file outside.
     #[test]
+    #[serial_test::parallel(env)]
     fn a_seeded_session_file_outside_the_workspace_is_refused() {
         let temp = tempfile::tempdir().expect("tempdir");
         let workspace = temp.path().join("ws");
@@ -790,6 +792,7 @@ mod tests {
     /// refused, and a Codex rollout's destination below `sessions/` is built
     /// from plain names only.
     #[test]
+    #[serial_test::parallel(env)]
     fn traversal_in_the_seeded_session_path_is_refused() {
         let temp = tempfile::tempdir().expect("tempdir");
         let source = temp.path().join("ws/.codex/sessions/rollout-x.jsonl");
@@ -809,6 +812,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn claude_session_lands_under_the_slug_of_the_launch_cwd_with_that_cwd_recorded() {
         let temp = tempfile::tempdir().expect("tempdir");
         let workspace = temp.path().join("work space");
@@ -845,6 +849,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn qwen_session_lands_in_the_project_chats_of_the_launch_cwd() {
         let temp = tempfile::tempdir().expect("tempdir");
         let workspace = temp.path().join("ws");
@@ -879,6 +884,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn codex_rollout_keeps_its_path_below_sessions() {
         let temp = tempfile::tempdir().expect("tempdir");
         let relative =
@@ -908,6 +914,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn gemini_session_is_registered_for_the_launch_cwd_beside_other_projects() {
         let temp = tempfile::tempdir().expect("tempdir");
         let workspace = temp.path().join("ws");
@@ -943,6 +950,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn grok_session_directory_is_copied_with_its_cwd() {
         let temp = tempfile::tempdir().expect("tempdir");
         let workspace = temp.path().join("ws");
@@ -1027,6 +1035,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn goose_session_is_imported_beside_the_stores_other_sessions() {
         let temp = tempfile::tempdir().expect("tempdir");
         let seeded = temp.path().join("seeded.db");
@@ -1070,6 +1079,7 @@ mod tests {
     /// that session, imports the seeded one beside it, and goose's open
     /// connection sees the import.
     #[test]
+    #[serial_test::parallel(env)]
     fn goose_session_is_imported_into_a_store_in_wal_use() {
         let temp = tempfile::tempdir().expect("tempdir");
         let seeded = temp.path().join("seeded.db");
@@ -1121,6 +1131,7 @@ mod tests {
     /// [`crate::test_support::plant_unsafe_trigger`]). A store that is not a
     /// database is refused by `quick_check` and left unchanged.
     #[test]
+    #[serial_test::parallel(env)]
     fn goose_carry_writes_the_store_through_hardened_open() {
         let temp = tempfile::tempdir().expect("tempdir");
         let seeded = temp.path().join("seeded.db");
@@ -1183,6 +1194,7 @@ mod tests {
     /// store's own `messages.id` sequence. The oracle is a plain connection
     /// because it re-creates the pre-SDS2 code; nothing here is planted.
     #[test]
+    #[serial_test::parallel(env)]
     fn goose_carry_matches_the_attach_import_it_replaced() {
         use rusqlite::types::Value;
 
@@ -1323,6 +1335,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn goose_store_requiring_a_column_the_seed_lacks_is_refused() {
         let temp = tempfile::tempdir().expect("tempdir");
         let seeded = temp.path().join("seeded.db");
@@ -1349,6 +1362,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn opencode_document_folds_the_ids_back_into_the_rows() {
         let temp = tempfile::tempdir().expect("tempdir");
         let db = temp.path().join("opencode.db");

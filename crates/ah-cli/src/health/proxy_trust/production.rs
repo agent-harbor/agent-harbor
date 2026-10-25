@@ -214,6 +214,7 @@ mod tests {
     /// `specs/CLI/repo.md` § ah health fix-proxy-trust). It answers without
     /// reading stdin.
     #[test]
+    #[serial_test::parallel(env)]
     fn yes_accepts_every_change_but_deleting_a_key_file() {
         let mut conversation = TerminalConversation {
             to_stderr: true,

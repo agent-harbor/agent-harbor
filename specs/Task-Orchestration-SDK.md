@@ -1758,15 +1758,16 @@ request, and every request repeats its `contractVersion` so the server refuses
 one it would misread (`unsupported_contract_version`) instead of dropping
 fields it does not know. `kinds` lists what the server EXECUTES; the contract
 vocabulary is wider and the rest is refused before anything is recorded.
-`script` and `workflow` need a local executor, so a read-only replay server
-does not list them, and neither does a hosted deployment, whose sessions run
-on the organization's own executors, which can only be asked to run an agent
-([issue](../issues/2026-10-14-hosted-operations-cannot-run-scripts-or-workflows-on-an-executor.org));
+`script` and `workflow` need an executor that runs operation programs, so a
+read-only replay server does not list them, and a hosted deployment, whose
+sessions run on the organization's own executors, lists them for a task only
+while its fleet has a reachable executor advertising `operations.program`
+([Graph Workflows](Graph-Workflows.md#operation-executions-on-an-organizations-executor));
 `integration` is listed only by single-tenant servers, because its registry
 and credentials are the operator's
 ([Graph Workflows](Graph-Workflows.md#shared-operation-api)); `observation` is
 listed by no server yet. A hosted server therefore lists `session` and
-`wait`.
+`wait`, and `script` and `workflow` when such an executor is connected.
 
 `waitOperation` (TypeScript) and `wait_operation` (Python) loop over the
 server's long poll until the operation settles or the caller's deadline

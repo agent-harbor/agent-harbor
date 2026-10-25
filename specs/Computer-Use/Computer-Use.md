@@ -1,4 +1,4 @@
-<!-- cspell:words XCUI Accessib Sagent undisrupted winsta avfoundation screencapture videotoolbox ddagrab gdigrab DXGI rustdesk DTLS framebuffers toolkits libei kwin atspi Odilia enigo nvaccess Xephyr unviable asid PPPC dlopen dlsym SLSCreateLoginSession SLSCopySessionList SLSReleaseSession loginwindow collab TEMPFAIL wlrctl -->
+<!-- cspell:words XCUI Accessib Sagent undisrupted winsta avfoundation screencapture videotoolbox ddagrab gdigrab DXGI rustdesk DTLS framebuffers toolkits libei kwin atspi Odilia enigo nvaccess Xephyr unviable asid PPPC dlopen dlsym SLSCreateLoginSession SLSCopySessionList SLSReleaseSession loginwindow collab TEMPFAIL wlrctl guiassert -->
 
 ## Computer Use Automation
 
@@ -448,7 +448,7 @@ All public desktop automation commands are gated by capabilities discovered via 
 
 #### Capability Discovery
 
-Capabilities are reported per `{host, executionMode, feature}` tuple.
+Capabilities are reported per `{host, executionMode, feature}` tuple. The report also names the desktop substrate that answered, `substrate`: `guiassert` (GuiAssert, the default on Linux) or `native` (Agent Harbor's own backends, the default on macOS and Windows and selectable everywhere with `--substrate native`); see [GuiAssert-Substrate.md § Configuration and selection](GuiAssert-Substrate.md#configuration-and-selection).
 
 Each capability entry MUST contain:
 
@@ -986,7 +986,7 @@ The following questions from earlier drafts have been resolved:
 
 ### Related Specifications
 
-- [GuiAssert-Substrate](GuiAssert-Substrate.md) — GuiAssert as the desktop substrate behind `ah desktop`: transports, verb and error mapping, opt-in selection, and the per-platform parity gates
+- [GuiAssert-Substrate](GuiAssert-Substrate.md) — GuiAssert as the desktop substrate behind `ah desktop`: transports, verb and error mapping, selection (the default on Linux), and the per-platform parity gates
 - [VM-Powered-Computer-Use](VM-Powered-Computer-Use.md) — Visual-only driving of a guest VM through its hypervisor's screen
 - [Browser-Automation](../Browser-Automation/README.md) — Web application automation via Playwright
 - [Agent-Browser-Profiles](../Agent-Browsers/Agent-Browser-Profiles.md) — Profile management for persistent sessions

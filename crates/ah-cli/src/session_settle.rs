@@ -859,6 +859,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    #[serial_test::parallel(env)]
     fn a_fifo_swapped_in_before_open_does_not_block_settlement() {
         use std::os::unix::ffi::OsStrExt as _;
         let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/ah-report/r4");
@@ -898,6 +899,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn hardened_status_cannot_run_a_filter_added_after_inspection() {
         let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/ah-report/r4");
         std::fs::create_dir_all(&root).unwrap();
@@ -948,6 +950,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn porcelain_paths_include_renames_once_and_untracked_files() {
         let output = b" M src/lib.rs\0R  new.rs\0old.rs\0?? notes/a b.md\0A  added.rs\0";
         assert_eq!(
@@ -959,6 +962,7 @@ mod tests {
     /// The real 2026-10-12 failure: codex died at its usage limit and the
     /// settlement knew only "failed after 1h32m".
     #[test]
+    #[serial_test::parallel(env)]
     fn a_codex_usage_limit_line_is_the_cause() {
         let tail = "\u{1b}[1mcodex\u{1b}[0m\r\nworking on it\r\n\u{1b}[31mERROR:\u{1b}[0m You've hit \
                     your usage limit. Upgrade to Pro (https://chatgpt.com/explore/pro) or try again \
@@ -981,6 +985,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn a_quoted_or_unrelated_line_is_not_a_usage_limit() {
         for tail in [
             "the test asserts \"You've hit your usage limit\"\n",
@@ -992,6 +997,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn uncommitted_files_are_annotated_against_the_claim_and_the_baseline() {
         let state = Ok(WorkingCopyState {
             repository: PathBuf::from("/work/repo"),
@@ -1015,6 +1021,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn a_missing_report_is_annotated_only_when_one_was_asked_for() {
         let absent = ReportFile::Absent;
         let observed = |expected| {
@@ -1033,6 +1040,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    #[serial_test::parallel(env)]
     fn a_linked_report_file_is_refused_and_a_long_one_keeps_its_head() {
         let dir = tempfile::tempdir().expect("tempdir");
         let secret = dir.path().join("secret");

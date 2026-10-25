@@ -835,6 +835,7 @@ mod tests {
 
     /// Test that NodejsCommand::new creates a command without env vars.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_nodejs_command_new() {
         let path = PathBuf::from("/usr/bin/node");
         let cmd = NodejsCommand::new(path.clone());
@@ -846,6 +847,7 @@ mod tests {
 
     /// Test that NodejsCommand::from_electron creates a command with ELECTRON_RUN_AS_NODE.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_nodejs_command_from_electron() {
         let path = PathBuf::from("/Applications/AgentHarbor.app/Contents/MacOS/AgentHarbor");
         let cmd = NodejsCommand::from_electron(path.clone());
@@ -859,6 +861,7 @@ mod tests {
 
     /// Test that with_env adds environment variables.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_nodejs_command_with_env() {
         let path = PathBuf::from("/usr/bin/node");
         let cmd = NodejsCommand::new(path)
@@ -872,6 +875,7 @@ mod tests {
 
     /// Test that find_system_node works if node is in PATH.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_find_system_node() {
         // This test only passes if node is installed - it's informational
         match find_system_node() {
@@ -890,6 +894,7 @@ mod tests {
 
     /// Test Electron binary path construction for the current platform.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_electron_binary_paths() {
         let candidates = electron_binary_candidates();
 
@@ -933,6 +938,7 @@ mod tests {
 
     /// Test that validate_interpreter_path_exists passes for an existing file.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_validate_interpreter_path_exists() {
         let temp_dir = TempDir::new().unwrap();
         let test_file = temp_dir.path().join("test_node");
@@ -954,6 +960,7 @@ mod tests {
 
     /// Test that validate_interpreter_path fails for non-existent path.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_validate_interpreter_path_not_exists() {
         let path = PathBuf::from("/nonexistent/path/to/node");
         let result = validate_interpreter_path(&path);
@@ -969,6 +976,7 @@ mod tests {
 
     /// Test that validate_interpreter_path fails for a directory.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_validate_interpreter_path_is_directory() {
         let temp_dir = TempDir::new().unwrap();
         let result = validate_interpreter_path(temp_dir.path());
@@ -983,6 +991,7 @@ mod tests {
     /// Test that validate_interpreter_path fails for non-executable file on Unix.
     #[cfg(unix)]
     #[test]
+    #[serial_test::parallel(env)]
     fn test_validate_interpreter_path_not_executable() {
         use std::os::unix::fs::PermissionsExt;
 
@@ -1005,6 +1014,7 @@ mod tests {
 
     /// Test is_electron_binary detection.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_is_electron_binary() {
         // macOS Electron paths
         assert!(is_electron_binary(Path::new(
@@ -1040,6 +1050,7 @@ mod tests {
 
     /// Test Auto mode fallback chain.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_auto_mode_fallback() {
         // This test verifies the fallback logic works - it will succeed if either
         // Electron or node is available, and fail gracefully if neither is.
@@ -1072,6 +1083,7 @@ mod tests {
 
     /// Test Electron mode when Electron is not installed.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_electron_mode_not_installed() {
         // On most dev machines, Electron won't be installed at the expected locations
         let result = find_electron_binary();
@@ -1091,6 +1103,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(env)]
     fn test_electron_automation_rejects_bare_electron_without_built_app() {
         let _lock = electron_resolution_lock();
         let _guard = EnvCwdGuard::capture();
@@ -1126,6 +1139,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(env)]
     fn test_electron_automation_passes_built_app_to_bare_electron() {
         let _lock = electron_resolution_lock();
         let _guard = EnvCwdGuard::capture();
@@ -1157,6 +1171,7 @@ mod tests {
 
     /// Test explicit Path mode with valid interpreter.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_explicit_path_mode() {
         let temp_dir = TempDir::new().unwrap();
         let test_node = temp_dir.path().join("my_node");
@@ -1183,6 +1198,7 @@ mod tests {
 
     /// Test explicit Path mode with Electron path.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_explicit_electron_path_mode() {
         let temp_dir = TempDir::new().unwrap();
         // Create a path that looks like Electron

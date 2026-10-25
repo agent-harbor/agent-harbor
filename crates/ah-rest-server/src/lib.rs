@@ -33,6 +33,7 @@ pub mod branch_maintenance_command_builder;
 pub mod branch_resource_intent;
 pub mod branch_resume;
 pub mod budget;
+pub mod cache_warmth;
 pub mod channel_inbound;
 pub mod chat_install_state;
 pub mod chat_rbac;
@@ -151,6 +152,10 @@ pub mod task_graph;
 /// shared by program mode and graph execution.
 pub mod task_operations;
 pub mod task_socket;
+/// Test-only: which unit tests may change the process environment
+/// (`serial(env)`) and which run beside each other (`parallel(env)`).
+#[cfg(test)]
+mod test_env;
 /// Test-support: a real bound server plus a stand-in task controller.
 /// See [`test_harness`] for why this is in the crate rather than `tests/`.
 #[cfg(feature = "test-support")]

@@ -1142,7 +1142,6 @@ fn format_scope(scope: config_core::Scope) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serial_test::serial;
 
     struct EnvGuard {
         key: &'static str,
@@ -1179,8 +1178,9 @@ mod tests {
     }
 
     #[tokio::test]
-    #[serial]
+    #[serial_test::serial(env)]
     async fn config_set_rendezvous_url_writes_user_config() -> Result<()> {
+        let _env = crate::test_env::EnvSnapshot::take();
         let temp = tempfile::tempdir()?;
         let home = temp.path().join("home");
         let xdg_config_home = temp.path().join("xdg-config");
@@ -1231,8 +1231,9 @@ mod tests {
     }
 
     #[tokio::test]
-    #[serial]
+    #[serial_test::serial(env)]
     async fn config_set_rejects_invalid_rendezvous_url() -> Result<()> {
+        let _env = crate::test_env::EnvSnapshot::take();
         let temp = tempfile::tempdir()?;
         let home = temp.path().join("home");
         let xdg_config_home = temp.path().join("xdg-config");
@@ -1275,6 +1276,7 @@ mod tests {
     /// writer. Comments and unrelated keys survive both, and an edit an editor
     /// makes inside the race window is kept.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_config_set_and_delete_keep_comments_and_a_concurrent_edit() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("config.toml");
@@ -1315,7 +1317,7 @@ mod tests {
     }
 
     #[test]
-    #[serial]
+    #[serial_test::serial(env)]
     fn test_explain_reports_db_layer_fragment_and_pin() {
         let temp = tempfile::tempdir().unwrap();
         let injected = vec![InjectedLayer::with_fragment_and_pins(
@@ -1351,7 +1353,7 @@ mod tests {
     /// widening (key, scope, rejected entries), the ignored untrusted routing
     /// attribute, and a trusted pin with the override it dropped.
     #[test]
-    #[serial]
+    #[serial_test::serial(env)]
     fn test_explain_reports_repo_llm_policy_floor_provenance() {
         let temp = tempfile::tempdir().unwrap();
         let injected = vec![
@@ -1421,7 +1423,7 @@ mod tests {
     /// values across the database scopes, including a would-be override that a
     /// database pin dropped.
     #[test]
-    #[serial]
+    #[serial_test::serial(env)]
     fn test_explain_security_covers_db_scopes() {
         let temp = tempfile::tempdir().unwrap();
         // In-tree repo file tries to RELAX a security-critical key.
@@ -1501,7 +1503,7 @@ mod tests {
     /// pins, conflicts, and org authority as specified. Exercises the
     /// resolver + both explain renderers over injected DB layers.
     #[test]
-    #[serial]
+    #[serial_test::serial(env)]
     fn e2e_config_conformance_file_and_db_layers() {
         let temp = tempfile::tempdir().unwrap();
         // In-tree repo file: relaxes a security key AND sets a task-runner that
@@ -1601,6 +1603,7 @@ mod tests {
     /// symlink: the target is updated and the link survives both.
     #[cfg(unix)]
     #[test]
+    #[serial_test::parallel(env)]
     fn config_set_and_delete_write_through_a_symlinked_config() {
         let dir = tempfile::tempdir().expect("tempdir");
         let source = dir.path().join("dotfiles-config.toml");
@@ -1632,6 +1635,7 @@ mod tests {
     /// `config.toml` to `0600` would otherwise have it widened back to the umask
     /// default by the next `ah config set`.
     #[test]
+    #[serial_test::parallel(env)]
     fn write_config_key_is_typed_and_preserves_the_file_it_replaces() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("config.toml");
@@ -1711,6 +1715,7 @@ mod tests {
     /// `user-config-location` set in a non-system layer as ignored — while the
     /// system and environment layers (where it is honored) are not flagged.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_explain_reports_user_config_location() {
         use config_core::Scope;
         use config_core::paths::UserConfigLocationReason;

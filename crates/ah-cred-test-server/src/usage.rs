@@ -20,7 +20,14 @@
 //! * `POST /v1internal:loadCodeAssist` (Gemini Code Assist, the call that
 //!   resolves the project and tier before `retrieveUserQuota`;
 //!   `LoadCodeAssistResponse` in the same `types.ts`) —
-//!   [`gemini_load_code_assist_body`] (milestone AL12b).
+//!   [`gemini_load_code_assist_body`] (milestone AL12b);
+//! * `GET /copilot_internal/user` (GitHub Copilot; the layout the community
+//!   `copilot-api` reads) — [`copilot_user_body`], and `GET /api/v1/key`
+//!   (OpenRouter; the documented layout) — [`openrouter_key_body`]
+//!   (milestone AL14). Copilot's token exchange (`GET
+//!   /copilot_internal/v2/token`, [`GITHUB_COPILOT_TOKEN_CALLS`]) and
+//!   GitHub's OAuth token endpoint (`POST /login/oauth/access_token`,
+//!   [`GITHUB_OAUTH_TOKEN_CALLS`]) only count their calls.
 //!
 //! A request without a bearer credential is answered 401, as the providers
 //! answer it. Otherwise each endpoint answers its scripted [`UsageReply`]
@@ -72,6 +79,10 @@ pub enum UsageFixture {
     Gemini,
     /// `POST /v1internal:loadCodeAssist`.
     GeminiLoadCodeAssist,
+    /// `GET /copilot_internal/user` (GitHub Copilot; milestone AL14).
+    Copilot,
+    /// `GET /api/v1/key` (OpenRouter; milestone AL14).
+    OpenRouter,
 }
 
 impl UsageFixture {
@@ -82,6 +93,8 @@ impl UsageFixture {
             UsageFixture::Chatgpt => "chatgpt",
             UsageFixture::Gemini => "gemini",
             UsageFixture::GeminiLoadCodeAssist => "gemini_load_code_assist",
+            UsageFixture::Copilot => "copilot",
+            UsageFixture::OpenRouter => "openrouter",
         }
     }
 
@@ -92,6 +105,8 @@ impl UsageFixture {
             UsageFixture::Chatgpt => chatgpt_usage_body(),
             UsageFixture::Gemini => gemini_quota_body(),
             UsageFixture::GeminiLoadCodeAssist => gemini_load_code_assist_body(),
+            UsageFixture::Copilot => copilot_user_body(),
+            UsageFixture::OpenRouter => openrouter_key_body(),
         })
     }
 }
@@ -219,6 +234,20 @@ pub const OPENAI_OAUTH_TOKEN_CALLS: &str = "openai_oauth_token";
 /// `https://oauth2.googleapis.com/token`) counts its calls under. A collector
 /// must never call it (milestone AL12b).
 pub const GOOGLE_OAUTH_TOKEN_CALLS: &str = "google_oauth_token";
+
+/// The key the Copilot token exchange (`GET /copilot_internal/v2/token`, the
+/// call OpenCode, Goose and aider make to turn a GitHub token into a
+/// short-lived Copilot token: `third-party/opencode/internal/llm/provider/copilot.go`,
+/// `third-party/goose/crates/goose/src/providers/githubcopilot.rs`) counts
+/// its calls under. A collector must never call it: it mints a credential
+/// (milestone AL14).
+pub const GITHUB_COPILOT_TOKEN_CALLS: &str = "github_copilot_token";
+
+/// The key GitHub's OAuth token endpoint (`POST /login/oauth/access_token`,
+/// which also serves the refresh grant of an expiring user token,
+/// <https://docs.github.com/en/apps/creating-github-apps/authenticating-with-a-github-app/refreshing-user-access-tokens>)
+/// counts its calls under. A collector must never call it (milestone AL14).
+pub const GITHUB_OAUTH_TOKEN_CALLS: &str = "github_oauth_token";
 
 /// The key a `GET /v1internal:retrieveUserQuota` is counted under: the
 /// cookie-authenticated `GET` the retired Gemini browser collector issued
@@ -364,6 +393,68 @@ pub fn gemini_load_code_assist_body() -> Value {
     })
 }
 
+/// The renewal date the Copilot fixture names (`quota_reset_date`): the first
+/// of a month, as GitHub resets premium requests then.
+pub const COPILOT_QUOTA_RESET_DATE: &str = "2026-11-01";
+
+/// An invented `/copilot_internal/user` body in the layout the community
+/// `copilot-api` reads (`CopilotUsageResponse`,
+/// <https://github.com/ericc-ch/copilot-api/blob/master/src/services/github/get-copilot-usage.ts>):
+/// a limited premium-request quota and unlimited chat and completions
+/// (milestone AL14). The organization login and tracking id are
+/// [`USAGE_BODY_MARKERS`].
+pub fn copilot_user_body() -> Value {
+    let unlimited = |quota_id: &str| {
+        json!({"entitlement": 0, "overage_count": 0, "overage_permitted": false,
+               "percent_remaining": 100.0, "quota_id": quota_id, "quota_remaining": 0.0,
+               "remaining": 0, "unlimited": true})
+    };
+    json!({
+        "access_type_sku": "fixture_sku",
+        "analytics_tracking_id": "user-fixture-al8-0001",
+        "assigned_date": "2026-01-05T10:00:00Z",
+        "can_signup_for_limited": false,
+        "chat_enabled": true,
+        "copilot_plan": "individual",
+        "organization_login_list": ["fixture-org-al8-0001"],
+        "organization_list": [],
+        "quota_reset_date": COPILOT_QUOTA_RESET_DATE,
+        "quota_snapshots": {
+            "chat": unlimited("chat"),
+            "completions": unlimited("completions"),
+            "premium_interactions": {"entitlement": 300, "overage_count": 0,
+                                     "overage_permitted": false, "percent_remaining": 72.0,
+                                     "quota_id": "premium_interactions",
+                                     "quota_remaining": 216.0, "remaining": 216,
+                                     "unlimited": false}
+        }
+    })
+}
+
+/// An invented `/api/v1/key` body in the layout OpenRouter documents
+/// (<https://openrouter.ai/docs/api-reference/limits>): a monthly key limit
+/// of 20 credits with 15 left, the spend counters and the free-model daily
+/// requests (milestone AL14). The key label is one of the
+/// [`USAGE_BODY_MARKERS`].
+pub fn openrouter_key_body() -> Value {
+    json!({"data": {
+        "label": "account-fixture-al8-0001",
+        "limit": 20.0,
+        "limit_remaining": 15.0,
+        "limit_reset": "monthly",
+        "include_byok_in_limit": false,
+        "usage": 42.25,
+        "usage_daily": 1.5,
+        "usage_weekly": 4.0,
+        "usage_monthly": 5.0,
+        "byok_usage": 0, "byok_usage_daily": 0, "byok_usage_weekly": 0,
+        "byok_usage_monthly": 0,
+        "is_free_tier": false,
+        "free_model_daily_requests": {"used": 12, "limit": 1000, "remaining": 988},
+        "rate_limit": {"requests": -1, "interval": "10s"}
+    }})
+}
+
 fn has_bearer(headers: &HeaderMap) -> bool {
     headers
         .get(header::AUTHORIZATION)
@@ -437,6 +528,35 @@ pub(crate) async fn anthropic_usage(State(state): State<AppState>, headers: Head
 
 pub(crate) async fn chatgpt_usage(State(state): State<AppState>, headers: HeaderMap) -> Response {
     respond(&state, UsageFixture::Chatgpt, &headers, None)
+}
+
+pub(crate) async fn copilot_user(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    respond(&state, UsageFixture::Copilot, &headers, None)
+}
+
+pub(crate) async fn openrouter_key(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    respond(&state, UsageFixture::OpenRouter, &headers, None)
+}
+
+/// `GET /copilot_internal/v2/token`: the exchange of a GitHub token for a
+/// short-lived Copilot token. It only counts its calls
+/// ([`GITHUB_COPILOT_TOKEN_CALLS`]) and refuses every request, so a test can
+/// prove that no collector mints a Copilot token.
+pub(crate) async fn github_copilot_token(State(state): State<AppState>) -> Response {
+    count_call(&state, GITHUB_COPILOT_TOKEN_CALLS);
+    (
+        StatusCode::UNAUTHORIZED,
+        axum::Json(json!({"message": "Fixture token exchange refuses every request."})),
+    )
+        .into_response()
+}
+
+/// `POST /login/oauth/access_token`: GitHub's OAuth token endpoint (also its
+/// refresh grant). It only counts its calls ([`GITHUB_OAUTH_TOKEN_CALLS`])
+/// and refuses every grant.
+pub(crate) async fn github_oauth_token(State(state): State<AppState>) -> Response {
+    count_call(&state, GITHUB_OAUTH_TOKEN_CALLS);
+    refuse_grant()
 }
 
 /// The Code Assist RPC a `/v1internal:<method>` path names.

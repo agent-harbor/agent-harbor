@@ -268,14 +268,12 @@ impl AccountLimitCollector for ScriptedUsageCollector {
                 });
             }
             ScriptedAnswer::SignedOut => return Err(CollectError::SignedOut),
-            ScriptedAnswer::Invalid => return Err(CollectError::Invalid),
+            ScriptedAnswer::Invalid => return Err(CollectError::INVALID),
             ScriptedAnswer::NoUsageScope => return Err(CollectError::NoUsageScope),
             ScriptedAnswer::Drift => {
-                return Err(CollectError::Drift {
-                    surface: SCRIPTED_COLLECTOR_ID,
-                });
+                return Err(CollectError::unknown_variant(SCRIPTED_COLLECTOR_ID));
             }
-            ScriptedAnswer::Error => return Err(CollectError::Transport { code: "connect" }),
+            ScriptedAnswer::Error => return Err(CollectError::transport("connect")),
         };
         let observed = account.observed_account();
         let windows = windows
@@ -311,6 +309,7 @@ impl AccountLimitCollector for ScriptedUsageCollector {
             windows,
             facts: None,
             retry_after: None,
+            variant: None,
         })
     }
 }
@@ -439,6 +438,7 @@ async fn seed_account_limits(
             last_error_code: None,
             updated_at_ms: now_ms,
             refused_requests: Vec::new(),
+            last_variant: None,
         };
         if let Err(error) = store.upsert_collector_state(&org_id, &row).await {
             return internal(format!("store the collector state: {error:#}"));
@@ -618,6 +618,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[serial_test::parallel(env)]
     fn a_seed_entry_without_an_id_gets_a_fresh_one_and_keeps_a_given_one() {
         let window = serde_json::json!({
             "account_id": "claude:work-a",
@@ -670,6 +671,7 @@ mod tests {
     /// with provider-API windows stamped at the call; an unscripted account
     /// is neither supported nor answered.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn the_scripted_collector_answers_in_order_and_repeats_the_last() {
         let script: RefreshScriptSeed = serde_json::from_value(serde_json::json!({
             "answers": {
@@ -723,6 +725,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn a_script_names_its_outcomes_and_caps_the_delay() {
         let script: RefreshScriptSeed = serde_json::from_value(serde_json::json!({
             "answers": { "claude:work-a": [
@@ -760,6 +763,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn a_malformed_seed_entry_is_refused_with_a_reason() {
         let error = with_observation_id::<WindowValues>(serde_json::json!({}), "observed_at_ms")
             .expect_err("no observed_at_ms");

@@ -59,7 +59,17 @@
 # model no row names is `unknown`, never guessed into a neighbouring row.
 
 schema_version = 1
-version = "2026-10-24.1"
+version = "2026-10-24.2"
+
+# Activity-only estimates (`specs/Inbox-Prioritization.md` § "Sources, in
+# order of precedence", item 5): without capture, the anchor is the session's
+# last activity event before its turn ended. That event comes after the true
+# anchor, the START of the turn's last request, by about the time the provider
+# took to generate the response, so the deadline is moved this much earlier.
+# A minute covers an ordinary streamed reply; a longer generation leaves the
+# estimate late by the difference, which the `estimated` confidence these
+# estimates are capped at already admits.
+activity_margin_secs = 60
 
 # ---------------------------------------------------------------------------
 # Anthropic (docs/research/Prompt-Cache-Lifetimes/Anthropic.md)

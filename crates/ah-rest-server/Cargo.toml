@@ -304,7 +304,7 @@ tokio-rustls = { version = "0.26", default-features = false, features = [
 ] }
 tokio-stream = { version = "0.1", features = ["sync", "time"] }
 tokio-tungstenite = "0.23"
-tokio-util = { version = "0.7", features = ["codec", "compat"] }
+tokio-util = { version = "0.7", features = ["codec", "compat", "rt"] }
 toml = { workspace = true }
 tower = "0.5"
 tower-http = { version = "0.6", features = [
@@ -381,6 +381,9 @@ ah-domain-types = { workspace = true }
 # SDS10: the password-requiring PostgreSQL cluster of the endpoint broker
 # daemon tests.
 ah-endpoint-broker = { workspace = true, features = ["test-support"] }
+# The hosted operation-execution tests connect executors through the
+# production enrollment pool, which takes `ah-enroll-config` entries.
+ah-enroll-config = { workspace = true }
 # M15 integration tests construct mock pull-RPC responses.
 ah-executor-control-proto = { workspace = true }
 ah-followerd = { workspace = true }
@@ -444,6 +447,12 @@ tracing-test = "0.2"
 # when the binary is missing — tests are NOT skipped.
 which = "6"
 wiremock = "0.6"
+
+# The file identity (volume serial and file index) by which a cached AHR events
+# writer notices that its file was removed or replaced (`ahr_events::FileIdentity`;
+# Unix uses the device and inode from `stat` instead).
+[target.'cfg(not(unix))'.dependencies]
+same-file = { workspace = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 fuser = { workspace = true, features = ["abi-7-40"] }
