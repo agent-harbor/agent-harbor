@@ -19,6 +19,9 @@
 //! bytes it was converted from. The registration route
 //! (`ah-rest-server` `handlers::session_import`) decides from them whether a
 //! re-registration changes nothing, appends, or re-imports.
+//! It also holds the recording generation (migration
+//! `20261025000100_imported_sessions_recording_generation`), which every
+//! re-import and every append registration raises, and every append or finalize of the recording must name.
 //!
 //! Links between imported sessions are named by native ids, because the
 //! importing host knows no server ids: a sub-agent or fork names its parent
@@ -67,6 +70,12 @@ pub struct ImportedSessionRecord {
     pub native_len: i64,
     /// Lowercase hex SHA-256 of those bytes.
     pub native_sha256: String,
+    /// Which upload the recording accepts: 1 at creation, raised by one by
+    /// every re-import together with its truncation and by every append
+    /// registration together with the grown values
+    /// ([`ImportedSessions::advance_recording_generation`]). The recording
+    /// routes refuse an append or finalize that names another generation.
+    pub recording_generation: i64,
     /// The native id of the session this one is a sub-agent or fork of.
     pub parent_native_session_id: Option<String>,
     /// One of [`IMPORT_PARENT_RELATIONS`].
@@ -124,10 +133,18 @@ pub struct NewImportedSession<'a> {
 /// The imported sessions of one organization.
 pub struct ImportedSessions;
 
+/// The columns a registration writes; `recording_generation` takes its
+/// default, 1.
+const INSERT_COLUMNS: &str = "session_id, org_id, origin_node, agent, native_session_id, \
+     origin_host, native_path, agent_version, model, converter_version, native_len, \
+     native_sha256, parent_native_session_id, parent_relation, continued_in_native_session_id, \
+     owner_user_id, imported_at, updated_at";
+
+/// The columns every read maps ([`ImportedSessions::map`]).
 const COLUMNS: &str = "session_id, org_id, origin_node, agent, native_session_id, origin_host, \
      native_path, agent_version, model, converter_version, native_len, native_sha256, \
      parent_native_session_id, parent_relation, continued_in_native_session_id, owner_user_id, \
-     imported_at, updated_at";
+     imported_at, updated_at, recording_generation";
 
 impl ImportedSessions {
     fn map(row: &sqlx::any::AnyRow) -> crate::Result<ImportedSessionRecord> {
@@ -144,6 +161,7 @@ impl ImportedSessions {
             converter_version: row.try_get("converter_version")?,
             native_len: row.try_get("native_len")?,
             native_sha256: row.try_get("native_sha256")?,
+            recording_generation: row.try_get("recording_generation")?,
             parent_native_session_id: row.try_get("parent_native_session_id")?,
             parent_relation: row.try_get("parent_relation")?,
             continued_in_native_session_id: row.try_get("continued_in_native_session_id")?,
@@ -210,7 +228,7 @@ impl ImportedSessions {
         let sql = portable_conn(
             conn,
             &format!(
-                "INSERT INTO imported_sessions ({COLUMNS}) \
+                "INSERT INTO imported_sessions ({INSERT_COLUMNS}) \
                  VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
                  ON CONFLICT (org_id, origin_node, agent, native_session_id) DO NOTHING"
             ),
@@ -286,6 +304,33 @@ impl ImportedSessions {
             .execute(&mut *conn)
             .await?;
         Ok(result.rows_affected() == 1)
+    }
+
+    /// Raise the recording generation of `session_id` by one and return the
+    /// new value; `None` when it is not an imported session of `org_id`.
+    ///
+    /// A re-import calls this in the transaction that truncates the
+    /// recording, so the new generation and the empty recording commit or
+    /// roll back together, and an upload that still names the old generation
+    /// is refused from the commit on.
+    /// An append registration calls it in the transaction that stores the
+    /// grown values, which supersedes the earlier upload the same way.
+    pub async fn advance_recording_generation(
+        conn: &mut sqlx::AnyConnection,
+        org_id: &str,
+        session_id: &str,
+    ) -> crate::Result<Option<i64>> {
+        let sql = portable_conn(
+            conn,
+            "UPDATE imported_sessions SET recording_generation = recording_generation + 1 \
+             WHERE org_id = ? AND session_id = ? RETURNING recording_generation",
+        );
+        let row = sqlx::query(&sql)
+            .bind(org_id)
+            .bind(session_id)
+            .fetch_optional(&mut *conn)
+            .await?;
+        Ok(row.map(|row| row.try_get::<i64, _>(0)).transpose()?)
     }
 
     /// Resolve the links of `session` (an imported session of `org_id`) in
