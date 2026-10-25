@@ -2258,12 +2258,13 @@ Serves: AL-AREQ5.
     (no restart). A repository's or project's configuration cannot set it:
     it chooses where the operator's account names and usage go. A URL is
     refused: only a catalog entry carries the server's credential.
-  - **Rounds.** Push every pending row in batches of at most 500, then
-    pull. A round runs every 5 s while the server answers; after a failure
-    the next one waits 1 s, 2 s, 4 s, … up to 30 s. A failed round leaves
-    the cursor where the last acknowledgement put it, so the next one pushes
-    from `last_acked_local_seq + 1` again; a replayed observation id is
-    stored once.
+  - **Rounds.** Push every pending row in batches of at most 500, then the
+    device's refreshed latest rows (see "Refreshed readings" under Clock
+    skew), then pull. A round runs every 5 s while the server answers; after
+    a failure the next one waits 1 s, 2 s, 4 s, … up to 30 s. A failed round
+    leaves the cursor where the last acknowledgement put it, so the next one
+    pushes from `last_acked_local_seq + 1` again; a replayed observation id
+    is stored once.
   - **A device that lost its database** (or restored an older copy)
     numbers its observations again from where that copy stopped, under
     numbers the server already stores with other observations of the
@@ -2380,12 +2381,21 @@ records it, and every "future" test on the device compares against its own
 clock corrected by the same skew. A database with no cursor (a server, a
 device with no `sync-server`) stores its own observations as recorded.
 
-One divergence is accepted. A device's duplicate reading that only advanced
-its latest row (deduplication keeps it out of history) has no `local_seq`
-and is never pushed, so for up to the ten-minute deduplication period the
-device's row of that window can be newer, with the same values, than the
-server's. A re-merge drops it in favour of the reading the server also
-holds.
+**Refreshed readings (AL16 review).** A device's repeated reading that only
+advanced its latest row (deduplication keeps an unchanged reading out of
+history for ten minutes) has no `local_seq`, so the history push never
+carries it, and as first implemented the server's row of that window stayed
+as old as the reading the device last appended, for up to ten minutes,
+while the device's own was current. After the history batches each round
+therefore sends the device's own latest rows that no history row holds, as
+a batch's `refreshed` (only those the server has not acknowledged since the
+daemon started): their times are on the server's clock already, so the
+server stores them as they are, by the merge key, in the latest row only,
+and another device pulls them as rows without a `local_seq`. A re-merge on
+the device keeps such a row as a candidate unless it lies in the future of
+the corrected clock (one recorded before the first acknowledgement on a
+fast clock, which the server would hold back), so both sides keep the same
+row.
 
 **Merge rule** (the same pure function on the server and on every device:
 `ah_account_limits::merge::merge_key(row)`). Each candidate row gets a key,

@@ -1015,9 +1015,10 @@ impl<'a> AccountLimitStore<'a> {
     ///
     /// Each window is then re-merged from its history (the newest
     /// [`REMERGE_CANDIDATES`] rows that are not `future_skew`) and its latest
-    /// row when another device observed it: a duplicate of this device that
-    /// only refreshed the latest row has no history row, was never pushed,
-    /// and gives way to the reading the server also holds.
+    /// row: another device's that has no history row, and this device's own
+    /// refreshed reading (a duplicate that only refreshed the latest row,
+    /// which the sync worker pushes as `refreshed`, AL16 review) unless it
+    /// lies in the future of the corrected clock.
     pub async fn apply_acknowledged_skew(
         &self,
         org_id: &str,
@@ -1083,7 +1084,8 @@ impl<'a> AccountLimitStore<'a> {
                 window_kind: kind,
                 scope,
             };
-            if remerge_window_on(tx.as_mut(), org_id, key, device_id, now_ms).await? {
+            if remerge_window_on(tx.as_mut(), org_id, key, device_id, now_ms, corrected_now).await?
+            {
                 accounts.push(account_id.clone());
             }
         }
@@ -1128,6 +1130,50 @@ impl<'a> AccountLimitStore<'a> {
                 Ok(PulledWindowRow {
                     row: latest_row(row)?,
                     local_seq: row.try_get("local_seq")?,
+                })
+            })
+            .collect()
+    }
+
+    /// This device's latest rows of `org_id` that no history row holds: a
+    /// repeated reading of `device_id` refreshed them (deduplication keeps an
+    /// unchanged reading out of history for ten minutes), so they have no
+    /// `local_seq` and [`Self::pending_uploads`] never returns them. Each
+    /// comes with the `local_seq` of the device's newest history row of its
+    /// window (the reading it repeats), or `1` when it repeats another
+    /// device's. What a synchronizing device sends as a batch's `refreshed`
+    /// (milestone AL16 review), so the server's row is as new as the
+    /// device's.
+    pub async fn own_refreshed_windows(
+        &self,
+        org_id: &str,
+        device_id: &str,
+    ) -> Result<Vec<PulledWindowRow>> {
+        let columns: Vec<String> =
+            VALUE_COLUMNS.split(", ").map(|column| format!("w.{column}")).collect();
+        let sql = portable(
+            self.pool,
+            &format!(
+                "SELECT {}, w.updated_at_ms, \
+                   (SELECT MAX(h.local_seq) FROM account_limit_observations h \
+                     WHERE h.org_id = w.org_id AND h.device_id = w.device_id \
+                       AND h.account_id = w.account_id AND h.window_kind = w.window_kind \
+                       AND h.scope = w.scope) AS local_seq \
+                 FROM account_limit_windows w \
+                 LEFT JOIN account_limit_observations o \
+                   ON o.org_id = w.org_id AND o.observation_id = w.observation_id \
+                 WHERE w.org_id = ? AND w.device_id = ? AND o.observation_id IS NULL \
+                 ORDER BY w.account_id, w.window_kind, w.scope",
+                columns.join(", ")
+            ),
+        )
+        .await?;
+        let rows = sqlx::query(&sql).bind(org_id).bind(device_id).fetch_all(self.pool).await?;
+        rows.iter()
+            .map(|row| {
+                Ok(PulledWindowRow {
+                    row: latest_row(row)?,
+                    local_seq: Some(row.try_get::<Option<i64>, _>("local_seq")?.unwrap_or(1)),
                 })
             })
             .collect()
@@ -1911,13 +1957,15 @@ async fn in_history_on(
 
 /// Re-merge one window from its history after this device's rows moved
 /// ([`AccountLimitStore::apply_acknowledged_skew`]). Returns whether the
-/// latest row changed.
+/// latest row changed. `corrected_now_ms` is this device's clock corrected
+/// by the acknowledged skew.
 async fn remerge_window_on(
     conn: &mut sqlx::AnyConnection,
     org_id: &str,
     key: WindowKey<'_>,
     own_device_id: &str,
     now_ms: i64,
+    corrected_now_ms: i64,
 ) -> Result<bool> {
     let Some(current) = current_latest_on(&mut *conn, org_id, key).await? else {
         // Every window with a non-future history row has a latest row; one
@@ -1944,10 +1992,16 @@ async fn remerge_window_on(
         .iter()
         .map(window_values)
         .collect::<Result<_>>()?;
-    // Another device's row that took the latest row without a history row
-    // (pulled, or a duplicate) is still a candidate; this device's own such
-    // row is not (see the method's docs).
-    if current.values.device_id != own_device_id
+    // A row that took the latest row without a history row is still a
+    // candidate: another device's (pulled, or a duplicate), and this
+    // device's own refreshed reading, which the sync worker sends as a
+    // batch's `refreshed` (AL16 review). This device's own such row is left
+    // out only when it lies in the future of the corrected clock: one
+    // recorded before the first acknowledgement on a fast clock, which the
+    // server would hold back.
+    let own_in_the_future = current.values.device_id == own_device_id
+        && is_future_skewed(current.values.observed_at_ms, corrected_now_ms);
+    if !own_in_the_future
         && !candidates
             .iter()
             .any(|candidate| candidate.observation_id == current.values.observation_id)

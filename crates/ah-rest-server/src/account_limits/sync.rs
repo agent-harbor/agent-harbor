@@ -327,17 +327,30 @@ pub struct RoundReport {
     pub batches: usize,
     /// Rows the pull returned that another device observed.
     pub pulled: usize,
+    /// This device's refreshed latest rows pushed (`refreshed`).
+    pub refreshed: usize,
 }
+
+/// Which refreshed latest row of each window a server has acknowledged:
+/// `(server, account, window kind, scope)` to the observation id.
+type RefreshesSent = std::collections::HashMap<(String, String, String, String), String>;
 
 /// One device's synchronization with its server (module docs).
 pub struct SyncWorker {
     deps: SyncWorkerDeps,
+    /// The refreshed latest rows already acknowledged (AL16 review), so a
+    /// round sends only those that changed. In memory: after a restart each
+    /// is sent once more, and the server recognizes it by its id.
+    refreshes_sent: std::sync::Mutex<RefreshesSent>,
 }
 
 impl SyncWorker {
     /// A worker over `deps`.
     pub fn new(deps: SyncWorkerDeps) -> Self {
-        Self { deps }
+        Self {
+            deps,
+            refreshes_sent: std::sync::Mutex::new(RefreshesSent::new()),
+        }
     }
 
     /// The published state.
@@ -460,6 +473,7 @@ impl SyncWorker {
             let batch = AccountLimitObservationsBatch {
                 sent_at_ms: self.now(),
                 observations: rows.iter().map(upload_of).collect(),
+                refreshed: Vec::new(),
             };
             let ack = match target.transport.post_batch(&deps.device_id, &batch).await {
                 // This device numbers from where an older copy of its
@@ -531,6 +545,42 @@ impl SyncWorker {
             );
         }
 
+        // This device's latest rows that a repeated reading refreshed without
+        // a history row (AL16 review): without them the server's row of such
+        // a window stays as old as the reading the device last appended, for
+        // up to the ten-minute deduplication period. After the history rows
+        // they repeat; only those not acknowledged yet.
+        let refreshed: Vec<_> = {
+            let rows = store.own_refreshed_windows(&deps.org_id, &deps.device_id).await?;
+            let sent = self.refreshes_sent.lock().unwrap_or_else(|poison| poison.into_inner());
+            rows.into_iter()
+                .filter(|pulled| {
+                    sent.get(&refresh_key(&target.server_id, &pulled.row.values))
+                        != Some(&pulled.row.values.observation_id.as_str().to_string())
+                })
+                .collect()
+        };
+        for chunk in refreshed.chunks(ACCOUNT_LIMIT_OBSERVATIONS_MAX_BATCH) {
+            let batch = AccountLimitObservationsBatch {
+                sent_at_ms: self.now(),
+                observations: Vec::new(),
+                refreshed: chunk.iter().map(refreshed_upload_of).collect(),
+            };
+            // No `local_seq` is acknowledged, and the skew of a batch without
+            // observations is not the server's estimate: the answer is only
+            // the acknowledgement.
+            target.transport.post_batch(&deps.device_id, &batch).await?;
+            let mut sent = self.refreshes_sent.lock().unwrap_or_else(|poison| poison.into_inner());
+            for pulled in chunk {
+                sent.insert(
+                    refresh_key(&target.server_id, &pulled.row.values),
+                    pulled.row.values.observation_id.as_str().to_string(),
+                );
+            }
+            report.refreshed += chunk.len();
+            report.batches += 1;
+        }
+
         let since = cursor.last_pulled_cursor.as_deref().and_then(|text| text.parse::<i64>().ok());
         let pulled = target.transport.pull(since).await?;
         for window in &pulled.windows {
@@ -587,6 +637,44 @@ pub fn upload_of(row: &LimitObservationRow) -> AccountLimitObservationUpload {
         window_seconds: values.window_seconds,
         observed_at_raw_ms: row.observation.observed_at_raw_ms,
         reset_basis: row.observation.reset_basis.as_str().to_string(),
+        source: values.source.as_str().to_string(),
+        source_detail: values.source_detail.clone(),
+    }
+}
+
+/// The key of `values`' window in [`SyncWorker::refreshes_sent`].
+fn refresh_key(server_id: &str, values: &WindowValues) -> (String, String, String, String) {
+    (
+        server_id.to_string(),
+        values.account_id.clone(),
+        values.window_kind.as_str().to_string(),
+        values.scope.clone(),
+    )
+}
+
+/// The `refreshed` element of a latest row of this device (AL16 review): its
+/// values as stored, already on the server's clock, with an absolute reset,
+/// and the `local_seq` of the device's newest history row of the window.
+pub fn refreshed_upload_of(pulled: &ah_local_db::PulledWindowRow) -> AccountLimitObservationUpload {
+    let values = &pulled.row.values;
+    AccountLimitObservationUpload {
+        observation_id: values.observation_id.as_str().to_string(),
+        local_seq: pulled.local_seq.unwrap_or(1).max(1),
+        account_id: values.account_id.clone(),
+        agent: values.agent.clone(),
+        limit_provider: values.limit_provider.as_str().to_string(),
+        window_kind: values.window_kind.as_str().to_string(),
+        scope: values.scope.clone(),
+        label: values.label.clone(),
+        used_percent: values.used_percent,
+        used: values.used,
+        limit_value: values.limit_value,
+        unit: values.unit.clone(),
+        status: values.status.as_str().to_string(),
+        reset_at_ms: values.reset_at_ms,
+        window_seconds: values.window_seconds,
+        observed_at_raw_ms: values.observed_at_ms,
+        reset_basis: ResetBasis::Absolute.as_str().to_string(),
         source: values.source.as_str().to_string(),
         source_detail: values.source_detail.clone(),
     }

@@ -1390,11 +1390,16 @@ async fn ingest_observations(
     >,
 > {
     let count = batch.observations.len();
-    if count > ah_rest_api_contract::ACCOUNT_LIMIT_OBSERVATIONS_MAX_BATCH {
-        return Err(ServerError::BadRequest(format!(
-            "a batch holds at most {} observations, not {count}",
-            ah_rest_api_contract::ACCOUNT_LIMIT_OBSERVATIONS_MAX_BATCH
-        )));
+    for (what, len) in [
+        ("observations", count),
+        ("refreshed rows", batch.refreshed.len()),
+    ] {
+        if len > ah_rest_api_contract::ACCOUNT_LIMIT_OBSERVATIONS_MAX_BATCH {
+            return Err(ServerError::BadRequest(format!(
+                "a batch holds at most {} {what}, not {len}",
+                ah_rest_api_contract::ACCOUNT_LIMIT_OBSERVATIONS_MAX_BATCH
+            )));
+        }
     }
     let target = ingest_target(state, caller, tenant, headers).await?;
     let store = AccountLimitStore::for_database(&state.db);
@@ -1431,22 +1436,20 @@ async fn ingest_observations(
         }
         last_seq = Some(upload.local_seq);
         let observation = observation_from_upload(upload, &target.device_id, clock_skew_ms)?;
-        if let Some(allowed) = &target.allowed_accounts {
-            if !account_allowed(allowed, &observation.values.account_id) {
-                tracing::warn!(
-                    target: "ah_audit",
-                    event = "account_limits_ingest_account_refused",
-                    account_id = %observation.values.account_id,
-                    "refused limit observations for an account the session has not served"
-                );
-                return Err(ServerError::Forbidden(format!(
-                    "the session has not served {}; its observations are refused",
-                    observation.values.account_id
-                )));
-            }
-        }
+        writable(&target, &observation.values.account_id)?;
         let local_seq = (!target.own_device).then_some(upload.local_seq);
         observations.push((observation, local_seq));
+    }
+    // Milestone AL16 review: the sender's own latest rows that a repeated
+    // reading refreshed without a history row. Their times are on this
+    // server's clock already (the sender applied the skew this server
+    // acknowledged), so they are not corrected again; they take the latest
+    // row by the merge key and add no history row.
+    let mut refreshed = Vec::with_capacity(batch.refreshed.len());
+    for upload in &batch.refreshed {
+        let observation = observation_from_upload(upload, &target.device_id, 0)?;
+        writable(&target, &observation.values.account_id)?;
+        refreshed.push(observation.values);
     }
     // Milestone AL16 review: a different observation of this device already
     // stored under one of the batch's numbers means the device numbers from
@@ -1498,6 +1501,10 @@ async fn ingest_observations(
             )
             .await?;
     }
+    // After the batch's history rows, which a refreshed row repeats.
+    for values in &refreshed {
+        store.record_pulled_window(&target.org_id, values, None, received_at).await?;
+    }
     tracing::debug!(
         org_id = %target.org_id,
         device_id = %target.device_id,
@@ -1510,6 +1517,25 @@ async fn ingest_observations(
         acked_through_seq,
         clock_skew_ms,
     }))
+}
+
+/// Refuse a write for an account `target` may not write (a session token's
+/// ledger, spec § REST API, "Access control").
+fn writable(target: &IngestTarget, account_id: &str) -> ServerResult<()> {
+    match &target.allowed_accounts {
+        Some(allowed) if !account_allowed(allowed, account_id) => {
+            tracing::warn!(
+                target: "ah_audit",
+                event = "account_limits_ingest_account_refused",
+                account_id = %account_id,
+                "refused limit observations for an account the session has not served"
+            );
+            Err(ServerError::Forbidden(format!(
+                "the session has not served {account_id}; its observations are refused"
+            )))
+        }
+        _ => Ok(()),
+    }
 }
 
 /// Resolve the caller's organization, device and writable accounts

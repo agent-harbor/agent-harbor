@@ -507,6 +507,13 @@
             },
             "description": "At most [`ACCOUNT_LIMIT_OBSERVATIONS_MAX_BATCH`] observations."
           },
+          "refreshed": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/AccountLimitObservationUpload"
+            },
+            "description": "The sender's own latest rows that a repeated reading refreshed without\na history row (deduplication keeps an unchanged reading out of history\nfor ten minutes), so they have no `local_seq` of their own and are not\namong `observations` (milestone AL16 review). Their times are already\non the server's clock: the sender corrected them by the skew the\nserver acknowledged, so the server stores them as they are, by the\nmerge key and in the latest row only. Each element's `local_seq` is\nthat of the sender's newest history row of the window (at least 1),\ninformational only; `reset_basis` is `absolute`. At most\n[`ACCOUNT_LIMIT_OBSERVATIONS_MAX_BATCH`]; empty, and left out, for\nevery sender but a synchronizing device."
+          },
           "sent_at_ms": {
             "type": "integer",
             "format": "int64",

@@ -352,6 +352,8 @@ impl IngestBufferSink {
                     .iter()
                     .map(|(seq, observation)| observation_upload(*seq, observation))
                     .collect(),
+                // Sink (b) keeps no latest rows, so it refreshes none (AL16).
+                refreshed: Vec::new(),
             };
             let response = self
                 .client

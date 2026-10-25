@@ -1986,6 +1986,7 @@ fn batch(
     ah_rest_api_contract::AccountLimitObservationsBatch {
         sent_at_ms,
         observations,
+        refreshed: Vec::new(),
     }
 }
 

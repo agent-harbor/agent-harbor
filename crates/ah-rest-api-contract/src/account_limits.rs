@@ -1043,6 +1043,19 @@ pub struct AccountLimitObservationsBatch {
     pub sent_at_ms: i64,
     /// At most [`ACCOUNT_LIMIT_OBSERVATIONS_MAX_BATCH`] observations.
     pub observations: Vec<AccountLimitObservationUpload>,
+    /// The sender's own latest rows that a repeated reading refreshed without
+    /// a history row (deduplication keeps an unchanged reading out of history
+    /// for ten minutes), so they have no `local_seq` of their own and are not
+    /// among `observations` (milestone AL16 review). Their times are already
+    /// on the server's clock: the sender corrected them by the skew the
+    /// server acknowledged, so the server stores them as they are, by the
+    /// merge key and in the latest row only. Each element's `local_seq` is
+    /// that of the sender's newest history row of the window (at least 1),
+    /// informational only; `reset_basis` is `absolute`. At most
+    /// [`ACCOUNT_LIMIT_OBSERVATIONS_MAX_BATCH`]; empty, and left out, for
+    /// every sender but a synchronizing device.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub refreshed: Vec<AccountLimitObservationUpload>,
 }
 
 /// One window observation of a batch: the window fields of

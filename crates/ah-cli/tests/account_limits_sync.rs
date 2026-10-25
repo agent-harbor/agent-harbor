@@ -1168,3 +1168,108 @@ async fn e2e_a_daemon_that_lost_its_database_resumes_above_the_servers_sequence(
         list.sync_status
     );
 }
+
+/// Milestone AL16 review: a repeated reading that only refreshed the
+/// daemon's latest row (deduplication keeps an unchanged reading out of
+/// history for ten minutes) reaches the server too, so the server's row is
+/// as new as the daemon's, and it adds no history row on either side. As
+/// first implemented such a reading had no `local_seq` and was never pushed:
+/// the server's row stayed as old as the last appended reading.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_a_refreshed_reading_reaches_the_server() {
+    let hub = Hub::start().await;
+    let a = workstation("al16-r-", &hub, KEY_A, DEVICE_A, 0).await;
+    let now = now_ms();
+    let reset = now + 3 * HOUR_MS;
+    let first = reading(
+        DEVICE_A,
+        "claude:work-a",
+        WindowKind::Rolling5h,
+        42.0,
+        now - 5 * MINUTE_MS,
+        reset,
+        ResetBasis::Absolute,
+        "refresh-first",
+    );
+    record(&a, &first, now_ms()).await;
+    let (db_a, db_s) = (a.database().await, hub.node.database().await);
+    let five_hour = (
+        "claude:work-a".to_string(),
+        "rolling_5h".to_string(),
+        String::new(),
+    );
+    let first_id = first.values.observation_id.as_str().to_string();
+    wait_until(
+        "the first reading reached the server",
+        &[&hub.node, &a],
+        || async {
+            stored_latest(&db_s).await.get(&five_hour).is_some_and(|row| row.1 == first_id)
+        },
+    )
+    .await;
+
+    // The same reading two minutes later: deduplicated out of history, it
+    // only refreshes the daemon's latest row.
+    let repeated = reading(
+        DEVICE_A,
+        "claude:work-a",
+        WindowKind::Rolling5h,
+        42.0,
+        now - 3 * MINUTE_MS,
+        reset,
+        ResetBasis::Absolute,
+        "refresh-repeated",
+    );
+    record(&a, &repeated, now_ms()).await;
+    let history_len = |database: Database| async move {
+        AccountLimitStore::new(database.pool())
+            .history(
+                DEFAULT_TENANT_ID,
+                WindowKey {
+                    account_id: "claude:work-a",
+                    window_kind: WindowKind::Rolling5h,
+                    scope: "",
+                },
+                None,
+                100,
+            )
+            .await
+            .expect("read the history")
+            .len()
+    };
+    let repeated_id = repeated.values.observation_id.as_str().to_string();
+    assert_eq!(
+        stored_latest(&db_a).await[&five_hour].1,
+        repeated_id,
+        "the repeated reading is the daemon's latest row"
+    );
+    assert_eq!(
+        history_len(db_a.clone()).await,
+        1,
+        "and is not in its history"
+    );
+
+    wait_until(
+        "the server's row is the repeated reading",
+        &[&hub.node, &a],
+        || async {
+            stored_latest(&db_s)
+                .await
+                .get(&five_hour)
+                .is_some_and(|row| row.1 == repeated_id)
+        },
+    )
+    .await;
+    assert_eq!(
+        stored_latest(&db_s).await,
+        stored_latest(&db_a).await,
+        "the same latest windows"
+    );
+    assert_eq!(
+        history_len(db_s.clone()).await,
+        1,
+        "no history row on the server either"
+    );
+    let (list_a, list_s) = (a.list().await, hub.list().await);
+    assert_eq!(listed(&list_a), listed(&list_s));
+}

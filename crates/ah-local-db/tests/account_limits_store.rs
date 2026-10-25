@@ -2020,6 +2020,97 @@ async fn exercise_local_seq_conflict(log: &mut TestLog, db: &Database) {
     log.record("local_seq conflicts and the device's renumbering");
 }
 
+/// Milestone AL16 review: a repeated reading of this device that only
+/// refreshed its latest row is what the sync worker sends as `refreshed`, and
+/// a re-merge after an acknowledgement keeps it rather than falling back to
+/// the older reading it repeats, unless it lies in the future of the
+/// corrected clock.
+async fn exercise_own_refreshed_rows(log: &mut TestLog, db: &Database) {
+    let store = AccountLimitStore::new(db.pool());
+    let org = fresh("org-al16-refreshed");
+    let own = "a16000000000000000000000000000e5";
+    let reading = |observed: i64| {
+        let mut reading = observation(
+            "claude:work-a",
+            WindowKind::Rolling5h,
+            WindowStatus::Ok,
+            Some(42.0),
+            Some(NOW + 3 * HOUR_MS),
+            observed,
+        );
+        reading.values.device_id = own.to_string();
+        reading
+    };
+    let first = reading(NOW - 5 * MINUTE_MS);
+    store.record_observation(&org, &first, None, NOW).await.expect("record");
+    assert!(
+        store.own_refreshed_windows(&org, own).await.expect("read").is_empty(),
+        "an appended reading is pushed as history"
+    );
+    let repeated = reading(NOW - 3 * MINUTE_MS);
+    store.record_observation(&org, &repeated, None, NOW).await.expect("record");
+    let refreshed = store.own_refreshed_windows(&org, own).await.expect("read");
+    assert_eq!(refreshed.len(), 1);
+    assert_eq!(
+        refreshed[0].row.values.observation_id,
+        repeated.values.observation_id
+    );
+    assert_eq!(
+        refreshed[0].local_seq,
+        Some(1),
+        "the number of the reading it repeats"
+    );
+    assert!(
+        store
+            .own_refreshed_windows(&org, "a16000000000000000000000000000e6")
+            .await
+            .expect("read")
+            .is_empty(),
+        "only this device's rows"
+    );
+
+    // The first reading's batch is acknowledged: the re-merge keeps the
+    // repeated reading.
+    store
+        .apply_acknowledged_skew(&org, own, 1, 0, NOW)
+        .await
+        .expect("apply the skew");
+    assert_eq!(
+        latest_work_a(&store, &org).await.observation_id,
+        repeated.values.observation_id
+    );
+    // One in the future of the corrected clock gives way.
+    let ahead = reading(NOW + 2 * MINUTE_MS);
+    store
+        .record_observation(&org, &ahead, None, NOW + 2 * MINUTE_MS)
+        .await
+        .expect("record");
+    assert_eq!(
+        latest_work_a(&store, &org).await.observation_id,
+        ahead.values.observation_id
+    );
+    store
+        .apply_acknowledged_skew(&org, own, 1, 0, NOW)
+        .await
+        .expect("apply the skew");
+    assert_eq!(
+        latest_work_a(&store, &org).await.observation_id,
+        first.values.observation_id,
+        "a future refreshed row is no candidate; history's newest is"
+    );
+    log.record("own refreshed rows and the re-merge");
+}
+
+#[tokio::test]
+async fn test_own_refreshed_rows_on_both_backends() {
+    let mut log = TestLog::new("account-limits-own-refreshed");
+    let dir = tempfile::tempdir().expect("tempdir");
+    let sqlite = open_sqlite(&dir.path().join("daemon.sqlite")).await;
+    exercise_own_refreshed_rows(&mut log, &sqlite).await;
+    let postgres = open_postgres().await;
+    exercise_own_refreshed_rows(&mut log, &postgres).await;
+}
+
 #[tokio::test]
 async fn test_local_seq_conflict_and_renumbering_on_both_backends() {
     let mut log = TestLog::new("account-limits-local-seq-conflict");

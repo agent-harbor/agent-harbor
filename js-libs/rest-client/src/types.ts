@@ -8363,6 +8363,11 @@ export interface AccountLimitObservationUpload {
 export interface AccountLimitObservationsBatch {
   sent_at_ms: number;
   observations: AccountLimitObservationUpload[];
+  /**
+   * A synchronizing device's own latest rows that a repeated reading
+   * refreshed without a history row, on the server's clock (AL16 review).
+   */
+  refreshed?: AccountLimitObservationUpload[];
 }
 
 /** The acknowledgement, sent after the whole batch is committed. */
