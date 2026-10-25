@@ -4360,6 +4360,65 @@ pub async fn issue_recording_upload_token(
     }
 }
 
+/// Answer an executor's [`ControlMessage::IssueSessionImportToken`]
+/// (Fleet-Session-Archive.md §3, "Authentication").
+///
+/// `executor_id`, `org_id` and `svid_serial_hex` are this connection's
+/// SVID-proven identity. The token carries the SVID's owner and lets the
+/// executor register the native sessions it imports and upload their
+/// recordings, and nothing else
+/// ([`ah_rest_server::recording_upload_auth::issue_session_import_token`]).
+/// Every refusal is answered identically and audited here. No token value is
+/// ever logged.
+pub async fn issue_session_import_token(
+    database: Option<&Database>,
+    tokens: Option<&ah_rest_server::recording_upload_auth::RecordingUploadTokens>,
+    executor_id: &str,
+    org_id: &str,
+    svid_serial_hex: &str,
+) -> ControlMessage {
+    use ah_connectivity::control_messages::{
+        RecordingUploadTokenIssued, RecordingUploadTokenRefused,
+    };
+    match ah_rest_server::recording_upload_auth::issue_session_import_token(
+        database,
+        tokens,
+        executor_id,
+        org_id,
+        svid_serial_hex,
+    )
+    .await
+    {
+        Ok((token, expires_in_secs)) => {
+            info!(
+                target: "ah_audit",
+                event = "session_import_token_issued",
+                executor_id = %executor_id,
+                org_id = %org_id,
+                expires_in_secs,
+                "issued an executor its session-import token"
+            );
+            ControlMessage::RecordingUploadTokenIssued(RecordingUploadTokenIssued {
+                token,
+                expires_in_secs,
+            })
+        }
+        Err(reason) => {
+            warn!(
+                target: "ah_audit",
+                event = "session_import_token_refused",
+                executor_id = %executor_id,
+                org_id = %org_id,
+                reason = %reason,
+                "refused an executor's session-import token"
+            );
+            ControlMessage::RecordingUploadTokenRefused(RecordingUploadTokenRefused {
+                code: RECORDING_UPLOAD_REFUSED_CODE.to_string(),
+            })
+        }
+    }
+}
+
 /// Handle a single executor QUIC connection.
 ///
 /// This function implements the executor enrollment protocol:
@@ -5019,6 +5078,28 @@ pub async fn handle_executor_connection(
                                         session_id = %ask.session_id,
                                         error = %err,
                                         "Failed to answer a recording-upload token request"
+                                    );
+                                }
+                            }
+                            // Fleet-Session-Archive FSA4: the executor asks
+                            // for a token to import its native sessions,
+                            // bound to this connection's SVID-proven executor,
+                            // organization and owner.
+                            Ok(ControlMessage::IssueSessionImportToken(_)) => {
+                                let answer = issue_session_import_token(
+                                    database.as_deref(),
+                                    recording_upload_tokens.as_ref(),
+                                    &executor_id,
+                                    &authoritative_tenant_id,
+                                    &cert_identity.serial_hex,
+                                )
+                                .await;
+                                if let Err(err) = send_control_message(&mut bi_send, &answer).await
+                                {
+                                    warn!(
+                                        executor_id = %executor_id,
+                                        error = %err,
+                                        "Failed to answer a session-import token request"
                                     );
                                 }
                             }

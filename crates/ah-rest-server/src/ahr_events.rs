@@ -453,6 +453,38 @@ impl AhrEventWriterRegistry {
         }
     }
 
+    /// Empty a session's `events.ahr` so its recording can be uploaded again
+    /// from the first frame (Fleet-Session-Archive.md §3, "The key": a
+    /// re-import truncates the recording).
+    ///
+    /// Under the session's events lock, the cached writer is dropped first
+    /// (its buffered records are flushed into the file about to go, never
+    /// into the new one), then the file is removed; the next append opens a
+    /// fresh writer on a new file. Not gated on the storage policy, like
+    /// [`Self::write_raw_record`], which the upload writes through. A missing
+    /// file is not an error.
+    pub fn truncate_session(&self, session_id: &str) -> Result<()> {
+        let _file_lock = self.lock_session_events(session_id)?;
+        let removed = self
+            .writers
+            .lock()
+            .map_err(|e| anyhow::anyhow!("AHR writer registry lock poisoned: {}", e))?
+            .remove(session_id);
+        drop(removed);
+        let events_path = events_ahr_path(&self.recordings_dir, session_id);
+        match std::fs::remove_file(&events_path) {
+            Ok(()) => {
+                debug!(session_id = %session_id, "Truncated AHR events for a re-import");
+                Ok(())
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(anyhow::Error::new(error).context(format!(
+                "removing {} for a re-import",
+                events_path.display()
+            ))),
+        }
+    }
+
     /// Remove and finalize the writer for a session (e.g., when session completes).
     pub fn finalize_session(&self, session_id: &str) {
         if !self.policy.writes_to_ahr() {

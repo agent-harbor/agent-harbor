@@ -1893,6 +1893,41 @@ them identically:
 
   The handler also flushes any registered AHR event writer for the session. Response `501 Not Implemented` if the server has no recordings directory configured.
 
+- `POST /api/v1/sessions/import`
+
+  Register an agent-native session that Agent Harbor never recorded, converted to AHR on the host that holds it, as an _imported_ session; its recording then uploads through the two routes above. The full contract — the key `(origin_node, agent, native_session_id)`, the native-file check and its actions, links between sessions and the credentials — is [Fleet-Session-Archive.md §3](../Fleet-Session-Archive.md#3-import-flow).
+
+  Request (abridged):
+
+  ```json
+  {
+    "agent": "claude-code",
+    "native_session_id": "0f5c…",
+    "device_id": "…",
+    "converter_version": 1,
+    "native_len": 48213,
+    "native_sha256": "9f86d0…",
+    "native_prefix": { "len": 40110, "sha256": "2c26b4…" },
+    "prefix_stable": true
+  }
+  ```
+
+  Response `200 OK`:
+
+  ```json
+  {
+    "session_id": "6c1e…",
+    "action": "append",
+    "acknowledged_seq": 812,
+    "converter_version": 1,
+    "native_len": 48213,
+    "native_sha256": "9f86d0…",
+    "origin_node": "byo-…"
+  }
+  ```
+
+  `action` is `created`, `verify`, `unchanged`, `append` or `reimport`. Response `409 Conflict` for an older `converter_version` than the stored one, or when a concurrent registration of the same session won; `400` for a malformed registration; `403` for a credential that may not register (a user's credential on a multi-tenant server, which accepts only the executor's `session_import` token); `501` without a recordings directory.
+
 #### Paginated Event History
 
 Fast endpoint for the Task Details page — loads the most recent events first and supports lazy scroll-up loading.

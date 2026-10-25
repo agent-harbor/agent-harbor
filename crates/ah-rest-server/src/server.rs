@@ -1657,6 +1657,12 @@ impl Server {
                 "/sessions/:id/conversation",
                 get(handlers::sessions::export_conversation),
             )
+            // Fleet-Session-Archive FSA4 — register an imported session; its
+            // recording uploads through the two routes below.
+            .route(
+                "/sessions/import",
+                post(handlers::session_import::import_session),
+            )
             // M10 — AHR upstream streaming
             .route(
                 "/sessions/:id/recording/append",

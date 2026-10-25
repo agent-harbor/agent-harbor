@@ -43,6 +43,147 @@ pub struct RecordingFinalizeResponse {
     pub finalized_at: String,
 }
 
+/// How an imported session relates to the session its
+/// `parent_native_session_id` names (Fleet-Session-Archive.md §3, "Sub-agents
+/// and forks").
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum ImportParentRelation {
+    /// A sub-agent the parent spawned (Claude Code `subagents/`, a Codex
+    /// spawned thread, an OpenCode child session).
+    SubAgent,
+    /// A fork of the parent (Claude Code `fork-context-ref`, Codex
+    /// `forked_from_id`).
+    Fork,
+}
+
+impl ImportParentRelation {
+    /// The stored spelling (`imported_sessions.parent_relation`).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::SubAgent => "sub_agent",
+            Self::Fork => "fork",
+        }
+    }
+}
+
+/// The length and SHA-256 of a prefix of the covered native bytes
+/// (Fleet-Session-Archive.md §3, "Native-file check").
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct NativePrefix {
+    /// The length the server stored for this session.
+    pub len: u64,
+    /// Lowercase hex SHA-256 of the first `len` covered bytes now, or of all
+    /// of them when there are fewer.
+    pub sha256: String,
+}
+
+/// Body of `POST /api/v1/sessions/import`: register an agent-native session,
+/// converted to AHR on its host, as an imported session
+/// (Fleet-Session-Archive.md §3, "Registration").
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct SessionImportRequest {
+    /// The agent that wrote the native session (`claude-code`, `codex`, …).
+    pub agent: String,
+    /// The converter's source identity of the native session.
+    pub native_session_id: String,
+    /// The importing machine's device id (`ah_device_id::DeviceId`). Required
+    /// when the request is authenticated with an API key; ignored when it is
+    /// authenticated with a `session_import` token, whose executor id is the
+    /// origin node.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_id: Option<String>,
+    /// The importing host's name, for display.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin_host: Option<String>,
+    /// The native file or store path on the importing host.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// The working directory the session started in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    /// Repository, branch and commit, where the native session states them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vcs: Option<crate::VcsInfo>,
+    /// The earliest native record time (the session's start).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at: Option<chrono::DateTime<chrono::Utc>>,
+    /// The latest native record time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended_at: Option<chrono::DateTime<chrono::Utc>>,
+    /// The native id of the session this one is a sub-agent or fork of.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_native_session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_relation: Option<ImportParentRelation>,
+    /// The native id of the session that continued this one (a Claude Code
+    /// `continued-in` record).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub continued_in_native_session_id: Option<String>,
+    /// The import pipeline's `CONVERTER_VERSION`.
+    pub converter_version: u32,
+    /// Length of the covered native bytes now.
+    pub native_len: u64,
+    /// Lowercase hex SHA-256 of the covered native bytes now.
+    pub native_sha256: String,
+    /// The prefix check against the length the server stored, when the
+    /// client knows it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_prefix: Option<NativePrefix>,
+    /// Whether the conversion is prefix-stable (FSA3 `prefix_stable`). A
+    /// session that is not is re-imported in full whenever it changes, never
+    /// appended to.
+    #[serde(default = "default_prefix_stable")]
+    pub prefix_stable: bool,
+}
+
+fn default_prefix_stable() -> bool {
+    true
+}
+
+/// What a registration did (Fleet-Session-Archive.md §3, "Native-file
+/// check").
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum SessionImportAction {
+    /// A new key: the session was created; upload every frame.
+    Created,
+    /// Nothing changed; register again with `native_prefix`.
+    Verify,
+    /// Nothing changed; the recording is current.
+    Unchanged,
+    /// The native bytes grew: upload the frames past `acknowledged_seq`.
+    Append,
+    /// The recording was truncated: upload every frame again.
+    Reimport,
+}
+
+/// Response of `POST /api/v1/sessions/import`.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct SessionImportResponse {
+    pub session_id: String,
+    pub action: SessionImportAction,
+    /// The recording's high-water mark: upload the frames past it.
+    pub acknowledged_seq: u64,
+    /// The stored `converter_version`.
+    pub converter_version: u32,
+    /// The stored length of the covered native bytes.
+    pub native_len: u64,
+    /// The stored SHA-256 of the covered native bytes.
+    pub native_sha256: String,
+    /// The executor id the session is keyed under.
+    pub origin_node: String,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -95,5 +236,54 @@ mod tests {
         let json = serde_json::to_string(&req).unwrap();
         let back: RecordingAppendRequest = serde_json::from_str(&json).unwrap();
         assert_eq!(back, req);
+    }
+
+    /// FSA4: the import registration's wire shape is snake_case, a minimal
+    /// body is prefix-stable by default, and the relation and action enums
+    /// use the spellings Fleet-Session-Archive.md §3 names.
+    #[test]
+    fn session_import_wire_shape() {
+        let minimal: SessionImportRequest = serde_json::from_value(serde_json::json!({
+            "agent": "claude-code",
+            "native_session_id": "abc",
+            "converter_version": 1,
+            "native_len": 10,
+            "native_sha256": "0".repeat(64),
+        }))
+        .expect("a minimal registration decodes");
+        assert!(minimal.prefix_stable);
+        assert!(minimal.native_prefix.is_none() && minimal.parent_relation.is_none());
+
+        let full: SessionImportRequest = serde_json::from_value(serde_json::json!({
+            "agent": "codex",
+            "native_session_id": "child",
+            "parent_native_session_id": "parent",
+            "parent_relation": "sub_agent",
+            "converter_version": 2,
+            "native_len": 20,
+            "native_sha256": "1".repeat(64),
+            "native_prefix": {"len": 10, "sha256": "2".repeat(64)},
+            "prefix_stable": false,
+        }))
+        .expect("a full registration decodes");
+        assert_eq!(full.parent_relation, Some(ImportParentRelation::SubAgent));
+        assert_eq!(ImportParentRelation::Fork.as_str(), "fork");
+        assert!(!full.prefix_stable);
+        let back: SessionImportRequest =
+            serde_json::from_str(&serde_json::to_string(&full).unwrap()).unwrap();
+        assert_eq!(back, full);
+
+        let response = SessionImportResponse {
+            session_id: "s".to_string(),
+            action: SessionImportAction::Reimport,
+            acknowledged_seq: 0,
+            converter_version: 2,
+            native_len: 20,
+            native_sha256: "1".repeat(64),
+            origin_node: "byo-x".to_string(),
+        };
+        let json = serde_json::to_value(&response).unwrap();
+        assert_eq!(json["action"], "reimport");
+        assert_eq!(json["acknowledged_seq"], 0);
     }
 }

@@ -106,8 +106,10 @@ type RequestDefinerPosture = (bool, bool, bool, bool, bool, bool, bool, bool);
 /// never deleted (no DELETE). Neither has a sequence. The login-mailbox owner
 /// rows are set up, rotated, updated with their pending login's profile and
 /// revoked by the `/api/v1/login-mailboxes` routes (all four privileges, no
-/// sequence).
-const REAL_HOSTED_SIGNED_REQUEST_TENANT_TABLES: [(&str, &str, &str); 15] = [
+/// sequence). Imported sessions are registered, read and given new
+/// native-file values by the import route and read by the recording routes
+/// (no DELETE: only their session's deletion cascades to them; no sequence).
+const REAL_HOSTED_SIGNED_REQUEST_TENANT_TABLES: [(&str, &str, &str); 16] = [
     ("binding_budgets", "DELETE,INSERT,SELECT,UPDATE", ""),
     ("cloud_image_intents", "SELECT", ""),
     ("conversation_dispatches", "INSERT,SELECT,UPDATE", ""),
@@ -119,6 +121,7 @@ const REAL_HOSTED_SIGNED_REQUEST_TENANT_TABLES: [(&str, &str, &str); 15] = [
     ("execution_profile_revisions", "INSERT,SELECT", ""),
     ("fs_snapshots", "DELETE,INSERT,SELECT", "USAGE"),
     ("image_gc_reconciliation_runs", "SELECT", ""),
+    ("imported_sessions", "INSERT,SELECT,UPDATE", ""),
     (
         "inbound_login_mailbox_owners",
         "DELETE,INSERT,SELECT,UPDATE",

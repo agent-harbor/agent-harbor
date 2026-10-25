@@ -2,9 +2,9 @@
 
 * Document
 :PROPERTIES:
-:next_steps: FSA2 completed 2026-10-22 (Linux fleet re-run clean on all eight hosts; round F review); FSA2m completed 2026-10-23 (m4, m1 and m3 after audits clean, M12 fixed in 06669fa41, m1-mini excluded by operator decision; the ah-agents Verification entry passes at 996aed25d after the 2 pre-existing test bugs were fixed in e11401e1a and 996aed25d); FSA2w completed 2026-10-23 (eli-pc closing audit clean at 0ac805a7c); FSA3 completed 2026-10-23 (every agent imported record by record as SessionEvent AHR, nothing dropped; the audit's AHR phase runs its pipeline, session_import::convert_native_read); FSA4 (import registration with the native-file check and parent_native_session_id resolution, session_import token in both deployment modes) next on gpu-server-002, then FSA5; this host (nixos-ci-bare-002) continues with FSA7 and FSA7b, which depend on FSA3 and FSA4
-:last_updated: 2026-10-23
-:current_milestone: FSA4
+:next_steps: FSA2 completed 2026-10-22 (Linux fleet re-run clean on all eight hosts; round F review); FSA2m completed 2026-10-23 (m4, m1 and m3 after audits clean, M12 fixed in 06669fa41, m1-mini excluded by operator decision; the ah-agents Verification entry passes at 996aed25d after the 2 pre-existing test bugs were fixed in e11401e1a and 996aed25d); FSA2w completed 2026-10-23 (eli-pc closing audit clean at 0ac805a7c); FSA3 completed 2026-10-23 (every agent imported record by record as SessionEvent AHR, nothing dropped; the audit's AHR phase runs its pipeline, session_import::convert_native_read); FSA4 completed 2026-10-24, reviewed 2026-10-25 (POST /api/v1/sessions/import with the native-file check, link resolution in either order and the session_import token in both deployment modes; the review made the re-import truncation conditional on its claim and added the hosted request-role proof; session_import_api 11/11); FSA5 next on gpu-server-002; this host (nixos-ci-bare-002) continues with FSA7 and FSA7b, which depend on FSA3 and FSA4
+:last_updated: 2026-10-25
+:current_milestone: FSA5
 :executive_summary: Revised 2026-10-21 (operator): import native agent sessions as AHR into the central server's standard recording store and index, making them searchable (PR URLs, PR bodies) and resumable fleet-wide; converters hardened by importing the real fleet stores
 :END:
 
@@ -3626,34 +3626,165 @@ Spec amendments (Fleet-Session-Archive.md):
 
 ** FSA4: Server: register imported sessions and upload their recordings
 :PROPERTIES:
-:status: in_progress
+:status: completed
 :depends_on: FSA0
 :complexity: large
 :END:
 
 *** Deliverables
-- [ ] =POST /api/v1/sessions/import=, as Fleet-Session-Archive.md §3
-  specifies:
-  - it creates a session row without placement;
-  - the row has kind =imported=, the provenance fields and =VcsInfo=;
-  - it is idempotent on =(origin_node, agent, native_session_id)=;
-  - it returns =acknowledged_seq= and =converter_version=;
+- [x] =POST /api/v1/sessions/import=, as Fleet-Session-Archive.md §3
+  specifies (=handlers::session_import=):
+  - it creates a session row without placement (status =completed=, one
+    signed tenant transaction with its =task_launch_params= and
+    =imported_sessions= rows);
+  - the row has kind =imported= (the =imported_sessions= row), the
+    provenance fields and =VcsInfo= (from =task_launch_params=);
+  - it is idempotent on =(origin_node, agent, native_session_id)=, unique
+    within the tenant;
+  - it returns =acknowledged_seq= and =converter_version= (with the action,
+    the stored native length and hash, and the origin node);
   - a higher converter version or a changed prefix hash truncates the
-    recording for a full re-upload.
-- [ ] Imported sessions use the standard =recording/append= and
+    recording for a full re-upload; a lower converter version is =409=; a
+    grown, prefix-stable file appends (reopening a finalized recording);
+    sub-agent, fork and continuation links resolve in either order.
+- [x] Imported sessions use the standard =recording/append= and
   =recording/finalize= routes: no new storage, and =recordings_index= as
-  is.
-- [ ] Authentication: the API key on a single-user server, and a
-  =session_import= scope on the executor credential for multi-user and
-  hosted servers. An imported session belongs to the credential's owner;
-  tenant isolation is unchanged.
-- [ ] OSS (SQLite) and hosted (PostgreSQL) migrations.
+  is (=truncate= and =reopen= on its store, =truncate_session= on the AHR
+  writer registry).
+- [x] Authentication: the API key on a single-user server (origin node
+  derived from =device_id= as self-enrollment derives an executor id), and
+  a =session_import= scope on the executor credential
+  (=IssueSessionImportToken=) for multi-user and hosted servers. An
+  imported session belongs to the credential's owner; tenant isolation is
+  unchanged.
+- [x] OSS (SQLite) and hosted (PostgreSQL) migrations
+  (=20261024000500_imported_sessions=; request-signed in hosted mode, in
+  =REQUEST_SIGNED_TENANT_TABLES= and the real-hosted boot check).
 
 *** Verification
 - test_name: just test-rust-package-focused ah-rest-server --test session_import_api
   file: Justfile
-  description: Register, re-register (same id, no change), append past the ack, finalize, re-import on converter bump, prefix-hash mismatch, wrong tenant and unauthenticated requests behave as specified, in single-user and multi-tenant modes
-  status: pending
+  description: Register, re-register (same id, no change), append past the ack, finalize, re-import on converter bump, prefix-hash mismatch, wrong tenant and unauthenticated requests behave as specified, in single-user and multi-tenant modes (the lifecycle, converter and prefix scenarios run in both); an interrupted re-import is repeated; the session_import token reaches only its executor's imports; links resolve in either order; the store operations on PostgreSQL
+  status: passing 2026-10-25 (review, at origin/agents 5296e9b5701); 11 tests run, 11 passed (lifecycle, converter bump with the older converter's 409, and prefix mismatch with non-prefix-stable growth and a shrunk file, each in single-user and multi-tenant mode; an interrupted re-import; token scope; multi-tenant isolation; links; PostgreSQL store operations against the recipe's ephemeral cluster)
+  falsifying_mutation: comparing only the prefix length in decide (dropping the hash comparison) failed prefix_mismatch_and_unstable_growth_reimport (confirmed again in review 2026-10-25, at "rewritten": action reimport expected); not removing events.ahr in complete_reimport failed 5 of 11 (both converter-bump and both prefix tests at "the recording was truncated", and the interrupted re-import); admitting any imported session for a session_import token (dropping the origin_node check in authorize_imported_session_upload) failed session_import_token_reaches_only_its_executors_imports with 200 for another executor's import; both reverted, files byte-identical (2026-10-23)
+- test_name: just test-rust-package-focused ah-rest-server --lib
+  file: Justfile
+  description: The decide table, request validation, session_import token shape and owner, the route reach of both token scopes in the tenant middleware, and the imported-session check of authorize_recording_upload
+  status: passing 2026-10-25 (review, at origin/agents 5296e9b5701); 1342 tests run, 1342 passed
+- test_name: just test-rust-package-focused ah-local-db
+  file: Justfile
+  description: The migration manifest pins the new migrations, and the genesis and policy tests still pass
+  status: passing 2026-10-25 (review, at origin/agents 5296e9b5701, with RecordingsIndexStore::truncate_on); 653 tests run, 653 passed
+- test_name: just test-rust-package-focused ah-rest-server --test draft_store_request_role_pg hosted_session_import_uses_signed_request_role_transactions
+  file: Justfile
+  description: On the hosted non-owner request login under forced RLS (the recipe's ephemeral PostgreSQL, migrated by ah-migrate with the platform security layer): the import route creates, links, verifies, appends (reopening a finalized recording) and re-imports through signed tenant transactions, refuses an older converter with 409, keys sessions per tenant; the recording routes' check refuses another executor and another tenant; unsigned reads, updates and inserts of imported_sessions see or change nothing, and the request role cannot DELETE
+  status: passing 2026-10-25 (review, at origin/agents 5296e9b5701)
+  falsifying_mutation: removing imported_sessions from ah-migrate's REQUEST_SIGNED_TENANT_TABLES failed it at "imported_sessions must be ENABLE+FORCE RLS" (2026-10-25, reverted, file byte-identical)
+
+*** Implementation Details
+The route (=handlers::session_import::import_session=):
+- Identity first: a =session_import= token gives the origin node (its
+  executor id) and the owner (its SVID's =owner_user_id=); on a
+  single-user server any accepted credential may register instead, with the
+  origin node derived from the request's =device_id= by
+  =device_scoped_executor_id= (as self-enrollment derives an executor id)
+  and the request's user as owner. A multi-tenant server refuses every other
+  credential with =403=; a =recording_upload= token is =403= in both modes.
+- A new key writes the =sessions= row (status =completed=, no placement),
+  its =task_launch_params= row (the =VcsInfo=, empty prompt) and the
+  =imported_sessions= row in one signed tenant transaction; losing the key
+  to a concurrent registration (=ON CONFLICT DO NOTHING=) rolls back and
+  starts over against the winner (at most three attempts, then =409=).
+- An existing key goes through =decide= (the §3 table, plus
+  =prefix_stable=). =verify= and =unchanged= change nothing. =append=
+  reopens the index row, then compare-and-sets the grown values.
+  =reimport= first compare-and-sets the placeholder hash (64 zeros), then in
+  one transaction compare-and-sets the placeholder to the new values, removes
+  =events.ahr= (dropping the cached writer) and resets the index row
+  (=RecordingsIndexStore::truncate_on=). A lower =converter_version= is
+  =409= naming the stored version.
+- Links (=ImportedSessions::resolve_links=) are resolved on =created=,
+  =append= and =reimport=, in both directions, under the same origin node
+  and agent.
+
+The recording routes call =authorize_recording_upload= with the request's
+tenant: a =session_import= token passes only for an =imported_sessions= row
+of that tenant whose =origin_node= is the token's executor. The tenant
+middleware takes the token's organization as the tenant on a multi-tenant
+server and refuses an ownerless token there; the gateway
+(=access_point.rs=, =ControlMessage::IssueSessionImportToken=) refuses to
+issue one when its store is PostgreSQL.
+
+Review (2026-10-25):
+- The re-import's second half was three separate steps (truncate the file
+  and the index row, then compare-and-set from the placeholder). A
+  registration whose claim was superseded by a concurrent one (the second
+  reads the first's placeholder and claims it again) could truncate after
+  the winner had stored its values and answered, emptying a recording the
+  winner's client was uploading. The truncation now runs inside the
+  transaction whose first statement is the compare-and-set from the
+  placeholder, so only the registration that still finds the placeholder
+  truncates; the index reset commits or rolls back with the values.
+- The PostgreSQL test of =session_import_api= connects as the cluster
+  superuser, so it proved neither the request role's grants nor forced RLS.
+  =hosted_session_import_uses_signed_request_role_transactions= drives the
+  route through the hosted non-owner request login (create, sub-agent link,
+  verify, append reopening a finalized recording, re-import on a converter
+  bump, the older converter's =409=, org B's own key), the recording routes'
+  check across executors and tenants, ENABLE+FORCE RLS on
+  =imported_sessions=, unsigned reads, updates and inserts refused, and no
+  DELETE for the request role.
+- =session_import_api= ran the lifecycle, converter-bump and prefix scenarios
+  in single-user mode only; they now run in both modes (=Importer=), with an
+  interrupted re-import, a shrunk file, malformed registrations, a
+  =recording_upload= token on the import route, another executor of the same
+  organization, and a parent of another agent added.
+
+Spec amendments (section: what it now says; why):
+- Fleet-Session-Archive.md §3 Registration: the =imported_sessions= columns,
+  the =task_launch_params= row for =VcsInfo= (not a =sessions= column), the
+  one-transaction registration with no placement, the owner column, and the
+  request and response shapes with the =400= rules. Why: =sessions= has no
+  =VcsInfo= or owner column, and the wire shape was unstated.
+- §3 The key: the =409= body names the stored version. §3 Sub-agents and
+  forks: links resolve in either order, and =continued_in_native_session_id=
+  resolves to the continuation's =continues_from=. Why: a host imports
+  sessions in no particular order, and Claude Code appends =continued-in= to
+  the old session after the new one exists.
+- §3 Native-file check: =prefix_stable=; the crash-safe =reimport= (placeholder
+  claim, then compare-and-set, truncation and index reset in one transaction,
+  so a superseded claim truncates nothing) and the =409= of a lost
+  compare-and-set. Why: a store session cannot be appended to, and the
+  truncation must not be repeated by a registration that lost the race.
+- §3 Authentication: the API-key path needs =device_id= (else =400=) and a
+  server without authentication accepts the request; a multi-tenant server
+  accepts only the token (=403= otherwise); the recording handlers admit the
+  token only for its executor's imports in the tenant; a multi-tenant server
+  is recognised by a PostgreSQL store, and the middleware also refuses an
+  ownerless token. Why: the origin node must come from somewhere on the
+  API-key path, and the gateway has no deployment mode of its own.
+- §7 Code anchors: the new store, route, wire types, token functions and
+  index operations; the FSA4 row of the status table is ✓.
+- Self-Hosted-Fleet.md (recording-upload credential): the =session_import=
+  scope, its control message and its reach. REST-Service/API.md: the route
+  under the recording endpoints. Hosted-Tenant-Isolation.md: the
+  =imported_sessions= row (request S/I/U). State-Persistence.md: the table's
+  owning spec. Why: each lists what the new table, route or scope touches.
+
+*** Key Source Files
+- crates/ah-rest-server/src/handlers/session_import.rs - the route, =decide=, =complete_reimport=
+- crates/ah-local-db/src/imported_sessions.rs - =ImportedSessions=: insert, compare-and-set, link resolution
+- crates/ah-local-db/migrations/20261024000500_imported_sessions.up.sql - SQLite table (PostgreSQL twin under =postgres/=)
+- crates/ah-local-db/src/models.rs - =RecordingsIndexStore::truncate_on= and =reopen=
+- crates/ah-rest-server/src/ahr_events.rs - =AhrEventWriterRegistry::truncate_session=
+- crates/ah-rest-server/src/recording_upload_auth.rs - the =session_import= scope, =issue_session_import_token=, =authorize_recording_upload=
+- crates/ah-rest-server/src/middleware/tenant.rs - =resolve_recording_upload_request=: route reach and tenant of both scopes
+- crates/ah-cli/src/agent/access_point.rs - the gateway's answer to =IssueSessionImportToken=
+- crates/ah-connectivity/src/control_messages.rs - =ControlMessage::IssueSessionImportToken=
+- crates/ah-rest-api-contract/src/recording.rs - =SessionImportRequest= / =SessionImportResponse=
+- crates/ah-migrate/src/lib.rs - =REQUEST_SIGNED_TENANT_TABLES= entry
+- crates/ah-rest-server/tests/session_import_api.rs - FSA4 verification over HTTP, both modes
+- crates/ah-rest-server/tests/draft_store_request_role_pg.rs - =hosted_session_import_uses_signed_request_role_transactions=
 
 ** FSA5: Server: full-content session index and session search
 :PROPERTIES:
