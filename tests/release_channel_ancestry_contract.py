@@ -1,0 +1,493 @@
+#!/usr/bin/env python3
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+"""DBISO-M1: release builds come only from commits on a release ref.
+
+`.github/workflows/release.yml` builds with `AH_BUILD_CHANNEL=release`, which
+makes a build use the release state roots
+(specs/Local-State-Channels.md § Build channels). This contract,
+`release_workflow_checks_ancestry_against_release_refs`, pins that it does so
+only after its `release-ref-check` job has proven, with full history, that
+the commit is an ancestor of a branch in `release-refs.toml` and that the
+checkout is clean:
+
+* the ancestry step is EXECUTED, exactly as the workflow writes it, in
+  throw-away git repositories: with the interim release refs it passes for a
+  commit only on `agents` and fails for a commit only on a feature branch;
+  with the steady-state list (the interim list without `agents`) it fails for
+  the `agents`-only commit. Negative control: a commit on `stable` passes with
+  both lists. It also fails for a dirty checkout, a shallow clone and an
+  unfetched release ref, so missing data never reads as "on a release ref";
+* the tracked `release-refs.toml` is the interim list, and the script's
+  strict reader agrees with a real TOML parser on it, and refuses malformed
+  files;
+* every job of release.yml depends on `release-ref-check` (directly or
+  through another job), every build job directly; build jobs set
+  `AH_BUILD_CHANNEL: release` in their job-level `env:`, and nothing else in
+  the workflow sets or mentions the variable.
+
+`mutation_suite` applies regressions to the real workflow and script and
+requires the contract to reject each one.
+"""
+
+from __future__ import annotations
+
+from concurrent.futures import ThreadPoolExecutor
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+import tomllib
+from typing import Any, Callable
+
+import yaml
+
+
+ROOT = Path(__file__).resolve().parents[1]
+WORKFLOW = ROOT / ".github" / "workflows" / "release.yml"
+SCRIPT_PATH = "scripts/check-release-ref-ancestry.sh"
+REFS_PATH = "release-refs.toml"
+
+CHECK_JOB = "release-ref-check"
+CHANNEL_VARIABLE = "AH_BUILD_CHANNEL"
+INTERIM_REFS = ["agents", "dev", "stable"]
+STEADY_STATE_REFS = ["dev", "stable"]
+# Jobs without other dependencies that build nothing, and so need the check
+# but not the channel.
+NON_BUILD_ROOT_JOBS = {"generate-install-script"}
+
+# Deterministic commits in the throw-away repositories.
+GIT_ENV = {
+    "GIT_AUTHOR_NAME": "contract",
+    "GIT_AUTHOR_EMAIL": "contract@localhost",
+    "GIT_COMMITTER_NAME": "contract",
+    "GIT_COMMITTER_EMAIL": "contract@localhost",
+    "GIT_AUTHOR_DATE": "2026-10-25T00:00:00Z",
+    "GIT_COMMITTER_DATE": "2026-10-25T00:00:00Z",
+    "GIT_CONFIG_GLOBAL": os.devnull,
+    "GIT_CONFIG_SYSTEM": os.devnull,
+    "GIT_CONFIG_NOSYSTEM": "1",
+}
+
+
+class ContractError(Exception):
+    pass
+
+
+def require(condition: bool, message: str) -> None:
+    if not condition:
+        raise ContractError(message)
+
+
+def load(text: str) -> dict[str, Any]:
+    try:
+        # BaseLoader keeps every scalar a string, exactly as written.
+        workflow = yaml.load(text, Loader=yaml.BaseLoader)
+    except yaml.YAMLError as error:
+        raise ContractError(f"invalid YAML: {error}") from error
+    require(isinstance(workflow, dict), "workflow must be a mapping")
+    return workflow
+
+
+def needs_of(job: dict[str, Any]) -> list[str]:
+    needs = job.get("needs") or []
+    return [needs] if isinstance(needs, str) else list(needs)
+
+
+def git(cwd: Path, *args: str) -> str:
+    result = subprocess.run(
+        ["git", *args],
+        cwd=cwd,
+        env={**os.environ, **GIT_ENV},
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    require(result.returncode == 0, f"git {' '.join(args)} failed: {result.stderr}")
+    return result.stdout.strip()
+
+
+def refs_file_text(refs: list[str]) -> str:
+    items = ", ".join(f'"{ref}"' for ref in refs)
+    return f"# release refs\nrefs = [{items}]\n"
+
+
+# --------------------------------------------------------------------------
+# The workflow's shape
+# --------------------------------------------------------------------------
+
+
+def ancestry_step_script(workflow: dict[str, Any]) -> str:
+    """The `run:` of the check job's ancestry step: what the test executes."""
+    jobs = workflow.get("jobs") or {}
+    require(CHECK_JOB in jobs, f"release.yml has no `{CHECK_JOB}` job")
+    check = jobs[CHECK_JOB]
+    require(not needs_of(check), f"`{CHECK_JOB}` must not wait for another job")
+    steps = check.get("steps") or []
+    checkouts = [s for s in steps if str(s.get("uses", "")).startswith("actions/checkout@")]
+    require(len(checkouts) == 1, f"`{CHECK_JOB}` needs exactly one checkout")
+    require(
+        (checkouts[0].get("with") or {}).get("fetch-depth") == "0",
+        f"`{CHECK_JOB}`'s checkout must fetch full history (`fetch-depth: 0`)",
+    )
+    runs = [s for s in steps if SCRIPT_PATH in str(s.get("run", ""))]
+    require(len(runs) == 1, f"`{CHECK_JOB}` must run {SCRIPT_PATH} in exactly one step")
+    script = runs[0]["run"]
+    require("--require-clean" in script, f"the ancestry step must pass --require-clean")
+    require(
+        steps.index(checkouts[0]) < steps.index(runs[0]),
+        "the ancestry step must run after the checkout",
+    )
+    return script
+
+
+def check_job_graph(workflow: dict[str, Any]) -> None:
+    jobs = workflow.get("jobs") or {}
+    require(
+        CHANNEL_VARIABLE not in (workflow.get("env") or {}),
+        f"workflow-level `env:` must not set {CHANNEL_VARIABLE}: it would reach "
+        f"`{CHECK_JOB}`'s own run and every job, checked or not",
+    )
+
+    def depends_on_check(name: str, seen: frozenset[str] = frozenset()) -> bool:
+        require(name not in seen, f"dependency cycle through {name}")
+        direct = needs_of(jobs[name])
+        return CHECK_JOB in direct or any(
+            depends_on_check(dep, seen | {name}) for dep in direct if dep in jobs
+        )
+
+    for name, job in jobs.items():
+        if name == CHECK_JOB:
+            continue
+        require(depends_on_check(name), f"job `{name}` does not depend on `{CHECK_JOB}`")
+        direct = needs_of(job)
+        job_env = job.get("env") or {}
+        if not direct or direct == [CHECK_JOB]:
+            # A root job apart from the check: it must need the check itself.
+            require(direct == [CHECK_JOB], f"build job `{name}` must need `{CHECK_JOB}`")
+            if name not in NON_BUILD_ROOT_JOBS:
+                require(
+                    job_env.get(CHANNEL_VARIABLE) == "release",
+                    f"build job `{name}` must set `{CHANNEL_VARIABLE}: release` in its "
+                    "job-level `env:`",
+                )
+        if CHANNEL_VARIABLE in job_env:
+            require(
+                CHECK_JOB in direct and job_env[CHANNEL_VARIABLE] == "release",
+                f"job `{name}` sets {CHANNEL_VARIABLE} without directly needing "
+                f"`{CHECK_JOB}`, or to a value other than `release`",
+            )
+        for index, step in enumerate(job.get("steps") or []):
+            label = f"{name} step {step.get('name') or step.get('uses') or index}"
+            require(
+                CHANNEL_VARIABLE not in (step.get("env") or {}),
+                f"{label}: sets {CHANNEL_VARIABLE} in a step `env:`; only build "
+                "jobs set it, job-wide",
+            )
+            for key in ("run", "with"):
+                require(
+                    CHANNEL_VARIABLE not in str(step.get(key, "")),
+                    f"{label}: mentions {CHANNEL_VARIABLE} in `{key}:`; only build "
+                    "jobs set it, job-wide",
+                )
+
+
+# --------------------------------------------------------------------------
+# Executing the ancestry step
+# --------------------------------------------------------------------------
+
+
+class Repositories:
+    """An `origin` with release and feature branches, and a full clone.
+
+    History (each commit adds a file):
+
+        base ── on stable, dev and agents (the negative control)
+          └─ agents_only ── on agents only
+               └─ feature_only ── on feature/x only
+
+    `base` holds the ancestry script and `release-refs.toml`, so every
+    commit's checkout has them, as a release checkout would.
+    """
+
+    def __init__(self, tmp: Path, script_text: str, refs: list[str]):
+        self.tmp = tmp
+        seed = tmp / "seed"
+        seed.mkdir()
+        git(seed, "init", "--quiet", "--initial-branch=stable")
+        (seed / "scripts").mkdir()
+        script = seed / SCRIPT_PATH
+        script.write_text(script_text, encoding="utf-8")
+        script.chmod(0o755)
+        (seed / REFS_PATH).write_text(refs_file_text(refs), encoding="utf-8")
+        git(seed, "add", "-A")
+        git(seed, "commit", "--quiet", "-m", "base")
+        self.base = git(seed, "rev-parse", "HEAD")
+        git(seed, "branch", "dev")
+        git(seed, "checkout", "--quiet", "-b", "agents")
+        (seed / "agents.txt").write_text("agents\n", encoding="utf-8")
+        git(seed, "add", "-A")
+        git(seed, "commit", "--quiet", "-m", "agents only")
+        self.agents_only = git(seed, "rev-parse", "HEAD")
+        git(seed, "checkout", "--quiet", "-b", "feature/x")
+        (seed / "feature.txt").write_text("feature\n", encoding="utf-8")
+        git(seed, "add", "-A")
+        git(seed, "commit", "--quiet", "-m", "feature only")
+        self.feature_only = git(seed, "rev-parse", "HEAD")
+
+        self.origin = tmp / "origin.git"
+        git(tmp, "clone", "--quiet", "--bare", str(seed), str(self.origin))
+
+    def clone(self, name: str, *extra: str) -> Path:
+        """A clone like actions/checkout with `fetch-depth: 0` (all branches as
+        refs/remotes/origin/*), or shallow when `extra` says so."""
+        path = self.tmp / name
+        git(self.tmp, "clone", "--quiet", "--no-local", *extra, self.origin.as_uri(), str(path))
+        return path
+
+
+def run_step(script: str, checkout: Path, commit: str) -> subprocess.CompletedProcess[str]:
+    """Run the step's `run:` as GitHub Actions does (`bash -e -o pipefail`,
+    https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#jobsjob_idstepsshell)
+    for a run of `commit` checked out in `checkout`."""
+    git(checkout, "checkout", "--quiet", "--detach", commit)
+    step = checkout.parent / f"{checkout.name}-step.sh"
+    step.write_text(script, encoding="utf-8")
+    return subprocess.run(
+        ["bash", "--noprofile", "--norc", "-eo", "pipefail", str(step)],
+        cwd=checkout,
+        env={**os.environ, **GIT_ENV, "GITHUB_SHA": commit},
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+
+
+def expect(result: subprocess.CompletedProcess[str], passes: bool, case: str) -> None:
+    detail = f"exit {result.returncode}\nstdout:\n{result.stdout}\nstderr:\n{result.stderr}"
+    if passes:
+        require(result.returncode == 0, f"{case}: the ancestry step must pass; {detail}")
+    else:
+        require(result.returncode != 0, f"{case}: the ancestry step must fail; {detail}")
+
+
+def check_ancestry_step(script: str, script_text: str) -> None:
+    for refs, agents_passes in ((INTERIM_REFS, True), (STEADY_STATE_REFS, False)):
+        label = f"refs={refs}"
+        with tempfile.TemporaryDirectory(prefix="release-ancestry-") as tmp:
+            repos = Repositories(Path(tmp), script_text, refs)
+            checkout = repos.clone("checkout")
+            expect(run_step(script, checkout, repos.base), True, f"{label}: commit on stable")
+            expect(
+                run_step(script, checkout, repos.agents_only),
+                agents_passes,
+                f"{label}: commit only on agents",
+            )
+            expect(
+                run_step(script, checkout, repos.feature_only),
+                False,
+                f"{label}: commit only on a feature branch",
+            )
+
+            # A dirty checkout fails even for a commit on stable.
+            git(checkout, "checkout", "--quiet", "--detach", repos.base)
+            (checkout / "untracked.txt").write_text("dirt\n", encoding="utf-8")
+            expect(run_step(script, checkout, repos.base), False, f"{label}: dirty checkout")
+            (checkout / "untracked.txt").unlink()
+
+            # A shallow clone cannot prove ancestry, so it fails.
+            shallow = repos.clone("shallow", "--depth=1", "--no-single-branch")
+            expect(run_step(script, shallow, repos.base), False, f"{label}: shallow clone")
+
+            # An unfetched release ref fails instead of being skipped.
+            git(checkout, "update-ref", "-d", "refs/remotes/origin/dev")
+            expect(run_step(script, checkout, repos.base), False, f"{label}: unfetched ref")
+
+
+# --------------------------------------------------------------------------
+# The release refs file
+# --------------------------------------------------------------------------
+
+
+def print_refs(script: Path, refs_file: Path) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        ["bash", str(script), "--refs-file", str(refs_file), "--print-refs"],
+        env={**os.environ, **GIT_ENV},
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+
+
+MALFORMED_REFS_FILES = [
+    "",
+    "# only a comment\n",
+    "refs = []\n",
+    'refs = ["agents", "agents"]\n',
+    'refs = ["agents",, "dev"]\n',
+    "refs = [agents]\n",
+    "refs = ['agents']\n",
+    'refs = ["-agents"]\n',
+    'refs = ["a..b"]\n',
+    'refs = ["agents"]\nrefs = ["dev"]\n',
+    'refs = ["agents"]\nfreeze = true\n',
+    '[release]\nrefs = ["agents"]\n',
+    'refs = ["agents#x"]\n',
+    'refs = ["agents"\n',
+]
+
+
+def check_refs_file(script: Path) -> None:
+    tracked = ROOT / REFS_PATH
+    with tracked.open("rb") as handle:
+        parsed = tomllib.load(handle)
+    require(
+        parsed == {"refs": INTERIM_REFS},
+        f"{REFS_PATH} must be exactly the interim list {INTERIM_REFS} during the "
+        f"campaign's interim, found {parsed}",
+    )
+    result = print_refs(script, tracked)
+    require(
+        result.returncode == 0 and result.stdout.split() == INTERIM_REFS,
+        f"the script must read {REFS_PATH} as TOML does: {result.stdout!r} {result.stderr!r}",
+    )
+
+    with tempfile.TemporaryDirectory(prefix="release-refs-") as tmp:
+        candidate = Path(tmp) / REFS_PATH
+        # Valid spellings: multi-line, trailing comma, trailing comments.
+        valid = '# c\nrefs = [ # c\n  "dev",\n  "stable", # c\n]\n'
+        candidate.write_text(valid, encoding="utf-8")
+        result = print_refs(script, candidate)
+        require(
+            result.returncode == 0
+            and result.stdout.split() == tomllib.loads(valid)["refs"] == STEADY_STATE_REFS,
+            f"a valid multi-line refs file was misread: {result.stdout!r} {result.stderr!r}",
+        )
+        for text in MALFORMED_REFS_FILES:
+            candidate.write_text(text, encoding="utf-8")
+            result = print_refs(script, candidate)
+            require(
+                result.returncode != 0,
+                f"a malformed refs file was accepted: {text!r} -> {result.stdout!r}",
+            )
+
+
+# --------------------------------------------------------------------------
+# Entry points
+# --------------------------------------------------------------------------
+
+
+def release_workflow_checks_ancestry_against_release_refs(
+    workflow_text: str, script_text: str
+) -> None:
+    workflow = load(workflow_text)
+    step = ancestry_step_script(workflow)
+    check_job_graph(workflow)
+    check_ancestry_step(step, script_text)
+
+
+def mutation_suite(workflow_text: str, script_text: str) -> int:
+    """Prove the contract rejects each regression it exists to catch."""
+
+    def mutate(text: str, old: str, new: str) -> str:
+        require(old in text, f"mutation source missing: {old!r}")
+        return text.replace(old, new, 1)
+
+    check_line = '        run: scripts/check-release-ref-ancestry.sh --require-clean "${GITHUB_SHA}"\n'
+    workflow_mutations = {
+        "build-job-without-check": mutate(
+            workflow_text,
+            "    name: Build macOS app\n    needs: release-ref-check\n",
+            "    name: Build macOS app\n",
+        ),
+        "build-job-without-channel": mutate(
+            workflow_text,
+            "    env:\n      AH_BUILD_CHANNEL: release\n      AZURE_CODE_SIGNING_ENDPOINT:",
+            "    env:\n      AZURE_CODE_SIGNING_ENDPOINT:",
+        ),
+        "workflow-level-channel": mutate(
+            workflow_text,
+            "env:\n  AH_NIX_ENV_REENTERED: '1'\n",
+            "env:\n  AH_BUILD_CHANNEL: release\n  AH_NIX_ENV_REENTERED: '1'\n",
+        ),
+        "channel-in-run-script": mutate(
+            workflow_text,
+            "        run: just build-portable-ah\n",
+            "        run: AH_BUILD_CHANNEL=release just build-portable-ah\n",
+        ),
+        "check-without-clean-tree": mutate(
+            workflow_text, check_line, check_line.replace(" --require-clean", "")
+        ),
+        "check-shallow-checkout": mutate(
+            workflow_text,
+            "          fetch-depth: 0\n          persist-credentials: false\n\n"
+            "      - name: Check release ref ancestry",
+            "          persist-credentials: false\n\n      - name: Check release ref ancestry",
+        ),
+        "check-swallowed": mutate(
+            workflow_text, check_line, check_line.replace('"\n', '" || true\n')
+        ),
+    }
+    script_mutations = {
+        "script-ignores-ancestry": mutate(
+            script_text,
+            'if git merge-base --is-ancestor "$resolved" "${tips[$index]}"; then',
+            "if true; then",
+        ),
+        "script-ignores-dirt": mutate(
+            script_text, 'if [[ -n "$dirty" ]]; then', "if false; then"
+        ),
+        "script-skips-unfetched-refs": mutate(
+            script_text,
+            '    die "release ref ${remote}/${name} is not fetched; fetch all branches (actions/checkout fetch-depth: 0)"',
+            "    continue",
+        ),
+    }
+    cases: list[tuple[str, Callable[[], None]]] = [
+        (name, lambda m=mutated: release_workflow_checks_ancestry_against_release_refs(m, script_text))
+        for name, mutated in workflow_mutations.items()
+    ] + [
+        (name, lambda m=mutated: release_workflow_checks_ancestry_against_release_refs(workflow_text, m))
+        for name, mutated in script_mutations.items()
+    ]
+
+    def survived(case: tuple[str, Callable[[], None]]) -> str | None:
+        name, check = case
+        try:
+            check()
+        except ContractError:
+            return None
+        return name
+
+    with ThreadPoolExecutor(max_workers=min(8, os.cpu_count() or 1)) as pool:
+        survivors = [name for name in pool.map(survived, cases) if name]
+    require(not survivors, f"negative mutation(s) were accepted: {survivors}")
+    return len(cases)
+
+
+def main() -> int:
+    require(shutil.which("git") is not None, "git is required")
+    workflow_text = WORKFLOW.read_text(encoding="utf-8")
+    script_text = (ROOT / SCRIPT_PATH).read_text(encoding="utf-8")
+    release_workflow_checks_ancestry_against_release_refs(workflow_text, script_text)
+    check_refs_file(ROOT / SCRIPT_PATH)
+    rejected = mutation_suite(workflow_text, script_text)
+    print(
+        "release_workflow_checks_ancestry_against_release_refs: passed; "
+        f"{rejected} negative mutations rejected"
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except ContractError as error:
+        print(f"contract failure: {error}", file=sys.stderr)
+        sys.exit(1)

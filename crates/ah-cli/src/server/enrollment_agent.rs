@@ -281,6 +281,10 @@ impl EnrollmentAgentArgs {
                     fleet: None,
                     acp_sock: None,
                     task_manager_sock: None,
+                    // Like the unified daemon, record this build's channel
+                    // and checkout id (Local-State-Channels.md § Runtime
+                    // endpoints and the handshake).
+                    build: Some(ah_domain_types::BuildIdentity::current()),
                 };
                 crate::daemon::write_pid_file_atomic(path, &contents).with_context(|| {
                     format!("write enrollment-daemon PID file {}", path.display())

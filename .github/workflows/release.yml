@@ -93,6 +93,39 @@ env:
 
 jobs:
   # --------------------------------------------------------------------------
+  # Release-ref ancestry (DBISO-M1, specs/Local-State-Channels.md § Build
+  # channels and § Release refs)
+  #
+  # A release build is a `release`-channel build: AH_BUILD_CHANNEL=release
+  # gives it the release state roots. So before any build job runs, check,
+  # with full history, that the commit is an ancestor of a branch listed in
+  # release-refs.toml and that the checkout is clean. Every build job needs
+  # this job, and only those jobs set AH_BUILD_CHANNEL, in their job-level
+  # `env:`. Pinned by tests/release_channel_ancestry_contract.py.
+  #
+  # Cargo builds (`just build-*`) read AH_BUILD_CHANNEL directly. Nix builds
+  # are hermetic and do not see it: a Nix output is `release` only if its
+  # derivation sets the channel itself (`packages.<system>.ah-release`).
+  # --------------------------------------------------------------------------
+  release-ref-check:
+    name: Check release ref ancestry
+    runs-on: [self-hosted, linux, x64]
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      # Full history and every branch: ancestry is computed against the
+      # remote-tracking release refs (refs/remotes/origin/<ref>). No
+      # submodules: the check needs neither them nor their token.
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Check release ref ancestry and a clean checkout
+        run: scripts/check-release-ref-ancestry.sh --require-clean "${GITHUB_SHA}"
+
+  # --------------------------------------------------------------------------
   # Linux Packages (.deb, .rpm, AppImage)
   #
   # M18: Two package variants are built:
@@ -111,6 +144,7 @@ jobs:
   # --------------------------------------------------------------------------
   build-linux:
     name: Build Linux packages
+    needs: release-ref-check
     # The GPU servers' bare-metal runners, not any x64 runner: the central-GARM
     # guests that also match [self-hosted, linux, x64] start with an empty Nix
     # store of their own (metacraft-pm issues/2026-10-17-central-garm-linux-
@@ -132,6 +166,9 @@ jobs:
     # 4h22m there, against 22 minutes on a 24-core workstation.
     timeout-minutes: 1080
 
+    # The release channel, only after release-ref-check passed (see there).
+    env:
+      AH_BUILD_CHANNEL: release
     steps:
       # The `platform` workspace (required by `yarn install --immutable`, which the
       # Electron build below runs) lives in an internal org submodule the default
@@ -407,6 +444,7 @@ jobs:
   # --------------------------------------------------------------------------
   build-portable-linux-aarch64:
     name: Build portable Linux binaries (aarch64)
+    needs: release-ref-check
     # Runner-mode switch, inline form (metacraft-dev-guidelines
     # ci-workflow-standards.md, "The CI_RUNNER_MODE runner-mode switch"): only
     # CI_RUNNER_MODE == 'github-hosted' selects a hosted runner; anything else
@@ -418,6 +456,9 @@ jobs:
     # to the array in the same change that gives agent-harbor an ARM pool.
     runs-on: ${{ vars.CI_RUNNER_MODE == 'github-hosted' && 'ubuntu-24.04-arm' || 'eph-linux-arm64' }}
 
+    # The release channel, only after release-ref-check passed (see there).
+    env:
+      AH_BUILD_CHANNEL: release
     steps:
       - name: Disable IPv6 (Tart VM NAT workaround)
         run: |
@@ -513,6 +554,7 @@ jobs:
   # --------------------------------------------------------------------------
   build-electron-linux-x64:
     name: Build Electron Linux (x64)
+    needs: release-ref-check
     # Pinned to the GPU servers for the same reason as build-linux. v0.6.12's
     # attempt 1 timed out here on a GARM guest after 480 minutes; the rerun on
     # gpu-server-001-agent-harbor-002 passed in 1h12m.
@@ -528,6 +570,9 @@ jobs:
     # as build-linux, with no output for its last 4.5 h.
     timeout-minutes: 720
 
+    # The release channel, only after release-ref-check passed (see there).
+    env:
+      AH_BUILD_CHANNEL: release
     steps:
       # `yarn install` needs the internal `platform` submodule workspace; mint a
       # CI Token Provider app token so checkout can clone it (default token cannot).
@@ -579,6 +624,7 @@ jobs:
 
   build-electron-linux-arm64:
     name: Build Electron Linux (arm64)
+    needs: release-ref-check
     # Runner-mode switch, inline form (metacraft-dev-guidelines
     # ci-workflow-standards.md, "The CI_RUNNER_MODE runner-mode switch"): only
     # CI_RUNNER_MODE == 'github-hosted' selects a hosted runner; anything else
@@ -590,6 +636,9 @@ jobs:
     # to the array in the same change that gives agent-harbor an ARM pool.
     runs-on: ${{ vars.CI_RUNNER_MODE == 'github-hosted' && 'ubuntu-24.04-arm' || 'eph-linux-arm64' }}
 
+    # The release channel, only after release-ref-check passed (see there).
+    env:
+      AH_BUILD_CHANNEL: release
     steps:
       - name: Disable IPv6 (Tart VM NAT workaround)
         run: |
@@ -700,6 +749,7 @@ jobs:
   # --------------------------------------------------------------------------
   build-docker-amd64:
     name: Build Docker image (amd64)
+    needs: release-ref-check
     # Docker jobs run on the generic ephemeral pools: their golden image carries a
     # Docker daemon (probed on a gpu-server-001 golden, 2026-10-23: pull/run,
     # buildx build/save/load, --privileged --network host with /dev/fuse).
@@ -709,6 +759,9 @@ jobs:
       contents: read
       packages: write
 
+    # The release channel, only after release-ref-check passed (see there).
+    env:
+      AH_BUILD_CHANNEL: release
     steps:
       # The WebUI build runs `yarn install`, which needs the internal `platform`
       # submodule workspace; mint a CI Token Provider app token so checkout can
@@ -779,6 +832,7 @@ jobs:
 
   build-docker-arm64:
     name: Build Docker image (arm64)
+    needs: release-ref-check
     # Runner-mode switch, inline form (metacraft-dev-guidelines
     # ci-workflow-standards.md, "The CI_RUNNER_MODE runner-mode switch"): only
     # CI_RUNNER_MODE == 'github-hosted' selects a hosted runner; anything else
@@ -793,6 +847,9 @@ jobs:
       contents: read
       packages: write
 
+    # The release channel, only after release-ref-check passed (see there).
+    env:
+      AH_BUILD_CHANNEL: release
     steps:
       - name: Disable IPv6 (Tart VM NAT workaround)
         run: |
@@ -916,8 +973,12 @@ jobs:
   # --------------------------------------------------------------------------
   build-macos:
     name: Build macOS app
+    needs: release-ref-check
     runs-on: [self-hosted, nix-darwin, aarch64-darwin]
 
+    # The release channel, only after release-ref-check passed (see there).
+    env:
+      AH_BUILD_CHANNEL: release
     steps:
       # Self-hosted macOS runner: a previous build leaves read-only Nix outputs
       # (e.g. nix-out/sandbox-tools/bin/*) in the persistent workspace that
@@ -1494,6 +1555,7 @@ jobs:
   # --------------------------------------------------------------------------
   build-windows-x64:
     name: Build Windows installers (x64)
+    needs: release-ref-check
     # Runner-mode switch, inline form (see ci.yml's Windows jobs, which use the
     # same labels). Not `eph-win-x64-release`: since the capability-pools
     # cutover that name is only a second alias on the same pool, so it
@@ -1511,6 +1573,7 @@ jobs:
     # post-build signing step can gate on it. Secrets cannot be referenced
     # from a step's own `if:` against its own `env:` block.
     env:
+      AH_BUILD_CHANNEL: release
       AZURE_CODE_SIGNING_ENDPOINT: ${{ secrets.AZURE_CODE_SIGNING_ENDPOINT }}
       CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 16
       REPROBUILD_REPO_ROOT: ${{ github.workspace }}/../reprobuild
@@ -1677,6 +1740,7 @@ jobs:
 
   build-windows-arm64:
     name: Build Windows installers (arm64)
+    needs: release-ref-check
     # Runner-mode switch, inline form (metacraft-dev-guidelines
     # ci-workflow-standards.md, "The CI_RUNNER_MODE runner-mode switch"): only
     # CI_RUNNER_MODE == 'github-hosted' selects a hosted runner; anything else
@@ -1692,6 +1756,7 @@ jobs:
     # have taken up to ~230 min. The slow setup steps carry their own limits
     # below. Revisit with a job-level limit once a successful run exists.
     env:
+      AH_BUILD_CHANNEL: release
       AZURE_CODE_SIGNING_ENDPOINT: ${{ secrets.AZURE_CODE_SIGNING_ENDPOINT }}
       CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 16
 
@@ -2169,6 +2234,7 @@ jobs:
   # --------------------------------------------------------------------------
   generate-install-script:
     name: Generate install script
+    needs: release-ref-check
     runs-on: [self-hosted, linux, x64]
     timeout-minutes: 120
 

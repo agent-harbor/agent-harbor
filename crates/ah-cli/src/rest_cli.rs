@@ -1530,6 +1530,7 @@ mod tests {
                 fleet: None,
                 acp_sock: None,
                 task_manager_sock: None,
+                build: None,
             },
         )
         .expect("write pid file");
@@ -1559,6 +1560,7 @@ mod tests {
                 fleet: None,
                 acp_sock: None,
                 task_manager_sock: None,
+                build: None,
             },
         )
         .expect("write pid file");
@@ -1591,6 +1593,7 @@ mod tests {
                 fleet: None,
                 acp_sock: None,
                 task_manager_sock: None,
+                build: None,
             },
         )
         .expect("write pid file");
@@ -1623,6 +1626,7 @@ mod tests {
                 fleet: None,
                 acp_sock: None,
                 task_manager_sock: None,
+                build: None,
             },
         )
         .expect("write pid file");

@@ -14,8 +14,9 @@
 #   https://docs.github.com/en/actions/reference/security/secure-use#use-an-intermediate-environment-variable
 # * The checkout does not persist the job's `contents: write` GITHUB_TOKEN
 #   into .git/config, where `nix develop` and every repository script run
-#   afterwards could read it. Only the two steps that call the GitHub API
-#   receive a token, through their own `env:`.
+#   afterwards could read it. Only the three steps that call the GitHub API
+#   receive a token, through their own `env:`, and none hands it to a
+#   repository script.
 # * The GitHub App token is scoped to the single public release repository
 #   and to `contents: write`, the one permission a release upload needs.
 # * Every expected artifact must download. A release never ships with an
@@ -34,6 +35,9 @@
 #   with this set, an arm64 artifact that is absent is named in a warning and
 #   left out, so its `latest` alias stays on the previous release. Every
 #   other artifact must still download.
+# * Only builds of commits on a release ref are published: before anything is
+#   downloaded, every run's head commit must be an ancestor of a branch in
+#   release-refs.toml (scripts/check-release-ref-ancestry.sh, DBISO-M1).
 
 name: Publish Release Assets (Manual)
 
@@ -146,9 +150,37 @@ jobs:
             exit 1
           fi
 
+      # Full history and every branch, for the release-ref ancestry check.
       - uses: actions/checkout@v5
         with:
+          fetch-depth: 0
           persist-credentials: false
+
+      # DBISO-M1 (specs/Local-State-Channels.md § Build channels): publish
+      # only builds of commits on a release ref (release-refs.toml), as
+      # release.yml checks before it builds. Each run's commit is its
+      # head_sha. Runs before anything is downloaded or published.
+      - name: Check release ref ancestry of the published runs
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RUN_ID: ${{ inputs.run_id }}
+          MACOS_RUN_ID: ${{ inputs.macos_run_id }}
+          WINDOWS_RUN_ID: ${{ inputs.windows_run_id }}
+        run: |
+          set -euo pipefail
+          commits=()
+          for run_id in "${RUN_ID}" "${MACOS_RUN_ID}" "${WINDOWS_RUN_ID}"; do
+            [[ -n "${run_id}" ]] || continue
+            head_sha="$(gh api "repos/agent-harbor/agent-harbor/actions/runs/${run_id}" --jq .head_sha)"
+            if [[ ! "${head_sha}" =~ ^[0-9a-f]{40}$ ]]; then
+              echo "::error::run ${run_id} reports no head commit (got '${head_sha}')"
+              exit 1
+            fi
+            echo "Run ${run_id} built ${head_sha}"
+            commits+=("${head_sha}")
+          done
+          # The job token stays with `gh`: the repository script never sees it.
+          env -u GH_TOKEN scripts/check-release-ref-ancestry.sh --require-clean "${commits[@]}"
 
       - name: Setup Nix
         uses: metacraft-labs/devops-modules/.github/setup-nix@dev

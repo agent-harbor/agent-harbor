@@ -171,6 +171,24 @@
       # electron-app/package.json ever disagrees with it.
       agentHarborVersion = cargoToml.workspace.package.version;
 
+      # Build channel and checkout id (specs/Local-State-Channels.md § Build
+      # channels, DBISO-M1). The `ah-domain-types` build script compiles them
+      # into the binary from `AH_BUILD_CHANNEL` and
+      # `AH_BUILD_CHECKOUT_REVISION`. The default outputs are `dev` builds whose
+      # checkout id is derived from the flake revision (`self.rev`, else
+      # `self.dirtyRev`). A source without git metadata has neither, and nor
+      # does a clean tree evaluated with an `--override-input` that changes
+      # the lock without writing it (the Justfile's `platform` override,
+      # scripts/nix-override-shim.sh); those fall back to the NAR hash, which
+      # still names exactly one source tree.
+      # `ah-release` (below) is the release-channel output. Setting the
+      # revision makes these derivations differ per commit, by design.
+      flakeRevision = inputs.self.rev or inputs.self.dirtyRev or inputs.self.narHash;
+      devChannelEnv = {
+        AH_BUILD_CHANNEL = "dev";
+        AH_BUILD_CHECKOUT_REVISION = flakeRevision;
+      };
+
       # Convert member paths (e.g., "crates/ah-cli") to fileset paths
       memberToPath = member: ../. + "/${member}";
       workspaceMemberPaths = map memberToPath cargoToml.workspace.members;
@@ -595,6 +613,7 @@
           ORT_LIB_LOCATION = "${pkgs.onnxruntime}/lib";
           ORT_PREFER_DYNAMIC_LINK = "1";
         }
+        // devChannelEnv
         // onnxruntimeDarwinRpathEnv;
         cargoBuildFlags = [
           # `--bin` alone resolves only within the workspace's default members
@@ -692,6 +711,7 @@
           ORT_LIB_LOCATION = "${pkgs.onnxruntime}/lib";
           ORT_PREFER_DYNAMIC_LINK = "1";
         }
+        // devChannelEnv
         // onnxruntimeDarwinRpathEnv;
         # Wrap for sandbox-tool discovery, and bundle the portable static-musl
         # remote-session daemon into a discoverable libexec location so
@@ -733,6 +753,28 @@
           mainProgram = "ah";
         };
       };
+
+      # The release-channel `ah` (specs/Local-State-Channels.md § Build
+      # channels): `ah-binary` built with AH_BUILD_CHANNEL=release, so it uses
+      # the release state roots and carries no checkout id. A Nix build cannot
+      # see git history, so selecting this output is the pinner's statement
+      # that the revision is on a release ref (release-refs.toml); fleets pin
+      # it. It refuses to evaluate for a dirty tree (`self.dirtyRev`): an
+      # uncommitted tree is never a release (DBISO-AREQ11). The refusal sits
+      # in the channel variable, so `nix flake show` still lists the output
+      # while building or instantiating it fails.
+      ah-release = ah-binary.overrideAttrs (old: {
+        env = (builtins.removeAttrs old.env [ "AH_BUILD_CHECKOUT_REVISION" ]) // {
+          AH_BUILD_CHANNEL =
+            if inputs.self ? dirtyRev then
+              throw "packages.${pkgs.stdenv.hostPlatform.system}.ah-release refuses a dirty tree (${inputs.self.dirtyRev}): a release-channel build comes only from a committed revision on a release ref (specs/Local-State-Channels.md § Build channels). Commit first, or build the default `ah` output, which is a dev build."
+            else
+              "release";
+        };
+        meta = old.meta // {
+          description = "Agent Harbor CLI (release channel)";
+        };
+      });
 
       # Build the ah-fs-snapshot-daemon binary from the workspace
       ah-fs-snapshot-daemon-binary = workspaceRustPlatform.buildRustPackage rec {
@@ -1595,6 +1637,9 @@
             alsa-lib.dev
             alsa-lib.out
           ];
+
+          # A dev-channel build, like the default `ah` (see devChannelEnv).
+          env = devChannelEnv;
 
           # Static linking flags
           PKG_CONFIG_ALL_STATIC = "1";
@@ -2600,7 +2645,10 @@
         webui-csr-deps = webuiCsr.webui-csr-deps;
 
         # Cross-platform binaries (available on Linux and macOS)
+        # `ah` (and `default`) is a dev-channel build; `ah-release` is the
+        # release-channel build fleets pin (DBISO-M1).
         ah = ah-binary;
+        inherit ah-release;
         ah-fs-snapshot-daemon = ah-fs-snapshot-daemon-binary;
         # SC31: in-VM AgentHarborFS control-plane daemon, baked into Layer-2
         # base images alongside `ah` so an in-VM agent process can be

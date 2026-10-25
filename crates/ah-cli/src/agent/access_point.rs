@@ -7029,6 +7029,7 @@ mod tests {
             fleet: None,
             acp_sock: None,
             task_manager_sock: None,
+            build: None,
         };
         crate::daemon::write_pid_file_atomic(&pid_file, &contents).unwrap();
         let endpoint = crate::daemon::RestEndpoint {
@@ -7062,6 +7063,7 @@ mod tests {
             fleet: None,
             acp_sock: None,
             task_manager_sock: None,
+            build: None,
         };
         crate::daemon::write_pid_file_atomic(&pid_file, &contents).unwrap();
         let endpoint = crate::daemon::RestEndpoint {

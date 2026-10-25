@@ -14568,6 +14568,7 @@ mod daemon_session_client_migration_tests {
             fleet: None,
             acp_sock: None,
             task_manager_sock: Some(task_manager_sock.clone()),
+            build: None,
         };
         write_pid_file_atomic(&pid_file, &pid_contents)?;
 
