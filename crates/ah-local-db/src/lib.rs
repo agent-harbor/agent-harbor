@@ -51,6 +51,7 @@ pub mod org_cell_directory;
 pub mod pending_drafts;
 pub mod placement;
 pub mod policy_decision_log;
+pub mod prompt_snapshots;
 pub mod quarantine;
 pub mod rate_limit_parking;
 pub mod resource_intents;
@@ -182,6 +183,9 @@ pub use account_limits::{
     AccountLimitStore, CollectorStateRow, ImportReport, LatestChange, LatestWindowRow,
     LimitObservationRow, RecordOutcome, WindowKey,
 };
+
+/// Per-session prompt snapshots (specs/Enabled-Practices.md "Prompt assembly").
+pub use prompt_snapshots::{PromptSnapshotStore, StoredPromptSnapshot};
 
 /// The remote LLM proxy's tokens, device revocations and fingerprint report
 /// (specs/Remote-LLM-Proxy.md).

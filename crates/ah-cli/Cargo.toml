@@ -430,6 +430,9 @@ ah-logging = { workspace = true }
 # chat-completions answers with the helper `HttpManagerLlm` uses
 # (`ah_manager_agent::openai_chat`); already linked through ah-rest-server.
 ah-manager-agent = { workspace = true }
+# Session prompt assembly (base prompt, role prompt, `[[prompt_fragments]]`),
+# shared with the REST server (Enabled-Practices EP2).
+ah-prompt-assembly = { workspace = true }
 
 # UI and TUI dependencies
 ah-analytics = { workspace = true }

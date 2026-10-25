@@ -3375,10 +3375,10 @@ mod tests {
     /// naming the known roles.
     ///
     /// The flag's own cell, above
-    /// `role_prompt::tests::test_the_role_registry_resolves_through_three_configuration_layers`
+    /// `ah_prompt_assembly::role::tests::test_the_role_registry_resolves_through_three_configuration_layers`
     /// which pins the resolution rule: here the path runs from the parsed flag
-    /// through `AgentStartArgs::resolve_role_prompt` to loaded prompt text and
-    /// a delivery channel, which is what a caller actually gets.
+    /// through `AgentStartArgs::resolve_prompt_snapshot` to the assembled
+    /// prompt and a delivery channel, which is what a caller actually gets.
     ///
     /// Fails if an unknown role silently yields an unconfigured session, which
     /// is indistinguishable from a working one until its output is wrong — and
@@ -3404,21 +3404,25 @@ mod tests {
             .into_agent_start_args(AgentSoftware::Claude)
             .expect("mapped");
         let resolved = reviewer
-            .resolve_role_prompt()
+            .resolve_prompt_snapshot()
             .expect("a built-in role resolves")
             .expect("--role was given, so a prompt comes back");
         assert_eq!(resolved.role, "reviewer");
+        let reviewer_prompt = ah_lib_loader::AhLib::default()
+            .role_prompt("reviewer", "lite")
+            .expect("the built-in reviewer prompt");
+        let reviewer_heading = reviewer_prompt.lines().next().expect("a first line");
         assert!(
-            resolved.text.to_ascii_lowercase().contains("review"),
+            resolved.system_text.contains(reviewer_heading),
             "the reviewer role's own prompt, not some other role's: {}",
-            &resolved.text[..resolved.text.len().min(200)]
+            &resolved.system_text[..resolved.system_text.len().min(200)]
         );
         // Claude has an append flag, so `auto` resolves to the dedicated
         // channel rather than to assembly. This is the difference between the
         // role reaching the model's system prompt and riding in a user turn.
         assert_eq!(
-            resolved.delivery,
-            crate::role_prompt::RolePromptDelivery::Append
+            resolved.delivery().expect("a recorded delivery"),
+            ah_prompt_assembly::role::RolePromptDelivery::Append
         );
 
         // A second role resolves to different text, so the flag selects rather
@@ -3427,10 +3431,10 @@ mod tests {
             .common
             .into_agent_start_args(AgentSoftware::Claude)
             .expect("mapped")
-            .resolve_role_prompt()
+            .resolve_prompt_snapshot()
             .expect("implementation is a built-in role")
             .expect("a prompt");
-        assert_ne!(implementation.text, resolved.text);
+        assert_ne!(implementation.system_text, resolved.system_text);
 
         // And no `--role` at all resolves to nothing, which is what keeps every
         // existing launch unchanged.
@@ -3442,17 +3446,17 @@ mod tests {
             .common
             .into_agent_start_args(AgentSoftware::Claude)
             .expect("mapped");
-        assert!(bare.resolve_role_prompt().expect("no role resolves").is_none());
+        assert!(bare.resolve_prompt_snapshot().expect("no role resolves").is_none());
 
         // The refusal, which is the deliverable's own sentence.
         let error = parse("nonsense")
             .common
             .into_agent_start_args(AgentSoftware::Claude)
             .expect("mapped")
-            .resolve_role_prompt()
+            .resolve_prompt_snapshot()
             .expect_err("an unknown role is refused");
-        let message = error.to_string();
-        for role in crate::role_prompt::BUILT_IN_ROLES {
+        let message = format!("{error:#}");
+        for role in ah_prompt_assembly::role::BUILT_IN_ROLES {
             assert!(
                 message.contains(role),
                 "the refusal lists {role}, so a caller can fix the flag: {message}"

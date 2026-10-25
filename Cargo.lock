@@ -1294,6 +1294,7 @@ dependencies = [
  "ah-proc-contain",
  "ah-proc-inspect",
  "ah-project-materializer",
+ "ah-prompt-assembly",
  "ah-recorder",
  "ah-remote-exec",
  "ah-remote-session",
@@ -1931,6 +1932,8 @@ dependencies = [
  "ah-delegated-agent-session",
  "ah-delegated-agent-workspace",
  "ah-domain-types",
+ "ah-extensions",
+ "ah-lib-loader",
  "ah-local-db",
  "ah-notification-routing",
  "async-trait",
@@ -3086,6 +3089,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "ah-prompt-assembly"
+version = "0.6.16"
+dependencies = [
+ "ah-domain-types",
+ "ah-extensions",
+ "ah-file-ref",
+ "ah-lib-loader",
+ "ah-local-db",
+ "ah-workflows",
+ "anyhow",
+ "config-core",
+ "hex",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
 name = "ah-recorder"
 version = "0.6.16"
 dependencies = [
@@ -3401,6 +3424,7 @@ dependencies = [
  "ah-plugin-protocol",
  "ah-proc-contain",
  "ah-project-materializer",
+ "ah-prompt-assembly",
  "ah-recorder",
  "ah-repo",
  "ah-rest-api-contract",
@@ -3419,6 +3443,7 @@ dependencies = [
  "ah-user-presence",
  "ah-vm",
  "ah-voice",
+ "ah-workflows",
  "ah-workspace-delta",
  "anyhow",
  "argon2",
@@ -4298,6 +4323,7 @@ version = "0.6.16"
 dependencies = [
  "ah-repo",
  "async-trait",
+ "libc",
  "serde",
  "serde_json",
  "tempfile",
@@ -12051,11 +12077,15 @@ dependencies = [
 name = "loop-modes-e2e"
 version = "0.1.0"
 dependencies = [
+ "ah-fs-snapshots",
+ "ah-fs-snapshots-daemon",
  "ah-scenario-format",
  "ah-server",
  "ah-test-paths",
  "anyhow",
  "ci-skip-tracker",
+ "fs-snapshots-test-harness",
+ "rusqlite",
  "serde_json",
  "sysinfo",
  "tempfile",

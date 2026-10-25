@@ -94,7 +94,6 @@ pub mod rest_branch_cmd;
 pub mod rest_cli;
 pub mod review;
 pub mod role_extras;
-pub mod role_prompt;
 pub mod run_sessions;
 pub mod sandbox;
 pub mod sandbox_jobs;

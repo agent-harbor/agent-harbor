@@ -94,15 +94,21 @@ ah-extensions = { workspace = true }
 ah-fs-snapshots = { workspace = true }
 ah-fs-snapshots-traits = { workspace = true }
 ah-ipc = { workspace = true }
+# Base and role prompts resolve through the ah-lib chain; prompt programs run
+# under the workflow-command contract (EP2).
+ah-lib-loader = { workspace = true }
 # EP14: `usd` budgets are priced from the versioned price table.
 ah-llm-cost = { workspace = true }
 # Project materializers: the closure a profile preview plans (WA2/WA4).
 ah-project-materializer = { workspace = true }
+# Session prompt assembly shared with the CLI launchers (Enabled-Practices EP2).
+ah-prompt-assembly = { workspace = true }
 # Configurable Sudo Broker (Sudo-Broker M6 — REST integration). Provides the
 # in-broker PendingRegistry seam (list_pending/resolve) and the Decision /
 # PolicyScope vocabulary the sudo-approval endpoints bridge to.
 ah-sudo-broker = { workspace = true }
 ah-user-presence = { workspace = true }
+ah-workflows = { workspace = true }
 config-core = { workspace = true }
 
 # Database

@@ -314,9 +314,15 @@ pub struct CommonAgentFlags {
     ///
     /// An unknown role is refused, naming every role this host knows; a role
     /// that resolved to nothing would be indistinguishable from a working one
-    /// until its output was wrong. See [`crate::role_prompt`].
+    /// until its output was wrong. See [`ah_prompt_assembly::role`].
     #[arg(long = "role", value_name = "NAME")]
     pub role: Option<String>,
+
+    /// A prompt snapshot the launching server already assembled for this
+    /// session, delivered verbatim (`specs/Enabled-Practices.md` § "Prompt
+    /// assembly"). Internal surface of the REST server's task executor.
+    #[arg(long = "prompt-snapshot", value_name = "PATH", hide = true)]
+    pub prompt_snapshot: Option<PathBuf>,
 
     /// Working directory for agent execution
     #[arg(long)]
@@ -832,6 +838,8 @@ impl CommonAgentFlags {
             attach: false,
             attach_split: None,
             role: self.role,
+            prompt_snapshot: self.prompt_snapshot,
+            resolved_prompt: Default::default(),
             agent_ui_style: self.agent_ui_style,
             strict_output_spec: false,
             llm_api: self.llm_api,
@@ -2266,6 +2274,7 @@ mod tests {
             non_interactive: false,
             branch: None,
             role: None,
+            prompt_snapshot: None,
             cwd: None,
             collect_output_files: Vec::new(),
             resume_session_file: None,

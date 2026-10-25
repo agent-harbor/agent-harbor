@@ -142,11 +142,14 @@ const REAL_HOSTED_SIGNED_REQUEST_TENANT_TABLES: [(&str, &str, &str); 15] = [
 /// tokens, device revocations and registrations: their routes are mounted on
 /// the open server only (`handlers::llm_proxy`). So are the account limits
 /// dashboard's tables (`20261021000100_account_limits`), which only the local
-/// daemon and the open server use. The feed log itself has hosted
+/// daemon and the open server use. So are the per-session prompt snapshots
+/// (`20261023000100_session_prompt_snapshots`, Enabled-Practices EP2), which
+/// the local task executor writes and a hosted deployment does not run. The
+/// feed log itself has hosted
 /// writers ([`validate_real_hosted_workspace_feed_events_posture`]), and the
 /// commit sweep's repository baselines and branch tips are the background
 /// login's ([`validate_real_hosted_workspace_feed_sweep_posture`]).
-const REAL_HOSTED_UNSERVED_TENANT_TABLES: [&str; 17] = [
+const REAL_HOSTED_UNSERVED_TENANT_TABLES: [&str; 18] = [
     "agents",
     "runtimes",
     "operations",
@@ -164,6 +167,7 @@ const REAL_HOSTED_UNSERVED_TENANT_TABLES: [&str; 17] = [
     "account_limit_collector_state",
     "account_limit_sync_cursors",
     "account_limit_sync_devices",
+    "session_prompt_snapshots",
 ];
 
 /// Exact effective request privileges on `share_grants`, sorted and

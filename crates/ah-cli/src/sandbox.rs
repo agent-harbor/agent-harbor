@@ -177,6 +177,19 @@ fn combine_sandbox_execution_and_cgroup_cleanup<T>(
 /// it cannot recurse and is never inherited by the sandboxed workload.
 #[cfg(target_os = "linux")]
 pub(crate) fn acquire_delegated_cgroup_root() -> Result<PathBuf> {
+    acquire_delegated_cgroup_root_handing_over(&[])
+}
+
+/// [`acquire_delegated_cgroup_root`], handing `handover` to the relaunched
+/// invocation as extra environment entries when this is the outer one: state
+/// the outer invocation already computed that the inner one must not compute
+/// again (the session's assembled prompt,
+/// `crate::agent::prompt_assembly::PROMPT_SNAPSHOT_HANDOFF_ENV`). The entries
+/// are set on the relaunch command only, never in this process's environment.
+#[cfg(target_os = "linux")]
+pub(crate) fn acquire_delegated_cgroup_root_handing_over(
+    handover: &[(std::ffi::OsString, std::ffi::OsString)],
+) -> Result<PathBuf> {
     let expected_scope = match std::env::var_os(DELEGATED_SCOPE_ENV) {
         Some(value) => {
             std::env::remove_var(DELEGATED_SCOPE_ENV);
@@ -184,7 +197,7 @@ pub(crate) fn acquire_delegated_cgroup_root() -> Result<PathBuf> {
                 .into_string()
                 .map_err(|_| anyhow::anyhow!("{DELEGATED_SCOPE_ENV} is not valid UTF-8"))?
         }
-        None => return relaunch_in_delegated_scope(),
+        None => return relaunch_in_delegated_scope(handover),
     };
 
     validate_scope_leaf(&expected_scope)?;
@@ -252,7 +265,9 @@ fn systemd_run_needs_expand_environment_off(systemd_run: &Path) -> bool {
 }
 
 #[cfg(target_os = "linux")]
-fn relaunch_in_delegated_scope() -> Result<PathBuf> {
+fn relaunch_in_delegated_scope(
+    handover: &[(std::ffi::OsString, std::ffi::OsString)],
+) -> Result<PathBuf> {
     use signal_hook::consts::signal::{SIGHUP, SIGINT, SIGQUIT, SIGTERM};
     use std::os::unix::process::ExitStatusExt as _;
     use std::sync::Arc;
@@ -307,6 +322,7 @@ fn relaunch_in_delegated_scope() -> Result<PathBuf> {
         .arg(&current_exe)
         .args(&original_args)
         .env(DELEGATED_SCOPE_ENV, &scope_leaf)
+        .envs(handover.iter().map(|(key, value)| (key, value)))
         .spawn()
         .with_context(|| {
             format!(
