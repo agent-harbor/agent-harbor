@@ -926,3 +926,53 @@ fn every_text_field_of_a_transcript_is_filtered() {
     );
     assert!(masked >= 5, "{masked}");
 }
+
+/// The caps on how many conversations one read decrypts count only the
+/// sources the reader may read. With a cap of one and a newer
+/// `session-history` conversation that also matches, a reader of
+/// `llm-chat-history` still finds its chat, and lists it: another source's
+/// conversations neither crowd its own out nor reveal, through which of its
+/// own the cap cuts off, how much of that source matches. A reader of both
+/// sources is still held to the cap.
+#[tokio::test]
+async fn the_decrypt_caps_count_only_the_readable_sources() {
+    let fixture = Fixture::new();
+    let store = fixture.open().await.with_caps(1, 1);
+    seed(&store).await;
+    store
+        .inner()
+        .index_coding_session(&CodingSessionIndexInput {
+            session_id: "coding-heron".to_string(),
+            task_id: Some("task-heron".to_string()),
+            agent_name: "claude-code".to_string(),
+            model: None,
+            title: "Heron detector".to_string(),
+            working_dir: Some("/workspace/fixture".to_string()),
+            ahr_path: None,
+            created_at: "2026-10-25T08:00:00Z".to_string(),
+            updated_at: "2026-10-25T09:00:00Z".to_string(),
+            turns: vec![ChatTurn {
+                turn_index: 0,
+                role: ChatRole::User,
+                content: "train the slate heron detector".to_string(),
+                created_at: Some("2026-10-25T08:00:00Z".to_string()),
+                model: None,
+                citations: Vec::new(),
+            }],
+        })
+        .await
+        .expect("seed the newer coding session");
+
+    let chats = HistoryFilter::of_sources(&[LLM_CHAT_HISTORY_SOURCE]);
+    assert_eq!(search(&store, "heron", &chats).await, ["chat-heron"]);
+    let listed: Vec<String> = store
+        .conversations(&chats, 10)
+        .await
+        .expect("list")
+        .into_iter()
+        .map(|conversation| conversation.id)
+        .collect();
+    assert_eq!(listed, ["chat-heron"]);
+    // Both sources: the cap admits only the newest candidate.
+    assert_eq!(search(&store, "heron", &both()).await, ["coding-heron"]);
+}

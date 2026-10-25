@@ -2648,31 +2648,23 @@ impl EncryptedChatHistoryStore {
         ))
     }
 
-    /// SDS8: every stored session id, the most recently updated first.
-    pub(crate) async fn session_ids_newest_first(&self) -> ChatHistoryResult<Vec<String>> {
-        let rows = sqlx::query(
-            "SELECT session_id FROM chat_sessions ORDER BY updated_at DESC, session_id ASC",
-        )
-        .fetch_all(&self.pool)
-        .await?;
-        rows.iter()
-            .map(|row| row.try_get::<String, _>("session_id").map_err(ChatHistoryError::from))
-            .collect()
-    }
-
     /// SDS8: the plaintext classification columns of every session (no
-    /// content): kind, provider, account, profile and last update, for the
-    /// history sources summary.
+    /// content), the most recently updated first: id, kind, provider,
+    /// account, profile and last update. The history store classifies
+    /// sessions into sources with them before it decrypts any, and counts the
+    /// sources summary from them.
     pub(crate) async fn session_index_rows(&self) -> ChatHistoryResult<Vec<SessionIndexRow>> {
         let rows = sqlx::query(
-            "SELECT session_kind, provider, profile_name, account_email, task_id, updated_at \
-             FROM chat_sessions",
+            "SELECT session_id, session_kind, provider, profile_name, account_email, task_id, \
+                    updated_at \
+             FROM chat_sessions ORDER BY updated_at DESC, session_id ASC",
         )
         .fetch_all(&self.pool)
         .await?;
         let mut out = Vec::with_capacity(rows.len());
         for row in &rows {
             out.push(SessionIndexRow {
+                session_id: row.try_get("session_id")?,
                 session_kind: row.try_get::<Option<String>, _>("session_kind").ok().flatten(),
                 provider: row.try_get("provider")?,
                 profile_name: row.try_get("profile_name")?,
@@ -3257,17 +3249,11 @@ fn rank_decrypted_candidates(
     hits
 }
 
-/// Order sessions by last activity, newest first.
-///
-/// Rows written before timestamps were stored canonically can mix `Z`,
-/// `+00:00` and different fractional precisions, so this compares parsed
-/// instants rather than strings. Rows whose `updated_at` does not parse sort
-/// last; ties fall back to `created_at` and then `session_id` so the order is
-/// deterministic.
 /// The plaintext classification columns of one stored session (SDS8: the
 /// history sources summary reads these without decrypting content).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SessionIndexRow {
+    pub session_id: String,
     pub session_kind: Option<String>,
     pub provider: String,
     pub profile_name: String,
@@ -3276,6 +3262,13 @@ pub(crate) struct SessionIndexRow {
     pub updated_at: String,
 }
 
+/// Order sessions by last activity, newest first.
+///
+/// Rows written before timestamps were stored canonically can mix `Z`,
+/// `+00:00` and different fractional precisions, so this compares parsed
+/// instants rather than strings. Rows whose `updated_at` does not parse sort
+/// last; ties fall back to `created_at` and then `session_id` so the order is
+/// deterministic.
 pub fn sort_sessions_newest_first(sessions: &mut [DecryptedChatSession]) {
     sessions.sort_by(|a, b| {
         let key = |s: &DecryptedChatSession| {

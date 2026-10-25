@@ -372,6 +372,12 @@ pub async fn sync_adapter(
 #[derive(Clone)]
 pub struct EncryptedHistoryStore {
     store: EncryptedChatHistoryStore,
+    /// How many conversations a search decrypts at most
+    /// ([`MAX_SEARCH_CANDIDATES`]).
+    max_candidates: usize,
+    /// How many conversations a listing (or an unnarrowed search) decrypts at
+    /// most ([`MAX_SCAN`]).
+    max_scan: usize,
 }
 
 impl std::fmt::Debug for EncryptedHistoryStore {
@@ -383,7 +389,44 @@ impl std::fmt::Debug for EncryptedHistoryStore {
 impl EncryptedHistoryStore {
     /// The conversation model over `store`.
     pub fn new(store: EncryptedChatHistoryStore) -> Self {
-        Self { store }
+        Self {
+            store,
+            max_candidates: MAX_SEARCH_CANDIDATES,
+            max_scan: MAX_SCAN,
+        }
+    }
+
+    /// The store with smaller caps on what one read decrypts, so a test can
+    /// reach them with a handful of conversations.
+    #[cfg(test)]
+    fn with_caps(mut self, max_candidates: usize, max_scan: usize) -> Self {
+        self.max_candidates = max_candidates;
+        self.max_scan = max_scan;
+        self
+    }
+
+    /// The ids of the stored sessions of a source `filter` admits, the most
+    /// recently updated first, classified by their plaintext columns before
+    /// anything is decrypted.
+    ///
+    /// The caps on how many conversations one read decrypts apply to this
+    /// list, so they count only conversations the reader may read: a session
+    /// granted one source gets the same results whatever the other sources
+    /// hold, and cannot infer how much of another source matches its query
+    /// from which of its own conversations the cap cut off. The decrypted
+    /// conversation is still judged by [`HistoryFilter::admits`].
+    async fn admissible_ids(&self, filter: &HistoryFilter) -> HistoryResult<Vec<String>> {
+        Ok(self
+            .store
+            .session_index_rows()
+            .await?
+            .into_iter()
+            .filter(|row| {
+                let (source, _) = classify_index_row(row);
+                filter.sources.iter().any(|admitted| admitted == source)
+            })
+            .map(|row| row.session_id)
+            .collect())
     }
 
     /// The underlying store.
@@ -480,9 +523,10 @@ impl HistoryStore for EncryptedHistoryStore {
         filter: &HistoryFilter,
         limit: usize,
     ) -> HistoryResult<Vec<Conversation>> {
-        let ids = self.store.session_ids_newest_first().await?;
-        let loaded =
-            self.load_admitted(ids.into_iter().take(MAX_SCAN), filter, limit.max(1)).await?;
+        let ids = self.admissible_ids(filter).await?;
+        let loaded = self
+            .load_admitted(ids.into_iter().take(self.max_scan), filter, limit.max(1))
+            .await?;
         Ok(loaded.into_iter().map(|transcript| transcript.conversation).collect())
     }
 
@@ -494,15 +538,15 @@ impl HistoryStore for EncryptedHistoryStore {
         content: &dyn ContentFilter,
     ) -> HistoryResult<SearchOutcome> {
         let limit = limit.clamp(1, MAX_SEARCH_LIMIT);
-        let ordered = self.store.session_ids_newest_first().await?;
+        let ordered = self.admissible_ids(filter).await?;
         let candidates: Vec<String> =
             match self.store.trigram_candidates(&query.index_words()).await? {
                 Some(narrowed) => ordered
                     .into_iter()
                     .filter(|id| narrowed.contains(id))
-                    .take(MAX_SEARCH_CANDIDATES)
+                    .take(self.max_candidates)
                     .collect(),
-                None => ordered.into_iter().take(MAX_SCAN).collect(),
+                None => ordered.into_iter().take(self.max_scan).collect(),
             };
         let transcripts = self.load_admitted(candidates, filter, usize::MAX).await?;
         if transcripts.is_empty() {
