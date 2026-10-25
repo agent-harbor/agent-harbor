@@ -15366,13 +15366,18 @@ fn hl6_accounts() -> Vec<(&'static str, AgentSoftware, serde_json::Value)> {
             serde_json::json!({"AMP_API_KEY": "sgamp_user_hl6-other-account"}),
         ),
         (
+            // agy's own `StoredToken` shape, as `ah credentials import agy`
+            // stores it.
             "hl6-agy",
             AgentSoftware::AntiGravity,
             serde_json::json!({
-                "access_token": "ya29.hl6-account-agy-marker",
-                "refresh_token": "1//hl6-account-agy-refresh",
-                "token_type": "Bearer",
-                "expiry": "2100-01-01T00:00:00Z"
+                "auth_method": "consumer",
+                "token": {
+                    "access_token": "ya29.hl6-account-agy-marker",
+                    "refresh_token": "1//hl6-account-agy-refresh",
+                    "token_type": "Bearer",
+                    "expiry": "2100-01-01T00:00:00Z"
+                }
             }),
         ),
     ]
@@ -15390,14 +15395,21 @@ const HL6_HOST_FILES: &[(&str, &str)] = &[
     ),
     (
         ".gemini/antigravity-cli/antigravity-oauth-token",
-        r#"{"access_token":"ya29.hl6-host-login","refresh_token":"r","token_type":"Bearer","expiry":"2100-01-01T00:00:00Z"}"#,
+        r#"{"auth_method":"consumer","token":{"access_token":"ya29.hl6-host-login","refresh_token":"r","token_type":"Bearer","expiry":"2100-01-01T00:00:00Z"}}"#,
     ),
+    // agy state of the caller's, which the projection links.
+    (
+        ".gemini/antigravity-cli/installation_id",
+        "hl12-host-install",
+    ),
+    (".gemini/config/projects/default.json", "{}"),
 ];
 
 /// HL6: a host-home `--account` launch of opencode or amp carries the
-/// account through a carrier the agent reads, and agy (and an OpenCode OAuth
-/// login, which OpenCode refreshes by rewriting `auth.json` under the real
-/// HOME) is refused with the typed error naming the agent and the reason.
+/// account through a carrier the agent reads, agy runs with a mirrored HOME
+/// (HL12, [`hl12_agy_host_home_projection`]), and an OpenCode OAuth login
+/// (which OpenCode refreshes by rewriting `auth.json` under the real HOME) is
+/// refused with the typed error naming the agent and the reason.
 /// The temporary HOME's native paths stay byte-identical throughout.
 ///
 /// - opencode: `OPENCODE_AUTH_CONTENT` holds the account as OpenCode's
@@ -15505,25 +15517,23 @@ async fn host_home_account_projection_covers_agy_opencode_amp() {
         AgentStartArgs::release_host_home_projections_of_this_process().await;
     }
 
-    // agy and an OpenCode OAuth login: the typed refusal, before anything is
-    // written.
+    #[cfg(unix)]
+    hl12_agy_host_home_projection(&fixture, &before).await;
+    // agy's session state now lives in the caller's HOME, as it would after
+    // any host-home agy launch.
+    let before = fixture.host_agent_state();
+
+    // An OpenCode OAuth login: the typed refusal, before anything is written.
     #[derive(Parser)]
     struct Wrapper {
         #[command(flatten)]
         args: AgentStartArgs,
     }
-    for (agent, account, reason) in [
-        (
-            AgentSoftware::AntiGravity,
-            "hl6-agy",
-            "jetski-standalone-oauth-token",
-        ),
-        (
-            AgentSoftware::Opencode,
-            "hl6-opencode-oauth",
-            "OpenCode OAuth login",
-        ),
-    ] {
+    for (agent, account, reason) in [(
+        AgentSoftware::Opencode,
+        "hl6-opencode-oauth",
+        "OpenCode OAuth login",
+    )] {
         let wrapper = Wrapper::parse_from([
             "cmd",
             "--agent",
@@ -15635,6 +15645,163 @@ async fn host_home_account_projection_covers_agy_opencode_amp() {
     assert!(
         hl5_changed_paths(&before, &fixture.host_agent_state()).is_empty(),
         "the caller's native agent paths changed"
+    );
+}
+
+/// HL12: a host-home `--account` launch of agy (refused before HL12) runs agy
+/// with a HOME of its own that mirrors the caller's: the caller's entries are
+/// links, `.gemini` holds the account's two token files (0600) and fresh
+/// keyring markers, and the caller's own agy login is not linked, read or
+/// written. When the launch is released, a token agy rotated is re-imported
+/// into the account, the state agy created is moved into the caller's HOME,
+/// the caller's login is byte-identical and the projection is gone.
+#[cfg(unix)]
+async fn hl12_agy_host_home_projection(
+    fixture: &Hl5Fixture,
+    before: &BTreeMap<PathBuf, Option<Vec<u8>>>,
+) {
+    let host = fixture.home.path();
+    let host_login = host.join(".gemini/antigravity-cli/antigravity-oauth-token");
+    let host_login_before = std::fs::read(&host_login).expect("the caller's agy login");
+    let (config, cmd) = fixture.launch(AgentSoftware::AntiGravity, Some("hl6-agy")).await;
+    assert_eq!(
+        config.home_dir, host,
+        "agy: the launch's home is the caller's"
+    );
+    let homes = fixture.projection_homes();
+    assert_eq!(homes.len(), 1, "agy: one projection home: {homes:?}");
+    let projection = &homes[0];
+    let agy_home = projection.join("home");
+    assert_eq!(
+        hl5_effective_env(&cmd, "HOME").map(PathBuf::from),
+        Some(agy_home.clone()),
+        "agy runs with the projection's mirror of the caller's HOME"
+    );
+    assert_eq!(
+        hl5_effective_env(&cmd, "GEMINI_DIR").map(PathBuf::from),
+        Some(agy_home.join(".gemini")),
+        "agy's GEMINI_DIR is its HOME's"
+    );
+    assert_eq!(
+        std::fs::read_link(agy_home.join(".gemini")).ok(),
+        Some(PathBuf::from("../.gemini")),
+        "agy's .gemini is the projection's"
+    );
+    for (entry, target) in [
+        (agy_home.join(".claude"), host.join(".claude")),
+        (agy_home.join(".local"), host.join(".local")),
+        (
+            projection.join(".gemini/config"),
+            host.join(".gemini/config"),
+        ),
+        (
+            projection.join(".gemini/antigravity-cli/installation_id"),
+            host.join(".gemini/antigravity-cli/installation_id"),
+        ),
+    ] {
+        assert_eq!(
+            std::fs::read_link(&entry).ok(),
+            Some(target),
+            "agy: {} links the caller's entry",
+            entry.display()
+        );
+    }
+    for login in [
+        agy_home.join(".gemini/antigravity-cli/antigravity-oauth-token"),
+        agy_home.join(".gemini/jetski-standalone-oauth-token"),
+    ] {
+        let metadata = std::fs::symlink_metadata(&login).expect("a projected token file");
+        assert!(
+            metadata.is_file(),
+            "{} is the projection's own file",
+            login.display()
+        );
+        assert_eq!(hl5_mode(&login), 0o600, "{} is 0600", login.display());
+        let token: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&login).expect("read")).expect("json");
+        assert_eq!(
+            token["token"]["access_token"],
+            "ya29.hl6-account-agy-marker",
+            "{} holds the account's login",
+            login.display()
+        );
+    }
+    for marker in ah_agents::antigravity::keyring_unavailable_marker_paths(&agy_home) {
+        let age = std::fs::metadata(&marker)
+            .and_then(|metadata| metadata.modified())
+            .ok()
+            .and_then(|modified| modified.elapsed().ok())
+            .unwrap_or_else(|| panic!("{} exists", marker.display()));
+        assert!(
+            age < ah_agents::antigravity::AGY_KEYRING_UNAVAILABLE_MARKER_TTL,
+            "{} is fresh: agy stays off the OS keyring",
+            marker.display()
+        );
+    }
+    assert_eq!(hl5_mode(projection), 0o700, "agy: projection is 0700");
+    assert_eq!(hl5_mode(&agy_home), 0o700, "agy: its HOME is 0700");
+    assert!(
+        hl5_changed_paths(before, &fixture.host_agent_state()).is_empty(),
+        "agy: the caller's native agent paths changed while the projection is in use"
+    );
+
+    // agy rotates its token and writes conversation state, through its HOME.
+    let rotated = serde_json::json!({
+        "auth_method": "consumer",
+        "token": {
+            "access_token": "ya29.hl12-rotated-agy-marker",
+            "refresh_token": "1//hl6-account-agy-refresh",
+            "token_type": "Bearer",
+            "expiry": "2101-01-01T00:00:00Z"
+        }
+    });
+    std::fs::write(
+        agy_home.join(".gemini/antigravity-cli/antigravity-oauth-token"),
+        rotated.to_string(),
+    )
+    .expect("rotate the projected token");
+    std::fs::create_dir_all(agy_home.join(".gemini/antigravity-cli/conversations"))
+        .expect("agy state dir");
+    std::fs::write(
+        agy_home.join(".gemini/antigravity-cli/conversations/hl12.pb"),
+        "hl12-conversation",
+    )
+    .expect("agy state");
+    AgentStartArgs::release_host_home_projections_of_this_process().await;
+
+    assert!(fixture.projection_homes().is_empty(), "agy: released");
+    assert_eq!(
+        std::fs::read(&host_login).expect("the caller's agy login"),
+        host_login_before,
+        "agy: the caller's own login is byte-identical"
+    );
+    assert_eq!(
+        std::fs::read_to_string(host.join(".gemini/antigravity-cli/conversations/hl12.pb")).ok(),
+        Some("hl12-conversation".to_string()),
+        "agy: the state agy wrote is moved into the caller's HOME"
+    );
+    assert!(
+        std::fs::read_to_string(host.join(".gemini/antigravity-cli/installation_id"))
+            .is_ok_and(|id| id == "hl12-host-install"),
+        "agy: the caller's linked state is untouched"
+    );
+    for cache in [".gemini/cache", ".gemini/antigravity-cli/cache"] {
+        assert!(
+            !host
+                .join(cache)
+                .join(ah_agents::antigravity::AGY_KEYRING_UNAVAILABLE_MARKER_NAME)
+                .exists(),
+            "agy: no keyring marker reaches the caller's {cache}"
+        );
+    }
+    let config = ah_credentials::CredentialsConfig::default();
+    let account = ah_credentials::Account::new("hl6-agy".to_string(), AgentSoftware::AntiGravity);
+    let stored = ah_credentials::storage::read_account_credentials(&config, &account, None)
+        .await
+        .expect("read the agy account");
+    assert_eq!(
+        stored, rotated,
+        "agy: the token agy rotated is re-imported into the account"
     );
 }
 

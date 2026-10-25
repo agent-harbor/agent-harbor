@@ -352,9 +352,14 @@ the proxy's):
   launch starts and the output watch below covers it. A keyring entry is
   presence enough and is not read, so a keyring-only login is never refused.
   The message lists each location checked with its reason and ends "run
-  `agy` once on this host and complete its browser sign-in". An isolated agy
-  launch reads its managed home and is not checked here, nor is agy's own
-  `--llm-api` backend.
+  `agy` once on this host and complete its browser sign-in". The check runs
+  after account selection: a host-home launch given a stored agy account
+  (explicit or chosen without a prompt) runs agy with the account's mirrored
+  HOME, which is kept off the keyring, so it checks that HOME's two token
+  files only
+  ([Credentials-Management.md § Stored accounts with the host HOME](../Credentials-Management.md#stored-accounts-with-the-host-home)).
+  An isolated agy launch reads its managed home and is not checked here, nor
+  is agy's own `--llm-api` backend.
 - **OpenCode** with no provider credential is a valid setup: it uses the
   OpenCode Zen free models. The launch starts and first prints:
 
@@ -384,17 +389,51 @@ recorder watches the agent's terminal output.
   on this host, or export AMP_API_KEY (an Amp access token)". The prompts are matched with terminal escapes
   removed and across reads. A `--no-record` launch has no recorder and is not
   watched.
-- **Silence.** When a one-shot launch has printed nothing visible for 120 s,
-  the recorder says so once on stderr (when no viewer owns the terminal) and
-  in its log: the agent may be waiting on the network, a login or input. It
-  does not stop the agent: a long silent turn is legitimate, and choosing a
-  limit would need a setting the launcher does not have.
+- **Silence.** When a one-shot launch has printed nothing visible for 120 s
+  (a fixed limit, not a setting), what happens depends on whether the
+  agent's one-shot mode streams its output:
+  - `opencode run` prints every part of its turn as the part completes (each
+    tool call, each text part), so 120 s without a byte means no step
+    completed. The recorder stops the agent (`SIGTERM`, then `SIGKILL`) and
+    the launch exits non-zero with "ah: opencode printed nothing for 120 s
+    in a one-shot launch; it was waiting on its model provider's first
+    response (...). Agent Harbor stopped it. ..." The second fleet matrix
+    measured opencode printing nothing until the caller's 300 s timeout.
+  - Every other one-shot mode (`claude -p`, `codex exec`, `agy -p`, `amp -x`,
+    `grok -p`) prints its answer only at the end of the turn, so a long turn
+    is silent while it works. The recorder says so once on stderr (when no
+    viewer owns the terminal) and in its log, and keeps the agent running.
+
+  Silence is the only liveness signal used. Model traffic seen by request
+  capture is not: capture is not on for every launch, and a single
+  long-running model request shows no traffic either.
 
 A one-shot launch's stdin is never a pipe nobody closes. `opencode run` reads
 stdin to its end whenever it is not a terminal and appends it to the message,
 so its adapter gives a non-interactive launch a closed stdin. On a direct
 launch the agent's stdin is the recorder's pseudo-terminal, or with
 `--no-record` the caller's own stdin.
+
+### One-shot launches end after the answer
+
+A one-shot launch takes exactly the turn its prompt starts. Nothing Agent
+Harbor adds may start another turn or add text to the answer, which is the
+caller's result:
+
+- No `ah agent monitor` bootstrap
+  ([Agent-Notification-Channel.md](../Agent-Notification-Channel.md)): the
+  monitor runs under Claude Code's `Monitor` tool, and `claude -p` waits for
+  that background watch and answers its expiry and its events with new
+  turns. The second fleet matrix measured `claude -p` answering "hi" and then
+  running 77 s of turns re-arming the monitor.
+- No Active Proxy note appended to the agent's responses, and no TUI
+  injection of queued events.
+- The notification hook stays: it adds context to a tool call of the running
+  turn and starts nothing.
+
+The live Anti-Halting Monitor still supervises the commands the agent runs;
+its conclusions reach a one-shot launch only through the hook. This applies
+to every one-shot launch as defined above, `--non-interactive` included.
 
 ### Claude print-mode completion
 

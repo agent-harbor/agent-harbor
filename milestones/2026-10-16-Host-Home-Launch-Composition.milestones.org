@@ -3,9 +3,9 @@
 * Document
   :PROPERTIES:
   :next_steps: The deferred interactive work: HL7 (ESC reaches the agent), then the rest of HL9 (the viewer status row on a terminal and the direct-launcher flag documentation). HL10 waits until a launch needs an explicit encrypted --account or a daemon-synced account.
-  :last_updated: 2026-10-24
+  :last_updated: 2026-10-25
   :current_milestone: HL7
-  :executive_summary: HL1-HL6 and HL8 done: arguments after `--` reach all agents verbatim, captured Codex keeps its own login, capture is on by default and reported truthfully, each permission bypass is emitted once and OpenCode's policy model needs a credential, and claude, codex, grok, opencode and amp launch with the host HOME on their own login or a projected stored account that never touches the HOME, while agy keeps its host login and refuses an explicit --account. The non-interactive half of HL9 (`ai --ah-lite <agent> -p hi` for all six agents) is verified. Deferred: HL7, HL9's terminal/viewer checks and flag documentation, and HL10. HL11 (from the first fleet matrix) makes one-shot launches fail fast: no mock key reaches OpenAI, codex and agy with no login are refused before they start, agy and amp login prompts stop the launch, and opencode says when it falls back to OpenCode Zen.
+  :executive_summary: HL1-HL6 and HL8 done: arguments after `--` reach all agents verbatim, captured Codex keeps its own login, capture is on by default and reported truthfully, each permission bypass is emitted once and OpenCode's policy model needs a credential, and claude, codex, grok, opencode and amp launch with the host HOME on their own login or a projected stored account that never touches the HOME, while agy keeps its host login and refuses an explicit --account (until HL12). The non-interactive half of HL9 (`ai --ah-lite <agent> -p hi` for all six agents) is verified. Deferred: HL7, HL9's terminal/viewer checks and flag documentation, and HL10. HL11 (from the first fleet matrix) makes one-shot launches fail fast: no mock key reaches OpenAI, codex and agy with no login are refused before they start, agy and amp login prompts stop the launch, and opencode says when it falls back to OpenCode Zen. HL12 (from the second fleet matrix): one-shot launches get no monitor bootstrap, proxy note or TUI injection, so `claude -p` ends after its answer; agy gets stored accounts with the host HOME through a mirrored HOME (explicit --account no longer refused); a one-shot opencode silent for 120 s is stopped and fails.
   :END:
 
 * Introduction
@@ -1565,6 +1565,201 @@
     - crates/ah-cli/src/agent_launchers.rs - =CodexCaptureAuth=, =request_capture_codex_api_key=, =one_shot_agent=.
     - crates/ah-tui/src/record.rs - The recorder's watch.
     - specs/CLI/direct-launchers.md - §"One-shot launches fail fast".
+
+*** Outstanding Tasks
+    - None.
+
+** HL12: One-shot launches end after the answer, agy gets stored accounts with the host HOME, a silent opencode fails (from the second fleet matrix)
+   :PROPERTIES:
+   :status: completed
+   :depends_on: HL5 HL6 HL11
+   :complexity: medium
+   :END:
+
+   The second =ai --ah-lite -p '<prompt>' <agent>= matrix on a fleet host
+   (pin =ac7387082=, 2026-10-24) found three remaining launcher items. claude
+   answered "hi" and then ran 77 s of extra turns, because Agent Harbor's event
+   monitor kept it busy ("The event monitor expired with no events, so I
+   re-armed it..."). agy said "no login found" on a host without its own agy
+   login although the registry held an agy account. opencode was still silent
+   at the 300 s timeout, and the 120 s silence watchdog only warned. No new
+   flag, subcommand or environment variable.
+
+*** Deliverables
+    - [X] A one-shot launch (HL11's definition: =--non-interactive=, claude
+      =-p=, codex =exec=, opencode =run=, agy =-p=, amp =-x=, grok =-p=) gets
+      no delivery that can start a turn or add text to its answer: no
+      =ah agent monitor= bootstrap (the source of claude's extra turns:
+      =claude -p= waits for the bootstrapped =Monitor= watch and answers its
+      expiry and events with new turns), no Active Proxy note, no TUI
+      injection. The notification hook stays: it only adds context to a tool
+      call of the running turn. The live Anti-Halting Monitor still runs; its
+      conclusions reach a one-shot launch only through the hook. The gate is
+      =AgentStartArgs::launch_is_one_shot= (=ah_agents::one_shot=) where
+      =ah agent start= resolves the three deliveries. The same gate covers
+      the other one-shot agents: the bootstrap is claude-only, the proxy note
+      reached any proxied one-shot agent, and TUI injection was declined for
+      =--non-interactive= but not for =codex exec= / =opencode run= /
+      ... after =--=.
+    - [X] agy gets a host-home carrier, so the no-account rule (a stored
+      active account chosen by the selection policy without a prompt, else
+      the host login) and an explicit =--account= both work for agy; the
+      HL6 refusal for agy is lifted. Carrier: agy runs with =HOME= (and
+      =GEMINI_DIR=) set to =$AH_HOME/host-home-credentials/agy-<key>/home=,
+      a mirror of the caller's HOME. Every entry of the caller's HOME is a
+      symbolic link to it except =.gemini=, which is a real directory (0700)
+      linking every entry of =~/.gemini= (and of its =cache=,
+      =antigravity-cli= and =antigravity-cli/cache=) except the two token
+      files, which hold the account (0600), and the two keyring-unavailable
+      markers, which are fresh. The caller's agy login (its token files and
+      its keyring entry) is never written. The launcher re-touches the
+      markers every 10 min while it waits for agy. A rotated token is
+      re-imported by the existing freshest-copy rule. At release, what agy
+      created in the mirror's real directories (new entries of HOME,
+      =~/.gemini=, =~/.gemini/antigravity-cli=; not caches) is moved into the
+      caller's HOME, where a host-home agy launch writes it; if a move fails
+      the projection is kept and logged rather than deleted. The one-shot
+      pre-launch agy check now checks the projected HOME's token files (no
+      keyring) when a stored account was projected.
+    - [X] The silence watchdog fails a one-shot launch of an agent whose
+      one-shot mode streams its output (opencode): after 120 s (fixed
+      constant =NO_OUTPUT_DIAGNOSTIC_AFTER=) without visible output the
+      recorder stops the agent (=SIGTERM= / =SIGKILL=) and the launch exits
+      non-zero with "ah: opencode printed nothing for 120 s in a one-shot
+      launch; it was waiting on its model provider's first response
+      (`opencode run` prints each step of the turn as it completes, and none
+      completed). Agent Harbor stopped it. ..." Every other one-shot agent is
+      only reported, as before.
+    - [X] Specs: specs/CLI/direct-launchers.md §"One-shot launches end after
+      the answer" (new), §"One-shot launches fail fast" (silence, agy check);
+      specs/Credentials-Management.md §"Stored accounts with the host HOME"
+      (agy carrier); specs/Agent-Notification-Channel.md §"Proxy
+      first-response monitor bootstrap" (one-shot exclusion).
+
+    Choice for item 3, justified: the failing watchdog is scoped to agents
+    whose one-shot mode streams its output, rather than using LLM traffic
+    seen by the request-capture proxy as liveness. =claude -p=, =codex exec=,
+    =agy -p=, =amp -x= and =grok -p= print the answer only at the end of the
+    turn, so silence says nothing about them and they are never stopped on
+    it. =opencode run= prints every completed part (each tool call, each text
+    part), so two minutes of nothing means no step completed. Capture-traffic
+    liveness was not chosen: capture is not on for every launch (=--no-record=,
+    =AH_REQUEST_CAPTURE=0=, agents it does not wrap), the recorder and the
+    capture wrapper share no liveness channel today, and one long streaming
+    model request is no new traffic either, so it would need a new signal and
+    still mis-fire.
+
+    Investigation for item 2 (agy 1.3.5 from the nix store, run in a scratch
+    HOME with the network pointed at a closed port, a fake login and the
+    session bus pointed at a missing socket): a token file only under
+    =GEMINI_DIR= gives "Authentication required"; =JETSKI_OAUTH_TOKEN= is not
+    honoured; a token at =$HOME/.gemini/antigravity-cli/antigravity-oauth-token=
+    is used ("ChainedAuth: authenticated via keyring (effective: keyring)",
+    from the file fallback after "Failed to load stored token from keyring,
+    falling back to file"). The 1.3.5 binary contains no =GEMINI_DIR= string
+    and created its state under =$HOME/.gemini= although =GEMINI_DIR= pointed
+    elsewhere. Its only other credential surface, =AGY_ADC_AUTH= with
+    Application Default Credentials, is a different login method (a GCP
+    project and ADC user credentials) and cannot carry a stored agy login.
+    So =$HOME= is the only carrier that does not write the caller's agy login
+    location; the remote LLM proxy's agy placeholder home (held logins)
+    already uses the same mirrored-HOME technique.
+
+*** Verification
+    - test_name: test_one_shot_claude_launch_gets_no_follow_up_turn
+      description: A one-shot Claude launch (stand-in claude-code 2.1.272, a verified Monitor version) with a proxy in its path, through `ah agent start --non-interactive` (transparent capture) and through `ah claude ... -- -p` (transparent capture and a managed proxy), hands neither the agent nor the proxy a bootstrap (no `--session-id`, no allow rule, `--monitor-bootstrap`/`monitor_bootstrap` absent) and no proxy note, the first request is not answered by a synthesized turn, nothing is in the ledger, and the launch ends with the stand-in.
+      file: crates/ah-cli/tests/monitor_bootstrap_harness.rs
+      status: passing 2026-10-25; fails with the one-shot gate removed (`turn_delivery = proxied`): the `--non-interactive` launch pins a `--session-id` for the bootstrap
+    - test_name: test_ah_agent_start_wires_the_bootstrap_into_claude_and_the_proxy
+      description: (M9, updated) the wiring cases now launch interactively; a verified version still gets the bootstrap at both ends, an unverified one and an unproxied launch get none.
+      file: crates/ah-cli/tests/monitor_bootstrap_harness.rs
+      status: passing 2026-10-25
+    - HL6's =host_home_account_projection_covers_agy_opencode_amp=
+      (crates/ah-cli/src/agent/start_tests.rs), updated: agy is no longer refused: a host-home `--account` of agy runs agy with HOME and GEMINI_DIR in the projection's `home` mirror; the caller's entries are links, `.gemini` links the caller's agy state but holds the account's two token files (0600) and fresh markers, the projection and its HOME are 0700, and the caller's native paths are unchanged while it is in use; after release a token rotated through the mirror is re-imported into the account, agy's new state is in the caller's HOME, no marker reaches it, the caller's login is byte-identical and the projection is gone. The OpenCode OAuth refusal is unchanged.
+      Passing 2026-10-25; fails with agy removed from =has_host_home_carrier=
+      ("cannot project stored account 'hl6-agy' for AntiGravity CLI").
+    - test_name: agy_host_home_launch_projects_a_stored_account_when_the_host_has_no_login
+      description: Through `ah agy --no-sandbox --working-copy in-place --fs-snapshots disable --home-isolation host [--account] -- --dangerously-skip-permissions -p hi`, stdin not a terminal, no D-Bus session bus, no agy login in HOME: with one and with two stored accounts, implicit and explicit, the launch succeeds, the stand-in agy reads the account from both token files under a projected HOME with both markers, the caller's HOME gains no agy login but gets the conversation state the stand-in wrote, the rotated token is re-imported into the account the launch used, and the projection is gone. With the host's own login and no stored account, agy runs with the caller's HOME and reads the host login.
+      file: crates/ah-command-trace-e2e-tests/tests/host_home_credential_capture.rs
+      status: passing 2026-10-25; fails with agy removed from `has_host_home_carrier` (the implicit one-account launch fails before agy starts, its HOME is not a projection and neither token file holds the account)
+    - test_name: one_shot_silence_stops_only_an_agent_that_streams_its_output
+      description: Side by side, stdin not a terminal: an opencode `run` stand-in that prints nothing is stopped and the launch exits non-zero soon after 120 s with the message naming what it waited on; an opencode `run` stand-in printing a step every 15 s for 150 s succeeds with no silence message; a claude `-p` stand-in silent for 150 s is reported once and succeeds.
+      file: crates/ah-command-trace-e2e-tests/tests/host_home_credential_capture.rs
+      status: passing 2026-10-25; fails with the recorder ignoring the `Stop` verdict (the silent opencode launch is still running at the bound)
+    - test_name: long_silence_stops_only_a_streaming_one_shot_agent
+      description: The watch's verdict after the threshold is `Stop` only for opencode and `Report` for claude, codex, agy, amp and grok; an opencode launch that keeps printing is never acted on.
+      file: crates/ah-agents/src/one_shot.rs
+      status: passing 2026-10-25
+    - HL5/HL6/HL9 e2e tests updated for agy's carrier (=AGENTS= and
+      =MATRIX= in host_home_credential_capture.rs: agy's stored accounts are
+      in agy's =StoredToken= shape, the agy stand-in records the login it
+      finds under its HOME, the matrix runs agy with =--account= too):
+      the =host_home_credential_capture= binary passes 9/9 (2026-10-25).
+
+*** Implementation Details
+    Run: =just test-rust-package-focused ah-agents one_shot::=,
+    =just test-rust-package-focused ah-cli host_home_=,
+    =just test-rust-package ah-cli -E "test(test_one_shot_claude_launch_gets_no_follow_up_turn) | test(test_ah_agent_start_wires_the_bootstrap_into_claude_and_the_proxy)"=
+    and =just test-rust-package ah-command-trace-e2e-tests -E "binary(host_home_credential_capture)"=.
+
+    - =crates/ah-cli/src/agent/start.rs=: =launch_is_one_shot= /
+      =launch_config_is_one_shot=; the one-shot gate on the monitor
+      bootstrap, the proxy note and TUI injection; agy in
+      =project_host_home_account= (=mirror_host_home_for_agy=) and
+      =apply_host_home_config_dirs= (=HOME=, =USERPROFILE=, =GEMINI_DIR=);
+      the agy pre-launch check reads a projected HOME's files.
+    - =crates/ah-cli/src/agent/start_host_home_projection.rs=: agy in
+      =has_host_home_carrier=; =mirror_host_home_for_agy=, the marker refresh
+      task, =return_agy_state_to_host= (run before a projection home is
+      removed; =.agent-harbor/mirrored-home= records the caller's HOME).
+    - =crates/ah-agents/src/antigravity.rs=: the adapter prepares agy's
+      session files under the =HOME= the launch environment sets.
+    - =crates/ah-agents/src/one_shot.rs=: =OneShotSilence= (=Report= /
+      =Stop=), =silence_stops_agent=. =crates/ah-tui/src/record.rs=: =Stop=
+      arms the existing termination and fails the recording with the message.
+    - Package suites (2026-10-25, =just test-rust-package <crate>= in the dev
+      shell, =CARGO_BUILD_JOBS=8=, =--test-threads 8=, on a host at load
+      average ~65): ah-command-trace-e2e-tests 84/85, the failure being
+      =amp_launch_reports_capture_capability_truthfully=, which also fails on
+      the baseline =origin/agents= (5296e9b5701) with this milestone's changes
+      stashed; ah-agents 1784/1786 (the two known =sandbox_integration=
+      tests); ah-tui 2117/2130 (the known arena-opponent, default-label, ds030,
+      model viewmodel, PRD mouse and cursor/goose snapshot-indicator tests,
+      and =isolated_daemon_cleanup_terminates_exact_tree_and_rejects_caller=
+      in the same snapshot-indicator binary, which passes re-run alone); ah-cli 5003/5062.
+      Of the 59 ah-cli failures, 57 are in the families classified under HL4,
+      HL5, HL8 and HL11 (SSH remote-agent matrix incl. =e2e_cursor_consent_round_trip=,
+      live anti-halting, ZFS =branch_exec=, AgentHarborFS interpose, launched
+      sub-session notifications, review detach, single-user executor, VM
+      recipe, milestone-lint docs, =background_proc_cli=,
+      =branch_view_live_ah_state=, =chat_history_backfill_outcomes_e2e=,
+      =complete_rest_m18_cli=, =review_recursive_executable=,
+      =server::session_identity=, session-recording, session-new,
+      task-scenario, unsandboxed-stop, and =r6_sandbox_observation_survives_scrub_without_recorder=,
+      which failed again alone on "the session ended while 1 process it
+      started was still running" in the sandbox, which HL12 does not touch).
+      Re-run alone, =acp_model_error_finishes_session_and_publishes_report_and_monitor_event=,
+      =test_cli_renews_oss_session_with_refresh_token=,
+      =test_attach_split_modes_each_backend= and =e2e_cursor_consent_round_trip=
+      pass (flaky under load). =every_milestone_file_the_hook_checks_passes_plain_ah_lint=
+      had found this section's then-unfilled statuses and a duplicated HL6
+      test name, fixed. Clippy (=-D warnings=, all targets) on ah-agents,
+      ah-tui, ah-cli and ah-command-trace-e2e-tests and rustfmt are clean.
+    - Unverified on a real host: a real agy (1.4.x, the fleet's build) logging
+      in from the mirrored HOME with a real stored account and refreshing its
+      token there; that the keyring markers keep a 1.4.x agy off a working
+      keyring (relied on since the managed home, issue
+      2026-10-20-agy-account-launches-stay-off-the-os-keyring-only-for-an-hour-and-only-locally.org);
+      real =claude -p= exiting promptly without the bootstrap; that the real
+      opencode stall is a provider wait (the stop does not depend on it). The
+      next FC9 matrix run re-checks these.
+
+*** Key Source Files
+    - crates/ah-cli/src/agent/start.rs - One-shot delivery gate, agy carrier wiring, agy pre-launch check.
+    - crates/ah-cli/src/agent/start_host_home_projection.rs - agy mirrored HOME, marker refresh, state return.
+    - crates/ah-agents/src/one_shot.rs - Silence verdicts.
+    - crates/ah-tui/src/record.rs - Stopping a silent streaming one-shot agent.
+    - crates/ah-agents/src/antigravity.rs - Session files under the launch HOME.
 
 *** Outstanding Tasks
     - None.

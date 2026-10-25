@@ -3676,7 +3676,9 @@ pub struct RecordArgs {
     /// [`ah_agents::one_shot::OneShotOutputWatch`]). When the agent prints
     /// its login prompt the recorder stops it and fails with a message saying
     /// how to log in; when it prints nothing for a long time the recorder
-    /// says so once. `None` (every interactive launch) watches nothing.
+    /// stops it the same way if its one-shot mode streams its output
+    /// (OpenCode), and otherwise says so once. `None` (every interactive
+    /// launch) watches nothing.
     #[arg(skip)]
     pub one_shot_agent: Option<ah_domain_types::AgentSoftware>,
 
@@ -9516,21 +9518,39 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
             // never arrived (e.g. a ToolUse with no shim snapshot for a read-only
             // tool), so they are not stranded until session end.
             _ = one_shot_tick.tick(), if one_shot_watch.is_some() && !exited => {
-                let diagnostic = one_shot_watch
+                let verdict = one_shot_watch
                     .as_mut()
                     .and_then(|watch| watch.silence(std::time::Instant::now()));
-                if let Some(diagnostic) = diagnostic {
-                    warn!("{diagnostic}");
-                    // Written beside the agent's output only when no viewer
-                    // owns the terminal.
-                    // The user's notice (the "CLI user interface output"
-                    // escape hatch of `specs/Logging-Guidelines.md`).
-                    if viewer_setup.is_none() {
-                        #[allow(clippy::disallowed_methods)]
-                        {
-                            eprintln!("{diagnostic}");
+                match verdict {
+                    // An agent whose one-shot mode streams its output and has
+                    // printed nothing is stuck: stop it and fail the launch
+                    // with the message, as for a login prompt.
+                    Some(ah_agents::one_shot::OneShotSilence::Stop(message)) => {
+                        if one_shot_refusal.is_none() {
+                            warn!(agent_pid = ?agent_pid, "{message}");
+                            arm_recorded_child_termination(
+                                &mut session,
+                                agent_pid,
+                                15,
+                                &mut termination_deadline,
+                            );
+                            one_shot_refusal = Some(message);
                         }
                     }
+                    Some(ah_agents::one_shot::OneShotSilence::Report(diagnostic)) => {
+                        warn!("{diagnostic}");
+                        // Written beside the agent's output only when no viewer
+                        // owns the terminal.
+                        // The user's notice (the "CLI user interface output"
+                        // escape hatch of `specs/Logging-Guidelines.md`).
+                        if viewer_setup.is_none() {
+                            #[allow(clippy::disallowed_methods)]
+                            {
+                                eprintln!("{diagnostic}");
+                            }
+                        }
+                    }
+                    None => {}
                 }
             }
             _ = fusion_flush_tick.tick(), if session_watcher_active => {
@@ -10749,7 +10769,8 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
         let _ = client.close().await;
     }
 
-    // The agent was stopped at its login prompt: that, not the signal's exit
+    // The agent was stopped at its login prompt, or after a long silence in a
+    // one-shot mode that streams its output: that, not the signal's exit
     // status, is why the launch failed.
     if let Some(message) = one_shot_refusal {
         anyhow::bail!(message);

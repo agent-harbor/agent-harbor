@@ -635,8 +635,21 @@ impl AntiGravityAgent {
         }
     }
 
+    /// The `HOME` agy runs with: a `HOME` the launch environment sets (a
+    /// stored account projected for a host-home launch runs agy in a home of
+    /// its own that mirrors the caller's), else the launch's home directory.
+    fn launch_home(config: &AgentLaunchConfig) -> PathBuf {
+        config
+            .env_vars
+            .iter()
+            .rev()
+            .find(|(key, value)| key == "HOME" && !value.is_empty())
+            .map(|(_, home)| PathBuf::from(home))
+            .unwrap_or_else(|| config.home_dir.clone())
+    }
+
     fn antigravity_home(config: &AgentLaunchConfig) -> PathBuf {
-        config.home_dir.join(AGY_STATE_SUBDIR)
+        Self::launch_home(config).join(AGY_STATE_SUBDIR)
     }
 
     fn session_log_file(config: &AgentLaunchConfig) -> PathBuf {
@@ -675,7 +688,7 @@ impl AntiGravityAgent {
             ))
         })?;
 
-        let gemini_dir = config.home_dir.join(".gemini");
+        let gemini_dir = Self::launch_home(config).join(".gemini");
         let gemini_cache_dir = gemini_dir.join("antigravity-cli/cache");
         if let Err(e) = tokio::fs::create_dir_all(&gemini_cache_dir).await {
             debug!("Failed to create gemini cache dir: {e}");

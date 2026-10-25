@@ -24,7 +24,33 @@
 //! The agent reaches the credential through its environment (Claude,
 //! `OPENCODE_AUTH_CONTENT`, `AMP_API_KEY`) or a config-directory variable
 //! naming the agent's directory in the projection home (`CODEX_HOME`,
-//! `GROK_HOME`). Concurrent launches of the same account
+//! `GROK_HOME`).
+//!
+//! agy has neither: it reads its login from `$HOME/.gemini` whatever
+//! `GEMINI_DIR` says, and from the OS keyring before any file. Its carrier is
+//! a `HOME` of its own that mirrors the caller's ([`mirror_host_home_for_agy`]):
+//!
+//! ```text
+//!   agy-<account key>/
+//!     .gemini/                                    0700, links every entry of
+//!       jetski-standalone-oauth-token   0600      ~/.gemini except these
+//!       cache/antigravity-keyring-unavailable     fresh: agy stays off the keyring
+//!       antigravity-cli/antigravity-oauth-token   0600
+//!       antigravity-cli/cache/antigravity-keyring-unavailable
+//!     home/                                       agy's HOME: links every entry
+//!       .gemini -> ../.gemini                     of the caller's HOME but .gemini
+//!     .agent-harbor/mirrored-home                 the caller's HOME, for the return
+//! ```
+//!
+//! So agy and every command it runs see the caller's files through links,
+//! and only the login and the keyring markers are the projection's. Nothing
+//! is written into the caller's agy login (its token files or its keyring
+//! entry). What agy creates in the rebuilt directories during the session
+//! (conversation state, new top-level entries of HOME) is moved into the
+//! caller's HOME when the last launch out releases the home
+//! ([`return_agy_state_to_host`]); agy's caches are not.
+//!
+//! Concurrent launches of the same account
 //! share one projection home, as concurrent isolated sessions share one
 //! managed home, so a token one of them refreshes is the token the other
 //! reads next rather than a rotated-away copy.
@@ -47,9 +73,9 @@ use ah_domain_types::AgentSoftware;
 use super::{AgentHomeCredentialCandidate, AgentStartArgs, StoredAccountProjection};
 
 /// Whether Agent Harbor can project a stored account of `agent` into a
-/// host-home launch: claude, codex and grok (HL5), opencode and amp (HL6).
-/// Other agents have no carrier that leaves the real HOME untouched; see
-/// [`no_carrier_reason`].
+/// host-home launch: claude, codex and grok (HL5), opencode and amp (HL6),
+/// agy (HL12, through a mirrored `HOME`). Other agents have no carrier that
+/// leaves the real HOME untouched; see [`no_carrier_reason`].
 pub(super) fn has_host_home_carrier(agent: AgentSoftware) -> bool {
     matches!(
         agent,
@@ -58,24 +84,243 @@ pub(super) fn has_host_home_carrier(agent: AgentSoftware) -> bool {
             | AgentSoftware::Grok
             | AgentSoftware::Opencode
             | AgentSoftware::Amp
+            | AgentSoftware::AntiGravity
     )
 }
 
 /// Why `agent` has no host-home carrier, for the refusal.
-fn no_carrier_reason(agent: AgentSoftware) -> &'static str {
-    match agent {
-        AgentSoftware::AntiGravity => {
-            "agy's login and language-server stack reads \
-             $HOME/.gemini/jetski-standalone-oauth-token whatever GEMINI_DIR says, and agy \
-             prefers the OS keyring to a token file unless marker files under $HOME/.gemini \
-             say otherwise, so no environment or config-directory carrier reaches it without \
-             writing the real HOME"
+fn no_carrier_reason(_agent: AgentSoftware) -> &'static str {
+    "Agent Harbor has no credential carrier for that agent that leaves the real HOME untouched"
+}
+
+/// The directory of an agy projection home that agy runs with as its `HOME`.
+const AGY_HOME_DIR: &str = "home";
+
+/// The file in an agy projection home naming the caller's HOME it mirrors.
+const MIRRORED_HOME_FILE: &str = "mirrored-home";
+
+/// How often a launch holding an agy projection home refreshes its keyring
+/// markers, well inside agy's one-hour window
+/// ([`ah_agents::antigravity::AGY_KEYRING_UNAVAILABLE_MARKER_TTL`]).
+const AGY_MARKER_REFRESH_INTERVAL: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+
+/// The `HOME` agy runs with for the projection home `projection_home`.
+pub(super) fn agy_launch_home(projection_home: &Path) -> PathBuf {
+    projection_home.join(AGY_HOME_DIR)
+}
+
+fn mirrored_home_file(projection_home: &Path) -> PathBuf {
+    projection_home.join(".agent-harbor").join(MIRRORED_HOME_FILE)
+}
+
+/// The directories of an agy projection home rebuilt as real directories, each
+/// with the caller's counterpart (relative to the caller's HOME) and the
+/// entries that are the projection's own. Every other entry of the
+/// counterpart is linked. `home` itself (the caller's HOME minus `.gemini`) is
+/// handled apart.
+fn agy_rebuilt_dirs() -> [(&'static str, &'static [&'static str]); 4] {
+    use ah_agents::antigravity::{AGY_CLI_TOKEN_FILE_NAME, AGY_KEYRING_UNAVAILABLE_MARKER_NAME};
+    const JETSKI: &str = "jetski-standalone-oauth-token";
+    [
+        (".gemini", &["antigravity-cli", "cache", JETSKI]),
+        (".gemini/cache", &[AGY_KEYRING_UNAVAILABLE_MARKER_NAME]),
+        (
+            ".gemini/antigravity-cli",
+            &["cache", AGY_CLI_TOKEN_FILE_NAME],
+        ),
+        (
+            ".gemini/antigravity-cli/cache",
+            &[AGY_KEYRING_UNAVAILABLE_MARKER_NAME],
+        ),
+    ]
+}
+
+/// Whether `name` is one of `own` or named after one (a lock, a temporary
+/// copy written next to it).
+fn is_own_entry(name: &str, own: &[&str]) -> bool {
+    own.iter().any(|own| name == *own || name.starts_with(&format!("{own}.")))
+}
+
+/// Link every entry of `source` into `target` that `target` does not already
+/// have and that is not `own`. A missing `source` links nothing.
+#[cfg(unix)]
+fn link_missing_entries(source: &Path, target: &Path, own: &[&str]) -> anyhow::Result<()> {
+    let entries = match std::fs::read_dir(source) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error).with_context(|| format!("read {}", source.display())),
+    };
+    for entry in entries {
+        let entry = entry.with_context(|| format!("read {}", source.display()))?;
+        let name = entry.file_name();
+        let link = target.join(&name);
+        if is_own_entry(&name.to_string_lossy(), own) || std::fs::symlink_metadata(&link).is_ok() {
+            continue;
         }
-        _ => {
-            "Agent Harbor has no credential carrier for that agent that leaves the real HOME \
-             untouched"
+        std::os::unix::fs::symlink(entry.path(), &link).with_context(|| {
+            format!("link {} into {}", entry.path().display(), target.display())
+        })?;
+    }
+    Ok(())
+}
+
+/// Turn the agy projection home `projection_home`, which already holds the
+/// account's token files, into agy's `HOME` mirroring `host_home` (module
+/// documentation), and make the keyring markers fresh. Idempotent: a launch
+/// joining a home another launch made adds the links the caller's HOME has
+/// gained since.
+#[cfg(unix)]
+pub(super) async fn mirror_host_home_for_agy(
+    projection_home: &Path,
+    host_home: &Path,
+) -> anyhow::Result<()> {
+    for (relative, own) in agy_rebuilt_dirs() {
+        let target = projection_home.join(relative);
+        create_private_dir(&target)?;
+        link_missing_entries(&host_home.join(relative), &target, own)?;
+    }
+    let home = agy_launch_home(projection_home);
+    create_private_dir(&home)?;
+    let gemini = home.join(".gemini");
+    if std::fs::symlink_metadata(&gemini).is_err() {
+        std::os::unix::fs::symlink(Path::new("..").join(".gemini"), &gemini)
+            .with_context(|| format!("link {}", gemini.display()))?;
+    }
+    link_missing_entries(host_home, &home, &[".gemini"])?;
+    let mirrored = mirrored_home_file(projection_home);
+    if let Some(parent) = mirrored.parent() {
+        create_private_dir(parent)?;
+    }
+    AgentStartArgs::write_owner_only_file(&mirrored, host_home.to_string_lossy().as_bytes())
+        .await
+        .context("record the HOME an agy projection mirrors")?;
+    ah_agents::antigravity::mark_os_keyring_unavailable(projection_home)
+        .await
+        .with_context(|| {
+            format!(
+                "keep agy in '{}' off the OS keyring",
+                projection_home.display()
+            )
+        })?;
+    spawn_agy_marker_refresh(projection_home.to_path_buf());
+    Ok(())
+}
+
+/// Not supported off Unix: the mirror is made of symbolic links.
+#[cfg(not(unix))]
+pub(super) async fn mirror_host_home_for_agy(
+    _projection_home: &Path,
+    _host_home: &Path,
+) -> anyhow::Result<()> {
+    anyhow::bail!(
+        "--home-isolation host cannot project a stored agy account on this platform; omit \
+         --account or use --home-isolation isolated"
+    )
+}
+
+/// Keep the keyring markers of `projection_home` fresh for as long as this
+/// process lives and the home exists, so a session longer than agy's
+/// one-hour window does not go back to the OS keyring (where a refresh would
+/// be saved into the caller's own agy login).
+fn spawn_agy_marker_refresh(projection_home: PathBuf) {
+    static REFRESHED: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+    let Ok(mut refreshed) = REFRESHED.lock() else {
+        return;
+    };
+    if refreshed.contains(&projection_home) {
+        return;
+    }
+    let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+        return;
+    };
+    refreshed.push(projection_home.clone());
+    runtime.spawn(async move {
+        let mut tick = tokio::time::interval(AGY_MARKER_REFRESH_INTERVAL);
+        tick.tick().await;
+        loop {
+            tick.tick().await;
+            if !projection_home.is_dir() {
+                break;
+            }
+            if let Err(error) =
+                ah_agents::antigravity::mark_os_keyring_unavailable(&projection_home).await
+            {
+                tracing::warn!(
+                    home = %projection_home.display(),
+                    %error,
+                    "Could not refresh agy's keyring markers in a host-home projection"
+                );
+            }
+        }
+    });
+}
+
+/// Move what agy created in the rebuilt directories of the agy projection
+/// home `projection_home` into the caller's HOME it mirrors, where a
+/// host-home launch would have written it: entries that are not links, not
+/// the projection's own (the login, the markers) and not caches. An entry the
+/// caller's HOME has meanwhile gained is left (and logged). Returns `false`
+/// when something could not be moved, so the home is kept rather than
+/// deleted with it. A home that mirrors nothing returns `true`.
+fn return_agy_state_to_host(projection_home: &Path) -> bool {
+    let Ok(host_home) = std::fs::read_to_string(mirrored_home_file(projection_home)) else {
+        return true;
+    };
+    let host_home = PathBuf::from(host_home);
+    let rows: [(PathBuf, PathBuf, &[&str]); 3] = {
+        let rebuilt = agy_rebuilt_dirs();
+        [
+            (
+                agy_launch_home(projection_home),
+                host_home.clone(),
+                &[".gemini"],
+            ),
+            (
+                projection_home.join(rebuilt[0].0),
+                host_home.join(rebuilt[0].0),
+                rebuilt[0].1,
+            ),
+            (
+                projection_home.join(rebuilt[2].0),
+                host_home.join(rebuilt[2].0),
+                rebuilt[2].1,
+            ),
+        ]
+    };
+    let mut all_returned = true;
+    for (source, target, own) in rows {
+        let Ok(entries) = std::fs::read_dir(&source) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let is_link = entry.file_type().is_ok_and(|kind| kind.is_symlink());
+            if is_link || is_own_entry(&name.to_string_lossy(), own) {
+                continue;
+            }
+            let destination = target.join(&name);
+            if std::fs::symlink_metadata(&destination).is_ok() {
+                tracing::warn!(
+                    entry = %entry.path().display(),
+                    destination = %destination.display(),
+                    "agy wrote an entry the caller's HOME has meanwhile gained; keeping the caller's"
+                );
+                continue;
+            }
+            let moved = std::fs::create_dir_all(&target)
+                .and_then(|()| std::fs::rename(entry.path(), &destination));
+            if let Err(error) = moved {
+                tracing::warn!(
+                    entry = %entry.path().display(),
+                    destination = %destination.display(),
+                    %error,
+                    "Could not move agy's session state into the caller's HOME; the projection is kept"
+                );
+                all_returned = false;
+            }
         }
     }
+    all_returned
 }
 
 /// A host-home `--account` projection Agent Harbor refuses because it would
@@ -469,6 +714,9 @@ impl AgentStartArgs {
     }
 
     fn remove_projection_home(home: &Path) {
+        if !return_agy_state_to_host(home) {
+            return;
+        }
         match std::fs::remove_dir_all(home) {
             Ok(()) => {}
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
