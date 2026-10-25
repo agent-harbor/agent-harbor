@@ -1863,8 +1863,15 @@ left a detail open, the implementation chose:
 - **Waiting.** One exercise per account waits at a time, in memory, and
   compares with the newest successful primary reading; a primary reading
   with no window draws nothing. `max-per-day` counts the runs that started
-  in the rolling 24 hours before. A restart drops a waiting exercise and
+  in the rolling 24 hours before; a run is counted (reserved) before it
+  starts, in the same step as the check, because a tick runs several
+  accounts' turns at once and a run takes a while, and a reservation whose
+  run does not start is given back. A restart drops a waiting exercise and
   starts the count over.
+- **The log line.** A disagreement's warn line names the window kind, the
+  scope, the field and the two collector ids; it carries no value and no
+  account id (the operator's own name for a login). The fallback's row in
+  `ah credentials status` says which account it was.
 - **Precision and windows.** A collector declares the reset precision of
   each variant (`AccountLimitCollector::reset_precision`, 2 minutes by
   default); every variant known today prints at least minutes. When the
