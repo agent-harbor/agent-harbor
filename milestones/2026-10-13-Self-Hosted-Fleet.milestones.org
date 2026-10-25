@@ -3,7 +3,7 @@
 * Document
   :PROPERTIES:
   :next_steps: M7 credentials on every executor; desktop interface M13-M17
-  :last_updated: 2026-10-18
+  :last_updated: 2026-10-25
   :current_milestone: M7
   :executive_summary: Let one person enroll every machine they own as an executor of a self-hosted OSS Agent Harbor server (through ah login, or the operator path on headless machines), start and steer coding-agent sessions on any executor from any machine, attached to and driven from the user's terminal multiplexer through ah session attach, and run them with credentials synced through the blind vault relay.
   :END:
@@ -1234,3 +1234,130 @@
     - test_name: test_oss_browser_sign_in_cookie
       description: From a non-loopback browser, signing in with the API key yields a session cookie; API calls and the terminal WebSocket succeed; without it they return 401; CSRF is enforced on mutations
       status: pending
+
+** M19: Hub enrollment fixes from the fleet rollout (FC4 HUBFIX)
+   :PROPERTIES:
+   :status: completed
+   :depends_on: M3 M7
+   :complexity: medium
+   :requires: os.linux
+   :END:
+
+   Enrolling fleet hosts against the fleet hub (FC8, 2026-10-24) found two
+   blockers. The hub runs =ah server start=, which never applied the server's
+   =[llm-proxy] allow-plain-http= (only =ah-rest-server --config= did), so a
+   hub the operator configured for plain HTTP on the LAN / NetBird still
+   answered =403 llm_proxy_plain_http_refused= to every device-token request
+   and no new host could enroll. And =ah credentials device enroll= kept its
+   keypair only in memory and withdrew its relay request when its wait ran
+   out, so the approval on another device had to happen while it was still
+   waiting. Recorded here rather than in the FC4 host-home milestones
+   (2026-10-16-Host-Home-Launch-Composition.milestones.org) because both items
+   belong to the hub (M3) and device enrollment (M7). No new flag, subcommand
+   or environment variable.
+
+*** Deliverables
+    - [X] Spec first: specs/Configuration.md § "`[llm-proxy]` Section
+      (server)" now says where each server reads the section: =ah-rest-server=
+      from its =--config= TOML file, =ah server start= from the =ah=
+      configuration it loads at start, and only from the system and user
+      files, the environment and the command line (a repository, workspace or
+      database layer is ignored with a warning, so a checkout cannot make a
+      server hand out tokens in clear text); a hub with it on logs a warning at
+      start. Remote-LLM-Proxy-Trust.md (decision Q29), REST-Service/API.md
+      § Plain HTTP and configuration-keys-inventory.md follow.
+    - [X] One shared point: =ServerConfig::apply_llm_proxy_section= is the only
+      place the section reaches a =ServerConfig=. =ah-rest-server --config=
+      (=merge_toml=) and =ah server start= (=run_unified_server=) both call
+      it, and =TomlLlmProxyConfig::from_ah_config= maps the =ah= section with
+      every field named, so a key added to the server section does not
+      compile until both servers read it. =ah server= hands the configuration
+      it already loaded (global =--config= included) to the access point
+      (=AccessPointArgs::server_llm_proxy=, =UnifiedServerConfig::llm_proxy=);
+      =ah daemon serve= and the hidden =ah agent access-point= alias load it
+      when the REST stack starts.
+    - [X] Spec first: specs/Self-Hosted-Fleet.md § 3.6.1 and
+      specs/CLI/credentials.md describe the resumable enrollment. The posted
+      request is saved in =vault/pending-enrollment.json= (0600 file in the
+      0700 vault directory): the request, its server, its
+      =--vault-fingerprint= pin and the keypair, whose private half is wrapped
+      under a Root Unlock Key derived from the passphrase the operator already
+      gives =enroll= (Argon2id two-secret derivation with its own Secret Key
+      and salt), the protection a joined device's keypair has in
+      =this-device.json= (=ah_vault::PendingDeviceEnrollment=,
+      =Vault::{pending_enrollment, save_pending_enrollment,
+      clear_pending_enrollment}=).
+    - [X] Running out of =--wait= (or an interrupted run) no longer withdraws
+      the relay request: the timeout says the request stays on the server and
+      how to finish. A later =ah credentials device enroll= finds the saved
+      request and resumes it (same server and passphrase required; another
+      passphrase opens nothing and drops nothing): approved, it joins with the
+      saved keypair at once; still pending, it shows the fingerprint again and
+      waits; gone from the relay (expired after the relay's hour, or removed),
+      it deletes the saved request and says to enroll again. A grant from an
+      unpinned vault removes both copies, as before; joining removes both.
+      A request that cannot be saved is withdrawn, so no request exists that
+      only the current run could finish.
+
+*** Verification
+    - test_name: server_start_issues_device_tokens_over_plain_http_only_when_configured
+      description: A real `ah server start` (hub harness) refuses a device-token request that a loopback front end reports as plain HTTP from 192.0.2.10 with `403 llm_proxy_plain_http_refused`; with `[llm-proxy] allow-plain-http = true` in its user configuration file the same request is issued a token (201).
+      file: crates/ah-cli/tests/server_start_llm_proxy_plain_http.rs
+      status: passing 2026-10-25; fails (403 llm_proxy_plain_http_refused with the setting on, the fleet hub's symptom) with `run_unified_server` no longer calling `apply_llm_proxy_section`
+    - test_name: server_start_ignores_allow_plain_http_from_a_repository
+      description: `ah --repo <dir> server start` with the key set only in `<dir>/.agents/config.toml` still refuses the request.
+      file: crates/ah-cli/tests/server_start_llm_proxy_plain_http.rs
+      status: passing 2026-10-25; fails (201) with the scope rule accepting any layer
+    - test_name: test_enroll_resumes_after_timeout_and_later_approval
+      description: `device enroll --wait 2` times out; the relay still lists the request and the joining host keeps it in a 0600 file in its 0700 vault directory (keys wrapped, no passphrase). A run with another passphrase fails and keeps both. The approval happens with nothing waiting; the next `device enroll` joins as the approved device id, removes both copies and pulls.
+      file: crates/ah-cli/tests/fleet_credentials_m7.rs
+      status: passing 2026-10-25; fails with the timeout withdrawing the relay request again ("the timeout keeps the request on the relay"), separately with the request not saved, and separately with a saved request ignored (the next run posts a new one)
+    - test_name: test_enroll_drops_a_saved_request_gone_from_the_server
+      description: A saved request whose relay copy expired (aged past the hour) and one removed with `DELETE /api/v1/vault/enrollments/{id}` are each dropped by the next `device enroll` with "no longer on the server ... the saved request was deleted"; nothing is joined.
+      file: crates/ah-cli/tests/fleet_credentials_m7.rs
+      status: passing 2026-10-25; fails with the saved request kept when the relay no longer has it
+    - test_name: pending_enrollment_round_trips_under_its_passphrase_only
+      description: A sealed pending enrollment opens to the same device id and keys with its passphrase and fails with `Crypto(Decryption)` with another; a request for other keys is refused; the vault saves it 0600, reads it back and clears it idempotently.
+      file: crates/ah-vault/src/device.rs
+      status: passing 2026-10-25
+    - Package suites, 2026-10-25 (Linux, =just test-rust-package <crate>=, a loaded
+      shared host): ah-vault 85/85. ah-rest-server 2744/2747: the
+      =devcontainer_image_task_launch_live= real-target test fails alone too (a known
+      baseline failure, recorded under M3 and in the Sensitive-Data-Sources milestones:
+      the real-target session ends Failed); =test_inbound_message_api_config_from_env= and
+      =e2e_account_limits_responses_contain_no_secret_bytes= pass re-run alone (load).
+      ah-cli 5003/5066: 57 of the 63 failures are in the families the FC4 host-home milestones
+      classify under HL4, HL5, HL8, HL11 and HL12 (SSH remote-agent matrix incl.
+      =e2e_cursor_consent_round_trip=, live anti-halting, ZFS =branch_exec=,
+      =branch_view_live_ah_state=, AgentHarborFS interpose, launched sub-session
+      notifications, review detach, =review_recursive_executable=, single-user executor,
+      VM recipe, milestone-lint docs, =background_proc_cli=,
+      =chat_history_backfill_outcomes_e2e= (its devices copy the vault instead of
+      enrolling), =complete_rest_m18_cli=, =server::session_identity=,
+      session-recording, session-new, task-scenario, unsandboxed-stop);
+      =cli_doc_flag_parity= fails on =ah state repair= / =ah state import= documented
+      upstream, unrelated; =pool_isolates_disconnect_to_one_enrollment=,
+      =t_ah_rest_direct_launch_isolation=, =w6g_member_create_exec_static_workspace_commits=,
+      =w6h_saved_branch_survives_source_changes= and
+      =a_sandboxed_background_job_still_running_at_settle_is_annotated= pass re-run alone.
+      Every =fleet_credentials_m7= test and the hub suites (=server_start_hosts_rest_and_fleet=
+      and the rest) pass. Clippy (=-D warnings=, all targets) on ah-vault, ah-rest-server and
+      ah-cli and rustfmt are clean. Each mutation above was run against the focused test and
+      reverted.
+    - Unverified against the real fleet hub: a device on the LAN / NetBird registering
+      (=ah servers proxy register=) with the hub's own =config.toml= (the hub's =AH_HOME= is
+      its state directory) carrying =allow-plain-http=, which needs a hub rebuilt from this
+      commit; the tests reproduce the hub's refusal through a loopback front end that
+      reports another host, not from a second address. A real two-machine enroll that times
+      out and is approved later is covered only by the in-process relay here.
+
+*** Key Source Files
+    - crates/ah-rest-server/src/config.rs - =apply_llm_proxy_section=, =TomlLlmProxyConfig::from_ah_config=.
+    - crates/ah-cli/src/llm_proxy_client.rs - =server_llm_proxy_section= (the scope rule).
+    - crates/ah-cli/src/daemon/runtime.rs - The unified server applies the section.
+    - crates/ah-cli/src/server/mod.rs, crates/ah-cli/src/agent/access_point.rs - Handing the loaded configuration to the server.
+    - crates/ah-vault/src/device.rs, crates/ah-vault/src/vault.rs - =PendingDeviceEnrollment= and its storage.
+    - crates/ah-cli/src/credentials/device_enrollment.rs - Resumable =join_vault=.
+
+*** Outstanding Tasks
+    - None.
