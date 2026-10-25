@@ -51,6 +51,15 @@
      the elapsed hour and returns every unsent report. A lighter verdict
      (a =mode= field on the outbox route's answer, or a status route) would
      serve such clients better; the choice is the owner's.
+  7. (AL22 review, 2026-10-25.) The four =proxy_header= surfaces are the
+     registry's first, and they made
+     =crates/ah-breakage-report/tests/builder.rs=
+     (=test_bi1b_builder_output_always_validates=) fail on its first case:
+     its generator drew header names for single-name paths from a list
+     with camelCase members (=remainingFraction=), which the validator
+     correctly refuses on =proxy_header=. The account limits campaign
+     changed only that generator (lower-case names on =proxy_header=); the
+     owner may prefer a dedicated header-name list.
 
 * Expected
 

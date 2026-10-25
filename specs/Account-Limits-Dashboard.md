@@ -1834,7 +1834,7 @@ against (AL22). Reporting is configured only by that spec's
 `[breakage-reports]` keys; account limits adds no key. With reporting off,
 no event is built or submitted: the scheduler asks the gate before it builds
 one, and a capture wrapper is handed the outbox coordinates only while the
-gate is on and asks the daemon again every five minutes. This section names,
+gate is on and asks the daemon again before its first post and every five minutes. This section names,
 per collection path, what account limits reports and from where, including
 the two paths that postdate the handoff (the header parser and the agent
 screens).
@@ -1865,7 +1865,9 @@ What is reported:
   API collectors only: `http_404` and `http_410` at once; `http_401` (a
   401, `Invalid`) and `http_403` (a usage endpoint's 403, `NoUsageScope`)
   only while the credential has not expired and a `proxy_header` or
-  `proxy_body` observation of the account is less than an hour old;
+  `proxy_body` observation of the account is less than an hour old (in the
+  window history: a newer reading of the collector itself may hold the latest
+  row);
   `http_429` from the third consecutive throttle (the scheduler never calls
   before `Retry-After`, so each one outlasted it); `http_5xx` once the
   backoff reached its 6-hour cap. An unexpected status with no rule
