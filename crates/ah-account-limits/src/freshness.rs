@@ -297,10 +297,18 @@ pub fn is_credential_acceptance(window: &WindowValues) -> bool {
 /// at a known time: the last verification failed `invalid` or `expired`
 /// (`last_verified_at_ms`), or a refresh collector was refused
 /// (`collector_verdict_at_ms`, the latest attempt whose outcome was
-/// `invalid` or `signed_out`; milestone AL10). When any of `windows` was
-/// observed from an accepting response ([`is_credential_acceptance`])
-/// strictly after the latest verdict, the credential has served the
-/// provider since, and the state is `signed_in`.
+/// `invalid` or `signed_out`; milestone AL10). When any of `windows` of the
+/// same account and the same device was observed from an accepting
+/// response ([`is_credential_acceptance`]) strictly after the latest
+/// verdict, the credential has served the provider since, and the state is
+/// `signed_in`. Only the facts' own device counts: a verdict is about that
+/// device's stored copy, and another device's success says nothing about
+/// it (a rotated refresh token, say, works on one device only).
+///
+/// This is the served state only. Selection reads the registry's status
+/// (`AccountStatus::Active`), which only a successful `ah credentials
+/// verify` restores, so an account a verify left `error` stays out of
+/// selection whatever this says.
 ///
 /// Unchanged: any other state; a state with no verdict time (no stored
 /// credential, a lapsed expiry); and a credential whose stated refresh,
@@ -340,6 +348,7 @@ pub fn signed_in_given_evidence(
     }
     let accepted_since = windows.iter().any(|window| {
         window.account_id == facts.account_id
+            && window.device_id == facts.device_id
             && is_credential_acceptance(window)
             && window.observed_at_ms > verdict_at_ms
     });
@@ -911,6 +920,17 @@ mod tests {
         assert_eq!(
             signed_in_given_evidence(&facts, None, &other, NOW),
             SignedInState::Invalid
+        );
+        // Review: another device's success says nothing about this device's
+        // stored copy.
+        let mut elsewhere = one_turn_windows(NOW - 3 * MINUTE_MS);
+        for window in &mut elsewhere {
+            window.device_id = "dev-b".into();
+        }
+        assert_eq!(
+            signed_in_given_evidence(&facts, None, &elsewhere, NOW),
+            SignedInState::Invalid,
+            "a window from another device must not override this device's verdict"
         );
     }
 
