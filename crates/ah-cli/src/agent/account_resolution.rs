@@ -786,6 +786,15 @@ mod tests {
                 std::fs::OpenOptions::new().append(true).open(&log_path).unwrap(),
             ))
             .finish();
+        // `tracing` decides once, globally, whether a callsite is interesting,
+        // when the callsite is first hit. With a single live dispatcher it asks
+        // only the hitting thread's default (`tracing_core::callsite`'s
+        // `has_just_one` path), so under a plain `cargo test` another test's
+        // thread hitting the registry-fallback `warn!` first, with no
+        // subscriber, made it uninteresting for this test's scoped subscriber
+        // too, and the warning never reached the log. A second live dispatcher
+        // makes every first hit consult all of them, this one included.
+        let _companion = tracing::Dispatch::new(tracing_subscriber::registry());
         let dispatch = tracing::Dispatch::new(subscriber);
 
         let temp_dir = TempDir::new().unwrap();
