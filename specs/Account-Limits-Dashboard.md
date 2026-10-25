@@ -193,8 +193,10 @@ decides when a reset is spent, so it still requires counts.
 🚧 Proposed, not part of this initiative: a model-aware reserve planner would read per-model
 windows, plan tiers and usage bodies from this store
 ([Credentials-Management.md § Model Access and Reserve Planning](Credentials-Management.md#model-access-and-reserve-planning),
-`MAS-AREQ1`); its open questions for this campaign are listed there under "Data contract questions
-for account-limits".
+`MAS-AREQ1`..`MAS-AREQ5`); the 5-hour admission stage would read the account-wide `rolling_5h`
+window and its age, and the horizon terms the `weekly` window. Its open questions for this campaign
+(per-session burn labels, window-open semantics, denied attempts, announced resets, planned-work
+and backlog inputs) are listed there under "Data contract questions for account-limits".
 
 The operator added the next three goals on 2026-10-23, when the follow-ups
 of the Claude manual-refresh path were scheduled. None of them delays the

@@ -39,6 +39,15 @@ The `201` answer names the bound `account` (always set now) and its
 `selection_reason`: `named`, `session_affinity`, `associated_account`,
 `only_account`, `policy` or `load_fallback`. The body limit is 64 KiB.
 
+🚧 Proposed, with the reserve and admission stages of step 4 below: the request gains the optional
+`model` (a model id), `launch_class` (`interactive`, the default, or a scheduled or automated
+class), `deferral_age_ms` and `burn_hint` (`burn_p90`, `total_p90`, `model_version`), and the
+answer may add `selection_warning` and `selection_model`. The request type rejects unknown fields
+today, so a device sends them only to a proxy host that advertises them. A non-interactive
+opening that nothing admits is answered `409 remote_proxy_admission_deferred` with
+`retry_after_ms` and `cause`. The whole design is in
+[Credentials-Management.md § Placement](Credentials-Management.md#mas-placement).
+
 ## Which account a session gets
 
 Serves: RLP-AREQ1, RAR-AREQ4, RAR-AREQ6.
@@ -77,6 +86,18 @@ In order; the first that applies wins:
      [Credentials-Management.md § Model Access and Reserve Planning](Credentials-Management.md#model-access-and-reserve-planning)
      (`MAS-AREQ1`) here, through the same planner library; it changes new bindings only, and the
      opening request may carry a `model` hint for it. Step 5 ignores holds.
+   - 🚧 Proposed: before the score, a 5-hour admission stage keeps the candidates that fit their
+     account's remaining 5-hour capacity (`MAS-AREQ2`,
+     [Credentials-Management.md § Five-hour admission](Credentials-Management.md#mas-admission)).
+     The opening request may also carry `launch_class`, `deferral_age_ms` and `burn_hint`; an
+     interactive opening is never refused (an override carries a `selection_warning`), and an
+     opening of another class that nothing admits is answered `409 remote_proxy_admission_deferred`
+     with `retry_after_ms`. The request type rejects unknown fields today, so a device sends the
+     added fields (`model`, `launch_class`, `deferral_age_ms`, `burn_hint`) only to a proxy host
+     that advertises them, and only a device that sends a non-interactive `launch_class` can
+     receive the `409`; a repeated opening of one AH session id is answered by step 2 and adds no
+     load. Named, affinity and hint bindings (steps 1 to 3) skip admission but count as
+     load, and step 5 keeps its reason.
 5. **Load fallback.** When every permitted candidate is at the cap, backed
    off or limited, the least-loaded permitted active account is bound
    (ties: preference tier, then name), reason `load_fallback`. Load never
