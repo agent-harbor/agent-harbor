@@ -3845,7 +3845,7 @@ Spec amendments (section: what it now says; why):
 
 ** FSA7: Resume an archived session on any executor
 :PROPERTIES:
-:status: planned
+:status: in_progress
 :depends_on: FSA3 FSA4
 :complexity: large
 :END:
