@@ -1034,6 +1034,51 @@ security_critical_keys! {
         // scope named one; the device class's default then stands.
         AbsentFloor::LowerScopeStands,
         GrantFloor::LatticeOnly;
+    /// `[credentials.account-limits.probe] enabled`
+    /// (`specs/Account-Limits-Dashboard.md` § "Staleness-triggered refresh
+    /// and the setup-token probe"; milestone AL25): unattended setup-token
+    /// probes, which spend model quota. A repository may turn them off,
+    /// never on.
+    AccountLimitsProbeEnabled => "credentials.account-limits.probe.enabled",
+        Monotonicity::BoolSafe(false),
+        // absent floor: with no trusted value an untrusted `true` is clamped
+        // to the safe `false`; the resolver then applies the device class's
+        // default (`resolve_probe`), so the clamp never turns probes on.
+        AbsentFloor::SafeValueIsTheDefault,
+        // The operator's own limit collection; no grant is involved.
+        GrantFloor::LatticeOnly;
+    /// `[credentials.account-limits.probe] min-interval` (AL25): a shorter
+    /// interval spends more quota, and the macro has no duration order, so
+    /// an untrusted scope's value is ignored and reported.
+    AccountLimitsProbeMinInterval => "credentials.account-limits.probe.min-interval",
+        Monotonicity::TrustedScopesOnly,
+        // absent floor: the device class's default stands.
+        AbsentFloor::LowerScopeStands,
+        GrantFloor::LatticeOnly;
+    /// `[credentials.account-limits.probe] stale-after` (AL25): a lower
+    /// threshold probes sooner, so trusted scopes only.
+    AccountLimitsProbeStaleAfter => "credentials.account-limits.probe.stale-after",
+        Monotonicity::TrustedScopesOnly,
+        // absent floor: the device class's default stands.
+        AbsentFloor::LowerScopeStands,
+        GrantFloor::LatticeOnly;
+    /// `[credentials.account-limits.probe] max-per-day` (AL25): a higher
+    /// count probes more, so trusted scopes only (`AtMost` would let a
+    /// repository's value stand when no trusted scope named one).
+    AccountLimitsProbeMaxPerDay => "credentials.account-limits.probe.max-per-day",
+        Monotonicity::TrustedScopesOnly,
+        // absent floor: the device class's default stands.
+        AbsentFloor::LowerScopeStands,
+        GrantFloor::LatticeOnly;
+    /// `[credentials.account-limits.probe] exclude-accounts` (AL25): the
+    /// accounts never probed. Adding one tightens, so a repository may only
+    /// add entries.
+    AccountLimitsProbeExcludeAccounts => "credentials.account-limits.probe.exclude-accounts",
+        Monotonicity::GrowIsTightening,
+        // absent floor: the default is the empty list; a repository's
+        // additions stand.
+        AbsentFloor::LowerScopeStands,
+        GrantFloor::LatticeOnly;
 }
 
 /// The fields of a `[data-sources.<source>]` table that are security-critical
@@ -2390,13 +2435,15 @@ mod tests {
         // read-budget.rows-per-hour — SDS10), 2 step-up keys (methods,
         // lifetime — SDS6, registered by SDS7), 4 breakage-report keys
         // (enabled, dry-run, endpoint, subsystems — Breakage Ingestion API
-        // BI5) and 2 account-limits fallback exercise keys (device-class,
-        // ratio — Account Limits Dashboard AL23).
+        // BI5), 2 account-limits fallback exercise keys (device-class,
+        // ratio — Account Limits Dashboard AL23) and 5 setup-token probe keys
+        // (enabled, min-interval, stale-after, max-per-day, exclude-accounts —
+        // AL25).
         assert_eq!(
-            10 + 3 + 3 + 1 + 2 + 3 + 1 + 3 + 1 + 5 + 9 + 4 + 2 + 4 + 2,
-            53
+            10 + 3 + 3 + 1 + 2 + 3 + 1 + 3 + 1 + 5 + 9 + 4 + 2 + 4 + 2 + 5,
+            58
         );
-        assert_eq!(SecurityCriticalKey::ALL.len(), 53);
+        assert_eq!(SecurityCriticalKey::ALL.len(), 58);
 
         let mut seen: Vec<&str> = Vec::new();
         for key in SecurityCriticalKey::ALL {
@@ -2908,6 +2955,29 @@ mod tests {
                 K::AccountLimitsFallbackExerciseRatio,
                 AbsentFloor::LowerScopeStands,
             ),
+            // AL25: probes are off by default on a production device, the
+            // safe value; the other probe keys have no value to clamp to,
+            // and the exclusion list's default is the empty list.
+            (
+                K::AccountLimitsProbeEnabled,
+                AbsentFloor::SafeValueIsTheDefault,
+            ),
+            (
+                K::AccountLimitsProbeMinInterval,
+                AbsentFloor::LowerScopeStands,
+            ),
+            (
+                K::AccountLimitsProbeStaleAfter,
+                AbsentFloor::LowerScopeStands,
+            ),
+            (
+                K::AccountLimitsProbeMaxPerDay,
+                AbsentFloor::LowerScopeStands,
+            ),
+            (
+                K::AccountLimitsProbeExcludeAccounts,
+                AbsentFloor::LowerScopeStands,
+            ),
         ];
         assert_eq!(expected.len(), SecurityCriticalKey::ALL.len());
         for (key, want) in expected {
@@ -2952,6 +3022,7 @@ mod tests {
                 "data-sources.*.allowed-operations",
                 "breakage-reports.enabled",
                 "credentials.account-limits.fallback-exercise.device-class",
+                "credentials.account-limits.probe.enabled",
             ]
         );
         // And the split is observable, not decorative: each half behaves

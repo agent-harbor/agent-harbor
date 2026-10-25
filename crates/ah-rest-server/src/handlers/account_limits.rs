@@ -474,6 +474,24 @@ fn account_view(account_id: &str, rows: &AccountRows, now_ms: i64) -> AccountLim
         collectors: rows.collectors.iter().map(collector_view).collect(),
         no_limit_source: !limit_provider.has_limit_source(),
         credential_summary: Some(credential_summary(rows)),
+        // Filled from the scheduler by the routes (`mark_refreshing`).
+        refreshing: None,
+    }
+}
+
+/// Mark each listed account whose refresh is in flight (milestone AL25;
+/// spec § "In-flight refreshes"). Only the default organization's accounts:
+/// the scheduler refreshes the device's registry, which belongs to it.
+fn mark_refreshing(state: &AppState, org_id: &str, accounts: &mut [AccountLimits]) {
+    if org_id != ah_local_db::DEFAULT_TENANT_ID {
+        return;
+    }
+    let refreshing = state.config.account_limits_manual_refresh.refreshing();
+    if refreshing.is_empty() {
+        return;
+    }
+    for account in accounts {
+        account.refreshing = refreshing.get(&account.account_id).cloned();
     }
 }
 
@@ -604,8 +622,11 @@ pub async fn list_account_limits(
     State(state): State<AppState>,
     Query(query): Query<AccountLimitsQuery>,
 ) -> ServerResult<Json<AccountLimitsList>> {
-    let accounts = read_accounts(&state, tenant.org_id().as_str()).await?;
-    Ok(Json(list_view(&accounts, &query, now_ms())))
+    let org_id = tenant.org_id().as_str();
+    let accounts = read_accounts(&state, org_id).await?;
+    let mut list = list_view(&accounts, &query, now_ms());
+    mark_refreshing(&state, org_id, &mut list.accounts);
+    Ok(Json(list))
 }
 
 #[utoipa::path(
@@ -630,7 +651,10 @@ pub async fn get_account_limits(
     let rows = accounts
         .get(&account_id)
         .ok_or_else(|| ServerError::NotFound("no such account".to_string()))?;
-    Ok(Json(account_view(&account_id, rows, now_ms())))
+    let mut view = [account_view(&account_id, rows, now_ms())];
+    mark_refreshing(&state, tenant.org_id().as_str(), &mut view);
+    let [view] = view;
+    Ok(Json(view))
 }
 
 #[utoipa::path(
@@ -661,9 +685,11 @@ pub async fn account_limits_events(
         .flatten();
     let accounts = read_accounts(&state, &org_id).await?;
     let now = now_ms();
+    let mut list = list_view(&accounts, &query, now);
+    mark_refreshing(&state, &org_id, &mut list.accounts);
     let snapshot = Event::default()
         .event(ACCOUNT_LIMITS_SNAPSHOT_EVENT)
-        .json_data(list_view(&accounts, &query, now))
+        .json_data(list)
         .map_err(|error| ServerError::Internal(format!("encode the snapshot: {error}")))?;
     let feed = Feed {
         state,

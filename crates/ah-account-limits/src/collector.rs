@@ -67,6 +67,11 @@ pub enum CollectorRank {
     AgentScreen,
     /// Rank 4: a headless browser session on the account's profile.
     BrowserPage,
+    /// Rank 5: the setup-token probe (milestone AL25), one minimal inference
+    /// request whose limit headers are read. The only rank that spends model
+    /// quota: it is never in `collectors` and is scheduled only within the
+    /// bounds of `[credentials.account-limits.probe]`.
+    QuotaProbe,
 }
 
 impl CollectorRank {
@@ -78,7 +83,8 @@ impl CollectorRank {
             CollectorRank::ProviderApi => Some("provider_api"),
             CollectorRank::AgentScreen => Some("agent_screen"),
             CollectorRank::BrowserPage => Some("browser_page"),
-            CollectorRank::Passive | CollectorRank::AgentOutput => None,
+            // The probe has its own table (`[credentials.account-limits.probe]`).
+            CollectorRank::Passive | CollectorRank::AgentOutput | CollectorRank::QuotaProbe => None,
         }
     }
 
@@ -89,6 +95,7 @@ impl CollectorRank {
             CollectorRank::ProviderApi => 2,
             CollectorRank::AgentOutput | CollectorRank::AgentScreen => 3,
             CollectorRank::BrowserPage => 4,
+            CollectorRank::QuotaProbe => 5,
         }
     }
 
@@ -99,6 +106,9 @@ impl CollectorRank {
             CollectorRank::ProviderApi => LimitSource::ProviderApi,
             CollectorRank::AgentOutput | CollectorRank::AgentScreen => LimitSource::AgentOutput,
             CollectorRank::BrowserPage => LimitSource::BrowserPage,
+            // The probe's windows are read from response headers through the
+            // proxy capture's own parser.
+            CollectorRank::QuotaProbe => LimitSource::ProxyHeader,
         }
     }
 }

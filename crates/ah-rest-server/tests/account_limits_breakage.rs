@@ -387,6 +387,7 @@ fn account() -> ScheduledAccount {
         },
         credential_generation: 1,
         credential_changed_at_ms: None,
+        credential_unusable: None,
     }
 }
 

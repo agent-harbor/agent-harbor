@@ -44,7 +44,9 @@
 //! * [`breakage`]: the drift detail a parser builds where it fails, the
 //!   reportable occurrences and the breakage events made of them (AL22);
 //! * [`exercise`]: the fallback exercise's comparison of a fallback's
-//!   reading with the primary's (AL23).
+//!   reading with the primary's (AL23);
+//! * [`probe`]: the setup-token probe, the one collector that spends model
+//!   quota, bounded by the scheduler (AL25).
 //!
 //! The storage is `ah_local_db::AccountLimitStore`, which depends on this
 //! crate. This crate depends on neither `ah-local-db` nor `ah-credentials`:
@@ -63,6 +65,7 @@ pub mod freshness;
 pub mod headers;
 pub mod merge;
 pub mod model;
+pub mod probe;
 pub mod schedule;
 pub mod screens;
 pub mod variants;
@@ -78,6 +81,7 @@ pub use collector::{
     AccountHeaders, AccountLimitCollector, AccountRef, CollectContext, CollectError,
     CollectedLimits, CollectorId, CollectorRank, HttpStatusClass, RefusedRequest,
 };
+pub use probe::{ANTHROPIC_UNIFIED_PROBE, AnthropicUnifiedProbeCollector};
 pub use schedule::{
     IntervalBounds, IntervalReason, NextCollection, exponential_backoff_ms, next_collection,
     parse_retry_after,

@@ -683,6 +683,7 @@ export type {
   AccountLimitRefusedRequest,
   AccountLimits,
   AccountCredentialSummary,
+  AccountRefreshing,
   AccountLimitsList,
   AccountLimitWindowUpdated,
   AccountCredentialsUpdated,

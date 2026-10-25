@@ -262,6 +262,7 @@ fn fixed_account(name: &str) -> ScheduledAccount {
         },
         credential_generation: 7,
         credential_changed_at_ms: None,
+        credential_unusable: None,
     }
 }
 
@@ -556,6 +557,15 @@ async fn test_scheduler_picks_up_refresh_enabled_without_restart() {
         .expect("write the user configuration");
     };
     write("false");
+    // The staleness trigger (AL25) would refresh the never-read account
+    // whatever `refresh-enabled` says; this test is about the adaptive
+    // schedule's switch, so the trigger is off.
+    config_core::writer::write_config_key(
+        &config_path,
+        "credentials.account-limits.auto-refresh",
+        toml::Value::String("false".to_string()),
+    )
+    .expect("write the user configuration");
     let collector = Arc::new(FixtureCollector::new(
         "fixture.api",
         CollectorRank::ProviderApi,
@@ -1156,7 +1166,14 @@ async fn test_manual_refresh_respects_backoff_and_reports_why() {
             Answer::Window(10.0),
         ],
     );
-    let disabled: Arc<dyn SettingsSource> = Arc::new(|| Ok(AccountLimitsSettings::default()));
+    // Unattended refresh off, the staleness trigger (AL25) included: only
+    // the manual refreshes call.
+    let disabled: Arc<dyn SettingsSource> = Arc::new(|| {
+        Ok(AccountLimitsSettings {
+            auto_refresh: false,
+            ..AccountLimitsSettings::default()
+        })
+    });
     let mut accounts = vec![fixed_account("manual")];
     accounts.extend((0..6).map(|index| fixed_account(&format!("other-{index}"))));
     let scheduler = harness.scheduler(

@@ -1,0 +1,307 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! The setup-token probe, `anthropic.unified_probe`
+//! (`specs/Account-Limits-Dashboard.md` § "Staleness-triggered refresh and
+//! the setup-token probe"; milestone AL25 of
+//! `milestones/2026-10-21-Account-Limits-Dashboard.milestones.org`).
+//!
+//! A Claude account that holds only a `claude setup-token` credential
+//! (`user:inference` scope) has no quota-free usage source: Claude Code
+//! never calls `/api/oauth/usage` with one (module docs of
+//! [`crate::api_collectors`]). What every Messages API answer carries is the
+//! `anthropic-ratelimit-unified-*` header family, which the proxy already
+//! records for the account's own traffic. So the probe sends **one minimal
+//! inference request** and reads those headers through the proxy capture's
+//! own path, [`crate::headers::read_limit_headers`] and
+//! [`crate::headers::HeaderWindow::into_observation`]: its windows are
+//! `proxy_header` observations of the `anthropic-ratelimit-unified` family,
+//! exactly what the proxy would have recorded.
+//!
+//! It is the one collector that spends model quota (the spec's single,
+//! bounded exception to AL-AREQ11), so:
+//!
+//! * it supports only a setup-token account (limit provider `anthropic`,
+//!   kind `long-lived-issued-token`, with an `authorization` header), never a
+//!   Claude OAuth login (whose usage API is free) or an API key;
+//! * the request is the smallest there is, and fixed
+//!   ([`PROBE_REQUEST_BODY`]): `max_tokens` 1, one message with a fixed
+//!   trivial prompt. It is the request
+//!   `ah_credentials::cdp_mint::probe_organization` sends to check a freshly
+//!   minted setup token;
+//! * its rank is [`CollectorRank::QuotaProbe`], which no
+//!   `credentials.account-limits.collectors` entry names: the scheduler runs
+//!   it only within the bounds of `[credentials.account-limits.probe]`;
+//! * the response body is drained up to [`MAX_PROBE_BODY_BYTES`] and
+//!   discarded unread, and no error carries a header value, a body or the
+//!   token ([`CollectError`] holds typed values only).
+//!
+//! Whether the Messages API also asks a setup token for Claude Code's own
+//! client headers is unconfirmed (the minting probe sends none); the
+//! milestone's live step settles it, and a refusal shows as a transport
+//! error with its status class, never as an invalid credential.
+
+use std::time::Duration;
+
+use async_trait::async_trait;
+
+use crate::api_collectors::{
+    ANTHROPIC_API_BASE_URL, ANTHROPIC_BASE_URL_OVERRIDE_ENV, ANTHROPIC_OAUTH_BETA, daemon_base_url,
+};
+use crate::collector::{
+    AccountLimitCollector, AccountRef, CollectContext, CollectError, CollectedLimits, CollectorId,
+    CollectorRank, HttpStatusClass,
+};
+use crate::headers::{HeaderFamily, read_limit_headers};
+use crate::model::{CredentialKindFact, LimitProvider, WindowKind};
+use crate::schedule::parse_retry_after;
+
+/// The `anthropic.unified_probe` collector id.
+pub const ANTHROPIC_UNIFIED_PROBE: CollectorId = CollectorId("anthropic.unified_probe");
+
+/// The Messages API path the probe posts to.
+pub const PROBE_PATH: &str = "/v1/messages";
+
+/// The model the probe asks for: the smallest current Claude model, the one
+/// `ah_credentials::cdp_mint::probe_organization` uses.
+pub const PROBE_MODEL: &str = "claude-haiku-4-5";
+
+/// The probe's fixed, trivial prompt.
+pub const PROBE_PROMPT: &str = "ping";
+
+/// The most output the probe may cause: one token.
+pub const PROBE_MAX_TOKENS: u32 = 1;
+
+/// The fixed request body: the smallest Messages API request
+/// (<https://docs.anthropic.com/en/api/messages>), with [`PROBE_MODEL`],
+/// [`PROBE_MAX_TOKENS`] and [`PROBE_PROMPT`].
+pub const PROBE_REQUEST_BODY: &str =
+    r#"{"model":"claude-haiku-4-5","max_tokens":1,"messages":[{"role":"user","content":"ping"}]}"#;
+
+/// The Anthropic API version every Messages request names
+/// (<https://docs.anthropic.com/en/api/versioning>).
+pub const ANTHROPIC_VERSION: &str = "2023-06-01";
+
+/// The fixed, non-secret headers of the probe: the API version, the OAuth
+/// beta that admits a subscription bearer on the Messages API (Claude Code's
+/// `oauth-2025-04-20`, [`ANTHROPIC_OAUTH_BETA`]) and the body's type. The
+/// bearer is the [`AccountRef`]'s.
+pub const PROBE_CLIENT_HEADERS: &[(&str, &str)] = &[
+    ("anthropic-version", ANTHROPIC_VERSION),
+    ("anthropic-beta", ANTHROPIC_OAUTH_BETA),
+    ("content-type", "application/json"),
+    ("accept", "application/json"),
+];
+
+/// The most of the response body read before it is discarded (a minimal
+/// answer is a few hundred bytes).
+pub const MAX_PROBE_BODY_BYTES: usize = 64 * 1024;
+
+/// How long one probe may take.
+pub const PROBE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// The [`CollectError::Transport`] code of an answer that carried no
+/// `anthropic-ratelimit-unified-*` header.
+pub const NO_LIMIT_HEADERS: &str = "no_limit_headers";
+
+/// The setup-token probe (module docs).
+#[derive(Debug, Clone)]
+pub struct AnthropicUnifiedProbeCollector {
+    client: reqwest::Client,
+    base_url: String,
+}
+
+impl AnthropicUnifiedProbeCollector {
+    /// The probe against `api.anthropic.com`.
+    pub fn new() -> Self {
+        Self::with_base_url(ANTHROPIC_API_BASE_URL)
+    }
+
+    /// The probe against `base_url` (a test fixture).
+    pub fn with_base_url(base_url: &str) -> Self {
+        let client = reqwest::Client::builder()
+            // A redirect could carry the bearer to another origin.
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(PROBE_TIMEOUT)
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
+        Self {
+            client,
+            base_url: base_url.trim_end_matches('/').to_string(),
+        }
+    }
+
+    /// The probe the daemon runs: against `api.anthropic.com`; only a build
+    /// with the `test-support` feature honours the Anthropic loopback
+    /// override ([`ANTHROPIC_BASE_URL_OVERRIDE_ENV`]), as the usage collector
+    /// does.
+    pub fn for_daemon() -> Self {
+        Self::with_base_url(&daemon_base_url(
+            ANTHROPIC_BASE_URL_OVERRIDE_ENV,
+            ANTHROPIC_API_BASE_URL,
+        ))
+    }
+
+    /// Whether `account` is a setup-token Claude account the probe serves.
+    pub fn serves(account: &AccountRef) -> bool {
+        account.limit_provider == LimitProvider::Anthropic
+            && account.credential_kind == Some(CredentialKindFact::LongLivedIssuedToken)
+            && account.headers.get("authorization").is_some()
+    }
+}
+
+impl Default for AnthropicUnifiedProbeCollector {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[async_trait]
+impl AccountLimitCollector for AnthropicUnifiedProbeCollector {
+    fn id(&self) -> CollectorId {
+        ANTHROPIC_UNIFIED_PROBE
+    }
+
+    fn rank(&self) -> CollectorRank {
+        CollectorRank::QuotaProbe
+    }
+
+    fn supports(&self, account: &AccountRef) -> bool {
+        Self::serves(account)
+    }
+
+    fn host(&self, _account: &AccountRef) -> String {
+        reqwest::Url::parse(&self.base_url)
+            .ok()
+            .and_then(|url| url.host_str().map(str::to_string))
+            .unwrap_or_else(|| self.base_url.clone())
+    }
+
+    fn expected_windows(&self, _account: &AccountRef) -> Vec<(WindowKind, String)> {
+        vec![
+            (WindowKind::Rolling5h, String::new()),
+            (WindowKind::Weekly, String::new()),
+        ]
+    }
+
+    async fn collect(
+        &self,
+        account: &AccountRef,
+        ctx: &CollectContext,
+    ) -> Result<CollectedLimits, CollectError> {
+        if !self.supports(account) {
+            return Err(CollectError::Unsupported);
+        }
+        let mut request = self
+            .client
+            .post(format!("{}{PROBE_PATH}", self.base_url))
+            .body(PROBE_REQUEST_BODY);
+        for (name, value) in PROBE_CLIENT_HEADERS {
+            request = request.header(*name, *value);
+        }
+        // The account-bound headers (the bearer); one that names a fixed
+        // header too (an `anthropic-beta` of its own) replaces it.
+        for (name, value) in account.headers.iter() {
+            if PROBE_CLIENT_HEADERS.iter().any(|(fixed, _)| fixed.eq_ignore_ascii_case(name)) {
+                continue;
+            }
+            request = request.header(name, value);
+        }
+        let response = request.send().await.map_err(|error| {
+            CollectError::transport(if error.is_timeout() {
+                "timeout"
+            } else {
+                "connect"
+            })
+        })?;
+        let status = response.status().as_u16();
+        let retry_after = response
+            .headers()
+            .get(reqwest::header::RETRY_AFTER)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| parse_retry_after(value, ctx.now_ms));
+        // The headers, read before the body is drained.
+        let headers: Vec<(String, String)> = response
+            .headers()
+            .iter()
+            .filter_map(|(name, value)| {
+                Some((name.as_str().to_string(), value.to_str().ok()?.to_string()))
+            })
+            .collect();
+        drain_body(response).await;
+        match status {
+            // A limited account's 429 carries the `rejected` status and the
+            // reset: both are readings.
+            200..=299 | 429 => {}
+            401 => {
+                return Err(CollectError::Invalid {
+                    status: Some(HttpStatusClass::Unauthorized),
+                });
+            }
+            // The credential may not use this model or endpoint; it may
+            // still serve the agent. Never a verdict on the credential.
+            403 => return Err(CollectError::NoUsageScope),
+            500..=599 => {
+                return Err(CollectError::Transport {
+                    code: "status_5xx",
+                    status: Some(HttpStatusClass::ServerError),
+                });
+            }
+            other => {
+                return Err(CollectError::Transport {
+                    code: "status_other",
+                    status: Some(HttpStatusClass::of(other)),
+                });
+            }
+        }
+        let observed = account.observed_account();
+        let reading = read_limit_headers(LimitProvider::Anthropic, headers, ctx.now_ms);
+        if !reading
+            .windows
+            .iter()
+            .any(|window| window.family == HeaderFamily::AnthropicUnified)
+        {
+            return Err(CollectError::transport(NO_LIMIT_HEADERS));
+        }
+        let windows = reading
+            .windows
+            .into_iter()
+            .map(|window| window.into_observation(&observed, &ctx.device_id, ctx.now_ms))
+            .collect();
+        Ok(CollectedLimits {
+            windows,
+            facts: None,
+            retry_after,
+            variant: None,
+        })
+    }
+}
+
+/// Read and discard at most [`MAX_PROBE_BODY_BYTES`] of `response`'s body,
+/// so the connection can be reused; nothing of it is kept or logged.
+async fn drain_body(mut response: reqwest::Response) {
+    let mut read = 0usize;
+    while read < MAX_PROBE_BODY_BYTES {
+        match response.chunk().await {
+            Ok(Some(chunk)) => read = read.saturating_add(chunk.len()),
+            Ok(None) | Err(_) => break,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The fixed body is the smallest request: one output token, one fixed
+    /// message, the smallest model.
+    #[test]
+    fn the_probe_body_is_minimal() {
+        let body: serde_json::Value = serde_json::from_str(PROBE_REQUEST_BODY).expect("json");
+        assert_eq!(body["max_tokens"], PROBE_MAX_TOKENS);
+        assert_eq!(body["model"], PROBE_MODEL);
+        assert_eq!(body["messages"].as_array().map(Vec::len), Some(1));
+        assert_eq!(body["messages"][0]["content"], PROBE_PROMPT);
+        assert_eq!(body.as_object().map(|object| object.len()), Some(3));
+    }
+}

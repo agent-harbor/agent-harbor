@@ -1070,10 +1070,12 @@ fn is_setup_token(account: Option<&AccountLimits>) -> bool {
 /// collectors' conditions are in `ah_account_limits::api_collectors`).
 fn no_refresh_source(account: Option<&AccountLimits>) -> &'static str {
     if is_setup_token(account) {
-        return "no refresh source: a Claude setup token cannot read the usage API (Claude Code \
-                itself never calls it with one), and Claude Code's own /usage reads through the \
-                same scope, so the agent-screen collector does not start it either; its limits \
-                appear when the proxy carries the account's traffic";
+        // Milestone AL25: a setup-token account is refreshed by the bounded
+        // probe, so a daemon that answers `no_collector` for one has none.
+        return "no refresh source: a Claude setup token has no usage API (Claude Code itself \
+                never calls it with one) and this daemon runs no setup-token probe (update Agent \
+                Harbor); its limits appear when the proxy carries the account's traffic, and a \
+                Claude Code /login (OAuth) credential is refreshed for free";
     }
     let Some(account) = account else {
         return "no refresh source yet for this account";
@@ -1158,7 +1160,19 @@ fn refresh_phrase(account: Option<&AccountLimits>, result: &RefreshResult, now_m
                 "refreshed from the provider's usage page in the account's browser profile ({windows} windows)"
             )
         }
+        // Milestone AL25: the setup-token probe, one minimal inference
+        // request whose limit headers were recorded.
+        reason::OK if collector == Some("anthropic.unified_probe") => {
+            format!("refreshed by a one-token probe of the Messages API ({windows} windows)")
+        }
         reason::OK => format!("refreshed from the provider API ({windows} windows)"),
+        reason::NO_COLLECTOR if detail == Some("probe_excluded") => "not refreshed: probes are \
+             turned off for this account (credentials.account-limits.probe.exclude-accounts)"
+            .to_string(),
+        reason::BACKOFF if detail == Some("probe_min_interval") => format!(
+            "not refreshed: probed recently; next probe allowed{}",
+            until_ms.map_or_else(String::new, |at| format!(" at {}", local_clock(at, now_ms)))
+        ),
         // A collector would serve the account, but this device's
         // configuration leaves its class out: the credential is not why.
         reason::NO_COLLECTOR if detail == Some("collectors_disabled") => "not refreshed: this \
@@ -1174,6 +1188,12 @@ fn refresh_phrase(account: Option<&AccountLimits>, result: &RefreshResult, now_m
                  cannot open it"
                 .to_string(),
             Some("credential_missing") => "no credential is stored for this account".to_string(),
+            // Milestone AL25: a probe is never sent for a credential the
+            // registry reports in trouble.
+            Some("credential_unhealthy") => "not probed: the registry reports this account's \
+                 credential unhealthy (its status is not active, or verification is backing off); \
+                 run `ah credentials verify`"
+                .to_string(),
             _ => "the stored credential cannot be used for a refresh".to_string(),
         },
         reason::BACKOFF => format!("not refreshed: backing off{}", until()),
@@ -1853,8 +1873,38 @@ fn factor_kind_name(kind: &str) -> &str {
 }
 
 /// The age and source of the newest observation, `3m proxy`, with `(stale)`
-/// when it is older than its freshness budget.
+/// when it is older than its freshness budget, and ` · refreshing…` while a
+/// refresh of the account is in flight (milestone AL25): the table never
+/// waits for it.
 fn age_cell(account: &AccountLimits, now_ms: i64) -> String {
+    let stored = stored_age_cell(account, now_ms);
+    match &account.refreshing {
+        Some(_) => format!("{stored} · {REFRESHING}"),
+        None => stored,
+    }
+}
+
+/// The mark of an account whose refresh is in flight.
+const REFRESHING: &str = "refreshing…";
+
+/// The single-account view's `Refreshing` line (milestone AL25): how long
+/// the refresh has run, its trigger and its collector.
+fn refreshing_line(refreshing: &ah_rest_api_contract::AccountRefreshing, now_ms: i64) -> String {
+    // A refresh lasts seconds, so seconds are shown under a minute.
+    let elapsed_ms = now_ms.saturating_sub(refreshing.started_at_ms).max(0);
+    let since = if elapsed_ms < 60_000 {
+        format!("{}s", elapsed_ms / 1000)
+    } else {
+        short_duration(elapsed_ms)
+    };
+    match refreshing.collector.as_deref() {
+        Some(collector) => format!("since {since} ({}, {collector})", refreshing.trigger),
+        None => format!("since {since} ({})", refreshing.trigger),
+    }
+}
+
+/// [`age_cell`] without the in-flight mark.
+fn stored_age_cell(account: &AccountLimits, now_ms: i64) -> String {
     let Some(newest) = account.windows.iter().max_by_key(|window| window.observed_at_ms) else {
         return if awaits_first_observation(account) {
             NO_DATA_CELL.to_string()
@@ -1981,6 +2031,9 @@ fn render_account_details(
     detail_line(text, 2, "Plan", &plan);
     detail_line(text, 2, "Signed in", signed_in_name(&account.signed_in));
     detail_line(text, 2, "Available", &availability_cell(account, now_ms));
+    if let Some(refreshing) = &account.refreshing {
+        detail_line(text, 2, "Refreshing", &refreshing_line(refreshing, now_ms));
+    }
 
     // The coding agent's credential.
     let badge = held
@@ -2309,6 +2362,7 @@ mod tests {
             collectors: Vec::new(),
             no_limit_source: false,
             credential_summary: None,
+            refreshing: None,
         }
     }
 
@@ -2413,6 +2467,102 @@ mod tests {
         assert_eq!(
             phrase,
             "refreshed from the provider's usage page in the account's browser profile (3 windows)"
+        );
+    }
+
+    /// Milestone AL25: a probe's refresh, and each of its refusals, in plain
+    /// words; a setup token answered `no_collector` names the missing probe
+    /// and the OAuth alternative.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn test_a_probe_refresh_and_its_refusals_are_named() {
+        let account = bare("claude", "setup-a", "anthropic");
+        let ended = |outcome: &str, detail: Option<&str>, until_ms, collector: Option<&str>| {
+            RefreshResult::Ended {
+                outcome: outcome.into(),
+                until_ms,
+                detail: detail.map(str::to_string),
+                windows: 2,
+                collector: collector.map(str::to_string),
+            }
+        };
+        assert_eq!(
+            refresh_phrase(
+                Some(&account),
+                &ended("ok", None, None, Some("anthropic.unified_probe")),
+                0
+            ),
+            "refreshed by a one-token probe of the Messages API (2 windows)"
+        );
+        let excluded = refresh_phrase(
+            Some(&account),
+            &ended("no_collector", Some("probe_excluded"), None, None),
+            0,
+        );
+        assert!(
+            excluded.contains("probes are turned off for this account")
+                && excluded.contains("probe.exclude-accounts"),
+            "{excluded}"
+        );
+        let throttled = refresh_phrase(
+            Some(&account),
+            &ended(
+                "backoff",
+                Some("probe_min_interval"),
+                Some(NOW + 60_000),
+                None,
+            ),
+            NOW,
+        );
+        assert!(
+            throttled.starts_with("not refreshed: probed recently; next probe allowed at "),
+            "{throttled}"
+        );
+        let unhealthy = refresh_phrase(
+            Some(&account),
+            &ended(
+                "credential_unavailable",
+                Some("credential_unhealthy"),
+                None,
+                None,
+            ),
+            0,
+        );
+        assert!(unhealthy.contains("ah credentials verify"), "{unhealthy}");
+    }
+
+    /// Milestone AL25: an account whose refresh is in flight shows its stored
+    /// age and `· refreshing…` (also before its first reading), and the
+    /// single-account view a `Refreshing` line with the start, the trigger
+    /// and the collector; without a refresh nothing is added.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn test_a_refresh_in_flight_is_marked_after_the_age() {
+        let refreshing = ah_rest_api_contract::AccountRefreshing {
+            started_at_ms: NOW - 12_000,
+            collector: Some("anthropic.oauth_usage".into()),
+            trigger: "stale".into(),
+        };
+        let mut stale = account(vec![window("rolling_5h", "", "stale")]);
+        let plain = age_cell(&stale, NOW);
+        assert!(!plain.contains("refreshing"), "{plain}");
+        stale.refreshing = Some(refreshing.clone());
+        let marked = age_cell(&stale, NOW);
+        assert_eq!(marked, format!("{plain} · refreshing…"));
+        assert!(marked.contains("(stale)"), "{marked}");
+        let mut empty = bare("claude", "fresh-b", "anthropic");
+        empty.no_limit_source = false;
+        empty.refreshing = Some(refreshing.clone());
+        assert!(age_cell(&empty, NOW).ends_with(" · refreshing…"));
+        let list = AccountLimitsList {
+            now_ms: NOW,
+            accounts: vec![stale],
+        };
+        let view = render_details(&list, &HeldCells::default());
+        assert!(
+            view.contains("Refreshing")
+                && view.contains("since 12s (stale, anthropic.oauth_usage)"),
+            "{view}"
         );
     }
 

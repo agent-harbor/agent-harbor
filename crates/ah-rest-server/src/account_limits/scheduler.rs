@@ -255,6 +255,40 @@ pub struct ScheduledAccount {
     pub credential_generation: u64,
     /// The newest modification time among those files, Unix milliseconds.
     pub credential_changed_at_ms: Option<i64>,
+    /// Why the account's credential must not be probed now
+    /// ([`CREDENTIAL_UNHEALTHY`]: its registry status is not `active`, or
+    /// `ah credentials verify` is backing off after failures), or `None`.
+    /// Only the setup-token probe (milestone AL25) reads it: the quota-free
+    /// collectors learn a credential's state from the provider, which costs
+    /// nothing, but a probe would spend quota on a credential already known
+    /// to be in trouble.
+    pub credential_unusable: Option<&'static str>,
+}
+
+/// [`ScheduledAccount::credential_unusable`] and the `detail` of a
+/// `credential_unavailable` refusal of a probe: the registry says the
+/// credential is not in a usable state (milestone AL25).
+pub const CREDENTIAL_UNHEALTHY: &str = "credential_unhealthy";
+
+/// The `detail` of a `no_collector` refusal of a probe for an account in
+/// `credentials.account-limits.probe.exclude-accounts` (milestone AL25).
+pub const PROBE_EXCLUDED: &str = "probe_excluded";
+
+/// The `detail` of a `backoff` refusal of a probe within the account's
+/// `probe.min-interval` (milestone AL25).
+pub const PROBE_MIN_INTERVAL: &str = "probe_min_interval";
+
+/// Why `account`'s credential must not be probed at `now`
+/// ([`ScheduledAccount::credential_unusable`]): a registry status other
+/// than `active`, or a verification backing off after failures.
+pub fn credential_unusable_reason(
+    account: &ah_credentials::Account,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Option<&'static str> {
+    let verify_backing_off = account.telemetry.consecutive_failures > 0
+        && account.telemetry.next_verify_after.is_some_and(|after| after > now);
+    (account.status != ah_credentials::AccountStatus::Active || verify_backing_off)
+        .then_some(CREDENTIAL_UNHEALTHY)
 }
 
 /// The accounts to collect.
@@ -364,6 +398,10 @@ impl AccountSource for RegistryAccountSource {
                         account: reference,
                         credential_generation: generation,
                         credential_changed_at_ms: changed_at_ms,
+                        credential_unusable: credential_unusable_reason(
+                            account,
+                            chrono::Utc::now(),
+                        ),
                     });
                 }
                 Err(reason) => debug!(
@@ -593,6 +631,78 @@ pub struct TickReport {
     pub spaced: usize,
     /// Fallback exercise runs (milestone AL23), not counted in `calls`.
     pub exercises: usize,
+    /// Calls the staleness trigger made (milestone AL25), probes included;
+    /// not counted in `calls`.
+    pub stale_calls: usize,
+    /// Of those, setup-token probes.
+    pub probes: usize,
+}
+
+/// What started a refresh (milestone AL25; spec § "Staleness-triggered
+/// refresh and the setup-token probe", "In-flight refreshes").
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RefreshTrigger {
+    /// A due collection of the adaptive schedule (`refresh-enabled`).
+    Scheduled,
+    /// A stale reading (`auto-refresh`).
+    Stale,
+    /// An operator's refresh (REST, the CLI, the WebUI button).
+    Manual,
+}
+
+impl RefreshTrigger {
+    /// The wire spelling (`scheduled`, `stale`, `manual`).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            RefreshTrigger::Scheduled => "scheduled",
+            RefreshTrigger::Stale => "stale",
+            RefreshTrigger::Manual => "manual",
+        }
+    }
+}
+
+/// A refresh this scheduler is running for an account now.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InFlightRefresh {
+    /// The account.
+    pub account_id: String,
+    /// When the run began (it may still wait for the host), Unix ms.
+    pub started_at_ms: i64,
+    /// The collector it runs.
+    pub collector: &'static str,
+    /// What started it.
+    pub trigger: RefreshTrigger,
+}
+
+/// One event of the scheduler's refresh activity stream
+/// ([`AccountLimitsScheduler::subscribe_activity`]). The hook a later
+/// milestone (AL-FALLBACK-TELEMETRY: live refresh in the WebUI, the
+/// fallback chain, a breakage report per fallback taken) extends.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RefreshActivity {
+    /// A run began.
+    Started {
+        /// This run's id, unique in the process.
+        activity_id: u64,
+        /// The run.
+        refresh: InFlightRefresh,
+    },
+    /// A run ended.
+    Finished {
+        /// The id its `Started` carried.
+        activity_id: u64,
+        /// The run.
+        refresh: InFlightRefresh,
+        /// How it went: a [`CollectorOutcome`] spelling, or why nothing was
+        /// called (`host_cap`, `backoff`, `skipped_fresh`).
+        outcome: &'static str,
+        /// Windows recorded.
+        windows: usize,
+        /// Whether the turn may pass to a costlier path.
+        fell_back: bool,
+        /// When it ended, Unix ms.
+        now_ms: i64,
+    },
 }
 
 /// Why a manual refresh made no call.
@@ -639,6 +749,17 @@ pub enum RefreshRefusal {
         /// `signed_out` or `invalid`.
         outcome: CollectorOutcome,
     },
+    /// Only the setup-token probe could serve the account, and the operator
+    /// excluded it from probes (`probe.exclude-accounts`; milestone AL25):
+    /// `no_collector` with the detail [`PROBE_EXCLUDED`].
+    ProbeExcluded,
+    /// The account was probed within its `probe.min-interval`; the next
+    /// probe is allowed at `until_ms` (`backoff` with the detail
+    /// [`PROBE_MIN_INTERVAL`]).
+    ProbeThrottled {
+        /// When a probe is allowed again, Unix milliseconds.
+        until_ms: i64,
+    },
 }
 
 /// The result of one manual refresh.
@@ -671,6 +792,8 @@ impl RefreshRefusal {
             RefreshRefusal::Backoff { .. } => "backoff",
             RefreshRefusal::HostCap { .. } => "host_cap",
             RefreshRefusal::Stopped { outcome } => outcome.as_str(),
+            RefreshRefusal::ProbeExcluded => "no_collector",
+            RefreshRefusal::ProbeThrottled { .. } => "backoff",
         }
     }
 
@@ -679,6 +802,7 @@ impl RefreshRefusal {
         match self {
             RefreshRefusal::Backoff { until_ms } => Some(*until_ms),
             RefreshRefusal::HostCap { retry_at_ms } => Some(*retry_at_ms),
+            RefreshRefusal::ProbeThrottled { until_ms } => Some(*until_ms),
             _ => None,
         }
     }
@@ -688,6 +812,8 @@ impl RefreshRefusal {
         match self {
             RefreshRefusal::CredentialUnavailable { reason } => Some(reason),
             RefreshRefusal::CollectorsDisabled => Some(COLLECTORS_DISABLED),
+            RefreshRefusal::ProbeExcluded => Some(PROBE_EXCLUDED),
+            RefreshRefusal::ProbeThrottled { .. } => Some(PROBE_MIN_INTERVAL),
             _ => None,
         }
     }
@@ -759,6 +885,16 @@ struct Memory {
     /// The fallback exercise settings' problems last logged, so that each is
     /// logged when it appears rather than on every tick.
     exercise_problems: Vec<String>,
+    /// The probe settings' problems last logged (milestone AL25).
+    probe_problems: Vec<String>,
+    /// The start times of this device's probes of the last day, oldest
+    /// first (`probe.max-per-day`, milestone AL25): unattended ones are
+    /// reserved before they run, manual ones counted once they ran. A
+    /// restart starts the count over; `probe.min-interval` per account is
+    /// kept in the store and survives it.
+    probe_runs: VecDeque<i64>,
+    /// The refreshes running now, by run id (milestone AL25).
+    in_flight: HashMap<u64, InFlightRefresh>,
 }
 
 /// The primary collector's successful reading a fallback exercise compares
@@ -790,9 +926,34 @@ enum RunMode<'a> {
     /// An operator's refresh: rule 5 is skipped (the operator asked for the
     /// provider's own reading).
     Manual,
+    /// A stale reading's refresh (milestone AL25): rule 5 is skipped (a
+    /// stale account has no fresh passive reading to skip on).
+    Stale,
     /// A fallback exercise: the reading is compared with the primary's and
     /// discarded, never recorded.
     Exercise(&'a PrimaryReading),
+}
+
+impl RunMode<'_> {
+    /// What started the run, for the in-flight list; `None` for an exercise,
+    /// which records nothing and is not shown as a refresh.
+    fn trigger(self) -> Option<RefreshTrigger> {
+        match self {
+            RunMode::Scheduled => Some(RefreshTrigger::Scheduled),
+            RunMode::Manual => Some(RefreshTrigger::Manual),
+            RunMode::Stale => Some(RefreshTrigger::Stale),
+            RunMode::Exercise(_) => None,
+        }
+    }
+}
+
+/// What an account's stale turn did (milestone AL25).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct StaleTurn {
+    /// Collector calls made.
+    calls: usize,
+    /// Of those, setup-token probes.
+    probes: usize,
 }
 
 /// What [`AccountLimitsScheduler::run_collector`] decided.
@@ -822,6 +983,50 @@ pub struct AccountLimitsScheduler {
     completed_ticks: AtomicU64,
     /// The fallback exercise's draws (milestone AL23).
     exercise_draw: Arc<dyn ExerciseDraw>,
+    /// The refresh activity stream (milestone AL25).
+    activity: tokio::sync::broadcast::Sender<RefreshActivity>,
+    /// The next run id of the activity stream.
+    next_activity_id: AtomicU64,
+}
+
+/// The capacity of the refresh activity stream: a subscriber that falls
+/// this far behind misses events (the in-flight list stays exact).
+const ACTIVITY_CAPACITY: usize = 256;
+
+/// Removes a run from the in-flight list and reports its end however the
+/// run ends (a cancelled tick included).
+struct InFlightGuard<'a> {
+    scheduler: &'a AccountLimitsScheduler,
+    id: u64,
+    finished: Option<(&'static str, usize, bool)>,
+}
+
+impl InFlightGuard<'_> {
+    fn finish(&mut self, outcome: &'static str, windows: usize, fell_back: bool) {
+        self.finished = Some((outcome, windows, fell_back));
+    }
+}
+
+impl Drop for InFlightGuard<'_> {
+    fn drop(&mut self) {
+        let refresh = {
+            let mut memory =
+                self.scheduler.memory.lock().unwrap_or_else(|poison| poison.into_inner());
+            memory.in_flight.remove(&self.id)
+        };
+        if let Some(refresh) = refresh {
+            let (outcome, windows, fell_back) = self.finished.unwrap_or(("cancelled", 0, false));
+            // No subscriber is not an error.
+            let _ = self.scheduler.activity.send(RefreshActivity::Finished {
+                activity_id: self.id,
+                refresh,
+                outcome,
+                windows,
+                fell_back,
+                now_ms: self.scheduler.deps.clock.now_ms(),
+            });
+        }
+    }
 }
 
 /// How a collector stands for an account at a moment.
@@ -850,6 +1055,56 @@ impl AccountLimitsScheduler {
             host_locks: Mutex::new(HashMap::new()),
             completed_ticks: AtomicU64::new(0),
             exercise_draw: Arc::new(RandomExerciseDraw),
+            activity: tokio::sync::broadcast::channel(ACTIVITY_CAPACITY).0,
+            next_activity_id: AtomicU64::new(1),
+        }
+    }
+
+    /// The refreshes running now, oldest first (milestone AL25): what REST
+    /// serves as each account's `refreshing`.
+    pub fn in_flight(&self) -> Vec<InFlightRefresh> {
+        let memory = self.memory.lock().unwrap_or_else(|poison| poison.into_inner());
+        let mut runs: Vec<(u64, InFlightRefresh)> =
+            memory.in_flight.iter().map(|(id, run)| (*id, run.clone())).collect();
+        runs.sort_by_key(|(id, run)| (run.started_at_ms, *id));
+        runs.into_iter().map(|(_, run)| run).collect()
+    }
+
+    /// Subscribe to the refresh activity stream (milestone AL25): a
+    /// `Started` and a `Finished` for every refresh run (not a fallback
+    /// exercise).
+    pub fn subscribe_activity(&self) -> tokio::sync::broadcast::Receiver<RefreshActivity> {
+        self.activity.subscribe()
+    }
+
+    /// Put a run of `collector` for `account_id` on the in-flight list and
+    /// announce it; the guard takes it off and announces its end.
+    fn start_run(
+        &self,
+        account_id: &str,
+        collector: &'static str,
+        trigger: RefreshTrigger,
+    ) -> InFlightGuard<'_> {
+        let id = self.next_activity_id.fetch_add(1, Ordering::SeqCst);
+        let refresh = InFlightRefresh {
+            account_id: account_id.to_string(),
+            started_at_ms: self.deps.clock.now_ms(),
+            collector,
+            trigger,
+        };
+        self.memory
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .in_flight
+            .insert(id, refresh.clone());
+        let _ = self.activity.send(RefreshActivity::Started {
+            activity_id: id,
+            refresh,
+        });
+        InFlightGuard {
+            scheduler: self,
+            id,
+            finished: None,
         }
     }
 
@@ -928,10 +1183,14 @@ impl AccountLimitsScheduler {
             }
         };
         report.enabled = settings.refresh_enabled;
-        if !settings.refresh_enabled {
+        // The adaptive schedule needs `refresh-enabled`; the staleness
+        // trigger (milestone AL25) runs without it unless `auto-refresh` is
+        // off.
+        if !settings.refresh_enabled && !settings.auto_refresh {
             return report;
         }
         self.log_exercise_problems(&settings);
+        self.log_probe_problems(&settings);
         let accounts = match self.deps.accounts.accounts().await {
             Ok(accounts) => accounts,
             Err(error) => {
@@ -941,7 +1200,8 @@ impl AccountLimitsScheduler {
         };
         report.accounts = accounts.len();
         let collectors = self.allowed_collectors(&settings);
-        if collectors.is_empty() {
+        let probe = self.probe_collector();
+        if collectors.is_empty() && probe.is_none() {
             return report;
         }
 
@@ -959,12 +1219,19 @@ impl AccountLimitsScheduler {
             loop {
                 while running.len() < ACCOUNT_CONCURRENCY {
                     let Some(account) = waiting.next() else { break };
-                    running.push(self.tick_account(account, &collectors, &settings));
+                    running.push(self.account_turn(
+                        account,
+                        &collectors,
+                        probe.as_ref(),
+                        &settings,
+                    ));
                 }
                 match running.next().await {
-                    Some((turn, exercised)) => {
+                    Some((turn, exercised, stale)) => {
                         results.extend(turn);
                         exercises += usize::from(exercised);
+                        report.stale_calls += stale.calls;
+                        report.probes += stale.probes;
                     }
                     None => break,
                 }
@@ -979,10 +1246,264 @@ impl AccountLimitsScheduler {
                 CallResult::Spaced(_) => report.spaced += 1,
             }
         }
-        if report.calls > 0 || report.deferred_by_host_cap > 0 {
+        if report.calls > 0 || report.deferred_by_host_cap > 0 || report.stale_calls > 0 {
             debug!(?report, "account limits: refresh tick");
         }
         report
+    }
+
+    /// One account's whole turn in a tick: its ordinary turn when
+    /// `refresh-enabled` is on ([`Self::tick_account`]), then its stale turn
+    /// when `auto-refresh` is on ([`Self::stale_turn`]; milestone AL25).
+    async fn account_turn(
+        &self,
+        account: &ScheduledAccount,
+        collectors: &[Arc<dyn AccountLimitCollector>],
+        probe: Option<&Arc<dyn AccountLimitCollector>>,
+        settings: &AccountLimitsSettings,
+    ) -> (Vec<CallResult>, bool, StaleTurn) {
+        let (results, exercised) = if settings.refresh_enabled && !collectors.is_empty() {
+            self.tick_account(account, collectors, settings).await
+        } else {
+            (Vec::new(), false)
+        };
+        let stale = if settings.auto_refresh {
+            self.stale_turn(account, collectors, probe, settings).await
+        } else {
+            StaleTurn::default()
+        };
+        (results, exercised, stale)
+    }
+
+    /// The setup-token probe among the registered collectors, if any.
+    fn probe_collector(&self) -> Option<Arc<dyn AccountLimitCollector>> {
+        self.deps
+            .collectors
+            .iter()
+            .find(|collector| collector.rank() == CollectorRank::QuotaProbe)
+            .cloned()
+    }
+
+    /// The account's active paths, cheapest first (spec § "Staleness-triggered
+    /// refresh and the setup-token probe", "Active paths"): the collectors
+    /// this device may run that support the account, then the probe when it
+    /// supports it. The chain a later milestone (AL-FALLBACK-TELEMETRY)
+    /// extends.
+    fn active_paths(
+        account: &ScheduledAccount,
+        collectors: &[Arc<dyn AccountLimitCollector>],
+        probe: Option<&Arc<dyn AccountLimitCollector>>,
+    ) -> Vec<Arc<dyn AccountLimitCollector>> {
+        collectors
+            .iter()
+            .chain(probe)
+            .filter(|collector| collector.supports(&account.account))
+            .cloned()
+            .collect()
+    }
+
+    /// The shortest expected interval among the account's collector states
+    /// (spec § Staleness: `next_due_at_ms - last_attempt_at_ms`), the one the
+    /// surfaces classify the account's freshness with (`AccountRows::
+    /// expected_interval_ms` of the REST handler).
+    async fn account_expected_interval_ms(&self, account_id: &str) -> Option<i64> {
+        let rows = self.store().collector_states(&self.deps.org_id).await.unwrap_or_default();
+        rows.iter()
+            .filter(|row| row.account_id == account_id)
+            .filter_map(|row| Self::expected_interval_ms(Some(row)))
+            .min()
+    }
+
+    /// Whether the account's reading triggers a refresh at `now_ms` (spec
+    /// § "Staleness-triggered refresh", "The trigger"): no window yet, or a
+    /// window that classifies stale or rolled over while the newest window
+    /// is at least `after_ms` old. A held window never triggers.
+    pub fn stale_reading(
+        windows: &[WindowValues],
+        now_ms: i64,
+        after_ms: i64,
+        expected_interval_ms: Option<i64>,
+    ) -> bool {
+        let Some(newest) = windows.iter().map(|window| window.observed_at_ms).max() else {
+            return true;
+        };
+        now_ms.saturating_sub(newest) >= after_ms
+            && windows.iter().any(|window| {
+                matches!(
+                    classify_freshness(window, now_ms, expected_interval_ms),
+                    Freshness::Stale | Freshness::RolledOver
+                )
+            })
+    }
+
+    /// The account's stale turn (milestone AL25; spec § "Staleness-triggered
+    /// refresh and the setup-token probe"). When its reading is stale, walk
+    /// its active paths cheapest first: a path runs when its standing allows
+    /// a call and its last attempt is at least `auto-refresh-after` old; a
+    /// path that served the account, or the per-host cap, ends the turn; one
+    /// that could not serve it passes the turn on. The probe runs only within
+    /// its unattended bounds ([`Self::unattended_probe_allowed`]).
+    async fn stale_turn(
+        &self,
+        account: &ScheduledAccount,
+        collectors: &[Arc<dyn AccountLimitCollector>],
+        probe: Option<&Arc<dyn AccountLimitCollector>>,
+        settings: &AccountLimitsSettings,
+    ) -> StaleTurn {
+        let mut turn = StaleTurn::default();
+        let paths = Self::active_paths(account, collectors, probe);
+        if paths.is_empty() {
+            return turn;
+        }
+        let account_id = account.account.account_id.as_str();
+        let now_ms = self.deps.clock.now_ms();
+        let after_ms = duration_ms(settings.auto_refresh_after);
+        let windows = self.latest_windows(account_id).await;
+        let expected = self.account_expected_interval_ms(account_id).await;
+        if !Self::stale_reading(&windows, now_ms, after_ms, expected) {
+            return turn;
+        }
+        for collector in paths {
+            let is_probe = collector.rank() == CollectorRank::QuotaProbe;
+            let now_ms = self.deps.clock.now_ms();
+            let Ok(state) = self.collector_state(account, collector.as_ref()).await else {
+                return turn;
+            };
+            match self.standing(
+                account,
+                collector.as_ref(),
+                state.as_ref(),
+                now_ms,
+                settings,
+            ) {
+                Standing::Stopped(_) | Standing::BackingOff(_) => continue,
+                Standing::Due | Standing::NotDue | Standing::CannotServe => {}
+            }
+            // A path this trigger (or anything else) tried for the account
+            // within `auto-refresh-after` is not called again every tick:
+            // it just failed or could not serve the account.
+            if state
+                .as_ref()
+                .and_then(|row| row.last_attempt_at_ms)
+                .is_some_and(|last| now_ms.saturating_sub(last) < after_ms)
+            {
+                continue;
+            }
+            if is_probe && !self.unattended_probe_allowed(account, &windows, settings, now_ms) {
+                break;
+            }
+            let (result, _) = self
+                .run_collector(
+                    account,
+                    collector.as_ref(),
+                    state,
+                    settings,
+                    now_ms,
+                    RunMode::Stale,
+                )
+                .await;
+            if is_probe {
+                let mut memory = self.memory.lock().unwrap_or_else(|poison| poison.into_inner());
+                if !matches!(result, CallResult::Called(..)) {
+                    // The reservation's run did not start.
+                    Self::release_probe_run(&mut memory, now_ms);
+                }
+            }
+            match result {
+                CallResult::Called(_, _, can_fall_back) => {
+                    turn.calls += 1;
+                    turn.probes += usize::from(is_probe);
+                    if !can_fall_back {
+                        return turn;
+                    }
+                }
+                CallResult::Deferred(_) | CallResult::SkippedFresh => return turn,
+                CallResult::Spaced(_) => {}
+            }
+        }
+        turn
+    }
+
+    /// Whether an unattended probe of `account` may run at `now_ms`, and if
+    /// so its reservation of one of the day's `probe.max-per-day` runs (spec
+    /// § "The setup-token probe", "Its bounds"): `probe.enabled`, the account
+    /// not excluded, its credential not known unhealthy, its newest window at
+    /// least `probe.stale-after` old (or none), and a run left today. The
+    /// per-account `probe.min-interval` is the probe's standing.
+    fn unattended_probe_allowed(
+        &self,
+        account: &ScheduledAccount,
+        windows: &[WindowValues],
+        settings: &AccountLimitsSettings,
+        now_ms: i64,
+    ) -> bool {
+        let probe = &settings.probe;
+        if !probe.enabled
+            || probe.excludes(&account.account.account_id)
+            || account.credential_unusable.is_some()
+        {
+            return false;
+        }
+        let stale_after_ms = duration_ms(probe.stale_after);
+        if windows
+            .iter()
+            .map(|window| window.observed_at_ms)
+            .max()
+            .is_some_and(|newest| now_ms.saturating_sub(newest) < stale_after_ms)
+        {
+            return false;
+        }
+        let mut memory = self.memory.lock().unwrap_or_else(|poison| poison.into_inner());
+        Self::reserve_probe_run(&mut memory, probe.max_per_day, now_ms)
+    }
+
+    /// Reserve one of the day's probe runs at `now_ms` (the check and the
+    /// reservation in one step, as [`Self::reserve_exercise_run`]).
+    fn reserve_probe_run(memory: &mut Memory, max_per_day: u32, now_ms: i64) -> bool {
+        while memory.probe_runs.front().is_some_and(|at| *at <= now_ms - EXERCISE_DAY_MS) {
+            memory.probe_runs.pop_front();
+        }
+        if memory.probe_runs.len() >= max_per_day as usize {
+            return false;
+        }
+        let at = memory.probe_runs.partition_point(|run| *run <= now_ms);
+        memory.probe_runs.insert(at, now_ms);
+        true
+    }
+
+    /// Give back a probe reservation whose run did not start.
+    fn release_probe_run(memory: &mut Memory, now_ms: i64) {
+        if let Some(at) = memory.probe_runs.iter().rposition(|run| *run == now_ms) {
+            memory.probe_runs.remove(at);
+        }
+    }
+
+    /// Count a manual probe that ran in the day's total: it is never refused
+    /// by `probe.max-per-day`, but it leaves fewer unattended runs.
+    fn count_manual_probe_run(&self, now_ms: i64) {
+        let mut memory = self.memory.lock().unwrap_or_else(|poison| poison.into_inner());
+        let at = memory.probe_runs.partition_point(|run| *run <= now_ms);
+        memory.probe_runs.insert(at, now_ms);
+    }
+
+    /// The probe's runs counted in the rolling day before `now_ms`.
+    pub fn probe_runs_today(&self, now_ms: i64) -> usize {
+        let memory = self.memory.lock().unwrap_or_else(|poison| poison.into_inner());
+        memory.probe_runs.iter().filter(|at| **at > now_ms - EXERCISE_DAY_MS).count()
+    }
+
+    /// Log the probe settings' problems when they change.
+    fn log_probe_problems(&self, settings: &AccountLimitsSettings) {
+        let problems = &settings.probe.problems;
+        let mut memory = self.memory.lock().unwrap_or_else(|poison| poison.into_inner());
+        if memory.probe_problems == *problems {
+            return;
+        }
+        for problem in problems {
+            // Keys and scopes only: the settings never quote a value.
+            warn!(%problem, "account limits: setup-token probe configuration");
+        }
+        memory.probe_problems = problems.clone();
     }
 
     /// One account's turn in a tick: its collectors
@@ -1025,7 +1546,13 @@ impl AccountLimitsScheduler {
                     return (results, primary);
                 }
             };
-            match self.standing(account, collector.as_ref(), state.as_ref(), now_ms) {
+            match self.standing(
+                account,
+                collector.as_ref(),
+                state.as_ref(),
+                now_ms,
+                settings,
+            ) {
                 Standing::NotDue => return (results, primary),
                 Standing::Stopped(_) | Standing::BackingOff(_) | Standing::CannotServe => continue,
                 Standing::Due => {}
@@ -1077,13 +1604,29 @@ impl AccountLimitsScheduler {
             .await
     }
 
-    /// How `collector` stands for `account` at `now_ms`.
+    /// The least time between two runs of `collector` for one account: its
+    /// own pacing, or for the setup-token probe `probe.min-interval`
+    /// (milestone AL25), which binds every probe, explicit refreshes
+    /// included.
+    fn spacing_of(
+        collector: &dyn AccountLimitCollector,
+        settings: &AccountLimitsSettings,
+    ) -> Option<Duration> {
+        if collector.rank() == CollectorRank::QuotaProbe {
+            Some(settings.probe.min_interval)
+        } else {
+            collector.min_spacing()
+        }
+    }
+
+    /// How `collector` stands for `account` at `now_ms` under `settings`.
     fn standing(
         &self,
         account: &ScheduledAccount,
         collector: &dyn AccountLimitCollector,
         state: Option<&CollectorStateRow>,
         now_ms: i64,
+        settings: &AccountLimitsSettings,
     ) -> Standing {
         let Some(state) = state else {
             return Standing::Due;
@@ -1103,9 +1646,10 @@ impl AccountLimitsScheduler {
         // A collector's own pacing (the agent-screen collector's 15 minutes
         // per account, spec § Rank 3, active, "Paced"): no run, scheduled or
         // manual, before it has passed since the last one.
-        if let (Some(spacing), Some(last_attempt_ms)) =
-            (collector.min_spacing(), state.last_attempt_at_ms)
-        {
+        if let (Some(spacing), Some(last_attempt_ms)) = (
+            Self::spacing_of(collector, settings),
+            state.last_attempt_at_ms,
+        ) {
             let until = last_attempt_ms.saturating_add(duration_ms(spacing));
             if until > now_ms {
                 return Standing::BackingOff(until);
@@ -1291,7 +1835,7 @@ impl AccountLimitsScheduler {
         // Rule 5.
         let expected = match mode {
             RunMode::Scheduled => collector.expected_windows(reference),
-            RunMode::Manual | RunMode::Exercise(_) => Vec::new(),
+            RunMode::Manual | RunMode::Stale | RunMode::Exercise(_) => Vec::new(),
         };
         if !expected.is_empty() {
             let windows = self.latest_windows(&reference.account_id).await;
@@ -1322,6 +1866,18 @@ impl AccountLimitsScheduler {
             }
         }
 
+        // From here the run is a refresh in flight (milestone AL25): on the
+        // list REST serves and the activity stream, until it ends (an
+        // exercise records nothing and is not shown).
+        let mut run = mode
+            .trigger()
+            .map(|trigger| self.start_run(&reference.account_id, collector.id().as_str(), trigger));
+        let mut end = |outcome: &'static str, windows: usize, fell_back: bool| {
+            if let Some(run) = run.as_mut() {
+                run.finish(outcome, windows, fell_back);
+            }
+        };
+
         // The per-host cap: one in-flight collection, a bounded rate of
         // calls (a collection of several requests takes as many slots).
         let host = collector.host(reference);
@@ -1329,16 +1885,18 @@ impl AccountLimitsScheduler {
         let _in_flight = lock.lock().await;
         let now_ms = self.deps.clock.now_ms();
         // A collector with its own pacing (the agent-screen collector: one run
-        // per account per 15 minutes) is judged again under the host lock.
-        // The standing was read before the lock, so concurrent refreshes of
-        // one account (a POST storm, or a manual refresh racing a tick) all
+        // per account per 15 minutes; the setup-token probe: one per
+        // `probe.min-interval`) is judged again under the host lock. The
+        // standing was read before the lock, so concurrent refreshes of one
+        // account (a POST storm, or a manual refresh racing a tick) all
         // passed it and queued here; only the first may run.
         let mut state = state;
-        if let Some(spacing) = collector.min_spacing() {
+        if let Some(spacing) = Self::spacing_of(collector, settings) {
             state = match self.collector_state(account, collector).await {
                 Ok(fresh) => fresh,
                 // Unreadable: run nothing rather than risk a second run.
                 Err(_) => {
+                    end("spaced", 0, false);
                     return (
                         CallResult::Spaced(now_ms.saturating_add(duration_ms(spacing))),
                         None,
@@ -1351,12 +1909,14 @@ impl AccountLimitsScheduler {
                 .map(|last| last.saturating_add(duration_ms(spacing)))
                 .filter(|until| *until > now_ms)
             {
+                end("spaced", 0, false);
                 return (CallResult::Spaced(until), None);
             }
         }
         if let Err(retry_at_ms) =
             self.take_host_slots(&host, Self::slots_of(collector, reference), now_ms)
         {
+            end("host_cap", 0, false);
             return (CallResult::Deferred(retry_at_ms), None);
         }
 
@@ -1372,18 +1932,23 @@ impl AccountLimitsScheduler {
             state.get_or_insert_with(|| empty_state(reference, collector)).refused_requests =
                 refused;
         }
-        self.record(
-            account,
-            collector,
-            state,
-            settings,
-            result,
-            now_ms,
-            finished_ms,
-            expected_interval_ms,
-            mode,
-        )
-        .await
+        let recorded = self
+            .record(
+                account,
+                collector,
+                state,
+                settings,
+                result,
+                now_ms,
+                finished_ms,
+                expected_interval_ms,
+                mode,
+            )
+            .await;
+        if let CallResult::Called(outcome, windows, fell_back) = recorded.0 {
+            end(outcome.as_str(), windows, fell_back);
+        }
+        recorded
     }
 
     /// Record one call's `result` and its bookkeeping.
@@ -1413,7 +1978,7 @@ impl AccountLimitsScheduler {
         let mut reading = None;
         let exercise = match mode {
             RunMode::Exercise(primary) => Some(primary),
-            RunMode::Scheduled | RunMode::Manual => None,
+            RunMode::Scheduled | RunMode::Manual | RunMode::Stale => None,
         };
         if exercise.is_some() {
             row.exercise.last_at_ms = Some(started_ms);
@@ -1845,6 +2410,13 @@ impl AccountLimitsScheduler {
         let Some(breakage) = &self.breakage else {
             return;
         };
+        // The probe is no parser surface of its own: what it reads is the
+        // proxy's header family, whose drift the proxy reports. Its HTTP
+        // failures have no registered surface (milestone AL25); a later
+        // milestone (AL-FALLBACK-TELEMETRY) may add one.
+        if collector.rank() == CollectorRank::QuotaProbe {
+            return;
+        }
         let Some(collector) = self
             .deps
             .collectors
@@ -2008,6 +2580,14 @@ impl AccountLimitsScheduler {
         };
         let collectors: Vec<_> =
             self.allowed_collectors(settings).into_iter().filter(|c| serves(c)).collect();
+        // A setup-token account's only active path is the probe (milestone
+        // AL25): an explicit refresh may always probe, within the account's
+        // `probe.min-interval` and its opt-out.
+        if collectors.is_empty() {
+            if let Some(probe) = self.probe_collector().filter(|probe| serves(probe)) {
+                return self.manual_probe(account, settings, probe).await;
+            }
+        }
         if collectors.is_empty() {
             // Say whether the configuration, not the credential, is why.
             // Only the ranks a refresh ever runs count (passive ranks are
@@ -2034,7 +2614,13 @@ impl AccountLimitsScheduler {
             let Ok(state) = self.collector_state(account, collector.as_ref()).await else {
                 continue;
             };
-            match self.standing(account, collector.as_ref(), state.as_ref(), now_ms) {
+            match self.standing(
+                account,
+                collector.as_ref(),
+                state.as_ref(),
+                now_ms,
+                settings,
+            ) {
                 Standing::Stopped(outcome) => refusal = RefreshRefusal::Stopped { outcome },
                 Standing::BackingOff(until_ms) => refusal = RefreshRefusal::Backoff { until_ms },
                 Standing::Due | Standing::NotDue | Standing::CannotServe => {
@@ -2054,6 +2640,51 @@ impl AccountLimitsScheduler {
             return Err(refusal);
         }
         Ok(usable)
+    }
+
+    /// Whether an explicit refresh may probe `account` now (milestone AL25):
+    /// always, whatever `probe.enabled` says, except for an excluded
+    /// account, a credential known unhealthy, a stopped or backing-off
+    /// probe, the account's `probe.min-interval` and the per-host cap. The
+    /// day's `probe.max-per-day` binds unattended probes only.
+    async fn manual_probe(
+        &self,
+        account: &ScheduledAccount,
+        settings: &AccountLimitsSettings,
+        probe: Arc<dyn AccountLimitCollector>,
+    ) -> Result<Vec<(Arc<dyn AccountLimitCollector>, Option<CollectorStateRow>)>, RefreshRefusal>
+    {
+        if settings.probe.excludes(&account.account.account_id) {
+            return Err(RefreshRefusal::ProbeExcluded);
+        }
+        if let Some(reason) = account.credential_unusable {
+            return Err(RefreshRefusal::CredentialUnavailable { reason });
+        }
+        let now_ms = self.deps.clock.now_ms();
+        let state = self
+            .collector_state(account, probe.as_ref())
+            .await
+            .map_err(|_| RefreshRefusal::NoCollector)?;
+        if let Some(row) = &state {
+            if let Some(until_ms) = row.backoff_until_ms.filter(|until| *until > now_ms) {
+                return Err(RefreshRefusal::Backoff { until_ms });
+            }
+        }
+        match self.standing(account, probe.as_ref(), state.as_ref(), now_ms, settings) {
+            Standing::Stopped(outcome) => return Err(RefreshRefusal::Stopped { outcome }),
+            // Not a provider backoff (checked above): the min-interval.
+            Standing::BackingOff(until_ms) => {
+                return Err(RefreshRefusal::ProbeThrottled { until_ms });
+            }
+            Standing::Due | Standing::NotDue | Standing::CannotServe => {}
+        }
+        let slots = Self::slots_of(probe.as_ref(), &account.account);
+        if let Some(retry_at_ms) =
+            self.host_slots_free_at(&probe.host(&account.account), slots, now_ms)
+        {
+            return Err(RefreshRefusal::HostCap { retry_at_ms });
+        }
+        Ok(vec![(probe, state)])
     }
 
     /// Decide, without calling anything, whether `account_id` can be
@@ -2130,9 +2761,16 @@ impl AccountLimitsScheduler {
                     refusal = RefreshRefusal::HostCap { retry_at_ms };
                 }
                 CallResult::Spaced(until_ms) => {
-                    refusal = RefreshRefusal::Backoff { until_ms };
+                    refusal = if collector.rank() == CollectorRank::QuotaProbe {
+                        RefreshRefusal::ProbeThrottled { until_ms }
+                    } else {
+                        RefreshRefusal::Backoff { until_ms }
+                    };
                 }
                 CallResult::Called(outcome, windows, can_fall_back) => {
+                    if collector.rank() == CollectorRank::QuotaProbe {
+                        self.count_manual_probe_run(now_ms);
+                    }
                     if !can_fall_back {
                         return ManualRefreshOutcome::Called {
                             collector: collector.id().as_str(),
@@ -2191,7 +2829,8 @@ fn collector_kind(rank: CollectorRank) -> Option<AccountLimitsCollectorKind> {
         CollectorRank::ProviderApi => Some(AccountLimitsCollectorKind::ProviderApi),
         CollectorRank::AgentScreen => Some(AccountLimitsCollectorKind::AgentScreen),
         CollectorRank::BrowserPage => Some(AccountLimitsCollectorKind::BrowserPage),
-        CollectorRank::Passive | CollectorRank::AgentOutput => None,
+        // The probe has its own table (`[credentials.account-limits.probe]`).
+        CollectorRank::Passive | CollectorRank::AgentOutput | CollectorRank::QuotaProbe => None,
     }
 }
 
@@ -2453,6 +3092,7 @@ mod tests {
             },
             credential_generation: 1,
             credential_changed_at_ms: None,
+            credential_unusable: None,
         }
     }
 

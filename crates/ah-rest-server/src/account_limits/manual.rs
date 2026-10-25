@@ -32,12 +32,20 @@ use std::sync::{Arc, Mutex, RwLock};
 use ah_rest_api_contract::{
     AccountLimitsRefreshAccepted, AccountLimitsRefreshFinished, AccountLimitsRefreshRefused,
     AccountLimitsRefreshRequest, AccountLimitsRefreshSkipped, AccountLimitsRefreshStarted,
+    AccountRefreshing, refresh_trigger,
 };
 use tokio::sync::broadcast;
 
 use super::scheduler::{
-    AccountLimitsScheduler, ManualRefreshOutcome, PreparedRefresh, RefreshRefusal,
+    AccountLimitsScheduler, ManualRefreshOutcome, PreparedRefresh, RefreshActivity, RefreshRefusal,
+    RefreshTrigger,
 };
+
+/// The `refresh_id` of an unattended refresh's events (milestone AL25): no
+/// POST answered it, so a client that waits for its own ids ignores it.
+fn unattended_refresh_id(activity_id: u64) -> String {
+    format!("unattended-{activity_id}")
+}
 
 /// The capacity of the refresh-event channel. A subscriber that falls this
 /// far behind misses events (it still sees the windows as `window_updated`).
@@ -71,8 +79,9 @@ pub enum RefreshError {
 #[derive(Default)]
 struct Inner {
     scheduler: RwLock<Option<Arc<AccountLimitsScheduler>>>,
-    /// `account_id` → the id of the refresh running for it.
-    in_flight: Mutex<HashMap<String, String>>,
+    /// `account_id` → the id of the refresh running for it and when its
+    /// POST was accepted (Unix ms).
+    in_flight: Mutex<HashMap<String, (String, i64)>>,
     events: Option<broadcast::Sender<RefreshEvent>>,
 }
 
@@ -119,6 +128,7 @@ impl ManualRefresh {
     /// Make `scheduler` the one manual refreshes run on (the daemon runtime,
     /// once it has started the scheduler).
     pub fn install(&self, scheduler: Arc<AccountLimitsScheduler>) {
+        self.forward_activity(&scheduler);
         *self.inner.scheduler.write().unwrap_or_else(|poison| poison.into_inner()) =
             Some(scheduler);
     }
@@ -151,7 +161,98 @@ impl ManualRefresh {
             .lock()
             .unwrap_or_else(|poison| poison.into_inner())
             .get(account_id)
-            .cloned()
+            .map(|(refresh_id, _)| refresh_id.clone())
+    }
+
+    /// Every account with a refresh in flight now (milestone AL25; spec
+    /// § "In-flight refreshes"), what REST serves as its `refreshing`: the
+    /// scheduler's runs (the earliest per account), and the manual refreshes
+    /// accepted but still waiting for their turn. Empty without a scheduler.
+    pub fn refreshing(&self) -> HashMap<String, AccountRefreshing> {
+        let mut refreshing: HashMap<String, AccountRefreshing> = HashMap::new();
+        if let Some(scheduler) = self.scheduler() {
+            // Oldest first, so the first run of an account is kept.
+            for run in scheduler.in_flight() {
+                refreshing.entry(run.account_id.clone()).or_insert_with(|| AccountRefreshing {
+                    started_at_ms: run.started_at_ms,
+                    collector: Some(run.collector.to_string()),
+                    trigger: run.trigger.as_str().to_string(),
+                });
+            }
+        }
+        let manual = self.inner.in_flight.lock().unwrap_or_else(|poison| poison.into_inner());
+        for (account_id, (_, accepted_at_ms)) in manual.iter() {
+            let entry = refreshing.entry(account_id.clone()).or_insert_with(|| AccountRefreshing {
+                started_at_ms: *accepted_at_ms,
+                collector: None,
+                trigger: refresh_trigger::MANUAL.to_string(),
+            });
+            // The operator's refresh started when its POST was accepted.
+            if *accepted_at_ms < entry.started_at_ms {
+                entry.started_at_ms = *accepted_at_ms;
+                entry.trigger = refresh_trigger::MANUAL.to_string();
+            }
+        }
+        refreshing
+    }
+
+    /// Forward the scheduler's unattended runs (a stale reading's, a due
+    /// collection's) to the SSE stream as `refresh_started` and
+    /// `refresh_finished` with `trigger` set (milestone AL25). A manual run
+    /// is skipped: its POST's own events announce it.
+    fn forward_activity(&self, scheduler: &AccountLimitsScheduler) {
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let mut activity = scheduler.subscribe_activity();
+        let weak = Arc::downgrade(&self.inner);
+        runtime.spawn(async move {
+            loop {
+                let event = match activity.recv().await {
+                    Ok(event) => event,
+                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::RecvError::Closed) => return,
+                };
+                // The refresh is gone with the daemon's server.
+                let Some(inner) = weak.upgrade() else { return };
+                let refresh = ManualRefresh { inner };
+                let event = match event {
+                    RefreshActivity::Started {
+                        activity_id,
+                        refresh: run,
+                    } if run.trigger != RefreshTrigger::Manual => {
+                        RefreshEvent::Started(AccountLimitsRefreshStarted {
+                            refresh_id: unattended_refresh_id(activity_id),
+                            account_id: run.account_id,
+                            now_ms: run.started_at_ms,
+                            trigger: Some(run.trigger.as_str().to_string()),
+                        })
+                    }
+                    RefreshActivity::Finished {
+                        activity_id,
+                        refresh: run,
+                        outcome,
+                        windows,
+                        now_ms,
+                        ..
+                    } if run.trigger != RefreshTrigger::Manual => {
+                        RefreshEvent::Finished(AccountLimitsRefreshFinished {
+                            refresh_id: unattended_refresh_id(activity_id),
+                            account_id: run.account_id,
+                            outcome: outcome.to_string(),
+                            collector: Some(run.collector.to_string()),
+                            windows: u32::try_from(windows).unwrap_or(u32::MAX),
+                            until_ms: None,
+                            detail: None,
+                            now_ms,
+                            trigger: Some(run.trigger.as_str().to_string()),
+                        })
+                    }
+                    _ => continue,
+                };
+                refresh.emit(event);
+            }
+        });
     }
 
     /// Mark `account_id` as refreshed by `refresh_id`, in one step under the
@@ -161,9 +262,9 @@ impl ManualRefresh {
         let mut in_flight =
             self.inner.in_flight.lock().unwrap_or_else(|poison| poison.into_inner());
         if let Some(holder) = in_flight.get(account_id) {
-            return Some(holder.clone());
+            return Some(holder.0.clone());
         }
-        in_flight.insert(account_id.to_string(), refresh_id.to_string());
+        in_flight.insert(account_id.to_string(), (refresh_id.to_string(), now_ms()));
         None
     }
 
@@ -172,7 +273,7 @@ impl ManualRefresh {
     fn release(&self, account_id: &str, refresh_id: &str) {
         let mut in_flight =
             self.inner.in_flight.lock().unwrap_or_else(|poison| poison.into_inner());
-        if in_flight.get(account_id).is_some_and(|holder| holder == refresh_id) {
+        if in_flight.get(account_id).is_some_and(|(holder, _)| holder == refresh_id) {
             in_flight.remove(account_id);
         }
     }
@@ -294,6 +395,7 @@ impl ManualRefresh {
                     refresh_id: refresh_id.clone(),
                     account_id: account_id.clone(),
                     now_ms: now_ms(),
+                    trigger: None,
                 }));
                 let outcome = scheduler.run_refresh(prepared).await;
                 // Released before the event, so a client that POSTs again on
@@ -359,5 +461,6 @@ fn finished(
         until_ms,
         detail,
         now_ms: now_ms(),
+        trigger: None,
     }
 }

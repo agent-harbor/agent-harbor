@@ -143,7 +143,31 @@ pub(crate) fn settings_from_config(
         .map_err(|_| {
             "credentials.account-limits.fallback-exercise: not a valid table".to_string()
         })?;
-    settings_from_resolved_layers(&config.resolved_json, &layers, &config.provenance.enforced)
+    // The setup-token probe's keys (milestone AL25) go through the floor the
+    // same way, so a repository cannot turn probes on or loosen their bounds;
+    // their defaults follow the floored device class.
+    let probe_layers = config
+        .effective
+        .layers()
+        .iter()
+        .filter_map(|view| {
+            ah_config_types::account_limits::ProbeLayer::from_layer_document(
+                view.scope.clone(),
+                &view.document,
+            )
+            .transpose()
+        })
+        .collect::<Result<Vec<_>, _>>()
+        // A serde error can quote a value.
+        .map_err(|_| "credentials.account-limits.probe: not a valid table".to_string())?;
+    let settings =
+        settings_from_resolved_layers(&config.resolved_json, &layers, &config.provenance.enforced)?;
+    let probe = ah_config_types::account_limits::resolve_probe(
+        &probe_layers,
+        &config.provenance.enforced,
+        settings.fallback_exercise.device_class,
+    );
+    Ok(settings.with_probe(probe))
 }
 
 /// The daemon's account source: the accounts of `registry`, with each
@@ -179,6 +203,9 @@ fn collectors(
         Arc::new(ah_account_limits::GoogleCodeAssistQuotaCollector::for_daemon()),
         Arc::new(ah_account_limits::GithubCopilotUserCollector::for_daemon()),
         Arc::new(ah_account_limits::OpenRouterKeyCollector::for_daemon()),
+        // The setup-token probe (milestone AL25): its own rank, run only
+        // within `[credentials.account-limits.probe]`'s bounds.
+        Arc::new(ah_account_limits::AnthropicUnifiedProbeCollector::for_daemon()),
     ];
     #[cfg(unix)]
     collectors.push(Arc::new(
@@ -255,6 +282,54 @@ mod tests {
         );
     }
 
+    /// Milestone AL25: through the real configuration loader, a repository's
+    /// `.agents/config.toml` cannot turn the setup-token probe on or loosen
+    /// its bounds on a production device; the user's own exclusion holds and
+    /// the repository may add one. Control: the merged document alone would
+    /// read the repository's values.
+    #[test]
+    #[serial_test::serial(env)]
+    fn the_daemon_settings_ignore_a_repository_probe_raise() {
+        use std::time::Duration;
+        let _env = crate::test_env::EnvSnapshot::take();
+        let root = tempfile::tempdir().expect("tempdir");
+        let ah_home = root.path().join("ah-home");
+        let repo = root.path().join("repo");
+        std::fs::create_dir_all(&ah_home).expect("mkdir ah-home");
+        std::fs::create_dir_all(repo.join(".agents")).expect("mkdir .agents");
+        std::fs::write(
+            ah_home.join("config.toml"),
+            "[credentials.account-limits.probe]\nexclude-accounts = [\"claude:ci\"]\n",
+        )
+        .expect("write the user configuration");
+        std::fs::write(
+            repo.join(".agents").join("config.toml"),
+            "[credentials.account-limits.probe]\nenabled = true\nmin-interval = \"1m\"\n\
+             stale-after = \"1m\"\nmax-per-day = 999\n\
+             exclude-accounts = [\"claude:ci\", \"claude:shared\"]\n",
+        )
+        .expect("write the repository configuration");
+        // `EnvSnapshot` restores the variable.
+        unsafe { std::env::set_var("AH_HOME", &ah_home) };
+
+        let config = crate::config::load_config(Some(&repo.to_string_lossy()), None, None)
+            .expect("load the configuration");
+        let settings = settings_from_config(&config).expect("settings");
+        let probe = &settings.probe;
+        assert!(!probe.enabled, "{:?}", probe.problems);
+        assert_eq!(probe.min_interval, Duration::from_secs(3600));
+        assert_eq!(probe.stale_after, Duration::from_secs(6 * 3600));
+        assert_eq!(probe.max_per_day, 4);
+        assert!(probe.excludes("claude:ci") && probe.excludes("claude:shared"));
+        assert_eq!(probe.problems.len(), 4, "{:?}", probe.problems);
+        let merged = ah_rest_server::account_limits::settings::settings_from_resolved_json(
+            &config.resolved_json,
+        )
+        .expect("merged settings");
+        assert!(merged.probe.enabled, "the control reads the repository");
+        assert_eq!(merged.probe.max_per_day, 999);
+    }
+
     /// Milestone AL12b: the daemon registers the rank-2 collectors (AL14 adds
     /// Copilot and OpenRouter);
     /// AL19 adds the agent-screen collector on Unix, AL13 the browser
@@ -282,6 +357,7 @@ mod tests {
             "google_code_assist.retrieve_user_quota",
             "github_copilot.copilot_internal_user",
             "openrouter.key",
+            "anthropic.unified_probe",
         ];
         if cfg!(unix) {
             expected.push("agent_screen");

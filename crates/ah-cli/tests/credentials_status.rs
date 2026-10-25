@@ -128,6 +128,16 @@ impl Fixture {
         self.daemon.home()
     }
 
+    /// Turn the staleness trigger (milestone AL25) off in this namespace's
+    /// user configuration, for tests that count a manual refresh's calls.
+    fn without_auto_refresh(&self) {
+        std::fs::write(
+            self.home().join("config.toml"),
+            "[credentials.account-limits]\nauto-refresh = false\n",
+        )
+        .expect("write the user configuration");
+    }
+
     /// `ah credentials status <args>` in this namespace.
     fn command(&self, args: &[&str]) -> tokio::process::Command {
         self.ah_command(&["credentials", "status"], args, None)
@@ -1353,6 +1363,9 @@ async fn e2e_refresh_usage_alias_runs_one_manual_pass() {
     let mut log = TestLog::new("refresh_usage_alias");
     let provider = UsageProvider::start().await;
     let fixture = Fixture::new("ah-al11-r-").await;
+    // These tests count the manual refresh's calls exactly; the staleness
+    // trigger (AL25) of the daemon the command starts would add its own.
+    fixture.without_auto_refresh();
     let alias_args = ["work-a", "--once", "--timeout-seconds", "90"];
     let alias = fixture
         .run_command(
@@ -1581,6 +1594,9 @@ async fn e2e_manual_refresh_reaches_the_chatgpt_and_gemini_fixtures() {
     let mut log = TestLog::new("manual_refresh_chatgpt_and_gemini");
     let provider = UsageProvider::start().await;
     let fixture = Fixture::new("ah-al12b-r-").await;
+    // These tests count the manual refresh's calls exactly; the staleness
+    // trigger (AL25) of the daemon the command starts would add its own.
+    fixture.without_auto_refresh();
     seed_al12b_registry(fixture.home()).await;
 
     let chatgpt_args = [
@@ -1809,6 +1825,9 @@ async fn e2e_manual_refresh_reaches_the_copilot_and_openrouter_fixtures() {
     let mut log = TestLog::new("manual_refresh_copilot_and_openrouter");
     let provider = UsageProvider::start().await;
     let fixture = Fixture::new("ah-al14-r-").await;
+    // These tests count the manual refresh's calls exactly; the staleness
+    // trigger (AL25) of the daemon the command starts would add its own.
+    fixture.without_auto_refresh();
     seed_al14_registry(fixture.home()).await;
     let command = |args: &'static [&'static str]| {
         fixture.ah_command(&["credentials", "status"], args, Some(&provider.url))
@@ -2156,4 +2175,197 @@ async fn e2e_a_setup_token_that_served_a_turn_after_a_failed_verify_is_not_inval
     for text in [&table.stdout, &single.stdout, &json.stdout] {
         assert_eq!(leak_count(text), 0, "a token-shaped string was printed");
     }
+}
+
+// ---------------------------------------------------------------------------
+// Staleness-triggered refresh and the setup-token probe (milestone AL25)
+// ---------------------------------------------------------------------------
+
+/// The invented setup token of the AL25 probe test's account.
+const PROBE_SETUP_TOKEN: &str = "sk-ant-oat01-AL25MARKER-cli-setup-probe-3e9f";
+
+/// Add a Claude setup-token account `name` holding `token` to the fixture's
+/// registry, as `ah credentials mint` stores one.
+async fn add_setup_token_account(home: &Path, name: &str, token: &str) {
+    let credentials = CredentialsConfig {
+        ah_home_override: Some(home.to_path_buf()),
+        ..CredentialsConfig::default()
+    };
+    let mut registry = ah_credentials::storage::load_registry(&credentials)
+        .await
+        .expect("load the registry");
+    let account = Account::new(name.to_string(), AgentSoftware::Claude);
+    registry.add_account(account.clone());
+    ah_credentials::storage::save_registry(&credentials, &registry)
+        .await
+        .expect("write the registry");
+    ah_credentials::storage::write_account_credentials(
+        &credentials,
+        &account,
+        &serde_json::json!({ "CLAUDE_CODE_OAUTH_TOKEN": token, "token_kind": "setup-token" }),
+        None,
+        None,
+    )
+    .await
+    .expect("write the setup token");
+}
+
+/// Milestone AL25: `ah credentials status <setup-token account> --refresh`
+/// reads the account through the daemon's bounded probe, against
+/// `ah-cred-test-server`'s Messages API (justified on `UsageProvider`): one
+/// request of one output token, whose unified headers become the account's
+/// `proxy` windows, though unattended probes are off (a production device).
+/// A second refresh within the account's `probe.min-interval` is refused in
+/// plain words and sends nothing. No token is printed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e2e_status_refresh_probes_a_setup_token_account() {
+    let mut log = TestLog::new("refresh_probe");
+    let provider = UsageProvider::start().await;
+    let fixture = Fixture::new("ah-al25-p-").await;
+    add_setup_token_account(fixture.home(), "setup-p", PROBE_SETUP_TOKEN).await;
+    let now_secs = now_ms() / 1000;
+    let mut script = ah_cred_test_server::inference::InferenceScript::default();
+    script.by_credential.insert(
+        PROBE_SETUP_TOKEN.to_string(),
+        ah_cred_test_server::inference::InferenceReply::ok(
+            ah_cred_test_server::inference::unified_headers(&[
+                ah_cred_test_server::inference::UnifiedWindow {
+                    label: "5h",
+                    utilization: 0.37,
+                    reset_unix_secs: now_secs + 2 * 3600,
+                    status: "allowed",
+                },
+                ah_cred_test_server::inference::UnifiedWindow {
+                    label: "7d",
+                    utilization: 0.64,
+                    reset_unix_secs: now_secs + 3 * 24 * 3600,
+                    status: "allowed",
+                },
+            ]),
+        )
+        .for_account("setup-p"),
+    );
+    provider.state.set_inference_script(script);
+
+    let args = ["claude:setup-p", "--refresh", "--timeout-seconds", "90"];
+    let first = fixture
+        .run_command(
+            fixture.ah_command(&["credentials", "status"], &args, Some(&provider.url)),
+            &args,
+            &mut log,
+        )
+        .await;
+    assert!(
+        first.success,
+        "status --refresh failed; see {}",
+        log.path.display()
+    );
+    assert!(
+        first.stderr.contains(
+            "refresh claude:setup-p: refreshed by a one-token probe of the Messages API (2 windows)"
+        ),
+        "{}",
+        first.stderr
+    );
+    let requests = provider.state.messages_requests();
+    assert_eq!(requests.len(), 1, "{requests:?}");
+    assert_eq!(requests[0].account, "setup-p");
+    assert_eq!(requests[0].max_tokens, Some(1));
+    assert_eq!(requests[0].messages, Some(1));
+    assert!(first.stdout.contains("37% ↺"), "{}", first.stdout);
+    assert!(first.stdout.contains("64% ↺"), "{}", first.stdout);
+    assert!(first.stdout.contains("(proxy, "), "{}", first.stdout);
+
+    let second = fixture
+        .run_command(
+            fixture.ah_command(&["credentials", "status"], &args, Some(&provider.url)),
+            &args,
+            &mut log,
+        )
+        .await;
+    assert!(
+        second.success,
+        "the second refresh failed; see {}",
+        log.path.display()
+    );
+    assert!(
+        second.stderr.contains(
+            "refresh claude:setup-p: not refreshed: probed recently; next probe allowed at "
+        ),
+        "{}",
+        second.stderr
+    );
+    assert_eq!(
+        provider.state.messages_requests().len(),
+        1,
+        "nothing sent within min-interval"
+    );
+    for text in [&first.stdout, &first.stderr, &second.stdout, &second.stderr] {
+        assert!(!text.contains(PROBE_SETUP_TOKEN), "the token was printed");
+        assert_eq!(leak_count(text), 0, "a token-shaped string was printed");
+    }
+}
+
+/// Milestone AL25: with no flag and `refresh-enabled` off, the daemon that
+/// `ah credentials status --watch --json` starts refreshes the stale Claude
+/// OAuth account through its free usage API on its own: the watch prints a
+/// `window_updated` with source `provider_api` for it, and the unattended
+/// run's `refresh_started` and `refresh_finished` carry `trigger: stale`.
+/// The fixture provider is `UsageProvider` (justified there).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e2e_a_stale_account_is_refreshed_without_a_flag() {
+    let mut log = TestLog::new("auto_refresh");
+    let provider = UsageProvider::start().await;
+    let fixture = Fixture::new("ah-al25-a-").await;
+    let now = now_ms();
+    // Read three hours ago and never since: stale.
+    fixture
+        .record(Window {
+            account_id: "claude:work-a",
+            agent: "claude",
+            provider: LimitProvider::Anthropic,
+            kind: WindowKind::Rolling5h,
+            status: WindowStatus::Ok,
+            used_percent: 20.0,
+            reset_at_ms: now + 2 * HOUR_MS,
+            observed_at_ms: now - 3 * HOUR_MS,
+        })
+        .await;
+
+    let args = ["--watch", "--json"];
+    let mut child = fixture
+        .ah_command(&["credentials", "status"], &args, Some(&provider.url))
+        .spawn()
+        .expect("spawn the watch");
+    let stdout = child.stdout.take().expect("stdout");
+    let mut lines = BufReader::new(stdout).lines();
+    let snapshot = next_json_line(&mut lines, &mut log).await;
+    assert_eq!(snapshot["event"], "snapshot");
+
+    let mut events = Vec::new();
+    let refreshed = loop {
+        let line = next_json_line(&mut lines, &mut log).await;
+        let is_update = line["event"] == "window_updated"
+            && line["data"]["account_id"] == "claude:work-a"
+            && line["data"]["window"]["source"] == "provider_api";
+        events.push(line["event"].as_str().unwrap_or_default().to_string());
+        if line["event"] == "refresh_started" || line["event"] == "refresh_finished" {
+            assert_eq!(line["data"]["trigger"], "stale", "{line}");
+        }
+        if is_update {
+            break line;
+        }
+        assert!(events.len() < 50, "no provider reading after {events:?}");
+    };
+    assert_eq!(
+        refreshed["data"]["window"]["freshness"], "fresh",
+        "{refreshed}"
+    );
+    assert!(provider.calls() >= 1, "the usage API was called");
+    assert_eq!(
+        provider.state.messages_requests().len(),
+        0,
+        "a quota-free path: no inference request"
+    );
+    let _ = child.kill().await;
 }

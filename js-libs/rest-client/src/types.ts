@@ -8144,6 +8144,21 @@ export interface AccountLimits {
   no_limit_source: boolean;
   /** AL4b; absent from servers that predate it. */
   credential_summary?: AccountCredentialSummary;
+  /**
+   * A refresh of the account in flight (AL25): the stored reading is served
+   * at once and this says a newer one is being read. Absent when none runs.
+   */
+  refreshing?: AccountRefreshing;
+}
+
+/** A refresh in flight (AL25; spec § "In-flight refreshes"). */
+export interface AccountRefreshing {
+  /** When it started (Unix ms). */
+  started_at_ms: number;
+  /** The collector it runs; absent while a manual refresh waits its turn. */
+  collector?: string;
+  /** `scheduled`, `stale` or `manual`. */
+  trigger: 'scheduled' | 'stale' | 'manual' | (string & {});
 }
 
 /**
@@ -8243,6 +8258,8 @@ export interface AccountLimitsRefreshStarted {
   refresh_id: string;
   account_id: string;
   now_ms: number;
+  /** Set on an unattended refresh's events (AL25): `scheduled` or `stale`. */
+  trigger?: string;
 }
 
 /** SSE `refresh_finished` (AL11). */
@@ -8256,6 +8273,8 @@ export interface AccountLimitsRefreshFinished {
   until_ms?: number;
   detail?: string;
   now_ms: number;
+  /** Set on an unattended refresh's events (AL25): `scheduled` or `stale`. */
+  trigger?: string;
 }
 
 /** One event of `GET /api/v1/account-limits/events`. */

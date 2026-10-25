@@ -1330,6 +1330,7 @@ async fn e2e_fallback_exercise_runs_the_fixture_agent_and_discards_its_reading()
         account: world.reference(AgentSoftware::Claude, "work-a").await,
         credential_generation: 1,
         credential_changed_at_ms: None,
+        credential_unusable: None,
     };
     for (leg, ratio) in [("ratio 0", 0.0), ("ratio 1", 1.0)] {
         let _ = std::fs::remove_file(world.launch_log("claude"));

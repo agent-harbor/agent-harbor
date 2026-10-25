@@ -4421,6 +4421,8 @@ override names the id. Live probes stay on hold whatever is decided here
 
 `OD-28` to `OD-35` (proposed — pending operator) are the banked-reset decisions of [Banked reset credits](#mas-reset-credits). They extend `OD-1` (quota-free reads, row `OD-33`), `OD-2` (`credits_only`, row `OD-31`), `OD-16` (mode ladder, row `OD-32`) and `OD-18` (the claim owner is the planner owner) without editing those rows.
 
+Cross-reference (account limits AL25, 2026-10-25; append-only, no row above is changed): the dashboard's staleness-triggered refresh and its setup-token probe ([Account-Limits-Dashboard.md § Staleness-triggered refresh and the setup-token probe](Account-Limits-Dashboard.md#staleness-triggered-refresh-and-the-setup-token-probe)) are the cadence of the reads `OD-1` admits: a quota-free read that `OD-1` lets join the collectors joins that refresh's active-path chain with no further decision, so the two must be decided as one design. The probe is the only path there that spends quota; its production default is off for the reason `OD-16` starts at `off`, and it records only the limit headers through the proxy capture's parser, which adds nothing to what `OD-3`'s metadata-only recording would hold.
+
 <a id="mas-research"></a>
 
 #### Research findings (2026-10-25)

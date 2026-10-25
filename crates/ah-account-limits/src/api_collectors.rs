@@ -372,15 +372,34 @@ pub fn plan_tier_name(raw: &str) -> Option<String> {
 /// account's access token, and an environment variable that redirected it,
 /// even to a loopback port another local user could bind, would be a way to
 /// take that token.
-fn daemon_base_url(env: &str, default: &str) -> String {
+///
+/// A `test-support` build with no (or no valid) override calls
+/// [`TEST_SUPPORT_UNREACHABLE_BASE_URL`] instead of the provider: since the
+/// staleness trigger (milestone AL25) refreshes a stale account with no
+/// flag, a test daemon whose registry holds an invented credential would
+/// otherwise send it to the real provider, and no test may reach one.
+pub(crate) fn daemon_base_url(env: &str, default: &str) -> String {
     #[cfg(feature = "test-support")]
-    if let Some(base_url) = std::env::var(env).ok().as_deref().and_then(loopback_base_url_override)
     {
-        return base_url;
+        let _ = default;
+        std::env::var(env)
+            .ok()
+            .as_deref()
+            .and_then(loopback_base_url_override)
+            .unwrap_or_else(|| TEST_SUPPORT_UNREACHABLE_BASE_URL.to_string())
     }
-    let _ = env;
-    default.to_string()
+    #[cfg(not(feature = "test-support"))]
+    {
+        let _ = env;
+        default.to_string()
+    }
 }
+
+/// Where a `test-support` build's collectors call when no loopback override
+/// names a fixture ([`daemon_base_url`]): the loopback discard port (RFC 863,
+/// <https://www.rfc-editor.org/rfc/rfc863>), where nothing listens on a test
+/// host, so every call fails to connect.
+pub const TEST_SUPPORT_UNREACHABLE_BASE_URL: &str = "http://127.0.0.1:9";
 
 /// The HTTP side every collector here shares: a client that follows no
 /// redirect and times out after [`CALL_TIMEOUT`], and the base URL.

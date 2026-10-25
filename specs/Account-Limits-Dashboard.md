@@ -2,7 +2,7 @@
 
 # Account Limits Dashboard
 
-> **Status:** ☐ Planned. Milestones AL1-AL24 in
+> **Status:** ☐ Planned. Milestones AL1-AL25 in
 > [2026-10-21-Account-Limits-Dashboard.milestones.org](../milestones/2026-10-21-Account-Limits-Dashboard.milestones.org).
 > Goals are `[status:proposed]` until the developer confirms them. The
 > current state of the code is described in [Current state](#current-state),
@@ -91,6 +91,7 @@ wait-out, which today read the merged snapshot.
 | Variant recognition in the fallback and body parsers    | ⚠     | AL24 implemented: every usage body (five, and the Code Assist collector's `loadCodeAssist` answer), agent screen and browser page reads through `ah_account_limits::variants`; `last_variant` in the collector state, REST `collectors[]` and `ah credentials status <account>`; the browser runtime answers `unknown_variant` for a JSON lookup of an unknown shape; the page surfaces registered. The `just` recipe leg and the live step have not run yet                                                                                                                                                                                                                                                                                          |
 | Opt-in breakage telemetry (client wiring)               | ⚠     | AL22 implemented against the client of [Breakage-Ingestion-API.md](Breakage-Ingestion-API.md) (BI5, BI5b): drift detail in every parser, the scheduler into the daemon outbox, the host capture wrapper over the outbox route; the live step is pending                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
 | Fallback exercise                                       | ⚠     | AL23 implemented: `[credentials.account-limits.fallback-exercise]` (`device-class`, `ratio` through the policy floor, `max-per-day`); one seeded Bernoulli draw per successful scheduled refresh, the least recently exercised fallback, its reading compared (`ah_account_limits::exercise::compare`) and discarded; the exercise columns in the collector state, REST `collectors[]`, `ah credentials status <account>` and the WebUI note. The `just` recipe leg and the live step have not run yet                                                                                                                                                                                                                                                |
+| Staleness-triggered refresh and the setup-token probe   | ⚠     | AL25 (AL-AUTO-REFRESH) implemented: a stale window triggers a refresh through the account's quota-free path with no flag (`auto-refresh`); `anthropic.unified_probe` reads a Claude setup-token account's unified headers from one bounded probe, unattended only where `[credentials.account-limits.probe]` allows it and on `--refresh` always, throttled per account; `refreshing` in REST, the CLI and the WebUI card. The live step is pending                                                                                                                                                                                                                                                                                                   |
 | Electron menu entry and notifications                   | ☐      | AL21 (deferrable)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
 
 ## Goals `[status:proposed]`
@@ -257,6 +258,20 @@ provider (see [Rank 3, active: the agents' own usage screens](#rank-3-active-the
 Observed: the fixture provider's inference endpoints count zero calls
 across every collector test, and the operator's windows do not move across
 repeated fallback collections.
+
+**The one exception: the setup-token probe (AL25, operator decision of
+2026-10-25, Open Question 7 Option B).** A Claude account that holds only a
+setup token has no quota-free source, so its only active path is a probe
+that sends one minimal inference request and reads the limit headers of the
+answer ([Staleness-triggered refresh](#staleness-triggered-refresh-and-the-setup-token-probe)).
+It spends quota, so it is bounded and the operator controls it: one request
+of at most one output token, only for setup-token Claude accounts, never
+for an account the operator opted out, at most once per account per
+`probe.min-interval`, unattended only where `probe.enabled` resolves true
+(off by default on a production device) and at most `probe.max-per-day`
+unattended probes per device. A repository's configuration cannot raise any
+of these. Every other collector keeps AL-AREQ11 as stated, and every test
+that names it still counts zero inference calls for them.
 
 ## Current state
 
@@ -836,14 +851,15 @@ Serves: AL-AREQ1, AL-AREQ3, AL-AREQ7.
 Collectors are ranked by cost. A more expensive collector runs only when no
 cheaper one has produced a fresh observation for that account.
 
-| Rank | Collector         | Cost                                                | Runs                                                    |
-| ---- | ----------------- | --------------------------------------------------- | ------------------------------------------------------- |
-| 1    | **Proxy headers** | Free: already in the response                       | On every response through `llm-api-proxy`               |
-| 1    | **Proxy bodies**  | Free: the agent made the call                       | When an agent's own usage call passes through the proxy |
-| 2    | **Provider API**  | One small authenticated HTTPS call; no inference    | By the scheduler                                        |
-| 3    | **Agent output**  | Free, but low fidelity                              | When an agent prints a limit message                    |
-| 3    | **Agent screens** | A headless agent process; no inference              | By the scheduler, paced, as a fallback                  |
-| 4    | **Browser page**  | A headless browser session on the account's profile | By the scheduler, paced, as a fallback                  |
+| Rank | Collector         | Cost                                                 | Runs                                                    |
+| ---- | ----------------- | ---------------------------------------------------- | ------------------------------------------------------- |
+| 1    | **Proxy headers** | Free: already in the response                        | On every response through `llm-api-proxy`               |
+| 1    | **Proxy bodies**  | Free: the agent made the call                        | When an agent's own usage call passes through the proxy |
+| 2    | **Provider API**  | One small authenticated HTTPS call; no inference     | By the scheduler                                        |
+| 3    | **Agent output**  | Free, but low fidelity                               | When an agent prints a limit message                    |
+| 3    | **Agent screens** | A headless agent process; no inference               | By the scheduler, paced, as a fallback                  |
+| 4    | **Browser page**  | A headless browser session on the account's profile  | By the scheduler, paced, as a fallback                  |
+| 5    | **Quota probe**   | One minimal inference request: spends a little quota | Setup-token Claude accounts only, bounded (AL25)        |
 
 All collectors implement one trait in `ah-account-limits`. The caller (the
 scheduler or the manual-refresh path) reads the registry and passes the
@@ -1518,9 +1534,17 @@ no agent-screen source; `browser_page` needs `browser-enabled` and an Agent
 Harbor browser profile the registry names for the account.
 
 The **setup-token gap**: a Claude account that holds only a setup token has
-no scheduled source unless it has a browser profile. Its windows come from
-the proxy's headers when it is used, and from the claude.ai page when the
-registry names a signed-in Agent Harbor profile for it (Open Question 7).
+no quota-free scheduled source unless it has a browser profile. Its windows
+come from the proxy's headers when it is used, and from the claude.ai page
+when the registry names a signed-in Agent Harbor profile for it. AL25 adds a
+sixth source for that row only, `quota_probe`: `anthropic.unified_probe`
+(requirement `probe_allowed`: not opted out, and for an unattended probe
+`probe.enabled`), which spends quota and is bounded as
+[Staleness-triggered refresh](#staleness-triggered-refresh-and-the-setup-token-probe)
+says (Open Question 7, Option B). An account with a Claude Code `/login`
+(OAuth) credential needs none of this: its usage API is free, so it is
+refreshed as soon as it reads stale. That is a reason to prefer an OAuth
+login over a setup token for an account the operator checks often.
 
 **Registry accounts only.** Every collector and the dashboard list the
 registry's accounts, and the registry holds only agents whose credentials it
@@ -1598,6 +1622,20 @@ browser-enabled = false
 agent-screen-enabled = false
 # Sync with a server from the [servers.<name>] catalog (see Multi-device).
 sync-server = ""               # empty = no sync
+# Staleness-triggered refresh (AL25): a stale reading is refreshed through
+# the account's quota-free path, whether or not refresh-enabled is on.
+auto-refresh = true
+auto-refresh-after = "15m"     # never sooner than this after the last reading
+
+# The setup-token probe (AL25). Spends model quota; every key but
+# exclude-accounts is security-critical. Unset keys follow
+# fallback-exercise.device-class (production / development).
+[credentials.account-limits.probe]
+# enabled = false              # unattended probes; unset: false / true
+# min-interval = "1h"          # per account, every probe; unset: 1h / 15m
+# stale-after = "6h"           # unattended threshold; unset: 6h / 1h
+# max-per-day = 4              # unattended, per device; unset: 4 / 48
+exclude-accounts = []          # never probed, not even on --refresh
 ```
 
 Passive collectors (rank 1 and rank 3) do not depend on `refresh-enabled`.
@@ -1672,6 +1710,174 @@ own reading, so fresh proxy observations do not suppress the call. An expired
 access token ends as `awaiting_agent_refresh`; nothing renews it. A second
 POST for an account whose refresh is still running answers that refresh's
 id. A server has no scheduler, so its refresh routes answer `503`.
+
+#### Staleness-triggered refresh and the setup-token probe
+
+Serves: AL-AREQ3, AL-AREQ7, AL-AREQ11 (and its one exception). Milestone
+AL25 (AL-AUTO-REFRESH), the operator's request of 2026-10-25
+(`issues/2026-10-25-stale-account-limits-are-only-annotated-never-refreshed-and-setup-token-accounts-have-no-active-path.org`).
+
+Passive capture updates a window only when the account is used, so with no
+traffic the dashboard goes stale. The "(stale)" classification
+([Staleness and presumed resets](#staleness-and-presumed-resets)) therefore
+**triggers** a refresh instead of only annotating the reading.
+
+**The trigger, every tick, no flag.** On every tick (30 s), whether or not
+`refresh-enabled` is on, the scheduler takes a **stale turn** for each
+account after its ordinary turn (when there is one), when `auto-refresh` is
+on (the default):
+
+1. The account needs a refresh when it has no window yet, or when any of its
+   windows classifies `stale` or `rolled over` and the newest of them was
+   observed at least `auto-refresh-after` (15 minutes) ago. A `held` window
+   never triggers (a reported limit holds until its reset), and a fresh
+   account triggers nothing. Freshness is classified with the account's
+   expected interval exactly as the surfaces classify it, so the trigger
+   fires on what the operator sees as "(stale)".
+2. It walks the account's **active paths** cheapest first (below). A path
+   runs only when the collector's standing allows a call (not stopped by a
+   sign-out, not backing off, its own pacing passed) and its last attempt
+   for the account is at least `auto-refresh-after` old: a path that just
+   failed or answered "unsupported" is not called again every tick. The
+   per-host cap applies as for any call. A path that served the account ends
+   the turn; one that could not serve it (an expired access token, a sign-out,
+   unsupported) passes the turn to the next path, as a scheduled turn does.
+3. The call runs in the background on the scheduler's task: the status call
+   (`GET /account-limits`, `ah credentials status`) never waits for it. It
+   returns the stored reading at once and marks the account as
+   [refreshing](#in-flight-refreshes); the new windows reach the store, and
+   SSE subscribers, when the call ends.
+
+A stale turn does not apply rule 5 (a stale account has no fresh passive
+reading to skip on), never runs a fallback exercise, and does not move the
+adaptive due time of an ordinary turn beyond what a successful reading
+moves it to. `auto-refresh = false` turns the stale turn off and restores
+the AL10 behaviour (unattended refresh only with `refresh-enabled`).
+
+**Active paths, per account type.**
+
+| Account                                                             | Active path (cheapest first)                                                              | Cost                              | When stale                                              |
+| ------------------------------------------------------------------- | ----------------------------------------------------------------------------------------- | --------------------------------- | ------------------------------------------------------- |
+| Claude Code `/login` (OAuth), Codex ChatGPT login, Gemini CLI login | the rank-2 usage API (`/api/oauth/usage`, `/backend-api/wham/usage`, `retrieveUserQuota`) | none: no inference                | refreshed freely, at most once per `auto-refresh-after` |
+| Copilot, OpenRouter accounts with a usage collector (AL14)          | the rank-2 usage API                                                                      | none                              | the same                                                |
+| Any account, where the device enabled them                          | then `agent_screen` (`agent-screen-enabled`), then `browser_page` (`browser-enabled`)     | no quota; a process or a page     | the same, under their own pacing                        |
+| Claude setup token (`user:inference` only)                          | `anthropic.unified_probe` (rank 5), after any enabled browser page                        | **one minimal inference request** | only within the probe's bounds (below)                  |
+| API keys, Gemini API key, no limit source                           | none: the proxy's headers when used                                                       | -                                 | nothing to do                                           |
+
+An account with an OAuth login gets free, immediate refresh through its usage
+API; a setup-token account gets the bounded probe only. For an account the
+operator checks often, an OAuth login is the better credential.
+
+**The setup-token probe.** `anthropic.unified_probe`
+(`ah_account_limits::probe::AnthropicUnifiedProbeCollector`, rank
+`quota_probe`) supports exactly one account type: limit provider `anthropic`,
+credential kind `long-lived-issued-token` (a `claude setup-token`), with an
+`authorization` header. It never serves a Claude OAuth login (whose usage
+API is free) or an API key. One collection is one request:
+
+- `POST https://api.anthropic.com/v1/messages`, with the account-bound
+  `authorization: Bearer <setup token>` header that `provider_headers` builds
+  and the fixed headers `anthropic-version: 2023-06-01`, `anthropic-beta:
+oauth-2025-04-20` and `content-type: application/json`;
+- the body `{"model": "claude-haiku-4-5", "max_tokens": 1, "messages":
+[{"role": "user", "content": "ping"}]}`: the smallest request there is, the
+  one `ah_credentials::cdp_mint::probe_organization` already sends to check a
+  freshly minted setup token. Whether the API also asks a setup token for
+  Claude Code's own client headers is **U** (that probe sends none); the live
+  step confirms it.
+- The answer's headers go through the proxy capture's own path: the header
+  table `ah_account_limits::headers::read_limit_headers` and
+  `HeaderWindow::into_observation`, so the windows are `proxy_header`
+  observations of the `anthropic-ratelimit-unified` family, exactly what the
+  proxy records for the account's own traffic. A `200` and a `429` are both
+  read (a limited account's `429` carries the `rejected` status and the
+  reset); `Retry-After` backs the probe off. The response body is drained up
+  to 64 KiB and discarded unread; nothing of it, and no header value, is
+  logged. A `401` stops the probe for the account until its credential
+  changes (`Invalid`); a `403` is `no_usage_scope`; a 5xx or another status
+  is a transport error with exponential backoff. A `200` or `429` with no
+  unified header records no window and is a transport error of code
+  `no_limit_headers` (exponential backoff), so a provider that stops sending
+  the headers is not probed again every interval.
+- **No proxy process.** The daemon makes the call itself rather than through
+  a running `llm-api-proxy`: the daemon is not a proxy client, a proxy would
+  add a process and a credential hop for no extra fidelity, and the code that
+  turns the headers into windows is the proxy's. (Deviation from the
+  operator's wording "through the proxy", recorded in AL25.)
+
+**Its bounds** (`[credentials.account-limits.probe]`; the defaults follow
+`fallback-exercise.device-class`, the one key that makes a device a
+development machine, AL23):
+
+| Key                | Production default | Development default | Applies to                                         | Security-critical                                    |
+| ------------------ | ------------------ | ------------------- | -------------------------------------------------- | ---------------------------------------------------- |
+| `enabled`          | `false`            | `true`              | unattended probes (a stale turn)                   | `BoolSafe(false)`: a repository may only turn it off |
+| `min-interval`     | `1h`               | `15m`               | every probe of one account, `--refresh` included   | `TrustedScopesOnly`                                  |
+| `stale-after`      | `6h`               | `1h`                | unattended: the newest window's age (or no window) | `TrustedScopesOnly`                                  |
+| `max-per-day`      | `4`                | `48`                | unattended probes per device, rolling 24 h         | `TrustedScopesOnly`                                  |
+| `exclude-accounts` | `[]`               | `[]`                | every probe (`claude:<name>` or the bare name)     | `GrowIsTightening`: a repository may only add        |
+
+- **Why off in production.** A probe spends quota from the very window it
+  reads, which AL-AREQ11 exists to prevent; an operator near a limit should
+  not lose a request to the dashboard by default. A production operator can
+  still read a setup-token account on demand (`--refresh`), and can turn
+  unattended probes on with one trusted key. Development devices, where the
+  operator wants the dashboard live while working on Agent Harbor, probe a
+  stale account once an hour at most, and at most 48 times a day across all
+  accounts.
+- **Spending bound.** Per account at most `24h / min-interval` probes a day
+  (24 in production with `--refresh` in a loop, 96 on a development device),
+  each of at most one output token and a handful of input tokens; per device
+  at most `max-per-day` unattended ones. Manual probes count toward the day's
+  total but are not refused by it.
+- **An explicit refresh always may probe** (`--refresh`, `refresh-usage`, the
+  WebUI button, the refresh POSTs): it is operator-initiated, so
+  `enabled = false` does not refuse it. It is still refused, with `409`, for
+  an opted-out account (`no_collector`, `detail: probe_excluded`) and within
+  the account's `min-interval` (`backoff`, `until_ms` the end of the
+  interval, `detail: probe_min_interval`).
+- **Never for an unhealthy credential.** No probe runs while the probe is
+  stopped (a `401`) or backing off for the account, while the registry status
+  of the account is not `active`, or while `ah credentials verify` is backing
+  off after failures (`telemetry.next_verify_after` in the future with
+  `consecutive_failures > 0`). Such an account is refused with
+  `credential_unavailable` and `detail: credential_unhealthy`.
+- **Configuration errors.** A probe duration that is not a duration or is
+  under a minute, a `max-per-day` that is not a whole number, and an
+  untrusted scope's value are reported by key and scope (never the value)
+  and the class default applies, as for the fallback exercise.
+
+**In-flight refreshes.** <a id="in-flight-refreshes"></a> The scheduler keeps, in
+memory, every refresh it is running per account (a scheduled, stale or
+manual turn, the probe included; not a fallback exercise, which records
+nothing): when it started, the collector it is calling and its trigger
+(`scheduled`, `stale`, `manual`). A manual refresh is marked from the moment
+its POST is accepted. REST serves it as an optional `refreshing` object on
+the account (below), the CLI prints `refreshing…` with the age, and the WebUI
+card shows "Refreshing… (started 12s ago)". Unattended refreshes also emit
+`refresh_started` and `refresh_finished` on the SSE stream, with
+`trigger` set and a `refresh_id` that no POST answered, so a client that
+tracks its own refresh ids ignores them.
+
+**The hook a later milestone extends (AL-FALLBACK-TELEMETRY, not built).**
+The stale turn is one function over the account's ordered active-path chain
+(`AccountLimitsScheduler::stale_turn` and `active_paths`), and every refresh
+reports to one in-memory activity stream (`RefreshActivity`, `started` and
+`finished` with the trigger, the collector, the outcome and whether the turn
+fell back). A later milestone can build the WebUI's live refresh over the SSE
+stream (the events already carry `trigger`), extend the chain on an active
+failure to `provider_api` → `browser_page` → `agent_output` and attach a
+breakage report to every fallback taken (through `SchedulerBreakage`), with
+no change to the trigger, the bounds or the surfaces specified here.
+
+**Design linkage (CRED-SEL).** This cadence and the account-selection
+decisions of [Credentials-Management.md](Credentials-Management.md) are one
+design. OD-1 admits further quota-free reads to the collectors one
+allow-list entry at a time; each such read joins the active-path chain above
+with no further decision, and the staleness trigger is its cadence. OD-16
+starts the selection modes at `off`, and the probe's production default is
+off for the same reason; OD-3 keeps capture-all off, and the probe records
+only the limit headers through the capture's own parser, never a body.
 
 #### Never logs in
 
@@ -2225,6 +2431,16 @@ collector it disagreed with in its last three or more exercises in a row.
 Each is omitted while unset, so a client of an older server reads them as
 absent.
 
+An account with a refresh in flight (AL25,
+[In-flight refreshes](#in-flight-refreshes)) also carries `refreshing:
+{started_at_ms, collector?, trigger}` (`trigger` one of `scheduled`,
+`stale`, `manual`; `collector` omitted while a manual refresh waits for its
+turn), in the list, the one-account route and the SSE `snapshot`; it is
+omitted otherwise, and the offline reading of the CLI never has it.
+`refresh_started` and `refresh_finished` gain an optional `trigger`, set on
+the events of unattended refreshes. `refresh_finished` of a probe names the
+collector `anthropic.unified_probe`.
+
 `account_id` is percent-encoded in paths (`claude%3Awork-a`).
 
 **Change detection for SSE.** The proxy writes observations straight into
@@ -2437,9 +2653,20 @@ up: one grace of at most 20 s for the whole command, never past the
 timeout), waits for each `refresh_finished` within the timeout, and then
 prints the view as without `--refresh`. Each account's outcome is one
 line on stderr in plain words, so `--json` stays the list alone; an account
-that cannot be refreshed (no collector, a setup token, a backoff, an
-expired access token) is reported, not an error. With no daemon reachable it
+that cannot be refreshed (no collector, a backoff, an expired access token)
+is reported, not an error. With no daemon reachable it
 prints the stored state and exits non-zero.
+
+As built (AL25): a setup-token Claude account is refreshed by the probe
+(`refresh claude:<name>: refreshed by a one-token probe of the Messages API (2
+windows)`), whether or not unattended probes are on; within its
+`probe.min-interval` it prints `not refreshed: probed recently; next probe
+allowed at 14:32`, and an opted-out account `not refreshed: probes are
+turned off for this account (credentials.account-limits.probe.exclude-accounts)`.
+Without `--refresh` the table never waits: an account whose refresh is in
+flight shows `refreshing…` after its age (`3h proxy (stale) · refreshing…`),
+and the single-account view adds a `Refreshing:` line with its start, trigger
+and collector.
 
 The default table has one row per account and one column per common window
 (as revised by AL4b, below):
@@ -2611,7 +2838,10 @@ The page shows:
   - **Provenance**: the source (proxy, API, browser, agent output), the age
     with a freshness badge (fresh, stale), and the device. A collector
     problem shows as a note, for example "Collector needs update (drift)"
-    or "Backoff until 14:20 (provider throttled)".
+    or "Backoff until 14:20 (provider throttled)". While a refresh is in
+    flight (AL25, the account's `refreshing`) the card notes "Refreshing…
+    (started 12s ago)". A setup-token card notes that an OAuth login is
+    refreshed for free, and that this one is read by a bounded probe.
   - **Availability**: "Available now", "Available in 22m", "No data yet"
     (a provider with a readable source, nothing observed yet; AL4b) or
     "Unknown (signed out)".
@@ -2703,7 +2933,17 @@ Provider endpoints are replaced by **fixture providers** in
   (AL24);
 - inference endpoints that return the Anthropic unified and Codex header
   families on 200 responses, for the proxy tests. They count their calls,
-  and every agent-screen test asserts that count is zero (AL-AREQ11).
+  and every agent-screen test asserts that count is zero (AL-AREQ11). AL25's
+  probe tests assert the opposite bound against the same endpoint: exactly
+  the probes the bounds allow, each recorded with its `max_tokens` and
+  message count (never its content), so a probe that grew is caught.
+
+Since the staleness trigger (AL25) refreshes a stale account with no flag, a
+test daemon could otherwise send an invented credential to a real provider:
+a `test-support` build of the daemon whose base-URL override names no
+loopback fixture calls `http://127.0.0.1:9` (the discard port, where every
+call fails to connect) instead of the provider's origin
+(`ah_account_limits::api_collectors::TEST_SUPPORT_UNREACHABLE_BASE_URL`).
 
 The agent-screen collector (AL19) has two kinds of fixture. **Screen
 fixtures** are terminal snapshots (the emulator's text grid) of each known
@@ -2800,7 +3040,11 @@ credentials status --refresh` says so for each such account. Whether the
    following the existing `credentials.usage-refresh.enabled` and the
    operator's "opt-in". Rank-2 collectors cost no tokens, so the developer
    may prefer it on for the provider-API collectors only, keeping the
-   browser opt-in.
+   browser opt-in. AL25 (operator, 2026-10-25) answers the part that
+   mattered: `auto-refresh`, on by default, refreshes a stale account through
+   its quota-free path whether or not `refresh-enabled` is on, so
+   `refresh-enabled` now only adds the adaptive cadence for accounts that are
+   not stale yet.
 4. **Decision Needed: which device daemon runs the scheduler.** A server
    never runs it (see [Refresh scheduler](#refresh-scheduler)); the question
    is only which of the operator's device daemons do.
@@ -2876,6 +3120,15 @@ credentials status --refresh` says so for each such account. Whether the
    not support a setup-token-only account and never starts the agent for
    one. AL19's live step (step 4) reports what `/usage` shows under a setup
    token; until then Option A stands as built.
+
+   **Decided (operator, 2026-10-25): Option B, bounded** (AL25,
+   [Staleness-triggered refresh](#staleness-triggered-refresh-and-the-setup-token-probe)).
+   The probe is per device class rather than opt-in per account: off
+   unattended on a production device, on (hourly at most) on a development
+   device, always allowed on an explicit refresh, with a per-account opt-out
+   (`probe.exclude-accounts`). Option D (a non-inference call carrying the
+   headers) stays open: if a live check finds one, it replaces the probe's
+   request and the exception to AL-AREQ11 goes away.
 
 8. **Decision Needed (owner of [Breakage-Ingestion-API.md](Breakage-Ingestion-API.md)):
    reporting a fallback disagreement.** Report contract v1 has no error
@@ -2964,7 +3217,7 @@ token>`. The collector sends the stored GitHub token as `Bearer`,
 
 ## Planned Changes
 
-All of this document is planned work. Milestones AL1-AL24 in
+All of this document is planned work. Milestones AL1-AL25 in
 [2026-10-21-Account-Limits-Dashboard.milestones.org](../milestones/2026-10-21-Account-Limits-Dashboard.milestones.org)
 implement it in dependency order. A read-only dashboard lands first, and
 the collectors follow:
@@ -2991,7 +3244,15 @@ the collectors follow:
 5. **Multi-device synchronization (AL15-AL17).** The ingest endpoint and
    the proxy buffer sink (AL15, pulled ahead for AL2c), workstation sync
    with the server (AL16), and executor and remote-proxy reporting (AL17).
-6. **Deferrable (AL18, AL19b, AL20, AL21).** History retention tiers and
+6. **Liveness (AL25, AL-AUTO-REFRESH, operator priority 2026-10-25).** A
+   stale reading triggers a refresh through the account's quota-free path,
+   setup-token Claude accounts are read by the bounded probe (unattended
+   within its bounds, on `--refresh` always), and every surface marks a
+   refresh in flight; see
+   [Staleness-triggered refresh](#staleness-triggered-refresh-and-the-setup-token-probe).
+   AL-FALLBACK-TELEMETRY (live refresh in the WebUI, the fallback chain on
+   an active failure, a breakage report per fallback) extends its hook later.
+7. **Deferrable (AL18, AL19b, AL20, AL21).** History retention tiers and
    `--history` (AL18), the passive agent limit messages (AL19b), the
    DeepSeek, Kimi and Z.ai collectors (AL20), and the Electron menu entry
    and notifications (AL21).

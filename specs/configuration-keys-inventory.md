@@ -373,6 +373,37 @@ Configuration keys (re-read on every scheduler tick):
     Account-Limits-Dashboard.md §"Fallback exercise"
 - `credentials.account-limits.fallback-exercise.max-per-day` (whole number or string, default 12) - At most this many exercise runs per device per rolling day
   - **Sources**: Account-Limits-Dashboard.md §"Fallback exercise"
+- `credentials.account-limits.auto-refresh` (boolean or `"true"`/`"false"`, default `true`) -
+  A stale reading triggers a refresh through the account's quota-free path, whether or not
+  `refresh-enabled` is on (milestone AL25)
+  - **Sources**: Configuration.md §"`[credentials.account-limits]` Section",
+    Account-Limits-Dashboard.md §"Staleness-triggered refresh and the setup-token probe"
+- `credentials.account-limits.auto-refresh-after` (duration, default `"15m"`; at least 1
+  minute) - A stale reading triggers a refresh once its newest window is this old, and a path
+  is tried again for the account no sooner than this
+  - **Sources**: Account-Limits-Dashboard.md §"Staleness-triggered refresh and the setup-token probe"
+- `credentials.account-limits.probe.enabled` (boolean or string; unset: `false` on a production
+  device, `true` on a development device; **security-critical**, `BoolSafe(false)`) -
+  Unattended setup-token probes; an explicit refresh may probe either way. A repository scope may
+  only turn it off
+  - **Sources**: Configuration.md §"`[credentials.account-limits]` Section",
+    Account-Limits-Dashboard.md §"Staleness-triggered refresh and the setup-token probe"
+- `credentials.account-limits.probe.min-interval` (duration; unset: `"1h"` production, `"15m"`
+  development; at least 1 minute; **security-critical**, `TrustedScopesOnly`) - The least
+  time between two probes of one account, explicit refreshes included
+  - **Sources**: Account-Limits-Dashboard.md §"Staleness-triggered refresh and the setup-token probe"
+- `credentials.account-limits.probe.stale-after` (duration; unset: `"6h"` production, `"1h"`
+  development; at least 1 minute; **security-critical**, `TrustedScopesOnly`) - An unattended
+  probe runs only when the account's newest window is this old, or it has none
+  - **Sources**: Account-Limits-Dashboard.md §"Staleness-triggered refresh and the setup-token probe"
+- `credentials.account-limits.probe.max-per-day` (whole number or string; unset: 4 production,
+  48 development; **security-critical**, `TrustedScopesOnly`) - At most this many unattended
+  probes per device per rolling day
+  - **Sources**: Account-Limits-Dashboard.md §"Staleness-triggered refresh and the setup-token probe"
+- `credentials.account-limits.probe.exclude-accounts` (array of `"claude:<name>"` or bare names,
+  default empty; **security-critical**, `GrowIsTightening`) - Accounts never probed, not even
+  on an explicit refresh; a repository scope may only add entries
+  - **Sources**: Account-Limits-Dashboard.md §"Staleness-triggered refresh and the setup-token probe"
 - `credentials.usage-refresh.enabled` / `interval-seconds` - Aliases of `refresh-enabled` and
   `base-interval`, also read by `ah credentials refresh-usage`
   - **Sources**: Configuration.md §"`[credentials.account-limits]` Section"

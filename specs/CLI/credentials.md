@@ -564,16 +564,26 @@ OPTIONS
                                 refresh went: "refreshed from the provider API
                                 (N windows)", or why it was not refreshed: "no
                                 refresh source yet" (no collector supports the
-                                account: Codex and Gemini until AL12b, API keys),
-                                "no refresh source: a Claude setup token cannot
-                                read the usage API ..." (Claude Code itself never
-                                calls it with one), "backing off until HH:MM", "the
+                                account: API keys), "backing off until HH:MM", "the
                                 access token has expired; it is renewed the next
                                 time the agent runs", "the stored credential is
                                 encrypted ...". An account that cannot be
                                 refreshed is not an error. With no daemon
                                 reachable, the stored state is printed and the
                                 command exits non-zero ("no refresh was made").
+                                A Claude setup-token account, which has no
+                                quota-free usage API, is refreshed by one
+                                bounded probe of the Messages API (max_tokens 1)
+                                whose limit headers are recorded (milestone
+                                AL25): "refreshed by a one-token probe of the
+                                Messages API (N windows)". It is allowed even
+                                with credentials.account-limits.probe.enabled
+                                off (an explicit refresh is the operator's), but
+                                at most once per account per probe.min-interval
+                                ("not refreshed: probed recently; next probe
+                                allowed at HH:MM") and never for an account in
+                                probe.exclude-accounts ("not refreshed: probes
+                                are turned off for this account ...").
   --timeout-seconds <N>         The longest wait for --refresh (default 120,
                                 1-3600). Accounts still running then are
                                 reported as such and the stored state is shown.
@@ -664,7 +674,17 @@ OUTPUT
   account has a session or a factor.
 
   AGE is the newest observation's age and source ("3m proxy"), with
-  "(stale)" when it is older than its freshness budget.
+  "(stale)" when it is older than its freshness budget. A stale reading is
+  not only marked: the daemon refreshes it in the background through the
+  account's active path (milestone AL25; Account-Limits-Dashboard.md
+  § "Staleness-triggered refresh and the setup-token probe"), and the command
+  never waits for that. While a refresh of the account is in flight, AGE
+  ends with " · refreshing…" ("3h proxy (stale) · refreshing…", "— ·
+  refreshing…" before the first reading), and the single-account view adds
+  "Refreshing  since 12s (stale, anthropic.oauth_usage)". An account with an
+  OAuth login is refreshed for free through its usage API; a setup-token
+  account only by the bounded probe, so prefer an OAuth login for accounts
+  checked often.
 
   Width: with PLAN hidden, no inline provider and no stale reading, a table
   like the one above, with one extra window under OTHER, fits 120 columns. On a terminal the table is fitted to
@@ -730,7 +750,8 @@ DESCRIPTION
   with credentials.account-limits.refresh-enabled (and its alias
   credentials.usage-refresh.enabled) off; those keys govern unattended
   refresh only. It returns after the one pass: the foreground loop it used
-  to run is gone.
+  to run is gone. Like `status --refresh` it covers every account type: a
+  Claude setup-token account is read by the bounded probe (milestone AL25).
 
 OPTIONS
   --once                        Accepted and ignored (every run is one pass)
