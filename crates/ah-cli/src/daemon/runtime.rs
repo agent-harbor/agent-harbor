@@ -169,6 +169,11 @@ pub struct UnifiedServerConfig {
     /// hub and the executor gateway are servers and never run it
     /// (`specs/Account-Limits-Dashboard.md` § Refresh scheduler).
     pub account_limits_scheduler: bool,
+    /// The server `[llm-proxy]` section (`specs/Configuration.md`
+    /// § "`[llm-proxy]` Section (server)"), taken from the configuration the
+    /// command already loaded ([`crate::llm_proxy_client::server_llm_proxy_section`]).
+    /// `None` loads the configuration when the server starts.
+    pub llm_proxy: Option<ah_rest_server::config::TomlLlmProxyConfig>,
 }
 
 fn nonempty_env(name: &str) -> Option<String> {
@@ -681,6 +686,7 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
         token_signing_key,
         recording_upload_tokens,
         account_limits_scheduler,
+        llm_proxy,
     } = config;
 
     // Account limits (AL11): the REST refresh routes run on the refresh
@@ -1185,6 +1191,19 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
         .with_inbound_email_process_env()
         .map_err(anyhow::Error::msg)
         .context("reading the inbound message API keys")?;
+        // The server `[llm-proxy]` section reaches the REST stack through the
+        // same `ServerConfig` method `ah-rest-server --config` uses
+        // (decision Q29: `allow-plain-http` lifts `llm_proxy_plain_http_refused`).
+        let llm_proxy =
+            llm_proxy.unwrap_or_else(crate::llm_proxy_client::configured_server_llm_proxy_section);
+        server_config.apply_llm_proxy_section(&llm_proxy);
+        if server_config.llm_proxy_allow_plain_http {
+            warn!(
+                "[llm-proxy] allow-plain-http is on: device and service proxy tokens are issued \
+                 to requests that reach this server over plain HTTP from another host, in clear \
+                 text; only for a network that protects the traffic itself"
+            );
+        }
         // Executor enrollment (including Fleet Connect M1's self-enroll mint)
         // is configured through the same `AH_EXECUTOR_*` environment the
         // standalone `ah-rest-server` binary reads, so a host configured once
@@ -3327,6 +3346,7 @@ mod tests {
             token_signing_key: None,
             recording_upload_tokens: None,
             account_limits_scheduler: false,
+            llm_proxy: None,
         };
 
         assert_send(run_unified_server(config));

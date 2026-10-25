@@ -37,6 +37,16 @@
 //! agy's keyring-unavailable markers, which are fresh, so agy reads neither
 //! the managed home's login nor the OS keyring.
 //!
+//! Gemini CLI's Google login (decision Q48) is served the same way. Gemini
+//! CLI reads its login from `oauth_creds.json` and its auth type from
+//! `settings.json`, both in `.gemini` of `GEMINI_CLI_HOME` (else `HOME`), so
+//! its session-scoped directory is a whole `HOME` too
+//! ([`write_gemini_placeholder_home`]): every entry of the prepared home is
+//! linked except `.gemini`, which links every entry except the login, the
+//! cached account and the settings; the login is the placeholder, the
+//! settings a copy of the prepared ones selecting the Google login, and the
+//! cached account absent (it belongs to the device's own login).
+//!
 //! The placeholder carries no secret: its refresh token is
 //! `ah-proxy-managed`, which the proxy answers itself on the intercepted
 //! token endpoint hosts, and its tokens are unsigned JWT-shaped placeholders a
@@ -258,6 +268,9 @@ pub(crate) fn write_placeholder_home(
     if agent == AgentSoftware::AntiGravity {
         return write_agy_placeholder_home(prepared, descriptor, &bytes, out_dir);
     }
+    if agent == AgentSoftware::Gemini {
+        return write_gemini_placeholder_home(prepared, descriptor, &bytes, out_dir);
+    }
     let (var, _) = config_dir_of(agent)
         .ok_or_else(|| anyhow::anyhow!("no login can be held for `{}`", agent.cli_arg()))?;
     let login_file = descriptor.native_login_file();
@@ -354,6 +367,100 @@ fn write_agy_placeholder_home(
             ("HOME", dir.clone()),
             ("USERPROFILE", dir.clone()),
             ("GEMINI_DIR", dir.join(".gemini")),
+        ],
+        dir,
+    })
+}
+
+/// Gemini CLI's cached Google account (`google_accounts.json`): the
+/// device's own login's e-mail, which a session on the proxy's login must
+/// not inherit.
+const GEMINI_ACCOUNTS_FILE: &str = "google_accounts.json";
+
+/// Gemini CLI's settings file in `.gemini`.
+const GEMINI_SETTINGS_FILE: &str = "settings.json";
+
+/// The prepared Gemini `settings.json` at `source` (an empty object when it
+/// is missing or not a JSON object) with `security.auth.selectedType` set to
+/// the Google login: Gemini CLI takes the auth type from its settings before
+/// its environment, so a session the adapter prepared for an API key (or
+/// none) would not read the placeholder login otherwise.
+fn gemini_session_settings(source: Option<&Path>) -> anyhow::Result<Vec<u8>> {
+    let mut settings = source
+        .and_then(|path| std::fs::read(path).ok())
+        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+        .filter(serde_json::Value::is_object)
+        .unwrap_or_else(|| serde_json::json!({}));
+    let security = settings
+        .as_object_mut()
+        .map(|root| root.entry("security").or_insert_with(|| serde_json::json!({})))
+        .filter(|security| security.is_object());
+    let Some(security) = security else {
+        anyhow::bail!("the prepared Gemini settings' `security` is not an object");
+    };
+    let auth = security
+        .as_object_mut()
+        .map(|security| security.entry("auth").or_insert_with(|| serde_json::json!({})));
+    match auth.and_then(serde_json::Value::as_object_mut) {
+        Some(auth) => {
+            auth.insert(
+                "selectedType".to_string(),
+                serde_json::Value::String(
+                    ah_agents::gemini::LOGIN_WITH_GOOGLE_AUTH_TYPE.to_string(),
+                ),
+            );
+        }
+        None => anyhow::bail!("the prepared Gemini settings' `security.auth` is not an object"),
+    }
+    serde_json::to_vec_pretty(&settings).context("serialise the session's Gemini settings")
+}
+
+/// [`write_placeholder_home`] for Gemini CLI: a session-scoped `HOME`
+/// mirroring the prepared one (module documentation). `.gemini` is a real
+/// directory linking every entry of its counterpart except
+/// `oauth_creds.json`, `google_accounts.json` and `settings.json`; `login`
+/// (the placeholder `oauth_creds.json`) and the session's settings
+/// ([`gemini_session_settings`]) are written there. `HOME`, `USERPROFILE`
+/// and `GEMINI_CLI_HOME` point at the directory.
+fn write_gemini_placeholder_home(
+    prepared: &std::process::Command,
+    descriptor: &PlaceholderDescriptor,
+    login: &[u8],
+    out_dir: &Path,
+) -> anyhow::Result<PlaceholderHome> {
+    let source_home =
+        command_env(prepared, "HOME").filter(|home| !home.is_empty()).map(PathBuf::from);
+    let root = session_root(prepared, out_dir);
+    let dir = root.join(format!("held-login-{}", uuid::Uuid::new_v4().simple()));
+    create_private_dir(&dir)?;
+    let gemini_dir = dir.join(".gemini");
+    create_private_dir(&gemini_dir)?;
+    let login_file = descriptor.native_login_file();
+    #[cfg(unix)]
+    if let Some(source) = &source_home {
+        link_entries(source, &dir, |name| {
+            name == ".gemini" || name == ".agent-harbor"
+        })?;
+        let skipped = [login_file, GEMINI_ACCOUNTS_FILE, GEMINI_SETTINGS_FILE];
+        link_entries(&source.join(".gemini"), &gemini_dir, |name| {
+            skipped
+                .iter()
+                .any(|skip| name == *skip || name.starts_with(&format!("{skip}.")))
+        })?;
+    }
+    let settings = gemini_session_settings(
+        source_home
+            .as_ref()
+            .map(|home| home.join(".gemini").join(GEMINI_SETTINGS_FILE))
+            .as_deref(),
+    )?;
+    write_private_file(&gemini_dir.join(GEMINI_SETTINGS_FILE), &settings)?;
+    write_private_file(&gemini_dir.join(login_file), login)?;
+    Ok(PlaceholderHome {
+        vars: vec![
+            ("HOME", dir.clone()),
+            ("USERPROFILE", dir.clone()),
+            ("GEMINI_CLI_HOME", dir.clone()),
         ],
         dir,
     })
@@ -629,6 +736,118 @@ mod tests {
             write_placeholder_home(&prepared, AgentSoftware::Codex, &descriptor, &out, now())
                 .expect("second");
         assert_ne!(second.dir, home.dir);
+    }
+
+    /// Decision Q48: Gemini CLI's session home links the prepared home and
+    /// its `.gemini` (history, extensions) but never the device's own login
+    /// or cached account; its login is the placeholder, its settings the
+    /// prepared ones with the Google login selected, and `HOME`,
+    /// `USERPROFILE` and `GEMINI_CLI_HOME` point at it.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn gemini_placeholder_home_selects_the_google_login_and_never_links_the_own_login() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let home_dir = temp.path().join("home");
+        let gemini = home_dir.join(".gemini");
+        std::fs::create_dir_all(gemini.join("tmp")).expect("gemini tmp");
+        std::fs::create_dir_all(home_dir.join(".config")).expect("config");
+        std::fs::write(
+            gemini.join("settings.json"),
+            r#"{"security":{"auth":{"selectedType":"gemini-api-key"}},"general":{"disableAutoUpdate":true}}"#,
+        )
+        .expect("settings");
+        std::fs::write(
+            gemini.join("oauth_creds.json"),
+            r#"{"refresh_token":"own"}"#,
+        )
+        .expect("own login");
+        std::fs::write(gemini.join("google_accounts.json"), r#"{"active":"own"}"#)
+            .expect("own account");
+        let mut prepared = std::process::Command::new("gemini");
+        prepared.env("HOME", &home_dir);
+        let home = write_placeholder_home(
+            &prepared,
+            AgentSoftware::Gemini,
+            &PlaceholderDescriptor::gemini_google(),
+            temp.path(),
+            now(),
+        )
+        .expect("placeholder home");
+        assert_eq!(
+            home.vars,
+            vec![
+                ("HOME", home.dir.clone()),
+                ("USERPROFILE", home.dir.clone()),
+                ("GEMINI_CLI_HOME", home.dir.clone()),
+            ]
+        );
+        assert!(home.dir.starts_with(home_dir.join(".agent-harbor/held-login")));
+        let session_gemini = home.dir.join(".gemini");
+        assert!(!std::fs::symlink_metadata(&session_gemini).expect(".gemini").is_symlink());
+        let login: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(session_gemini.join("oauth_creds.json")).expect("login"),
+        )
+        .expect("json");
+        assert!(is_placeholder_login(AgentSoftware::Gemini, &login));
+        assert_eq!(
+            std::fs::metadata(session_gemini.join("oauth_creds.json"))
+                .expect("login")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+        let settings: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(session_gemini.join("settings.json")).expect("settings"),
+        )
+        .expect("json");
+        assert_eq!(
+            settings["security"]["auth"]["selectedType"],
+            "oauth-personal"
+        );
+        assert_eq!(settings["general"]["disableAutoUpdate"], true);
+        assert!(
+            std::fs::symlink_metadata(session_gemini.join("google_accounts.json")).is_err(),
+            "the device's cached account is not inherited"
+        );
+        assert_eq!(
+            std::fs::read_link(session_gemini.join("tmp")).expect("tmp link"),
+            gemini.join("tmp")
+        );
+        assert_eq!(
+            std::fs::read_link(home.dir.join(".config")).expect("config link"),
+            home_dir.join(".config")
+        );
+        // The managed home's own files are untouched.
+        assert!(
+            std::fs::read_to_string(gemini.join("oauth_creds.json"))
+                .expect("own")
+                .contains("own")
+        );
+        assert!(
+            std::fs::read_to_string(gemini.join("settings.json"))
+                .expect("own settings")
+                .contains("gemini-api-key")
+        );
+
+        // No prepared settings: the session's select the Google login alone.
+        let bare = gemini_session_settings(None).expect("settings");
+        let bare: serde_json::Value = serde_json::from_slice(&bare).expect("json");
+        assert_eq!(
+            bare,
+            serde_json::json!({ "security": { "auth": { "selectedType": "oauth-personal" } } })
+        );
+        // A descriptor for another agent is refused.
+        assert!(
+            write_placeholder_home(
+                &prepared,
+                AgentSoftware::Gemini,
+                &PlaceholderDescriptor::agy_google(),
+                temp.path(),
+                now(),
+            )
+            .is_err()
+        );
     }
 
     #[test]

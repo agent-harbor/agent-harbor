@@ -1905,6 +1905,7 @@ them identically:
 
   Optional request headers:
   - `X-AH-Frame-Count`: integer count of frames in this batch. Used as a sanity check; the server may reject mismatched batches with `400 Bad Request`.
+  - `X-AH-Recording-Generation`: required for an _imported_ session (`POST /api/v1/sessions/import` below), ignored for any other: the `recording_generation` of the registration the upload belongs to. Without it the append is `400`; naming another generation than the stored one (an upload a re-import superseded) it is `409 Conflict` with `{"error": "stale recording generation", "recording_generation": <stored>, "received_recording_generation": <sent>}`, and nothing is written. The client registers again. [Fleet-Session-Archive.md §3](../Fleet-Session-Archive.md#3-import-flow), "Recording generation", has the serialization with the re-import's truncation.
 
   Earlier drafts of this endpoint accepted a JSON body with `frames` (base64-encoded) and `lastEventSeq` fields. That encoding has been retired in favor of the raw binary upload because (a) AHR frames are already a binary format on disk, so base64 inflates the upload by ~33% with no benefit, and (b) the JSON envelope forces both leader and server to allocate the entire batch in memory before parsing. Servers MAY accept the legacy JSON body indefinitely for backward compatibility — when received, it MUST behave identically to a binary upload of the decoded `frames` bytes with `lastEventSeq` moved into the `X-AH-Last-Event-Seq` header.
 
@@ -1932,7 +1933,7 @@ them identically:
   { "finalizedAt": "2026-04-25T12:30:00Z" }
   ```
 
-  The handler also flushes any registered AHR event writer for the session. Response `501 Not Implemented` if the server has no recordings directory configured.
+  The handler also flushes any registered AHR event writer for the session. Response `501 Not Implemented` if the server has no recordings directory configured. An imported session's finalize carries `X-AH-Recording-Generation` as its appends do, with the same `400` and `409`.
 
 - `POST /api/v1/sessions/import`
 
@@ -1963,11 +1964,12 @@ them identically:
     "converter_version": 1,
     "native_len": 48213,
     "native_sha256": "9f86d0…",
-    "origin_node": "byo-…"
+    "origin_node": "byo-…",
+    "recording_generation": 1
   }
   ```
 
-  `action` is `created`, `verify`, `unchanged`, `append` or `reimport`. Response `409 Conflict` for an older `converter_version` than the stored one, or when a concurrent registration of the same session won; `400` for a malformed registration; `403` for a credential that may not register (a user's credential on a multi-tenant server, which accepts only the executor's `session_import` token); `501` without a recordings directory.
+  `action` is `created`, `verify`, `unchanged`, `append` or `reimport`. `recording_generation` is the value the upload's `X-AH-Recording-Generation` header names; it starts at 1 and rises with every `append` and `reimport`, each of which supersedes the earlier upload. Response `409 Conflict` for an older `converter_version` than the stored one, or when a concurrent registration of the same session won; `400` for a malformed registration; `403` for a credential that may not register (a user's credential on a multi-tenant server, which accepts only the executor's `session_import` token); `501` without a recordings directory.
 
 #### Paginated Event History
 
@@ -5270,8 +5272,9 @@ SHA-256 of a token; its value appears once, in the issue response.
   the real client to whatever the client sent). Forwarding headers are consulted only from a loopback
   peer, and only to refuse. The server has no TLS listener
   of its own, so a TLS deployment terminates TLS in a front end on the same
-  host. The server TOML key `llm-proxy.allow-plain-http = true` lifts the
-  refusal for a network the operator trusts
+  host. The server configuration key `llm-proxy.allow-plain-http = true`
+  (`ah-rest-server --config`, or the configuration `ah server start` loads)
+  lifts the refusal for a network the operator trusts
   ([Remote-LLM-Proxy-Trust.md § Device authentication](../Remote-LLM-Proxy-Trust.md#device-authentication),
   decision Q29).
 - `GET /api/v1/llm-proxy/tokens[?kind=device|service][&device_id=...]` (user

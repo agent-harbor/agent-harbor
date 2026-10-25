@@ -1534,8 +1534,8 @@ pub enum ProviderHostScope {
 /// its devices: the rotating logins it holds (Codex ChatGPT logins at
 /// `auth.openai.com`, `grok login` OIDC logins at `auth.x.ai`, Amp OAuth
 /// logins at `authapi.ampcode.com`, Claude Code's claude.ai logins at
-/// `platform.claude.com`, decision Q40) and agy's Google login
-/// (`oauth2.googleapis.com`, decision Q32).
+/// `platform.claude.com`, decision Q40) and agy's and Gemini CLI's Google logins
+/// (`oauth2.googleapis.com`, decisions Q32 and Q48).
 ///
 /// The remote proxy intercepts them although it injects no credential there:
 /// it answers a device agent's refresh grant that carries the placeholder
@@ -1608,9 +1608,9 @@ pub fn remote_proxy_optional_ca_hosts() -> impl Iterator<Item = &'static str> {
 }
 
 /// The intercepted hosts the device relay forwards to the remote proxy only
-/// for a session whose placeholder login needs them (agy's Google login:
-/// its token endpoint and its identity host, decision Q32), and otherwise
-/// tunnels from the device like any other host.
+/// for a session whose placeholder login needs them (the Google logins of agy
+/// and Gemini CLI: their token endpoint and identity host, decisions Q32 and
+/// Q48), and otherwise tunnels from the device like any other host.
 ///
 /// Google's OAuth and API hosts are used by far more than the agents the
 /// proxy serves: any process the agent starts (`gcloud`, Google client

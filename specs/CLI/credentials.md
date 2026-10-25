@@ -395,6 +395,17 @@ DESCRIPTION
   Claude Code keeps the login in the login Keychain, which Agent Harbor never modifies. A Claude
   API key or setup token is stored as before.
 
+  On that store, `add` and `import` of an `agy` `consumer` login or a `gemini` "Sign in with
+  Google" login (served without custody: Google refresh tokens do not rotate) record the
+  agent's Google OAuth client in the account (`google_oauth_client`), read from the agent
+  installed on this host (`AH_AGY_BINARY` / `AH_GEMINI_BINARY`, else `agy` / `gemini` on
+  `PATH`), so the proxy can refresh the login; the secret is never part of Agent Harbor
+  itself. When none is found a note says so and the login is stored anyway (the proxy
+  then reports `remote_proxy_google_login_needs_login`, `oauth_client_unavailable`, until
+  the command is run where the agent is installed)
+  ([Remote-LLM-Proxy-Google-Logins.md](../Remote-LLM-Proxy-Google-Logins.md), decisions Q32
+  and Q48).
+
   `import opencode` reads OpenCode's logins as OpenCode does: `OPENCODE_AUTH_CONTENT` when it
   holds JSON, else `$XDG_DATA_HOME/opencode/auth.json` (default
   `~/.local/share/opencode/auth.json`). It stores **one account per login it can serve**,
@@ -867,6 +878,14 @@ DESCRIPTION
   `ah credentials unlock`. `--vault-fingerprint` pins the vault the grant must come from
   (`device list` shows it; at least 16 hex digits); a grant from another vault is refused
   before anything is written.
+
+  The posted request and its keypair (the private half sealed under the passphrase) are
+  saved on the host, so the approval may come after `enroll` stopped waiting: when
+  `--wait` runs out the request stays on the server, and running `enroll` again (same
+  server, same passphrase) resumes it: it joins at once if the request was approved,
+  waits again if it is still pending, and deletes the saved request with a message if
+  the server no longer has it (requests expire after one hour, or were removed)
+  (Self-Hosted-Fleet.md § 3.6.1).
 
   `pending` lists the requests waiting for approval with their fingerprints.
   `approve` runs on an enrolled device: it unlocks the vault and wraps its key to the

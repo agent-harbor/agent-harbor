@@ -217,7 +217,7 @@ host satisfies the policy.
 | [Remote-LLM-Proxy-Held-Logins.md](Remote-LLM-Proxy-Held-Logins.md)               | Single-holder ownership of rotating logins: the holder record, the proxy's refresh and journal, failure codes; decisions Q10, Q17, Q21, Q23, Q24    |
 | [Remote-LLM-Proxy-Held-Login-Custody.md](Remote-LLM-Proxy-Held-Login-Custody.md) | How a login reaches the proxy host, retiring the other copies, sync of held logins; decisions Q18, Q19, Q22, Q25                                    |
 | [Remote-LLM-Proxy-Placeholder-Logins.md](Remote-LLM-Proxy-Placeholder-Logins.md) | What the device's agent runs with for a held login, the auth-host interception, how the agents refresh; decisions Q20, Q27                          |
-| [Remote-LLM-Proxy-Google-Logins.md](Remote-LLM-Proxy-Google-Logins.md)           | agy's Google login, served without custody; decision Q32                                                                                            |
+| [Remote-LLM-Proxy-Google-Logins.md](Remote-LLM-Proxy-Google-Logins.md)           | agy's and Gemini CLI's Google logins, served without custody; decisions Q32, Q48                                                                    |
 | [Remote-LLM-Proxy-Cursor.md](Remote-LLM-Proxy-Cursor.md)                         | Cursor API keys exchanged on the proxy host, Cursor logins without custody, the device's placeholder exchange, the Cursor GUI; decisions Q45-Q47    |
 | [Remote-LLM-Proxy-Account-Selection.md](Remote-LLM-Proxy-Account-Selection.md)   | Proxy-side account selection, session affinity, runtime switching and wait-out, the portable repository LLM policy (RLP-AREQ6); decisions Q33-Q38   |
 
@@ -318,6 +318,7 @@ in the file named.
 | Q45 | A Cursor API key is exchanged on the proxy host; the device's exchange of the placeholder is answered by the proxy            | [Cursor § Decisions](Remote-LLM-Proxy-Cursor.md#decisions)                                       |
 | Q46 | A Cursor login is served without custody until its access token expires; its refresh token is never presented                 | [Cursor § Decisions](Remote-LLM-Proxy-Cursor.md#decisions)                                       |
 | Q47 | Remote mode refuses the Cursor GUI; `cursor-gui` sessions do not share `cursor-cli` accounts                                  | [Cursor § Decisions](Remote-LLM-Proxy-Cursor.md#decisions)                                       |
+| Q48 | The proxy serves Gemini CLI's Google login without custody, answering its token-info check and refresh of the placeholder     | [Google logins § Decisions](Remote-LLM-Proxy-Google-Logins.md#decisions)                         |
 
 ## Open Questions
 
@@ -421,6 +422,10 @@ separate network namespaces, decision Q16):
 - agy's Google login is served through the proxy and refreshed there; agy's
   own refresh never reaches Google (Q32,
   [Remote-LLM-Proxy-Google-Logins.md § Verification](Remote-LLM-Proxy-Google-Logins.md#verification)).
+- Gemini CLI's Google login is served and refreshed the same way, its
+  token-info check and placeholder refresh answered by the proxy; a Gemini
+  API key is presented on the Gemini API only; the real Gemini CLI completes
+  a turn on both (Q48, same section).
 - A Cursor API key is exchanged on the proxy host and serves two devices;
   each device's exchange of the placeholder is answered by the proxy and
   never forwarded; a Cursor login is presented without custody; the real

@@ -2,13 +2,18 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! Google OAuth logins the remote LLM proxy serves: agy's Google-account
-//! login (`specs/Remote-LLM-Proxy-Google-Logins.md` § Google OAuth logins (agy), decision
-//! Q32).
+//! login (`specs/Remote-LLM-Proxy-Google-Logins.md`, decision Q32) and Gemini
+//! CLI's "Sign in with Google" login (the same spec, § Gemini CLI, decision
+//! Q48).
 //!
 //! agy keeps its login as a `StoredToken` (a Go `oauth2.Token` wrapped with
 //! an `auth_method`; `specs/3rd-Party-Agents/AntiGravity.md` § Credentials).
-//! Its refresh token is a Google OAuth refresh token, which does **not**
-//! rotate: a refresh returns no new refresh token, and the token stays valid
+//! Gemini CLI keeps its login in `~/.gemini/oauth_creds.json`, the
+//! `Credentials` object of Google's Node client library
+//! (`google-auth-library`: `access_token`, `refresh_token`, `expiry_date` in
+//! milliseconds, `scope`, `token_type`, `id_token`); `ah credentials import
+//! gemini` stores it under the key `oauth_creds.json`. Both refresh tokens
+//! are Google OAuth refresh tokens, which do **not** rotate: a refresh returns no new refresh token, and the token stays valid
 //! until it is revoked or unused for six months
 //! (<https://developers.google.com/identity/protocols/oauth2#expiration>,
 //! [`crate::RefreshTokenSemantics::of`]). So the proxy serves such a login
@@ -16,9 +21,10 @@
 //! copies, unlike [`crate::held`]) and refreshes only its short-lived access
 //! token, itself:
 //!
-//! - [`GoogleLogin::of`] recognises the served shape (`auth_method`
-//!   `consumer`, a refresh token) and tells an agy login the proxy cannot
-//!   serve (`gcp`) from one that is not a Google login at all;
+//! - [`GoogleLogin::of`] recognises the served shapes (agy's `auth_method`
+//!   `consumer` with a refresh token; Gemini CLI's `oauth_creds.json` with a
+//!   refresh token) and tells an agy login the proxy cannot serve (`gcp`)
+//!   from one that is not a Google login at all;
 //! - [`GoogleLogins`] keeps each login's current access token **in memory**
 //!   (keyed by the account and the SHA-256 of the stored refresh token, so a
 //!   re-imported login starts afresh), refreshes it with one refresh in
@@ -27,16 +33,20 @@
 //!   written back: the key file's refresh token stays valid, and leaving the
 //!   file alone keeps the account's vault object stable for sync.
 //!
-//! The refresh grant is agy's own, observed from agy 1.4.5 against a
-//! simulated token endpoint: `POST https://oauth2.googleapis.com/token`,
-//! form-encoded `grant_type=refresh_token`, `refresh_token`, `client_id` and
-//! `client_secret` of agy's Google-account OAuth client. agy does not store
-//! that client, and Agent Harbor never hard-codes the secret (it would be a
-//! committed credential): the client is **recorded alongside the login** in
-//! the account payload (`google_oauth_client`, written by `ah credentials
-//! add` / `import` of an agy login on a proxy store, extracting it from the
-//! installed agy binary — `ah_agents::antigravity::agy_oauth_client`), and
-//! this module reads it from there ([`AgyOauthClient::of_payload`]). When no
+//! The refresh grant is the agents' own, observed from agy 1.4.5 against a
+//! simulated token endpoint and read from Gemini CLI's client library
+//! (`OAuth2Client.refreshTokenNoCache`): `POST
+//! https://oauth2.googleapis.com/token`, form-encoded
+//! `grant_type=refresh_token`, `refresh_token`, `client_id` and
+//! `client_secret` of the agent's installed-app OAuth client. Neither agent
+//! stores that client with its login, and Agent Harbor never hard-codes a
+//! secret (it would be a committed credential): the client is **recorded
+//! alongside the login** in the account payload (`google_oauth_client`,
+//! written by `ah credentials add` / `import` of the login on a proxy store,
+//! extracting it from the installed agent —
+//! `ah_agents::antigravity::agy_google_oauth_client`,
+//! `ah_agents::gemini::gemini_google_oauth_client`), and this module reads it
+//! from there ([`GoogleOauthClient::of_payload`]). When no
 //! client is recorded the login cannot be refreshed and the proxy answers
 //! [`NEEDS_LOGIN`] with the reason `oauth_client_unavailable`. The refresher
 //! tries each recorded secret candidate and caches the one the provider
@@ -59,7 +69,8 @@ use serde_json::Value;
 use crate::held::{ExchangeError, RefreshEndpoints, TRANSIENT_RETRY_INTERVAL, sha256_hex};
 use crate::types::AgentSoftware;
 
-/// Google's OAuth token endpoint, where agy refreshes its login.
+/// Google's OAuth token endpoint, where agy and Gemini CLI refresh their
+/// logins.
 pub const GOOGLE_TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
 
 /// The host of [`GOOGLE_TOKEN_URL`]: intercepted by the remote proxy as an
@@ -81,23 +92,56 @@ pub const AGY_CONSUMER_AUTH_METHOD: &str = "consumer";
 pub const AGY_CONSUMER_CLIENT_ID: &str =
     "1071006060591-tmhssin2h21lcre235vtolojh4g403ep.apps.googleusercontent.com";
 
-/// The account-payload key under which an agy login records its OAuth client
-/// (`{"client_id": "...", "client_secret": "..."}`, the secret a string or an
-/// array of candidates). Written by `ah credentials add` / `import` of an agy
-/// login on a proxy store; read by [`AgyOauthClient::of_payload`].
+/// The public OAuth client id Gemini CLI signs in and refreshes with
+/// (`OAUTH_CLIENT_ID` of `packages/core/src/code_assist/oauth2.ts` in
+/// <https://github.com/google-gemini/gemini-cli>), the default when the
+/// recorded client names none. Like [`AGY_CONSUMER_CLIENT_ID`] it is an
+/// identifier, not a secret; the matching secret is never hard-coded.
+pub const GEMINI_CLIENT_ID: &str =
+    "681255809395-oo8ft2oprdrnp9e3aqf6av3hmdib135j.apps.googleusercontent.com";
+
+/// The key under which `ah credentials import gemini` / `add gemini` store
+/// Gemini CLI's `oauth_creds.json` in the account payload (the file's name,
+/// beside `google_accounts.json` and `settings.json`).
+pub const GEMINI_OAUTH_CREDS_KEY: &str = "oauth_creds.json";
+
+/// The scopes Gemini CLI asks for at sign-in (`OAUTH_SCOPE` of its
+/// `oauth2.ts`), space-separated: the proxy answers them for the
+/// placeholder's token-info lookup and writes them into the placeholder.
+pub const GEMINI_OAUTH_SCOPES: &str = concat!(
+    "https://www.googleapis.com/auth/cloud-platform ",
+    "https://www.googleapis.com/auth/userinfo.email ",
+    "https://www.googleapis.com/auth/userinfo.profile"
+);
+
+/// The account-payload key under which a Google login records its OAuth
+/// client (`{"client_id": "...", "client_secret": "..."}`, the secret a
+/// string or an array of candidates). Written by `ah credentials add` /
+/// `import` of an agy or Gemini CLI login on a proxy store; read by
+/// [`GoogleOauthClient::of_payload`].
 pub const OAUTH_CLIENT_KEY: &str = "google_oauth_client";
 
-/// The reason of a [`NEEDS_LOGIN`] when the agy OAuth client (its secret) is
-/// not recorded with the login and could not be sourced, so the proxy cannot
-/// refresh the Google access token.
+/// The reason of a [`NEEDS_LOGIN`] when the agent's OAuth client (its
+/// secret) is not recorded with the login and could not be sourced, so the
+/// proxy cannot refresh the Google access token.
 pub const OAUTH_CLIENT_UNAVAILABLE: &str = "oauth_client_unavailable";
 
-/// The OAuth client an agy login records, from the account payload. The
-/// secret is never hard-coded; it comes from the agy binary at custody time
-/// (`ah_agents::antigravity::agy_oauth_client`). `Debug` redacts the secret.
+/// The default OAuth client id of `agent`'s Google login.
+pub fn default_client_id(agent: AgentSoftware) -> &'static str {
+    match agent {
+        AgentSoftware::Gemini => GEMINI_CLIENT_ID,
+        _ => AGY_CONSUMER_CLIENT_ID,
+    }
+}
+
+/// The OAuth client a Google login records, from the account payload. The
+/// secret is never hard-coded; it comes from the installed agent at custody
+/// time (`ah_agents::antigravity::agy_google_oauth_client`,
+/// `ah_agents::gemini::gemini_google_oauth_client`). `Debug` redacts the
+/// secret.
 #[derive(Clone, PartialEq, Eq)]
-pub struct AgyOauthClient {
-    /// The OAuth client id (defaults to [`AGY_CONSUMER_CLIENT_ID`]).
+pub struct GoogleOauthClient {
+    /// The OAuth client id ([`default_client_id`] when none is recorded).
     pub client_id: String,
     /// The client-secret candidates to try, in order. More than one because
     /// a release can embed several and the binary scan cannot tell which
@@ -105,9 +149,9 @@ pub struct AgyOauthClient {
     pub client_secret_candidates: Vec<String>,
 }
 
-impl std::fmt::Debug for AgyOauthClient {
+impl std::fmt::Debug for GoogleOauthClient {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("AgyOauthClient")
+        f.debug_struct("GoogleOauthClient")
             .field("client_id", &self.client_id)
             .field(
                 "client_secret_candidates",
@@ -117,10 +161,11 @@ impl std::fmt::Debug for AgyOauthClient {
     }
 }
 
-impl AgyOauthClient {
-    /// Build a client from a recorded id and secret(s) (the secret a single
-    /// string or an array). `None` when no non-empty secret is given.
-    pub fn new(client_id: Option<&str>, secret: &Value) -> Option<Self> {
+impl GoogleOauthClient {
+    /// Build a client from a recorded id (else `default_client_id`) and
+    /// secret(s) (the secret a single string or an array). `None` when no
+    /// non-empty secret is given.
+    pub fn new(client_id: Option<&str>, default_client_id: &str, secret: &Value) -> Option<Self> {
         let candidates: Vec<String> = match secret {
             Value::String(one) if !one.trim().is_empty() => vec![one.trim().to_string()],
             Value::Array(many) => many
@@ -139,17 +184,19 @@ impl AgyOauthClient {
             client_id: client_id
                 .map(str::trim)
                 .filter(|id| !id.is_empty())
-                .unwrap_or(AGY_CONSUMER_CLIENT_ID)
+                .unwrap_or(default_client_id)
                 .to_string(),
             client_secret_candidates: candidates,
         })
     }
 
-    /// The client recorded in `payload` under [`OAUTH_CLIENT_KEY`], if any.
-    pub fn of_payload(payload: &Value) -> Option<Self> {
+    /// The client recorded in `payload` under [`OAUTH_CLIENT_KEY`], if any,
+    /// its id defaulting to `default_client_id`.
+    pub fn of_payload(payload: &Value, default_client_id: &str) -> Option<Self> {
         let client = payload.get(OAUTH_CLIENT_KEY)?;
         Self::new(
             client.get("client_id").and_then(Value::as_str),
+            default_client_id,
             client.get("client_secret").unwrap_or(&Value::Null),
         )
     }
@@ -179,8 +226,10 @@ pub const NEEDS_LOGIN: &str = "remote_proxy_google_login_needs_login";
 pub const REFRESH_UNAVAILABLE: &str = "remote_proxy_google_login_refresh_unavailable";
 
 /// The proxy refreshes an access token that expires within this margin. agy
-/// itself (a Go `oauth2.TokenSource`) refreshes ten seconds before `expiry`;
-/// the wider margin keeps a long streaming request inside the token's life.
+/// itself (a Go `oauth2.TokenSource`) refreshes ten seconds before `expiry`,
+/// Gemini CLI (`google-auth-library`'s `eagerRefreshThresholdMillis`) five
+/// minutes before `expiry_date`; the margin keeps a long streaming request
+/// inside the token's life.
 pub const REFRESH_MARGIN: Duration = Duration::from_secs(5 * 60);
 
 /// The lifetime assumed for an access token whose answer names none: the
@@ -196,19 +245,24 @@ fn string_at<'a>(value: &'a Value, path: &[&str]) -> Option<&'a str> {
     current.as_str().map(str::trim).filter(|text| !text.is_empty())
 }
 
-/// An agy Google login the proxy serves. `Debug` redacts the tokens.
+/// A Google login the proxy serves (agy's or Gemini CLI's). `Debug` redacts
+/// the tokens.
 #[derive(Clone)]
 pub struct GoogleLogin {
+    /// The agent whose login this is ([`AgentSoftware::AntiGravity`] or
+    /// [`AgentSoftware::Gemini`]).
+    agent: AgentSoftware,
     refresh_token: String,
     stored_access: Option<(String, DateTime<Utc>)>,
     /// The OAuth client recorded with the login (its secret), or `None` when
     /// none was recorded — then the login cannot be refreshed.
-    client: Option<AgyOauthClient>,
+    client: Option<GoogleOauthClient>,
 }
 
 impl std::fmt::Debug for GoogleLogin {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("GoogleLogin")
+            .field("agent", &self.agent)
             .field(
                 "stored_access_expiry",
                 &self.stored_access.as_ref().map(|(_, expiry)| expiry),
@@ -217,30 +271,46 @@ impl std::fmt::Debug for GoogleLogin {
     }
 }
 
-/// An agy login carrying a refresh token whose shape the proxy does not
-/// serve (an `auth_method` other than `consumer`).
+/// A Google login carrying a refresh token whose shape the proxy does not
+/// serve: an agy `auth_method` other than `consumer`, or a Gemini CLI
+/// credential of another `type` than an OAuth user login (an Application
+/// Default Credentials file of a service account or a workload identity).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UnsupportedGoogleLogin {
-    /// The login's `auth_method` (empty when absent).
+    /// The login's `auth_method` (agy) or `type` (Gemini CLI); empty when
+    /// absent.
     pub auth_method: String,
 }
+
+/// The `type` of a Google OAuth user credential in Google's client
+/// libraries (`authorized_user`); Gemini CLI's own `oauth_creds.json` has no
+/// `type` at all.
+const AUTHORIZED_USER_TYPE: &str = "authorized_user";
 
 impl GoogleLogin {
     /// Recognise `payload`, a stored login of `agent`:
     ///
     /// - `None`: not a Google login carrying a refresh token (another agent,
-    ///   or an agy payload without one); the caller's other rules apply;
-    /// - `Some(Err(..))`: an agy login with a refresh token whose
-    ///   `auth_method` is not `consumer` (a `gcp` login, which agy 1.4.5
-    ///   does not refresh but signs in again for, so its grant is unknown);
+    ///   or an agy or Gemini CLI payload without one, such as a Gemini API
+    ///   key); the caller's other rules apply;
+    /// - `Some(Err(..))`: a Google login with a refresh token whose shape is
+    ///   not served (an agy `gcp` login, which agy 1.4.5 does not refresh but
+    ///   signs in again for, so its grant is unknown; a Gemini CLI credential
+    ///   of another `type` than an OAuth user login);
     /// - `Some(Ok(..))`: a served login.
     pub fn of(
         agent: AgentSoftware,
         payload: &Value,
     ) -> Option<Result<Self, UnsupportedGoogleLogin>> {
-        if agent != AgentSoftware::AntiGravity {
-            return None;
+        match agent {
+            AgentSoftware::AntiGravity => Self::of_agy(payload),
+            AgentSoftware::Gemini => Self::of_gemini(payload),
+            _ => None,
         }
+    }
+
+    /// [`Self::of`] for an agy `StoredToken`.
+    fn of_agy(payload: &Value) -> Option<Result<Self, UnsupportedGoogleLogin>> {
         let refresh_token = string_at(payload, &["token", "refresh_token"])?;
         let auth_method = string_at(payload, &["auth_method"]).unwrap_or_default();
         if auth_method != AGY_CONSUMER_AUTH_METHOD {
@@ -255,10 +325,49 @@ impl GoogleLogin {
             Some((access.to_string(), expiry))
         });
         Some(Ok(Self {
+            agent: AgentSoftware::AntiGravity,
             refresh_token: refresh_token.to_string(),
             stored_access,
-            client: AgyOauthClient::of_payload(payload),
+            client: GoogleOauthClient::of_payload(payload, AGY_CONSUMER_CLIENT_ID),
         }))
+    }
+
+    /// [`Self::of`] for a Gemini CLI login: the stored account payload (its
+    /// `oauth_creds.json` under [`GEMINI_OAUTH_CREDS_KEY`]) or a bare
+    /// `oauth_creds.json`. The access token's expiry is `expiry_date`, in
+    /// milliseconds since the epoch. The OAuth client is recorded at the
+    /// payload's top level in either case.
+    fn of_gemini(payload: &Value) -> Option<Result<Self, UnsupportedGoogleLogin>> {
+        let creds = payload
+            .get(GEMINI_OAUTH_CREDS_KEY)
+            .filter(|creds| creds.is_object())
+            .unwrap_or(payload);
+        let refresh_token = string_at(creds, &["refresh_token"])?;
+        if let Some(kind) = string_at(creds, &["type"]) {
+            if kind != AUTHORIZED_USER_TYPE {
+                return Some(Err(UnsupportedGoogleLogin {
+                    auth_method: kind.to_string(),
+                }));
+            }
+        }
+        let stored_access = string_at(creds, &["access_token"]).and_then(|access| {
+            let expiry = creds
+                .get("expiry_date")
+                .and_then(Value::as_i64)
+                .and_then(DateTime::<Utc>::from_timestamp_millis)?;
+            Some((access.to_string(), expiry))
+        });
+        Some(Ok(Self {
+            agent: AgentSoftware::Gemini,
+            refresh_token: refresh_token.to_string(),
+            stored_access,
+            client: GoogleOauthClient::of_payload(payload, GEMINI_CLIENT_ID),
+        }))
+    }
+
+    /// The agent whose login this is.
+    pub fn agent(&self) -> AgentSoftware {
+        self.agent
     }
 
     /// Whether the login records the OAuth client the proxy needs to refresh
@@ -318,17 +427,19 @@ impl GoogleFailure {
         }
     }
 
-    /// The message for `account`: the account, the reason and the fix.
-    pub fn message(&self, account: &str) -> String {
+    /// The message for `account`, a Google login of `agent`: the account,
+    /// the reason and the fix.
+    pub fn message(&self, agent: AgentSoftware, account: &str) -> String {
+        let name = agent.cli_arg();
         match self {
             Self::NeedsLogin { reason } => format!(
-                "Google rejected the refresh of the proxy host's agy account {account:?} \
+                "Google rejected the refresh of the proxy host's {name} account {account:?} \
                  ({reason}): the login was revoked, expired unused or belongs to another \
-                 client. Sign in with agy again and re-import the login on the proxy host \
-                 (`ah credentials import agy {account}` or `ah credentials reauth {account}`)"
+                 client. Sign in with {name} again and re-import the login on the proxy host \
+                 (`ah credentials import {name} {account}` or `ah credentials reauth {account}`)"
             ),
             Self::RefreshUnavailable { reason, .. } => format!(
-                "the proxy host cannot refresh its agy account {account:?} now ({reason}); \
+                "the proxy host cannot refresh its {name} account {account:?} now ({reason}); \
                  retry shortly"
             ),
         }
@@ -683,6 +794,8 @@ mod tests {
             }
         );
         // Not a Google login carrying a refresh token: other rules apply.
+        // (An agy `StoredToken` has no top-level refresh token, so it is no
+        // Gemini CLI login either.)
         assert!(GoogleLogin::of(AgentSoftware::Gemini, &consumer).is_none());
         assert!(GoogleLogin::of(AgentSoftware::Codex, &consumer).is_none());
         let mut without_refresh = consumer.clone();
@@ -734,7 +847,7 @@ mod tests {
             "client_id": "custom-id",
             "client_secret": ["a-secret", "", "b-secret"],
         });
-        let client = AgyOauthClient::of_payload(&many).expect("client");
+        let client = GoogleOauthClient::of_payload(&many, AGY_CONSUMER_CLIENT_ID).expect("client");
         assert_eq!(client.client_id, "custom-id");
         assert_eq!(
             client.client_secret_candidates,
@@ -744,10 +857,110 @@ mod tests {
         // record_into round-trips.
         let mut payload = json!({ "auth_method": "consumer" });
         client.record_into(&mut payload);
-        assert_eq!(AgyOauthClient::of_payload(&payload), Some(client));
+        assert_eq!(
+            GoogleOauthClient::of_payload(&payload, AGY_CONSUMER_CLIENT_ID),
+            Some(client)
+        );
 
-        assert!(AgyOauthClient::new(None, &json!("")).is_none());
-        assert!(AgyOauthClient::new(None, &json!([])).is_none());
+        assert!(GoogleOauthClient::new(None, AGY_CONSUMER_CLIENT_ID, &json!("")).is_none());
+        assert!(GoogleOauthClient::new(None, AGY_CONSUMER_CLIENT_ID, &json!([])).is_none());
+    }
+
+    /// Decision Q48: a Gemini CLI login, stored as `ah credentials import
+    /// gemini` stores it (its `oauth_creds.json` under that key) or as a
+    /// bare `oauth_creds.json`, is a served Google login with Gemini CLI's
+    /// client id; its `expiry_date` is in milliseconds. A Gemini API key, or
+    /// a credential file of another `type`, is not.
+    #[test]
+    fn gemini_cli_logins_are_served_google_logins() {
+        let expiry_ms = 1_792_660_851_548_i64;
+        let creds = json!({
+            "access_token": "fake-gemini-access",
+            "refresh_token": "fake-gemini-refresh",
+            "scope": GEMINI_OAUTH_SCOPES,
+            "token_type": "Bearer",
+            "expiry_date": expiry_ms,
+        });
+        let stored = json!({
+            "oauth_creds.json": creds,
+            "google_accounts.json": { "active": null, "old": [] },
+            "google_oauth_client": { "client_secret": FAKE_SECRET },
+        });
+        for payload in [&stored, &creds] {
+            let login = GoogleLogin::of(AgentSoftware::Gemini, payload)
+                .expect("a Google login")
+                .expect("served");
+            assert_eq!(login.agent(), AgentSoftware::Gemini);
+            let (access, expiry) = login.stored_access.clone().expect("stored access");
+            assert_eq!(access, "fake-gemini-access");
+            assert_eq!(expiry.timestamp_millis(), expiry_ms);
+            assert!(
+                !format!("{login:?}").contains("fake-"),
+                "Debug redacts tokens"
+            );
+        }
+        let client = GoogleLogin::of(AgentSoftware::Gemini, &stored)
+            .expect("login")
+            .expect("served")
+            .client
+            .expect("the recorded client");
+        assert_eq!(client.client_id, GEMINI_CLIENT_ID);
+        assert_eq!(
+            client.client_secret_candidates,
+            vec![FAKE_SECRET.to_string()]
+        );
+        assert!(
+            !GoogleLogin::of(AgentSoftware::Gemini, &creds)
+                .expect("login")
+                .expect("served")
+                .has_client(),
+            "a bare oauth_creds.json records no client"
+        );
+
+        // An `authorized_user` file is the same login; another type is not
+        // served.
+        let mut authorized = creds.clone();
+        authorized["type"] = json!("authorized_user");
+        assert!(matches!(
+            GoogleLogin::of(AgentSoftware::Gemini, &authorized),
+            Some(Ok(_))
+        ));
+        let mut service = creds.clone();
+        service["type"] = json!("external_account");
+        assert_eq!(
+            GoogleLogin::of(AgentSoftware::Gemini, &service)
+                .expect("a Google credential")
+                .expect_err("not served"),
+            UnsupportedGoogleLogin {
+                auth_method: "external_account".into()
+            }
+        );
+        // A Gemini API key, and a login without a refresh token.
+        assert!(
+            GoogleLogin::of(
+                AgentSoftware::Gemini,
+                &json!({ "GEMINI_API_KEY": "fake-key" })
+            )
+            .is_none()
+        );
+        let mut without_refresh = stored;
+        without_refresh["oauth_creds.json"]["refresh_token"] = json!("");
+        assert!(GoogleLogin::of(AgentSoftware::Gemini, &without_refresh).is_none());
+        // An unparseable expiry: the stored access token is not used.
+        let mut no_expiry = creds;
+        no_expiry["expiry_date"] = json!("soon");
+        assert!(
+            GoogleLogin::of(AgentSoftware::Gemini, &no_expiry)
+                .expect("login")
+                .expect("served")
+                .stored_access
+                .is_none()
+        );
+        assert_eq!(default_client_id(AgentSoftware::Gemini), GEMINI_CLIENT_ID);
+        assert_eq!(
+            default_client_id(AgentSoftware::AntiGravity),
+            AGY_CONSUMER_CLIENT_ID
+        );
     }
 
     #[test]
@@ -786,7 +999,16 @@ mod tests {
             Duration::from_secs(30),
         );
         assert_eq!(permanent.code(), NEEDS_LOGIN);
-        assert!(permanent.message("agy-work").contains("ah credentials import agy agy-work"));
+        assert!(
+            permanent
+                .message(AgentSoftware::AntiGravity, "agy-work")
+                .contains("ah credentials import agy agy-work")
+        );
+        assert!(
+            permanent
+                .message(AgentSoftware::Gemini, "gemini-work")
+                .contains("ah credentials import gemini gemini-work")
+        );
         let transient = failure_of(
             ExchangeError::AfterSend("token endpoint answered 503".into()),
             Duration::from_secs(30),

@@ -53,7 +53,9 @@ reports `X-Forwarded-Proto: http` for a non-loopback client counts the same
 way). Both refusals can be lifted for a network the operator trusts to
 protect the traffic (a WireGuard or similar overlay) with one setting on each
 side, `llm-proxy.allow-plain-http = true`: in the device's configuration, and
-in the server's TOML file (`ah-rest-server --config`). The proxy's own
+in the server's configuration (`ah-rest-server --config`, or for `ah server
+start` its system or user configuration file; see
+[Configuration.md § `[llm-proxy]` Section (server)](Configuration.md#llm-proxy-section-server)). The proxy's own
 introspection client keeps its stricter rule (`https://`, or `http://` to a
 loopback host, with no override), because it sends the service token and a
 device token in every request.

@@ -2,10 +2,16 @@
 
 # Chat History Attribution Repair: A One-Time Procedure
 
-**Status:** ☐ Planned (HBR7). A one-time procedure for the operator's
-stores. It is not part of any Agent Harbor release, and no `ah` command runs
-it. It is retired once the operator's stores are repaired and verified
-(§7).  
+**Status:** ❌ Superseded (2026-10-25), never run. The operator decided
+on 2026-10-25 to key chat-history accounts by the provider's account id;
+the one-time
+[Chat-History-Account-Key-Migration.md](./Chat-History-Account-Key-Migration.md)
+converts the operator's stores to that key and repairs these wrong
+attributions in the same pass (its `repair` rules). Do not run this
+procedure. The page is kept unchanged below only because HBR7's rehearsal
+test (`e2e_attribution_repair_procedure_repairs_a_store_written_by_ah`)
+extracts its script, and the HBR7 `status` names it; HBR8 deletes this
+page together with that test and that line.  
 **Related Specs:** [`Chat-History-Sync-State.md`](./Chat-History-Sync-State.md)
 (§4.1.1 the defects, §4.1.2 email changes, §6.3 the duplicate merge, §7.1
 status), [`CLI/chat-history.md`](./CLI/chat-history.md) (status kinds 2 and 3)  

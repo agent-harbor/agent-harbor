@@ -1,7 +1,7 @@
-# Remote LLM Proxy: Google OAuth Logins (agy)
+# Remote LLM Proxy: Google OAuth Logins (agy, Gemini CLI)
 
-> Part of the [Remote LLM Proxy](Remote-LLM-Proxy.md) specification: how the proxy serves agy's Google login without
-> custody while the device's agy runs with a placeholder.
+> Part of the [Remote LLM Proxy](Remote-LLM-Proxy.md) specification: how the proxy serves agy's and Gemini CLI's
+> Google logins without custody while the device's agent runs with a placeholder.
 
 _Implementation status:_ ✓ the proxy side (`ah_credentials::google_login`:
 the login shape, the refresh grant and the in-memory token cache;
@@ -10,6 +10,10 @@ the login shape, the refresh grant and the in-memory token cache;
 home of `ah-cli`'s `agent::remote_llm_proxy::held_placeholder`), the
 interception of `oauth2.googleapis.com` and the per-host CA check
 (decision Q32; Verification below), checked against the real agy 1.4.5.
+✓ Gemini CLI's "Sign in with Google" login (decision Q48, [§ Gemini CLI](#gemini-cli)):
+the same refresher with Gemini CLI's client, the placeholder shape
+`gemini-google`, the token-info answer on `oauth2.googleapis.com`, checked
+against the real Gemini CLI 0.64.0 and 0.40.1.
 
 **Problem.** agy (the AntiGravity CLI) signs in with a Google account. Its
 login carries a Google OAuth refresh token, so the proxy's rotating-credential
@@ -27,8 +31,9 @@ with `auth_method` `consumer`, a non-empty `token.refresh_token` and
 `token.access_token`. A `gcp` login is not served
 (`remote_proxy_unsupported_credential`): agy 1.4.5 does not refresh it but
 starts its interactive login (observed), so its refresh grant is unknown.
-Gemini CLI's Google login keeps the Q10 refusal; no placeholder shape is
-defined for it.
+Gemini CLI's Google login is served the same way since decision Q48
+([§ Gemini CLI](#gemini-cli)); this section and the next two describe agy,
+and § Gemini CLI only what differs.
 
 ## Serving without custody
 
@@ -206,6 +211,138 @@ placeholder>, "refresh_token": "ah-proxy-managed", "token_type": "Bearer",
   carries only the placeholder; agy 1.4.5 completes its turn when they fail
   (observed with the relay refusing them).
 
+## Gemini CLI
+
+Decision Q48 (Coverage G8). Gemini CLI's "Sign in with Google" login
+(`selectedType` `oauth-personal`) is a Google OAuth login of an installed-app
+client, like agy's, so the design above applies unchanged except as
+follows. Read from Gemini CLI's open-source tree
+(<https://github.com/google-gemini/gemini-cli>, `packages/core/src/code_assist/`
+`oauth2.ts`, `server.ts`, `setup.ts`; `packages/core/src/core/contentGenerator.ts`;
+`packages/core/src/utils/paths.ts`) at 0.65.0-nightly and the installed
+0.64.0 and 0.40.1 packages, and observed with the real 0.64.0 and 0.40.1
+binaries.
+
+**The login.** Gemini CLI keeps it in `~/.gemini/oauth_creds.json` (the
+`Credentials` object of Google's Node client library `google-auth-library`:
+`access_token`, `refresh_token`, `expiry_date` in milliseconds, `scope`,
+`token_type`, `id_token`), where `~` is `GEMINI_CLI_HOME` when set, else
+`HOME`. It uses no OS keyring for this login unless
+`GEMINI_FORCE_ENCRYPTED_FILE_STORAGE=true` (then an encrypted file of its
+own); its cached account e-mail is `~/.gemini/google_accounts.json`. `ah
+credentials import gemini` (and `add gemini`) store the file under the key
+`oauth_creds.json` beside `google_accounts.json` and `settings.json`.
+`ah_credentials::google_login::GoogleLogin::of` serves a Gemini account
+whose `oauth_creds.json` (or a bare one) carries a non-empty
+`refresh_token`; a credential of another `type` than `authorized_user` (an
+Application Default Credentials file) is `remote_proxy_unsupported_credential`;
+an API-key account (`GEMINI_API_KEY`) is not a Google login and is served
+as a static key on the Gemini API (below).
+
+**The refresh and the client.** Gemini CLI refreshes with
+`google-auth-library`'s `refreshTokenNoCache`: the same form-encoded grant
+to `oauth2.googleapis.com/token` as agy's, with Gemini CLI's own client:
+the public id `681255809395-…apps.googleusercontent.com`
+(`ah_credentials::google_login::GEMINI_CLIENT_ID`) and an installed-app
+secret its open-source code embeds as `OAUTH_CLIENT_SECRET` (the source
+says such a secret "is obviously not treated as a secret"). The operator
+rule "never commit secrets" (and secret-scanning push protection) applies
+to it all the same, so it is sourced at run time like agy's: `ah
+credentials add` / `import gemini` on a proxy store records it
+(`google_oauth_client`) from the Gemini CLI installed on the proxy host
+(`ah_agents::gemini::gemini_google_oauth_client`: the executable named by
+`AH_GEMINI_BINARY`, else `gemini` on `PATH`; the scripts a wrapper names and
+their sibling chunks, a `bundle/` directory, and the core package's
+`dist/src/code_assist/oauth2.js`, which covers the npm bundle, the Nix
+0.40 bundle and the Nix 0.64 unbundled packages; only a file that also
+contains the client id contributes a secret). Without a recorded client the
+proxy answers `remote_proxy_google_login_needs_login`
+(`oauth_client_unavailable`), and its message names `ah credentials import
+gemini`. Gemini CLI refreshes five minutes before `expiry_date`
+(`eagerRefreshThresholdMillis`) and, with an `expiry_date` set, never after
+a `401`; the proxy's own margin and `401` rule are agy's.
+
+**Hosts.** The access token is presented as `Authorization: Bearer` on
+Gemini CLI's Code Assist host `cloudcode-pa.googleapis.com` only
+(`llm_api_proxy::remote::injection::google_login_hosts`; `CODE_ASSIST_ENDPOINT`
+of `server.ts`: `/v1internal:loadCodeAssist`, `onboardUser`,
+`listExperiments`, `retrieveUserQuota`, `fetchAdminControls`,
+`streamGenerateContent` and others, all on the Q42 Cloud Code allowlist),
+and for the user-info lookup on `www.googleapis.com` (`GET
+/oauth2/v2/userinfo`, which Gemini CLI makes when it has no cached account;
+a failure is not fatal). It is never presented on
+`generativelanguage.googleapis.com`: a Google-login session's request there
+is refused before anything is forwarded, and an API-key session's request
+on `cloudcode-pa.googleapis.com` likewise. A Gemini session and an agy
+session on `cloudcode-pa.googleapis.com` are told apart by their capture
+session's account: each credential carries its own agent's host list.
+
+**Token info.** At start Gemini CLI checks its stored login with Google's
+token-info endpoint (`client.getTokenInfo(token)`: `POST
+https://oauth2.googleapis.com/tokeninfo` with the access token as a bearer)
+and, when that fails, discards the login and starts its interactive
+sign-in. The proxy answers that lookup on the auth host itself when the
+token is one of its placeholder access tokens and the session's account is
+a Google login it can serve now
+(`PlaceholderDescriptor::token_info`: Gemini CLI's client id as `azp` and
+`aud`, its scopes, `expires_in` the seconds left before the placeholder's
+`exp`, no user). A lookup of any other token is refused with `403`
+`remote_proxy_auth_host_refused`; nothing is forwarded.
+
+**What the device's Gemini CLI sees.** The capture-session `201` answer
+carries `{"shape": "gemini-google"}`. The launch makes a session-scoped
+`HOME` (`held-login-<id>`, as agy's): every entry of the prepared home is
+linked except `.gemini`, which is a real directory linking every entry of
+the prepared `.gemini` except `oauth_creds.json`, `google_accounts.json`
+(the device's own account) and `settings.json`. It holds the placeholder
+`oauth_creds.json`:
+
+```json
+{
+  "access_token": "<unsigned JWT-shaped placeholder>",
+  "refresh_token": "ah-proxy-managed",
+  "scope": "https://www.googleapis.com/auth/cloud-platform https://www.googleapis.com/auth/userinfo.email https://www.googleapis.com/auth/userinfo.profile",
+  "token_type": "Bearer",
+  "expiry_date": "<one year ahead, milliseconds>"
+}
+```
+
+(no `id_token`, which would carry the account's identity), and a copy of
+the prepared `settings.json` with `security.auth.selectedType`
+`oauth-personal`: Gemini CLI takes its auth type from its settings before
+its environment, so the adapter's settings for a placeholder key would
+otherwise win. `HOME`, `USERPROFILE` and `GEMINI_CLI_HOME` point at the
+directory. Every remote-mode Gemini CLI launch also removes the variables
+that would take it around the proxy or off the session's account
+(`GOOGLE_GEMINI_BASE_URL`, `CODE_ASSIST_ENDPOINT`,
+`CODE_ASSIST_API_VERSION`, `GOOGLE_GENAI_USE_VERTEXAI`,
+`GOOGLE_GENAI_USE_GCA`, `GOOGLE_CLOUD_ACCESS_TOKEN`,
+`GOOGLE_APPLICATION_CREDENTIALS`, `GEMINI_CLI_USE_COMPUTE_ADC`,
+`CLOUD_SHELL`, `GEMINI_FORCE_ENCRYPTED_FILE_STORAGE`, `GEMINI_CLI_HOME`)
+with the credential variables. The relay forwards `oauth2.googleapis.com`
+and `www.googleapis.com` for this session only, as for agy. Gemini CLI's
+own refresh of the placeholder (at the test seam's short lifetime) goes to
+`oauth2.googleapis.com/token` and is answered with the placeholder pair; it
+keeps the placeholder refresh token (observed with 0.64.0 and 0.40.1).
+
+**Trust and proxying.** Gemini CLI is a Node program: it honours
+`HTTPS_PROXY` (its own fetch dispatcher and `google-auth-library`'s
+transporter) and `NODE_EXTRA_CA_CERTS`, which the relay sets
+(`TrustEnvFlags::for_agent`). macOS is untested.
+
+**API keys.** A Gemini API-key account is a static key: the device runs
+with the remote-mode placeholder in `GEMINI_API_KEY` (and `selectedType`
+`gemini-api-key`), and the proxy presents the stored key in
+`x-goog-api-key` on `generativelanguage.googleapis.com`, removing the
+agent's header and any `key=` query parameter.
+
+**Known limits.** Gemini CLI also reads `.env` files (`.gemini/.env`, `.env`
+from the working directory up, and the home's); a variable there that the
+launch removed (`CODE_ASSIST_ENDPOINT`, say) would take its requests
+elsewhere. They would carry only the placeholder: the proxy presents the
+account only on its own hosts. Gemini CLI's telemetry (`play.googleapis.com`)
+is not intercepted (Q8); it carries no credential of the proxy's.
+
 ## Verification
 
 `crates/llm-api-proxy/tests/remote_google_login.rs` (the proxy and a
@@ -259,10 +396,44 @@ completing the turn. Simulator note: agy first asks for a conversation title,
 which the Cloud Code test server answers from the scenario, so its scenario
 carries the answer twice.
 
+Gemini CLI (Q48). `remote_google_login.rs`,
+`gemini_google_login_and_api_key_are_served_on_their_own_hosts`: a Gemini
+CLI login stored as `import gemini` stores it (recorded `rotating-token`)
+is issued the `gemini-google` descriptor; Code Assist requests on
+`cloudcode-pa.googleapis.com` carry the access token the proxy refreshed
+with Gemini CLI's client id and the unchanged refresh token, never the
+placeholder; the token-info lookup of a placeholder is answered (scopes,
+client id, a lifetime) and one of another token refused, neither reaching
+the simulator; the placeholder refresh is answered with zero placeholder
+grants upstream; a Gemini API request on that session, and a Code Assist
+request on an API-key session, are refused before upstream; the API key is
+presented in `x-goog-api-key` on the Gemini API; the device receives no
+token or key. `held_login_remote_launch_e2e.rs`,
+`e2e_real_gemini_runs_on_a_proxy_google_login_and_its_refresh_never_reaches_google`
+and `e2e_real_gemini_runs_on_a_proxy_api_key_account` run the real Gemini CLI
+(`AH_GEMINI_BINARY`, else `PATH`) through `ah agent start` in remote mode
+against the simulated Google endpoints, Code Assist and Gemini API
+(`llm-api-proxy test-server --agent-type gemini` behind them), with the
+client secret read from the installation under test and the relay's
+local-tunnel seam. Observed on 2026-10-24 with Gemini CLI 0.64.0 (Nix,
+unbundled) and 0.40.1 (Nix, bundled), each run inside a user and network
+namespace with only loopback: on the Google login the turn completed; at
+start Gemini CLI sent one `POST /tokeninfo`, answered by the proxy, then its
+user-info lookup and its Code Assist requests (`loadCodeAssist`,
+`listExperiments`, `retrieveUserQuota`, `streamGenerateContent`), all
+upstream with the proxy's access token; the proxy refreshed on expiry with
+the recorded client; with a placeholder expiring at once it sent one
+refresh grant (answered by the proxy, none reached the simulator) before its
+token-info lookup, and kept the placeholder refresh token. On the API key
+the turn completed with one `streamGenerateContent` on the Gemini API
+carrying the proxy host's key. The relay refused only
+`play.googleapis.com` (telemetry), which did not keep Gemini CLI from
+completing either turn.
+
 ## Decisions
 
 Resolved open questions of this part. The index of every decision
-(Q1-Q32) is in [Remote-LLM-Proxy.md § Decisions](Remote-LLM-Proxy.md#decisions).
+(Q1-Q48) is in [Remote-LLM-Proxy.md § Decisions](Remote-LLM-Proxy.md#decisions).
 
 - **agy's Google login through the proxy.** The proxy refused agy's Google
   OAuth login as rotating because it carries a refresh token, although
@@ -288,4 +459,22 @@ Resolved open questions of this part. The index of every decision
   intercepted for agy's user-info lookup only (agy will not start without
   it; every other path there is refused). The CA rule of Q26 becomes per
   host, for the auth hosts and the identity host
-  ([§ Google OAuth logins (agy)](#remote-llm-proxy-google-oauth-logins-agy)).
+  ([§ Serving without custody](#serving-without-custody)).
+
+- **G8. Gemini CLI's Google login through the proxy.** Gemini CLI's
+  "Sign in with Google" login was refused by the rotation guard (Q10), had
+  no placeholder shape, and `cloudcode-pa.googleapis.com` had no Gemini rule.
+
+  _Resolved (Q48, 2026-10-24):_ served like agy's (Q32), without custody:
+  `GoogleLogin::of` reads Gemini CLI's `oauth_creds.json`; the proxy
+  refreshes with Gemini CLI's public client id and the installed-app secret
+  recorded by `ah credentials add` / `import gemini` from the Gemini CLI
+  installed on the proxy host (never committed, although Gemini CLI's
+  open-source code carries it); the token goes to `cloudcode-pa` and the
+  user-info lookup only, never to the Gemini API. The device's Gemini CLI
+  runs with a placeholder `oauth_creds.json` (shape `gemini-google`) and
+  the Google login selected in a session-scoped home; the proxy answers its
+  token-info check and its refresh of the placeholder on
+  `oauth2.googleapis.com` and forwards neither; remote launches remove
+  Gemini CLI's endpoint, auth-type and home variables
+  ([§ Gemini CLI](#gemini-cli)).

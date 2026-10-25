@@ -182,7 +182,18 @@ pub struct SessionImportResponse {
     pub native_sha256: String,
     /// The executor id the session is keyed under.
     pub origin_node: String,
+    /// The recording generation the upload must name: every
+    /// `recording/append` and `recording/finalize` of this session carries it
+    /// in the [`RECORDING_GENERATION_HEADER`] header, and one naming another
+    /// generation (an upload a re-import superseded) is refused with `409`.
+    /// Starts at 1 and rises with every `append` and `reimport`.
+    pub recording_generation: u64,
 }
+
+/// The request header that carries an imported session's recording
+/// generation ([`SessionImportResponse::recording_generation`]) on its
+/// `recording/append` and `recording/finalize` requests.
+pub const RECORDING_GENERATION_HEADER: &str = "x-ah-recording-generation";
 
 #[cfg(test)]
 mod tests {
@@ -281,9 +292,11 @@ mod tests {
             native_len: 20,
             native_sha256: "1".repeat(64),
             origin_node: "byo-x".to_string(),
+            recording_generation: 2,
         };
         let json = serde_json::to_value(&response).unwrap();
         assert_eq!(json["action"], "reimport");
         assert_eq!(json["acknowledged_seq"], 0);
+        assert_eq!(json["recording_generation"], 2);
     }
 }
