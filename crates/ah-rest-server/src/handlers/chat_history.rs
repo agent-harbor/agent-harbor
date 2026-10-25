@@ -610,8 +610,18 @@ mod tests {
     use super::*;
     use ah_local_db::{
         ChatAeadCipher, ChatConversationPayload, ChatHistoryKeySource, ChatHistoryResult,
-        ChatSearchQuery, ChatSurface, Database, SymmetricKey, UpsertChatSessionRequest,
+        ChatSearchQuery, ChatSessionAccount, ChatSurface, Database, SymmetricKey,
+        UpsertChatSessionRequest,
     };
+
+    /// The account of the invented ChatGPT sessions (HBR8,
+    /// `specs/Chat-History-Sync-State.md` §4.1): an invented `user.id`.
+    fn invented_account() -> Option<ChatSessionAccount> {
+        Some(ChatSessionAccount {
+            account_key: "id:user-Ex4mpleAcc0untId00000001".to_string(),
+            label: None,
+        })
+    }
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -805,6 +815,7 @@ mod tests {
                 },
                 cipher: ChatAeadCipher::Aes256Gcm,
                 source: None,
+                account: invented_account(),
                 created_at: "2026-10-21T01:00:00Z".to_string(),
                 updated_at: "2026-10-21T01:00:05Z".to_string(),
                 payload: ChatConversationPayload {
@@ -871,6 +882,7 @@ mod tests {
                 },
                 cipher: ChatAeadCipher::Aes256Gcm,
                 source: None,
+                account: invented_account(),
                 created_at: "2026-10-16T01:00:00Z".to_string(),
                 updated_at: "2026-10-16T01:00:05Z".to_string(),
                 payload: ChatConversationPayload {

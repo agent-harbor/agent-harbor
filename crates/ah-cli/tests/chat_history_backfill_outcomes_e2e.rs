@@ -75,7 +75,10 @@ use mock_vault_relay::{MockVaultRelay, write_session};
 
 #[path = "common/sync_host.rs"]
 mod sync_host;
-use sync_host::{Conv, SyncHost, failure_answer, thread_answer, whole_page};
+use sync_host::{
+    Conv, SyncHost, failure_answer, invented_account_id, invented_account_key, thread_answer,
+    whole_page,
+};
 
 const SUITE: &str = "chat-history-backfill-outcomes";
 const PASSPHRASE: &str = "backfill-outcomes-passphrase";
@@ -287,7 +290,8 @@ fn write_host(dir: &Path, name: &str, script: &str) -> PathBuf {
 /// `listConversationEnvelopes` and `fetchConversations`
 /// (`specs/Chat-History-Sync-State.md` §5.7): a signed-out page (`-32003`), a
 /// signed-in account with no conversations, a failed listing (`-32603`), a
-/// sweep with one unreadable conversation, and a rate-limited one.
+/// sweep with one unreadable conversation, and a rate-limited one; each
+/// signed-in result carries its account's provider account id (HBR8, §4.1.1).
 const OUTCOMES_HOST: &str = r#"#!/bin/sh
 printf '%s\n' '{"jsonrpc":"2.0","method":"ready"}'
 while IFS= read -r request; do
@@ -307,35 +311,35 @@ while IFS= read -r request; do
       printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32603,"message":"Listing gemini conversations failed: no conversation rows and no MaZiqc answer (login status=authenticated)","data":{"provider":"gemini"}}}\n' "$id"
       ;;
     *'/empty-account"'*)
-      printf '{"jsonrpc":"2.0","id":%s,"result":{"accountEmail":"empty.example@example.test","contexts":["default"],"items":[],"end":true,"listingSource":"api"}}\n' "$id"
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"providerAccountId":"100000000000000000001","accountEmail":"empty.example@example.test","contexts":["default"],"items":[],"end":true,"listingSource":"api"}}\n' "$id"
       ;;
     *'/partial-account"'*)
       if [ "$kind" = list ]; then
-        printf '{"jsonrpc":"2.0","id":%s,"result":{"accountEmail":"partial.example@example.test","contexts":["default"],"items":[{"id":"c-partial-1","archived":false,"accountContext":"default"},{"id":"c-partial-2","archived":false,"accountContext":"default"}],"end":true,"listingSource":"api"}}\n' "$id"
+        printf '{"jsonrpc":"2.0","id":%s,"result":{"providerAccountId":"100000000000000000002","accountEmail":"partial.example@example.test","contexts":["default"],"items":[{"id":"c-partial-1","archived":false,"accountContext":"default"},{"id":"c-partial-2","archived":false,"accountContext":"default"}],"end":true,"listingSource":"api"}}\n' "$id"
       else
         case "$request" in
           *'"id":"c-partial-1"'*)
-            printf '{"jsonrpc":"2.0","id":%s,"result":{"threads":[{"id":"c-partial-1","title":"Readable","turns":[{"role":"user","content":"question one"},{"role":"assistant","content":"answer one"}]}],"empty":[],"failures":[],"deferred":[]}}\n' "$id"
+            printf '{"jsonrpc":"2.0","id":%s,"result":{"providerAccountId":"100000000000000000002","threads":[{"id":"c-partial-1","title":"Readable","turns":[{"role":"user","content":"question one"},{"role":"assistant","content":"answer one"}]}],"empty":[],"failures":[],"deferred":[]}}\n' "$id"
             ;;
           *)
-            printf '{"jsonrpc":"2.0","id":%s,"result":{"threads":[],"empty":[],"failures":[{"id":"c-partial-2","status":500,"kind":"server","error":"HTTP 500"}],"deferred":[]}}\n' "$id"
+            printf '{"jsonrpc":"2.0","id":%s,"result":{"providerAccountId":"100000000000000000002","threads":[],"empty":[],"failures":[{"id":"c-partial-2","status":500,"kind":"server","error":"HTTP 500"}],"deferred":[]}}\n' "$id"
             ;;
         esac
       fi
       ;;
     *'/throttled-account"'*)
       if [ "$kind" = list ]; then
-        printf '{"jsonrpc":"2.0","id":%s,"result":{"accountEmail":"throttled.example@example.test","contexts":["default"],"items":[{"id":"c-thr-1","archived":false,"accountContext":"default"},{"id":"c-thr-2","archived":false,"accountContext":"default"},{"id":"c-thr-3","archived":false,"accountContext":"default"}],"end":true,"listingSource":"api"}}\n' "$id"
+        printf '{"jsonrpc":"2.0","id":%s,"result":{"providerAccountId":"100000000000000000003","accountEmail":"throttled.example@example.test","contexts":["default"],"items":[{"id":"c-thr-1","archived":false,"accountContext":"default"},{"id":"c-thr-2","archived":false,"accountContext":"default"},{"id":"c-thr-3","archived":false,"accountContext":"default"}],"end":true,"listingSource":"api"}}\n' "$id"
       else
         case "$request" in
           *'"id":"c-thr-1"'*)
-            printf '{"jsonrpc":"2.0","id":%s,"result":{"threads":[{"id":"c-thr-1","title":"Read before the limit","turns":[{"role":"user","content":"question two"},{"role":"assistant","content":"answer two"}]}],"empty":[],"failures":[],"deferred":[]}}\n' "$id"
+            printf '{"jsonrpc":"2.0","id":%s,"result":{"providerAccountId":"100000000000000000003","threads":[{"id":"c-thr-1","title":"Read before the limit","turns":[{"role":"user","content":"question two"},{"role":"assistant","content":"answer two"}]}],"empty":[],"failures":[],"deferred":[]}}\n' "$id"
             ;;
           *'"id":"c-thr-2"'*)
-            printf '{"jsonrpc":"2.0","id":%s,"result":{"threads":[],"empty":[],"failures":[{"id":"c-thr-2","status":429,"kind":"client","error":"HTTP 429"}],"deferred":[]}}\n' "$id"
+            printf '{"jsonrpc":"2.0","id":%s,"result":{"providerAccountId":"100000000000000000003","threads":[],"empty":[],"failures":[{"id":"c-thr-2","status":429,"kind":"client","error":"HTTP 429"}],"deferred":[]}}\n' "$id"
             ;;
           *)
-            printf '{"jsonrpc":"2.0","id":%s,"result":{"threads":[],"empty":[],"failures":[{"id":"c-thr-3","status":403,"kind":"forbidden","error":"HTTP 403"}],"deferred":[]}}\n' "$id"
+            printf '{"jsonrpc":"2.0","id":%s,"result":{"providerAccountId":"100000000000000000003","threads":[],"empty":[],"failures":[{"id":"c-thr-3","status":403,"kind":"forbidden","error":"HTTP 403"}],"deferred":[]}}\n' "$id"
             ;;
         esac
       fi
@@ -791,6 +795,7 @@ fn list(host: &SyncHost, profile: &str, email: &str, ids: &[&str], page: bool) {
     first["accountEmail"] = Value::from(email);
     first["contexts"] = serde_json::json!(["default"]);
     host.answer_list(profile, "first", &first);
+    host.sign_in(profile, email);
     host.answer_list(profile, "default-0-start", &whole_page(&convs));
     host.answer_list(profile, "default-1-start", &whole_page(&[]));
 }
@@ -1169,15 +1174,15 @@ fn backfill_reports_page_scraped_fallback_as_partial() {
     // The captured row is untouched, byte for byte (an overwrite reseals it
     // under a fresh nonce), and still reads back with its own turns.
     assert_eq!(store_rows(&device, blobs_sql), before);
+    // A new session's id carries its account (spec §6.4).
+    let session = format!(
+        "chatgpt:{}:conv-0101",
+        invented_account_key("chatgpt", DANA)
+    );
     let shown = device.run_json(
         &mut log,
         "show conv-0101",
-        &[
-            "chat-history",
-            "show",
-            "chatgpt:page-profile:conv-0101",
-            "--json",
-        ],
+        &["chat-history", "show", &session, "--json"],
     );
     assert_eq!(
         shown["payload"]["turns"][1]["content"], "captured answer",
@@ -1373,7 +1378,10 @@ fn backfill_keeps_captured_row_when_capture_check_fails() {
     assert_eq!(swept["keptCapturedCount"], 0, "{report}");
     let error = swept["error"].as_str().unwrap_or_default();
     assert!(
-        error.contains("chatgpt:check-profile:conv-0301") && error.contains("integer overflow"),
+        error.contains(&format!(
+            "chatgpt:{}:conv-0301",
+            invented_account_key("chatgpt", DANA)
+        )) && error.contains("integer overflow"),
         "the error must name the session and the failed check's cause: {report}"
     );
     assert_eq!(
@@ -1654,14 +1662,15 @@ fn backfill_reports_unrecordable_throttle_window_as_error() {
     );
 }
 
-/// HBR7 (`specs/Encrypted-Chat-History-Database.md` §6.5 "Reasons",
-/// `specs/Chat-History-Sync-State.md` §7.1): every failing sweep carries the
+/// HBR7 and HBR8 (`specs/Encrypted-Chat-History-Database.md` §6.5 "Reasons",
+/// `specs/Chat-History-Sync-State.md` §4.1.1, §7.1): every failing sweep carries the
 /// reason of where its failure arose, in `backfill --json` (with
 /// `timeoutSecs` where a limit applies) and in the profile's recorded
 /// outcome columns. Each failure is produced by the scripted host of
 /// `common/sync_host.rs` (a JSON-RPC error object, a host that never reports
-/// ready, never answers, or exits) or by the real store refusing a write (a
-/// trigger), never by the CLI's own code. The messages deliberately name
+/// ready, never answers, or exits, or a replacement host signed in to
+/// another account) or by the real store refusing a write (a trigger), never
+/// by the CLI's own code. The messages deliberately name
 /// other reasons: the code decides.
 #[test]
 fn e2e_backfill_reports_reason_per_failure_origin() {
@@ -1685,10 +1694,9 @@ fn e2e_backfill_reports_reason_per_failure_origin() {
         "p-hang",
         "p-exit",
         "p-listing",
-        "p-unknown",
-        "p-changed-a",
-        "p-changed-b",
-        "p-erin-other",
+        "p-no-id",
+        "p-changed",
+        "p-ok",
         "p-store",
     ];
     for profile in profiles {
@@ -1707,58 +1715,48 @@ fn e2e_backfill_reports_reason_per_failure_origin() {
         "p-listing",
         &serde_json::json!({ "code": -32603, "message": mimic }),
     );
-    // No email from the session, and the profile records only another
-    // provider's: §4.1.1 does not take it.
-    let unknown_meta = device.profiles_dir().join("p-unknown/metadata.json");
+    // HBR8 (§4.1.1): the host answers `-32007` for a session without a valid
+    // account id; the profile's recorded email is no fallback.
+    let no_id_meta = device.profiles_dir().join("p-no-id/metadata.json");
     let mut meta: Value =
-        serde_json::from_str(&std::fs::read_to_string(&unknown_meta).expect("metadata"))
+        serde_json::from_str(&std::fs::read_to_string(&no_id_meta).expect("metadata"))
             .expect("json");
     meta["email"] = Value::from(DANA);
-    meta["providerEmails"] = serde_json::json!({ "claude": DANA });
-    std::fs::write(&unknown_meta, meta.to_string()).expect("write metadata");
-    let mut anonymous = whole_page(&[Conv::new(
-        "conv-anon",
-        chrono::Utc.with_ymd_and_hms(2026, 10, 15, 12, 0, 0).unwrap(),
-    )]);
-    anonymous["contexts"] = serde_json::json!(["default"]);
-    host.answer_list("p-unknown", "first", &anonymous);
-    // An email change: the same provider user id under two emails.
-    for (profile, email) in [("p-changed-a", DANA), ("p-changed-b", ERIN)] {
-        list(&host, profile, email, &["conv-ch1"], false);
-        let mut first = {
-            let raw = std::fs::read_to_string(
-                host.dir.join(format!("answers/{profile}/list-first.json")),
-            )
-            .expect("first page");
-            serde_json::from_str::<Value>(&raw).expect("json")
-        };
-        first["providerUserId"] = Value::from("user-invented-1");
-        host.answer_list(profile, "first", &first);
-        host.answer_fetch_default(
-            profile,
-            &thread_answer("chatgpt", "__ID__", "an answer", true),
-        );
-    }
-    // ERIN is already recorded for another user id, so the email change of
-    // p-changed-b is ambiguous and is not re-keyed
-    // (`specs/Chat-History-Sync-State.md` §4.1.2 condition 4).
-    list(&host, "p-erin-other", ERIN, &["conv-oe1"], false);
-    {
-        let path = host.dir.join("answers/p-erin-other/list-first.json");
-        let mut first: Value =
-            serde_json::from_str(&std::fs::read_to_string(&path).expect("first page"))
-                .expect("json");
-        first["providerUserId"] = Value::from("user-invented-2");
-        host.answer_list("p-erin-other", "first", &first);
-        host.answer_fetch_default(
-            "p-erin-other",
-            &thread_answer("chatgpt", "__ID__", "an answer", true),
-        );
-    }
+    meta["providerEmails"] = serde_json::json!({ "chatgpt": DANA, "claude": DANA });
+    std::fs::write(&no_id_meta, meta.to_string()).expect("write metadata");
+    host.fail_profile(
+        "p-no-id",
+        &serde_json::json!({
+            "code": -32007,
+            "message": mimic,
+            "data": { "check": "chatgpt-user-id-missing", "provider": "chatgpt" },
+        }),
+    );
+    // The account changes during the sweep: the host dies at the second
+    // read, and its replacement reports another account.
+    list(&host, "p-changed", DANA, &["conv-ch1", "conv-ch2"], false);
+    host.answer_fetch_default(
+        "p-changed",
+        &thread_answer("chatgpt", "__ID__", "an answer", true),
+    );
+    list(&host, "p-ok", DANA, &["conv-ok1"], false);
+    host.answer_fetch_default(
+        "p-ok",
+        &thread_answer("chatgpt", "__ID__", "an answer", true),
+    );
     list(&host, "p-store", ERIN, &["conv-st1"], false);
 
     let mut run = |label: &str, profile: &str, extra_env: &[(&str, &str)], timeout: &str| {
         host.new_run();
+        if profile == "p-changed" {
+            host.sign_in_id_from_start(
+                profile,
+                "chatgpt",
+                host.starts() + 2,
+                &invented_account_id("chatgpt", ERIN),
+            );
+            host.exit_at_fetch(2);
+        }
         let mut command = device.command(&[
             "chat-history",
             "backfill",
@@ -1783,26 +1781,8 @@ fn e2e_backfill_reports_reason_per_failure_origin() {
         output
     };
 
-    let ok = run(
-        "p-changed-a (records the user id)",
-        "p-changed-a",
-        &[],
-        "30",
-    );
-    assert!(
-        ok.status.success(),
-        "the first account sweeps (see the test log)"
-    );
-    let other = run(
-        "p-erin-other (records ERIN for another user id)",
-        "p-erin-other",
-        &[],
-        "30",
-    );
-    assert!(
-        other.status.success(),
-        "the other account sweeps (see the test log)"
-    );
+    let ok = run("p-ok", "p-ok", &[], "30");
+    assert!(ok.status.success(), "the account sweeps (see the test log)");
     store_exec(
         &device,
         "CREATE TRIGGER invented_refusal BEFORE INSERT ON chat_sync_conversations \
@@ -1825,8 +1805,8 @@ fn e2e_backfill_reports_reason_per_failure_origin() {
         ("p-page-load", &[], "30", "browser-unreachable", Some(30)),
         ("p-exit", &[], "30", "browser-unreachable", None),
         ("p-listing", &[], "30", "listing-failed", None),
-        ("p-unknown", &[], "30", "account-unknown", None),
-        ("p-changed-b", &[], "30", "account-email-changed", None),
+        ("p-no-id", &[], "30", "account-id-unavailable", None),
+        ("p-changed", &[], "30", "account-changed", None),
         ("p-store", &[], "30", "store-error", None),
         (
             "p-never-ready",
@@ -1861,7 +1841,7 @@ fn e2e_backfill_reports_reason_per_failure_origin() {
             &device,
             &format!(
                 "SELECT last_reason, last_timeout_secs, last_outcome_at, last_error_detail, \
-                 last_success_at, last_account_email FROM chat_backfill_cursors \
+                 last_success_at, last_account_key FROM chat_backfill_cursors \
                  WHERE provider = 'chatgpt' AND profile_name = '{profile}'"
             ),
         );
@@ -1879,22 +1859,43 @@ fn e2e_backfill_reports_reason_per_failure_origin() {
             None,
             "{profile}: a failed sweep is not a success"
         );
-        // Only the sweeps that resolved an email (§4.1.1) record one.
-        let expected_email =
-            ["p-changed-b", "p-store"].contains(&profile).then(|| ERIN.to_string());
+        // Only the sweeps that obtained an account id (§4.1.1, §7.1) record
+        // one: an account change keeps the id the sweep started with.
+        let expected_key = match profile {
+            "p-changed" => Some(invented_account_key("chatgpt", DANA)),
+            "p-store" => Some(invented_account_key("chatgpt", ERIN)),
+            _ => None,
+        };
         assert_eq!(
             text_of(&row[5]),
-            expected_email,
-            "{profile}: last_account_email"
+            expected_key,
+            "{profile}: last_account_key"
         );
     }
-    // The successful sweep moved `last_success_at` and recorded its email.
+    // The successful sweep moved `last_success_at` and recorded its account.
     let ok_row = store_rows(
         &device,
-        "SELECT last_reason, last_success_at, last_account_email FROM chat_backfill_cursors \
-         WHERE profile_name = 'p-changed-a'",
+        "SELECT last_reason, last_success_at, last_account_key FROM chat_backfill_cursors \
+         WHERE profile_name = 'p-ok'",
     );
     assert_eq!(text_of(&ok_row[0][0]), None);
     assert!(text_of(&ok_row[0][1]).is_some());
-    assert_eq!(text_of(&ok_row[0][2]).as_deref(), Some(DANA));
+    assert_eq!(
+        text_of(&ok_row[0][2]),
+        Some(invented_account_key("chatgpt", DANA))
+    );
+    // Nothing of ERIN's account was recorded: p-changed's replacement host
+    // reported it, and p-store's first page, which would have recorded it,
+    // was refused by the trigger and rolled back with it.
+    assert!(
+        store_rows(
+            &device,
+            &format!(
+                "SELECT 1 FROM chat_accounts WHERE account_key = '{}'",
+                invented_account_key("chatgpt", ERIN)
+            ),
+        )
+        .is_empty(),
+        "no account row for the other account"
+    );
 }

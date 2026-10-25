@@ -42,7 +42,7 @@ use super::{
 const SESSION_ROW_COLUMNS: &str = "session_id, session_kind, provider, profile_name, \
      account_email, task_id, provider_conversation_id, origin_kind, surface, in_agent_shell, \
      incognito, ahr_session_id, ahr_path, turn_count, uncompressed_bytes, compressed_bytes, \
-     aead_alg, schema_version, created_at, updated_at, encrypted_summary_blob, \
+     aead_alg, schema_version, created_at, updated_at, account_key, encrypted_summary_blob, \
      encrypted_payload_blob";
 
 /// Session ids bound per `IN (...)` probe when narrowing blind-index

@@ -64,8 +64,16 @@ const MAX_BACKOFF_SECS: i64 = 30 * 86_400;
 /// HKDF salt (domain label) of the envelope key, see [`envelope_aad`].
 const ENVELOPE_KEY_DOMAIN: &[u8] = b"AH/chat-history/envelope-dek/v1";
 
-/// The new tables (spec §4.2), appended to `ensure_schema`'s statement list.
-pub(super) const SYNC_SCHEMA_STATEMENTS: [&str; 6] = [
+/// The sync tables (spec §4.2), appended to `ensure_schema`'s statement list.
+///
+/// HBR8 edited this list in place, by operator decision (spec §6.1): the
+/// `provider_user_id` column of `chat_sync_accounts` is gone, and
+/// `chat_accounts` is added. A store written before HBR8 gets the same schema
+/// from the one-time migration (`specs/Chat-History-Account-Key-Migration.md`
+/// §8), whose `CREATE TABLE chat_accounts` is this one's text without the
+/// `IF NOT EXISTS`, which SQLite does not keep in `sqlite_master`; its
+/// rehearsal compares the two schemas.
+pub(super) const SYNC_SCHEMA_STATEMENTS: [&str; 7] = [
     r#"
     CREATE TABLE IF NOT EXISTS chat_sync_conversations (
         provider                   TEXT NOT NULL,
@@ -114,7 +122,6 @@ pub(super) const SYNC_SCHEMA_STATEMENTS: [&str; 6] = [
         provider                    TEXT NOT NULL,
         account_key                 TEXT NOT NULL,
         account_context             TEXT NOT NULL,
-        provider_user_id            TEXT,
         watermark                   TEXT,
         archived_watermark          TEXT,
         last_listing_started_at     TEXT,
@@ -133,6 +140,24 @@ pub(super) const SYNC_SCHEMA_STATEMENTS: [&str; 6] = [
         deferred_count              INTEGER NOT NULL DEFAULT 0,
         updated_at                  TEXT NOT NULL,
         PRIMARY KEY (provider, account_key)
+    ) WITHOUT ROWID
+    "#,
+    // One row per account (spec §4.1, §4.2): its provider id and its email
+    // label. An `id:` account is recorded by the first sweep that obtained
+    // the id from the provider session; an `archived:<n>` account only by
+    // the one-time migration (spec §4.1.4). The CHECK ties the key to the id.
+    r#"
+    CREATE TABLE IF NOT EXISTS chat_accounts (
+        provider             TEXT NOT NULL,
+        account_key          TEXT NOT NULL,
+        provider_account_id  TEXT,
+        email                TEXT,
+        email_reported_at    TEXT,
+        first_seen_at        TEXT NOT NULL,
+        archived_at          TEXT,
+        PRIMARY KEY (provider, account_key),
+        CHECK ((archived_at IS NULL AND provider_account_id IS NOT NULL AND account_key = 'id:' || provider_account_id)
+            OR (archived_at IS NOT NULL AND provider_account_id IS NULL AND account_key GLOB 'archived:[1-9]*'))
     ) WITHOUT ROWID
     "#,
     r#"
@@ -164,19 +189,70 @@ pub fn sync_conversation_id(provider: &str, id: &str) -> String {
     id.to_string()
 }
 
-/// The account key of an account email: `email:` and the lowercased email
-/// (spec §4.1), or `''` (unknown) when there is none. The profile name is
-/// never an account key.
-pub fn account_key_for_email(email: Option<&str>) -> String {
-    match normalized_email(email) {
-        Some(email) => format!("email:{email}"),
-        None => String::new(),
+/// The prefix of an account key that names a provider account id (spec §4.1).
+const ID_KEY_PREFIX: &str = "id:";
+
+/// The prefix of an archive account's key (spec §4.1.4).
+const ARCHIVED_KEY_PREFIX: &str = "archived:";
+
+/// Whether `id` has the shape of `provider`'s stable per-person account id
+/// (spec §4.1.2): ChatGPT `user.id`, `user-` and 24 ASCII letters or digits;
+/// Claude `account.uuid` and Grok `session.userId`, a lowercase UUID; Gemini
+/// `WIZ_global_data.S06Grb`, 16 to 25 decimal digits. The automation host
+/// validates the id it reports; the store checks the same shapes again for
+/// every key it is asked to write, so that no value of another form (an
+/// email, a profile name, a workspace id with a `:`) can become a key. Any
+/// other provider has no account id.
+pub fn is_valid_provider_account_id(provider: &str, id: &str) -> bool {
+    match provider {
+        "chatgpt" => id.strip_prefix("user-").is_some_and(|rest| {
+            rest.len() == 24 && rest.bytes().all(|b| b.is_ascii_alphanumeric())
+        }),
+        "claude" | "grok" => is_lowercase_uuid(id),
+        "gemini" => (16..=25).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_digit()),
+        _ => false,
     }
 }
 
-/// The email an account key names, if it names one.
-pub fn email_of_account_key(account_key: &str) -> Option<&str> {
-    account_key.strip_prefix("email:").filter(|e| !e.is_empty())
+/// `xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx` in lowercase hexadecimal digits.
+fn is_lowercase_uuid(id: &str) -> bool {
+    let groups: Vec<&str> = id.split('-').collect();
+    groups.len() == 5
+        && groups.iter().zip([8, 4, 4, 4, 12]).all(|(group, len)| {
+            group.len() == len && group.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        })
+}
+
+/// The account key of a provider account id: `id:` and the id (spec §4.1).
+/// The caller has checked the id with [`is_valid_provider_account_id`].
+pub fn account_key_for_id(provider_account_id: &str) -> String {
+    format!("{ID_KEY_PREFIX}{provider_account_id}")
+}
+
+/// The provider account id an `id:` key names.
+pub fn provider_account_id_of_key(account_key: &str) -> Option<&str> {
+    account_key.strip_prefix(ID_KEY_PREFIX).filter(|id| !id.is_empty())
+}
+
+/// Whether `account_key` is an archive account's key, `archived:<n>` with a
+/// positive number written without leading zeros (spec §4.1.4; the
+/// migration's map grammar, at most 15 characters).
+pub fn is_archived_account_key(account_key: &str) -> bool {
+    account_key.len() <= 15
+        && account_key.strip_prefix(ARCHIVED_KEY_PREFIX).is_some_and(|n| {
+            !n.is_empty() && !n.starts_with('0') && n.bytes().all(|b| b.is_ascii_digit())
+        })
+}
+
+/// Whether `account_key` is a key the store accepts for a chat session of
+/// `provider` (spec §4.1, §4.1.4): `id:` and an id of the provider's shape, or
+/// an archive account's key. There is no other form: no email key, no
+/// unknown key `''`, no profile name.
+pub fn is_valid_account_key(provider: &str, account_key: &str) -> bool {
+    match provider_account_id_of_key(account_key) {
+        Some(id) => is_valid_provider_account_id(provider, id),
+        None => is_sync_provider(provider) && is_archived_account_key(account_key),
+    }
 }
 
 pub(super) fn normalized_email(email: Option<&str>) -> Option<String> {
@@ -257,6 +333,17 @@ impl SyncBodyState {
     }
 }
 
+/// What the provider session reported about its account, recorded with a
+/// sweep's first listing page (spec §4.1.3): the account's `chat_accounts`
+/// row is created if it has none, and its label follows the reported email.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AccountSighting<'a> {
+    /// The id the key was made of (spec §4.1.2).
+    pub provider_account_id: &'a str,
+    /// The email the session reported, if any. `None` keeps the label.
+    pub email: Option<&'a str>,
+}
+
 /// Merge counts of one provider (spec §6.3 "reported as counts").
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -273,8 +360,8 @@ pub struct ProviderMergeCounts {
 pub struct OpenMaintenanceReport {
     /// Per provider, the duplicates merged at this open.
     pub merged_duplicates: BTreeMap<String, ProviderMergeCounts>,
-    /// Groups of one conversation holding rows of two or more account emails
-    /// (never merged across emails), counted at this open.
+    /// Conversations of one provider held by sessions of two or more account
+    /// keys (never merged across accounts, spec §6.3), counted at this open.
     pub conflicting_account_groups: u64,
     /// Sync rows seeded for sessions that had none.
     pub seeded: u64,
@@ -312,8 +399,10 @@ pub struct EnvelopePage<'a> {
     pub provider: &'a str,
     pub account_key: &'a str,
     pub profile_name: &'a str,
-    /// The account email, filled into an adopted session that has none (§6.2).
-    pub account_email: Option<&'a str>,
+    /// The sweep's account as the provider session reported it, on the
+    /// sweep's first page only (spec §4.1.3): recorded in `chat_accounts`
+    /// in this page's transaction, with its label.
+    pub sighting: Option<AccountSighting<'a>>,
     pub items: &'a [EnvelopeInput],
     /// Local time of this commit (`last_listed_at`).
     pub listed_at: DateTime<Utc>,
@@ -342,8 +431,6 @@ pub struct PageComparison {
     pub revived_count: u64,
     /// `fetched` rows the listing found unchanged.
     pub unchanged_fetched_count: u64,
-    /// Rows adopted from the unknown account `''` (§6.2).
-    pub adopted_count: u64,
 }
 
 impl PageComparison {
@@ -360,7 +447,6 @@ pub struct SyncAccountState {
     pub provider: String,
     pub account_key: String,
     pub account_context: String,
-    pub provider_user_id: Option<String>,
     pub watermark: Option<String>,
     pub archived_watermark: Option<String>,
     pub last_listing_started_at: Option<String>,
@@ -532,8 +618,11 @@ impl SyncReadStored {
 #[serde(rename_all = "camelCase")]
 pub struct SyncStatusBlock {
     pub provider: String,
-    /// `email:<email>`, or `''` for rows not yet adopted into an account.
+    /// The account key, `id:<provider account id>` (or `archived:<n>`, spec
+    /// §4.1.4).
     pub account: String,
+    /// The account's label (`chat_accounts.email`, spec §4.1.3), if any.
+    pub account_email: Option<String>,
     /// `None` for rows no listing has named yet (seeded rows).
     pub account_context: Option<String>,
     /// Conversations not gone.
@@ -629,6 +718,10 @@ impl Drop for ImmediateTx {
 #[derive(Debug, Clone)]
 pub(super) struct CandidateRow {
     pub(super) session_id: String,
+    /// The session's account (spec §4.4 invariant 1). `None` only for a row
+    /// that breaks the invariant, which the merge leaves alone.
+    pub(super) account_key: Option<String>,
+    /// The account's label, as the session row holds it.
     pub(super) account_email: Option<String>,
     pub(super) origin_kind: String,
     pub(super) updated_at: String,
@@ -638,22 +731,19 @@ pub(super) struct CandidateRow {
 }
 
 impl CandidateRow {
-    fn email(&self) -> Option<String> {
-        normalized_email(self.account_email.as_deref())
-    }
-
     fn is_agent_ask(&self) -> bool {
         self.origin_kind == "agent_ask"
     }
 }
 
-pub(super) const CANDIDATE_COLUMNS: &str = "session_id, provider, account_email, origin_kind, updated_at, \
-     ahr_session_id, ahr_path, \
+pub(super) const CANDIDATE_COLUMNS: &str = "session_id, provider, account_key, account_email, \
+     origin_kind, updated_at, ahr_session_id, ahr_path, \
      CASE WHEN encrypted_source_blob IS NULL THEN 0 ELSE 1 END AS has_source";
 
 pub(super) fn candidate_from_row(row: &sqlx::any::AnyRow) -> ChatHistoryResult<CandidateRow> {
     Ok(CandidateRow {
         session_id: row.try_get("session_id")?,
+        account_key: row.try_get("account_key")?,
         account_email: row.try_get("account_email")?,
         origin_kind: row.try_get("origin_kind")?,
         updated_at: row.try_get("updated_at")?,
@@ -686,18 +776,23 @@ pub(super) fn merge_precedence(a: &CandidateRow, b: &CandidateRow) -> Ordering {
 }
 
 /// Split one `(provider, conversation id)` group into the sets the merge
-/// turns into one row each (spec §6.3 "Detection"). Returns the sets and
-/// whether the group holds two or more distinct emails.
+/// turns into one row each (spec §6.3 "Detection"): one set per account key,
+/// since sessions of two accounts are two accounts' rows. A row without an
+/// account key breaks invariant 1 and is merged with nothing. Returns the
+/// sets and whether the group holds two or more account keys.
 pub(super) fn merge_sets(group: Vec<CandidateRow>) -> (Vec<Vec<CandidateRow>>, bool) {
-    let emails: BTreeSet<String> = group.iter().filter_map(CandidateRow::email).collect();
-    if emails.len() <= 1 {
-        return (vec![group], false);
-    }
-    let mut by_email: BTreeMap<Option<String>, Vec<CandidateRow>> = BTreeMap::new();
+    let mut by_key: BTreeMap<String, Vec<CandidateRow>> = BTreeMap::new();
+    let mut alone = Vec::new();
     for row in group {
-        by_email.entry(row.email()).or_default().push(row);
+        match row.account_key.clone() {
+            Some(key) => by_key.entry(key).or_default().push(row),
+            None => alone.push(vec![row]),
+        }
     }
-    (by_email.into_values().collect(), true)
+    let conflicting = by_key.len() >= 2;
+    let mut sets: Vec<Vec<CandidateRow>> = by_key.into_values().collect();
+    sets.extend(alone);
+    (sets, conflicting)
 }
 
 /// The key of the sync row linking `session_id`, if one does.
@@ -838,27 +933,6 @@ pub(super) async fn merge_set(
     Ok((winner.session_id, set.len() as u64))
 }
 
-/// Load the merge candidates with the given session ids (one conversation).
-pub(super) async fn load_candidates(
-    conn: &mut AnyConnection,
-    session_ids: &[String],
-) -> ChatHistoryResult<Vec<CandidateRow>> {
-    let mut out = Vec::with_capacity(session_ids.len());
-    for id in session_ids {
-        let row = sqlx::query(&format!(
-            "SELECT {CANDIDATE_COLUMNS}, {BARE_CONVERSATION_ID_SQL} AS bare_id \
-             FROM chat_sessions WHERE session_id = ?"
-        ))
-        .bind(id)
-        .fetch_optional(&mut *conn)
-        .await?;
-        if let Some(row) = row {
-            out.push(candidate_from_row(&row)?);
-        }
-    }
-    Ok(out)
-}
-
 /// Delete every FTS snapshot: a sealed snapshot may name a merged-away id
 /// (spec §6.3). It is rebuilt by the next `save_fts_snapshot`.
 pub(super) async fn drop_fts_snapshots(conn: &mut AnyConnection) -> ChatHistoryResult<()> {
@@ -882,13 +956,9 @@ async fn open_maintenance_in(
 ) -> ChatHistoryResult<OpenMaintenanceReport> {
     let mut report = OpenMaintenanceReport::default();
 
-    // An alias never shadows a row: one whose old id exists again (an older
-    // binary re-created it) is dropped before that row takes part.
-    sqlx::query(
-        "DELETE FROM chat_session_aliases WHERE old_session_id IN (SELECT session_id FROM chat_sessions)",
-    )
-    .execute(&mut *conn)
-    .await?;
+    // No release writes a merged-away id again (every write resolves an
+    // alias first, spec §6.4), so HBR6's removal of an alias whose old id
+    // exists again went with the older binaries it served (§6.3).
 
     // Duplicates: one grouped query; nothing more when it finds nothing.
     let groups = sqlx::query(&format!(
@@ -951,10 +1021,13 @@ fn seeded_state(has_source: bool) -> SyncBodyState {
 }
 
 /// Give every chat session of a sync provider that no sync row links one
-/// (spec §6.2). One query; nothing more when it finds nothing.
+/// (spec §6.2), under the session's own account key. One query; nothing more
+/// when it finds nothing. A session without an account key breaks invariant
+/// 1 (only a store an older release wrote and the migration did not convert
+/// has one) and is not seeded: there is no account to key its row by.
 async fn seed_sync_rows(conn: &mut AnyConnection) -> ChatHistoryResult<u64> {
     let rows = sqlx::query(&format!(
-        "SELECT s.session_id AS session_id, s.provider AS provider, s.account_email AS account_email, \
+        "SELECT s.session_id AS session_id, s.provider AS provider, s.account_key AS account_key, \
          CASE WHEN s.encrypted_source_blob IS NULL THEN 0 ELSE 1 END AS has_source, \
          {bare} AS bare_id \
          FROM chat_sessions s WHERE s.session_kind = 'chat' AND s.provider IN {SYNC_PROVIDERS_SQL} \
@@ -966,16 +1039,26 @@ async fn seed_sync_rows(conn: &mut AnyConnection) -> ChatHistoryResult<u64> {
     .fetch_all(&mut *conn)
     .await?;
     let mut seeded = 0u64;
+    let mut without_key = 0u64;
     for row in &rows {
         let session_id: String = row.try_get("session_id")?;
         let provider: String = row.try_get("provider")?;
-        let email: Option<String> = row.try_get("account_email")?;
+        let Some(key) = row.try_get::<Option<String>, _>("account_key")? else {
+            without_key += 1;
+            continue;
+        };
         let has_source = row.try_get::<i64, _>("has_source")? != 0;
         let bare_id: String = row.try_get("bare_id")?;
-        let key = account_key_for_email(email.as_deref());
         if link_or_insert_seeded(conn, &provider, &key, &bare_id, &session_id, has_source).await? {
             seeded += 1;
         }
+    }
+    if without_key > 0 {
+        tracing::warn!(
+            sessions = without_key,
+            "chat history: chat sessions without an account key are not given a sync row \
+             (a store written before HBR8 needs the one-time account-key migration)"
+        );
     }
     Ok(seeded)
 }
@@ -1030,8 +1113,9 @@ async fn link_or_insert_seeded(
                     Ok(false)
                 }
                 None => {
-                    // Listed but never read: the session an older binary
-                    // wrote is its body, compared again at the next listing.
+                    // Listed but never read: the session (imported, or left
+                    // unlinked by a merge) is its body, compared again at
+                    // the next listing.
                     sqlx::query(
                         "UPDATE chat_sync_conversations SET session_id = ?, body_state = ?, \
                          fetched_remote_updated_at = NULL \
@@ -1064,13 +1148,12 @@ pub(super) struct ExistingSession {
     pub(super) incognito: i64,
     pub(super) ahr_session_id: Option<String>,
     pub(super) ahr_path: Option<String>,
-    pub(super) account_email: Option<String>,
     pub(super) has_source: bool,
     pub(super) content_hash: Vec<u8>,
 }
 
 const EXISTING_COLUMNS: &str = "session_id, origin_kind, in_agent_shell, incognito, ahr_session_id, ahr_path, \
-     account_email, content_hash, CASE WHEN encrypted_source_blob IS NULL THEN 0 ELSE 1 END AS has_source";
+     content_hash, CASE WHEN encrypted_source_blob IS NULL THEN 0 ELSE 1 END AS has_source";
 
 fn existing_from_row(row: &sqlx::any::AnyRow) -> ChatHistoryResult<ExistingSession> {
     Ok(ExistingSession {
@@ -1080,7 +1163,6 @@ fn existing_from_row(row: &sqlx::any::AnyRow) -> ChatHistoryResult<ExistingSessi
         incognito: row.try_get("incognito")?,
         ahr_session_id: row.try_get("ahr_session_id")?,
         ahr_path: row.try_get("ahr_path")?,
-        account_email: row.try_get("account_email")?,
         has_source: row.try_get::<i64, _>("has_source")? != 0,
         content_hash: row.try_get("content_hash")?,
     })
@@ -1118,26 +1200,29 @@ pub(super) struct WriteIdentity<'a> {
     pub(super) provider_conversation_id: Option<&'a str>,
     /// The write is a chat session (not a coding session).
     pub(super) is_chat: bool,
-    pub(super) account_email: Option<&'a str>,
+    /// The account the write belongs to (spec §4.1). Required for a chat
+    /// session of a sync provider; the callers refuse such a write without
+    /// one before they get here.
+    pub(super) account_key: Option<&'a str>,
 }
 
 /// Find the stored session a write updates (spec §6.4).
 ///
-/// A chat session of a sync provider is matched by provider and conversation
-/// id (Gemini bare), ignoring the profile, after resolving an alias, under
-/// the email rule: a row whose non-null email differs from the write's
-/// non-null email is never matched, by id or by alias either. Among the
-/// matching rows the one with the equal email is taken, else the row without
-/// an email; a write without an email matches the group's row without one,
-/// or the only email's row when the group has exactly one email. Anything
-/// else keeps the earlier rule (provider, profile and conversation id, or the
-/// session id).
+/// A chat session of a sync provider is matched by provider, account key and
+/// conversation id (Gemini bare), ignoring the profile, after resolving an
+/// alias. The account applies to every match, by id or by alias too: a row
+/// of another account key is never matched, so the same profile name holding
+/// different accounts on two devices never mixes their conversations. Among
+/// the matching rows (two exist only before the next open merges them) the
+/// session the write names is taken, then a captured one, then the smallest
+/// id. Anything else keeps the earlier rule (provider, profile and
+/// conversation id, or the session id).
 pub(super) async fn resolve_write_target(
     conn: &mut AnyConnection,
     write: &WriteIdentity<'_>,
 ) -> ChatHistoryResult<Option<ExistingSession>> {
-    let conversation = match write.provider_conversation_id {
-        Some(c) if write.is_chat && is_sync_provider(write.provider) => c,
+    let (conversation, account_key) = match (write.provider_conversation_id, write.account_key) {
+        (Some(c), Some(key)) if write.is_chat && is_sync_provider(write.provider) => (c, key),
         _ => {
             let row =
                 match write.provider_conversation_id {
@@ -1168,102 +1253,49 @@ pub(super) async fn resolve_write_target(
     let bare = sync_conversation_id(write.provider, conversation);
     let rows = sqlx::query(&format!(
         "SELECT {EXISTING_COLUMNS} FROM chat_sessions \
-         WHERE (provider = ? AND session_kind = 'chat' AND provider_conversation_id IS NOT NULL \
+         WHERE account_key = ? AND ( \
+               (provider = ? AND session_kind = 'chat' AND provider_conversation_id IS NOT NULL \
                 AND {BARE_CONVERSATION_ID_SQL} = ?) \
-            OR session_id = ? \
+            OR session_id = ?) \
          ORDER BY session_id"
     ))
+    .bind(account_key)
     .bind(write.provider)
     .bind(&bare)
     .bind(&target_id)
     .fetch_all(&mut *conn)
     .await?;
-    let candidates = rows.iter().map(existing_from_row).collect::<ChatHistoryResult<Vec<_>>>()?;
-    Ok(pick_write_target(
-        candidates,
-        &target_id,
-        write.account_email,
-    ))
+    let mut candidates =
+        rows.iter().map(existing_from_row).collect::<ChatHistoryResult<Vec<_>>>()?;
+    // The session the write names first, then a captured one, then the
+    // smallest id: deterministic between opens.
+    candidates.sort_by(|a, b| {
+        (b.session_id == target_id)
+            .cmp(&(a.session_id == target_id))
+            .then(b.has_source.cmp(&a.has_source))
+            .then(a.session_id.cmp(&b.session_id))
+    });
+    Ok(candidates.into_iter().next())
 }
 
 /// Whether a write that [`resolve_write_target`] matched to no row would
-/// still collide with a stored row: one holding its `session_id` (the
-/// primary key) or its `(provider, profile_name, provider_conversation_id)`
-/// (the unique index `idx_chat_sessions_provider_conv`). Such a row is one
-/// the email rule refused to match (spec §6.4: another account's
-/// conversation), so writing the session would either overwrite it or fail
-/// on the index. The bundle import plans such an entry as skipped
-/// (`account-conflict`) and `upsert_session` refuses it, both through this
-/// one check, so a dry run reports exactly what the real import does.
+/// still collide with a stored row: one holding its `session_id`, the
+/// primary key. Such a row belongs to another account (the account rule
+/// refused to match it, spec §6.4), so writing the session would overwrite
+/// that account's conversation. The bundle import plans such an entry as
+/// skipped (`account-conflict`) and `upsert_session` refuses it, both
+/// through this one check, so a dry run reports exactly what the real import
+/// does. (HBR8 removed the profile-keyed unique index of `chat_sessions`,
+/// which was the other way to collide.)
 pub(super) async fn unmatched_write_collides(
     conn: &mut AnyConnection,
     write: &WriteIdentity<'_>,
 ) -> ChatHistoryResult<bool> {
-    let row = match write.provider_conversation_id {
-        Some(conversation) => {
-            sqlx::query(
-                "SELECT 1 AS one FROM chat_sessions WHERE session_id = ? \
-                 OR (provider = ? AND profile_name = ? AND provider_conversation_id = ?) LIMIT 1",
-            )
-            .bind(write.session_id)
-            .bind(write.provider)
-            .bind(write.profile_name)
-            .bind(conversation)
-            .fetch_optional(&mut *conn)
-            .await?
-        }
-        None => {
-            sqlx::query("SELECT 1 AS one FROM chat_sessions WHERE session_id = ? LIMIT 1")
-                .bind(write.session_id)
-                .fetch_optional(&mut *conn)
-                .await?
-        }
-    };
+    let row = sqlx::query("SELECT 1 AS one FROM chat_sessions WHERE session_id = ? LIMIT 1")
+        .bind(write.session_id)
+        .fetch_optional(&mut *conn)
+        .await?;
     Ok(row.is_some())
-}
-
-/// The email rule of [`resolve_write_target`], over loaded candidates.
-fn pick_write_target(
-    candidates: Vec<ExistingSession>,
-    target_id: &str,
-    write_email: Option<&str>,
-) -> Option<ExistingSession> {
-    let write_email = normalized_email(write_email);
-    let email_of = |c: &ExistingSession| normalized_email(c.account_email.as_deref());
-    let prefer = |mut rows: Vec<ExistingSession>| -> Option<ExistingSession> {
-        // The session the write names first, then a captured one, then the
-        // smallest id: deterministic between opens, when a duplicate an
-        // older binary wrote has not been merged yet.
-        rows.sort_by(|a, b| {
-            (b.session_id == target_id)
-                .cmp(&(a.session_id == target_id))
-                .then(b.has_source.cmp(&a.has_source))
-                .then(a.session_id.cmp(&b.session_id))
-        });
-        rows.into_iter().next()
-    };
-    match write_email {
-        Some(email) => {
-            let (equal, rest): (Vec<_>, Vec<_>) =
-                candidates.into_iter().partition(|c| email_of(c).as_deref() == Some(&email));
-            if !equal.is_empty() {
-                return prefer(equal);
-            }
-            prefer(rest.into_iter().filter(|c| email_of(c).is_none()).collect())
-        }
-        None => {
-            let emails: BTreeSet<String> = candidates.iter().filter_map(email_of).collect();
-            let (without, with): (Vec<_>, Vec<_>) =
-                candidates.into_iter().partition(|c| email_of(c).is_none());
-            if !without.is_empty() {
-                return prefer(without);
-            }
-            if emails.len() == 1 {
-                return prefer(with);
-            }
-            None
-        }
-    }
 }
 
 /// How a session write updates the sync state (spec §6.4).
@@ -1277,7 +1309,7 @@ pub(super) enum SyncWriteMode<'a> {
 }
 
 /// After a chat session of a sync provider was written: make the sync state
-/// match (in the write's transaction).
+/// match (in the write's transaction). `account_key` is the session's account.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn update_sync_after_write(
     conn: &mut AnyConnection,
@@ -1285,31 +1317,28 @@ pub(super) async fn update_sync_after_write(
     provider: &str,
     conversation_id: &str,
     session_id: &str,
-    account_email: Option<&str>,
+    account_key: &str,
     has_source: bool,
     turn_count: usize,
 ) -> ChatHistoryResult<()> {
     let bare = sync_conversation_id(provider, conversation_id);
     match mode {
         SyncWriteMode::Generic | SyncWriteMode::Import => {
-            let linked = sync_key_of_session(conn, session_id).await?;
-            let key = match linked {
-                Some((_, key, _)) => {
-                    // Fill the account into a row of the unknown account.
-                    let wanted = account_key_for_email(account_email);
-                    if key.is_empty() && !wanted.is_empty() {
-                        rekey_sync_row(conn, provider, &key, &wanted, &bare, None, Utc::now())
-                            .await?;
-                        wanted
-                    } else {
-                        key
-                    }
-                }
+            // The row that links the session, else the account's row of the
+            // conversation, which the session now becomes the body of.
+            let key = match sync_key_of_session(conn, session_id).await? {
+                Some((_, key, _)) => key,
                 None => {
-                    let key = account_key_for_email(account_email);
-                    link_or_insert_seeded(conn, provider, &key, &bare, session_id, has_source)
-                        .await?;
-                    key
+                    link_or_insert_seeded(
+                        conn,
+                        provider,
+                        account_key,
+                        &bare,
+                        session_id,
+                        has_source,
+                    )
+                    .await?;
+                    account_key.to_string()
                 }
             };
             if matches!(mode, SyncWriteMode::Import) {
@@ -1329,28 +1358,6 @@ pub(super) async fn update_sync_after_write(
         }
         SyncWriteMode::Read(read) => {
             // The read's row links this session, and no other row does.
-            sqlx::query(
-                "DELETE FROM chat_sync_listings WHERE (provider, account_key, provider_conversation_id) IN \
-                 (SELECT provider, account_key, provider_conversation_id FROM chat_sync_conversations \
-                  WHERE session_id = ? AND account_key = '' \
-                  AND NOT (provider = ? AND account_key = ? AND provider_conversation_id = ?))",
-            )
-            .bind(session_id)
-            .bind(&read.provider)
-            .bind(&read.account_key)
-            .bind(&read.conversation_id)
-            .execute(&mut *conn)
-            .await?;
-            sqlx::query(
-                "DELETE FROM chat_sync_conversations WHERE session_id = ? AND account_key = '' \
-                 AND NOT (provider = ? AND account_key = ? AND provider_conversation_id = ?)",
-            )
-            .bind(session_id)
-            .bind(&read.provider)
-            .bind(&read.account_key)
-            .bind(&read.conversation_id)
-            .execute(&mut *conn)
-            .await?;
             sqlx::query(
                 "UPDATE chat_sync_conversations SET session_id = NULL WHERE session_id = ? \
                  AND NOT (provider = ? AND account_key = ? AND provider_conversation_id = ?)",
@@ -1424,104 +1431,6 @@ async fn ensure_sync_row(
     .execute(&mut *conn)
     .await?;
     Ok(())
-}
-
-/// Move the sync row of `(provider, from_key, id)` to `to_key` (adoption,
-/// spec §6.2). When `to_key` already has a row for the id, the two rows
-/// become one: if both link a session, the sessions are merged by the rules
-/// of §6.3 in the same transaction. `email` is filled into the adopted
-/// session when it has none. Returns the session ids removed by a merge.
-async fn rekey_sync_row(
-    conn: &mut AnyConnection,
-    provider: &str,
-    from_key: &str,
-    to_key: &str,
-    conversation_id: &str,
-    email: Option<&str>,
-    now: DateTime<Utc>,
-) -> ChatHistoryResult<u64> {
-    let from = load_sync_row(conn, provider, from_key, conversation_id).await?;
-    let Some(from) = from else {
-        return Ok(0);
-    };
-    let email = email
-        .map(str::to_string)
-        .or_else(|| email_of_account_key(to_key).map(String::from));
-    if let (Some(session), Some(email)) = (&from.session_id, &email) {
-        sqlx::query(
-            "UPDATE chat_sessions SET account_email = COALESCE(account_email, ?) WHERE session_id = ?",
-        )
-        .bind(email)
-        .bind(session)
-        .execute(&mut *conn)
-        .await?;
-    }
-    let to = load_sync_row(conn, provider, to_key, conversation_id).await?;
-    let Some(to) = to else {
-        sqlx::query(
-            "UPDATE chat_sync_conversations SET account_key = ? \
-             WHERE provider = ? AND account_key = ? AND provider_conversation_id = ?",
-        )
-        .bind(to_key)
-        .bind(provider)
-        .bind(from_key)
-        .bind(conversation_id)
-        .execute(&mut *conn)
-        .await?;
-        sqlx::query(
-            "UPDATE chat_sync_listings SET account_key = ? \
-             WHERE provider = ? AND account_key = ? AND provider_conversation_id = ?",
-        )
-        .bind(to_key)
-        .bind(provider)
-        .bind(from_key)
-        .bind(conversation_id)
-        .execute(&mut *conn)
-        .await?;
-        return Ok(0);
-    };
-    // Both exist: keep the target row (it carries the account's envelope and
-    // listings), give it the body.
-    delete_sync_row(conn, provider, from_key, conversation_id).await?;
-    let mut removed = 0;
-    match (from.session_id, to.session_id) {
-        (Some(from_session), None) => {
-            sqlx::query(
-                "UPDATE chat_sync_conversations SET session_id = ?, \
-                 body_state = CASE WHEN body_state = 'discovered' THEN ? ELSE body_state END, \
-                 fetched_remote_updated_at = COALESCE(fetched_remote_updated_at, ?) \
-                 WHERE provider = ? AND account_key = ? AND provider_conversation_id = ?",
-            )
-            .bind(&from_session)
-            .bind(from.body_state.as_str())
-            .bind(&from.fetched_remote_updated_at)
-            .bind(provider)
-            .bind(to_key)
-            .bind(conversation_id)
-            .execute(&mut *conn)
-            .await?;
-        }
-        (Some(from_session), Some(to_session)) if from_session != to_session => {
-            let candidates = load_candidates(conn, &[from_session, to_session.clone()]).await?;
-            let (winner, n) = merge_set(conn, candidates, now).await?;
-            removed = n;
-            if n > 0 {
-                drop_fts_snapshots(conn).await?;
-            }
-            sqlx::query(
-                "UPDATE chat_sync_conversations SET session_id = ? \
-                 WHERE provider = ? AND account_key = ? AND provider_conversation_id = ?",
-            )
-            .bind(&winner)
-            .bind(provider)
-            .bind(to_key)
-            .bind(conversation_id)
-            .execute(&mut *conn)
-            .await?;
-        }
-        _ => {}
-    }
-    Ok(removed)
 }
 
 /// The columns of one sync row the store logic needs.
@@ -1628,11 +1537,124 @@ pub fn final_backoff_secs(attempts: i64) -> i64 {
 }
 
 // ===========================================================================
+// Accounts (spec §4.1, §4.1.3)
+// ===========================================================================
+
+/// Record the account a sweep's provider session reported, in the
+/// transaction of the sweep's first listing page (spec §4.1.3): create its
+/// `chat_accounts` row on its first sweep, and make the label follow the
+/// reported email. A new email sets `email` and `email_reported_at` and
+/// rewrites every `chat_sessions.account_email` of the account (one
+/// plaintext `UPDATE`; no payload is opened or sealed again); the same email
+/// moves only `email_reported_at`; no email changes nothing.
+pub(super) async fn record_account_sighting_in(
+    conn: &mut AnyConnection,
+    provider: &str,
+    account_key: &str,
+    sighting: &AccountSighting<'_>,
+    now: DateTime<Utc>,
+) -> ChatHistoryResult<()> {
+    if !is_valid_provider_account_id(provider, sighting.provider_account_id)
+        || account_key != account_key_for_id(sighting.provider_account_id)
+    {
+        return Err(super::ChatHistoryError::InvalidArgument(format!(
+            "account key {account_key} is not the key of a valid {provider} account id"
+        )));
+    }
+    let at = canonical_now(now);
+    sqlx::query(
+        "INSERT INTO chat_accounts (provider, account_key, provider_account_id, first_seen_at) \
+         VALUES (?, ?, ?, ?) ON CONFLICT(provider, account_key) DO NOTHING",
+    )
+    .bind(provider)
+    .bind(account_key)
+    .bind(sighting.provider_account_id)
+    .bind(&at)
+    .execute(&mut *conn)
+    .await?;
+    let Some(email) = normalized_email(sighting.email) else {
+        return Ok(());
+    };
+    let stored: Option<String> =
+        sqlx::query("SELECT email FROM chat_accounts WHERE provider = ? AND account_key = ?")
+            .bind(provider)
+            .bind(account_key)
+            .fetch_one(&mut *conn)
+            .await?
+            .try_get("email")?;
+    sqlx::query(
+        "UPDATE chat_accounts SET email = ?, email_reported_at = ? \
+         WHERE provider = ? AND account_key = ?",
+    )
+    .bind(&email)
+    .bind(&at)
+    .bind(provider)
+    .bind(account_key)
+    .execute(&mut *conn)
+    .await?;
+    if stored.as_deref() != Some(email.as_str()) {
+        sqlx::query(
+            "UPDATE chat_sessions SET account_email = ? WHERE provider = ? AND account_key = ?",
+        )
+        .bind(&email)
+        .bind(provider)
+        .bind(account_key)
+        .execute(&mut *conn)
+        .await?;
+    }
+    Ok(())
+}
+
+/// Make sure `account_key` of `provider` has its `chat_accounts` row, before
+/// a session of the account is written (spec §6.4: a session the import or
+/// `upsert_session` inserts gets its account's row when there is none), and
+/// return the account's label. A new row takes `label` (lowercased); a
+/// stored row keeps its own label. An `archived:<n>` key makes an archive
+/// row (spec §4.1.4), which only a bundle carrying such an account creates
+/// outside the one-time migration.
+pub(super) async fn ensure_account_row_in(
+    conn: &mut AnyConnection,
+    provider: &str,
+    account_key: &str,
+    label: Option<&str>,
+    now: DateTime<Utc>,
+) -> ChatHistoryResult<Option<String>> {
+    if !is_valid_account_key(provider, account_key) {
+        return Err(super::ChatHistoryError::InvalidArgument(format!(
+            "{account_key:?} is not an account key of {provider} (spec §4.1: `id:<provider account id>` or `archived:<n>`)"
+        )));
+    }
+    let at = canonical_now(now);
+    let label = normalized_email(label);
+    let archived = is_archived_account_key(account_key);
+    sqlx::query(
+        "INSERT INTO chat_accounts (provider, account_key, provider_account_id, email, first_seen_at, archived_at) \
+         VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(provider, account_key) DO NOTHING",
+    )
+    .bind(provider)
+    .bind(account_key)
+    .bind(provider_account_id_of_key(account_key))
+    .bind(&label)
+    .bind(&at)
+    .bind(archived.then_some(at.as_str()))
+    .execute(&mut *conn)
+    .await?;
+    Ok(
+        sqlx::query("SELECT email FROM chat_accounts WHERE provider = ? AND account_key = ?")
+            .bind(provider)
+            .bind(account_key)
+            .fetch_one(&mut *conn)
+            .await?
+            .try_get("email")?,
+    )
+}
+
+// ===========================================================================
 // Store API
 // ===========================================================================
 
 /// The `chat_sync_accounts` columns, for [`SyncAccountState`].
-const ACCOUNT_COLUMNS: &str = "provider, account_key, account_context, provider_user_id, watermark, \
+const ACCOUNT_COLUMNS: &str = "provider, account_key, account_context, watermark, \
      archived_watermark, last_listing_started_at, last_listing_completed_at, \
      last_complete_listing_count, listing_trusted";
 
@@ -1641,7 +1663,6 @@ fn account_state_from_row(row: &sqlx::any::AnyRow) -> ChatHistoryResult<SyncAcco
         provider: row.try_get("provider")?,
         account_key: row.try_get("account_key")?,
         account_context: row.try_get("account_context")?,
-        provider_user_id: row.try_get("provider_user_id")?,
         watermark: row.try_get("watermark")?,
         archived_watermark: row.try_get("archived_watermark")?,
         last_listing_started_at: row.try_get("last_listing_started_at")?,
@@ -1789,45 +1810,24 @@ impl EncryptedChatHistoryStore {
         rows.iter().map(account_state_from_row).collect()
     }
 
-    /// The account keys of `provider` recorded for `provider_user_id` (an
-    /// email change shows as another key, spec §4.1).
-    pub async fn sync_accounts_with_user_id(
-        &self,
-        provider: &str,
-        provider_user_id: &str,
-    ) -> ChatHistoryResult<Vec<String>> {
-        let rows = sqlx::query(
-            "SELECT DISTINCT account_key FROM chat_sync_accounts \
-             WHERE provider = ? AND provider_user_id = ? ORDER BY account_key",
-        )
-        .bind(provider)
-        .bind(provider_user_id)
-        .fetch_all(&self.pool)
-        .await?;
-        rows.iter().map(|r| Ok(r.try_get("account_key")?)).collect()
-    }
-
     /// A listing of the account context started (spec §4.2
-    /// `last_listing_started_at`); records the provider user id when given.
+    /// `last_listing_started_at`).
     pub async fn record_sync_listing_started(
         &self,
         provider: &str,
         account_key: &str,
         account_context: &str,
         started_at: DateTime<Utc>,
-        provider_user_id: Option<&str>,
     ) -> ChatHistoryResult<()> {
         sqlx::query(
-            "INSERT INTO chat_sync_accounts (provider, account_key, account_context, provider_user_id, \
-             last_listing_started_at) VALUES (?, ?, ?, ?, ?) \
+            "INSERT INTO chat_sync_accounts (provider, account_key, account_context, \
+             last_listing_started_at) VALUES (?, ?, ?, ?) \
              ON CONFLICT(provider, account_key, account_context) DO UPDATE SET \
-             provider_user_id = COALESCE(excluded.provider_user_id, chat_sync_accounts.provider_user_id), \
              last_listing_started_at = excluded.last_listing_started_at",
         )
         .bind(provider)
         .bind(account_key)
         .bind(account_context)
-        .bind(provider_user_id)
         .bind(canonical_now(started_at))
         .execute(&self.pool)
         .await?;
@@ -2122,10 +2122,11 @@ impl EncryptedChatHistoryStore {
         let rows = sqlx::query(
             "SELECT c.provider AS provider, c.account_key AS account_key, l.account_context AS account_context, \
              c.provider_conversation_id AS conversation_id, c.body_state AS body_state, \
-             c.gone_at AS gone_at, c.next_attempt_at AS next_attempt_at \
+             c.gone_at AS gone_at, c.next_attempt_at AS next_attempt_at, a.email AS account_email \
              FROM chat_sync_conversations c LEFT JOIN chat_sync_listings l \
              ON l.provider = c.provider AND l.account_key = c.account_key \
-             AND l.provider_conversation_id = c.provider_conversation_id",
+             AND l.provider_conversation_id = c.provider_conversation_id \
+             LEFT JOIN chat_accounts a ON a.provider = c.provider AND a.account_key = c.account_key",
         )
         .fetch_all(&self.pool)
         .await?;
@@ -2141,6 +2142,7 @@ impl EncryptedChatHistoryStore {
             let state: String = row.try_get("body_state")?;
             let gone: Option<String> = row.try_get("gone_at")?;
             let next: Option<String> = row.try_get("next_attempt_at")?;
+            let label: Option<String> = row.try_get("account_email")?;
             let key = (provider.clone(), account.clone(), context.clone());
             let (seen, block) = blocks.entry(key).or_insert_with(|| {
                 let state_row = context.as_deref().and_then(|ctx| {
@@ -2155,6 +2157,7 @@ impl EncryptedChatHistoryStore {
                     SyncStatusBlock {
                         provider: provider.clone(),
                         account: account.clone(),
+                        account_email: label.clone(),
                         account_context: context.clone(),
                         listed: 0,
                         by_state: SyncBodyState::ALL
@@ -2203,6 +2206,16 @@ async fn apply_page_in(
     sealed: &[Vec<u8>],
 ) -> ChatHistoryResult<PageComparison> {
     let now = canonical_now(page.listed_at);
+    if let Some(sighting) = &page.sighting {
+        record_account_sighting_in(
+            conn,
+            page.provider,
+            page.account_key,
+            sighting,
+            page.listed_at,
+        )
+        .await?;
+    }
     let mut out = PageComparison::default();
     let mut seen: BTreeMap<String, ItemComparison> = BTreeMap::new();
     for (item, blob) in page.items.iter().zip(sealed) {
@@ -2211,23 +2224,6 @@ async fn apply_page_in(
             // Listed twice on one page: compared once, before the first write.
             out.items.push(*first);
             continue;
-        }
-        // Adoption of a row of the unknown account (spec §6.2): the ids are
-        // unique per provider, so the first listing that names one adopts it.
-        if !page.account_key.is_empty()
-            && load_sync_row(conn, page.provider, "", &id).await?.is_some()
-        {
-            rekey_sync_row(
-                conn,
-                page.provider,
-                "",
-                page.account_key,
-                &id,
-                page.account_email,
-                page.listed_at,
-            )
-            .await?;
-            out.adopted_count += 1;
         }
         // Step 1: compare before writing.
         let stored = load_sync_row(conn, page.provider, page.account_key, &id).await?;
@@ -2483,14 +2479,15 @@ mod tests {
 
     fn row(
         id: &str,
-        email: Option<&str>,
+        account_key: Option<&str>,
         origin: &str,
         updated: &str,
         source: bool,
     ) -> CandidateRow {
         CandidateRow {
             session_id: id.to_string(),
-            account_email: email.map(String::from),
+            account_key: account_key.map(String::from),
+            account_email: None,
             origin_kind: origin.to_string(),
             updated_at: updated.to_string(),
             has_source: source,
@@ -2512,13 +2509,17 @@ mod tests {
         assert_eq!(order, ["z", "y", "x", "a", "b"]);
     }
 
+    /// Spec §6.3 "Detection": one set per account key; sessions of two keys
+    /// are never merged, and a row without a key is merged with nothing.
     #[test]
-    fn conflicting_emails_keep_email_less_rows_apart() {
+    fn merge_sets_follow_the_account_key() {
+        let first = "id:user-Ex4mpleAcc0untId00000001";
+        let second = "id:user-Ex4mpleAcc0untId00000002";
         let group = vec![
-            row("a", Some("A@example.test"), "human", "t", false),
-            row("b", Some("b@example.test"), "human", "t", false),
+            row("a", Some(first), "human", "t", false),
+            row("b", Some(second), "human", "t", false),
             row("c", None, "human", "t", false),
-            row("d", Some("a@example.test"), "human", "t", false),
+            row("d", Some(first), "human", "t", false),
         ];
         let (sets, conflicting) = merge_sets(group);
         assert!(conflicting);
@@ -2527,11 +2528,15 @@ mod tests {
         ids.sort();
         assert_eq!(ids, [vec!["a", "d"], vec!["b"], vec!["c"]]);
         let (sets, conflicting) = merge_sets(vec![
-            row("a", Some("a@example.test"), "human", "t", false),
+            row("a", Some(first), "human", "t", false),
             row("c", None, "human", "t", false),
         ]);
         assert!(!conflicting);
-        assert_eq!(sets.len(), 1);
+        assert_eq!(
+            sets.len(),
+            2,
+            "the key-less row is not merged into the account's"
+        );
     }
 
     #[test]
@@ -2549,12 +2554,6 @@ mod tests {
         assert_eq!(sync_conversation_id("gemini", "c_abc"), "abc");
         assert_eq!(sync_conversation_id("gemini", "abc"), "abc");
         assert_eq!(sync_conversation_id("chatgpt", "c_abc"), "c_abc");
-        assert_eq!(
-            account_key_for_email(Some(" Pat@Example.TEST ")),
-            "email:pat@example.test"
-        );
-        assert_eq!(account_key_for_email(Some("  ")), "");
-        assert_eq!(account_key_for_email(None), "");
         assert!(time_is_newer(
             "2026-10-21T10:00:00.0019Z",
             "2026-10-21T10:00:00.000Z"
@@ -2564,5 +2563,67 @@ mod tests {
             "2026-10-21T10:00:00.000Z"
         ));
         assert!(!time_is_newer("garbage", "2026-10-21T10:00:00.000Z"));
+    }
+
+    /// Spec §4.1, §4.1.2, §4.1.4: the shapes of the per-provider ids, and the
+    /// two key forms the store accepts. An email, a profile name, the unknown
+    /// key and an id of another provider's shape are never keys.
+    #[test]
+    fn account_keys_are_provider_ids_or_archive_keys() {
+        let valid = [
+            ("chatgpt", "user-Ex4mpleAcc0untId00000001"),
+            ("claude", "0e0e0e0e-1111-4222-8333-944444444444"),
+            ("grok", "0e0e0e0e-1111-4222-8333-944444444445"),
+            ("gemini", "123456789012345678901"),
+        ];
+        for (provider, id) in valid {
+            assert!(
+                is_valid_provider_account_id(provider, id),
+                "{provider} {id}"
+            );
+            let key = account_key_for_id(id);
+            assert_eq!(provider_account_id_of_key(&key), Some(id));
+            assert!(is_valid_account_key(provider, &key), "{key}");
+        }
+        let invalid = [
+            ("chatgpt", "user-short"),
+            ("chatgpt", "user-Ex4mpleAcc0untId0000000!"),
+            ("chatgpt", "0e0e0e0e-1111-4222-8333-944444444444"),
+            ("claude", "0E0E0E0E-1111-4222-8333-944444444444"),
+            ("claude", "0e0e0e0e11114222833394444444444444"),
+            ("grok", "user-Ex4mpleAcc0untId00000001"),
+            ("gemini", "123456789012345"),
+            ("gemini", "12345678901234567890123456"),
+            ("gemini", "12345678901234567a"),
+            ("coding", "anything"),
+        ];
+        for (provider, id) in invalid {
+            assert!(
+                !is_valid_provider_account_id(provider, id),
+                "{provider} {id}"
+            );
+            assert!(
+                !is_valid_account_key(provider, &account_key_for_id(id)),
+                "{id}"
+            );
+        }
+        for key in ["archived:1", "archived:42", "archived:999999"] {
+            assert!(is_archived_account_key(key), "{key}");
+            assert!(is_valid_account_key("claude", key), "{key}");
+        }
+        for key in [
+            "",
+            "archived:0",
+            "archived:01",
+            "archived:",
+            "archived:1234567",
+            "email:avery@example.test",
+            "avery@example.test",
+            "profile-2",
+            "id:",
+        ] {
+            assert!(!is_valid_account_key("chatgpt", key), "{key:?}");
+        }
+        assert!(!is_valid_account_key("coding", "archived:1"));
     }
 }
