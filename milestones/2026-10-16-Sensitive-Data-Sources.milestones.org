@@ -3,7 +3,7 @@
 * Document
 :PROPERTIES:
 :status: in_progress
-:last_updated: 2026-10-24
+:last_updated: 2026-10-25
 :current_milestone: SDS2
 :executive_summary: Treat chat, session, message and e-mail history as sensitive data sources: page-level encrypted storage with an on-disk FTS5 index, keys only in the OS store, daemon-authenticated access with grants, read budgets, step-up, masking and audit, composed with sandbox profiles and repository LLM routing.
 :next_steps: SDS2 is in progress. The Linux part is done and verified on 2026-10-20: =just test-sqlcipher-compat= passes 10/10 (including the key-never-logged test), lint is clean, the SQLite-using crates fail only Postgres-gated and pre-existing tests, and a native and a static Nix package build. Remaining SDS2 work: (1) get the macOS and Windows CI runs of the probe pull request #660 (branch =sds2-sqlcipher-ci=, against =dev=, not for merging) to pass =just test-sqlcipher-compat= and the Rust suites. The Linux gated package suites (Postgres, AgentHarborFS and the snapshot daemon) ran on 2026-10-20 with only failures that also occur on =origin/agents= (see the first deliverable), so Linux is fully verified. This also exercises the new Windows perl action for the first time (x64 and, in a release run, arm64 under emulation). That makes the decision final on macOS and Windows. The probe branch was fast-forwarded on 2026-10-20 to the commit that landed the read-write hardening and this review, so its next macOS and Windows run covers the =ah-foreign-sqlite= tests and the call-site regressions. (2) Done: the platform workspace consumes =ah-local-db=, which now depends on =ah-foreign-sqlite=, so its lock gained =ah-foreign-sqlite=, =rusqlite= and the crates =rusqlite= pulls in; that refresh landed on platform =agents= and the gitlink moved with its pin followers. The foreign-database hardening the spec's SDS2 security note requires before SDS3 was done on Linux on 2026-10-20 (deliverable below). The read-write opens of third-party stores (the Goose and OpenCode session writers, the carried Goose session import, the Cursor credential copy, and the Chromium cookie writer) were hardened on Linux on 2026-10-20; with that, every foreign open on Linux is hardened, and only the macOS and Windows CI run in (1) keeps SDS2 in progress. SDS3 must also keep the history key out of every process that reads foreign databases, which the =ah_foreign_sqlite::isolation= tripwire now enforces. SDS13–SDS27 were added on 2026-10-20 from specs/Screen-Activity-Archive.md and specs/Sensitive-Store-Key-Custody.md (both Proposed, approved for planning) and the display-is-disclosure requirement SDS-AREQ12; SDS13 and SDS14 are research and proofs of concept whose findings update those specs. SDS6 (step-up, read budgets, masking, audit) was implemented and verified on Linux on 2026-10-21; it stays in_progress until the macOS and Windows CI builds the user-presence prompts (see its Outstanding Tasks). SDS5 was completed on 2026-10-21 by the macOS CI run 39533777883 (code-signature and Seatbelt tests, and the ah-ipc and ah-sandbox-macos suites). Open for the operator: the Key Integration Tests line "After a step-up it succeeds, unmasked" conflicts with the per-item unmasking of SDS-AREQ12 (SDS27); SDS6 implements its own entry. SDS7 (data-source policy, the =data-sources= grant, directory sources, custom providers and the governing set) was implemented and verified on Linux on 2026-10-22, then reviewed the same day (five defects fixed; see its Implementation Details); it stays in_progress for Windows directory hiding and a macOS CI run (see its Outstanding Tasks). SDS10 (authenticated endpoints: PostgreSQL, HTTP, gRPC and tls brokers with the daemon gate, Approval Bus, budgets, audit and the sandbox port exception) was implemented and verified on Linux on 2026-10-24; it stays in_progress for macOS CI, a Windows endpoint path and a WebUI approval card (see its Outstanding Tasks).
@@ -780,30 +780,116 @@ store that the History Sidebar Filters (HSF) and History Backfill Robustness
 - [ ] Windows: hide directory sources in the Windows sandbox (the workspace provider's AgentHarborFS blacklist) and then allow directory grants there.
 - [ ] macOS: run the Seatbelt directory hiding on macOS CI (type-checked through the shared code path only).
 - [ ] Direct launchers (=ah claude=, …) take the grant only from the daemon's =AH_DATA_SOURCE_GRANT=; add =--data-source= to their common flags.
-- [ ] Per-item partition governance once SDS8 gives history items their partition.
+- [ ] Per-item partition governance once SDS8 gives history items their partition. (SDS8, 2026-10-25: every conversation now carries its partition, =<provider>:<account>=; the read path still judges a source by all its partitions.)
 - [ ] Enforce custom providers in the proxy once a launch path runs an agent against one.
 - [ ] macOS and Windows: measure whether a sandboxed agent can write the user configuration or the step-up factor file, and protect them as Linux does (issues/2026-10-23-a-sandboxed-agent-may-write-agent-harbor-configuration-on-macos-and-windows.org).
 
 ** SDS8: History conversation model and agent delivery (CLI, MCP)
 :PROPERTIES:
-:status: planned
+:status: in_progress
 :depends_on: SDS6 SDS7
 :complexity: large
 :END:
 
 *** Deliverables
 
-- [ ] =Conversation= / =HistoryMessage= model and sync cursors, extending =InboundMessage= / =BoundedThread= from =External-Conversation-Routing.md=, stored in the encrypted history store with FTS5 search across sources.
-- [ ] The =llm-chat-history= and =session-history= sources migrated onto the model. =ah chat-history= becomes a view of =ah history=.
-- [ ] =ah history sources|search|show|thread= with Markdown and JSON output, using the session token inside sessions: masked, budgeted, audited.
-- [ ] =ah mcp history= MCP server exposing =history_list_sources=, =history_search=, =history_get_conversation= and =history_get_thread= under the session's token.
-- [ ] =chat_search_messages= / =chat_recent_history= also search history when the session holds the corresponding grant.
+- [x] =Conversation= / =HistoryMessage= model and sync cursors, extending =InboundMessage= / =BoundedThread= from =External-Conversation-Routing.md=, stored in the encrypted history store with FTS5 search across sources. — =crates/ah-domain-types/src/conversation.rs= (=InboundMessage=, =BoundedThread= and =ConversationUnit= moved there from =ah-bot-manager=, which re-exports them; =HistoryMessage= is an =InboundMessage= plus role, platform time, edit, reply parent, reactions and attachments; =ConversationTranscript::to_bounded_thread=; =SyncCursor=). The store seam is =ah_local_db::history::HistoryStore=, implemented over today's row-encrypted store by =EncryptedHistoryStore= (SDS3 has not landed and swaps the implementation): a search narrows with the keyed blind index and verifies with FTS5 (=unicode61= words, phrases, prefixes; =trigram= substrings; =bm25()= with a title weight, times recency) over a per-query *in-memory* index, so no plaintext token reaches a disk; content is masked before it is indexed. Per-source cursors in =history_sync_cursors= (positions sealed under the history key), =sync_adapter= resumes after the last page written. Linux 2026-10-25.
+- [x] The =llm-chat-history= and =session-history= sources migrated onto the model. =ah chat-history= becomes a view of =ah history=. — A chat session is an =llm-chat-history= conversation partitioned =<provider>:<account>=, a coding session a =session-history= one; the model round-trips through the store (fields a turn lacks live in the encrypted payload's metadata). Inside a session =ah chat-history list|search|show= run as =ah history list|search|show= through the daemon and =export= is refused; outside a session they keep their direct store read (deviation, so their behaviour and tests stay: spec § "as implemented (SDS8)"). Linux 2026-10-25.
+- [x] =ah history sources|search|show|thread= with Markdown and JSON output, using the session token inside sessions: masked, budgeted, audited. — =crates/ah-cli/src/history_cmd.rs= (also =list=), over the per-source REST tree =/api/v1/history/*= (=crates/ah-rest-server/src/handlers/history.rs=): a token must list one history source, not both (=data_auth::requires_every_source=), and reads only the sources it lists; another source is =403=, another source's conversation =404=. Every read goes through =ContentRead= (governance, governing set, budget, masking, audit). Inside a session the CLI uses =AH_SESSION_TOKEN= on the session listener and fails closed without it; outside one a connection-bound GUI token. Linux 2026-10-25.
+- [x] =ah mcp history= MCP server exposing =history_list_sources=, =history_search=, =history_get_conversation= and =history_get_thread= under the session's token. — =crates/ah-cli/src/history_cmd/mcp.rs= (stdio, MCP =2024-11-05=; Markdown text and JSON structured content; refusals are =isError= results carrying status and problem type). It runs only inside a session (decision recorded in the spec). Linux 2026-10-25.
+- [x] =chat_search_messages= / =chat_recent_history= also search history when the session holds the corresponding grant. — =POST /api/v1/chat/tools/search-messages= and =/recent-history= accept a session token (=data_auth::is_session_tool_route=, also on the session listener) and add a =history= field from the token's offered conversation-model sources through the governed path; a refused read serves no history and reports =historyError=; without a token or a history grant nothing changes. Linux 2026-10-25.
 
 *** Verification
 
 - test_name: e2e_sandboxed_agent_reaches_granted_source_only_through_daemon
+  file: crates/ah-cli/tests/sandbox_repository_boundary.rs
   description: A sandboxed agent with a grant for llm-chat-history finds a sentinel conversation through ah history search and through the MCP history_search tool. It cannot open the database or key file directly, and an agent without the grant gets 403 on both surfaces.
-  status: pending
+  status: passing on Linux 2026-10-25 (the real Linux sandbox in both postures, the real =ah= binary, a daemon over a real SQLite file and a real key file in a user's data-directory layout, the session listener carried as =ah agent start= carries it)
+  negative_control: On the host the database has its SQLite header and the key file is not empty, so the empty reads inside are the sandbox's doing.
+  falsifying_mutation: Not naming the session listener's port among the sandbox's host loopback exceptions makes the granted searches fail. (Applied 2026-10-25; reverted.)
+- test_name: a_granted_session_reads_both_sources_masked_audited_and_governed
+  file: crates/ah-rest-server/tests/history_delivery.rs
+  description: Through the session listener a granted session lists, searches (one search spans both sources), reads a transcript and a thread; the first access joins the governing set; a masked secret is neither returned nor findable; thread bounds clamp at 50; every read is audited without content or query.
+  status: passing on Linux 2026-10-25
+  falsifying_mutation: Serving agents unmasked content (=ContentRead::masks= false for agents) fails it. (Applied 2026-10-25; reverted.)
+- test_name: a_narrowed_grant_excludes_a_source_and_no_grant_is_refused
+  file: crates/ah-rest-server/tests/history_delivery.rs
+  description: A token listing only llm-chat-history searches only it, gets 403 for session-history and 404 for its conversation by id; a token without a history source gets 403 on every route; no credential is 401 and a UI token on the session listener is refused.
+  status: passing on Linux 2026-10-25
+  falsifying_mutation: Ignoring the token's sources in =handlers::history::effective_sources= fails it, =chat_tools_search_history_when_the_session_holds_the_grant= and =governance_refuses_unoffered_and_disjoint_reads=. (Applied 2026-10-25; reverted.)
+- test_name: governance_refuses_unoffered_and_disjoint_reads
+  file: crates/ah-rest-server/tests/history_delivery.rs
+  description: agent-access = "never" refuses a listed source (403, audited); an account outside the source is 403 disjoint-data-source-policy; nothing joins the governing set; an account inside reads and joins.
+  status: passing on Linux 2026-10-25
+- test_name: the_read_budget_is_spent_through_the_history
+  file: crates/ah-rest-server/tests/history_delivery.rs
+  description: A two-transcript budget serves two and refuses the third and a thread with 429 read-budget-exhausted; search snippets have their own budget; each refusal is audited.
+  status: passing on Linux 2026-10-25
+- test_name: chat_tools_search_history_when_the_session_holds_the_grant
+  file: crates/ah-rest-server/tests/history_delivery.rs
+  description: search-messages and recent-history add the granted source's history for a session token (and only it); without a history grant or a token the responses are unchanged; a session token stays refused on the other chat tools.
+  status: passing on Linux 2026-10-25 (with =a_refused_history_read_in_a_chat_tool_serves_no_history= and =a_human_ui_reads_every_source= in the same file)
+- test_name: ah_history_reads_through_the_daemon_with_the_session_token
+  file: crates/ah-cli/tests/history_cli_e2e.rs
+  description: The real =ah= binary with a session's token runs history sources, list, search, show and thread in Markdown and JSON against a real daemon; the token never appears in the output.
+  status: passing on Linux 2026-10-25
+- test_name: the_chat_history_view_matches_ah_history
+  file: crates/ah-cli/tests/history_cli_e2e.rs
+  description: Inside a session ah chat-history show, list and search return what ah history returns for llm-chat-history; an ungranted kind is 403 rather than a direct read; export is refused.
+  status: passing on Linux 2026-10-25
+- test_name: ah_mcp_history_serves_the_four_tools_under_the_session_token
+  file: crates/ah-cli/tests/history_cli_e2e.rs
+  description: ah mcp history answers initialize, tools/list and the four tools under the session's token; an ungranted source and a session without a grant are 403 tool errors; an unknown method is a JSON-RPC error.
+  status: passing on Linux 2026-10-25 (with =ungranted_and_unreachable_sessions_fail_closed=)
+- test_name: an_interrupted_sync_resumes_from_its_cursor
+  file: crates/ah-local-db/src/history/tests.rs
+  description: Cursor resume: a sync stopped by a page limit or an adapter failure resumes after the last page written when the store is reopened; the position is sealed at rest; a complete source is not fetched again; the model round-trips through the store.
+  status: passing on Linux 2026-10-25
+  allowed_mocks: =PagedAdapter=, the deterministic adapter double the adapter contract asks for; the sources of this milestone have no remote platform.
+- test_name: fts5_operators_and_sql_in_a_query_are_literal
+  file: crates/ah-local-db/src/history/tests.rs
+  description: FTS query escaping and injection against the real FTS5 engine: column filters, OR, NOT, NEAR, quotes and SQL are literal words; nothing errors or widens the match; the store is intact. With =fts5_operators_are_literal_text= and =invalid_queries_are_refused= (=history/query.rs=).
+  status: passing on Linux 2026-10-25
+- test_name: one_fts5_search_spans_the_sources_and_filters_narrow_it
+  file: crates/ah-local-db/src/history/tests.rs
+  description: One search spans llm-chat-history and session-history; source, partition, participant, platform and time filters narrow it; words, phrases, prefixes and substrings; title matches rank first. With =masked_content_is_neither_matched_nor_quoted=, =transcripts_and_threads_honour_the_filter=, =sources_are_summarized_per_partition=, =a_foreign_page_is_refused= and =stored_sessions_map_onto_the_model=.
+  status: passing on Linux 2026-10-25
+- test_name: a_store_from_before_sds8_gains_the_cursor_table
+  file: crates/ah-local-db/src/history/tests.rs
+  description: A fixture database with sessions and without history_sync_cursors gains the table on open and keeps every session readable.
+  status: passing on Linux 2026-10-25
+- test_name: the_history_json_shapes_are_stable
+  file: crates/ah-domain-types/src/conversation.rs
+  description: JSON output stability: the wire shapes of ah history --json, the REST endpoints and the MCP structured content, field by field; with =threads_are_bounded_around_their_anchor= (thread bounds) and =a_transcript_is_a_bounded_thread=.
+  status: passing on Linux 2026-10-25
+
+*** Implementation Details
+
+- Design decisions are in specs/Sensitive-Data-Sources.md § "History conversation model and delivery as implemented (SDS8)"; the seam SDS3 replaces is recorded in specs/Encrypted-Chat-History-Database.md § "Page-level encryption of the history database (SDS2, SDS3)"; the CLI is specs/CLI/history.md.
+- SDS3 is not done and nothing here depends on it. The cursor table is created with the history store's own append-only schema list (=HISTORY_SCHEMA_STATEMENTS=, the convention HBR6 and HBR7 followed), not a daemon migration, because it moves with the history into =history.sqlite=; no existing migration was edited.
+- Decisions where the spec is silent: the chat-history tree keeps requiring both sources (it serves both at once) and the new tree serves one at a time; a conversation of an ungranted source is =404=; the sources listing is governed and audited (partition names are accounts); a thread is charged as a transcript; =ah mcp history= runs only inside a session; the chat tools' "corresponding source" is the conversation-model sources the token lists; a refused history read in a chat tool still returns the live results.
+- Not changed: the WebUI and GUI read =/api/v1/chat-history=; neither tree is in the published OpenAPI document (no change to =public-repo/api/openapi.json=); no configuration key was added (no change to =specs/config.schema.expected.json=).
+- Linux verification, 2026-10-25 (base b192b1a042; the disk and snapshot-daemon checks were met before every run, and the host-leak checks around every ah-cli and sandbox run found no change): 34 new tests, all passing (ah-domain-types 3, ah-local-db history 13, ah-rest-server 8, ah-cli 9 unit and e2e plus the sandbox e2e). =just lint-rust= clean (workspace and platform manifests; no lockfile change). Suites: ah-rest-server lib with =history_delivery=, =data_access_step_up=, =data_source_governance=, =endpoint_broker_daemon=, =data_endpoint_auth=, =chat_tools= and =slack_m4= 1386/1386; ah-local-db lib with =chat_history_sync_state=, =data_source_governing_set= and =sqlcipher_compat= 507/507 (the 5 PostgreSQL tests through the ephemeral PostgreSQL); ah-domain-types, ah-bot-manager and ah-endpoint-broker 494/495 (=model_defaults::tests::default_model_ids_have_one_source_of_truth=, which the SDS7 review records as failing on committed content this change does not touch); ah-bot-manager alone 183/183 after the final re-export change; =sds7_data_source_grant= 3/3; ah-cli lib history, chat-history and data-access tests with the five chat-history e2e binaries and =history_cli_e2e= 88/90, the other two (=backfill_names_stale_session_to_refresh=, and =e2e_backfill_reports_reason_per_failure_origin= timing out) failing identically on b192b1a042 in a separate worktree; =sandbox_repository_boundary= SDS7, SDS10 and SDS8 tests 7/7 through =scripts/in-delegated-cgroup.sh=. Mutation checks, each reverted, each failing the named tests: agents served unmasked, the token's sources ignored, the session listener's port not named in the sandbox.
+- The model's types reach =ah-bot-manager= through =ah_local_db::history::conversation= rather than a new =ah-domain-types= dependency, because the =platform= workspace's lockfile pins =ah-bot-manager='s dependency list (=just lint-rust= checks it with =--locked=).
+
+*** Key Source Files
+
+- crates/ah-domain-types/src/conversation.rs - the model, moved live shapes, thread bounds
+- crates/ah-local-db/src/history.rs - =HistoryStore=, =EncryptedHistoryStore=, FTS5 ranking, sync cursors, =sync_adapter=
+- crates/ah-local-db/src/history/query.rs - the query language and its FTS5 compilation
+- crates/ah-rest-server/src/handlers/history.rs - =/api/v1/history/*=, =effective_sources=, =search_for=
+- crates/ah-rest-server/src/data_auth.rs - =HISTORY_PATH=, =requires_every_source=, =is_session_tool_route=
+- crates/ah-rest-server/src/handlers/chat_tools.rs - history in the live chat tools
+- crates/ah-cli/src/history_cmd.rs - =ah history=, the =ah chat-history= view
+- crates/ah-cli/src/history_cmd/client.rs - session-token and GUI-token transport
+- crates/ah-cli/src/history_cmd/mcp.rs - =ah mcp history=
+
+*** Outstanding Tasks
+
+- [ ] macOS and Windows: run =history_cli_e2e=, =history_delivery= and the history store tests on those platforms (type-level code is platform-neutral; the session listener's reachability from a macOS Seatbelt profile is SDS5's carve-out, not yet exercised with =ah history=), and a Windows session path to the daemon's session listener.
+- [ ] Per-item partition governance (SDS7's outstanding task): conversations now carry their partition, the read path still judges a source by all its partitions; and serve partition-only grants (=llm-chat-history:<p>=), which read nothing today.
+- [ ] Move the human =ah chat-history list|search|show= path onto the daemon (budgets and audit outside sessions), and the WebUI's history sidebar onto =/api/v1/history=.
+- [ ] Search attachment text (the blind index covers titles and bodies only); SDS3's FTS indexes can cover it.
 
 ** SDS9: History adapters for communication tools
 :PROPERTIES:

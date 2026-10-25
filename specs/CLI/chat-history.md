@@ -39,6 +39,12 @@ GLOBAL OPTIONS
   --json     Emit machine-readable JSON (the same as each subcommand's --json).
 ```
 
+**Inside an agent session** (`AH_SESSION_TOKEN` is set) `list`, `search` and
+`show` are the `llm-chat-history` view of `ah history`: they read through the
+daemon with the session's token and print `ah history`'s output, and `export`
+is refused ([history.md](history.md#ah-chat-history-inside-a-session)). The
+rest of this document describes them outside a session.
+
 `list`, `search` and `show` are described with the backfill in the domain
 spec (§6) and in `ah chat-history <SUBCOMMAND> --help`. This page specifies
 the options and report fields of `backfill` and `status` that the
