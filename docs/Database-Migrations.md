@@ -6,17 +6,20 @@ PostgreSQL for hosted deployments) and by `ah-notification-routing` (SQLite,
 same file as the daemon database). It is enforced by
 `crates/ah-local-db/tests/migration_policy.rs`, the
 `migrations-append-only` pre-commit hook, and the same script's range check
-in `pre-push` and CI; read them when changing anything under a migration
-directory.
+and the fixture tests in the required gate of every pull request into `dev`;
+read them when changing anything under a migration directory.
 
 The product requirements these rules exist for are in
 [Local-State-Isolation.md](../specs/Local-State-Isolation.md): a released
 build must always open its own state, whatever other build ran on the machine
-(DBISO-AREQ1). Migrations reach release databases through packaged builds of
-integration commits, so the rules below bind from the moment a migration
-lands on `agents`, not only at release time. What a build does when it meets
-a database it does not recognise (classification, quarantine and rebuild,
-import) is defined there, not here.
+(DBISO-AREQ1). Release builds are built only from commits on `dev` and
+`stable`, so the rules below that protect release databases bind from the
+moment a migration reaches `dev` (DBISO-AREQ9). On `agents` and on branches a
+migration may still be rewritten. The gates themselves are specified in
+[Database-Promotion-Gates.md](../specs/Database-Promotion-Gates.md). What a
+build does when it meets a database it does not recognize (a loud refusal, an
+explicit `ah state repair`, import) is defined in Local-State-Isolation.md,
+not here.
 
 ## The shared runner: `ah-db-migrations`
 
@@ -80,25 +83,27 @@ catalog on every run and compares it line by line.
 
 ## Rules
 
-1. **The meat of a migration is immutable once committed; its comments are
-   not.** The runner records the checksum of a migration's _normalized_ SQL
+1. **The meat of a migration is immutable once it is on `dev`; its comments
+   are not.** The runner records the checksum of a migration's _normalized_ SQL
    when it applies it and refuses to open a database whose file no longer
    normalizes to the same text (`was previously applied but has been
 modified`). Changing a statement, keyword, literal or identifier of a
-   committed migration therefore breaks every database that already applied
-   it; rewording, adding or removing `--`/`/* */` comments, or reformatting
-   whitespace between tokens, does not and is allowed. Never rename or delete
-   a committed migration file.
+   migration therefore breaks every database that already applied it;
+   rewording, adding or removing `--`/`/* */` comments, or reformatting
+   whitespace between tokens, does not and is always allowed. Once a migration
+   is on `dev`, never rename, renumber, delete or edit it beyond comments
+   (rule 6). Before that, the only databases that can have applied it are
+   integration- and dev-channel ones, which refuse the changed history and are
+   repaired with `ah state repair`.
 2. **Forward-only.** A schema change is a new migration appended after every
    existing one. The runner refuses to apply a migration whose version is below
    an already-applied version (`is back-dated`), and the pin test refuses such
    a file in the tree, because a lower-numbered file would run against a schema
    newer than the one it was written for on every installation that already
-   moved past it. The single exception is a version listed in
-   `out-of-order.allow` (rule 7).
+   moved past it. There is no exception list.
 3. **No back-dating.** The version of a new migration must exceed the maximum
-   existing version in its directory and on the `origin/agents` tip you land
-   on (rule 7). Use today's date; if two migrations land
+   existing version in its directory, and, by the time it is promoted, the
+   maximum on `dev`'s tip (rule 7). Use today's date; if two migrations land
    on the same day, increment the sequence.
 4. **Both backends move together.** A schema change that affects the shared
    stores gets a SQLite and a PostgreSQL migration with the same version and
@@ -111,69 +116,75 @@ modified`). Changing a statement, keyword, literal or identifier of a
    manifest's new SHA-384. Any other change to the manifest is a visible,
    reviewed act. The two chain snapshots are pinned in the same manifest (by
    raw bytes; they are not SQL) and are never regenerated.
-6. **Frozen on landing (DBISO-AREQ9).** A migration reachable from `agents`,
-   `dev`, `stable` or a release tag is never renumbered, renamed, deleted or
-   edited beyond comments, by anyone, for any reason. "It was never pushed"
-   is not an exception once it has landed. Before landing, renumber your own
-   branch's migrations freely; the databases that applied the old numbers
-   (dev-channel ones, and release ones of anyone who installed a package of
-   your branch) are repaired when they next open
-   ([Local-State-Isolation.md § Repair](../specs/Local-State-Isolation.md#repair)).
-7. **Landing order is version order (DBISO-AREQ10).** When you rebase or
-   merge, check your migrations against the _current_ `origin/agents` tip:
-   each must be above its maximum version, or renumber it before you push.
-   The [range check](#the-range-check) refuses it otherwise. If a back-dated
-   migration lands anyway, it stays; it is listed in
-   `crates/ah-local-db/migrations/out-of-order.allow` by a reviewed commit,
-   and CI accepts the listing only when applying the set in version order
-   and in landing order gives identical normalized catalogs.
+6. **Frozen from `dev` on (DBISO-AREQ9).** A migration present on `dev`'s
+   tip (and therefore on `stable` and in release tags) is never renumbered,
+   renamed, deleted or edited beyond comments, by anyone, for any reason. On
+   `agents` and on branches, rewrite migrations freely, recomputing their
+   manifest lines (rule 5): renumber, squash, fix a statement or delete one
+   that has not reached `dev`. The databases that applied the old form are
+   integration- and dev-channel ones; they refuse the changed history loudly
+   and are repaired with `ah state repair`
+   ([Local-State-Recovery.md § Repair](../specs/Local-State-Recovery.md#repair)).
+7. **Promotion order is version order (DBISO-AREQ10).** Every migration a
+   promotion adds must be above the maximum version on `dev`'s tip. Renumber
+   on `agents` or on the promotion branch when it is not; the
+   [range check](#the-range-check) in the `dev` gate refuses it otherwise.
+   One such migration is on `agents` today, and when it may be renumbered is
+   in [Database-Promotion-Gates.md § The first promotion](../specs/Database-Promotion-Gates.md#the-first-promotion).
 8. **Backward compatible within a schema epoch (DBISO-AREQ8).** Older
    releases keep writing a database that a newer release migrated, so a
-   migration may only add tables, add nullable or defaulted columns, add
+   migration that reaches `dev` may only add tables, add nullable or defaulted columns, add
    indexes on new tables or non-unique indexes, add views and triggers that
    reject nothing the previous schema accepted, and insert seed rows. Anything
    else (drop, rename, type or constraint change, data rewrite) starts a new
    [schema epoch](../specs/Local-State-Isolation.md#schema-epochs): a new
-   migration directory with its own genesis and new database file names.
+   migration directory with its own genesis and new database file names. The
+   `dev` gate's [fixture tests](../specs/Database-Promotion-Gates.md#fixture-tests)
+   prove it: earlier releases must open and use what your migration produced,
+   and every earlier release's data must still be readable.
 9. **The build embeds what the tree has (DBISO-AREQ11).** `build.rs` of each
    crate that embeds migrations tracks its migration roots, so adding a file
    rebuilds the crate. `ah health` prints the embedded head and set digest;
    compare it with the tree when a database refuses a build you just made.
 
 The pre-commit hook `migrations-append-only`
-(`scripts/hooks/check-migrations-append-only.py`) refuses a commit that
-deletes or renames an existing file under a migration root, adds a file whose
-version is not above every existing one in its directory, or modifies an
-existing file in any way that is not comment-only (it normalizes the committed
-and the staged content and requires them to be identical). `SKIP` still
-works for this local, commit-time stage, for work that has not landed. It
-does not affect the range check, and there is no supported way to reset or
-renumber landed migrations: a schema reset is a new epoch.
+(`scripts/hooks/check-migrations-append-only.py`) is the only gate on
+`agents`, which has no CI. It makes static checks only and needs no network:
+file naming and up/down pairing, no duplicate version in the tree, both
+backends paired, and no change beyond comments to a file that the locally
+known `origin/dev` already has (it normalizes both contents and requires them
+to be identical). It warns when an added version is not above `origin/dev`'s
+maximum. `SKIP` works for it, as for every local hook. It does not affect the
+`dev` gate, and there is no supported way to reset or renumber a migration
+that is on `dev`: a schema reset is a new epoch.
 
 ### The range check
 
 The same script, run as
 `check-migrations-append-only.py --range <base>..<head> --target <ref>`,
-compares trees instead of a staged diff:
-files present at the merge base of `<head>` and the target tip must be
-unchanged in normalized SQL, and so must their lines in the checksum manifest
-(recomputing the manifest in the same commit does not get past it); added
-files must be above the target tip's maximum version, unique, within the
-epoch's statement allow-list, or listed in `out-of-order.allow`. It runs in
-the `pre-push` hook (per pushed ref, against the destination's remote tip),
-in CI on every push and pull request (against `origin/agents`), on pushes to
-`agents` (against the push's `before`), and as a blocking gate of promotion to
-`dev` and `stable` and of release tagging. CI invokes the script directly, not
+compares trees instead of a staged diff: files present at the target tip must
+be unchanged in normalized SQL at `<head>`, and so must their lines in the
+checksum manifest (recomputing the manifest in the same change does not get
+past it); files the target tip does not have must be above its maximum
+version, unique across roots that share a store, and within the epoch's
+statement allow-list. It runs in the required CI gate of every pull request
+into `dev` (target `dev`, beside the fixture upgrade and rollback tests) and
+into `stable` (target `stable`, plus a check that every migration file is
+already on `dev`'s tip: a hotfix that needs a migration lands on `dev` first).
+CI invokes the script directly, not
 through `prek`, so `SKIP` cannot disable it. The authoritative description is
-[Local-State-Isolation.md § The range check](../specs/Local-State-Isolation.md#the-range-check).
+[Database-Promotion-Gates.md § The range check](../specs/Database-Promotion-Gates.md#the-range-check).
 
 ### Running a development build
 
 A development build never touches the installed release's databases: it
 uses `agent-harbor-dev/<checkout>/` beside the release state root (see
 [Local-State-Isolation.md § State roots](../specs/Local-State-Isolation.md#state-roots)).
-To try a build against your real state, set `AH_SHARE_RELEASE_STATE=1`; the
-build then refuses to write any release database it would have to migrate.
+When you rewrite a migration your dev database already applied, every `ah`
+command says the database is not recognized; run `ah state repair` to rebuild
+it with its data. To try a build against your real state, set
+`AH_SHARE_RELEASE_STATE=1`; the build then does not open any release database
+it would have to migrate.
 Do not point `AH_HOME` or `AH_DAEMON_DB_PATH` of a development build at
 release state to get around this; the store's identity stamp applies the same
 sharing rules.
@@ -268,11 +279,15 @@ data anyone needs, so they are **recreated automatically** (the helpers are
 _when_ to call them):
 
 - **SQLite:** `Database::open` deletes the database file together with its
-  `-wal`, `-shm` and `-journal` siblings and recreates it from genesis
-  ([Local-State-Isolation.md](../specs/Local-State-Isolation.md#behaviour-by-class)
-  specifies a move to `quarantine/` in place of the deletion; planned). It logs
+  `-wal`, `-shm` and `-journal` siblings and recreates it from genesis. It logs
   what it deleted and why at `warn` level. The `.migrate.lock` sibling is kept
-  because it is the lock serializing that very operation.
+  because it is the lock serializing that very operation. This is behaviour
+  of builds that predate
+  [Local-State-Isolation.md](../specs/Local-State-Isolation.md#database-files)
+  (planned): builds that implement it never delete or recreate a database by
+  themselves. To them a pre-genesis database is an `unstamped` file: refused
+  at a store's location until `ah state repair`, and readable as an import
+  source.
 - **PostgreSQL:** the open paths and `ah-migrate run --phase full-current`
   connect to the maintenance database, terminate the other sessions of the
   target, `DROP DATABASE .. WITH (FORCE)` and `CREATE DATABASE` it with the

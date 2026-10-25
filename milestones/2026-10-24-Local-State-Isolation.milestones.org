@@ -2,30 +2,32 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Operator review of DBISO-AREQ2..13 (proposed), the new `ah state` surface in specs/CLI/state.md and the six open questions in the spec. Then DBISO-M1.
-  :last_updated: 2026-10-24
+  :next_steps: Operator review of the proposed areqs (DBISO-AREQ2..8, 10..13, 15), the wording of DBISO-AREQ9 and DBISO-AREQ14, the new surface in specs/CLI/state.md and Database-Promotion-Gates.md, and the open questions in both specs (fixture repository name first). Then DBISO-M1.
+  :last_updated: 2026-10-25
   :current_milestone: DBISO-M1
-  :executive_summary: Implement [[file:../specs/Local-State-Isolation.md][Local-State-Isolation.md]]: release builds always open their own state (DBISO-AREQ1) through build channels, store classification with quarantine-and-rebuild, enforced migration discipline and import-based recovery. Not started.
+  :executive_summary: Implement [[file:../specs/Local-State-Isolation.md][Local-State-Isolation.md]] and [[file:../specs/Database-Promotion-Gates.md][Database-Promotion-Gates.md]]: release builds always open their own state (DBISO-AREQ1) through three build channels with their own epoch-2 database files, a loud refusal and explicit repair for unrecognized histories, migrations frozen from dev on with fixture-based upgrade and rollback gates, and import-based recovery. Not started.
   :END:
 
 * Introduction
   :PROPERTIES:
-  :initiative_goals: No development, test, CI or other release build can leave an installed release unable to open its local state, and machines already in that state are repaired with their session history.
-  :related_specs: [[file:../specs/Local-State-Isolation.md][Local-State-Isolation.md]], [[file:../specs/CLI/state.md][CLI/state.md]], [[file:../docs/Database-Migrations.md][Database-Migrations.md]], [[file:../specs/State-Persistence.md][State-Persistence.md]], [[file:../specs/Auto-Daemonization.md][Auto-Daemonization.md]], [[file:../specs/Credentials-Management.md][Credentials-Management.md]], [[file:../specs/Versioning-Strategy.md][Versioning-Strategy.md]]
+  :initiative_goals: No development, test, CI, integration or other release build can leave an installed release unable to open its local state; promotion to dev proves upgrade and rollback against real databases of earlier releases; machines already affected recover their session history.
+  :related_specs: [[file:../specs/Local-State-Isolation.md][Local-State-Isolation.md]], [[file:../specs/Local-State-Recovery.md][Local-State-Recovery.md]], [[file:../specs/Database-Promotion-Gates.md][Database-Promotion-Gates.md]], [[file:../specs/CLI/state.md][CLI/state.md]], [[file:../docs/Database-Migrations.md][Database-Migrations.md]], [[file:../specs/State-Persistence.md][State-Persistence.md]], [[file:../specs/Auto-Daemonization.md][Auto-Daemonization.md]], [[file:../specs/Credentials-Management.md][Credentials-Management.md]], [[file:../specs/Versioning-Strategy.md][Versioning-Strategy.md]]
   :END:
 
-  The spec defines the behaviour; each milestone below says what has to exist
-  and how it is proven. Where this file and the spec disagree, the spec wins.
-  The `ah state` commands, the `AH_SHARE_RELEASE_STATE` and
-  `AH_TEST_ISOLATION` variables and the build-time `AH_BUILD_CHANNEL` are new
-  surface. Each needs operator approval before the milestone that introduces
-  it starts: `AH_BUILD_CHANNEL` in DBISO-M1, `AH_TEST_ISOLATION` in DBISO-M2,
-  `AH_SHARE_RELEASE_STATE` in DBISO-M3, the commands in DBISO-M6.
+  The specs define the behaviour; each milestone below says what has to exist
+  and how it is proven. Where this file and a spec disagree, the spec wins.
+  New surface needs operator approval before the milestone that introduces it
+  starts: the build-time =AH_BUILD_CHANNEL= and the =ah-release= Nix output in
+  DBISO-M1, =AH_TEST_ISOLATION= and the epoch-2 file names in DBISO-M2,
+  =AH_SHARE_RELEASE_STATE= in DBISO-M3, the =ah state= commands in DBISO-M6,
+  the fixture repository, its lock file and the =just db-fixtures-*= recipes in
+  DBISO-M8.
 
   Background: the 2026-10-24 root-cause investigation (fleet pin refused
   =daemon.sqlite= and =state.db= after development builds migrated them),
   =issues/2026-10-12-a-newer-ah-migrates-the-shared-database-and-locks-out-the-installed-release.org=,
-  =issues/2026-10-24-account-selection-runs-blind-when-the-daemon-database-cannot-be-opened.org=.
+  =issues/2026-10-24-account-selection-runs-blind-when-the-daemon-database-cannot-be-opened.org=,
+  and the operator's review of 2026-10-25.
 
 * Milestones
 
@@ -33,15 +35,16 @@
    :PROPERTIES:
    :status: planned
    :depends_on:
-   :complexity: small
+   :complexity: medium
    :END:
 
 *** Goal
-    DBISO-AREQ2, DBISO-AREQ11, per [[file:../specs/Local-State-Isolation.md][Local-State-Isolation.md § Build channels]].
+    DBISO-AREQ1, DBISO-AREQ2, DBISO-AREQ11, per [[file:../specs/Local-State-Isolation.md][Local-State-Isolation.md § Build channels]].
 
 *** Deliverables
-    - [ ] =BUILD_CHANNEL= and the checkout id compiled into every binary; default =dev=.
-    - [ ] Nix derivations and release workflows set =release=; a dirty-tree Nix build sets =dev=.
+    - [ ] =BUILD_CHANNEL= (=release=, =integration=, =dev=) and the checkout id compiled into every binary; default =dev=.
+    - [ ] Nix: the default outputs set =integration= for a clean tree and =dev= for a dirty one; the =ah-release= output sets =release= and refuses a dirty tree.
+    - [ ] =release.yml= checks ancestry from =origin/dev= or =origin/stable= and a clean checkout before any build job, and its build jobs (=just build-*= and Nix alike) run with =AH_BUILD_CHANNEL=release= only after that check; =publish-release.yml= checks the ancestry of the run it publishes.
     - [ ] The channel in =--version=, the PID file and the daemon handshake.
 
 *** Verification
@@ -51,10 +54,15 @@
       status: pending
     - test_name: just test-nix-package-channel
       file: justfile
-      description: The packaged =ah= from a committed tree reports =channel release= in =--version=; the same derivation from a dirty tree reports =channel dev=
+      description: From a committed tree the default package reports =channel integration= and =ah-release= reports =channel release=; from a dirty tree the default package reports =channel dev= and =ah-release= fails to evaluate
+      status: pending
+    - test_name: release_workflow_refuses_commit_not_on_dev_or_stable
+      file: tests/release_channel_ancestry_contract.py
+      description: The release workflows' ancestry step fails for a commit reachable only from =agents= and passes for one on =dev=; every =release.yml= build job depends on it and gets =AH_BUILD_CHANNEL=release= from it, and no job sets the variable otherwise
+      negative_control: A commit on =stable= passes
       status: pending
 
-** DBISO-M2: One state-root resolver for every store and endpoint
+** DBISO-M2: One state-root resolver, epoch-2 file names, test isolation
    :PROPERTIES:
    :status: planned
    :depends_on: DBISO-M1
@@ -62,30 +70,30 @@
    :END:
 
 *** Goal
-    DBISO-AREQ2, DBISO-AREQ4, per [[file:../specs/Local-State-Isolation.md][§ State roots]] and [[file:../specs/Local-State-Isolation.md][§ Test processes]].
+    DBISO-AREQ2, DBISO-AREQ4, DBISO-AREQ5, per [[file:../specs/Local-State-Isolation.md][§ State roots]] and [[file:../specs/Local-State-Isolation.md][§ Test processes]].
 
 *** Deliverables
-    - [ ] =ah_domain_types::state_layout= with the spec's path table, behind every resolver the spec's Implementation section lists.
+    - [ ] =ah_domain_types::state_layout= with the spec's path, file-name and quarantine tables, behind every resolver the spec's Implementation section lists.
     - [ ] The worktree suffix no longer selects state directories or endpoints.
-    - [ ] Test-process detection and the refusal of defaults, per the spec; the shared test-environment helper; the =just test-*= recipes export =AH_TEST_ISOLATION=.
-    - [ ] The handshake refuses a daemon of another channel or checkout.
+    - [ ] Test-process detection and the refusal of defaults; the shared test-environment helper; the =just test-*= recipes export =AH_TEST_ISOLATION=.
+    - [ ] The handshake carries channel, checkout id and epoch, refuses a mismatch, and a release CLI replaces a pre-spec daemon on the release endpoints instead of using it.
 
 *** Verification
     - test_name: state_roots_match_spec_table_on_every_platform
       file: crates/ah-domain-types/tests/state_roots.rs
-      description: The resolver's output for Linux, macOS and Windows (computed on every host, as =StatePlatform= allows) equals the spec's table for both channels
+      description: The resolver's output for Linux, macOS and Windows (computed on every host, as =StatePlatform= allows) equals the spec's tables for all three channels, including database file names and quarantine directories
       status: pending
     - test_name: test_process_without_explicit_root_is_refused
       file: crates/ah-local-db/tests/test_isolation.rs
       description: Under nextest (=NEXTEST_RUN_ID= set), with no =AH_HOME= and a scratch =HOME=, opening each default store, in-process and from a spawned =ah= binary, returns =TestWithoutExplicitRoot= and creates no directory
       negative_control: With an explicit =AH_HOME= the same open succeeds
       status: pending
-    - test_name: release_cli_never_connects_to_dev_daemon
+    - test_name: cli_never_uses_daemon_of_another_channel_or_epoch
       file: crates/ah-server/tests/channel_handshake.rs
-      description: A client of one channel finds no daemon at its paths while a daemon of the other channel runs, and refuses a forced connection naming both channels
+      description: A client of one channel finds no daemon at its paths while a daemon of another channel runs, refuses a forced connection naming both channels, and a release client stops a daemon that reports no channel instead of sending it requests
       status: pending
 
-** DBISO-M3: Store identity, classification and degraded mode
+** DBISO-M3: Store identity, classification and unavailable stores
    :PROPERTIES:
    :status: planned
    :depends_on: DBISO-M2
@@ -93,39 +101,44 @@
    :END:
 
 *** Goal
-    DBISO-AREQ3, DBISO-AREQ5, DBISO-AREQ6, DBISO-AREQ7, DBISO-AREQ8, per [[file:../specs/Local-State-Isolation.md][§ Store identity and classification]], [[file:../specs/Local-State-Isolation.md][§ Degraded mode]] and [[file:../specs/Local-State-Isolation.md][§ Messages]].
+    DBISO-AREQ3, DBISO-AREQ5, DBISO-AREQ6, DBISO-AREQ7, DBISO-AREQ8, per [[file:../specs/Local-State-Isolation.md][§ Store identity and classification]], [[file:../specs/Local-State-Isolation.md][§ Unavailable stores]] and [[file:../specs/Local-State-Isolation.md][§ Messages]].
 
 *** Deliverables
-    - [ ] =ah_store_identity= and the =applied_by= column in =ah-db-migrations=; existing tracking tables upgraded in place.
-    - [ ] =StoreClassification= with all seven classes and the per-class behaviour table, for owner and sharing builds.
-    - [ ] Degraded read-only open; =StoreError::Degraded= surfaced by the launch paths that swallow open failures today; the daemon starts with per-subsystem availability.
-    - [ ] Account selection reads limit tables read-only when degraded and prints the blind-selection line otherwise.
-    - [ ] Every message names store, path and versions in the spec's wording.
+    - [ ] =ah_store_identity=, =applied_by= and =ah_store_imports= in =ah-db-migrations=.
+    - [ ] =StoreClassification= with every class and the per-class behaviour table, for owner and sharing builds; no class changes the file.
+    - [ ] Unavailable stores: =StoreError::Unavailable=, the refusal banner on every command, per-subsystem availability in the daemon, launch paths that fail instead of swallowing open errors.
+    - [ ] The account-selection refusal; explicit =--account= still launches.
+    - [ ] Every message in the spec's wording.
 
 *** Verification
     - test_name: classification_table_matches_spec
       file: crates/ah-db-migrations/tests/classification.rs
-      description: One fixture per class (including an unstamped database with unknown rows, a stamp of another channel, an =ahead= database of the same epoch) classifies as the spec says
+      description: One fixture per class (including stamps of another channel, checkout, store and epoch, an unstamped database, and an =ahead= database of the same epoch) classifies as the spec says
+      status: pending
+    - test_name: unrecognized_store_is_never_written
+      file: crates/ah-local-db/tests/unavailable_store.rs
+      description: Opening an =unrecognized=, =unstamped= or =unreadable= store with the owner build, and running the daemon against it, leaves the main file and its =-wal= byte-identical and creates no other database file in the root
+      falsifying_mutation: Let the open path checkpoint on close; the =-wal= hash differs
+      status: pending
+    - test_name: refusal_banner_on_every_command
+      file: crates/ah-cli/tests/refusal_banner.rs
+      description: With the daemon database unrecognized, =ah health=, =ah session list --json= and =ah credentials status= each print the banner naming store, path, versions and the repair command on stderr; stdout of the =--json= command stays valid JSON; commands that need the store exit 1
       status: pending
     - test_name: sharing_build_never_migrates_release_store
       file: crates/ah-local-db/tests/sharing.rs
-      description: A build with a pending migration opening a =release=-stamped store gets a read-only store and the sharing refusal naming the pending version; the store's bytes are unchanged
+      description: A build with a pending migration opening a =release=-stamped store under =AH_SHARE_RELEASE_STATE=1= leaves it unavailable with the sharing refusal naming the pending version; the store's bytes are unchanged
       falsifying_mutation: Let the sharing path apply pending migrations; the test fails on the changed bytes
       status: pending
     - test_name: dev_build_refuses_release_store_reached_by_override
       file: crates/ah-local-db/tests/sharing.rs
-      description: A dev build given =AH_DAEMON_DB_PATH= of an unstamped, non-empty store prints the override refusal and leaves the store byte-identical; with =AH_SHARE_RELEASE_STATE=1= it shares it under the sharing rules
+      description: A dev build given =AH_DAEMON_DB_PATH= of a release-stamped store prints the override refusal and leaves it byte-identical; given an unstamped store, it refuses with the import hint
       status: pending
-    - test_name: pre_spec_runner_opens_stamped_store
-      file: crates/ah-db-migrations/tests/classification.rs
-      description: A store stamped and given =applied_by= by the new runner opens with the runner of the 2026-10-24 fleet pin (built from that tree), with no error
-      status: pending
-    - test_name: blind_account_selection_is_reported
-      file: crates/ah-cli/tests/blind_account_selection.rs
-      description: With the account-limit tables unreadable, a host-home launch over two stored accounts prints the blind-selection line and records =limit_data_unavailable=; with them readable only from a read-only original, the account at its weekly limit is not chosen
+    - test_name: account_selection_refuses_without_daemon_database
+      file: crates/ah-cli/tests/account_selection_unavailable_store.rs
+      description: With the daemon database unrecognized, a host-home launch over two stored accounts exits non-zero with the account-selection refusal and starts no agent; with =--account= it starts
       status: pending
 
-** DBISO-M4: Repair and import
+** DBISO-M4: Store creation, repair, import and the rollout import
    :PROPERTIES:
    :status: planned
    :depends_on: DBISO-M3
@@ -133,11 +146,12 @@
    :END:
 
 *** Goal
-    DBISO-AREQ5, DBISO-AREQ12, DBISO-AREQ13, per [[file:../specs/Local-State-Isolation.md][§ Repair]] and [[file:../specs/Local-State-Isolation.md][§ Import]].
+    DBISO-AREQ5, DBISO-AREQ12, DBISO-AREQ13, DBISO-AREQ15, per [[file:../specs/Local-State-Recovery.md][§ Creating a store]], [[file:../specs/Local-State-Recovery.md][§ Rollout]], [[file:../specs/Local-State-Recovery.md][§ Repair]] and [[file:../specs/Local-State-Recovery.md][§ Import]].
 
 *** Deliverables
-    - [ ] The repair procedure of § Repair, run automatically by owner builds for =foreign= and =unreadable=, and the quarantine-instead-of-delete for =legacy=.
-    - [ ] The import of § Import, with an =ImportPolicy= for every table of both stores.
+    - [ ] Store creation under the migration lock with temporary name and rename, and the first-run import from the legacy file (release and integration at their default roots, every channel under =AH_HOME=) and from lower epochs.
+    - [ ] The rollout notice shown once (directly, or through the daemon handshake), and the =warn= when a legacy file changed after the import.
+    - [ ] The repair procedure, run only on request; the import with an =ImportPolicy= for every table of both stores.
     - [ ] The dev quarantine bound; =quarantine/= in the sandbox sensitive set.
 
 *** Verification
@@ -150,17 +164,34 @@
       file: crates/ah-local-db/tests/import.rs
       description: Importing the same source twice changes nothing the second time; key conflicts keep the target row and are counted
       status: pending
-    - test_name: repair_defers_while_another_process_holds_the_store
+    - test_name: legacy_import_never_modifies_source
+      file: crates/ah-local-db/tests/legacy_import.rs
+      description: Creating an =absent= release store imports from a legacy file whose newest rows are only in its =-wal=, both while another connection holds it and while none does; the legacy main file and =-wal= hash as before
+      falsifying_mutation: Open the legacy source in place instead of a copy; the hashes differ
+      status: pending
+    - test_name: ah_home_legacy_files_are_imported_never_used
+      file: crates/ah-local-db/tests/legacy_import.rs
+      description: With =AH_HOME= holding pre-spec =state.db= and =daemon.sqlite=, a dev build and a release build each create =$AH_HOME/state.e2.db= and =$AH_HOME/daemon.e2.sqlite= with the legacy rows; the legacy files hash as before; writing to the legacy file afterwards makes =ah health= report =warn= with the =ah state import= command
+      status: pending
+    - test_name: unstamped_store_repair_depends_on_location
       file: crates/ah-local-db/tests/repair.rs
-      description: With a second connection open on a =foreign= store, repair changes nothing, the store is degraded and the holder is reported; after it closes, the next open repairs
+      description: An unstamped database copied to the release =daemon.e2.sqlite= is repaired like an unrecognized one; the same file named by =AH_DAEMON_DB_PATH= is refused with exit 4 and left byte-identical
+      status: pending
+    - test_name: repair_refuses_while_another_process_holds_the_store
+      file: crates/ah-local-db/tests/repair.rs
+      description: With a second connection open on an =unrecognized= store, repair changes nothing and reports the holder (exit 3 through the CLI); after it closes, repair succeeds
       status: pending
     - test_name: repair_leaves_quarantined_original_byte_identical
       file: crates/ah-local-db/tests/repair.rs
-      description: The quarantined main file and =-wal= hash as they did before repair, and the rebuilt store's =-wal= survives the repair connection closing
+      description: The quarantined main file and =-wal= hash as they did before repair, the rebuilt store is at the original path, and a failure injected after the move leaves the original complete in quarantine and no store at the path
       falsifying_mutation: Drop =SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE= from the repair connection; the hashes differ
       status: pending
+    - test_name: dev_quarantine_is_bounded
+      file: crates/ah-local-db/tests/repair.rs
+      description: Six dev-channel repairs of one store leave the newest five quarantines; release and integration repairs delete none
+      status: pending
 
-** DBISO-M5: Range check in pre-push and CI; out-of-order allow-list; epoch statement allow-list
+** DBISO-M5: Commit hook and the dev promotion range check
    :PROPERTIES:
    :status: planned
    :depends_on:
@@ -168,21 +199,24 @@
    :END:
 
 *** Goal
-    DBISO-AREQ9, DBISO-AREQ10, DBISO-AREQ8, per [[file:../specs/Local-State-Isolation.md][§ Migration discipline]] and [[file:../specs/Local-State-Isolation.md][§ The range check]].
+    DBISO-AREQ9, DBISO-AREQ10, DBISO-AREQ8, per [[file:../specs/Database-Promotion-Gates.md][Database-Promotion-Gates.md § Rules]], [[file:../specs/Database-Promotion-Gates.md][§ Gates by branch]] and [[file:../specs/Database-Promotion-Gates.md][§ The range check]].
 
 *** Deliverables
-    - [ ] =--range= / =--target= mode comparing trees against the merge base and the target tip, including manifest lines; ignores =SKIP=.
-    - [ ] =pre-push= stage; required CI job invoking the script directly for pushes, PRs, pushes to =agents= and promotion/tag gates.
-    - [ ] =out-of-order.allow= with the two-order catalog comparison, seeded with every back-dated migration already on =agents= (derived from history); the runner and pin test honour listed versions only.
-    - [ ] CI checkout with full history for the range-check job.
-    - [ ] Backward-compatibility statement allow-list.
+    - [ ] The commit hook reduced to the spec's static checks against the local =origin/dev=; nothing on =pre-push=.
+    - [ ] =--range= / =--target= mode comparing trees against the target tip, including manifest lines and the epoch statement allow-list; ignores =SKIP=.
+    - [ ] The required gate job in =.github/workflows/migration-promotion-gate.yml= on pull requests into =dev= and =stable= and in the merge queue, invoking the script directly, with full history; for =stable=, the check that every migration file is on =dev='s tip.
+    - [ ] The renumber of =20260929000001= ([[file:../specs/Database-Promotion-Gates.md][Database-Promotion-Gates.md § The first promotion]]), in the promotion that brings DBISO-M2 and DBISO-M4 to =dev=, not before.
 
 *** Verification
     - test_name: just test-migration-range-check
       file: scripts/test_check_migrations_append_only.py
-      description: Synthetic repositories: a renumber of a landed file, a back-dated addition, a duplicate version, a recomputed manifest line, a merge of two parents whose combined order breaks, a =DROP COLUMN= without an epoch, are each refused; a clean merge of two checked parents is accepted
-      negative_control: A comment-only edit and a properly ordered addition pass
-      falsifying_mutation: Make the check read =SKIP=; the =SKIP=-set case must still fail
+      description: Synthetic repositories: against a =dev= tip, a renumber, edit or deletion of a file on =dev=, a back-dated addition, a duplicate version, a recomputed manifest line for a =dev= file, a merge whose combined order breaks, a =DROP COLUMN= without an epoch, and a pull request into =stable= adding a migration that =dev='s tip lacks are each refused; a clean merge of two checked parents is accepted
+      negative_control: A comment-only edit of a =dev= file, a renumber of a file that is only on =agents=, and a properly ordered addition pass
+      falsifying_mutation: Make the range check read =SKIP=; the =SKIP=-set case must still fail
+      status: pending
+    - test_name: commit_hook_allows_rewrites_below_dev
+      file: scripts/test_check_migrations_append_only.py
+      description: The commit hook accepts renumbering and editing a migration absent from the local =origin/dev= and refuses editing one present there, without network access
       status: pending
 
 ** DBISO-M6: =ah state repair=, =ah state import=, =ah health= local state
@@ -193,7 +227,7 @@
    :END:
 
 *** Goal
-    DBISO-AREQ6, DBISO-AREQ12, per [[file:../specs/CLI/state.md][CLI/state.md]] and [[file:../specs/Local-State-Isolation.md][§ =ah health=]]. Needs operator approval of the new surface.
+    DBISO-AREQ5, DBISO-AREQ6, DBISO-AREQ12, per [[file:../specs/CLI/state.md][CLI/state.md]] and [[file:../specs/Local-State-Isolation.md][§ =ah health=]]. Needs operator approval of the new surface.
 
 *** Deliverables
     - [ ] Both commands with every flag, exit code and JSON field in the CLI spec; =--wal= and the WAL-mode warning.
@@ -202,7 +236,7 @@
 *** Verification
     - test_name: state_cli_contract
       file: crates/ah-cli/tests/state_cli.rs
-      description: Exit codes 0-4 and the JSON shape of both commands, including =--dry-run= changing nothing and =--acknowledge= clearing the health warning
+      description: Exit codes 0-4 and the JSON shape of both commands, including =--dry-run= changing nothing, repair refusing an =unstamped= store and a store of another channel with exit 4, and import refusing an unusable target
       status: pending
 
 ** DBISO-M7: Exact embedding
@@ -213,7 +247,7 @@
    :END:
 
 *** Goal
-    DBISO-AREQ11, per [[file:../specs/Local-State-Isolation.md][§ Migration discipline]] rule 5.
+    DBISO-AREQ11, per [[file:../specs/Database-Promotion-Gates.md][Database-Promotion-Gates.md § Rules]] rule 4.
 
 *** Deliverables
     - [ ] =build.rs= in every crate that embeds migrations, tracking each root and compiling the set digest.
@@ -228,7 +262,45 @@
       description: Build, add a migration file without touching Rust sources, rebuild; the binary's reported digest and head change
       status: pending
 
-** DBISO-M8: End-to-end coexistence and recovery
+** DBISO-M8: Fixture corpus and the dev-gate upgrade and rollback tests
+   :PROPERTIES:
+   :status: planned
+   :depends_on: DBISO-M1 DBISO-M2 DBISO-M3 DBISO-M4
+   :complexity: large
+   :END:
+
+*** Goal
+    DBISO-AREQ14, DBISO-AREQ8, DBISO-AREQ15, per [[file:../specs/Database-Promotion-Gates.md][Database-Promotion-Gates.md § Fixture tests]]. Needs the operator's answer on the fixture repository (its open question 1) before it starts.
+
+*** Deliverables
+    - [ ] Seeding workload, =readback.toml=, coverage and content checks; =just db-fixtures-generate=.
+    - [ ] =fixtures.lock.toml=, =just db-fixtures-lock=, the fetch-and-verify step.
+    - [ ] Upgrade and rollback tests, run by =just test-db-fixtures= in the required =dev= gate.
+    - [ ] =.github/workflows/db-fixtures.yml= on push to =dev=, which also pushes the set's =ah-release= closure to the Attic cache for the rollback test.
+    - [ ] The legacy sets and the first epoch-2 set in the fixture repository.
+
+*** Verification
+    - test_name: fixture_upgrade_preserves_every_entity
+      file: tests/db-fixtures/tests/upgrade.rs
+      description: The candidate migrates every pinned set and its reads contain every entity of each set's =readback.json=; integrity and foreign-key checks pass; legacy sources are byte-identical afterwards
+      falsifying_mutation: Add a migration that deletes half of =sessions= using allowed statements; the test fails naming the missing entities
+      vacuity_guard: Asserts at least one epoch-2 set and one legacy set were tested
+      status: pending
+    - test_name: fixture_rollback_previous_releases_use_migrated_store
+      file: tests/db-fixtures/tests/rollback.rs
+      description: For the newest three sets, the set's own release opens the store the candidate migrated as =ahead=, reads the set's and the candidate's entities, writes, and the candidate reads that write back
+      falsifying_mutation: Add a migration that rewrites the encoding of an existing status column with an =UPDATE=; the previous release's read fails and the test fails
+      status: pending
+    - test_name: fixture_gate_fails_closed
+      file: tests/db-fixtures/tests/fail_closed.rs
+      description: A missing lock file, an unreachable fixture commit, a changed file hash, and a lock without a set for the pull request's base each fail the job with the message the spec names
+      status: pending
+    - test_name: fixture_generation_checks_coverage_and_content
+      file: tests/db-fixtures/tests/generate.rs
+      description: Generation fails when a table with a non-=skip= import policy has no row and is not listed as unseeded, and when the dump contains the generating user's name or a secret pattern
+      status: pending
+
+** DBISO-M9: End-to-end coexistence, refusal and recovery
    :PROPERTIES:
    :status: planned
    :depends_on: DBISO-M2 DBISO-M3 DBISO-M4 DBISO-M6 DBISO-M7
@@ -236,28 +308,36 @@
    :END:
 
 *** Goal
-    DBISO-AREQ1, with DBISO-AREQ2, DBISO-AREQ3, DBISO-AREQ5, DBISO-AREQ8 and DBISO-AREQ12 end to end. Real binaries, real SQLite files, one scratch user home per test; no mocks.
+    DBISO-AREQ1, with DBISO-AREQ2, DBISO-AREQ3, DBISO-AREQ5, DBISO-AREQ8, DBISO-AREQ12, DBISO-AREQ13 and DBISO-AREQ15 end to end. Real binaries, real SQLite files, one scratch user home per test; no mocks.
 
 *** Deliverables
-    - [ ] A test harness that builds (or takes) a =release=-channel and a =dev=-channel binary of the tree and runs both against one scratch home.
+    - [ ] A harness that builds (or takes) =release=, =integration= and =dev= binaries of the tree, and a pre-spec binary of a pinned commit, and runs them against one scratch home.
 
 *** Verification
     - test_name: e2e_dev_and_release_builds_share_a_machine
       file: tests/e2e-tests/local-state-isolation/tests/dev_and_release.rs
-      description: The release binary creates sessions; the dev binary (with an extra migration, run from a directory outside any checkout, with =AH_HOME= and =AH_DAEMON_DB_PATH= unset, and once more as an agent launched by =ah agent start=) runs session list, credentials status and a launch; every file under the release roots is byte-identical afterwards and the release daemon starts and lists its sessions
-      negative_control: The same dev run with =AH_SHARE_RELEASE_STATE=1= is refused write access and still leaves the release files unchanged
+      description: The release binary creates sessions; the dev binary (with an extra migration, run from a directory outside any checkout, with =AH_HOME= and =AH_DAEMON_DB_PATH= unset, and once more as an agent launched by =ah agent start=) and the integration binary each run session list, credentials status and a launch; every file under the release roots is byte-identical afterwards and the release daemon starts and lists its sessions
+      negative_control: The same dev run with =AH_SHARE_RELEASE_STATE=1= finds the release daemon database unavailable (pending migration) and still leaves the release files unchanged
       status: pending
     - test_name: e2e_fresh_database_created_concurrently
       file: tests/e2e-tests/local-state-isolation/tests/concurrent_create.rs
-      description: Two release processes (daemon start and a CLI command) open a non-existent state root at the same instant, 50 iterations; each run ends with one stamped, =current= store per kind and no error in either process
+      description: Two release processes (daemon start and a CLI command) open a non-existent state root that has legacy files at the same instant, 50 iterations; each run ends with one stamped, =current= store per kind, one import recorded, no temporary file left, and no error in either process
       status: pending
     - test_name: e2e_foreign_lineage_database
       file: tests/e2e-tests/local-state-isolation/tests/foreign_lineage.rs
-      description: Seed the release =daemon.sqlite= and =state.db= with a missing, a modified and a back-dated migration plus sessions and account-limit windows; the release daemon starts, prints the repair message naming both paths and all three versions, lists the imported sessions, and the originals (with their =-wal=) are in quarantine unchanged; =ah health= reports both repairs
+      description: Seed the release =daemon.e2.sqlite= and =state.e2.db= with a missing, a modified and a back-dated migration plus sessions and account-limit windows; every command prints the refusal banner naming both paths, all three versions and the repair command; the daemon starts with both stores unavailable; no file in the roots changes and no other database file appears; =ah health= reports =error=. Then =ah state repair --stop-daemon= quarantines the originals (with their =-wal=) unchanged, the daemon lists the imported sessions, and =ah health= reports =ok=
+      status: pending
+    - test_name: e2e_integration_store_after_migration_rewrite
+      file: tests/e2e-tests/local-state-isolation/tests/integration_rewrite.rs
+      description: Integration build A applies a migration; integration build B carries that migration renumbered; B refuses the store loudly and, after =ah state repair=, lists A's sessions
       status: pending
     - test_name: e2e_release_rollback_and_forward
       file: tests/e2e-tests/local-state-isolation/tests/release_rollback.rs
       description: Release N+1 (one backward-compatible migration over N) migrates the store; release N then opens it as =ahead= read-write and creates a session; N+1 opens it again and sees both sessions
+      status: pending
+    - test_name: e2e_rollout_imports_legacy_files
+      file: tests/e2e-tests/local-state-isolation/tests/rollout.rs
+      description: A pre-spec binary writes sessions to the legacy files, including a migration the release does not embed; the first release run prints the rollout notice and lists those sessions; the legacy files and their =-wal= are byte-identical; the pre-spec binary then still starts against them (for the case without the foreign migration) and sees its own sessions
       status: pending
     - test_name: e2e_recover_moved_aside_database
       file: tests/e2e-tests/local-state-isolation/tests/recover_moved_aside.rs
