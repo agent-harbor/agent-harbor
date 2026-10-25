@@ -67,13 +67,17 @@
 //!
 //! # Google logins
 //!
-//! agy's Google-account login carries a refresh token, but Google's do not
-//! rotate, so it is served without custody (decision Q32,
-//! [`ah_credentials::google_login`]): the proxy refreshes its access token
-//! itself, keeps it in memory, and presents it on agy's Cloud Code hosts as
-//! `Authorization: Bearer`, looked up per request like a held login's, with
-//! the same `401` rule. An agy login of another `auth_method` is
-//! `remote_proxy_unsupported_credential`.
+//! agy's Google-account login and Gemini CLI's "Sign in with Google" login
+//! carry a refresh token, but Google's do not rotate, so they are served
+//! without custody (decisions Q32 and Q48, [`ah_credentials::google_login`]):
+//! the proxy refreshes the access token itself, keeps it in memory, and
+//! presents it as `Authorization: Bearer` on the agent's own Cloud Code hosts
+//! ([`google_login_hosts`]: agy's three frontends; Gemini CLI's Code Assist
+//! host `cloudcode-pa.googleapis.com`, never the Gemini API host its API-key
+//! accounts use) and for the user-info lookup on the identity host, looked up
+//! per request like a held login's, with the same `401` rule. An agy login
+//! of another `auth_method` (or a Gemini CLI credential of another `type`)
+//! is `remote_proxy_unsupported_credential`.
 //!
 //! # Cursor accounts
 //!
@@ -270,12 +274,14 @@ impl CredentialAudience {
 /// credential instead. OpenCode's gateway (`opencode.ai`) has the rule of
 /// OpenCode's own key ([`CredentialAudience::OpenCodeGateway`]) since
 /// OpenCode accounts are storable (G5), and Copilot's API that of
-/// OpenCode's Copilot login. agy's Cloud Code hosts have a rule for agy's
-/// Google login ([`agy_google_hosts`], decision Q32); Gemini CLI's OAuth
-/// login is not presented there. The rule set follows the registry.
+/// OpenCode's Copilot login. The Cloud Code hosts have the rule of agy's and
+/// Gemini CLI's Google logins ([`google_login_hosts`], decisions Q32 and
+/// Q48). The rule set follows the registry.
 pub fn has_injection_rule(host: &str) -> bool {
     let host = crate::mitm::normalize_host(host);
-    agy_google_hosts().contains(&host.as_str())
+    [AgentSoftware::AntiGravity, AgentSoftware::Gemini]
+        .iter()
+        .any(|agent| google_login_hosts(*agent).contains(&host.as_str()))
         || AgentSoftware::credential_capable_variants().iter().any(|agent| {
             CredentialAudience::ALL
                 .iter()
@@ -396,14 +402,13 @@ impl GoogleBinding {
     /// The login's current credential (refreshed first when due) and its
     /// generation.
     async fn current(self: &Arc<Self>) -> Result<(UpstreamCredential, u64), InjectionError> {
-        let access = self
-            .logins
-            .current(&self.account, &self.login)
-            .await
-            .map_err(|failure| InjectionError::google(&self.account, &failure))?;
-        let mut credential = google_credential(&self.account, &access.access_token)?;
+        let access = self.logins.current(&self.account, &self.login).await.map_err(|failure| {
+            InjectionError::google(self.login.agent(), &self.account, &failure)
+        })?;
+        let agent = self.login.agent();
+        let mut credential = google_credential(&self.account, agent, &access.access_token)?;
         credential.refreshed = Some(Refreshed::Google(self.clone()));
-        credential.placeholder = Some(PlaceholderDescriptor::agy_google());
+        credential.placeholder = PlaceholderDescriptor::google_login(agent);
         Ok((credential, access.generation))
     }
 }
@@ -467,13 +472,38 @@ pub const DEVICE_API_KEY_REFUSED: &str = "remote_proxy_device_api_key_refused";
 /// identity requests [`is_identity_request`] admits, never another Google
 /// API.
 pub fn agy_google_hosts() -> Vec<&'static str> {
-    AgentSoftware::AntiGravity
+    google_login_hosts(AgentSoftware::AntiGravity)
+}
+
+/// Gemini CLI's Code Assist host, where its Google login's requests go
+/// (`CODE_ASSIST_ENDPOINT` of `packages/core/src/code_assist/server.ts`).
+/// Its other production host, `generativelanguage.googleapis.com`, is the
+/// Gemini API its API-key accounts use; the Google login's token is never
+/// presented there.
+const GEMINI_CODE_ASSIST_HOST: &str = "cloudcode-pa.googleapis.com";
+
+/// The hosts the Google access token of `agent`'s login is presented to:
+/// the agent's Cloud Code hosts (agy's backend-serviced production hosts;
+/// Gemini CLI's [`GEMINI_CODE_ASSIST_HOST`]) and the identity host
+/// ([`ah_domain_types::REMOTE_PROXY_IDENTITY_HOSTS`]) for the identity
+/// requests [`is_identity_request`] admits, never another Google API. Empty
+/// for an agent without a Google login.
+pub fn google_login_hosts(agent: AgentSoftware) -> Vec<&'static str> {
+    let cloud_code = agent
         .provider_model()
         .production_redirect_hosts()
         .filter(|host| !host.forward_only)
-        .map(|host| host.host)
-        .chain(ah_domain_types::REMOTE_PROXY_IDENTITY_HOSTS)
-        .collect()
+        .map(|host| host.host);
+    match agent {
+        AgentSoftware::AntiGravity => {
+            cloud_code.chain(ah_domain_types::REMOTE_PROXY_IDENTITY_HOSTS).collect()
+        }
+        AgentSoftware::Gemini => cloud_code
+            .filter(|host| *host == GEMINI_CODE_ASSIST_HOST)
+            .chain(ah_domain_types::REMOTE_PROXY_IDENTITY_HOSTS)
+            .collect(),
+        _ => Vec::new(),
+    }
 }
 
 /// Error code: a request to an identity host
@@ -510,13 +540,14 @@ fn is_identity_host(host: &str) -> bool {
     ah_domain_types::REMOTE_PROXY_IDENTITY_HOSTS.contains(&host.as_str())
 }
 
-/// The upstream credential of an agy Google access token: `Authorization:
-/// Bearer`, for [`agy_google_hosts`].
+/// The upstream credential of a Google access token of `agent`'s login:
+/// `Authorization: Bearer`, for [`google_login_hosts`].
 fn google_credential(
     account: &str,
+    agent: AgentSoftware,
     access_token: &str,
 ) -> Result<UpstreamCredential, InjectionError> {
-    let hosts = agy_google_hosts();
+    let hosts = google_login_hosts(agent);
     if hosts.is_empty() {
         return Err(InjectionError::ProviderNotRouted {
             account: account.to_string(),
@@ -525,7 +556,7 @@ fn google_credential(
     }
     Ok(UpstreamCredential {
         account_name: account.to_string(),
-        agent: AgentSoftware::AntiGravity,
+        agent,
         provider: ProviderKind::Google,
         auth_mode: AuthMode::OAuthSubscription,
         headers: vec![(
@@ -639,7 +670,7 @@ impl UpstreamCredential {
             }
             Some(Refreshed::Google(binding)) => {
                 tracing::info!(
-                    agent = AgentSoftware::AntiGravity.cli_arg(),
+                    agent = binding.login.agent().cli_arg(),
                     account = %binding.account,
                     "upstream answered 401 to a Google login; refreshing it before passing the \
                      401 on"
@@ -950,8 +981,8 @@ impl InjectionError {
 
     /// The refusal of a Google login that cannot be served
     /// (`specs/Remote-LLM-Proxy-Google-Logins.md` § Google OAuth logins (agy)).
-    pub fn google(account: &str, failure: &GoogleFailure) -> Self {
-        let message = failure.message(account);
+    pub fn google(agent: AgentSoftware, account: &str, failure: &GoogleFailure) -> Self {
+        let message = failure.message(agent, account);
         let account = account.to_string();
         match failure {
             GoogleFailure::NeedsLogin { .. } => Self::GoogleNeedsLogin { account, message },
@@ -1448,8 +1479,9 @@ impl RegistryCredentialSource {
             Some(Err(unsupported)) => {
                 tracing::info!(
                     account = %account.name,
+                    agent = account.agent.cli_arg(),
                     auth_method = %unsupported.auth_method,
-                    "an agy login of this auth_method is not served"
+                    "a Google login of this auth_method (agy) or type (Gemini CLI) is not served"
                 );
                 return Err(InjectionError::UnsupportedCredential {
                     account: account.name,
@@ -1492,6 +1524,7 @@ impl RegistryCredentialSource {
     ) -> Result<UpstreamCredential, InjectionError> {
         let Some(logins) = &self.google else {
             return Err(InjectionError::google(
+                login.agent(),
                 &account,
                 &GoogleFailure::RefreshUnavailable {
                     retry_after: ah_credentials::held::TRANSIENT_RETRY_INTERVAL,
@@ -2496,6 +2529,18 @@ mod tests {
                 "www.googleapis.com",
             ],
             "an agy Google access token goes to agy's Cloud Code hosts and its identity host"
+        );
+        // Decision Q48: Gemini CLI's Google login goes to its Code Assist host
+        // and the identity host, never to the Gemini API its keys use.
+        assert_eq!(
+            google_login_hosts(AgentSoftware::Gemini),
+            vec!["cloudcode-pa.googleapis.com", "www.googleapis.com"]
+        );
+        assert!(google_login_hosts(AgentSoftware::Codex).is_empty());
+        assert_eq!(
+            injection_hosts(AgentSoftware::Gemini, ProviderKind::Google),
+            vec!["generativelanguage.googleapis.com"],
+            "a Gemini API key goes to the Gemini API only"
         );
         assert!(is_identity_request("GET", "/oauth2/v2/userinfo?alt=json"));
         assert!(is_identity_request("get", "/oauth2/v3/userinfo"));

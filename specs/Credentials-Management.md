@@ -726,17 +726,21 @@ precedence above therefore changes in remote mode:
    token family. The check reads the declared credential kind and also
    searches the stored payload for refresh tokens and cookies
    (`CredentialKind::rotates_on_use`). It refuses every OAuth login that
-   carries a refresh token, except the kinds below. A Gemini CLI Google
-   login is still refused, although its refresh token does not rotate.
+   carries a refresh token, except the kinds below.
 
-   ✓ **agy's Google login.** An agy `consumer` login is served without
-   custody, because Google refresh tokens do not rotate and `ah credentials
+   ✓ **agy's and Gemini CLI's Google logins.** An agy `consumer` login and a
+   Gemini CLI "Sign in with Google" login (`oauth_creds.json`) are served
+   without custody, because Google refresh tokens do not rotate and `ah credentials
 push` syncs it by default
    ([Credential-Automation.md](Credential-Automation.md#credential-kinds-and-multi-executor-sync-strategy)):
    the proxy refreshes its access token itself, keeps it in memory and never
    rewrites the key file, whatever kind the account records
-   ([Remote-LLM-Proxy-Google-Logins.md § Google OAuth logins (agy)](Remote-LLM-Proxy-Google-Logins.md),
-   decision Q32).
+   ([Remote-LLM-Proxy-Google-Logins.md](Remote-LLM-Proxy-Google-Logins.md),
+   decisions Q32 and Q48). The agent's OAuth client is recorded with the
+   login by `ah credentials add` / `import` on the proxy's store, from the
+   agent installed there; Agent Harbor carries no client secret. The
+   device's agent runs with a placeholder login, whose refresh (and, for
+   Gemini CLI, token-info check) the proxy answers.
 
    ✓ **Cursor accounts.** A `cursor-cli` account is served without custody
    whatever kind it records: a user API key (`CURSOR_API_KEY=… ah credentials

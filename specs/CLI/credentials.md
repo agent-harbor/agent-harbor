@@ -395,6 +395,17 @@ DESCRIPTION
   Claude Code keeps the login in the login Keychain, which Agent Harbor never modifies. A Claude
   API key or setup token is stored as before.
 
+  On that store, `add` and `import` of an `agy` `consumer` login or a `gemini` "Sign in with
+  Google" login (served without custody: Google refresh tokens do not rotate) record the
+  agent's Google OAuth client in the account (`google_oauth_client`), read from the agent
+  installed on this host (`AH_AGY_BINARY` / `AH_GEMINI_BINARY`, else `agy` / `gemini` on
+  `PATH`), so the proxy can refresh the login; the secret is never part of Agent Harbor
+  itself. When none is found a note says so and the login is stored anyway (the proxy
+  then reports `remote_proxy_google_login_needs_login`, `oauth_client_unavailable`, until
+  the command is run where the agent is installed)
+  ([Remote-LLM-Proxy-Google-Logins.md](../Remote-LLM-Proxy-Google-Logins.md), decisions Q32
+  and Q48).
+
   `import opencode` reads OpenCode's logins as OpenCode does: `OPENCODE_AUTH_CONTENT` when it
   holds JSON, else `$XDG_DATA_HOME/opencode/auth.json` (default
   `~/.local/share/opencode/auth.json`). It stores **one account per login it can serve**,

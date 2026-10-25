@@ -285,6 +285,34 @@ without `--include-rotating`
 (`GEMINI_API_KEY` / Vertex are the static-key exceptions.) Cross-agent comparison:
 [Agent-Subscription-Auth.md](../Agent-Subscription-Auth.md).
 
+**Where the login lives and how it refreshes** (read from the open-source tree at
+0.65.0-nightly, `packages/core/src/code_assist/oauth2.ts`, and the installed 0.64.0 and
+0.40.1; observed with both binaries). The login is `$GEMINI_CLI_HOME/.gemini/oauth_creds.json`
+(`GEMINI_CLI_HOME` defaults to `HOME`): `google-auth-library`'s `Credentials`
+(`access_token`, `refresh_token`, `expiry_date` in milliseconds, `scope`, `token_type`,
+`id_token`), written `0600`. No OS keyring is used for it unless
+`GEMINI_FORCE_ENCRYPTED_FILE_STORAGE=true` selects an encrypted file instead; the cached
+account e-mail is `.gemini/google_accounts.json`. At start Gemini CLI checks the stored
+access token with `POST https://oauth2.googleapis.com/tokeninfo` (a failure discards the
+login and starts the interactive sign-in), refreshes five minutes before `expiry_date`
+with a form-encoded `refresh_token` grant to `https://oauth2.googleapis.com/token` carrying
+its public installed-app client id (`681255809395-…`) and the client secret its source
+embeds, and looks up `GET https://www.googleapis.com/oauth2/v2/userinfo` when it has no
+cached account. Its model traffic on this login is Code Assist,
+`https://cloudcode-pa.googleapis.com/v1internal:<method>` (`loadCodeAssist`,
+`onboardUser`, `listExperiments`, `retrieveUserQuota`, `streamGenerateContent?alt=sse`,
+…; `CODE_ASSIST_ENDPOINT` / `CODE_ASSIST_API_VERSION` override it). The auth type is
+`security.auth.selectedType` of `settings.json` (`oauth-personal`, `gemini-api-key`,
+`vertex-ai`, …), else the environment (`GOOGLE_GENAI_USE_GCA`, `GOOGLE_GENAI_USE_VERTEXAI`,
+`GOOGLE_GEMINI_BASE_URL`, `GEMINI_API_KEY`, `CLOUD_SHELL` / `GEMINI_CLI_USE_COMPUTE_ADC`).
+The API key goes to `generativelanguage.googleapis.com` in `x-goog-api-key`. Gemini CLI is a
+Node program: it honours `HTTPS_PROXY` and `NODE_EXTRA_CA_CERTS`.
+
+**Through the remote LLM proxy** (decision Q48): both an API key and the Google login are
+served; the device's Gemini CLI runs with a placeholder `oauth_creds.json` in a
+session-scoped home, and the proxy refreshes the real login itself
+([Remote-LLM-Proxy-Google-Logins.md § Gemini CLI](../Remote-LLM-Proxy-Google-Logins.md#gemini-cli)).
+
 ### Agent Harbor Output Options Mapping
 
 Gemini CLI has partial support for different output modes with known issues.

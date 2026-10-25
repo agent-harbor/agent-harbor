@@ -24,6 +24,14 @@
 //! - a refresh grant carrying any other refresh token is refused with `403`
 //!   [`DEVICE_REFRESH_TOKEN_REFUSED`] and not forwarded: a real refresh token
 //!   on a device is a copy that should have been retired;
+//! - a token-info lookup on `oauth2.googleapis.com` (`GET` or `POST
+//!   /tokeninfo`, which Gemini CLI's client library sends once at start to
+//!   check its stored login) of the session's placeholder access token is
+//!   answered here from the placeholder
+//!   ([`ah_credentials::held_placeholder::PlaceholderDescriptor::token_info`],
+//!   decision Q48), once the session's account has a current token; one of
+//!   any other token is refused with `403` [`AUTH_HOST_REFUSED`] and not
+//!   forwarded;
 //! - `GET` of the issuer's OpenID discovery document or JWKS is fetched from
 //!   the issuer by the proxy, without any header of the agent's, and a
 //!   `token_endpoint` (or `jwks_uri`) naming another host is rewritten to the
@@ -88,6 +96,10 @@ pub(crate) enum AuthRequest {
     Discovery,
     /// `GET` of the issuer's JWKS.
     Jwks,
+    /// Google's token-info lookup (`GET` or `POST` of `/tokeninfo`), with
+    /// the access token it asks about (`Authorization: Bearer`, else the
+    /// `access_token` parameter of the query or the form body).
+    TokenInfo(Option<String>),
     /// Anything else.
     Other,
 }
@@ -134,6 +146,40 @@ fn grant_of(headers: &[(String, String)], body: &[u8]) -> Option<(String, Option
     }
 }
 
+/// The paths of Google's token-info endpoint: `/tokeninfo` (what
+/// `google-auth-library`'s `getTokenInfo` calls) and the versioned
+/// spellings Google also serves.
+const TOKEN_INFO_PATHS: [&str; 4] = [
+    "/tokeninfo",
+    "/oauth2/v1/tokeninfo",
+    "/oauth2/v2/tokeninfo",
+    "/oauth2/v3/tokeninfo",
+];
+
+/// The `access_token` parameter of a URL query or a form-encoded body.
+fn access_token_parameter(encoded: &str) -> Option<String> {
+    let url = reqwest::Url::parse(&format!("http://form.invalid/?{}", encoded.trim())).ok()?;
+    url.query_pairs()
+        .find(|(name, _)| name == "access_token")
+        .map(|(_, value)| value.into_owned())
+}
+
+/// The access token a token-info lookup asks about.
+fn token_info_subject(target: &str, headers: &[(String, String)], body: &[u8]) -> Option<String> {
+    if let Some(bearer) = header(headers, "authorization").and_then(|value| {
+        value
+            .split_once(' ')
+            .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("bearer"))
+            .map(|(_, token)| token.trim().to_string())
+    }) {
+        return Some(bearer);
+    }
+    target
+        .split_once('?')
+        .and_then(|(_, query)| access_token_parameter(query))
+        .or_else(|| std::str::from_utf8(body).ok().and_then(access_token_parameter))
+}
+
 /// Classify a request to an auth host.
 pub(crate) fn classify(
     method: &str,
@@ -142,6 +188,11 @@ pub(crate) fn classify(
     body: &[u8],
 ) -> AuthRequest {
     let path = path_of(target);
+    if (method.eq_ignore_ascii_case("GET") || method.eq_ignore_ascii_case("POST"))
+        && TOKEN_INFO_PATHS.contains(&path)
+    {
+        return AuthRequest::TokenInfo(token_info_subject(target, headers, body));
+    }
     if method.eq_ignore_ascii_case("GET") {
         if matches!(
             path,
@@ -396,6 +447,64 @@ impl AuthHostHooks {
         }
     }
 
+    /// Answer a token-info lookup of `token` on `origin_host`: from the
+    /// session's placeholder when `token` is one of its placeholder access
+    /// tokens and the session's account is a Google login the proxy can
+    /// serve now; refused otherwise. Nothing is forwarded.
+    async fn answer_token_info(&self, origin_host: &str, token: Option<&str>) -> UpstreamRefusal {
+        let refused = |reason: &str| {
+            tracing::info!(
+                device_id = %self.device_id,
+                capture_session_id = %self.session.id(),
+                account = %self.account_label(),
+                host = %origin_host,
+                reason,
+                "refused a token-info lookup; it was not forwarded"
+            );
+            refusal(
+                403,
+                AUTH_HOST_REFUSED,
+                "the remote LLM proxy answers token-info lookups of its own placeholder tokens \
+                 only; nothing was forwarded",
+            )
+        };
+        let Some(token) =
+            token.filter(|token| ah_credentials::held_placeholder::is_placeholder_token(token))
+        else {
+            return refused("not a placeholder token");
+        };
+        let selection = self.session.selection();
+        let credential = match self.credentials.resolve(&selection).await {
+            Ok(credential) => credential,
+            Err(error) => return injection_refusal(&error),
+        };
+        let host = crate::mitm::normalize_host(origin_host);
+        let Some(placeholder) = credential
+            .placeholder()
+            .filter(|placeholder| placeholder.auth_host() == Some(host.as_str()))
+        else {
+            return refused("the session's account is not a Google login");
+        };
+        // The account must be servable now (a revoked login answers its own
+        // code here, before the agent starts its turn).
+        if let Err(error) = credential.for_request().await {
+            return injection_refusal(&error);
+        }
+        match placeholder.token_info(token, chrono::Utc::now()) {
+            Some(info) => {
+                tracing::info!(
+                    device_id = %self.device_id,
+                    capture_session_id = %self.session.id(),
+                    account = %credential.account_name(),
+                    "answered a device agent's token-info lookup of its placeholder; nothing \
+                     was forwarded"
+                );
+                json_answer(200, info.to_string())
+            }
+            None => refused("the session's placeholder has no token-info answer"),
+        }
+    }
+
     /// Fetch the issuer's discovery document or JWKS for the device.
     async fn answer_issuer_document(
         &self,
@@ -475,6 +584,9 @@ impl UpstreamRequestHooks for AuthHostHooks {
                     self.answer_issuer_document(origin_host, target, true).await
                 }
                 AuthRequest::Jwks => self.answer_issuer_document(origin_host, target, false).await,
+                AuthRequest::TokenInfo(token) => {
+                    self.answer_token_info(origin_host, token.as_deref()).await
+                }
                 AuthRequest::Other => {
                     tracing::info!(
                         device_id = %self.device_id,
@@ -641,6 +753,42 @@ mod tests {
                 "{method} {target}"
             );
         }
+    }
+
+    /// Decision Q48: Gemini CLI's token-info lookup is recognised in each
+    /// way the token can travel; other Google paths stay refused.
+    #[test]
+    fn token_info_lookups_name_the_token_they_ask_about() {
+        let bearer = vec![("Authorization".to_string(), "Bearer tok-1".to_string())];
+        assert_eq!(
+            classify("POST", "/tokeninfo", &bearer, b""),
+            AuthRequest::TokenInfo(Some("tok-1".into()))
+        );
+        assert_eq!(
+            classify("GET", "/oauth2/v3/tokeninfo?access_token=tok-2", &[], b""),
+            AuthRequest::TokenInfo(Some("tok-2".into()))
+        );
+        assert_eq!(
+            classify(
+                "POST",
+                "/tokeninfo",
+                &headers("application/x-www-form-urlencoded"),
+                b"access_token=tok-3"
+            ),
+            AuthRequest::TokenInfo(Some("tok-3".into()))
+        );
+        assert_eq!(
+            classify("POST", "/tokeninfo", &[], b""),
+            AuthRequest::TokenInfo(None)
+        );
+        assert_eq!(
+            classify("DELETE", "/tokeninfo", &[], b""),
+            AuthRequest::Other
+        );
+        assert_eq!(
+            classify("POST", "/revoke", &bearer, b""),
+            AuthRequest::Other
+        );
     }
 
     #[test]

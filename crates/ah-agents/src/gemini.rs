@@ -410,6 +410,155 @@ impl GeminiAgent {
 /// through its own LLM endpoint hands it a key and gets exit 41.
 pub const PROXIED_AUTH_TYPE: &str = "gemini-api-key";
 
+/// The `auth.selectedType` of Gemini CLI's "Sign in with Google" login
+/// (`AuthType.LOGIN_WITH_GOOGLE` in `packages/core/src/core/contentGenerator.ts`).
+pub const LOGIN_WITH_GOOGLE_AUTH_TYPE: &str = "oauth-personal";
+
+/// The largest file [`gemini_google_oauth_client_from_install`] reads: the
+/// npm release's single-file bundle is a few tens of megabytes.
+const OAUTH_SCAN_FILE_LIMIT: u64 = 128 * 1024 * 1024;
+
+/// How many directories above its entry script the scan looks for the
+/// installed package's sources.
+const OAUTH_SCAN_ANCESTORS: usize = 8;
+
+/// Gemini CLI's Google OAuth client (its secret candidates) read from the
+/// installed Gemini CLI (`AH_GEMINI_BINARY`, else `gemini` on `PATH`), with
+/// the public client id
+/// ([`ah_credentials::google_login::GEMINI_CLIENT_ID`]). `None` when no
+/// installation is found or none of its sources embeds a secret beside that
+/// client id.
+///
+/// Recorded alongside a Gemini CLI login when it is taken into custody on a
+/// proxy store, so the remote proxy can refresh the Google access token
+/// without a secret committed to this repository
+/// (`specs/Remote-LLM-Proxy-Google-Logins.md` § Gemini CLI, decision Q48).
+/// The secret is an installed-app secret Gemini CLI's open-source code
+/// embeds; Agent Harbor reads it from the installation on the proxy host at
+/// run time, as it does agy's.
+pub fn gemini_google_oauth_client() -> Option<ah_credentials::google_login::GoogleOauthClient> {
+    gemini_google_oauth_client_from_install(Path::new(&GeminiAgent::new().binary_path))
+}
+
+/// [`gemini_google_oauth_client`] for an explicit `gemini` executable (tests,
+/// and the real-binary extraction under test).
+///
+/// Gemini CLI is a Node program, installed either as the npm release's
+/// bundle (`gemini.js` with its `chunk-*.js` siblings, which hold every
+/// module: under `bundle/` behind npm's `bin/gemini` link, or copied
+/// whole behind a shell wrapper, as Nix packages 0.40) or as its unbundled
+/// packages (the `dist/` of `@google/gemini-cli` and
+/// `@google/gemini-cli-core`, as Nix packages 0.64, behind a wrapper that
+/// `exec`s Node on `dist/index.js`). The scan reads the executable, the
+/// scripts a wrapper names and their sibling scripts, and, from each of
+/// their directories up to [`OAUTH_SCAN_ANCESTORS`] levels, the `bundle/`
+/// scripts and the core package's `code_assist/oauth2.js`. Only a file that
+/// also contains Gemini CLI's client id is used, so another library's client
+/// in the same bundle is never recorded.
+pub fn gemini_google_oauth_client_from_install(
+    executable: &Path,
+) -> Option<ah_credentials::google_login::GoogleOauthClient> {
+    use ah_credentials::google_login::{GEMINI_CLIENT_ID, GoogleOauthClient};
+    let mut secrets: Vec<String> = Vec::new();
+    for file in gemini_oauth_source_files(executable) {
+        let Some(bytes) = read_bounded(&file) else {
+            continue;
+        };
+        if !bytes.windows(GEMINI_CLIENT_ID.len()).any(|w| w == GEMINI_CLIENT_ID.as_bytes()) {
+            continue;
+        }
+        for secret in crate::antigravity::extract_google_oauth_secrets(&bytes) {
+            if !secrets.contains(&secret) {
+                secrets.push(secret);
+            }
+        }
+    }
+    GoogleOauthClient::new(None, GEMINI_CLIENT_ID, &serde_json::Value::from(secrets))
+}
+
+/// `path`'s contents when it is a regular file of at most
+/// [`OAUTH_SCAN_FILE_LIMIT`] bytes.
+fn read_bounded(path: &Path) -> Option<Vec<u8>> {
+    let metadata = std::fs::metadata(path).ok()?;
+    (metadata.is_file() && metadata.len() <= OAUTH_SCAN_FILE_LIMIT)
+        .then(|| std::fs::read(path).ok())
+        .flatten()
+}
+
+/// The files [`gemini_google_oauth_client_from_install`] scans for
+/// `executable`, deduplicated, in the order found.
+fn gemini_oauth_source_files(executable: &Path) -> Vec<PathBuf> {
+    let mut entries: Vec<PathBuf> = Vec::new();
+    let resolved = which::which(executable).unwrap_or_else(|_| executable.to_path_buf());
+    let resolved = std::fs::canonicalize(&resolved).unwrap_or(resolved);
+    entries.push(resolved.clone());
+    // A wrapper script (Nix's `makeWrapper`, a shell shim) names the Node
+    // entry script by absolute path.
+    if let Some(text) = read_bounded(&resolved)
+        .filter(|bytes| bytes.len() < 64 * 1024)
+        .and_then(|bytes| String::from_utf8(bytes).ok())
+    {
+        for word in text.split(|c: char| c.is_whitespace() || matches!(c, '"' | '\'')) {
+            let candidate = Path::new(word);
+            let is_script = candidate
+                .extension()
+                .is_some_and(|ext| ext == "js" || ext == "mjs" || ext == "cjs");
+            if candidate.is_absolute() && is_script && candidate.is_file() {
+                let script = std::fs::canonicalize(candidate).unwrap_or(candidate.to_path_buf());
+                entries.push(script);
+            }
+        }
+    }
+    let mut files: Vec<PathBuf> = Vec::new();
+    let push = |path: PathBuf, files: &mut Vec<PathBuf>| {
+        if !files.contains(&path) {
+            files.push(path);
+        }
+    };
+    // The `.js` files directly in `dir`, sorted.
+    let scripts_in = |dir: &Path| -> Vec<PathBuf> {
+        let mut scripts: Vec<PathBuf> = std::fs::read_dir(dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| path.extension().is_some_and(|ext| ext == "js"))
+            .collect();
+        scripts.sort();
+        scripts
+    };
+    for entry in &entries {
+        push(entry.clone(), &mut files);
+        // A bundle's chunks sit beside its entry script.
+        if entry.extension().is_some_and(|ext| ext == "js") {
+            if let Some(dir) = entry.parent() {
+                for script in scripts_in(dir) {
+                    push(script, &mut files);
+                }
+            }
+        }
+        for dir in entry.ancestors().skip(1).take(OAUTH_SCAN_ANCESTORS) {
+            for core in [
+                dir.join("node_modules/@google/gemini-cli-core/dist/src/code_assist/oauth2.js"),
+                dir.join("dist/src/code_assist/oauth2.js"),
+            ] {
+                if core.is_file() {
+                    push(core, &mut files);
+                }
+            }
+            let bundle = if dir.file_name().is_some_and(|name| name == "bundle") {
+                dir.to_path_buf()
+            } else {
+                dir.join("bundle")
+            };
+            for script in scripts_in(&bundle) {
+                push(script, &mut files);
+            }
+        }
+    }
+    files
+}
+
 /// Make `home_dir` a usable Gemini home for a run pinned at an API-key endpoint.
 ///
 /// Writes `<home>/.gemini/settings.json` with the auth method selected and the
@@ -3167,5 +3316,119 @@ mod tests {
 
         let command_str = program_and_args.join(" ");
         assert!(!command_str.contains("--allowed-mcp-server-names"));
+    }
+}
+
+#[cfg(all(test, unix))]
+mod google_oauth_tests {
+    //! Synthetic installations: no real secret appears here (the prefix is
+    //! built from parts, the bodies are filler).
+
+    use super::*;
+    use ah_credentials::google_login::GEMINI_CLIENT_ID;
+
+    const PREFIX: &str = concat!("GOCS", "PX-");
+
+    /// The `oauth2.js` of an installation embedding `secret` beside the
+    /// client id (as Gemini CLI's own module does).
+    fn oauth_module(secret: &str) -> String {
+        format!(
+            "const OAUTH_CLIENT_ID = '{GEMINI_CLIENT_ID}';\nconst OAUTH_CLIENT_SECRET = '{secret}';\n"
+        )
+    }
+
+    fn executable(path: &Path, text: &str) {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("dir");
+        std::fs::write(path, text).expect("write");
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    }
+
+    /// The unbundled layout behind a shell wrapper (as Nix packages Gemini
+    /// CLI): the wrapper names `dist/index.js`, and the secret is in the
+    /// core package's `code_assist/oauth2.js`.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn the_client_is_read_from_an_unbundled_install_behind_a_wrapper() {
+        let root = tempfile::tempdir().expect("root");
+        let share = root.path().join("share/gemini-cli/node_modules");
+        let index = share.join("@google/gemini-cli/dist/index.js");
+        std::fs::create_dir_all(index.parent().expect("dist")).expect("dist");
+        std::fs::write(&index, "import './src/gemini.js';\n").expect("index");
+        let secret = format!("{PREFIX}{}", "w".repeat(28));
+        let oauth = share.join("@google/gemini-cli-core/dist/src/code_assist/oauth2.js");
+        std::fs::create_dir_all(oauth.parent().expect("dir")).expect("dir");
+        std::fs::write(&oauth, oauth_module(&secret)).expect("oauth2.js");
+        let wrapper = root.path().join("bin/gemini");
+        executable(
+            &wrapper,
+            &format!(
+                "#!/bin/sh -e\nexec \"/usr/bin/node\"  --no-warnings=DEP0040 {} \"$@\"\n",
+                index.display()
+            ),
+        );
+        let client = gemini_google_oauth_client_from_install(&wrapper).expect("client");
+        assert_eq!(client.client_id, GEMINI_CLIENT_ID);
+        assert_eq!(client.client_secret_candidates, vec![secret]);
+    }
+
+    /// The npm release: `bin/gemini` links to `bundle/gemini.js`, whose
+    /// chunks hold the modules. A chunk with a secret but without Gemini
+    /// CLI's client id (another library's client) is not used.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn the_client_is_read_from_the_npm_bundle_and_only_beside_the_client_id() {
+        let root = tempfile::tempdir().expect("root");
+        let package = root.path().join("lib/node_modules/@google/gemini-cli");
+        let main = package.join("bundle/gemini.js");
+        executable(&main, "#!/usr/bin/env node\nimport './chunk-a.js';\n");
+        let secret = format!("{PREFIX}{}", "q".repeat(28));
+        let other = format!("{PREFIX}{}", "z".repeat(28));
+        std::fs::write(package.join("bundle/chunk-a.js"), oauth_module(&secret)).expect("chunk");
+        std::fs::write(
+            package.join("bundle/chunk-b.js"),
+            format!("const OTHER_SECRET = '{other}';\n"),
+        )
+        .expect("chunk");
+        let bin = root.path().join("bin/gemini");
+        std::fs::create_dir_all(bin.parent().expect("bin")).expect("bin");
+        std::os::unix::fs::symlink(&main, &bin).expect("link");
+        let client = gemini_google_oauth_client_from_install(&bin).expect("client");
+        assert_eq!(client.client_secret_candidates, vec![secret]);
+    }
+
+    /// A bundle copied whole behind a shell wrapper (as Nix packages Gemini
+    /// CLI 0.40): the wrapper names `gemini.js`, and the secret is in a
+    /// sibling chunk.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn the_client_is_read_from_a_bundle_beside_the_wrapped_entry_script() {
+        let root = tempfile::tempdir().expect("root");
+        let share = root.path().join("share/gemini-cli");
+        std::fs::create_dir_all(&share).expect("share");
+        let main = share.join("gemini.js");
+        std::fs::write(&main, "import './chunk-X.js';\n").expect("main");
+        let secret = format!("{PREFIX}{}", "k".repeat(28));
+        std::fs::write(share.join("chunk-X.js"), oauth_module(&secret)).expect("chunk");
+        let wrapper = root.path().join("bin/gemini");
+        executable(
+            &wrapper,
+            &format!(
+                "#!/bin/sh -e\nexec \"/usr/bin/node\" {} \"$@\"\n",
+                main.display()
+            ),
+        );
+        let client = gemini_google_oauth_client_from_install(&wrapper).expect("client");
+        assert_eq!(client.client_secret_candidates, vec![secret]);
+    }
+
+    #[test]
+    #[serial_test::parallel(env)]
+    fn no_installation_or_no_secret_records_no_client() {
+        let root = tempfile::tempdir().expect("root");
+        assert!(gemini_google_oauth_client_from_install(&root.path().join("missing")).is_none());
+        let bare = root.path().join("bin/gemini");
+        executable(&bare, &format!("#!/bin/sh\n# {GEMINI_CLIENT_ID}\n"));
+        assert!(gemini_google_oauth_client_from_install(&bare).is_none());
     }
 }
