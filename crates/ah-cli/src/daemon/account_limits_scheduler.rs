@@ -282,6 +282,46 @@ mod tests {
         );
     }
 
+    /// AL25 review: the `ah` the test recipes build for every other package's
+    /// tests (`just build-rust-test-binaries`, a plain `cargo build` that
+    /// does not see this package's dev-dependencies) is built with
+    /// `ah-account-limits/test-support`, as `cargo test -p ah-cli` builds it.
+    /// Without it its daemon's collectors use the real provider origins, and
+    /// the flag-free staleness trigger would send a test registry's invented
+    /// credentials there. The release and Nix package builds never name the
+    /// feature.
+    #[test]
+    fn the_test_recipes_build_ah_with_the_account_limits_test_support() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let manifest: toml::Value = toml::from_str(
+            &std::fs::read_to_string(root.join("crates/ah-cli/Cargo.toml")).expect("manifest"),
+        )
+        .expect("the manifest parses");
+        assert_eq!(
+            manifest["features"]["account-limits-test-support"],
+            toml::Value::Array(vec![toml::Value::String(
+                "ah-account-limits/test-support".to_string()
+            )]),
+        );
+        let justfile = std::fs::read_to_string(root.join("Justfile")).expect("Justfile");
+        let line = justfile
+            .lines()
+            .find(|line| line.starts_with("CARGO_BUILD_AH_CLI :="))
+            .expect("CARGO_BUILD_AH_CLI");
+        assert!(
+            line.contains("-p ah-cli")
+                && line.contains("--features ah-cli/account-limits-test-support"),
+            "{line}"
+        );
+        for shipped in ["nix/packages.nix", ".github/workflows/release.yml"] {
+            let text = std::fs::read_to_string(root.join(shipped)).expect(shipped);
+            assert!(
+                !text.contains("account-limits-test-support"),
+                "{shipped} must build the real collectors"
+            );
+        }
+    }
+
     /// Milestone AL25: through the real configuration loader, a repository's
     /// `.agents/config.toml` cannot turn the setup-token probe on or loosen
     /// its bounds on a production device; the user's own exclusion holds and

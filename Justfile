@@ -242,7 +242,10 @@ CARGO_BUILD_STUCK_BINARIES := "-p stuck-binaries"
 # The remote-session daemon bin is deployed+launched by the SSH-remote loopback
 # tests (ah-remote-session, ah-cli), so it must be freshly built for them.
 CARGO_BUILD_AH_REMOTE_SESSION_DAEMON := "-p ah-remote-session-daemon"
-CARGO_BUILD_AH_CLI := "-p ah-cli"
+# `account-limits-test-support` (crates/ah-cli/Cargo.toml): the test `ah` is
+# built as `cargo test -p ah-cli` builds it, so its daemon account limits
+# collectors never call a real provider (Account Limits AL25).
+CARGO_BUILD_AH_CLI := "-p ah-cli --features ah-cli/account-limits-test-support"
 # The standalone plain Git project materializer and its fault-injecting
 # fixture are spawned by the ah-cli and ah-git-materializer WA2 tests, and the
 # conformance runner of ah-project-materializer by the ah-git-materializer ones.

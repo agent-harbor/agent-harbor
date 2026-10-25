@@ -301,6 +301,15 @@ embeddings = ["ah-rest-server/embeddings", "ah-semantic-index/fastembed"]
 # On Linux `fuser` is always linked regardless of this feature.
 agentharborfs-import-fuse = ["ah-rest-server/agentharborfs-import-fuse"]
 test-support = []
+# Account Limits AL25 review: the `ah` that `just build-rust-test-binaries`
+# builds for the other packages tests (a plain `cargo build`, without this
+# package dev-dependencies) must be built as `cargo test` builds it, with
+# `ah-account-limits/test-support`: its daemon collectors then call only a
+# loopback fixture, or an unreachable loopback port, never a real provider.
+# The staleness trigger refreshes registry accounts with no flag, so a test
+# daemon holding an invented credential would otherwise send it to the
+# provider. Never enabled by a release or Nix package build.
+account-limits-test-support = ["ah-account-limits/test-support"]
 
 # Voice backends. These re-expose the corresponding `ah-voice` Cargo features
 # so a release `ah.exe` can be built with voice support compiled in. They are
