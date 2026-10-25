@@ -1994,6 +1994,12 @@ pub struct AccessPointArgs {
     /// Shared across clones so both halves see the same per-process key.
     #[arg(skip)]
     pub recording_upload_signer: RecordingUploadSignerCell,
+
+    /// The server `[llm-proxy]` section from the configuration `ah server`
+    /// loaded (`ServerArgs::run`); `None` (the hidden `ah agent access-point`
+    /// alias) loads it when the REST stack starts.
+    #[arg(skip)]
+    pub server_llm_proxy: Option<ah_rest_server::config::TomlLlmProxyConfig>,
 }
 
 impl AccessPointArgs {
@@ -2455,6 +2461,7 @@ impl AccessPointArgs {
             // `ah server start` is a server: it never runs the account limits
             // refresh scheduler (AL10, spec § Refresh scheduler).
             account_limits_scheduler: false,
+            llm_proxy: self.server_llm_proxy.clone(),
         })
     }
 
@@ -2575,6 +2582,7 @@ impl AccessPointArgs {
             // runs the account limits refresh scheduler (AL10). The server
             // roles that reuse daemon mode do not.
             account_limits_scheduler: self.is_device_daemon(),
+            llm_proxy: self.server_llm_proxy.clone(),
         })
     }
 
@@ -7309,6 +7317,7 @@ mod tests {
             upgrade_from: None,
             target_tokens_per_sec: None,
             recording_upload_signer: RecordingUploadSignerCell::default(),
+            server_llm_proxy: None,
         };
 
         let result = args.load_fleet_config();
@@ -7365,6 +7374,7 @@ mod tests {
             upgrade_from: None,
             target_tokens_per_sec: None,
             recording_upload_signer: RecordingUploadSignerCell::default(),
+            server_llm_proxy: None,
         };
 
         let result = args.load_fleet_config();

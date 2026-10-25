@@ -1892,7 +1892,8 @@ server = "home"
   ([Remote-LLM-Proxy-Trust.md § Device authentication](Remote-LLM-Proxy-Trust.md#device-authentication)).
 - `llm-proxy.allow-plain-http` is read by `ah servers proxy register`, `ah servers proxy
 service-token mint` and launches, whether or not remote mode is on; setting only this key
-  does not turn remote mode on.
+  does not turn remote mode on. On a host that runs `ah server start`, the server reads the
+  same key as its own ([`[llm-proxy]` Section (server)](#llm-proxy-section-server)).
 - `llm-proxy.direct-agents` and `llm-proxy.unserved-agents` scope remote mode per agent
   (decision Q31,
   [Remote-LLM-Proxy-Launch.md § Which agents remote mode applies to](Remote-LLM-Proxy-Launch.md#which-agents-remote-mode-applies-to-decision-q31)).
@@ -1906,8 +1907,20 @@ service-token mint` and launches, whether or not remote mode is on; setting only
 
 The REST server's side of the remote LLM proxy rules ([Remote-LLM-Proxy-Trust.md § Device
 authentication](Remote-LLM-Proxy-Trust.md#device-authentication)). The server reads the section
-from its own TOML file (`ah-rest-server --config`; `TomlLlmProxyConfig`,
-`crates/ah-rest-server/src/config.rs`, `deny_unknown_fields`).
+from its own configuration:
+
+- `ah-rest-server` from its TOML file (`ah-rest-server --config`; `TomlLlmProxyConfig`,
+  `crates/ah-rest-server/src/config.rs`, `deny_unknown_fields`);
+- `ah server start` (the self-hosted fleet hub, and every other server it runs) from the `ah`
+  configuration it loads at start, where the key is the device key of the same name
+  ([`[llm-proxy]` Section](#llm-proxy-section)). The server takes it only from the system and
+  user configuration files, the environment and the command line (`ah --config`), the layers
+  the operator running the server controls; a value set by a repository, workspace or database
+  layer is ignored with a warning and the refusal stays on. A hub configured with it logs a
+  warning at start that tokens are issued in clear text to other hosts.
+
+Both servers apply the section through one method (`ServerConfig::apply_llm_proxy_section`),
+so they read the same keys. The configuration is read once, at start.
 
 | Key                          | Type    | Purpose                                                                                                                                                                                                          | Default |
 | ---------------------------- | ------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------- |

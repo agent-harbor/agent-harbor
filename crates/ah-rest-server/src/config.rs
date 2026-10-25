@@ -1813,6 +1813,21 @@ pub struct TomlLlmProxyConfig {
     pub allow_plain_http: Option<bool>,
 }
 
+impl TomlLlmProxyConfig {
+    /// The server section `ah server start` applies: the `[llm-proxy]` keys of
+    /// the server's own `ah` configuration that the server side also defines.
+    /// `None` (no section, or a section that came only from a layer the server
+    /// does not take it from) applies nothing.
+    ///
+    /// Every field is named (no `..Default::default()`), so a key added to the
+    /// server section does not compile until it is mapped here too.
+    pub fn from_ah_config(section: Option<&ah_config_types::llm_proxy::LlmProxyConfig>) -> Self {
+        Self {
+            allow_plain_http: section.map(|section| section.allow_plain_http),
+        }
+    }
+}
+
 /// `[workspace-feed]` section of the TOML config.
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -2059,6 +2074,18 @@ pub struct TomlRendezvousConfig {
 }
 
 impl ServerConfig {
+    /// Apply a server `[llm-proxy]` section (`specs/Configuration.md`
+    /// § "`[llm-proxy]` Section (server)"). The one place the section reaches
+    /// a [`ServerConfig`]: `ah-rest-server --config` applies its TOML file's
+    /// section here, and `ah server start` applies the section of its own
+    /// configuration ([`TomlLlmProxyConfig::from_ah_config`]), so the two
+    /// servers cannot read the section differently.
+    pub fn apply_llm_proxy_section(&mut self, section: &TomlLlmProxyConfig) {
+        if let Some(allow) = section.allow_plain_http {
+            self.llm_proxy_allow_plain_http = allow;
+        }
+    }
+
     /// Fill authentication secrets from environment-derived values only when
     /// no explicit configuration has already populated them.
     pub fn with_auth_env_fallbacks(
@@ -2228,9 +2255,7 @@ impl ServerConfig {
             config.enable_cors = cors;
         }
 
-        if let Some(allow) = toml.llm_proxy.allow_plain_http {
-            config.llm_proxy_allow_plain_http = allow;
-        }
+        config.apply_llm_proxy_section(&toml.llm_proxy);
 
         // Merge deployment mode (explicit config overrides auto-detection)
         if let Some(mode) = &toml.server.deployment_mode {

@@ -5272,8 +5272,9 @@ SHA-256 of a token; its value appears once, in the issue response.
   the real client to whatever the client sent). Forwarding headers are consulted only from a loopback
   peer, and only to refuse. The server has no TLS listener
   of its own, so a TLS deployment terminates TLS in a front end on the same
-  host. The server TOML key `llm-proxy.allow-plain-http = true` lifts the
-  refusal for a network the operator trusts
+  host. The server configuration key `llm-proxy.allow-plain-http = true`
+  (`ah-rest-server --config`, or the configuration `ah server start` loads)
+  lifts the refusal for a network the operator trusts
   ([Remote-LLM-Proxy-Trust.md § Device authentication](../Remote-LLM-Proxy-Trust.md#device-authentication),
   decision Q29).
 - `GET /api/v1/llm-proxy/tokens[?kind=device|service][&device_id=...]` (user
