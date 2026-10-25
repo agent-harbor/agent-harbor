@@ -111,10 +111,6 @@ impl std::fmt::Debug for ManualRefresh {
     }
 }
 
-fn now_ms() -> i64 {
-    chrono::Utc::now().timestamp_millis()
-}
-
 /// The `409` body of `refusal`.
 pub fn refused_body(refusal: &RefreshRefusal) -> AccountLimitsRefreshRefused {
     AccountLimitsRefreshRefused {
@@ -258,13 +254,13 @@ impl ManualRefresh {
     /// Mark `account_id` as refreshed by `refresh_id`, in one step under the
     /// lock; when another refresh already runs for it, leave the mark alone
     /// and return that refresh's id.
-    fn claim(&self, account_id: &str, refresh_id: &str) -> Option<String> {
+    fn claim(&self, account_id: &str, refresh_id: &str, now_ms: i64) -> Option<String> {
         let mut in_flight =
             self.inner.in_flight.lock().unwrap_or_else(|poison| poison.into_inner());
         if let Some(holder) = in_flight.get(account_id) {
             return Some(holder.0.clone());
         }
-        in_flight.insert(account_id.to_string(), (refresh_id.to_string(), now_ms()));
+        in_flight.insert(account_id.to_string(), (refresh_id.to_string(), now_ms));
         None
     }
 
@@ -298,7 +294,7 @@ impl ManualRefresh {
             Err(refusal) => return Err(RefreshError::Refused(refused_body(&refusal))),
         };
         let refresh_id = uuid::Uuid::new_v4().to_string();
-        if let Some(refresh_id) = self.claim(account_id, &refresh_id) {
+        if let Some(refresh_id) = self.claim(account_id, &refresh_id, scheduler.now_ms()) {
             // Another POST won the race since the check above: answer its
             // refresh rather than start a second call.
             return Ok(AccountLimitsRefreshAccepted {
@@ -340,7 +336,9 @@ impl ManualRefresh {
                 continue;
             }
             match scheduler.prepare_refresh(&account_id, request.collectors.clone()).await {
-                Ok(prepared) if self.claim(&account_id, &refresh_id).is_none() => {
+                Ok(prepared)
+                    if self.claim(&account_id, &refresh_id, scheduler.now_ms()).is_none() =>
+                {
                     accounts.push(account_id);
                     prepared_accounts.push(prepared);
                 }
@@ -394,7 +392,7 @@ impl ManualRefresh {
                 this.emit(RefreshEvent::Started(AccountLimitsRefreshStarted {
                     refresh_id: refresh_id.clone(),
                     account_id: account_id.clone(),
-                    now_ms: now_ms(),
+                    now_ms: scheduler.now_ms(),
                     trigger: None,
                 }));
                 let outcome = scheduler.run_refresh(prepared).await;
@@ -405,6 +403,7 @@ impl ManualRefresh {
                     &refresh_id,
                     &account_id,
                     &outcome,
+                    scheduler.now_ms(),
                 )));
             }
         });
@@ -431,6 +430,7 @@ fn finished(
     refresh_id: &str,
     account_id: &str,
     outcome: &ManualRefreshOutcome,
+    now_ms: i64,
 ) -> AccountLimitsRefreshFinished {
     let (outcome, collector, windows, until_ms, detail) = match outcome {
         ManualRefreshOutcome::Called {
@@ -460,7 +460,7 @@ fn finished(
         windows,
         until_ms,
         detail,
-        now_ms: now_ms(),
+        now_ms,
         trigger: None,
     }
 }

@@ -812,3 +812,68 @@ async fn test_in_flight_refreshes_are_marked_while_they_run() {
         other => panic!("{other:?}"),
     }
 }
+
+/// An operator's refresh is timed by the scheduler's clock, as the
+/// unattended runs are: its `refresh_started` and `refresh_finished` and
+/// the `refreshing` mark served while it waits carry the injected clock's
+/// time, never the wall clock's, so a surface that compares the two (the
+/// earliest start per account) never mixes clocks.
+#[tokio::test]
+async fn test_a_manual_refresh_is_timed_by_the_scheduler_clock() {
+    let harness = Harness::new().await;
+    // A clock far from the wall clock, so a wall-clock time cannot pass.
+    harness.advance(10 * 365 * 24 * HOUR);
+    let at = harness.clock_ms();
+    let collector = Arc::new(GatedCollector {
+        gate: tokio::sync::Semaphore::new(0),
+        entered: tokio::sync::Notify::new(),
+    });
+    let mut settings = settings_of(DeviceClass::Production);
+    settings.auto_refresh = false;
+    let scheduler = Arc::new(harness.scheduler(
+        Settings::new(settings).source(),
+        vec![oauth_account("oauth-a")],
+        vec![collector.clone()],
+    ));
+    let manual = ManualRefresh::default();
+    let mut events = manual.subscribe().expect("the event stream");
+    manual.install(scheduler.clone());
+
+    manual
+        .refresh_account("claude:oauth-a", Default::default())
+        .await
+        .expect("the refresh is accepted");
+    let marked = manual.refreshing();
+    assert_eq!(
+        marked.get("claude:oauth-a").map(|mark| mark.started_at_ms),
+        Some(at),
+        "the accepted refresh is marked at the scheduler's now: {marked:?}"
+    );
+    tokio::time::timeout(Duration::from_secs(30), collector.entered.notified())
+        .await
+        .expect("the refresh runs");
+    assert_eq!(
+        manual.refreshing().get("claude:oauth-a").map(|mark| mark.started_at_ms),
+        Some(at)
+    );
+    collector.gate.add_permits(1);
+    let mut seen = Vec::new();
+    while seen.len() < 2 {
+        let event = tokio::time::timeout(Duration::from_secs(30), events.recv())
+            .await
+            .expect("an SSE event")
+            .expect("received");
+        seen.push(event);
+    }
+    match (&seen[0], &seen[1]) {
+        (RefreshEvent::Started(started), RefreshEvent::Finished(finished)) => {
+            assert_eq!(started.now_ms, at, "{started:?}");
+            assert_eq!(finished.now_ms, at, "{finished:?}");
+            assert_eq!(
+                started.trigger, None,
+                "an operator's refresh names no trigger"
+            );
+        }
+        other => panic!("{other:?}"),
+    }
+}

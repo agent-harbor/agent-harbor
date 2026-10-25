@@ -1060,6 +1060,14 @@ impl AccountLimitsScheduler {
         }
     }
 
+    /// Now on this scheduler's clock, Unix ms: the time every refresh event
+    /// and in-flight mark carries, an operator's refresh included, so that a
+    /// surface comparing them never mixes the injected clock with the wall
+    /// clock.
+    pub fn now_ms(&self) -> i64 {
+        self.deps.clock.now_ms()
+    }
+
     /// The refreshes running now, oldest first (milestone AL25): what REST
     /// serves as each account's `refreshing`.
     pub fn in_flight(&self) -> Vec<InFlightRefresh> {
