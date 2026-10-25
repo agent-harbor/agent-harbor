@@ -44,6 +44,14 @@
 //! Only the header table's and the body parsers' numbers, statuses and window
 //! names are recorded; no authorization header, cookie, identifier or body
 //! text reaches the sink.
+//!
+//! **Breakage** (milestone AL22). A recorder given a
+//! [`BreakageSubmitter`] ([`AccountLimitRecorder::with_breakage`], only on
+//! the host, never inside a sandbox) reports a usage body that drifted
+//! (`proxy_body`) and a header value the table read and rejected
+//! (`proxy_header`) as breakage events, built from the parsers' drift
+//! detail (identifiers and type names, never a value) and only while the
+//! submitter says reporting is on ([`crate::breakage_outbox`]).
 
 use std::borrow::Cow;
 use std::fmt;
@@ -52,9 +60,11 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
+use ah_account_limits::breakage::Breakage;
 use ah_account_limits::{
-    CredentialShape, LimitSource, ObservedAccount, UsageBodyError, UsageEndpoint,
+    CredentialShape, HeaderDrift, LimitSource, ObservedAccount, UsageBodyError, UsageEndpoint,
     WindowObservation, WindowValues, account_id, limit_provider_for, parse_limit_headers,
+    read_limit_headers,
 };
 use ah_domain_types::{AgentSoftware, account_label};
 use ah_local_db::{AccountLimitStore, Database, PoolConfig};
@@ -63,6 +73,7 @@ use futures::future::BoxFuture;
 use tokio_util::task::TaskTracker;
 use tracing::debug;
 
+use crate::breakage_outbox::BreakageSubmitter;
 use crate::rate_limit_wait::SessionAccountBinding;
 
 /// Where the observations of a proxy session go (spec § Rank 1, "Sink").
@@ -458,6 +469,10 @@ pub struct AccountLimitRecorder {
     sink: Arc<dyn AccountLimitSink>,
     agent: AgentSoftware,
     device_id: String,
+    /// Where drifted bodies and rejected header values are reported
+    /// (milestone AL22); `None` reports nothing, as for every recorder
+    /// inside a sandbox (sink (b)).
+    breakage: Option<Arc<dyn BreakageSubmitter>>,
     /// The writes [`Self::spawn_record`] spawned that have not finished.
     pending: TaskTracker,
 }
@@ -470,7 +485,54 @@ impl AccountLimitRecorder {
             sink,
             agent,
             device_id,
+            breakage: None,
             pending: TaskTracker::new(),
+        }
+    }
+
+    /// Report this recorder's breakage through `submitter` (milestone AL22,
+    /// [`crate::breakage_outbox`]): a usage body that drifted and a header
+    /// value the table read and rejected, each as a breakage event, built
+    /// only while the submitter says reporting is on. Only an unsandboxed
+    /// recorder is given one.
+    #[must_use]
+    pub fn with_breakage(mut self, submitter: Arc<dyn BreakageSubmitter>) -> Self {
+        self.breakage = Some(submitter);
+        self
+    }
+
+    /// Whether this recorder reports breakage at all.
+    pub fn reports_breakage(&self) -> bool {
+        self.breakage.is_some()
+    }
+
+    /// Hand `breakages`, observed through `source` at `now_ms`, to the
+    /// submitter: nothing when there is none or reporting is off (no event
+    /// is built then). An event that cannot be built is logged at debug
+    /// level by its surface alone.
+    fn report_breakage(
+        &self,
+        breakages: impl IntoIterator<Item = Breakage>,
+        source: LimitSource,
+        now_ms: i64,
+    ) {
+        let Some(submitter) = &self.breakage else {
+            return;
+        };
+        if !submitter.enabled() {
+            return;
+        }
+        for breakage in breakages {
+            match breakage.event(source, None) {
+                Ok(event) => {
+                    submitter.submit(&event, now_ms);
+                }
+                Err(error) => debug!(
+                    %error,
+                    surface = breakage.surface(),
+                    "account limits: no breakage event for a passive drift"
+                ),
+            }
         }
     }
 
@@ -584,7 +646,21 @@ impl AccountLimitRecorder {
         N: AsRef<str>,
         V: AsRef<str>,
     {
-        let observations = self.observations(account, shape, headers, unix_now_ms());
+        let now_ms = unix_now_ms();
+        let observed = self.observed_account(account, shape);
+        let reading = read_limit_headers(observed.limit_provider, headers, now_ms);
+        if !reading.drifts.is_empty() {
+            self.report_breakage(
+                reading.drifts.iter().map(HeaderDrift::breakage),
+                LimitSource::ProxyHeader,
+                now_ms,
+            );
+        }
+        let observations = reading
+            .windows
+            .into_iter()
+            .map(|window| window.into_observation(&observed, &self.device_id, now_ms))
+            .collect();
         self.spawn_record(observations, "the limit headers of a proxied response");
     }
 
@@ -643,15 +719,26 @@ impl AccountLimitRecorder {
             );
             return;
         };
-        match self.usage_body_observations(account, endpoint, &decoded, unix_now_ms()) {
+        let now_ms = unix_now_ms();
+        match self.usage_body_observations(account, endpoint, &decoded, now_ms) {
             Ok(observations) => {
                 self.spawn_record(observations, "the windows of an agent's usage call");
             }
-            Err(error) => debug!(
-                %error,
-                endpoint = endpoint.path(),
-                "account limits: an agent's usage call has an unknown body shape"
-            ),
+            Err(error) => {
+                debug!(
+                    %error,
+                    endpoint = endpoint.path(),
+                    "account limits: an agent's usage call has an unknown body shape"
+                );
+                self.report_breakage(
+                    [Breakage::Drift {
+                        surface: error.surface(),
+                        detail: error.detail(),
+                    }],
+                    LimitSource::ProxyBody,
+                    now_ms,
+                );
+            }
         }
     }
 

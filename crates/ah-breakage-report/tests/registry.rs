@@ -243,6 +243,18 @@ fn test_bi1_registry_account_limits_entry_matches_the_model() {
             service.surface()
         );
     }
+    // Milestone AL22: the header table's families, one `proxy_header`
+    // surface each (the Codex credits headers share the Codex surface),
+    // with no variant: the header parser has none.
+    let mut header_surfaces = BTreeSet::new();
+    for family in ah_account_limits::HeaderFamily::ALL {
+        let surface = family.surface();
+        let registered = entry
+            .surface_for(surface, registered_header_provider(surface), "proxy_header")
+            .unwrap_or_else(|| panic!("{surface} is registered for proxy_header"));
+        assert!(registered.variants.is_empty(), "{surface}");
+        header_surfaces.insert(surface);
+    }
     // Every surface the registry lists is one of these, so a surface added
     // on either side alone fails here.
     assert_eq!(
@@ -250,5 +262,18 @@ fn test_bi1_registry_account_limits_entry_matches_the_model() {
         UsageEndpoint::ALL.len()
             + ah_account_limits::screens::ScreenSurface::ALL.len()
             + BrowserService::ALL.len()
+            + header_surfaces.len()
     );
+}
+
+/// The provider a header surface is registered under: the provider of the
+/// convention the family follows.
+fn registered_header_provider(surface: &str) -> &'static str {
+    match surface.split('.').next() {
+        Some("anthropic") => "anthropic",
+        Some("anthropic_api") => "anthropic-api",
+        Some("openai_chatgpt") => "openai-chatgpt",
+        Some("openai_api") => "openai-api",
+        other => panic!("no provider known for the header surface {other:?}"),
+    }
 }

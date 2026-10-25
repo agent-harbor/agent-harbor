@@ -24,10 +24,10 @@ use std::time::Duration;
 use ah_domain_types::AgentSoftware;
 use async_trait::async_trait;
 
+use crate::breakage::DriftDetail;
 use crate::model::{
     CredentialFacts, CredentialKindFact, LimitProvider, LimitSource, WindowKind, WindowObservation,
 };
-use crate::variants::VariantError;
 
 /// A collector's stable id, the `collector` column of
 /// `account_limit_collector_state` (`anthropic.oauth_usage`, …).
@@ -242,6 +242,40 @@ pub struct CollectedLimits {
     pub variant: Option<&'static str>,
 }
 
+/// The class of an HTTP status a provider answered instead of a usage body
+/// (milestone AL22): typed, so that the scheduler can apply the breakage
+/// report rules for statuses (`specs/Breakage-Ingestion-API.md` § Account
+/// limits handoff, "What is reported") without parsing an error code.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum HttpStatusClass {
+    /// 401 Unauthorized.
+    Unauthorized,
+    /// 403 Forbidden.
+    Forbidden,
+    /// 404 Not Found.
+    NotFound,
+    /// 410 Gone.
+    Gone,
+    /// Any 5xx.
+    ServerError,
+    /// Any other status a usage endpoint does not answer normally.
+    Other,
+}
+
+impl HttpStatusClass {
+    /// The class of `status`.
+    pub fn of(status: u16) -> Self {
+        match status {
+            401 => HttpStatusClass::Unauthorized,
+            403 => HttpStatusClass::Forbidden,
+            404 => HttpStatusClass::NotFound,
+            410 => HttpStatusClass::Gone,
+            500..=599 => HttpStatusClass::ServerError,
+            _ => HttpStatusClass::Other,
+        }
+    }
+}
+
 /// Why a collection produced nothing (spec § Collectors). The provider
 /// response body never appears in an error.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -252,7 +286,12 @@ pub enum CollectError {
     /// The provider refused the credential (a 401, or revoked). A usage
     /// endpoint's 403 is [`CollectError::NoUsageScope`] instead.
     #[error("the provider refused the account's credential")]
-    Invalid,
+    Invalid {
+        /// The status that said so, when an HTTP answer did
+        /// ([`HttpStatusClass::Unauthorized`] from the provider API
+        /// collectors); `None` otherwise.
+        status: Option<HttpStatusClass>,
+    },
     /// The provider throttled the call (429, or a `Retry-After`).
     #[error("the provider throttled the collector")]
     Throttled {
@@ -265,17 +304,18 @@ pub enum CollectError {
     /// not parse in full. Built by [`CollectError::drift`] or
     /// [`CollectError::unknown_variant`]; identifiers only.
     #[error(
-        "the {surface} response does not have a known shape ({error_class}, variant {variant})"
+        "the {surface} response does not have a known shape ({}, variant {})",
+        .detail.error_class.as_str(),
+        .detail.variant
     )]
     Drift {
         /// The collector id or page that drifted.
         surface: &'static str,
-        /// The recognised variant's id, or `unknown`
-        /// ([`crate::variants::UNKNOWN_VARIANT`]).
-        variant: &'static str,
-        /// `unknown_variant`, or the failed parse's field class
-        /// (`missing_field`, `type_mismatch`, `out_of_range`).
-        error_class: &'static str,
+        /// What drifted, as the parser described it at the point it failed
+        /// (milestone AL22): the error class, the recognised variant or
+        /// `unknown`, and the expected members that failed. Identifiers and
+        /// type names only.
+        detail: DriftDetail,
     },
     /// The collector does not support this account.
     #[error("the collector does not support this account")]
@@ -296,36 +336,38 @@ pub enum CollectError {
         /// A typed code: `connect`, `timeout`, `status_5xx`, `status_other`,
         /// `body`.
         code: &'static str,
+        /// For `status_5xx` and `status_other`, the class of the status the
+        /// provider answered (a 404 and a 410 are `status_other`); `None`
+        /// for a failure that carries no status.
+        status: Option<HttpStatusClass>,
     },
 }
 
 impl CollectError {
-    /// The drift of `surface` that `error` describes.
-    pub fn drift(surface: &'static str, error: &VariantError) -> Self {
-        CollectError::Drift {
-            surface,
-            variant: error.variant(),
-            error_class: error.error_class(),
-        }
+    /// The drift of `surface` that `detail` describes.
+    pub fn drift(surface: &'static str, detail: DriftDetail) -> Self {
+        CollectError::Drift { surface, detail }
     }
 
     /// A drift of `surface` that no known variant matched: an answer that is
-    /// not a usage body at all (a redirect, an oversized body, a capture of
-    /// no known form).
+    /// not a usage body at all (a capture of no known form).
     pub fn unknown_variant(surface: &'static str) -> Self {
-        CollectError::drift(
-            surface,
-            &VariantError::UnknownVariant {
-                matched: Vec::new(),
-            },
-        )
+        CollectError::drift(surface, DriftDetail::unknown_variant())
     }
+
+    /// A failure in transport with no status (`connect`, `timeout`, …).
+    pub fn transport(code: &'static str) -> Self {
+        CollectError::Transport { code, status: None }
+    }
+
+    /// The provider refused the credential, with no HTTP status known.
+    pub const INVALID: CollectError = CollectError::Invalid { status: None };
 
     /// The typed code stored as `last_error_code`, never a body.
     pub fn code(&self) -> &'static str {
         match self {
             CollectError::SignedOut => "signed_out",
-            CollectError::Invalid => "invalid",
+            CollectError::Invalid { .. } => "invalid",
             CollectError::Throttled { .. } => "throttled",
             CollectError::Drift { .. } => "drift",
             CollectError::Unsupported => "unsupported",
@@ -333,7 +375,7 @@ impl CollectError {
             CollectError::CredentialExpiredAwaitingAgentRefresh => {
                 "credential_expired_awaiting_agent_refresh"
             }
-            CollectError::Transport { code } => code,
+            CollectError::Transport { code, .. } => code,
         }
     }
 }
@@ -406,6 +448,17 @@ pub trait AccountLimitCollector: Send + Sync {
         None
     }
 
+    /// The version of the external program whose output this collector
+    /// parses for `account` (an agent's own version, for the agent-screen
+    /// collector), or `None` (the default). A breakage report of the
+    /// `agent_output` path carries it as `client.component_version`
+    /// (milestone AL22); the scheduler asks only when it builds such a
+    /// report, which is rare, so finding it may start the program.
+    async fn component_version(&self, account: &AccountRef) -> Option<String> {
+        let _ = account;
+        None
+    }
+
     /// Collect `account`'s limits. Never logs in, never prompts, never opens
     /// a visible window.
     async fn collect(
@@ -469,10 +522,16 @@ mod tests {
             CollectError::Throttled { retry_after: None }.code(),
             "throttled"
         );
+        assert_eq!(CollectError::transport("timeout").code(), "timeout");
         assert_eq!(
-            CollectError::Transport { code: "timeout" }.code(),
-            "timeout"
+            CollectError::Transport {
+                code: "status_other",
+                status: Some(HttpStatusClass::of(404)),
+            }
+            .code(),
+            "status_other"
         );
+        assert_eq!(CollectError::INVALID.code(), "invalid");
         assert_eq!(
             CollectError::CredentialExpiredAwaitingAgentRefresh.code(),
             "credential_expired_awaiting_agent_refresh"
@@ -483,21 +542,21 @@ mod tests {
             CollectError::unknown_variant("anthropic.oauth_usage"),
             CollectError::Drift {
                 surface: "anthropic.oauth_usage",
-                variant: "unknown",
-                error_class: "unknown_variant",
+                detail: DriftDetail::unknown_variant(),
             }
         );
         let parse = CollectError::drift(
             "openrouter.key",
-            &VariantError::Parse {
+            DriftDetail::of_body(&crate::variants::VariantError::Parse {
                 variant: "v1",
                 class: crate::variants::FieldClass::MissingField,
-            },
+                field: None,
+            }),
         );
         assert_eq!(parse.code(), "drift");
         assert_eq!(
             parse.to_string(),
-            "the openrouter.key response does not have a known shape (missing_field, variant v1)"
+            "the openrouter.key response does not have a known shape (unparseable_body, variant v1)"
         );
     }
 }

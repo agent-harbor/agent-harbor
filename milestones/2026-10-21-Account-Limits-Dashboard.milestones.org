@@ -1254,7 +1254,7 @@
     3. =sqlite3 <daemon.sqlite> "SELECT account_id, window_kind, scope, round(used_percent, 1), source_detail FROM account_limit_windows WHERE source = 'proxy_body' ORDER BY 1, 2, 3"= lists rows whose =source_detail= is =/api/oauth/usage=, =/backend-api/wham/usage= and =/v1internal:retrieveUserQuota=. Success: the Claude =rolling_5h= and =weekly= values, rounded down, equal the percentages =/usage= printed (this confirms the percentage scale of the body).
     4. =ah credentials status --json | grep -ciE 'bearer|sk-|ya29|eyJ'= prints =0=, and =sqlite3 <daemon.sqlite> "SELECT * FROM account_limit_windows WHERE source = 'proxy_body'" | grep -ciE 'bearer|sk-|ya29|eyJ'= prints =0= (counts only, so a match never prints a secret).
     5. Gemini bucket period: =sqlite3 <daemon.sqlite> "SELECT scope, datetime(reset_at_ms / 1000, 'unixepoch') FROM account_limit_windows WHERE source_detail = '/v1internal:retrieveUserQuota'"=; report whether the resets fall on a daily boundary, so the period can be recorded in the spec's provider table.
-    Record any disagreement or missing row as an issue with the response shape (values replaced), never the response itself. Once AL22 (opt-in breakage telemetry, [[file:../specs/Breakage-Ingestion-API.md][Breakage-Ingestion-API.md]]) lands, an opted-in installation reports parser drift automatically; this manual record is then needed only where reporting is off.
+    Record any disagreement or missing row as an issue with the response shape (values replaced), never the response itself. An opted-in installation reports parser drift automatically (AL22, [[file:../specs/Breakage-Ingestion-API.md][Breakage-Ingestion-API.md]]); this manual record is needed only where reporting is off (=ah breakage-reports status=).
 
 *** Outstanding Tasks
     - [ ] Run =just test-rust-package llm-api-proxy account_limits= once this worktree's ah-fs-snapshots daemon runs.
@@ -2192,8 +2192,10 @@
     3. Run =ah credentials status --json | grep -ciE 'bearer|sk-|ya29|eyJ'=.
        It must print =0= (a count, so that a match never prints the secret
        itself).
-    4. Record any parser drift as an issue with the response shape (values
-       replaced), never the response itself.
+    4. Where breakage reporting is off (=ah breakage-reports status=), record
+       any parser drift as an issue with the response shape (values
+       replaced), never the response itself. An opted-in installation
+       reports it itself (AL22).
 
 *** Modules to Study & Entry Points
     - =crates/ah-rest-server/src/account_limits/manual.rs= (=ManualRefresh=), =scheduler.rs= =prepare_refresh= / =run_refresh=.
@@ -2815,9 +2817,10 @@
     3. Run =ah credentials status --json | grep -ciE 'bearer|sk-|ya29|eyJ'=.
        It must print =0= (a count, so that a match never prints the secret
        itself).
-    4. Record any parser drift as an issue with the response shape (values
-       replaced), never the response itself. Once AL22 lands, an opted-in
-       installation reports parser drift automatically.
+    4. Where breakage reporting is off (=ah breakage-reports status=), record
+       any parser drift as an issue with the response shape (values
+       replaced), never the response itself. An opted-in installation
+       reports it itself (AL22).
 
 *** Modules to Study & Entry Points
     - =crates/ah-account-limits/src/api_collectors.rs= (the three collectors); =crates/ah-account-limits/src/bodies.rs=.
@@ -3222,7 +3225,7 @@
     5. No window opened on the display, and no new session appears in the session list.
     6. Run =ah credentials status --json | grep -ciE 'bearer|sk-|ya29|eyJ'=. It must print =0=.
     7. If a run ends as drift or a transport error although the agent works when started by hand, report the collector state's error code and =refused_requests= (hosts and path templates only): an agent that dials a provider directly, past the proxy, now fails its run (the kernel refuses the connect) instead of spending quota, and that is how the live step shows it.
-    8. Record any screen drift as an issue with the screen's structure (labels kept, values replaced), never a screenshot. Once AL22 lands, an opted-in installation reports it.
+    8. Where breakage reporting is off (=ah breakage-reports status=), record any screen drift as an issue with the screen's structure (labels kept, values replaced), never a screenshot. An opted-in installation reports it itself (AL22).
 
 *** Modules to Study & Entry Points
     - =crates/ah-agents/src/agent_compaction/trigger.rs= (typing a slash command into an agent's TUI); =crates/ah-agents/src/pty_running_agent.rs=; =crates/ah-recorder= (pseudo-terminal and =vt100= use); =crates/tui-testing= (=TuiTestRunner=, screen capture in tests).
@@ -4120,7 +4123,7 @@
 
 ** AL22: Opt-in breakage telemetry client
    :PROPERTIES:
-   :status: planned
+   :status: partially_completed
    :depends_on: AL10 AL13 AL19 AL24
    :external_prereqs: Breakage-Ingestion-API.md
    :complexity: medium
@@ -4148,59 +4151,221 @@
     its reports carry the recognised variant. It needs BI5 and BI5b (the
     client runtime and the daemon's outbox route) to have landed.
 
+*** Status
+    Partially completed (2026-10-24). Every deliverable is implemented; the
+    tests below that were run pass. The run was cut short by the host's
+    disk: =/home= fell from 57 GB to 4 GB free while the shared Cargo target
+    (=~/.cache/ah/cargo-target/68d2ad0f1b613fdb=, 695 GB, shared with other
+    campaigns) grew, and the operator's rule stops building below 20 GB.
+    =AL22 BLOCKED: disk= for the rest (listed under "Not run"). The live
+    step waits on BI7's deployed service.
+
+    - *Drift detail* (=ah_account_limits::breakage=). =DriftDetail
+      { error_class, variant, changed_fields }= with the report contract's
+      own =ErrorClass= and =FieldChange=. =CollectError::Drift { surface,
+      detail }= carries it; =UsageBodyError::detail()= and
+      =PageDrift::detail()= and =screens::drift_detail= build it. The
+      variant framework gained =ParseFailure= (class plus the failed
+      member) and =VariantError::Parse::field=; =Variant= is generic over
+      its parse error, so the screen parsers keep returning a =FieldClass=.
+    - *Bodies.* All five body parsers (AL8's three, and AL14's Copilot and
+      OpenRouter, which share the helpers) name the member that failed:
+      =Object= carries its =FieldPath=; keys are =&'static str=; a
+      =seven_day_<x>= member the provider names is =*=; arrays are =[]=;
+      =observed= is the JSON type found (=missing=, =null=, =string=, …),
+      =unparseable= for a string of the wrong form and =out_of_range= for
+      a value outside the bound. A recognised body whose failure names no
+      member (its root is not an object) is =unparseable_body=.
+    - *Collector answers.* A 3xx is drift =unexpected_redirect=, a body over
+      =MAX_USAGE_BODY_BYTES= =body_too_large= (both with no member).
+      =HttpStatusClass= is kept with =CollectError::Invalid { status }= (a
+      401) and =Transport { code, status }= (=status_5xx=, =status_other=
+      with 404, 410 or another status); =CollectError::transport(code)= and
+      =CollectError::INVALID= build the status-less forms.
+    - *Pages.* The DOM variants name the meter member (=usage_meter.used=,
+      =.limit=, =.window_seconds=, =.reset_at=, =.label=) and map to
+      =dom_element_missing= / =dom_value_unparseable=; the JSON variants
+      name the body member (claude.ai and chatgpt.com through the body
+      parsers; Cursor and Grok their own members, a model key as =*=). A
+      failure that names nothing names the route's logical field
+      (=usage_meter=, =usage_json=).
+    - *Screens.* A known variant's parse failure names the variant's pattern
+      id as the one path (=claude_print_usage_line=,
+      =claude_usage_window_block=, =codex_rate_limits_answer=,
+      =codex_status_limits_row=, =gemini_model_usage_row=); an unknown
+      screen is =unknown_variant= with no path (the contract requires none),
+      so "a single-segment anchor id" is on the field-class reports.
+    - *Headers.* =read_limit_headers= returns the windows and the
+      =HeaderDrift=s (=parse_limit_headers= is unchanged for its callers):
+      a unified =-utilization= of a known window (5h, 7d, 7d_oi, overage)
+      outside =[0, 1.5]= (=value_out_of_range=) or not a number
+      (=type_mismatch=); a reset the family's format does not read
+      (=type_mismatch=): the known unified windows and the aggregate, the
+      API-key counters, the default Codex limit's =-reset-at=, and
+      =x-ratelimit-reset-*= on an OpenAI account only. Unknown labels,
+      =-status= values and provider-named Codex limit ids yield none.
+    - *Registry* (append-only, server first): the four =proxy_header=
+      surfaces =anthropic.ratelimit_unified_headers=,
+      =anthropic_api.ratelimit_headers=, =openai_chatgpt.codex_headers=
+      (Codex limits and credits), =openai_api.ratelimit_headers=, no
+      variants (the header parser has none; reports name =unknown=); eight
+      snapshot lines appended; =tests/registry.rs= checks each family's
+      surface and the surface count.
+    - *Policy* (=breakage_of=, pure): every drift; =http_404= / =http_410=
+      at once; =http_401= (=Invalid= from a 401) and =http_403=
+      (=NoUsageScope=) only on a provider API collection with a live
+      credential and a =proxy_header= / =proxy_body= observation of the
+      account under an hour old; =http_429= from the third consecutive
+      throttle (the scheduler calls no sooner than =Retry-After=, so each
+      outlasted it); =http_5xx= once the backoff reached =BACKOFF_CAP_MS=.
+      =http_other= has no rule in the handoff and is not reported.
+    - *Scheduler* (=ah_rest_server::account_limits::breakage=,
+      =AccountLimitsScheduler::with_breakage=). After a failed collection's
+      state is saved, =SchedulerBreakage::observe= drops what no evidence
+      could make reportable, then a spawned task reads the proxy evidence
+      when needed, asks the gate (=DaemonOutbox::reporting=: the gate
+      rebuilt from the configuration with the consent receipt; =Send= or
+      =DryRun= is on), and only then builds the event (with the agent's
+      version for =agent_output=, =AccountLimitCollector::component_version=,
+      the agent-screen collector's =<agent> --version=) and counts it in the
+      outbox, through a =ReportLimiter=. The daemon runtime installs it with
+      its BI5b outbox (the outbox's creation moved above the REST block so
+      the scheduler can share it).
+    - *Proxy* (=llm_api_proxy::breakage_outbox=,
+      =AccountLimitRecorder::with_breakage=). =record_response= reports
+      header drift, =record_usage_body= body drift, each only while the
+      submitter is enabled. =DaemonOutboxReporter= queues (16) and one
+      background task posts the wire form to the outbox route with a GUI
+      token (=DaemonOutboxHttp=, loopback =http= only, no proxy, 5 s); a
+      =401=/=403= stops it; it re-reads the gate's =mode= from the preview
+      route at start and every 5 minutes. The MITM wrapper builds it only
+      with =--account-limits-database= (sink (a)) and
+      =AH_BREAKAGE_OUTBOX_URL=/=AH_BREAKAGE_OUTBOX_TOKEN=, and removes both
+      from the agent's environment. The launcher
+      (=AgentStartArgs::account_limits_recording_for_launch=, host target)
+      sets them only while the gate is on and a daemon runs
+      (=breakage_reports_cmd::breakage_outbox_lease_for_launch=: a
+      connection-bound GUI token, held in =launch_affinity.breakage_outbox_lease=,
+      so the daemon revokes it when the launch ends).
+    - *Limiter.* At most 10 of one event and 64 in all per hour per process
+      (=ReportLimiter=, both paths): on a passive path a count above 10 only
+      measures how much the agent was used (spec § Fields, =occurrences=).
+    - *Docs.* Spec § "Breakage telemetry" in present tense, with the
+      surfaces, the HTTP rules as built and "How it is wired"; the status
+      table and Planned Changes entry; AL11, AL12b and AL19's manual drift
+      steps apply only where reporting is off.
+    - *Deviations.* (1) The browser collector submits in process, through
+      the scheduler: it runs inside the daemon (=ah-cli=
+      =daemon/browser_page_collector.rs=), so the route is not needed;
+      its value-bearing =details= never reach it (the collector maps a
+      capture to =PageCapture= and the drift to identifiers). (2) The
+      proxy legs of =test_al22_drift_on_each_path_submits_one_validated_event=
+      and of the marker scan are in
+      =crates/llm-api-proxy/tests/account_limits_breakage.rs=, and the
+      sink (b) leg of =test_al22_a_sandboxed_capture_wrapper_submits_nothing=
+      is =test_al22_only_a_host_capture_wrapper_reports_breakage= in
+      =llm-api-proxy/src/main.rs=: =ah-rest-server= does not compile the
+      proxy, and the proxy already depends on the server for its tests.
+      (3) The browser and agent-screen legs run scripted collectors that
+      read invented captures through the production =read_page= /
+      =read_screen= and map their drift as the real collectors do (the
+      AL24 precedent): those collectors live in =ah-cli=.
+      (4) The long-running proxy's prepared sessions (=/prepare-session=,
+      =AccountLimitRecorder::for_session=) are not handed the outbox
+      coordinates, so they report nothing yet; the capture wrapper
+      (=raw-tls-mitm-launch=) does.
+    - *Hand-off to the bug-ingest-api campaign*:
+      issues/2026-10-24-the-breakage-ingestion-account-limits-handoff-describes-the-collectors-before-al22.org
+      (the handoff's stale statements, the four registry additions to deploy
+      server first, =http_other=, and a lighter gate verdict for client
+      processes). Their spec was not edited.
+    - *Platform =Cargo.lock=*: =ah-account-limits= now depends on
+      =ah-breakage-report=; =platform/Cargo.lock='s =ah-account-limits=
+      entry needs ="ah-breakage-report",= in its =dependencies= (not
+      changed here; platform not pushed).
+
 *** Deliverables
-    - [ ] =ah-account-limits= depends on =ah-breakage-report= (default features); a typed =DriftDetail= (=error_class=, =variant=, =changed_fields= built through =FieldPath=, expected members only) on =UsageBodyError::Drift= and =CollectError::Drift=, filled by the three body parsers at the point of failure; the 3xx and oversized-body =Drift= of =api_collectors.rs= map to =unexpected_redirect= and =body_too_large=.
-    - [ ] The header parser (=ah_account_limits::headers=) yields a drift detail for a value it reads and rejects: a =-utilization= outside =[0, 1.5]= (=value_out_of_range=) and a reset that is not a number (=type_mismatch=), the path being the header name from its table. Labels and =-status= values it deliberately ignores yield none. Each header family it reads is registered as a =proxy_header= surface.
-    - [ ] A typed HTTP status class kept with =CollectError::Invalid= and with =Transport= for =status_5xx= and =status_other=, so the scheduler can apply the handoff's HTTP rules.
-    - [ ] The scheduler submits a =BreakageEvent= to the daemon outbox where it records =CollectorOutcome::Drift= (provider API and agent-screen collectors, with =client.component_version= the agent's version for =agent_output=), and for the persistent HTTP classes under the handoff's rules.
-    - [ ] The proxy recorder (=AccountLimitRecorder::record_response= and =record_usage_body= in =crates/llm-api-proxy/src/account_limits.rs=) and the browser collector (AL13) submit over the daemon's local outbox route; the browser runtime's value-bearing =details= are never forwarded. A capture wrapper in a sandbox (sink (b)) submits nothing, because the route refuses its session capability token.
-    - [ ] With reporting off (the =[breakage-reports]= consent gate), no event is built or submitted.
-    - [ ] The AL milestones' manual step "Record any parser drift as an issue" is reworded to apply only where reporting is off; spec § "Breakage telemetry" moves to present tense.
+    - [x] =ah-account-limits= depends on =ah-breakage-report= (default features); a typed =DriftDetail= (=error_class=, =variant=, =changed_fields= built through =FieldPath=, expected members only) on =UsageBodyError::Drift= and =CollectError::Drift=, filled by the three body parsers at the point of failure; the 3xx and oversized-body =Drift= of =api_collectors.rs= map to =unexpected_redirect= and =body_too_large=. (All five body parsers; =UsageBodyError::detail()=.)
+    - [x] The header parser (=ah_account_limits::headers=) yields a drift detail for a value it reads and rejects: a =-utilization= outside =[0, 1.5]= (=value_out_of_range=) and a reset that is not a number (=type_mismatch=), the path being the header name from its table. Labels and =-status= values it deliberately ignores yield none. Each header family it reads is registered as a =proxy_header= surface. (=read_limit_headers=, =HeaderDrift=.)
+    - [x] A typed HTTP status class kept with =CollectError::Invalid= and with =Transport= for =status_5xx= and =status_other=, so the scheduler can apply the handoff's HTTP rules. (=HttpStatusClass=.)
+    - [x] The scheduler submits a =BreakageEvent= to the daemon outbox where it records =CollectorOutcome::Drift= (provider API and agent-screen collectors, with =client.component_version= the agent's version for =agent_output=), and for the persistent HTTP classes under the handoff's rules.
+    - [-] The proxy recorder (=AccountLimitRecorder::record_response= and =record_usage_body= in =crates/llm-api-proxy/src/account_limits.rs=) and the browser collector (AL13) submit over the daemon's local outbox route; the browser runtime's value-bearing =details= are never forwarded. A capture wrapper in a sandbox (sink (b)) submits nothing, because the route refuses its session capability token. (The capture wrapper on the host submits over the route; the browser collector in process, deviation 1; the prepared-session proxy does not yet, deviation 4.)
+    - [x] With reporting off (the =[breakage-reports]= consent gate), no event is built or submitted.
+    - [x] The AL milestones' manual step "Record any parser drift as an issue" is reworded to apply only where reporting is off; spec § "Breakage telemetry" moves to present tense.
 
 *** Verification
+    All runs inside =scripts/nix-env.sh= with =AH_TEST_RESOURCE_GUARD=1 cargo nextest run=, on 2026-10-24.
+
     - test_name: test_al22_body_parsers_report_drift_detail
       file: crates/ah-account-limits/tests/drift_detail.rs
       description: For each of the three endpoints, a fixture body with a member of the wrong type, a missing member and an out-of-range share yields Drift with the matching error_class, variant v1 and expected-member path; the detail validates as a BreakageEvent; no detail contains a value or an unexpected member name from the body.
-      status: pending
+      status: passing (=-p ah-account-limits --test drift_detail=, 4 of 4; ten cases, both =provider_api= and =proxy_body=, each read back through =BreakageEvent::from_json_bytes=, the route's validator; also a =seven_day_<x>= member as =*.utilization=. Code Assist's "missing member" is =buckets= (its buckets have no required member, AL24 deviation 2). Falsifying mutation not run: disk)
       vacuity_guard: A well-formed fixture body of each endpoint parses without Drift.
     - test_name: test_al22_header_parser_reports_rejected_values_only
       file: crates/ah-account-limits/tests/drift_detail.rs
       description: An Anthropic unified -5h-utilization of 7 yields value_out_of_range with the header name as the path, and a non-numeric -reset yields type_mismatch; an unknown label such as slow-budget and a -slow-status value yield no detail.
-      status: pending
+      status: passing (same run; also the Codex, API-key and =x-ratelimit= resets, a provider-named Codex limit id and another provider's =x-ratelimit-*= yielding none)
       negative_control: A header set of in-range values yields no detail.
+    - test_name: test_al22_no_event_carries_a_seeded_value
+      file: crates/ah-account-limits/tests/drift_detail.rs
+      description: Added. Property test, 256 cases: leaves of each endpoint's fixture replaced by seeded secrets (=sk-ant-oat01-=, emails, JWT-shaped, hostnames, workspace names, =ya29.=) and numbers, a member named by the seed, and the same seeds in the header table; no event holds a seed or a fixture marker, and every event passes the route's validator.
+      status: passing (same run)
+    - test_name: test_al22_unknown_bodies_report_unknown_variant_without_fields
+      file: crates/ah-account-limits/tests/drift_detail.rs
+      description: Added. A body no variant knows (an object, an array, HTML) is unknown_variant with no field on every endpoint.
+      status: passing (same run)
     - test_name: test_al22_drift_on_each_path_submits_one_validated_event
       file: crates/ah-rest-server/tests/account_limits_breakage.rs
       description: With reporting consented against the breakage fixture server, a drifted provider_api body, a drifted proxy_body, an out-of-range proxy_header value, a drifted browser page and an unknown agent screen yield one outbox event each that passes validate_report, with the recognised variant or unknown; the agent_output event carries the agent's version and a single-segment anchor id. SignedOut, Invalid, Unsupported, expired-credential and connect/timeout outcomes yield none; a 404 yields http_404; with reporting off, nothing is built or submitted.
-      status: pending
-      allowed_mocks: The breakage loopback fixture server of BI5 (agent-harbor may not depend on the platform service), ah-cred-test-server for the provider responses and the fixture agent of AL19.
+      status: passing (=-p ah-rest-server --test account_limits_breakage=, 4 of 4: eight reports (provider_api type_mismatch, browser_page dom_value_unparseable =usage_meter.used=, the Claude unknown screen with =2.1.300=, the Gemini changed row with =0.9.0= and the path =gemini_model_usage_row=, http_404, http_401 with proxy evidence, http_429 on the third throttle, http_5xx at the cap), each validated, occurrences 1, then delivered by one sender cycle to the fixture, whose validator accepts each; eleven excluded outcomes (also a 401 without proxy evidence, a 5xx before the cap, a single throttle, a 418) build nothing. Off: =test_al22_with_reporting_off_nothing_is_built_or_sent=, nothing built, outbox empty, the ingest fixture's request count 0. The proxy legs: deviation 2, =test_al22_proxy_drift_submits_one_validated_event_per_kind= below)
+      allowed_mocks: The breakage loopback fixture server of BI5 (agent-harbor may not depend on the platform service), ah-cred-test-server for the provider responses and the fixture agent of AL19. (The page and screen legs: scripted collectors over the production parsers, deviation 3, justified in the file header.)
+    - test_name: test_al22_proxy_drift_submits_one_validated_event_per_kind
+      file: crates/llm-api-proxy/tests/account_limits_breakage.rs
+      description: Added (deviation 2). The real recorder, reporter and HTTP client against the real daemon router and outbox route: a drifted usage body and a header set with a 5h utilization of 7 and a non-numeric 7d reset yield three validated reports (proxy_body type_mismatch =five_hour.utilization= v1; proxy_header value_out_of_range and type_mismatch on the header names, variant unknown). Forty more copies of the body hand the daemon nine more (ten of one event per hour), counted under one key: occurrences 10. No marker in a report or the captured log.
+      status: passing (=-p llm-api-proxy --test account_limits_breakage=, 2 of 2, with =test_al22_proxy_with_reporting_off_builds_and_posts_nothing=: with the gate off the reporter reads it at start, nothing is built, posted or counted)
     - test_name: test_al22_no_event_or_log_line_carries_a_seeded_marker
       file: crates/ah-rest-server/tests/account_limits_breakage.rs
       description: Fixture bodies, headers, pages and screens carry seeded markers (an invented email, organization name, account name, usage values and reset times). After a run that drifts on every path, the outbox, the local breakage log and the captured daemon log contain none of them (a count is reported).
-      status: pending
+      status: passing (same run: "8 reports, 2040670 bytes of captured log, 0 occurrence(s) of 7 seeded markers" over the previewed reports, the local log after a real send, the bodies the fixture received and the whole TRACE-level log; the proxy's: "3 reports, 310226 bytes of captured log, 0 occurrence(s)")
       vacuity_guard: The markers occur in the fixtures served during the run, and at least one event per path was built.
     - test_name: test_al22_a_sandboxed_capture_wrapper_submits_nothing
       file: crates/ah-rest-server/tests/account_limits_breakage.rs
       description: The outbox route refuses a submission authenticated with a limit-ingest session capability token, and the proxy recorder running with sink (b) does not attempt one.
-      status: pending
+      status: passing (same run: a limit-ingest token is 403 and leaves no outbox key; positive control, a GUI token is 202. The sink (b) half: =test_al22_only_a_host_capture_wrapper_reports_breakage= in =llm-api-proxy/src/main.rs=, passing (=-p llm-api-proxy --bins=): a sink (b) recorder gets no reporter even with the coordinates in its environment, a sink (a) one does, none without them, and the agent's environment loses both variables)
+    - test_name: the scheduler and proxy unit tests
+      file: crates/ah-account-limits/src/breakage.rs, crates/llm-api-proxy/src/breakage_outbox.rs
+      description: Added. The HTTP rules case by case (http_policy), every HTTP class a valid event, the limiter's bounds; the reporter's limit, queue, refused-token stop, off-gate pause and loopback-only client.
+      status: passing (=-p ah-account-limits --lib= 80 of 80 in the drift_detail run; =-p llm-api-proxy --lib breakage_outbox= 3 of 3)
+    - test_name: account limits regression set
+      description: The binaries this change touches.
+      status: pending (partially run, passing where run): ah-account-limits =--features test-support= 103 of 103 (before drift_detail.rs and the =component_version= trait method, including =dependency_closure= with the new dependency); llm-api-proxy =account_limits_recording= 8 of 8, lib =account_limits= 13 of 13; ah-rest-server =account_limits_api=, =account_limits_scheduler=, =breakage_reports_outbox=, =account_limits_breakage= and lib =account_limits=/=breakage=/=data_auth=: 63 of 64, the failure the known intermittent =e2e_account_limits_responses_contain_no_secret_bytes= ("no SSE frame within 3 s", issues/2026-10-22-…; not counted). =cargo check= clean for ah-cli (lib) and ah-rest-server (all targets). Not run, =AL22 BLOCKED: disk= (=/home= at 4-5 GB free): ah-breakage-report tests (default, =test-registry=, =client=; =tests/registry.rs= changed), ah-cred-test-server, ah-cli =credentials_status=, =account_limits_agent_screen=, =account_limits_browser= and lib tests (=breakage_reports_cmd=, =agent::start=), ah-account-limits re-run after the last edits, llm-api-proxy after its last edit (=build_account_limit_recorder_with_env= no longer even builds a reporter for sink (b), which would have asked the daemon for the gate; checked by reading only), clippy =-D warnings= on the touched crates, the falsifying mutations, the PostgreSQL legs (=/home= was below 60 GB throughout).
     - test_name: just test-rust-package ah-account-limits
       description: The crate's tests, including dependency_closure with the new dependency.
-      status: pending
+      status: pending (not run: snapshot daemon restart pending operator sudo; and AL22 BLOCKED: disk)
     - test_name: just test-rust-package ah-rest-server account_limits_breakage
       description: The wiring tests.
-      status: pending
+      status: pending (not run: snapshot daemon restart pending operator sudo; and AL22 BLOCKED: disk)
+
+    Falsifying mutations planned and not run (disk): =FieldPath::push_key= of a
+    document key in =object_dynamic= (the =*.utilization= case and the property
+    test must fail); =DaemonOutbox::reporting= returning the filter when the
+    gate is off (the off tests); =breakage_of= reporting =http_429= from the
+    first throttle and =http_5xx= before the cap (the HTTP legs); the MITM
+    wrapper attaching the reporter for sink (b) (the main.rs test); the
+    limiter's per-key cap raised (=occurrences 10= becomes 100 in the proxy test).
 
 *** Manual steps required
-    NEEDS-LIVE (the operator, once BI5b's =ah breakage-reports= has landed and the ingest service is deployed):
+    NEEDS-LIVE (the operator, once BI5b's =ah breakage-reports= has landed, the ingest service is deployed with the AL22 registry (the four =proxy_header= surfaces, server first), and this change is in the operator's =ah=):
 
-    1. =ah breakage-reports enable= (read the consent text), then use the agents and let refresh run for a day.
+    1. =ah breakage-reports enable= (read the consent text), then use the agents (=ah claude=, =ah codex=, launched on the host so their capture wrapper reports) and let refresh run for a day.
     2. =ah breakage-reports log --json | grep -ciE 'bearer|sk-|ya29|eyJ|@'= prints =0= (a count, so that a match never prints the secret itself).
     3. Report how many reports were sent, by =surface= and =error_class= only. Any report names a real provider change worth a parser fix.
-    4. =ah breakage-reports disable=; refresh again; =ah breakage-reports log= shows nothing new.
+    4. =ah breakage-reports disable=; refresh again (=ah credentials status --refresh=); =ah breakage-reports log= shows nothing new.
 
 *** Modules to Study & Entry Points
     - specs/Breakage-Ingestion-API.md § Client, § Account limits handoff, § Field paths; =crates/ah-breakage-report/src/builder.rs= (=BreakageEvent::builder=), =field_path.rs= (=FieldPath::push_key=), =registry.rs=.
-    - =crates/ah-account-limits/src/collector.rs= (=CollectError=), =src/bodies.rs=, =src/headers.rs=, =src/api_collectors.rs=.
-    - =crates/ah-rest-server/src/account_limits/scheduler.rs= (where =CollectorOutcome::Drift= is recorded); =crates/llm-api-proxy/src/account_limits.rs= (=record_usage_body=); =crates/ah-rest-server/src/data_auth.rs= (the local route's credentials).
+    - =crates/ah-account-limits/src/breakage.rs= (=DriftDetail=, =breakage_of=, =ReportLimiter=), =src/collector.rs= (=CollectError=, =HttpStatusClass=), =src/bodies.rs=, =src/headers.rs= (=read_limit_headers=), =src/api_collectors.rs=.
+    - =crates/ah-rest-server/src/account_limits/breakage.rs= and =scheduler.rs= (=record=, =report_failure=); =crates/llm-api-proxy/src/breakage_outbox.rs= and =account_limits.rs= (=record_usage_body=); =crates/ah-cli/src/breakage_reports_cmd.rs= (=breakage_outbox_lease_for_launch=); =crates/ah-rest-server/src/data_auth.rs= (the local route's credentials).
 
 ** AL23: Fallback exercise at a configurable ratio
    :PROPERTIES:

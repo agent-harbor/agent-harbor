@@ -2792,6 +2792,12 @@ pub struct LaunchAffinityState {
     /// [`LimitIngestLeaseConnection`]): held with the launch, so the daemon
     /// revokes the token when the launch ends.
     pub account_limits_ingest_lease: Option<LimitIngestLeaseConnection>,
+    /// The breakage outbox coordinates of a launch whose capture wrapper runs
+    /// on the host (Account Limits Dashboard AL22): set only while reporting
+    /// is on and a daemon runs, and held with the launch, so the daemon
+    /// revokes the token when the launch ends. A sandboxed launch never has
+    /// one.
+    pub breakage_outbox_lease: Option<crate::breakage_reports_cmd::BreakageOutboxLease>,
 }
 
 /// Where a launched session's durable row lives.
@@ -4757,9 +4763,20 @@ impl AgentStartArgs {
         );
         // AL2c: a sandboxed launch's recorder gets its ingest coordinates in
         // the wrapper's environment, set after the agent's own below.
-        let account_limits_env = crate::agent_launchers::with_account_limits_env(
+        let mut account_limits_env = crate::agent_launchers::with_account_limits_env(
             self.launch_affinity.account_limits_recording.as_ref(),
         );
+        // AL22: a wrapper on the host (sink (a)) gets the breakage outbox
+        // coordinates too, while reporting is on; a sandboxed one never does.
+        if let (Some(lease), Some(crate::agent_launchers::AccountLimitsSink::Database(_))) = (
+            self.launch_affinity.breakage_outbox_lease.as_ref(),
+            self.launch_affinity
+                .account_limits_recording
+                .as_ref()
+                .map(|recording| &recording.sink),
+        ) {
+            account_limits_env.extend(lease.wrapper_env());
+        }
 
         let mut wrapper = tokio::process::Command::new(proxy_program);
         wrapper.args(proxy_args);
@@ -10281,12 +10298,21 @@ impl AgentStartArgs {
         match self.execution_target() {
             // Sink (a): the wrapper runs on the host and writes the daemon
             // database (milestone AL2b).
-            ExecutionTarget::Host => crate::agent_launchers::AccountLimitsRecording::for_launch(
-                agent_software,
-                projected_account,
-                self.launch_affinity.daemon_database.as_deref(),
-                Self::proxy_limit_device_id,
-            ),
+            ExecutionTarget::Host => {
+                let recording = crate::agent_launchers::AccountLimitsRecording::for_launch(
+                    agent_software,
+                    projected_account,
+                    self.launch_affinity.daemon_database.as_deref(),
+                    Self::proxy_limit_device_id,
+                );
+                // AL22: the wrapper on the host also reports breakage over the
+                // daemon's outbox route, while reporting is on.
+                if recording.is_some() {
+                    self.launch_affinity.breakage_outbox_lease =
+                        crate::breakage_reports_cmd::breakage_outbox_lease_for_launch().await;
+                }
+                recording
+            }
             // Sink (b): the wrapper runs inside the sandbox, which hides
             // `daemon.sqlite` (SDS1), so it posts to the daemon's session
             // listener instead (milestone AL2c). The Linux arm carries the

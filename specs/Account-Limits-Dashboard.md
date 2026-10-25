@@ -89,7 +89,7 @@ wait-out, which today read the merged snapshot.
 | Agent screens (the agents' own usage screens)           | ⚠     | AL19 implemented: `ah_account_limits::{variants, screens}` (the variant framework, the pure parsers and the collection-mode allow-lists), `raw-tls-mitm-launch --collection-mode`, the `agent_screen` collector in the daemon (off by default: `agent-screen-enabled`), `refused_requests` in the collector state, the fixture agent `mock-agent-usage`. The `just` recipe legs and the live step have not run yet                                                                                                                                                                                                                                                                                                                                    |
 | Agent limit messages (passive agent output)             | ☐      | AL19b (deferrable)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
 | Variant recognition in the fallback and body parsers    | ⚠     | AL24 implemented: every usage body (five, and the Code Assist collector's `loadCodeAssist` answer), agent screen and browser page reads through `ah_account_limits::variants`; `last_variant` in the collector state, REST `collectors[]` and `ah credentials status <account>`; the browser runtime answers `unknown_variant` for a JSON lookup of an unknown shape; the page surfaces registered. The `just` recipe leg and the live step have not run yet                                                                                                                                                                                                                                                                                          |
-| Opt-in breakage telemetry (client wiring)               | ☐      | AL22, against the client of [Breakage-Ingestion-API.md](Breakage-Ingestion-API.md) (BI5, BI5b)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
+| Opt-in breakage telemetry (client wiring)               | ⚠     | AL22 implemented against the client of [Breakage-Ingestion-API.md](Breakage-Ingestion-API.md) (BI5, BI5b): drift detail in every parser, the scheduler into the daemon outbox, the host capture wrapper over the outbox route; the live step is pending                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
 | Fallback exercise                                       | ☐      | AL23                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
 | Electron menu entry and notifications                   | ☐      | AL21 (deferrable)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
 
@@ -1832,29 +1832,44 @@ The contract, the consent gate, the daemon outbox and the sender belong to
 BI5b), and § Account limits handoff there is what this campaign implements
 against (AL22). Reporting is configured only by that spec's
 `[breakage-reports]` keys; account limits adds no key. With reporting off,
-no event is built or submitted. This section names, per collection path,
-what account limits reports and from where, including the two paths that
-postdate the handoff (the header parser and the agent screens).
+no event is built or submitted: the scheduler asks the gate before it builds
+one, and a capture wrapper is handed the outbox coordinates only while the
+gate is on and asks the daemon again every five minutes. This section names,
+per collection path, what account limits reports and from where, including
+the two paths that postdate the handoff (the header parser and the agent
+screens).
 
-| Collection path | Surfaces                                                                                                                    | Field paths                                                                                   | Submitted by                                                                 |
-| --------------- | --------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------- |
-| `proxy_header`  | One per header family the parser reads (Anthropic unified, Anthropic API key, Codex, OpenAI-compatible), registered by AL22 | The header name from the parser's table, lower-cased                                          | The proxy recorder, over the daemon's local outbox route                     |
-| `proxy_body`    | `anthropic.oauth_usage`, `openai_chatgpt.wham_usage`, `google_code_assist.retrieve_user_quota` (registered by BI1)          | Expected members only, built through `FieldPath`                                              | The proxy recorder (`record_usage_body`), over the local outbox route        |
-| `provider_api`  | The same three, and the AL12b, AL14 and AL20 collectors' surfaces as they land                                              | Expected members only                                                                         | The scheduler, in process                                                    |
-| `browser_page`  | Named by AL13                                                                                                               | The collector's logical field (`usage_meter.used`), never a selector                          | The browser collector, over the local outbox route                           |
-| `agent_output`  | One per agent screen (AL19), for example `anthropic.claude_code_usage`                                                      | The driver's anchor or pattern id, one segment (`codex_status_limits_row`); never screen text | The scheduler, in process; `client.component_version` is the agent's version |
+| Collection path | Surfaces                                                                                                                                                                                                                 | Field paths                                                                                                                                              | Submitted by                                                                                       |
+| --------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------- |
+| `proxy_header`  | One per header family the parser reads: `anthropic.ratelimit_unified_headers`, `anthropic_api.ratelimit_headers`, `openai_chatgpt.codex_headers` (Codex limits and credits), `openai_api.ratelimit_headers`; no variants | The header name from the parser's table, lower-cased                                                                                                     | The proxy recorder, over the daemon's local outbox route                                           |
+| `proxy_body`    | The usage-body surfaces (`anthropic.oauth_usage`, `openai_chatgpt.wham_usage`, `google_code_assist.retrieve_user_quota`, `github_copilot.copilot_internal_user`, `openrouter.key`)                                       | Expected members only, built through `FieldPath` (`five_hour.utilization`, `limits[].percent`, `*.utilization` for a `seven_day_<x>` the provider names) | The proxy recorder (`record_usage_body`), over the local outbox route                              |
+| `provider_api`  | The same surfaces, and the AL20 collectors' surfaces as they land                                                                                                                                                        | Expected members only                                                                                                                                    | The scheduler, in process                                                                          |
+| `browser_page`  | The AL13 page surfaces (`anthropic.claude_ai_usage_page`, …)                                                                                                                                                             | The collector's logical field (`usage_meter.used`; the JSON variants the expected member), never a selector                                              | The scheduler, in process: the browser collector runs in the daemon                                |
+| `agent_output`  | One per agent screen (AL19), for example `anthropic.claude_code_usage`                                                                                                                                                   | The driver's pattern id, one segment (`codex_status_limits_row`, `gemini_model_usage_row`); none for `unknown_variant`; never screen text                | The scheduler, in process; `client.component_version` is the agent's version (`<agent> --version`) |
 
 What is reported:
 
 - every `Drift`, on every path, including one found by a fallback
   exercise (an exercise is not marked as such: no field exists for it and
   none is needed);
-- on `proxy_header`, only a value the parser reads and rejects: a
-  `-utilization` outside `[0, 1.5]` (`value_out_of_range`), a reset that is
-  not a number (`type_mismatch`). Labels and `-status` values the parser
-  deliberately ignores (see [Rank 1](#rank-1-passive-recording-in-the-proxy))
-  are not breakage;
-- the persistent HTTP classes, under the handoff's rules.
+- on `proxy_header`, only a value the parser reads and rejects, for a
+  header name of its own table: a unified `-utilization` outside `[0, 1.5]`
+  (`value_out_of_range`) or not a number, and a reset its family's format
+  does not read (`type_mismatch`: Unix seconds for the unified and the
+  default Codex limit's headers, RFC 3339 for the API-key counters, a
+  duration for `x-ratelimit-*`, the last only on an OpenAI account, since
+  the surface is OpenAI's). Labels and `-status` values the parser
+  deliberately ignores (see [Rank 1](#rank-1-passive-recording-in-the-proxy)),
+  and the headers of a Codex limit id the provider names, are not breakage;
+- the persistent HTTP classes, under the handoff's rules, on the provider
+  API collectors only: `http_404` and `http_410` at once; `http_401` (a
+  401, `Invalid`) and `http_403` (a usage endpoint's 403, `NoUsageScope`)
+  only while the credential has not expired and a `proxy_header` or
+  `proxy_body` observation of the account is less than an hour old;
+  `http_429` from the third consecutive throttle (the scheduler never calls
+  before `Retry-After`, so each one outlasted it); `http_5xx` once the
+  backoff reached its 6-hour cap. An unexpected status with no rule
+  (`http_other`) is not reported.
 
 What is never reported: the outcomes the handoff excludes (`SignedOut`,
 `Invalid` other than its persistent rule, `Unsupported`,
@@ -1862,6 +1877,32 @@ What is never reported: the outcomes the handoff excludes (`SignedOut`,
 status), the requests collection mode refused (they stay in the local
 collector state), and fallback disagreements (until
 [Open Question 8](#open-questions) is answered).
+
+How it is wired (AL22):
+
+- A parser builds the drift detail where it fails
+  (`ah_account_limits::breakage::DriftDetail`, carried by
+  `CollectError::Drift` and by `UsageBodyError::detail`): the report's
+  error class, the recognised variant or `unknown`, and the expected member
+  as a `FieldChange`. A redirect is `unexpected_redirect` and a body over
+  `MAX_USAGE_BODY_BYTES` is `body_too_large`, with no member. A page or
+  screen failure that names no member names its route's logical field
+  (`usage_meter`, `usage_json`) or the variant's pattern id.
+- The scheduler judges every failed collection after saving the
+  collector's state, on a spawned task (`ah_rest_server::account_limits::breakage`):
+  only a reportable failure is taken further, only an open gate lets an
+  event be built, and the event is counted in the daemon's outbox in
+  process. The browser and agent-screen collectors run inside the daemon
+  under the scheduler, so their events take this path too.
+- A capture wrapper on the host (sink (a)) is handed the daemon's REST
+  URL and a GUI token bound to the launcher's control connection
+  (`AH_BREAKAGE_OUTBOX_URL`, `AH_BREAKAGE_OUTBOX_TOKEN`; removed from the
+  agent's environment), only while the gate is on, and posts the event's
+  wire form to `POST /api/v1/breakage-reports/outbox` from a background
+  task with a bounded queue (`llm_api_proxy::breakage_outbox`). A refused
+  token stops it; a full queue or an absent daemon drops the event. The
+  long-running proxy's prepared sessions (`/prepare-session`) are not handed
+  the coordinates yet, so they report nothing.
 
 Privacy rules, which restate the Breakage Ingestion API's non-negotiable
 constraint (BI-AREQ2) in this subsystem's terms:
@@ -1882,7 +1923,12 @@ constraint (BI-AREQ2) in this subsystem's terms:
    active collectors.
 4. Volume is bounded by the client's hourly aggregation (at most 32 keys
    an hour, `occurrences` rounded down to a power of ten), so a passive
-   path that fails on every response sends one report an hour.
+   path that fails on every response sends one report an hour. Each
+   process also hands the daemon at most 10 of one event and 64 in all per
+   hour (`ah_account_limits::breakage::ReportLimiter`), so a proxy that
+   sees the same drift on every response makes a few local requests an
+   hour, and its report says 10: on a passive path a larger count would
+   only measure how much the agent was used.
 
 ### Multi-device synchronization
 
@@ -2891,7 +2937,8 @@ When the milestones complete, the following follow-ups apply:
 
 Opt-in breakage telemetry (milestone AL22):
 
-- ☐ **Opt-in breakage telemetry (AL22).** Report collector drift (and the
+- ⚠ **Opt-in breakage telemetry (AL22).** Implemented (2026-10-24); the
+  live step is pending. Report collector drift (and the
   persistent HTTP failures listed there) through the
   [Breakage Ingestion API](Breakage-Ingestion-API.md), so maintainers see a
   provider change fleet-wide instead of waiting for an operator to file it
@@ -2902,6 +2949,7 @@ Opt-in breakage telemetry (milestone AL22):
   `DriftDetail` on `Drift`, a typed status class on the HTTP failures, the
   scheduler, the proxy recorder and the browser collector submitting to
   the daemon outbox, and never forwarding the browser runtime's
-  value-bearing `details`. Until it lands, and on installations that have
-  not opted in, parser drift is still recorded by hand as an issue with the
-  response shape (values replaced).
+  value-bearing `details` ([Breakage telemetry](#breakage-telemetry), "How
+  it is wired"). On installations that have not opted in, parser drift is
+  still recorded by hand as an issue with the response shape (values
+  replaced).

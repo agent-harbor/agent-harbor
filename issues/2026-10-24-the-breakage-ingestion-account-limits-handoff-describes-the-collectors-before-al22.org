@@ -1,0 +1,76 @@
+#+TITLE: The Breakage Ingestion API's account limits handoff describes the collectors as they were before AL22
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-24
+  :observed_in: agent-harbor account-limits @ 08d9bb729cc plus the AL22 working copy (not yet landed), Linux workstation
+  :area: specs/Breakage-Ingestion-API.md § Account limits handoff (owned by the bug-ingest-api campaign); crates/ah-breakage-report/src/registry.rs
+  :END:
+
+* Observed
+
+  =specs/Breakage-Ingestion-API.md= § "Account limits handoff" is the
+  contract the account limits campaign implemented against in milestone AL22
+  (=milestones/2026-10-21-Account-Limits-Dashboard.milestones.org=). Several
+  of its statements no longer describe the code, and two are decisions the
+  owner should confirm:
+
+  1. "=CollectError::Drift { surface }= and =UsageBodyError::Drift { surface
+     }= carry no detail today". Since AL24 =CollectError::Drift= carries the
+     variant and the class; since AL22 it carries a typed =DriftDetail=
+     (=error_class=, =variant=, =changed_fields= as =FieldChange=s), and
+     =UsageBodyError::detail()= builds the same from the parser's own
+     failure. (AL24's review noted the first half and left it to the owner.)
+  2. "=api_collectors.rs= maps 401 and 403 to =CollectError::Invalid=". Since
+     the AL12 review a usage endpoint's 403 is =CollectError::NoUsageScope=
+     (the credential may still serve inference). AL22 applies the handoff's
+     401/403 rule to it: =http_403= only with a live credential and proxied
+     traffic of the account in the last hour.
+  3. "The proxy recorder ... and the browser collector submit over the
+     daemon's local route". The browser collector runs inside the device
+     daemon, under the refresh scheduler (=ah-cli= =daemon/browser_page_collector.rs=),
+     so its events go to the outbox in process with the scheduler's; only the
+     proxy's capture wrapper uses the route.
+  4. The handoff lists no persistence rule for =http_other=; AL22 does not
+     report it. If an unexpected status should be reported, the rule is the
+     handoff's to state.
+  5. Registry (append-only, server first): AL22 appended the four
+     =proxy_header= surfaces, one per header family
+     (=anthropic.ratelimit_unified_headers=, =anthropic_api.ratelimit_headers=,
+     =openai_chatgpt.codex_headers=, =openai_api.ratelimit_headers=), with no
+     variants (the header parser has none; their reports name =unknown=), and
+     the snapshot lines. The deployed ingest service must be redeployed with
+     this registry before a client release emits them (§ Registry, "server
+     first"; BI7).
+  6. The outbox route counts an event whatever the consent gate says (by
+     design, so that =preview= works). A client process that must build
+     nothing while reporting is off therefore needs the gate's verdict
+     itself: the AL22 proxy reporter reads =mode= from =GET
+     /api/v1/breakage-reports/preview= every five minutes, which also closes
+     the elapsed hour and returns every unsent report. A lighter verdict
+     (a =mode= field on the outbox route's answer, or a status route) would
+     serve such clients better; the choice is the owner's.
+
+* Expected
+
+  § Account limits handoff states the contract as built, so that the next
+  client of the API (another subsystem, or a change to the account limits
+  wiring) reads the actual rules.
+
+* Evidence
+
+  - =crates/ah-account-limits/src/collector.rs= (=CollectError::Drift=,
+    =HttpStatusClass=), =src/breakage.rs= (=DriftDetail=, =breakage_of=,
+    =ReportLimiter=), =src/api_collectors.rs= (=send=).
+  - =crates/ah-rest-server/src/account_limits/breakage.rs= (the scheduler's
+    in-process outbox), =crates/llm-api-proxy/src/breakage_outbox.rs= (the
+    route client).
+  - Tests: =crates/ah-rest-server/tests/account_limits_breakage.rs=,
+    =crates/llm-api-proxy/tests/account_limits_breakage.rs=,
+    =crates/ah-account-limits/tests/drift_detail.rs=.
+
+* Hand-off
+
+  The bug-ingest-api campaign owns the spec and decides items 4 and 6; the
+  account limits campaign did not edit it.
