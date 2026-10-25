@@ -5,7 +5,7 @@
   :status: open
   :recorded: 2026-10-25
   :observed_in: agent-harbor sensitive-data-sources @ c38f240343; a 2026-10-24 run of crates/ah-cli/tests/sandbox_jobs_rest.rs (before fcdb53954d pinned job launchers to their daemon), as analysed by the operator; the leaked snapshot itself was not touched
-  :area: the ah sandbox launcher's clone teardown under a delegated systemd scope; the filesystem-resource reaper; ah gc zfs-snapshots
+  :area: the ah sandbox launcher's clone teardown under a delegated systemd scope; the filesystem-resource reaper; ah gc zfs-snapshots (age guard and destroy path)
   :END:
 
 * Observed
@@ -57,6 +57,22 @@
     owner is gone could be offered regardless of age (still previewed
     first), since the age guard exists to protect live owners.
 
+* The GC surface cannot destroy what it selects
+
+  On 2026-10-25, with the operator's authorization, the closure was first
+  attempted with =ah gc zfs-snapshots --apply --dataset-prefix <home dataset>=.
+  The preview selected exactly that closure, but the apply failed with
+  "cannot unmount … permission denied; sudo fallback failed": the GC command
+  runs =zfs destroy= itself, with a =sudo= fallback, instead of going through
+  the privileged =ah-fs-snapshots-daemon= as =ah branch rm= does. =ah branch rm
+  -y branch-adc30e2f-…= then destroyed the clone and the snapshot through that
+  daemon.
+
+  § 6 says the explicit GC commands "share the same provider
+  =destroy=/=recover= paths the inbox action invokes"; =ah gc zfs-snapshots=
+  should destroy through the snapshot daemon too, so it works for an
+  unprivileged user exactly where =ah branch rm= does.
+
 * Evidence
 
   - the job id, scope prefix and branch id above (operator's analysis of the
@@ -64,4 +80,4 @@
   - =zfs list -t snapshot= on the home dataset lists
     =@ah_snapshot_branch-adc30e2f-2b77-4518-a286-342e8c19323a= as of
     2026-10-25;
-  - the operator handles the snapshot; nothing here removed it.
+  - the operator removed the closure on 2026-10-25 with =ah branch rm= (see above); this review did not touch it.
