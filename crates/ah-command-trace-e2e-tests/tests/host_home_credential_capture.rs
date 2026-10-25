@@ -1695,12 +1695,14 @@ fn write_credential_sending_claude(_dir: &Path, fake: &Path, _sender: &Path) -> 
 
 /// Write an agy stand-in at `dir/agy` that runs `fake` with its arguments
 /// (keeping its logs) and, for a launch, records in `log` what agy would read
-/// as its login under its `HOME`: `home`, the two token files (`cli`,
-/// `jetski`) and whether both keyring-unavailable markers are there
-/// (`markers`). Run with a projected stored account (its `HOME` is under
-/// `host-home-credentials`), it then does what a working agy does there: it
-/// rotates its token in the CLI token file ([`AGY_ROTATED_MARKER`]) and
-/// writes conversation state.
+/// as its login under its `HOME`: `home`, the data root its `--app_data_dir`
+/// selects (`root`, default `antigravity-cli`), the two token files (`cli`,
+/// the CLI stack's in that root, and `jetski`), whether both keyring-unavailable
+/// markers that stack and the login stack read are there (`markers`). Run with
+/// a projected stored account (its `HOME` is under `host-home-credentials`),
+/// it then does what a working agy does there: it rotates its token in the
+/// CLI token file ([`AGY_ROTATED_MARKER`]) and writes conversation state in
+/// its data root.
 #[cfg(unix)]
 fn write_login_reading_agy(dir: &Path, fake: &Path, log: &Path) -> PathBuf {
     use std::os::unix::fs::PermissionsExt as _;
@@ -1721,12 +1723,20 @@ fn write_login_reading_agy(dir: &Path, fake: &Path, log: &Path) -> PathBuf {
         r#"#!/bin/sh
 {fake} "$@" || exit $?
 case " $* " in *" --version "*|*" -v "*) exit 0 ;; esac
-cli="$HOME/.gemini/antigravity-cli/antigravity-oauth-token"
+root=antigravity-cli
+prev=
+for arg in "$@"; do
+  case "$prev" in --app_data_dir|-app_data_dir) root=$arg ;; esac
+  case "$arg" in --app_data_dir=*|-app_data_dir=*) root=${{arg#*=}} ;; esac
+  prev=$arg
+done
+cli="$HOME/.gemini/$root/antigravity-oauth-token"
 markers=no
 [ -f "$HOME/.gemini/cache/antigravity-keyring-unavailable" ] && \
-  [ -f "$HOME/.gemini/antigravity-cli/cache/antigravity-keyring-unavailable" ] && markers=yes
+  [ -f "$HOME/.gemini/$root/cache/antigravity-keyring-unavailable" ] && markers=yes
 {{
   printf 'home: %s\n' "$HOME"
+  printf 'root: %s\n' "$root"
   printf 'cli: %s\n' "$(cat "$cli" 2>/dev/null | tr -d '\n')"
   printf 'jetski: %s\n' "$(cat "$HOME/.gemini/jetski-standalone-oauth-token" 2>/dev/null | tr -d '\n')"
   printf 'markers: %s\n' "$markers"
@@ -1734,8 +1744,8 @@ markers=no
 case "$HOME" in
   */host-home-credentials/*)
     printf '%s' '{rotated}' > "$cli"
-    mkdir -p "$HOME/.gemini/antigravity-cli/conversations"
-    printf 'hl12' > "$HOME/.gemini/antigravity-cli/conversations/hl12-e2e.pb"
+    mkdir -p "$HOME/.gemini/$root/conversations"
+    printf 'hl12' > "$HOME/.gemini/$root/conversations/hl12-e2e.pb"
     ;;
 esac
 echo hi
@@ -1922,6 +1932,169 @@ async fn agy_host_home_launch_projects_a_stored_account_when_the_host_has_no_log
         check(
             rotated == 1,
             "the token agy rotated is re-imported into its account",
+        );
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// The caller's agy settings in the HL13 test, in both data roots.
+const AGY_CALLER_SETTINGS: &str =
+    r#"{"model":"caller-model","trustedWorkspaces":["/caller-trusted-workspace"]}"#;
+
+/// HL13 (AGYFIX, the HL12 pin on a fleet host): `ai --ah-lite -p ... agy`
+/// still failed with agy's "authentication failed or timed out" and "ah: agy
+/// has no login on this host" although the host's registry held an active
+/// agy account. `ai` runs agy with `--app_data_dir=antigravity`, which moves
+/// agy's CLI state root, token file included, to `~/.gemini/antigravity`;
+/// the HL12 projection wrote the login only to `antigravity-cli`, so agy
+/// 1.3.5 found none and asked for a browser sign-in (reproduced with a real
+/// stored account and the real agy). The projection now writes the login and
+/// a keyring marker into the routinely named data roots too.
+///
+/// With one stored account, no host login, stdin not a terminal and no D-Bus
+/// session bus, through `--app_data_dir=antigravity` (implicit account) and
+/// `--app_data_dir antigravity` (explicit `--account`): the launch succeeds,
+/// agy's `antigravity` token file holds the account and its markers are
+/// there, the caller's settings in both roots are byte-identical afterwards,
+/// the caller gains no agy login, the conversation state agy wrote in its data
+/// root is moved into the caller's, the token agy rotated there is
+/// re-imported and the projection is gone. A data root the projection does
+/// not serve (`--app_data_dir=custom-root`) is refused before agy starts with
+/// a message naming `--app_data_dir`, and the projection is released.
+///
+/// Fails with the projection writing the login to `antigravity-cli` only (the
+/// HL12 behaviour): agy's `antigravity` token file is empty.
+#[cfg(unix)]
+#[cfg_attr(not(any(target_os = "macos", target_os = "linux")), ignore)]
+#[tokio::test(flavor = "multi_thread")]
+async fn agy_host_home_launch_reaches_the_data_root_app_data_dir_selects() {
+    let agent = MATRIX.iter().find(|agent| agent.launcher == "agy").expect("agy");
+    let mut failures = Vec::new();
+    let cases: [(Option<&str>, &[&str]); 3] = [
+        (None, &["--app_data_dir=antigravity"]),
+        (Some("agy-one"), &["--app_data_dir", "antigravity"]),
+        (None, &["--app_data_dir=custom-root"]),
+    ];
+    for (account, data_root_args) in cases {
+        let refused = data_root_args.iter().any(|arg| arg.contains("custom-root"));
+        let label = format!(
+            "hl13-agy-{}-{}",
+            account.unwrap_or("implicit"),
+            data_root_args.join("-").trim_start_matches('-').replace('=', "-")
+        );
+        let world = World::new("agy", None);
+        world
+            .store_accounts(&[(
+                "agy-one".to_string(),
+                agent.credentials_agent,
+                (agent.stored)(1),
+            )])
+            .await;
+        for root in ["antigravity-cli", "antigravity"] {
+            world.write_home_file(
+                &format!(".gemini/{root}/settings.json"),
+                AGY_CALLER_SETTINGS,
+            );
+        }
+        let runtime_dir = world.workspace.parent().expect("temp root").join("runtime");
+        std::fs::create_dir_all(&runtime_dir).expect("create runtime dir");
+        let ahr_path = world.workspace.parent().expect("temp root").join("session.ahr");
+        let (set, mut removed) = world.launch_env(&[
+            (agent.binary_env, world.stand_in.display().to_string()),
+            ("AH_RECORD_OUT_FILE", ahr_path.display().to_string()),
+            ("XDG_RUNTIME_DIR", runtime_dir.display().to_string()),
+        ]);
+        removed.extend(["DBUS_SESSION_BUS_ADDRESS", "AH_DISABLE_KEYCHAIN_FALLBACK"]);
+        let mut args = world.launch_args("agy", account);
+        args.push("--".to_string());
+        args.push("--dangerously-skip-permissions".to_string());
+        args.extend(data_root_args.iter().map(|arg| (*arg).to_string()));
+        args.extend(["-p".to_string(), "hi".to_string()]);
+        let outcome =
+            run_without_terminal(&world, &args, (set, removed), NO_LOGIN_TIMEOUT, &label).await;
+        let login = world.agy_login();
+        append_fixture_log(
+            &outcome.log_path,
+            &format!("\n--- agy login ---\n{login:#?}\n"),
+        );
+        let context = format!("{label}; log={}", outcome.log_path.display());
+        let mut check = |ok: bool, what: &str| {
+            if !ok {
+                failures.push(format!("{what}; {context}"));
+            }
+        };
+        check(
+            world.projection_homes().is_empty(),
+            "the projection is gone when the launch ends",
+        );
+        if refused {
+            check(outcome.success == Some(false), "the launch fails");
+            check(
+                outcome.output.contains("--app_data_dir=custom-root makes agy read its login"),
+                "the refusal names --app_data_dir and the data root",
+            );
+            check(login.is_empty(), "agy is not started");
+            continue;
+        }
+        check(
+            outcome.success == Some(true),
+            "the launch succeeds without a prompt (None: still running at the timeout)",
+        );
+        check(
+            login.get("root").map(String::as_str) == Some("antigravity"),
+            "agy runs in the data root its --app_data_dir names",
+        );
+        check(
+            login.get("home").is_some_and(|home| {
+                Path::new(home).starts_with(world.ah_home.join("host-home-credentials"))
+            }),
+            "agy's HOME is the account's projection",
+        );
+        let marker = format!("{STORED_MARKER}-1");
+        check(
+            login.get("cli").is_some_and(|token| token.contains(&marker)),
+            "agy's token file in its data root holds the stored account",
+        );
+        check(
+            login.get("markers").map(String::as_str) == Some("yes"),
+            "the keyring markers of agy's data root are in its HOME",
+        );
+        for root in ["antigravity-cli", "antigravity"] {
+            check(
+                std::fs::read_to_string(world.home.join(format!(".gemini/{root}/settings.json")))
+                    .is_ok_and(|settings| settings == AGY_CALLER_SETTINGS),
+                &format!("the caller's {root} settings are unchanged"),
+            );
+            check(
+                !world.home.join(format!(".gemini/{root}/antigravity-oauth-token")).exists(),
+                &format!("the caller's {root} data root gains no agy login"),
+            );
+        }
+        check(
+            !world.home.join(".gemini/jetski-standalone-oauth-token").exists(),
+            "the caller's HOME gains no agy login",
+        );
+        check(
+            std::fs::read_to_string(
+                world.home.join(".gemini/antigravity/conversations/hl12-e2e.pb"),
+            )
+            .is_ok_and(|state| state == "hl12"),
+            "the conversation state agy wrote in its data root is moved into the caller's",
+        );
+        let config = ah_credentials::CredentialsConfig {
+            storage_path: Some(world.ah_home.join("credentials")),
+            ..Default::default()
+        };
+        let stored = ah_credentials::storage::read_account_credentials(
+            &config,
+            &ah_credentials::Account::new("agy-one".to_string(), agent.credentials_agent),
+            None,
+        )
+        .await
+        .expect("read the stored agy account");
+        check(
+            stored.to_string().contains(AGY_ROTATED_MARKER),
+            "the token agy rotated in its data root is re-imported into the account",
         );
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));

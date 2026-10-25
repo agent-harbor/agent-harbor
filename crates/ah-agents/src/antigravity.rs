@@ -27,6 +27,57 @@ use tracing::{debug, info};
 /// `docs/research/AntiGravity-Session-File-Format.md`.
 pub const AGY_STATE_SUBDIR: &str = ".gemini/antigravity-cli";
 
+/// The data root `agy`'s CLI stack uses without `--app_data_dir`.
+pub const AGY_DEFAULT_DATA_ROOT: &str = "antigravity-cli";
+
+/// The other data roots Agent Harbor gives a projected `agy` login: those
+/// `--app_data_dir` names that something passes routinely, `antigravity` (the
+/// Antigravity app's root, which wrappers such as the dotfiles `ai` pass to
+/// share its conversations) and `antigravity-ide` (the Antigravity IDE's).
+///
+/// `--app_data_dir` moves the CLI stack's whole state root, its login
+/// included: `agy` 1.3.5 started with `--app_data_dir=antigravity` reads its
+/// token file from `<GEMINI_DIR>/antigravity/antigravity-oauth-token` and
+/// asks for a browser sign-in when only the default root's file holds the
+/// login (measured with a real stored account, HL13).
+pub const AGY_ALTERNATE_DATA_ROOTS: [&str; 2] = ["antigravity", "antigravity-ide"];
+
+/// Every data root a projected `agy` login is written to (the default first).
+pub fn projected_data_roots() -> impl Iterator<Item = &'static str> {
+    std::iter::once(AGY_DEFAULT_DATA_ROOT).chain(AGY_ALTERNATE_DATA_ROOTS)
+}
+
+/// The CLI stack's token file of every [`projected_data_roots`] root,
+/// relative to the home directory (the default root's first).
+pub fn projected_cli_token_relative_paths() -> Vec<PathBuf> {
+    projected_data_roots()
+        .map(|root| Path::new(".gemini").join(root).join(AGY_CLI_TOKEN_FILE_NAME))
+        .collect()
+}
+
+/// The app data directory an `agy` argument vector selects for its CLI
+/// stack: the last `--app_data_dir` value ([`app_data_dir_values`], as agy
+/// takes it) placed by [`app_data_dir_under_home`], else
+/// `.gemini/`[`AGY_DEFAULT_DATA_ROOT`].
+pub fn selected_data_root<S: AsRef<std::ffi::OsStr>>(args: &[S]) -> AgyAppDataDir {
+    match app_data_dir_values(args).last() {
+        Some(value) => app_data_dir_under_home(value),
+        None => AgyAppDataDir::UnderHome(Path::new(".gemini").join(AGY_DEFAULT_DATA_ROOT)),
+    }
+}
+
+/// Whether a stored login projected under a home reaches the app data
+/// directory `data_root` ([`selected_data_root`]): one of
+/// [`projected_data_roots`] under `.gemini`.
+pub fn data_root_is_projected(data_root: &AgyAppDataDir) -> bool {
+    match data_root {
+        AgyAppDataDir::UnderHome(dir) => {
+            projected_data_roots().any(|root| *dir == Path::new(".gemini").join(root))
+        }
+        AgyAppDataDir::Absolute | AgyAppDataDir::OutsideHome => false,
+    }
+}
+
 /// The OS keyring entry `agy` stores its login in.
 ///
 /// `agy` uses [zalando/go-keyring](https://github.com/zalando/go-keyring)
@@ -203,6 +254,23 @@ pub fn keyring_unavailable_marker_paths(home: &Path) -> [PathBuf; 2] {
     ]
 }
 
+/// The markers [`mark_os_keyring_unavailable`] keeps fresh in a home a
+/// stored login is projected into: the two of
+/// [`keyring_unavailable_marker_paths`], then the `cache` marker of each of
+/// the [`AGY_ALTERNATE_DATA_ROOTS`], which the login is written to too (the
+/// CLI stack's marker moves with its app data directory, decision Q58). The
+/// caller makes those data roots real directories of the home first.
+pub fn projected_keyring_unavailable_marker_paths(home: &Path) -> Vec<PathBuf> {
+    let mut markers = keyring_unavailable_marker_paths(home).to_vec();
+    markers.extend(AGY_ALTERNATE_DATA_ROOTS.iter().map(|root| {
+        home.join(".gemini")
+            .join(root)
+            .join("cache")
+            .join(AGY_KEYRING_UNAVAILABLE_MARKER_NAME)
+    }));
+    markers
+}
+
 /// Make an `agy` launched with `HOME=home` keep its login in the token files
 /// under `home` and never read or write the OS keyring.
 ///
@@ -228,7 +296,7 @@ pub fn keyring_unavailable_marker_paths(home: &Path) -> [PathBuf; 2] {
 /// would break D-Bus users among the commands the agent runs (a libsecret
 /// git credential helper, desktop notifications, `xdg-open` portals).
 pub async fn mark_os_keyring_unavailable(home: &Path) -> std::io::Result<()> {
-    for marker in keyring_unavailable_marker_paths(home) {
+    for marker in projected_keyring_unavailable_marker_paths(home) {
         if let Some(parent) = marker.parent() {
             tokio::fs::create_dir_all(parent).await?;
         }
@@ -313,6 +381,31 @@ impl AgyCredentialLocations {
             jetski_token_file: Some(home.join(AGY_JETSKI_TOKEN_RELATIVE_PATH)),
         }
     }
+
+    /// The same locations with the CLI stack's file in the app data
+    /// directory a launch selects ([`selected_data_root`]), under the home
+    /// the default CLI file hangs off. A directory agy cannot use (absolute,
+    /// or outside HOME) leaves no CLI file to find.
+    pub fn with_data_root(mut self, data_root: &AgyAppDataDir) -> Self {
+        let default = Path::new(".gemini").join(AGY_DEFAULT_DATA_ROOT);
+        if matches!(data_root, AgyAppDataDir::UnderHome(dir) if *dir == default) {
+            return self;
+        }
+        let home = self
+            .cli_token_file
+            .as_deref()
+            .and_then(Path::parent)
+            .and_then(Path::parent)
+            .and_then(Path::parent)
+            .map(Path::to_path_buf);
+        self.cli_token_file = match data_root {
+            AgyAppDataDir::UnderHome(dir) => {
+                home.map(|home| home.join(dir).join(AGY_CLI_TOKEN_FILE_NAME))
+            }
+            AgyAppDataDir::Absolute | AgyAppDataDir::OutsideHome => None,
+        };
+        self
+    }
 }
 
 /// A usable `agy` login and where it came from.
@@ -381,6 +474,19 @@ pub fn one_shot_no_login_refusal(not_found: &AgyCredentialsNotFound) -> String {
     format!(
         "agy: no login found (checked {checked}); run `agy` once on this host and complete its \
          browser sign-in"
+    )
+}
+
+/// The refusal of a one-shot `agy` launch that runs a projected stored
+/// account but whose `--app_data_dir` selects `data_root`, a data root the
+/// projection does not write the login to ([`data_root_is_projected`]): `agy`
+/// would ask for a browser sign-in there.
+pub fn one_shot_unprojected_data_root_refusal(value: &str) -> String {
+    format!(
+        "agy: --app_data_dir={value} makes agy read its login from that data root, where Agent \
+         Harbor does not place the stored agy account this launch uses (it places it in the data \
+         roots {} under the Gemini home); drop --app_data_dir or name one of those",
+        projected_data_roots().collect::<Vec<_>>().join(", ")
     )
 }
 
@@ -1325,12 +1431,14 @@ mod tests {
     async fn antigravity_keyring_markers_are_created_and_refreshed() {
         let fx = ResolverFixture::new("keyring-markers");
         let home = fx._dir.path();
-        let markers = keyring_unavailable_marker_paths(home);
+        let markers = projected_keyring_unavailable_marker_paths(home);
         assert_eq!(
             markers,
             [
                 home.join(".gemini/antigravity-cli/cache/antigravity-keyring-unavailable"),
                 home.join(".gemini/cache/antigravity-keyring-unavailable"),
+                home.join(".gemini/antigravity/cache/antigravity-keyring-unavailable"),
+                home.join(".gemini/antigravity-ide/cache/antigravity-keyring-unavailable"),
             ]
         );
 
@@ -2031,6 +2139,71 @@ mod tests {
                 .collect();
             assert!(leftovers.is_empty(), "{linked}: {leftovers:?}");
         }
+    }
+
+    /// HL13: the data root an `agy` argument vector selects, in every form
+    /// Go's `flag` accepts, and where its CLI token file is then read.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn agy_data_root_follows_app_data_dir() {
+        let args = |list: &[&str]| list.iter().map(|arg| (*arg).to_string()).collect::<Vec<_>>();
+        let under = |dir: &str| AgyAppDataDir::UnderHome(PathBuf::from(dir));
+        for (argv, root) in [
+            (args(&["-p", "hi"]), under(".gemini/antigravity-cli")),
+            (
+                args(&["--app_data_dir=antigravity", "-p", "hi"]),
+                under(".gemini/antigravity"),
+            ),
+            (
+                args(&["-app_data_dir", "antigravity-ide", "-p", "hi"]),
+                under(".gemini/antigravity-ide"),
+            ),
+            (
+                args(&["--app_data_dir=x", "--app_data_dir", "custom"]),
+                under(".gemini/custom"),
+            ),
+            (args(&["--app_data_dir=/abs/root"]), AgyAppDataDir::Absolute),
+        ] {
+            assert_eq!(selected_data_root(&argv), root, "{argv:?}");
+        }
+        for (root, projected) in [
+            (under(".gemini/antigravity-cli"), true),
+            (under(".gemini/antigravity"), true),
+            (under(".gemini/antigravity-ide"), true),
+            (under(".gemini/custom"), false),
+            (AgyAppDataDir::Absolute, false),
+            (AgyAppDataDir::OutsideHome, false),
+        ] {
+            assert_eq!(data_root_is_projected(&root), projected, "{root:?}");
+        }
+        let home = Path::new("/h");
+        let cli = |root: AgyAppDataDir| {
+            AgyCredentialLocations::under_home(home).with_data_root(&root).cli_token_file
+        };
+        assert_eq!(
+            cli(under(".gemini/antigravity-cli")),
+            Some(home.join(".gemini/antigravity-cli/antigravity-oauth-token"))
+        );
+        assert_eq!(
+            cli(under(".gemini/antigravity")),
+            Some(home.join(".gemini/antigravity/antigravity-oauth-token"))
+        );
+        assert_eq!(cli(AgyAppDataDir::Absolute), None);
+        assert_eq!(
+            AgyCredentialLocations::under_home(home)
+                .with_data_root(&under(".gemini/antigravity"))
+                .jetski_token_file,
+            Some(home.join(".gemini/jetski-standalone-oauth-token")),
+            "the login stack's file does not move with the data root"
+        );
+        assert_eq!(
+            projected_cli_token_relative_paths(),
+            [
+                PathBuf::from(".gemini/antigravity-cli/antigravity-oauth-token"),
+                PathBuf::from(".gemini/antigravity/antigravity-oauth-token"),
+                PathBuf::from(".gemini/antigravity-ide/antigravity-oauth-token"),
+            ]
+        );
     }
 
     /// Headless launches must use agy's real flag (`--print`), register the

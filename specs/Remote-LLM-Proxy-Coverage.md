@@ -925,7 +925,8 @@ rotate-ca`.
   `agy_session_settings_never_write_through_a_link`) are no longer written into the
   caller's own home or through a link
   ([AntiGravity.md](3rd-Party-Agents/AntiGravity.md)). Open after Q58: a stored account
-  outside remote mode is still projected into `antigravity-cli` only, session discovery
+  outside remote mode is projected into `antigravity-cli`, `antigravity` and
+  `antigravity-ide` only (HL13), session discovery
   still honours `GEMINI_DIR`, a host-home launch's native log goes into the caller's agy
   directory
   ([AntiGravity.md § Where the app data directory is](3rd-Party-Agents/AntiGravity.md#where-the-app-data-directory-is)),

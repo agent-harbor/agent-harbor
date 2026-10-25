@@ -7044,9 +7044,15 @@ fn agent_home_credential_paths_for_agy_and_unchanged_for_other_agents() {
         AgentStartArgs::agent_home_credential_relative_path(AgentSoftware::AntiGravity),
         PathBuf::from(".gemini/antigravity-cli/antigravity-oauth-token")
     );
+    // The login stack's file, then the CLI stack's file in the data roots
+    // `--app_data_dir` names routinely (HL13).
     assert_eq!(
         AgentStartArgs::agent_home_credential_mirror_relative_paths(AgentSoftware::AntiGravity),
-        vec![PathBuf::from(".gemini/jetski-standalone-oauth-token")]
+        vec![
+            PathBuf::from(".gemini/jetski-standalone-oauth-token"),
+            PathBuf::from(".gemini/antigravity/antigravity-oauth-token"),
+            PathBuf::from(".gemini/antigravity-ide/antigravity-oauth-token"),
+        ]
     );
     for (agent, expected) in [
         (AgentSoftware::Claude, ".claude/.credentials.json"),
@@ -7106,7 +7112,9 @@ async fn remote_agy_credential_files_cover_both_token_paths() {
         paths,
         [
             ".gemini/antigravity-cli/antigravity-oauth-token",
-            ".gemini/jetski-standalone-oauth-token"
+            ".gemini/jetski-standalone-oauth-token",
+            ".gemini/antigravity/antigravity-oauth-token",
+            ".gemini/antigravity-ide/antigravity-oauth-token",
         ]
     );
     for file in &files {
@@ -7126,7 +7134,11 @@ async fn remote_agy_credential_files_cover_both_token_paths() {
         AgentStartArgs::remote_credential_files_for_config(AgentSoftware::AntiGravity, &fallback)
             .await
             .expect("remote files");
-    assert_eq!(files.len(), 2, "host fallback must cover both token paths");
+    assert_eq!(
+        files.len(),
+        4,
+        "host fallback must cover every token path (two stacks, three data roots)"
+    );
     for file in &files {
         let sent: serde_json::Value = serde_json::from_str(&file.contents_utf8).expect("json");
         assert_eq!(sent, host_token, "{}", file.relative_path);
@@ -16012,6 +16024,9 @@ async fn hl12_agy_host_home_projection(
     for login in [
         agy_home.join(".gemini/antigravity-cli/antigravity-oauth-token"),
         agy_home.join(".gemini/jetski-standalone-oauth-token"),
+        // The data roots `agy --app_data_dir` names routinely (HL13).
+        agy_home.join(".gemini/antigravity/antigravity-oauth-token"),
+        agy_home.join(".gemini/antigravity-ide/antigravity-oauth-token"),
     ] {
         let metadata = std::fs::symlink_metadata(&login).expect("a projected token file");
         assert!(
@@ -16029,7 +16044,7 @@ async fn hl12_agy_host_home_projection(
             login.display()
         );
     }
-    for marker in ah_agents::antigravity::keyring_unavailable_marker_paths(&agy_home) {
+    for marker in ah_agents::antigravity::projected_keyring_unavailable_marker_paths(&agy_home) {
         let age = std::fs::metadata(&marker)
             .and_then(|metadata| metadata.modified())
             .ok()

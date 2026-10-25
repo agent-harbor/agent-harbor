@@ -4380,6 +4380,10 @@ impl AgentStartArgs {
             use ah_agents::antigravity::{
                 AgyCredentialLocations, AgyCredentialResolver, AgyLoginPresence,
             };
+            // agy's CLI stack reads its token file from the data root its
+            // `--app_data_dir` selects (`ai` passes `antigravity`), not always
+            // from `antigravity-cli`.
+            let data_root = ah_agents::antigravity::selected_data_root(&config.passthrough_args);
             // A projected stored account gives agy a HOME of its own, kept off
             // the keyring: its token files there are the whole login.
             let projected_home = config
@@ -4388,13 +4392,35 @@ impl AgentStartArgs {
                 .rev()
                 .find(|(key, _)| key == "HOME")
                 .map(|(_, home)| PathBuf::from(home));
+            if projected_home.is_some()
+                && !ah_agents::antigravity::data_root_is_projected(&data_root)
+            {
+                anyhow::bail!(
+                    ah_agents::antigravity::one_shot_unprojected_data_root_refusal(
+                        ah_agents::antigravity::app_data_dir_values(&config.passthrough_args)
+                            .last()
+                            .map(String::as_str)
+                            .unwrap_or_default()
+                    )
+                );
+            }
             let presence = match projected_home {
                 Some(home) => {
-                    AgyCredentialResolver::new(None, AgyCredentialLocations::under_home(&home))
-                        .login_presence()
-                        .await
+                    AgyCredentialResolver::new(
+                        None,
+                        AgyCredentialLocations::under_home(&home).with_data_root(&data_root),
+                    )
+                    .login_presence()
+                    .await
                 }
-                None => AgyCredentialResolver::system().login_presence().await,
+                None => {
+                    AgyCredentialResolver::new(
+                        Some(&ah_agents::os_keyring::SystemKeyring),
+                        AgyCredentialLocations::from_process_env().with_data_root(&data_root),
+                    )
+                    .login_presence()
+                    .await
+                }
             };
             match presence {
                 AgyLoginPresence::Absent(not_found) => {
@@ -4669,7 +4695,12 @@ impl AgentStartArgs {
         }
         // Behind the remote proxy (above) the credential is the proxy's, so
         // only a launch that authenticates locally is checked.
-        self.one_shot_prelaunch_checks(agent_software, &config).await?;
+        if let Err(refusal) = self.one_shot_prelaunch_checks(agent_software, &config).await {
+            // No agent starts, so nothing else would release a host-home
+            // projection made for it before the next host-home launch.
+            Self::release_host_home_projections_of_this_process().await;
+            return Err(refusal);
+        }
         let capture_requested = self.request_capture_should_wrap_agent(agent_software);
         let codex_capture = capture_requested
             && matches!(
@@ -12890,13 +12921,19 @@ impl AgentStartArgs {
     /// `$HOME/.gemini/jetski-standalone-oauth-token` (which ignores
     /// `GEMINI_DIR`). Both get the projected login, and a refresh by either
     /// stack is re-imported (see [`Self::freshest_agent_home_credentials`]).
+    ///
+    /// The CLI stack's file also moves with its data root (`agy
+    /// --app_data_dir`), so the token files of the data roots wrappers pass
+    /// routinely ([`ah_agents::antigravity::AGY_ALTERNATE_DATA_ROOTS`]) are
+    /// mirrors too: `ai` runs `agy --app_data_dir=antigravity`, which read no
+    /// projected login before HL13 and asked for a browser sign-in.
     fn agent_home_credential_mirror_relative_paths(agent: AgentSoftware) -> Vec<PathBuf> {
         match agent {
-            AgentSoftware::AntiGravity => {
-                vec![PathBuf::from(
-                    ah_agents::antigravity::AGY_JETSKI_TOKEN_RELATIVE_PATH,
-                )]
-            }
+            AgentSoftware::AntiGravity => std::iter::once(PathBuf::from(
+                ah_agents::antigravity::AGY_JETSKI_TOKEN_RELATIVE_PATH,
+            ))
+            .chain(ah_agents::antigravity::projected_cli_token_relative_paths().into_iter().skip(1))
+            .collect(),
             _ => Vec::new(),
         }
     }
