@@ -736,7 +736,7 @@ Serves: CRED-AREQ7.
   execute cold-start logins from CI IPs, `test-accounts.toml` separates `soft_secret_refs` (cached
   `LongLivedIssuedToken` `claude-setup-token`, `StaticKey`, `RotatingToken` lineages, and portable
   `SessionBundle`s such as `claude-browser-session`, `chatgpt-browser-session`,
-  `cursor-browser-session`, `grok-browser-session`) from `hard_secret_refs` (`*-totp-seed`,
+  `cursor-browser-session`, `grok-browser-session`) from `hard_secret_refs` (`*-password`, `*-totp-seed`,
   soft-passkeys, email channels). On a trusted runner with `AH_LIVE_SOFT_CRED_TESTS=1` (soft tier
   only) or `AH_LIVE_CRED_TESTS=1` (both tiers), Tier 2a seals the cached soft credentials on
   Host/Executor A, pushes them through the blind vault relay to Host/Executor B, materializes the
@@ -776,11 +776,47 @@ Serves: CRED-AREQ7.
     nor an `ah ask` check fails the run instead of passing unverified.
 - **Tier 2b — Gated live CI with hard-credential unattended recovery (scheduled / on-expiry).**
   Dedicated provider accounts with `hard_secret_refs` decrypted only on a locked-down `cred-live`
-  runner exercise full unattended re-login (in
-  [`e2e_live_fullstack_m15.rs`](../crates/browser-credentials-migration/tests/e2e_live_fullstack_m15.rs)),
-  wrapped in `ah_cred_test_server::quarantine` (`Ok` / `Quarantined` / `HardFailure`), and refresh
-  the cached Tier-2a soft credentials when they approach expiry. Both Tier 2a and Tier 2b self-skip
-  cleanly when their respective secret refs are absent.
+  runner (`hard_live_gate_from_env`, `AH_LIVE_CRED_TESTS=1`) are recovered unattended through the
+  **production** recovery path by
+  [`e2e_live_hard_recovery_m15.rs`](../crates/ah-cli/tests/e2e_live_hard_recovery_m15.rs) (it drives
+  the `ah` binary, so it lives in `ah-cli`), wrapped in `ah_cred_test_server::quarantine` (`Ok` /
+  `Quarantined` / `HardFailure`):
+  - **Routes.** `codex`, `grok`, `cursor`, `copilot`: `ah credentials login --provider …` (the M2
+    adapters; the account password, hard ref `<id>-password`, reaches the child through its
+    environment only, and the TOTP seed, hard ref `<id>-totp-seed`, is enrolled into the run's own
+    vault and answered by the M3 authenticator hook). `claude` (passwordless): `ah credentials
+email-forwarding login` through the account's login mailbox (hard ref `claude-email-channel`,
+    that mailbox server's API credential; M23) followed by `ah credentials mint --browser-profile`
+    (the M20 consent mint). `gemini` is escalation-first: Agent Harbor types no Google credential,
+    so it is classified **operator-required**, reported loudly and never counted as a recovery. A
+    provider with no route **hard-fails**; so does a present secret whose runner variable
+    (`AH_CRED_LIVE_<ID>_BASE_URL`, `_EMAIL`, …) is unset.
+  - **Verdict.** The run fails on any hard failure and when nothing recovered, so a quarantined or
+    operator-required account is never a pass. The live run also requires one recovery in which the
+    provider really asked a hard-factor question and the vault (or the email channel) answered it.
+  - **Hard gate only.** Hard references are read through a source that can be built solely from a
+    running Tier-2b decision and refuses any name that is not a hard reference; the Tier-2a soft
+    gate has no path to it.
+  - **Refreshing the cache.** Each adapter recovery starts from an invented stale cached credential
+    sealed in the slot the login re-seals (back-dated). Success requires that re-reading the sealed
+    object shows a different payload and a newer modification time. A recovery that "succeeds"
+    without replacing the cache fails.
+  - **Hermetic counterpart (never self-skips).** `e2e_hermetic_hard_recovery_*` runs the same
+    pipeline against the `ah-cred-test-server` vendor fixtures with invented accounts and secrets and
+    a real headless Chromium (Linux): a TOTP challenge is solved from the vault seed unattended
+    (including a seed enrolled by the real `ah credentials enroll`, M17), the cached credential is
+    refreshed, an absent or wrong seed fails closed (hard failure, nothing issued, stale cache
+    untouched), and no hard secret reaches any command output or the test log. The Claude route is
+    not exercised hermetically as one chain: its halves have their own suites (M23 email-login
+    driver, M20 consent mint, M17 token mint).
+  - **Real-provider page contracts.** The adapters are fixture-shaped (they join the fixtures'
+    endpoint paths onto `--vendor-base`, see
+    `issues/2026-10-23-login-adapters-hard-code-the-fixture-endpoint-paths.org`), so the first live
+    run is expected to stop fail-closed at the first page of any provider whose endpoints are not yet
+    mapped. That is a reported failure, not a pass.
+
+  Both Tier 2a and Tier 2b self-skip cleanly when their respective secret refs are absent.
+
 - **Tier 3 — Interactive end-to-end verification via `ah ask` (Workstation → Self-Hosted OSS
   Server).** Every milestone that touches credential capture, browser-profile import, token minting,
   or vault sync pairs its persisted CI hard gates with an interactive verification step using the
@@ -864,8 +900,9 @@ Execution is tracked in
   `DeviceBound` refusal (`e2e_session_migrates_across_executors_and_authenticates`,
   `test_device_bound_session_flagged_non_migratable`).
 - [`crates/browser-credentials-migration/tests/e2e_live_fullstack_m15.rs`](../crates/browser-credentials-migration/tests/e2e_live_fullstack_m15.rs):
-  secret-gated full-stack live provider recovery and session-migration harness with retry and
-  three-valued quarantine.
+  secret-gated live session-migration harness (Tier 2a) with retry and three-valued quarantine; the
+  Tier-2b hard-credential recovery harness is
+  [`crates/ah-cli/tests/e2e_live_hard_recovery_m15.rs`](../crates/ah-cli/tests/e2e_live_hard_recovery_m15.rs).
 - [`crates/ah-cli/tests/vault_sync_e2e.rs`](../crates/ah-cli/tests/vault_sync_e2e.rs) and
   [`crates/ah-cli/tests/credentials_commands.rs`](../crates/ah-cli/tests/credentials_commands.rs):
   verify vault sync, registry bridging, and CLI credential management workflows.
