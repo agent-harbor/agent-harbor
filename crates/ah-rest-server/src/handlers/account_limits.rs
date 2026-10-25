@@ -1606,17 +1606,39 @@ async fn ingest_target(
             let binding = AccountLimitStore::new(state.db.pool())
                 .bind_device_client(&org_id, &device_id, &client, now_ms())
                 .await?;
-            if let ah_local_db::DeviceClientBinding::BoundElsewhere(_) = binding {
-                tracing::warn!(
-                    target: "ah_audit",
-                    event = "account_limits_ingest_device_refused",
-                    device_id = %device_id,
-                    client = %client,
-                    "refused limit observations naming a device bound to another client"
-                );
-                return Err(ServerError::Forbidden(
-                    "device_bound_elsewhere: this device id belongs to another client".to_string(),
-                ));
+            match binding {
+                ah_local_db::DeviceClientBinding::Bound => {}
+                ah_local_db::DeviceClientBinding::BoundElsewhere(_) => {
+                    tracing::warn!(
+                        target: "ah_audit",
+                        event = "account_limits_ingest_device_refused",
+                        device_id = %device_id,
+                        client = %client,
+                        "refused limit observations naming a device bound to another client"
+                    );
+                    return Err(ServerError::Forbidden(
+                        "device_bound_elsewhere: this device id belongs to another client"
+                            .to_string(),
+                    ));
+                }
+                // AL16 review: a named key is one device's identity, so its
+                // holder can neither post as many devices nor take the ids of
+                // devices that have not posted yet.
+                ah_local_db::DeviceClientBinding::ClientBoundToAnotherDevice(bound) => {
+                    tracing::warn!(
+                        target: "ah_audit",
+                        event = "account_limits_ingest_device_refused",
+                        device_id = %device_id,
+                        bound_device_id = %bound,
+                        client = %client,
+                        "refused limit observations of a client bound to another device"
+                    );
+                    return Err(ServerError::Forbidden(
+                        "client_bound_to_another_device: this client's key is bound to another \
+                         device id; give each device its own named API key (AH_API_KEYS_DIR)"
+                            .to_string(),
+                    ));
+                }
             }
             Ok(IngestTarget {
                 org_id,

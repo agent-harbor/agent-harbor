@@ -1830,6 +1830,37 @@ async fn exercise_device_sync(log: &mut TestLog, db: &Database) {
         store.bind_device_client(&org, own, "workstation-b", NOW).await.expect("bind"),
         ah_local_db::DeviceClientBinding::BoundElsewhere("workstation-a".to_string())
     );
+    // AL16 review: a client binds one device id (migration 20261025000400).
+    let second = "a16000000000000000000000000000d9";
+    assert_eq!(
+        store
+            .bind_device_client(&org, second, "workstation-a", NOW)
+            .await
+            .expect("bind"),
+        ah_local_db::DeviceClientBinding::ClientBoundToAnotherDevice(own.to_string())
+    );
+    assert_eq!(
+        store.device_ingest_progress(&org, second).await.expect("read"),
+        None,
+        "nothing is bound for the refused id"
+    );
+    assert_eq!(
+        store
+            .bind_device_client(&org, second, "workstation-b", NOW)
+            .await
+            .expect("bind"),
+        ah_local_db::DeviceClientBinding::Bound,
+        "another client binds its own device"
+    );
+    // The rule is per organization.
+    let other_org = fresh("org-al16-other");
+    assert_eq!(
+        store
+            .bind_device_client(&other_org, second, "workstation-a", NOW)
+            .await
+            .expect("bind"),
+        ah_local_db::DeviceClientBinding::Bound
+    );
     let progress = store.device_ingest_progress(&org, own).await.expect("read").expect("row");
     assert_eq!(progress.last_seen_at_ms, None, "the binding is not a batch");
     log.record("device-side skew, pulled rows and the device binding");

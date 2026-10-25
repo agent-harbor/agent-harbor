@@ -115,7 +115,8 @@ pub enum SyncError {
         /// The HTTP status.
         status: u16,
         /// The server refused the device's identity
-        /// (`device_identity_required`, `device_bound_elsewhere`).
+        /// (`device_identity_required`, `device_bound_elsewhere`,
+        /// `client_bound_to_another_device`).
         device_identity: bool,
     },
     /// The configured name is not a `[servers.<name>]` catalog entry, or its

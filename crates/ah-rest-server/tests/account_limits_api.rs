@@ -454,7 +454,7 @@ async fn start_server(api_key: Option<&str>) -> RunningServer {
 /// A server whose registry facts are derived on `facts_device` (AL6), when
 /// given; `None` derives nothing, as the AL3 tests expect.
 async fn start_server_with(api_key: Option<&str>, facts_device: Option<&str>) -> RunningServer {
-    start_server_full(api_key, facts_device, None, None).await
+    start_server_full(api_key, facts_device, None, None, None).await
 }
 
 /// A server like a device daemon's (AL11): its manual refresh runs on a real
@@ -462,7 +462,7 @@ async fn start_server_with(api_key: Option<&str>, facts_device: Option<&str>) ->
 /// registry's accounts, and the production Anthropic usage collector pointed
 /// at `provider_url`.
 async fn start_server_with_refresh(provider_url: &str) -> RunningServer {
-    start_server_full(None, None, Some(provider_url), None).await
+    start_server_full(None, None, Some(provider_url), None, None).await
 }
 
 async fn start_server_full(
@@ -470,6 +470,7 @@ async fn start_server_full(
     facts_device: Option<&str>,
     provider_url: Option<&str>,
     named_api_keys: Option<ah_rest_server::auth::NamedApiKeys>,
+    jwt_secret: Option<&str>,
 ) -> RunningServer {
     let temp = tempfile::tempdir().expect("tempdir");
     let credentials = CredentialsConfig {
@@ -491,6 +492,7 @@ async fn start_server_full(
         api_key: api_key.map(str::to_string),
         account_limits_manual_refresh: manual_refresh.clone(),
         named_api_keys,
+        jwt_secret: jwt_secret.map(str::to_string),
         ..ServerConfig::default()
     };
     let deps = DefaultServerDependencies::new_read_only(config.clone())
@@ -2395,7 +2397,7 @@ async fn e2e_a_named_key_binds_its_device_and_no_other_client_posts_as_it() {
         ("workstation-b".to_string(), KEY_B.to_string()),
     ])
     .expect("named keys");
-    let server = start_server_full(Some(API_KEY), None, None, Some(keys)).await;
+    let server = start_server_full(Some(API_KEY), None, None, Some(keys), None).await;
     let now = now_ms();
     let post = |authorization: String, device: Option<&'static str>, body| {
         let mut request = client()
@@ -2471,6 +2473,114 @@ async fn e2e_a_named_key_binds_its_device_and_no_other_client_posts_as_it() {
     assert_eq!(status, StatusCode::OK, "{body}");
 }
 
+/// Milestone AL16 review: a named per-client key is one device's identity. A
+/// key that bound a device id cannot bind a second one
+/// (`client_bound_to_another_device`), so the holder of one key cannot post
+/// as any number of devices, nor take the ids of devices that have not
+/// posted yet. A session exchanged for the key (`ah login`) is the same
+/// client: it posts as the key's device and as no other, and a session of
+/// another key is refused the device (`device_bound_elsewhere`). Nothing a
+/// refused batch carries is stored. As first implemented one key bound
+/// every device id it named.
+#[tokio::test]
+#[serial_test::parallel(env)]
+async fn e2e_a_named_key_binds_one_device_and_its_session_is_the_same_client() {
+    const KEY_A: &str = "al16-invented-named-key-one-a-8b3f";
+    const KEY_B: &str = "al16-invented-named-key-one-b-2d9c";
+    const JWT_SECRET: &str = "al16-invented-session-secret-long-enough-for-hs256-0042";
+    const DEVICE: &str = "a16000000000000000000000000000d1";
+    const OTHER_DEVICE: &str = "a16000000000000000000000000000d2";
+    let keys = ah_rest_server::auth::NamedApiKeys::new([
+        ("workstation-a".to_string(), KEY_A.to_string()),
+        ("workstation-b".to_string(), KEY_B.to_string()),
+    ])
+    .expect("named keys");
+    let server = start_server_full(Some(API_KEY), None, None, Some(keys), Some(JWT_SECRET)).await;
+    let base = server.base.clone();
+    let exchange = |key: &'static str| {
+        let request = client()
+            .post(format!("{base}/api/v1/auth/api-key/session"))
+            .header(header::AUTHORIZATION, format!("ApiKey {key}"))
+            .json(&serde_json::json!({}));
+        async move {
+            let (status, body, _) = read(request.send().await.expect("exchange")).await;
+            assert_eq!(status, StatusCode::OK, "the exchange: {body}");
+            serde_json::from_str::<Value>(&body).expect("the session")["access_token"]
+                .as_str()
+                .expect("an access token")
+                .to_string()
+        }
+    };
+    let now = now_ms();
+    let post = |authorization: String, device: &'static str, used: f64, seq: i64| {
+        let request = client()
+            .post(server.url("/observations:batch"))
+            .header(header::AUTHORIZATION, authorization)
+            .header(
+                ah_rest_api_contract::ACCOUNT_LIMITS_DEVICE_ID_HEADER,
+                device,
+            )
+            .json(&batch(
+                now,
+                vec![upload("claude:work-a", seq, now - 1_000 + seq * 100, used)],
+            ));
+        async move { read(request.send().await.expect("post a batch")).await }
+    };
+
+    let (status, body, _) = post(format!("ApiKey {KEY_A}"), DEVICE, 31.0, 1).await;
+    assert_eq!(status, StatusCode::OK, "the key binds its device: {body}");
+
+    let (status, body, _) = post(format!("ApiKey {KEY_A}"), OTHER_DEVICE, 99.0, 1).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "one key, one device: {body}");
+    assert!(body.contains("client_bound_to_another_device"), "{body}");
+
+    let session_a = exchange(KEY_A).await;
+    let (status, body, _) = post(format!("Bearer {session_a}"), DEVICE, 32.0, 2).await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "the key's session posts as its device: {body}"
+    );
+    let (status, body, _) = post(format!("Bearer {session_a}"), OTHER_DEVICE, 98.0, 1).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert!(body.contains("client_bound_to_another_device"), "{body}");
+
+    let session_b = exchange(KEY_B).await;
+    let (status, body, _) = post(format!("Bearer {session_b}"), DEVICE, 97.0, 3).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert!(body.contains("device_bound_elsewhere"), "{body}");
+
+    let store = AccountLimitStore::new(server.proxy_db.pool());
+    assert_eq!(
+        store
+            .device_ingest_progress(DEFAULT_TENANT_ID, OTHER_DEVICE)
+            .await
+            .expect("read"),
+        None,
+        "the refused device id is not bound"
+    );
+    let posted: Vec<_> = store
+        .latest_windows(DEFAULT_TENANT_ID, Some("claude:work-a"))
+        .await
+        .expect("read")
+        .into_iter()
+        .filter(|row| row.values.observed_at_ms >= now - 1_000)
+        .collect();
+    assert_eq!(posted.len(), 1);
+    assert_eq!(posted[0].values.device_id, DEVICE);
+    assert_eq!(
+        posted[0].values.used_percent,
+        Some(32.0),
+        "only the bound client's readings"
+    );
+    let progress = store
+        .device_ingest_progress(DEFAULT_TENANT_ID, DEVICE)
+        .await
+        .expect("read")
+        .expect("progress");
+    assert_eq!(progress.last_ingested_local_seq, 2);
+}
+
 /// Milestone AL16 review: a device that lost its database numbers its
 /// observations from 1 again. A batch reusing a number the server holds with
 /// another observation is `409 local_seq_conflict` with the server's highest
@@ -2487,7 +2597,7 @@ async fn e2e_a_reused_local_seq_is_a_conflict_and_a_replay_is_not() {
     let keys =
         ah_rest_server::auth::NamedApiKeys::new([("workstation-seq".to_string(), KEY.to_string())])
             .expect("named keys");
-    let server = start_server_full(Some(API_KEY), None, None, Some(keys)).await;
+    let server = start_server_full(Some(API_KEY), None, None, Some(keys), None).await;
     let now = now_ms();
     let post = |body: ah_rest_api_contract::AccountLimitObservationsBatch| {
         let request = client()

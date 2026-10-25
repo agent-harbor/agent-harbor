@@ -225,7 +225,8 @@ fn sync_error(error: RestClientError) -> SyncError {
                 None => SyncError::Refused {
                     status: status.as_u16(),
                     device_identity: details.detail.contains("device_identity_required")
-                        || details.detail.contains("device_bound_elsewhere"),
+                        || details.detail.contains("device_bound_elsewhere")
+                        || details.detail.contains("client_bound_to_another_device"),
                 },
             }
         }

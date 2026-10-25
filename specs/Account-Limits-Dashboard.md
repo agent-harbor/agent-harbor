@@ -2301,12 +2301,21 @@ Serves: AL-AREQ5.
     (`account_limit_sync_devices.client_name`, migration
     `20261025000300_account_limit_sync_device_clients`), and a later batch
     naming it under another client is refused `403 device_bound_elsewhere`.
-    A credential that names no client (the shared key, a per-user key, a
-    hosted session), a missing header and a malformed id are refused
-    `403 device_identity_required`. The binding is first-use: an operator
-    who reinstalls a machine under the same machine id keeps its key, and a
-    new key for an old device id needs the binding row removed on the
-    server.
+    A client binds one device id only (AL16 review: a unique index on
+    `(org_id, client_name)`, migration
+    `20261025000400_account_limit_sync_one_device_per_client`): a batch of
+    the key, or of a session exchanged for it, naming another id is refused
+    `403 client_bound_to_another_device`. Otherwise the holder of one key
+    could post as any number of devices and take the ids of devices that
+    have not posted yet, whose own keys would then be refused. A credential
+    that names no client (the shared key, a per-user key, a hosted session),
+    a missing header and a malformed id (anything but 1-128 lowercase
+    hexadecimal characters) are refused `403 device_identity_required`. The
+    binding is first-use and per organization: an operator who reinstalls a
+    machine under the same machine id keeps its key; a new key for an old
+    device id, or a new device id for an old key (a new machine id, or a
+    second OS user), needs the binding row removed on the server, or a key of
+    its own. Every refusal is logged to the `ah_audit` target.
 
 - **Executor → server.** A new `ExecutorControl` pull-RPC method,
   `ReportAccountLimitObservations { executor_id, batch }`, on the executor's

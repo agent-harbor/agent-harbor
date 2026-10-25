@@ -268,6 +268,10 @@ pub enum DeviceClientBinding {
     /// The device id is bound to another client, named here; the batch must
     /// be refused.
     BoundElsewhere(String),
+    /// The client has bound another device id, named here: a named key is
+    /// one device's identity (migration 20261025000400, AL16 review). The
+    /// batch must be refused, and nothing was bound.
+    ClientBoundToAnotherDevice(String),
 }
 
 /// A device's synchronization progress against one server
@@ -820,8 +824,10 @@ impl<'a> AccountLimitStore<'a> {
     /// Bind `device_id` of `org_id` to the client `client_name` (a named
     /// per-client API key) on the device's first batch, or check the binding
     /// a previous batch made (milestone AL16: the device identity of a REST
-    /// credential). A device id is bound to one client for good; a batch of
-    /// another client naming it is refused by the caller.
+    /// credential). A device id is bound to one client for good, and a client
+    /// to one device id (the AL16 review); a batch of another client naming
+    /// the device, or of the client naming another device, is refused by the
+    /// caller.
     pub async fn bind_device_client(
         &self,
         org_id: &str,
@@ -841,13 +847,41 @@ impl<'a> AccountLimitStore<'a> {
              ON CONFLICT (org_id, device_id) DO UPDATE SET client_name = excluded.client_name \
              WHERE account_limit_sync_devices.client_name IS NULL",
         );
-        sqlx::query(&bind)
+        let inserted = sqlx::query(&bind)
             .bind(org_id)
             .bind(device_id)
             .bind(now_ms)
             .bind(client_name)
             .execute(tx.as_mut())
-            .await?;
+            .await
+            .map_err(crate::Error::from);
+        match inserted {
+            Ok(_) => {}
+            // `account_limit_sync_devices_one_per_client` (migration
+            // 20261025000400): the client has bound another device id. The
+            // failed statement leaves nothing; the transaction is rolled back
+            // and the client's device read outside it.
+            Err(error) if is_unique_violation(&error) => {
+                drop(tx);
+                let other = portable(
+                    self.pool,
+                    "SELECT device_id FROM account_limit_sync_devices \
+                     WHERE org_id = ? AND client_name = ?",
+                )
+                .await?;
+                let bound: Option<String> = sqlx::query(&other)
+                    .bind(org_id)
+                    .bind(client_name)
+                    .fetch_optional(self.pool)
+                    .await?
+                    .map(|row| row.try_get("device_id"))
+                    .transpose()?;
+                return Ok(DeviceClientBinding::ClientBoundToAnotherDevice(
+                    bound.unwrap_or_default(),
+                ));
+            }
+            Err(error) => return Err(error),
+        }
         let read = portable_conn(
             tx.as_mut(),
             "SELECT client_name FROM account_limit_sync_devices \
