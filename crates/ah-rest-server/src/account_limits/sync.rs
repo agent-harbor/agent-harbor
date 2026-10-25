@@ -779,6 +779,95 @@ pub fn spawn_sync_worker(worker: SyncWorker) -> SyncWorkerHandle {
 mod tests {
     use super::*;
 
+    /// Spec § Secrets: what a device sends its server is window observations
+    /// only. Every field of a batch, an observation and a refreshed row is
+    /// on this list, so a field added to the wire types (a token, a cookie,
+    /// a response body) fails here until it is reviewed; and the device id
+    /// travels in a header, never in the payload.
+    #[test]
+    fn a_batch_carries_window_observations_and_nothing_else() {
+        let values = WindowValues {
+            account_id: "claude:work-a".to_string(),
+            agent: "claude".to_string(),
+            limit_provider: LimitProvider::Anthropic,
+            window_kind: WindowKind::Rolling5h,
+            scope: String::new(),
+            label: Some("Current session".to_string()),
+            used_percent: Some(42.0),
+            used: Some(1.0),
+            limit_value: Some(2.0),
+            unit: Some("messages".to_string()),
+            status: WindowStatus::Ok,
+            reset_at_ms: Some(2_000),
+            window_seconds: Some(18_000),
+            observed_at_ms: 1_000,
+            source: LimitSource::ProxyHeader,
+            source_detail: Some("anthropic-ratelimit-unified".to_string()),
+            device_id: "a16000000000000000000000000000ab".to_string(),
+            observation_id: ObservationId::generate(1_000),
+        };
+        let row = LimitObservationRow {
+            observation: ah_account_limits::WindowObservation {
+                values: values.clone(),
+                observed_at_raw_ms: 1_000,
+                reset_basis: ResetBasis::Relative,
+            },
+            local_seq: 7,
+            received_at_ms: 1_000,
+            future_skew: false,
+        };
+        let refreshed = ah_local_db::PulledWindowRow {
+            row: ah_local_db::LatestWindowRow {
+                values,
+                updated_at_ms: 1_000,
+            },
+            local_seq: Some(7),
+        };
+        let batch = AccountLimitObservationsBatch {
+            sent_at_ms: 1_000,
+            observations: vec![upload_of(&row)],
+            refreshed: vec![refreshed_upload_of(&refreshed)],
+        };
+        let json = serde_json::to_value(&batch).expect("encode");
+        let keys = |value: &serde_json::Value| -> Vec<String> {
+            let mut keys: Vec<String> =
+                value.as_object().expect("an object").keys().cloned().collect();
+            keys.sort();
+            keys
+        };
+        assert_eq!(keys(&json), ["observations", "refreshed", "sent_at_ms"]);
+        let observation_fields = [
+            "account_id",
+            "agent",
+            "label",
+            "limit_provider",
+            "limit_value",
+            "local_seq",
+            "observation_id",
+            "observed_at_raw_ms",
+            "reset_at_ms",
+            "reset_basis",
+            "scope",
+            "source",
+            "source_detail",
+            "status",
+            "unit",
+            "used",
+            "used_percent",
+            "window_kind",
+            "window_seconds",
+        ];
+        for list in ["observations", "refreshed"] {
+            for element in json[list].as_array().expect("a list") {
+                assert_eq!(keys(element), observation_fields, "{list}");
+            }
+        }
+        assert!(
+            !json.to_string().contains("a16000000000000000000000000000ab"),
+            "the device id is the header's, never the payload's"
+        );
+    }
+
     #[test]
     fn the_backoff_doubles_from_a_second_to_its_ceiling() {
         assert_eq!(wait_after(0), ROUND_PERIOD);

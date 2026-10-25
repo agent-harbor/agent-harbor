@@ -282,6 +282,55 @@ async fn seed_registry(home: &Path) {
         .expect("write the fixture registry");
 }
 
+/// Invented "secrets" a workstation's credential files hold; none may reach
+/// the server (spec § Secrets: a device syncs window observations only).
+const SECRET_MARKERS: [&str; 2] = [
+    "sk-ant-oat01-AL16MARKER-workstation-access-5e1d",
+    "sk-ant-ort01-AL16MARKER-workstation-refresh-9c2a",
+];
+
+/// Give `home`'s `work-a` a credential file holding [`SECRET_MARKERS`]. The
+/// `test-support` build sends any collector call it makes to the loopback
+/// discard port, so the invented token reaches no provider.
+async fn seed_secret_credentials(home: &Path) {
+    let credentials = CredentialsConfig {
+        ah_home_override: Some(home.to_path_buf()),
+        ..CredentialsConfig::default()
+    };
+    let data = serde_json::json!({ "claudeAiOauth": {
+        "accessToken": SECRET_MARKERS[0],
+        "refreshToken": SECRET_MARKERS[1],
+        "expiresAt": 4_102_444_800_000_u64,
+        "scopes": ["user:inference", "user:profile"]
+    }});
+    ah_credentials::storage::write_account_credentials(
+        &credentials,
+        &Account::new("work-a".to_string(), AgentSoftware::Claude),
+        &data,
+        None,
+        None,
+    )
+    .await
+    .expect("write the fixture credentials");
+}
+
+/// Fail when any file of the server's database holds a secret marker.
+fn assert_no_secret_in_database(home: &Path) {
+    for suffix in ["", "-wal", "-shm"] {
+        let path = home.join(format!("daemon.sqlite{suffix}"));
+        let Ok(bytes) = std::fs::read(&path) else {
+            continue;
+        };
+        for marker in SECRET_MARKERS {
+            assert!(
+                !bytes.windows(marker.len()).any(|window| window == marker.as_bytes()),
+                "{} holds a workstation's credential bytes",
+                path.display()
+            );
+        }
+    }
+}
+
 /// A free loopback port, so the server keeps its URL across a restart.
 fn free_port() -> u16 {
     std::net::TcpListener::bind("127.0.0.1:0")
@@ -528,6 +577,9 @@ async fn e2e_two_daemons_and_server_converge_on_latest_windows() {
     let hub = Hub::start().await;
     let a = workstation("al16-a-", &hub, KEY_A, DEVICE_A, 0).await;
     let b = workstation("al16-b-", &hub, KEY_B, DEVICE_B, 0).await;
+    for node in [&a, &b] {
+        seed_secret_credentials(node.home()).await;
+    }
     let now = now_ms();
     let reset = now + 2 * HOUR_MS;
     // A: work-a's 5-hour and weekly windows. B: a newer reading of work-a's
@@ -654,6 +706,11 @@ async fn e2e_two_daemons_and_server_converge_on_latest_windows() {
             .expect("the device's progress");
         assert_eq!(progress.last_ingested_local_seq, 2, "{device}");
     }
+    // Spec § Secrets: the workstations hold credentials; the server holds
+    // their windows and none of their bytes.
+    assert_no_secret_in_database(hub.node.home());
+    let served = serde_json::to_string(&list_s).expect("encode the list");
+    assert!(SECRET_MARKERS.iter().all(|marker| !served.contains(marker)));
 }
 
 /// The server is stopped while a daemon records 200 observations, then
