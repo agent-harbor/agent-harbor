@@ -11,7 +11,10 @@
  * with its `Google Account: <name> (<email>)` label, or the "Sign in" link to
  * `accounts.google.com`), the Angular chat shell (`chat-app`, `bard-sidenav`,
  * the `div.ql-editor` composer) and the `WIZ_global_data` bootstrap object
- * whose `SNlM0e` XSRF token the listing RPC sends. Signed-out visitors get a
+ * whose `SNlM0e` XSRF token the listing RPC sends and, on signed-in pages,
+ * whose account id keys (`S06Grb`, `W3Yyqf`, `qDCSke`) and email (`oPEP7c`)
+ * the sync host reads (`specs/Chat-History-Sync-State.md` §4.1.2; the key
+ * names and shapes are the live check's of 2026-10-25). Signed-out visitors get a
  * usable shell with an empty sidebar, which is why an empty listing proves
  * nothing. Identities and tokens are invented. The pages are served from the
  * real origins by request routing, so the host rules of `verifyLogin` run as
@@ -31,7 +34,36 @@ export const SIGNED_IN_USERNAME = 'Alex Example (alex.example@example.test)';
 
 const TRANSPARENT_GIF = 'data:image/gif;base64,R0lGODlhAQABAAAAACw=';
 
-const WIZ_BOOTSTRAP = `<script>window.WIZ_global_data = {"SNlM0e":"xsrf-fixture-token","cfb2h":"boq_assistant-bard-web-server_fixture","FdrFJe":"-1234567890"};</script>`;
+/** The signed-in fixture account's email, as `oPEP7c` and the account control carry it. */
+export const SIGNED_IN_EMAIL = 'alex.example@example.test';
+
+/**
+ * The signed-in fixture account's id: `S06Grb`, repeated in `W3Yyqf` and
+ * `qDCSke` as on the live page (`specs/Chat-History-Sync-State.md` §4.1.2).
+ * Invented, with the 21-digit shape of a Google account id.
+ */
+export const SIGNED_IN_ACCOUNT_ID = '104857600000000000021';
+
+/** `WIZ_global_data` of a page that is not signed in: no account keys. */
+const WIZ_WITHOUT_ACCOUNT: Record<string, string> = {
+  SNlM0e: 'xsrf-fixture-token',
+  cfb2h: 'boq_assistant-bard-web-server_fixture',
+  FdrFJe: '-1234567890',
+};
+
+/** `WIZ_global_data` of a signed-in page: the XSRF token, the account id keys and the email. */
+export const SIGNED_IN_WIZ: Readonly<Record<string, string>> = {
+  ...WIZ_WITHOUT_ACCOUNT,
+  S06Grb: SIGNED_IN_ACCOUNT_ID,
+  W3Yyqf: SIGNED_IN_ACCOUNT_ID,
+  qDCSke: SIGNED_IN_ACCOUNT_ID,
+  oPEP7c: SIGNED_IN_EMAIL,
+};
+
+/** The bootstrap script of `wiz`; a key whose value is `undefined` is left out. */
+function wizScript(wiz: Readonly<Record<string, string | undefined>>): string {
+  return `<script>window.WIZ_global_data = ${JSON.stringify(wiz)};</script>`;
+}
 
 /** The Gemini chat shell with an empty Recents sidebar, as both states render it. */
 function chatShell(extra = ''): string {
@@ -51,8 +83,12 @@ function chatShell(extra = ''): string {
 </chat-app>`;
 }
 
-function page(header: string, body: string): string {
-  return `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Google Gemini</title>${WIZ_BOOTSTRAP}</head>
+function page(
+  header: string,
+  body: string,
+  wiz: Readonly<Record<string, string | undefined>> = WIZ_WITHOUT_ACCOUNT,
+): string {
+  return `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Google Gemini</title>${wizScript(wiz)}</head>
 <body>
 <div class="boqOnegoogleliteOgbOneGoogleBar">
   <header class="gb_O" role="banner">
@@ -64,13 +100,33 @@ ${body}
 </body></html>`;
 }
 
-/** The account control of a signed-in One Google bar. */
-const ACCOUNT_CONTROL = `<div class="gb_z gb_ed gb_Hf gb_0">
-  <a class="gb_B gb_Za gb_0" aria-label="${SIGNED_IN_ACCOUNT_LABEL}" href="https://accounts.google.com/SignOutOptions?hl=en&amp;continue=https://gemini.google.com/app" role="button" tabindex="0"><img class="gb_P gbii" src="${TRANSPARENT_GIF}" alt="" aria-hidden="true" width="32" height="32"></a>
+/** The account control of a signed-in One Google bar, labelled `label`. */
+function accountControl(label: string): string {
+  return `<div class="gb_z gb_ed gb_Hf gb_0">
+  <a class="gb_B gb_Za gb_0" aria-label="${label}" href="https://accounts.google.com/SignOutOptions?hl=en&amp;continue=https://gemini.google.com/app" role="button" tabindex="0"><img class="gb_P gbii" src="${TRANSPARENT_GIF}" alt="" aria-hidden="true" width="32" height="32"></a>
 </div>`;
+}
+
+const ACCOUNT_CONTROL = accountControl(SIGNED_IN_ACCOUNT_LABEL);
+
+/**
+ * A signed-in Gemini page whose account has no conversations yet, with
+ * `wiz` as its `WIZ_global_data` (default {@link SIGNED_IN_WIZ}) and the
+ * account control labelled `accountLabel` (default
+ * {@link SIGNED_IN_ACCOUNT_LABEL}): the account id tests vary both.
+ */
+export function signedInGeminiPage(
+  opts: { wiz?: Readonly<Record<string, string | undefined>>; accountLabel?: string } = {},
+): string {
+  return page(
+    accountControl(opts.accountLabel ?? SIGNED_IN_ACCOUNT_LABEL),
+    chatShell(),
+    opts.wiz ?? SIGNED_IN_WIZ,
+  );
+}
 
 /** A signed-in Gemini page whose account has no conversations yet. */
-export const SIGNED_IN_EMPTY_PAGE = page(ACCOUNT_CONTROL, chatShell());
+export const SIGNED_IN_EMPTY_PAGE = signedInGeminiPage();
 
 /**
  * The signed-out Gemini landing: the bar's "Sign in" link starts the `v3`
