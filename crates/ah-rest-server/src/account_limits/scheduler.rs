@@ -752,7 +752,9 @@ struct Memory {
     /// (milestone AL23). A restart drops them.
     pending_exercises: HashMap<String, PendingExercise>,
     /// The start times of this device's exercise runs of the last day,
-    /// oldest first (`max-per-day`). A restart starts the count over.
+    /// oldest first (`max-per-day`), each reserved before its run starts
+    /// (the accounts of a tick take their turns concurrently). A restart
+    /// starts the count over.
     exercise_runs: VecDeque<i64>,
     /// The fallback exercise settings' problems last logged, so that each is
     /// logged when it appears rather than on every tick.
@@ -1629,14 +1631,32 @@ impl AccountLimitsScheduler {
         memory.exercise_problems = problems.clone();
     }
 
-    /// Whether another exercise run may start at `now_ms` under
-    /// `max-per-day`, counting the runs of the rolling day before it.
-    fn exercise_budget_left(&self, settings: &AccountLimitsSettings, now_ms: i64) -> bool {
-        let mut memory = self.memory.lock().unwrap_or_else(|poison| poison.into_inner());
+    /// Reserve one of the day's `max-per-day` exercise runs at `now_ms`, or
+    /// say there is none left, counting the runs (and reservations) of the
+    /// rolling day before it. The check and the reservation are one step
+    /// under the memory lock: a tick runs several accounts' turns at once,
+    /// and a run takes a while (an agent's screen, a browser page), so a
+    /// count taken now and written after the run would let every concurrent
+    /// turn pass it.
+    fn reserve_exercise_run(memory: &mut Memory, max_per_day: u32, now_ms: i64) -> bool {
         while memory.exercise_runs.front().is_some_and(|at| *at <= now_ms - EXERCISE_DAY_MS) {
             memory.exercise_runs.pop_front();
         }
-        memory.exercise_runs.len() < settings.fallback_exercise.max_per_day as usize
+        if memory.exercise_runs.len() >= max_per_day as usize {
+            return false;
+        }
+        // Kept oldest first: concurrent turns may read the clock out of order.
+        let at = memory.exercise_runs.partition_point(|run| *run <= now_ms);
+        memory.exercise_runs.insert(at, now_ms);
+        true
+    }
+
+    /// Give back a reservation of [`Self::reserve_exercise_run`] whose run
+    /// did not start.
+    fn release_exercise_run(memory: &mut Memory, now_ms: i64) {
+        if let Some(at) = memory.exercise_runs.iter().rposition(|run| *run == now_ms) {
+            memory.exercise_runs.remove(at);
+        }
     }
 
     /// The fallback exercise's part of an account's turn (module docs): a
@@ -1654,10 +1674,9 @@ impl AccountLimitsScheduler {
         let ratio = settings.fallback_exercise.ratio;
         let now_ms = self.deps.clock.now_ms();
         let pending = {
-            let has_budget = self.exercise_budget_left(settings, now_ms);
             let mut memory = self.memory.lock().unwrap_or_else(|poison| poison.into_inner());
-            if ratio <= 0.0 || !has_budget {
-                // Turned off, or the day's runs are spent: nothing waits.
+            if ratio <= 0.0 {
+                // Turned off: nothing waits.
                 memory.pending_exercises.remove(account_id);
                 return false;
             }
@@ -1690,16 +1709,23 @@ impl AccountLimitsScheduler {
                 );
                 return false;
             }
+            if !Self::reserve_exercise_run(
+                &mut memory,
+                settings.fallback_exercise.max_per_day,
+                now_ms,
+            ) {
+                // The day's runs are spent: nothing waits.
+                memory.pending_exercises.remove(account_id);
+                return false;
+            }
             pending
         };
         let Some((collector, state)) =
             self.exercise_candidate(account, collectors, pending.primary.rank, now_ms).await
         else {
-            self.memory
-                .lock()
-                .unwrap_or_else(|poison| poison.into_inner())
-                .pending_exercises
-                .remove(account_id);
+            let mut memory = self.memory.lock().unwrap_or_else(|poison| poison.into_inner());
+            Self::release_exercise_run(&mut memory, now_ms);
+            memory.pending_exercises.remove(account_id);
             return false;
         };
         let (result, _) = self
@@ -1713,19 +1739,19 @@ impl AccountLimitsScheduler {
             )
             .await;
         let mut memory = self.memory.lock().unwrap_or_else(|poison| poison.into_inner());
+        let ran = matches!(result, CallResult::Called(..));
+        if !ran {
+            Self::release_exercise_run(&mut memory, now_ms);
+        }
         match result {
             // The pacing or the host cap holds the fallback back: the
             // exercise waits (at most an hour after its draw).
-            CallResult::Spaced(_) | CallResult::Deferred(_) => false,
+            CallResult::Spaced(_) | CallResult::Deferred(_) => {}
             CallResult::Called(..) | CallResult::SkippedFresh => {
                 memory.pending_exercises.remove(account_id);
-                let ran = matches!(result, CallResult::Called(..));
-                if ran {
-                    memory.exercise_runs.push_back(now_ms);
-                }
-                ran
             }
         }
+        ran
     }
 
     /// The fallback an exercise of `account` runs: of the active collectors

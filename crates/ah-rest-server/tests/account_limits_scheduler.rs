@@ -3290,3 +3290,85 @@ async fn test_fallback_exercise_respects_enablement_and_pacing() {
     world.refresh().await;
     assert_eq!((screen.launches(), page.launches()), (2, 2));
 }
+
+/// Review of milestone AL23: `max-per-day` is a limit per device, and a
+/// tick runs up to eight accounts' turns at once. Three accounts, each with
+/// its own fallback, all draw on one tick with `max-per-day = 1`: exactly one
+/// exercise runs. As implemented, every turn checked the day's count before
+/// any of them had recorded its run, so all three ran.
+#[tokio::test]
+async fn test_fallback_exercise_max_per_day_holds_across_concurrent_accounts() {
+    let harness = Harness::new().await;
+    let config = CredentialsConfig {
+        ah_home_override: Some(harness.dir.path().to_path_buf()),
+        ..CredentialsConfig::default()
+    };
+    let names = ["work-a", "work-b", "work-c"];
+    let mut registry = AccountRegistry::new();
+    let accounts: Vec<Account> = names
+        .iter()
+        .map(|name| Account::new((*name).to_string(), AgentSoftware::Claude))
+        .collect();
+    for account in &accounts {
+        registry.add_account(account.clone());
+    }
+    ah_credentials::storage::save_registry(&config, &registry)
+        .await
+        .expect("write the fixture registry");
+    for account in &accounts {
+        write_credential(&config, account, 1).await;
+    }
+    let provider = UsageProvider::start().await;
+    provider.answer(
+        EXERCISE_SESSION,
+        EXERCISE_WEEK,
+        EXERCISE_SESSION_RESET,
+        EXERCISE_WEEK_RESET,
+    );
+    let fallbacks: Vec<Arc<ScriptedFallback>> = names
+        .iter()
+        .map(|name| {
+            // A real agent run takes seconds; meanwhile the other accounts'
+            // primaries answer and their turns reach the exercise.
+            Arc::new(
+                ScriptedFallback::new(
+                    "agent_screen",
+                    CollectorRank::AgentScreen,
+                    &format!("claude:{name}"),
+                    agreeing_screen(),
+                )
+                .taking(Duration::from_millis(300)),
+            )
+        })
+        .collect();
+    let mut collectors: Vec<Arc<dyn AccountLimitCollector>> = vec![Arc::new(
+        AnthropicOauthUsageCollector::with_base_url(&provider.url),
+    )];
+    collectors.extend(
+        fallbacks
+            .iter()
+            .map(|fallback| Arc::clone(fallback) as Arc<dyn AccountLimitCollector>),
+    );
+    let scheduler = harness
+        .scheduler(
+            exercise_settings(1.0, 1, false),
+            Arc::new(RegistryAccountSource::new(config)),
+            collectors,
+        )
+        .with_exercise_draw(Arc::new(SeededExerciseDraw::new(23)));
+
+    let report = scheduler.tick().await;
+    let launches: usize = fallbacks.iter().map(|fallback| fallback.launches()).sum();
+    assert_eq!(report.calls, 3, "every primary ran: {report:?}");
+    assert_eq!(
+        (report.exercises, launches),
+        (1, 1),
+        "one exercise per device per day: {report:?}"
+    );
+    // The day's one run is spent: the next refreshes exercise nothing.
+    harness.advance(30 * MINUTE);
+    assert_eq!(scheduler.tick().await.exercises, 0);
+    // Control: a day later each account may be exercised again, one a day.
+    harness.advance(24 * HOUR);
+    assert_eq!(scheduler.tick().await.exercises, 1);
+}

@@ -67,6 +67,7 @@ pub struct ScriptedFallback {
     rank: CollectorRank,
     account_id: String,
     spacing: Option<Duration>,
+    run_time: Duration,
     screen: Mutex<FallbackScreen>,
     launches: AtomicUsize,
 }
@@ -85,6 +86,7 @@ impl ScriptedFallback {
             rank,
             account_id: account_id.to_string(),
             spacing: None,
+            run_time: Duration::ZERO,
             screen: Mutex::new(screen),
             launches: AtomicUsize::new(0),
         }
@@ -93,6 +95,13 @@ impl ScriptedFallback {
     /// With its own pacing (the real fallbacks wait 15 minutes per account).
     pub fn paced(mut self, spacing: Duration) -> Self {
         self.spacing = Some(spacing);
+        self
+    }
+
+    /// Taking `run_time` (real time) per run, as a real agent or browser run
+    /// takes seconds: other accounts' turns of the same tick go on meanwhile.
+    pub fn taking(mut self, run_time: Duration) -> Self {
+        self.run_time = run_time;
         self
     }
 
@@ -167,6 +176,9 @@ impl AccountLimitCollector for ScriptedFallback {
         ctx: &CollectContext,
     ) -> Result<CollectedLimits, CollectError> {
         self.launches.fetch_add(1, Ordering::SeqCst);
+        if !self.run_time.is_zero() {
+            tokio::time::sleep(self.run_time).await;
+        }
         let screen = *self.screen.lock().expect("screen");
         let route = ScreenRoute::ClaudePrintUsage;
         let read = read_screen(
