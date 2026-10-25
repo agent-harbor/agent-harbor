@@ -16,6 +16,9 @@
 //! - `executor_restart_preserves_dedupe_and_epoch`
 //! - `non_idempotent_exec_redelivery_returns_stored_result`
 //! - `non_idempotent_exec_crash_in_started_reports_outcome_unknown`
+//! - `redelivered_execute_operation_never_runs_twice` (Graph-Workflows hosted
+//!   executions; real `InVmLocalServices` and `OperationRunner`, real
+//!   programs — no stub)
 //! - `internal_rpc_requires_signed_principal_and_rechecks_membership`
 //! - `command_dead_letters_after_exhausted_attempts`
 //! - `sse_resumes_from_durable_cursor_on_any_replica`
@@ -1347,6 +1350,200 @@ async fn non_idempotent_exec_dispatch_crash_reports_outcome_unknown() {
         exec_calls.load(Ordering::SeqCst),
         1,
         "no re-execution anywhere along the redelivery + worker path; log: {}",
+        log.display()
+    );
+}
+
+// ===========================================================================
+// 8c. redelivered_execute_operation_never_runs_twice
+//     (Graph-Workflows hosted executions: `ExecuteOperation` is journaled like
+//     `ExecuteAgent`)
+// ===========================================================================
+
+/// A fenced `ExecuteOperation` for `command_id` running `content` as a
+/// script in `cwd`.
+fn fenced_execute_operation(
+    command_id: &str,
+    shard: &str,
+    session_id: &str,
+    cwd: &std::path::Path,
+    content: &str,
+) -> FencedPullRpcRequest {
+    FencedPullRpcRequest {
+        fencing: RpcFencing {
+            cell_id: CELL.to_string(),
+            org_id: "org".to_string(),
+            shard_id: shard.to_string(),
+            shard_epoch: 1,
+            operation_id: command_id.to_string(),
+        },
+        request: PullRpcRequest::ExecuteOperation(
+            ah_executor_control_proto::OperationExecutionRequest {
+                session_id: session_id.to_string(),
+                task_id: "task-m5".to_string(),
+                operation_id: "op_0123456789abcdef0123456789abcdef".to_string(),
+                operation_key: "deploy/1".to_string(),
+                attempt: 1,
+                program: ah_executor_control_proto::OperationProgram::Script {
+                    path: "scripts/deploy.sh".to_string(),
+                    interpreter: "sh".to_string(),
+                    content: content.to_string(),
+                    digest: ah_rest_api_contract::workflow::bytes_digest(content.as_bytes()),
+                },
+                input: serde_json::json!({}),
+                cwd: cwd.display().to_string(),
+                timeout_seconds: Some(120),
+                sandbox: None,
+            },
+        ),
+    }
+}
+
+/// How many times a program recorded a run in `marker` (one line per run).
+fn runs_in(marker: &std::path::Path) -> usize {
+    std::fs::read_to_string(marker).map(|text| text.lines().count()).unwrap_or(0)
+}
+
+/// The executor's half of a hosted operation execution is journaled like an
+/// `ExecuteAgent`: the REAL fenced dispatch path over the REAL production
+/// services (`InVmLocalServices` with an `OperationRunner`), running real
+/// programs. A redelivery of a completed `ExecuteOperation` returns the
+/// journaled answer without running the program again; one whose program was
+/// running when the executor crashed (the dispatch aborted after `started`
+/// committed, the program killed, the boot recovery run over the same
+/// journal) answers `OutcomeUnknown` and runs nothing — so the dispatching
+/// replica blocks a non-idempotent operation instead of running it twice.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn redelivered_execute_operation_never_runs_twice() {
+    let log = m5_test_log("redelivered-execute-operation-never-runs-twice");
+    let (_db, pool) = fresh_pool().await;
+    let work = tempfile::tempdir().expect("work directory");
+    let shard = shard_id_for("org", "session", "0");
+    let services: Arc<dyn ah_cli::server::pull_rpc_dispatcher::LocalServices> = Arc::new(
+        ah_cli::server::in_vm_local_services::InVmLocalServices::new().with_operation_runner(
+            Arc::new(ah_cli::server::operation_runner::OperationRunner::new(
+                Arc::new(ah_rest_server::operation_registry::OperationsConfig::default()),
+                work.path().join("runs"),
+            )),
+        ),
+    );
+    let fence = ah_cli::server::pull_rpc_dispatcher::ExecutorEpochFence::new(pool.clone());
+
+    // ---- A completed execution, redelivered: the journaled answer, no rerun.
+    let done_marker = work.path().join("done.log");
+    let done_script = format!(
+        "echo run >> {}\nprintf '{{\"deployed\":true}}' > \"$AH_OPERATION_OUTPUT\"\n",
+        done_marker.display()
+    );
+    let first = ah_cli::server::pull_rpc_dispatcher::dispatch_fenced(
+        services.as_ref(),
+        &fence,
+        fenced_execute_operation("op-done", &shard, "s-done", work.path(), &done_script),
+    )
+    .await;
+    match &first {
+        ah_executor_control_proto::PullRpcResponse::OperationExited(exit) => assert_eq!(
+            exit.outcome,
+            ah_executor_control_proto::OperationOutcome::Exited {
+                result: Some(serde_json::json!({"deployed": true}))
+            },
+            "log: {}",
+            log.display()
+        ),
+        other => panic!(
+            "the first delivery runs the program: {other:?}; log: {}",
+            log.display()
+        ),
+    }
+    let redelivered = ah_cli::server::pull_rpc_dispatcher::dispatch_fenced(
+        services.as_ref(),
+        &fence,
+        fenced_execute_operation("op-done", &shard, "s-done", work.path(), &done_script),
+    )
+    .await;
+    assert_eq!(
+        serde_json::to_value(&redelivered).expect("encode the redelivered answer"),
+        serde_json::to_value(&first).expect("encode the first answer"),
+        "a redelivered completed execution returns the journaled answer; log: {}",
+        log.display()
+    );
+    assert_eq!(
+        runs_in(&done_marker),
+        1,
+        "a redelivered completed execution never runs its program again; log: {}",
+        log.display()
+    );
+
+    // ---- An execution interrupted by a crash, redelivered: OutcomeUnknown.
+    let crash_marker = work.path().join("crash.log");
+    let pid_file = work.path().join("crash.pid");
+    let crash_script = format!(
+        "echo $$ > {}\necho run >> {}\nexec sleep 120\n",
+        pid_file.display(),
+        crash_marker.display()
+    );
+    let task = {
+        let services = Arc::clone(&services);
+        let fence = ah_cli::server::pull_rpc_dispatcher::ExecutorEpochFence::new(pool.clone());
+        let request =
+            fenced_execute_operation("op-crash", &shard, "s-crash", work.path(), &crash_script);
+        tokio::spawn(async move {
+            ah_cli::server::pull_rpc_dispatcher::dispatch_fenced(services.as_ref(), &fence, request)
+                .await
+        })
+    };
+    let started_by = Instant::now() + std::time::Duration::from_secs(30);
+    while runs_in(&crash_marker) == 0 || !pid_file.exists() {
+        assert!(
+            Instant::now() < started_by,
+            "the program never started; log: {}",
+            log.display()
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    // The crash: the dispatch dies between `started` and its terminal journal
+    // write, and the program dies with the executor.
+    task.abort();
+    let _ = task.await;
+    let pid = std::fs::read_to_string(&pid_file).expect("read the program's pid");
+    let _ = std::process::Command::new("kill").args(["-9", pid.trim()]).status();
+    assert_eq!(
+        CommandJournalStore::new(&pool).get("op-crash").await.unwrap().unwrap().state,
+        JournalState::Started,
+        "the interrupted execution is journaled `started`; log: {}",
+        log.display()
+    );
+
+    let restarted = ah_cli::server::pull_rpc_dispatcher::ExecutorEpochFence::new(pool.clone());
+    assert_eq!(
+        restarted.recover_on_restart().await.unwrap(),
+        1,
+        "the boot recovery sweeps the interrupted execution; log: {}",
+        log.display()
+    );
+    let answer = ah_cli::server::pull_rpc_dispatcher::dispatch_fenced(
+        services.as_ref(),
+        &restarted,
+        fenced_execute_operation("op-crash", &shard, "s-crash", work.path(), &crash_script),
+    )
+    .await;
+    match answer {
+        ah_executor_control_proto::PullRpcResponse::OutcomeUnknown { command_id, .. } => {
+            assert_eq!(command_id, "op-crash");
+        }
+        other => panic!(
+            "a redelivered interrupted execution answers OutcomeUnknown, got {other:?}; log: {}",
+            log.display()
+        ),
+    }
+    // Had the redelivery started the program, it would have recorded its run
+    // at once; give it the time it would need.
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    assert_eq!(
+        runs_in(&crash_marker),
+        1,
+        "a redelivered interrupted execution never runs its program again; log: {}",
         log.display()
     );
 }

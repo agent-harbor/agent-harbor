@@ -1297,6 +1297,25 @@ impl AgentExecutor for ClaudeAgent {
         {
             cmd.arg("--session-id");
             cmd.arg(conversation_id);
+
+            // Claude Code refuses `--session-id` together with a passthrough
+            // `--resume`/`--continue` unless `--fork-session` is also given
+            // ("--session-id can only be used with --continue or --resume if
+            // --fork-session is also specified"). When the operator resumes or
+            // continues through the passthrough, the pinned `--session-id`
+            // becomes the id of the *forked* session, so fork rather than let
+            // the launch abort: Claude Code adopts `conversation_id` as the new
+            // session's id and the LLM proxy's `X-Claude-Code-Session-Id`
+            // correlation is preserved. Skip it if the operator already passed
+            // `--fork-session`.
+            if crate::passthrough_args::claude_resumes_or_continues(&config.passthrough_args)
+                && !crate::passthrough_args::contains_option(
+                    &config.passthrough_args,
+                    &crate::passthrough_args::CLAUDE_FORK_SESSION,
+                )
+            {
+                cmd.arg("--fork-session");
+            }
         }
 
         // The dedicated system-prompt channel
@@ -3758,6 +3777,43 @@ mod tests {
         assert_exactly_the_rule(&settings, "host HOME");
         assert!(settings["hooks"]["PostToolUse"].is_array(), "{settings}");
         assert_pinned(&args, "host HOME");
+        assert!(
+            !args.iter().any(|a| a == "--fork-session"),
+            "host HOME: no passthrough resume, so no --fork-session: {args:?}"
+        );
+
+        // A passthrough `--resume` alongside the pinned `--session-id`: the
+        // launcher adds `--fork-session` so Claude Code accepts the
+        // combination (and adopts the pinned id as the forked session's id)
+        // instead of aborting with "--session-id can only be used with
+        // --continue or --resume if --fork-session is also specified".
+        let mut config = snapshot_hook_launch_config(real_home.path(), work.path());
+        config.monitor_bootstrap = Some(launch.clone());
+        config.passthrough_args = vec!["--resume".into(), conversation.into()];
+        let cmd = agent.prepare_launch(config).await.unwrap();
+        let args = args_of(&cmd);
+        assert_pinned(&args, "resume + pinned id");
+        assert_eq!(
+            args.iter().filter(|a| *a == "--fork-session").count(),
+            1,
+            "resume + pinned id: exactly one --fork-session: {args:?}"
+        );
+
+        // The operator already passed `--fork-session`: it is not duplicated.
+        let mut config = snapshot_hook_launch_config(real_home.path(), work.path());
+        config.monitor_bootstrap = Some(launch.clone());
+        config.passthrough_args = vec![
+            "--resume".into(),
+            conversation.into(),
+            "--fork-session".into(),
+        ];
+        let cmd = agent.prepare_launch(config).await.unwrap();
+        let args = args_of(&cmd);
+        assert_eq!(
+            args.iter().filter(|a| *a == "--fork-session").count(),
+            1,
+            "operator-supplied --fork-session is not duplicated: {args:?}"
+        );
 
         // Not armed: no rule anywhere, no pinned conversation.
         let plain_home = TempDir::new().unwrap();

@@ -671,6 +671,20 @@ impl LocalServices for RetainingLocalServices {
         self.inner.on_goodbye(executor_id, reason).await;
     }
 
+    async fn execute_operation(
+        &self,
+        request: ah_executor_control_proto::OperationExecutionRequest,
+    ) -> Result<ah_executor_control_proto::OperationExitPayload, PullRpcError> {
+        // An operation's program runs in a task of its own on the executor
+        // (`crate::server::operation_runner`), and its journaled result is
+        // what a redelivery returns: no retention of its own is needed.
+        self.inner.execute_operation(request).await
+    }
+
+    async fn cancel_operation(&self, session_id: &str) -> Result<(), PullRpcError> {
+        self.inner.cancel_operation(session_id).await
+    }
+
     async fn execute_agent(
         &self,
         request: ExecuteAgentRequest<'_>,

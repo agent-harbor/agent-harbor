@@ -170,6 +170,7 @@ async fn run_deprecated_enroll(args: agent::enroll::EnrollArgs) -> anyhow::Resul
         // reconciliation must never touch it.
         source: EnrollmentSource::Operator,
         last_error: None,
+        operations_config: None,
     });
     registry.save_atomic(&paths.registry_path())?;
 

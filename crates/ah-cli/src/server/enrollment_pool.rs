@@ -1582,7 +1582,17 @@ async fn drive_connection(
     let hello_ident = derive_hello_identity(entry).await;
     // Self-Hosted-Fleet M4: the executor-feature inventory this Hello carries.
     // Only the first connection waits for the probes; see `FeatureAdvertiser`.
-    let features = features.for_hello(name).await;
+    let mut features = features.for_hello(name).await;
+    // This executor runs task operations' pinned programs for the
+    // enrollment's organization, and says so in its `Hello`
+    // (`operations.program`, Executor-Enrollment §6.8): only an executor that
+    // advertises it is ever placed an operation's execution. The runner's own
+    // descriptor (with the enrollment's registered workflow commands) is the
+    // authority, so it replaces any same-named manifest entry.
+    let operation_runner = Arc::new(operation_runner_for(name, entry));
+    let operation_feature = operation_runner.feature();
+    features.retain(|feature| feature.name != operation_feature.name);
+    features.push(operation_feature);
 
     match send_hello_and_await_ack(name, conn, &hello_ident, features).await {
         Ok(HelloOutcome::Accepted) => {}
@@ -1723,7 +1733,8 @@ async fn drive_connection(
         // One hosted-workspace state per executor process, shared by every
         // connection: its write locks and its snapshot store outlive a
         // reconnect, and two connections never open the store twice.
-        .with_workspace_state(workspace_state);
+        .with_workspace_state(workspace_state)
+        .with_operation_runner(operation_runner);
     if let Some(cwd) = default_cwd {
         in_vm_services = in_vm_services.with_default_cwd(cwd);
     }
@@ -2075,6 +2086,37 @@ async fn advertised_features(
         features.push(vault_device);
     }
     features
+}
+
+/// The runner of task operations' programs for `entry`'s organization, with
+/// the workflow commands its `operations-config` registers. A registry that
+/// cannot be read is logged and replaced by an empty one: the executor still
+/// runs `script` operations, and never advertises a workflow command it could
+/// not verify.
+fn operation_runner_for(
+    name: &str,
+    entry: &EnrollmentEntry,
+) -> crate::server::operation_runner::OperationRunner {
+    let registry = match entry.operations_config.as_deref() {
+        None => ah_rest_server::operation_registry::OperationsConfig::default(),
+        Some(path) => {
+            match ah_rest_server::operation_registry::OperationsConfig::load_executor_registry(path)
+            {
+                Ok(registry) => registry,
+                Err(error) => {
+                    warn!(
+                        component = "ah-enrollment-pool",
+                        enrollment = %name,
+                        %error,
+                        "the enrollment's operations-config cannot be read; advertising no \
+                         workflow commands"
+                    );
+                    ah_rest_server::operation_registry::OperationsConfig::default()
+                }
+            }
+        }
+    };
+    crate::server::operation_runner::OperationRunner::for_this_process(Arc::new(registry))
 }
 
 async fn send_hello_and_await_ack(

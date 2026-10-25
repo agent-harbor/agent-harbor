@@ -268,6 +268,11 @@ pub struct InVmLocalServices {
     /// ([`crate::server::executor_workspace`]). Shared by every clone, so the
     /// compare-and-set of a write holds across the connection's streams.
     pub workspace: Arc<crate::server::executor_workspace::ExecutorWorkspaceState>,
+    /// Runs task operations' pinned programs (`ExecuteOperation`) when this
+    /// executor offers them (`operations.program`); `None` refuses them as
+    /// `not_implemented`, and such an executor never advertises the
+    /// capability.
+    pub operation_runner: Option<Arc<crate::server::operation_runner::OperationRunner>>,
 }
 
 impl std::fmt::Debug for InVmLocalServices {
@@ -439,6 +444,16 @@ impl InVmLocalServices {
 
     pub fn with_vm_id(mut self, vm_id: String) -> Self {
         self.vm_id = Some(vm_id);
+        self
+    }
+
+    /// Run task operations' pinned programs with `runner`
+    /// (`ExecuteOperation`, `CancelOperation`).
+    pub fn with_operation_runner(
+        mut self,
+        runner: Arc<crate::server::operation_runner::OperationRunner>,
+    ) -> Self {
+        self.operation_runner = Some(runner);
         self
     }
 
@@ -4384,6 +4399,30 @@ impl LocalServices for InVmLocalServices {
             op,
         )
         .await
+    }
+
+    async fn execute_operation(
+        &self,
+        request: ah_executor_control_proto::OperationExecutionRequest,
+    ) -> Result<ah_executor_control_proto::OperationExitPayload, PullRpcError> {
+        match self.operation_runner.as_ref() {
+            Some(runner) => runner.execute(request).await,
+            None => Err(PullRpcError::not_implemented(
+                "execute_operation: this executor does not run operation programs",
+            )),
+        }
+    }
+
+    async fn cancel_operation(&self, session_id: &str) -> Result<(), PullRpcError> {
+        match self.operation_runner.as_ref() {
+            Some(runner) => {
+                runner.cancel(session_id);
+                Ok(())
+            }
+            None => Err(PullRpcError::not_implemented(
+                "cancel_operation: this executor does not run operation programs",
+            )),
+        }
     }
 
     async fn get_session_diff(&self, session_id: &str) -> Result<SessionDiffPayload, PullRpcError> {

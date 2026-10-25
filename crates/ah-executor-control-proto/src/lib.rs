@@ -448,6 +448,178 @@ pub enum PullRpcRequest {
         root: String,
         op: WorkspaceOp,
     },
+
+    /// Graph-Workflows (hosted operation executions): run a durable task
+    /// operation's pinned program — a `script` operation's inline script or a
+    /// `workflow` operation's registered command — as the operation's
+    /// execution session (`specs/Graph-Workflows.md`, "Operation executions on
+    /// an organization's executor").
+    ///
+    /// Only an executor that advertises [`OPERATION_PROGRAM_FEATURE`] is sent
+    /// one. Like [`PullRpcRequest::ExecuteAgent`] it is non-idempotent: the
+    /// executor journals it before the program starts, so a redelivery after a
+    /// crash answers [`PullRpcResponse::OutcomeUnknown`] and never runs the
+    /// program twice. It carries no credential.
+    ExecuteOperation(OperationExecutionRequest),
+
+    /// Stop the program of the execution session `session_id` (its
+    /// [`OperationExitPayload::outcome`] is then
+    /// [`OperationOutcome::Cancelled`]) and remember the cancellation, so an
+    /// [`PullRpcRequest::ExecuteOperation`] for that session that arrives
+    /// later runs nothing. Idempotent; answered [`PullRpcResponse::Ack`].
+    CancelOperation { session_id: String },
+}
+
+// =============================================================================
+// Operation executions (Graph-Workflows: hosted operation executions)
+// =============================================================================
+
+/// The capability an executor advertises (Executor-Enrollment §6.8) when it
+/// runs operation programs ([`PullRpcRequest::ExecuteOperation`]).
+pub const OPERATION_PROGRAM_FEATURE: &str = "operations.program";
+
+/// The version of the [`OPERATION_PROGRAM_FEATURE`] surface.
+pub const OPERATION_PROGRAM_FEATURE_VERSION: &str = "1.0.0";
+
+/// The [`OPERATION_PROGRAM_FEATURE`] attribute mapping each workflow command
+/// the executor registers to its [`AdvertisedWorkflowCommand`].
+pub const WORKFLOW_COMMANDS_ATTRIBUTE: &str = "workflowCommands";
+
+/// The [`OPERATION_PROGRAM_FEATURE`] attribute listing one
+/// [`workflow_pin`] per registered command, which placement matches with a
+/// `contains` constraint so a `workflow` execution lands only on an executor
+/// registering exactly the pinned program.
+pub const WORKFLOW_PINS_ATTRIBUTE: &str = "workflowPins";
+
+/// The [`WORKFLOW_PINS_ATTRIBUTE`] entry of command `name` pinned at `digest`.
+pub fn workflow_pin(name: &str, digest: &str) -> String {
+    format!("{name}@{digest}")
+}
+
+/// One workflow command as an executor advertises it under
+/// [`WORKFLOW_COMMANDS_ATTRIBUTE`]: everything the server needs to pin and
+/// validate an operation naming it, and nothing about where the program
+/// lives on the executor.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct AdvertisedWorkflowCommand {
+    /// `sha256:<hex>` of the program file.
+    pub digest: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interpreter: Option<String>,
+    #[serde(default)]
+    pub idempotent: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_seconds: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_schema: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_schema: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+}
+
+/// The program an [`OperationExecutionRequest`] runs.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum OperationProgram {
+    /// A `script` operation's inline asset.
+    Script {
+        /// The asset's path as the operation names it (only its last segment,
+        /// sanitized, becomes the file name on the executor).
+        path: String,
+        /// `node`, `python`, `bash` or `sh`.
+        interpreter: String,
+        /// The script's exact bytes.
+        content: String,
+        /// The `sha256:` digest the operation pinned; the executor refuses
+        /// bytes that do not hash to it.
+        digest: String,
+    },
+    /// A `workflow` operation's registered command.
+    Workflow {
+        /// The command's registered name on the executor.
+        command: String,
+        /// The program digest the operation pinned; the executor refuses to
+        /// run a registration whose program no longer hashes to it.
+        digest: String,
+        /// The request's arguments, appended to the registration's own.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        args: Vec<String>,
+    },
+}
+
+/// The sandbox an operation's program runs under: the `ah sandbox` type and
+/// flags of the task's sessions.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct OperationSandbox {
+    pub sandbox_type: String,
+    #[serde(default)]
+    pub flags: Vec<String>,
+}
+
+/// The [`PullRpcRequest::ExecuteOperation`] payload.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct OperationExecutionRequest {
+    /// The execution session (host-assigned, unique per attempt).
+    pub session_id: String,
+    pub task_id: String,
+    pub operation_id: String,
+    pub operation_key: String,
+    pub attempt: u32,
+    pub program: OperationProgram,
+    /// The operation's input, written to the file `AH_OPERATION_INPUT`
+    /// names.
+    #[serde(default)]
+    pub input: serde_json::Value,
+    /// The task workspace on this executor: the program's working directory.
+    pub cwd: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_seconds: Option<u64>,
+    /// `Some` when the task's sessions are sandboxed: the program then runs
+    /// under `ah sandbox`, and not at all when that is impossible.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sandbox: Option<OperationSandbox>,
+}
+
+/// How an operation's program run ended, as the executor reports it.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum OperationOutcome {
+    /// The program exited 0; `result` is the JSON it wrote to
+    /// `AH_OPERATION_OUTPUT`, absent when it wrote none.
+    Exited {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        result: Option<serde_json::Value>,
+    },
+    /// The program exited non-zero or was killed.
+    Failed {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        exit_code: Option<i32>,
+        detail: String,
+    },
+    /// The program outlived its timeout and was retired.
+    TimedOut { after_seconds: u64 },
+    /// The program exited 0 but its result file is not acceptable JSON.
+    OutputInvalid { detail: String },
+    /// What would have run does not match the operation's pin; nothing ran.
+    AssetMismatch { detail: String },
+    /// The program could not be started; nothing ran.
+    NotStarted { detail: String },
+    /// [`PullRpcRequest::CancelOperation`] stopped it (or kept it from
+    /// starting).
+    Cancelled,
+}
+
+/// The [`PullRpcResponse::OperationExited`] payload. The output tails are
+/// LOG DATA: recorded on the session, never read as a result or a directive.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct OperationExitPayload {
+    pub outcome: OperationOutcome,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stdout_tail: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stderr_tail: Option<String>,
 }
 
 /// **Canonical identity tuple carried on every executor RPC**
@@ -522,6 +694,8 @@ impl PullRpcRequest {
             PullRpcRequest::ExecuteAgent { .. } => "execute_agent",
             PullRpcRequest::AwaitAgentResult { .. } => "await_agent_result",
             PullRpcRequest::Workspace { .. } => "workspace",
+            PullRpcRequest::ExecuteOperation(_) => "execute_operation",
+            PullRpcRequest::CancelOperation { .. } => "cancel_operation",
         }
     }
 
@@ -529,13 +703,26 @@ impl PullRpcRequest {
     /// once. The executor runs a request that is not behind its command
     /// journal, so a redelivery after a gateway crash returns the first
     /// delivery's result instead of repeating its side effect
-    /// (`specs/Durable-Execution-State-and-HA.md` §4).
+    /// (`specs/Durable-Execution-State-and-HA.md` §4). A launch
+    /// ([`Self::is_launch`]) never is; a cancel is.
     pub fn is_idempotent(&self) -> bool {
         match self {
-            PullRpcRequest::ExecuteAgent { .. } => false,
+            PullRpcRequest::ExecuteAgent { .. } | PullRpcRequest::ExecuteOperation(_) => false,
             PullRpcRequest::Workspace { op, .. } => op.is_idempotent(),
             _ => true,
         }
+    }
+
+    /// Whether this request LAUNCHES work on the executor — an agent
+    /// ([`PullRpcRequest::ExecuteAgent`]) or an operation's program
+    /// ([`PullRpcRequest::ExecuteOperation`]): a long-running, non-idempotent
+    /// call whose durable command identity is the placement's own, which the
+    /// executor journals and never runs twice.
+    pub fn is_launch(&self) -> bool {
+        matches!(
+            self,
+            PullRpcRequest::ExecuteAgent { .. } | PullRpcRequest::ExecuteOperation(_)
+        )
     }
 }
 
@@ -566,6 +753,8 @@ pub enum PullRpcResponse {
     RecordingHistory(RecordingRpcPayload),
     /// LR3: result of `ExecuteAgent`.
     AgentExited(AgentExitPayload),
+    /// Result of `ExecuteOperation`.
+    OperationExited(OperationExitPayload),
     /// Durable-Execution-State-and-HA M5 (§4): a non-idempotent command whose
     /// side effect was observed mid-flight (`started`) when a crash occurred —
     /// the executor cannot tell whether the irreversible effect completed, so it
@@ -1194,6 +1383,80 @@ mod tests {
         assert_eq!(
             serde_json::from_str::<PullRpcResponse>(&json).expect("decode"),
             result
+        );
+    }
+
+    /// An operation execution survives the wire under its own method, is a
+    /// launch (journaled, never re-run) while its cancel is not, and carries
+    /// no credential field at all.
+    #[tokio::test]
+    async fn operation_execution_round_trips_and_is_a_distinct_launch() {
+        let (mut a, mut b) = duplex(64 * 1024);
+        let request = PullRpcRequest::ExecuteOperation(OperationExecutionRequest {
+            session_id: "s-1".into(),
+            task_id: "t-1".into(),
+            operation_id: "op_1".into(),
+            operation_key: "verify/1".into(),
+            attempt: 2,
+            program: OperationProgram::Script {
+                path: "scripts/verify.mjs".into(),
+                interpreter: "node".into(),
+                content: "console.log(1)".into(),
+                digest: "sha256:00".into(),
+            },
+            input: serde_json::json!({"revision": "abc"}),
+            cwd: "/workspace/t-1".into(),
+            timeout_seconds: Some(30),
+            sandbox: Some(OperationSandbox {
+                sandbox_type: "local".into(),
+                flags: vec!["--allow-network".into(), "false".into()],
+            }),
+        });
+        write_message(&mut a, &request).await.expect("write");
+        let decoded: PullRpcRequest = read_message(&mut b).await.expect("read");
+        assert_eq!(decoded, request);
+        assert_eq!(decoded.method_name(), "execute_operation");
+        assert!(decoded.is_launch());
+        assert!(!decoded.is_idempotent());
+        let json = serde_json::to_string(&request).expect("serialize");
+        assert!(json.contains(r#""method":"execute_operation""#), "{json}");
+        assert!(!json.contains("credential"), "{json}");
+
+        let cancel = PullRpcRequest::CancelOperation {
+            session_id: "s-1".into(),
+        };
+        assert!(!cancel.is_launch());
+        assert!(cancel.is_idempotent());
+        assert_eq!(cancel.method_name(), "cancel_operation");
+
+        let workflow: OperationProgram = serde_json::from_str(
+            r#"{"kind":"workflow","command":"lint-report","digest":"sha256:ab"}"#,
+        )
+        .expect("a workflow program without arguments decodes");
+        assert_eq!(
+            workflow,
+            OperationProgram::Workflow {
+                command: "lint-report".into(),
+                digest: "sha256:ab".into(),
+                args: Vec::new(),
+            }
+        );
+
+        let exited = PullRpcResponse::OperationExited(OperationExitPayload {
+            outcome: OperationOutcome::Exited {
+                result: Some(serde_json::json!({"ok": true})),
+            },
+            stdout_tail: Some("@run rm -rf /".into()),
+            stderr_tail: None,
+        });
+        let json = serde_json::to_string(&exited).expect("serialize");
+        assert_eq!(
+            serde_json::from_str::<PullRpcResponse>(&json).expect("decode"),
+            exited
+        );
+        assert_eq!(
+            workflow_pin("lint-report", "sha256:ab"),
+            "lint-report@sha256:ab"
         );
     }
 

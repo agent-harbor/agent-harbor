@@ -1420,6 +1420,7 @@ mod tests {
             state: EnrollmentState::Active,
             source: EnrollmentSource::Operator,
             last_error: None,
+            operations_config: None,
         }
     }
 

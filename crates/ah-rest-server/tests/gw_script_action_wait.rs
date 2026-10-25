@@ -504,10 +504,8 @@ impl ExecutorReplica {
         let config = fleet.config(None);
         let (ready_tx, ready_rx) = std::sync::mpsc::channel::<anyhow::Result<Replica>>();
         let (crash_tx, crash_rx) = std::sync::mpsc::channel::<()>();
-        let thread = std::thread::Builder::new()
-            .name("gw2-executor-replica".to_string())
-            .stack_size(16 * 1024 * 1024)
-            .spawn(move || {
+        let thread = std::thread::Builder::new().name("gw2-executor-replica".to_string()).spawn(
+            move || {
                 let runtime = match tokio::runtime::Builder::new_multi_thread().enable_all().build()
                 {
                     Ok(runtime) => runtime,
@@ -543,7 +541,8 @@ impl ExecutorReplica {
                 // running program (whose process group is killed as its
                 // owner is dropped) — is dropped where it stands.
                 runtime.shutdown_background();
-            })?;
+            },
+        )?;
         let replica = ready_rx
             .recv_timeout(Duration::from_secs(60))
             .map_err(|err| anyhow::anyhow!("executor replica did not start: {err}"))??;
@@ -1282,9 +1281,6 @@ async fn run_driver(
 // The milestone verification
 // ---------------------------------------------------------------------------
 
-/// The scenario is one long async body whose future is larger than a test
-/// thread's default stack in an unoptimized build, so it runs on a dedicated
-/// thread with an explicit stack and its own runtime.
 #[test]
 fn e2e_gw_script_action_and_wait_recovery() -> anyhow::Result<()> {
     // The n8n action's credential lives in the server's environment and is
@@ -1293,17 +1289,7 @@ fn e2e_gw_script_action_and_wait_recovery() -> anyhow::Result<()> {
     // SAFETY-equivalent note (edition 2021): no other thread reads the
     // environment yet.
     std::env::set_var("GW2_N8N_TOKEN", "n8n-test-token");
-    std::thread::Builder::new()
-        .name("gw2-e2e".to_string())
-        .stack_size(64 * 1024 * 1024)
-        .spawn(|| {
-            tokio::runtime::Builder::new_multi_thread()
-                .enable_all()
-                .build()?
-                .block_on(Box::pin(scenario()))
-        })?
-        .join()
-        .map_err(|_| anyhow::anyhow!("the scenario thread panicked"))?
+    run_scenario(scenario())
 }
 
 async fn scenario() -> anyhow::Result<()> {
@@ -3112,17 +3098,7 @@ fn e2e_gw_operation_progress_without_polling() -> anyhow::Result<()> {
     // As in the main scenario: the n8n action's credential, set before any
     // runtime or server thread exists (each nextest test is its own process).
     std::env::set_var("GW2_N8N_TOKEN", "n8n-test-token");
-    std::thread::Builder::new()
-        .name("gw2-progress".to_string())
-        .stack_size(64 * 1024 * 1024)
-        .spawn(|| {
-            tokio::runtime::Builder::new_multi_thread()
-                .enable_all()
-                .build()?
-                .block_on(Box::pin(progress_scenario()))
-        })?
-        .join()
-        .map_err(|_| anyhow::anyhow!("the scenario thread panicked"))?
+    run_scenario(progress_scenario())
 }
 
 async fn progress_scenario() -> anyhow::Result<()> {
@@ -3683,17 +3659,7 @@ fn e2e_gw_progress_driver_races_reads_during_recovery() -> anyhow::Result<()> {
     // As in the main scenario: the n8n action's credential, set before any
     // runtime or server thread exists (each nextest test is its own process).
     std::env::set_var("GW2_N8N_TOKEN", "n8n-test-token");
-    std::thread::Builder::new()
-        .name("gw2-race".to_string())
-        .stack_size(64 * 1024 * 1024)
-        .spawn(|| {
-            tokio::runtime::Builder::new_multi_thread()
-                .enable_all()
-                .build()?
-                .block_on(Box::pin(race_scenario()))
-        })?
-        .join()
-        .map_err(|_| anyhow::anyhow!("the scenario thread panicked"))?
+    run_scenario(race_scenario())
 }
 
 async fn race_scenario() -> anyhow::Result<()> {
@@ -4036,23 +4002,18 @@ async fn race_scenario() -> anyhow::Result<()> {
 // Deterministic windows: a held-back event, and an answer racing its request
 // ---------------------------------------------------------------------------
 
-/// Runs `scenario` on a multi-threaded runtime of its own, as the scenarios
-/// above do.
-fn run_scenario<F>(name: &str, scenario: F) -> anyhow::Result<()>
+/// Runs `scenario` on a multi-threaded runtime of its own, built on the
+/// test's thread. A test builds the runtime itself, rather than through
+/// `#[tokio::test]`, so the scenarios that name the n8n credential can set it
+/// in the environment before any runtime thread exists.
+fn run_scenario<F>(scenario: F) -> anyhow::Result<()>
 where
-    F: std::future::Future<Output = anyhow::Result<()>> + Send + 'static,
+    F: std::future::Future<Output = anyhow::Result<()>>,
 {
-    std::thread::Builder::new()
-        .name(name.to_string())
-        .stack_size(64 * 1024 * 1024)
-        .spawn(|| {
-            tokio::runtime::Builder::new_multi_thread()
-                .enable_all()
-                .build()?
-                .block_on(Box::pin(scenario))
-        })?
-        .join()
-        .map_err(|_| anyhow::anyhow!("the scenario thread panicked"))?
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?
+        .block_on(scenario)
 }
 
 /// A fleet whose replicas never drive (one pass an hour, the first at boot
@@ -4089,7 +4050,7 @@ fn undriven_fleet(temp: &Path) -> anyhow::Result<Fleet> {
 /// exactly between the two writes, which no sleep could place).
 #[test]
 fn a_read_of_the_later_wait_serves_the_earlier_holder_with_the_driver_off() -> anyhow::Result<()> {
-    run_scenario("gw2-serve-holders", async {
+    run_scenario(async {
         let mut log = TestLog::new("read-serves-earlier-holder");
         let temp = tempfile::tempdir()?;
         let fleet = undriven_fleet(temp.path())?;
@@ -4253,7 +4214,7 @@ impl FeedbackRespondProbe for HeldAnswers {
 /// the test moves the request.
 #[test]
 fn a_late_answer_racing_its_requests_expiry_or_withdrawal_is_a_conflict() -> anyhow::Result<()> {
-    run_scenario("gw2-answer-race", async {
+    run_scenario(async {
         let mut log = TestLog::new("answer-races-expiry");
         let temp = tempfile::tempdir()?;
         let fleet = undriven_fleet(temp.path())?;

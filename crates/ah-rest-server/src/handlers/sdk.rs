@@ -586,16 +586,17 @@ pub struct SendNotificationResponse {
 }
 
 pub async fn discover_sdk(
+    Extension(tenant_ctx): Extension<TenantContext>,
     Extension(sdk): Extension<SdkAuthContext>,
     State(state): State<AppState>,
 ) -> ServerResult<Json<SdkCapabilitiesResponse>> {
+    let kinds =
+        crate::handlers::operations::executable_kinds(&state, &tenant_ctx, &sdk.task_id).await?;
     Ok(Json(SdkCapabilitiesResponse {
         version: SDK_VERSION,
         capabilities: capabilities_for_role(&sdk.role),
         task_id: sdk.task_id,
-        contracts: ah_rest_api_contract::workflow::sdk_contracts(
-            &crate::handlers::operations::executable_kinds(&state),
-        ),
+        contracts: ah_rest_api_contract::workflow::sdk_contracts(&kinds),
         limits: SdkLimits {
             memory_per_file_bytes: MEMORY_FILE_LIMIT_BYTES,
             memory_total_bytes: MEMORY_WORKSPACE_LIMIT_BYTES,
@@ -927,7 +928,24 @@ pub(crate) async fn create_sub_session(
 
 /// [`create_sub_session`], also answering the execution contract the session
 /// was admitted under (`None` for a task admitted before contracts existed).
+///
+/// The admission itself runs boxed. It is the widest future on every route
+/// that spawns a sub-session (the SDK handler, the task-graph scheduler, the
+/// operation dispatcher), and inlined, its unoptimized poll frame and state
+/// were copied into each of those callers' own futures and frames — enough,
+/// stacked, to overflow a 2 MiB thread stack in a debug build. Boxed, every
+/// caller holds a pointer.
 pub(crate) async fn create_sub_session_admitted(
+    state: &AppState,
+    tenant_ctx: &TenantContext,
+    task_id: &str,
+    request: SpawnSubSessionRequest,
+) -> ServerResult<(TaskSessionInfo, Option<String>)> {
+    Box::pin(admit_sub_session(state, tenant_ctx, task_id, request)).await
+}
+
+/// The body of [`create_sub_session_admitted`].
+async fn admit_sub_session(
     state: &AppState,
     tenant_ctx: &TenantContext,
     task_id: &str,
@@ -953,16 +971,24 @@ pub(crate) async fn create_sub_session_admitted(
         }
         None => validate_sub_session_role(&request.role)?,
     }
-    if let Some(execution) = request.execution_role.filter(|_| hosted) {
-        // An execution session runs an operation's pinned program, and an
-        // organization's executor can only be asked to run an agent: placed
-        // there, it would run as one. The operation API does not offer these
-        // kinds on a hosted deployment (`executable_kinds`); this refuses any
-        // other way in, before anything is recorded.
-        return Err(ServerError::NotImplemented(format!(
-            "'{execution}' execution sessions on an organization's executor"
-        )));
-    }
+    // A hosted execution session runs its operation's pinned program on an
+    // organization executor that advertises `operations.program`, which is
+    // handed an `ExecuteOperation` built from the operation's durable record
+    // (`specs/Graph-Workflows.md`, "Operation executions on an organization's
+    // executor"). The record is read now, before anything is recorded: it
+    // decides where the session may be placed.
+    let hosted_execution = match request.execution_role.filter(|_| hosted) {
+        Some(_) => Some(Box::new(
+            Box::pin(hosted_execution_operation(
+                &state,
+                &tenant_ctx,
+                &task_id,
+                &request,
+            ))
+            .await?,
+        )),
+        None => None,
+    };
     if request.prompt.trim().is_empty() {
         return Err(ServerError::BadRequest(
             "sub-session prompt cannot be empty".to_string(),
@@ -1346,10 +1372,18 @@ pub(crate) async fn create_sub_session_admitted(
     // missing — the alternative, which is what the tree did until M19, is a
     // Windows build that lands on Linux and reports the failure as a code
     // defect.
-    let required_features = crate::placement::effective_requirements(
+    let mut required_features = crate::placement::effective_requirements(
         &state.placements.task_requires(&task_id),
         &request.requires,
     );
+    if let Some((_, stored)) = hosted_execution.as_deref() {
+        // Only an executor that runs operation programs — and, for a
+        // registered command, registers exactly the pinned program — may be
+        // handed this session.
+        required_features.push(crate::hosted_placement::operation_program_requirement(
+            hosted_workflow_pin(stored).as_deref(),
+        ));
+    }
     // Fleet Connect M1 §2.4.5: WHOSE work this is. A self-enrolled machine is
     // owner-scoped — "placement only considers it for sessions whose requesting
     // principal is its enrolling user" — so placement has to be told the
@@ -1644,17 +1678,17 @@ pub(crate) async fn create_sub_session_admitted(
                 .map_err(|err| {
                     ServerError::Internal(format!("failed to create sub-session: {err}"))
                 })?;
-            let execute = crate::hosted_placement::execute_agent_request(
-                &session_id,
-                &session.agent.agent.software.to_string(),
-                &session.agent.model,
+            let execute = Box::pin(hosted_execute_request(
+                &state,
+                &tenant_ctx,
+                &task_id,
+                &session,
                 &prompt,
-                Some(session.workspace.mount_path.clone()),
-                Some(session.workspace.snapshot_provider.clone()),
-                Vec::new(),
-            );
+                hosted_execution.as_deref(),
+            ))
+            .await?;
             Some(
-                crate::hosted_placement::place_session(
+                Box::pin(crate::hosted_placement::place_session(
                     &state,
                     &tenant_ctx,
                     crate::hosted_placement::PlacedSession {
@@ -1666,7 +1700,7 @@ pub(crate) async fn create_sub_session_admitted(
                         executor_id: executor_id.clone(),
                         request: execute,
                     },
-                )
+                ))
                 .await?,
             )
         }
@@ -3543,6 +3577,181 @@ async fn require_tenant_parent_sessions(
     }
 
     Ok(())
+}
+
+/// The command a hosted sub-session's executor is handed: for an execution
+/// session, the `ExecuteOperation` built from its operation's durable record
+/// and the task's sandbox; otherwise the agent launch.
+///
+/// Its own (boxed) future rather than a branch of [`admit_sub_session`]: the
+/// launch-envelope read and the request building are only reached on a hosted
+/// deployment, and inlined they widened the admission's unoptimized poll frame
+/// for every caller.
+async fn hosted_execute_request(
+    state: &AppState,
+    tenant_ctx: &TenantContext,
+    task_id: &str,
+    session: &Session,
+    prompt: &str,
+    hosted_execution: Option<&(
+        crate::operation_execution::ExecutionTarget,
+        crate::task_operations::StoredOperation,
+    )>,
+) -> ServerResult<ah_executor_control_proto::PullRpcRequest> {
+    let Some((target, stored)) = hosted_execution else {
+        return Ok(crate::hosted_placement::execute_agent_request(
+            &session.id,
+            &session.agent.agent.software.to_string(),
+            &session.agent.model,
+            prompt,
+            Some(session.workspace.mount_path.clone()),
+            Some(session.workspace.snapshot_provider.clone()),
+            Vec::new(),
+        ));
+    };
+    let target = crate::operation_execution::ExecutionTarget {
+        session_id: session.id.clone(),
+        ..target.clone()
+    };
+    let envelope = crate::sub_session_workspace::stored_launch_envelope(
+        state.db.as_ref(),
+        tenant_ctx,
+        task_id,
+    )
+    .await
+    .map_err(ServerError::Internal)?;
+    let execution = crate::operation_execution::remote_request(
+        stored,
+        &target,
+        session.workspace.mount_path.clone(),
+        crate::operation_execution::sandbox_spec(session, envelope.as_ref()),
+    )
+    .map_err(ServerError::Internal)?;
+    Ok(ah_executor_control_proto::PullRpcRequest::ExecuteOperation(
+        execution,
+    ))
+}
+
+/// The operation a hosted execution session runs, read from the operation's
+/// durable record by the server-owned labels the dispatcher set: the target
+/// (its session id still to be assigned) and the stored operation. An
+/// execution session that names no operation, or one that is not a `script`
+/// or `workflow` operation of this task, is refused before anything is
+/// recorded.
+async fn hosted_execution_operation(
+    state: &AppState,
+    tenant_ctx: &TenantContext,
+    task_id: &str,
+    request: &SpawnSubSessionRequest,
+) -> ServerResult<(
+    crate::operation_execution::ExecutionTarget,
+    crate::task_operations::StoredOperation,
+)> {
+    let labels = &request.server_labels;
+    let operation_id = labels.get(crate::task_operations::OPERATION_LABEL).ok_or_else(|| {
+        ServerError::Internal("an execution session must name its operation".to_string())
+    })?;
+    let attempt = labels
+        .get(crate::task_operations::OPERATION_ATTEMPT_LABEL)
+        .and_then(|raw| raw.parse::<u32>().ok())
+        .ok_or_else(|| {
+            ServerError::Internal("an execution session must name its attempt".to_string())
+        })?;
+    let row = ah_local_db::TaskOperationStore::new(state.db.as_ref(), tenant_ctx)
+        .get(task_id, operation_id)
+        .await
+        .map_err(|err| ServerError::Internal(format!("read operation {operation_id}: {err}")))?
+        .ok_or_else(|| {
+            ServerError::Internal(format!(
+                "execution session names operation {operation_id}, which task {task_id} does \
+                 not have"
+            ))
+        })?;
+    let stored =
+        crate::task_operations::StoredOperation::from_row(row).map_err(ServerError::Internal)?;
+    if !crate::task_operations::is_execution_kind(stored.record.kind) {
+        return Err(ServerError::Internal(format!(
+            "operation {operation_id} of kind {} has no execution",
+            stored.record.kind
+        )));
+    }
+    Ok((
+        crate::operation_execution::ExecutionTarget {
+            session_id: String::new(),
+            operation_id: operation_id.clone(),
+            attempt,
+            task_id: task_id.to_string(),
+            tenant: tenant_ctx.clone(),
+        },
+        stored,
+    ))
+}
+
+/// The `<name>@<digest>` a `workflow` operation's executor must register;
+/// `None` for a script, which any `operations.program` executor runs.
+fn hosted_workflow_pin(stored: &crate::task_operations::StoredOperation) -> Option<String> {
+    if stored.record.kind != ah_rest_api_contract::workflow::OperationKind::Workflow {
+        return None;
+    }
+    let pinned = stored.record.pinned.as_ref()?;
+    Some(ah_executor_control_proto::workflow_pin(
+        &pinned.name,
+        &pinned.digest,
+    ))
+}
+
+/// Where a hosted task's work is placed: the task's team, the principal it is
+/// placed for (the task's owner), its envelope's requirements, and the
+/// executor it already runs on, which `create_sub_session` prefers.
+pub(crate) struct HostedTaskFleet {
+    pub(crate) team: Option<TeamId>,
+    pub(crate) owner_user: Option<String>,
+    pub(crate) task_requires: Vec<ah_domain_types::executor_features::RequiredFeature>,
+    pub(crate) task_executor: Option<String>,
+}
+
+impl HostedTaskFleet {
+    /// The placement query of work with `required_features` in this fleet.
+    pub(crate) fn query<'a>(
+        &'a self,
+        required_features: &'a [ah_domain_types::executor_features::RequiredFeature],
+    ) -> crate::hosted_placement::PlacementQuery<'a> {
+        crate::hosted_placement::PlacementQuery {
+            team: self.team.as_ref().map(TeamId::as_str),
+            required_executor: None,
+            preferred_executor: self.task_executor.as_deref(),
+            required_features,
+            owner_user: self.owner_user.as_deref(),
+        }
+    }
+}
+
+/// Read `task_id`'s [`HostedTaskFleet`] — the same team, principal,
+/// requirements and preferred executor `create_sub_session` places a
+/// sub-session with.
+pub(crate) async fn hosted_task_fleet(
+    state: &AppState,
+    tenant_ctx: &TenantContext,
+    task_id: &str,
+) -> ServerResult<HostedTaskFleet> {
+    let task = task_record(state, tenant_ctx, task_id).await?;
+    let team = task_team_scope(state, tenant_ctx, task_id).await?;
+    let sessions = task_sessions(state, tenant_ctx, task_id).await?;
+    let task_executor = crate::hosted_placement::task_executor(
+        state,
+        tenant_ctx,
+        &sessions.iter().map(|session| session.id.clone()).collect::<Vec<_>>(),
+    )
+    .await?;
+    Ok(HostedTaskFleet {
+        team,
+        owner_user: crate::handlers::executor_enrollment::owner_principal(
+            state.config.deployment_mode,
+            task.created_by_user_id.as_deref(),
+        ),
+        task_requires: state.placements.task_requires(task_id),
+        task_executor,
+    })
 }
 
 async fn task_team_scope(
@@ -5624,18 +5833,21 @@ mod tests {
     }
 
     /// A hosted deployment that places sessions on the organization's own
-    /// executors refuses an operation's EXECUTION session (`script`/`workflow`)
-    /// with `501`, before anything is recorded: the executor protocol can only
-    /// run an agent, so a placed execution session would run as one
-    /// (`issues/2026-10-14-hosted-operations-cannot-run-scripts-or-workflows-on-an-executor.org`).
-    /// The operation API does not offer these kinds there; this pins the
-    /// refusal in `create_sub_session` itself, which every admission path —
-    /// the operation dispatcher included — goes through.
+    /// executors builds an execution session's `ExecuteOperation` from its
+    /// operation's durable record, read through the server-owned labels the
+    /// operation dispatcher sets. An execution session that names no
+    /// operation, no attempt, or an operation its task does not have is
+    /// refused in `create_sub_session` itself — which every admission path
+    /// goes through — before any session row or launch parameters exist, so
+    /// nothing can ever be placed on an executor as an execution without the
+    /// pinned program it must run. (The real hosted boot with an executor
+    /// running both kinds is `hosted_operations_run_scripts_and_workflows_on_the_orgs_executor`
+    /// in `tests/hosted_boot_pg.rs`.)
     ///
     /// @tag ah-rest-server
     /// @spec specs/Graph-Workflows.md
     #[tokio::test]
-    async fn a_hosted_org_executor_deployment_refuses_execution_sessions_before_recording() {
+    async fn a_hosted_execution_session_must_name_an_operation_of_its_task() {
         let task_id = "sdk-hosted-execution-refused";
         let (mut state, tenant) = structured_result_fixture(task_id).await;
         state.config.deployment_mode = DeploymentMode::MultiTenant;
@@ -5660,22 +5872,44 @@ mod tests {
         let recorded = || async { (count("sessions").await, count("task_launch_params").await) };
         let before = recorded().await;
 
+        let unknown_operation = "op_0123456789abcdef0123456789abcdef".to_string();
         for role in EXECUTION_ROLES {
-            let mut request = spawn_request(None, &format!("run the pinned {role}"));
-            request.role = (*role).to_string();
-            request.execution_role = Some(*role);
-            let error = create_sub_session(&state, &tenant, task_id, request)
-                .await
-                .expect_err("a hosted execution session must be refused");
-            assert!(
-                matches!(error, ServerError::NotImplemented(_)),
-                "a '{role}' execution session must be refused as not implemented, got {error:?}"
-            );
-            assert_eq!(
-                error.into_response().status(),
-                StatusCode::NOT_IMPLEMENTED,
-                "the '{role}' refusal must be served as 501"
-            );
+            for (labels, refusal) in [
+                (HashMap::new(), "must name its operation"),
+                (
+                    HashMap::from([(
+                        crate::task_operations::OPERATION_LABEL.to_string(),
+                        unknown_operation.clone(),
+                    )]),
+                    "must name its attempt",
+                ),
+                (
+                    HashMap::from([
+                        (
+                            crate::task_operations::OPERATION_LABEL.to_string(),
+                            unknown_operation.clone(),
+                        ),
+                        (
+                            crate::task_operations::OPERATION_ATTEMPT_LABEL.to_string(),
+                            "1".to_string(),
+                        ),
+                    ]),
+                    "does not have",
+                ),
+            ] {
+                let mut request = spawn_request(None, &format!("run the pinned {role}"));
+                request.role = (*role).to_string();
+                request.execution_role = Some(*role);
+                request.server_labels = labels;
+                let error = create_sub_session(&state, &tenant, task_id, request)
+                    .await
+                    .expect_err("a hosted execution session without its operation is refused");
+                assert!(
+                    matches!(&error, ServerError::Internal(detail) if detail.contains(refusal)),
+                    "a '{role}' execution session: expected a refusal containing '{refusal}', \
+                     got {error:?}"
+                );
+            }
         }
 
         assert_eq!(

@@ -463,16 +463,18 @@ struct DurableExecutorPullClient {
 impl ExecutorPullClient for DurableExecutorPullClient {
     async fn call(&self, request: PullRpcRequest) -> Result<PullRpcResponse, PullClientError> {
         let execute_agent = matches!(&request, PullRpcRequest::ExecuteAgent { .. });
-        let timeout = if execute_agent {
+        // An agent or an operation's program: the placement's own launch.
+        let launch = request.is_launch();
+        let timeout = if launch {
             self.execution_timeout
         } else {
             self.command_timeout
         };
-        let command_id = if execute_agent {
+        let command_id = if launch {
             // One durable non-idempotent launch identity is allocated together
             // with the hosted assignment. Re-entering this call after an HTTP
             // replica restart observes/enqueues the same command rather than
-            // executing the agent twice.
+            // launching the agent or the program twice.
             self.assignment.command_id.clone()
         } else {
             uuid::Uuid::new_v4().to_string()
@@ -551,9 +553,9 @@ impl ExecutorPullClient for DurableExecutorPullClient {
                 .enqueue(&command)
                 .await
                 .map_err(|err| PullClientError::Transport(err.to_string()))?;
-            if execute_agent {
-                // A re-entered `ExecuteAgent` whose command still waits for
-                // delivery carries this dispatch's payload.
+            if launch {
+                // A re-entered launch whose command still waits for delivery
+                // carries this dispatch's payload.
                 if let Err(err) = store.replace_queued_payload(&command_id, &payload).await {
                     tracing::warn!(
                         command_id = %command_id,
