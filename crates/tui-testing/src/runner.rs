@@ -212,6 +212,14 @@ fn exit_code_from_status(status: &str) -> i32 {
         .unwrap_or(-1)
 }
 
+/// How long [`TuiTestRunner::feed_pending_output`] waits for the first read
+/// of a polling round.
+const PENDING_OUTPUT_FIRST_WAIT: Duration = Duration::from_millis(50);
+
+/// The longest [`TuiTestRunner::feed_pending_output`] keeps reading a child
+/// that never pauses its output.
+const PENDING_OUTPUT_MAX_ROUND: Duration = Duration::from_millis(250);
+
 pub struct TuiTestRunner {
     endpoint: String,
     screenshots: Arc<Mutex<HashMap<String, String>>>,
@@ -919,6 +927,41 @@ impl TuiTestRunner {
         lines.join("\n")
     }
 
+    /// Feed the vt100 parser the output the child has written so far, one
+    /// read at a time, and return `true` as soon as `done` holds after a read.
+    ///
+    /// The first read waits up to [`PENDING_OUTPUT_FIRST_WAIT`] for output;
+    /// later reads take only what is already there. A read yields at most
+    /// 128 bytes (`expectrl`'s async session reads the PTY through a 128-byte
+    /// buffer), so taking a single read per polling round — as the waits once
+    /// did — let the parser fall behind any child that writes more than about
+    /// a kilobyte a second: on a Linux VM the mock viewer's 1.6 KB first frame
+    /// took ~1.5 s to reach the screen, by which time its next frame was
+    /// already queued behind it. Reading everything pending keeps the screen
+    /// current, and checking `done` after each read still reports the first
+    /// state that satisfies it. A child that never stops writing is read for at
+    /// most [`PENDING_OUTPUT_MAX_ROUND`] per call, so callers still reach their
+    /// own deadline checks.
+    async fn feed_pending_output(&mut self, mut done: impl FnMut(&Self) -> bool) -> bool {
+        let round_end = tokio::time::Instant::now() + PENDING_OUTPUT_MAX_ROUND;
+        let mut wait = PENDING_OUTPUT_FIRST_WAIT;
+        loop {
+            match tokio::time::timeout(wait, self.read_and_parse()).await {
+                Ok(Ok(n)) if n > 0 => {
+                    if done(self) {
+                        return true;
+                    }
+                }
+                // EOF, a read error, or nothing pending: this round is over.
+                _ => return done(self),
+            }
+            if tokio::time::Instant::now() >= round_end {
+                return false;
+            }
+            wait = Duration::ZERO;
+        }
+    }
+
     /// Monitor a rectangular screen region and wait until its content changes.
     ///
     /// This is useful for watching status bars, counters, or gutter columns
@@ -946,16 +989,13 @@ impl TuiTestRunner {
         let deadline = tokio::time::Instant::now() + timeout;
 
         loop {
-            // Drain any pending PTY output into the vt100 parser.
-            match tokio::time::timeout(Duration::from_millis(50), self.read_and_parse()).await {
-                Ok(Ok(_)) => {}
-                Ok(Err(_)) => {}
-                Err(_) => {}
-            }
-
-            let current = self.region_text(x, y, width, height);
-            if current != initial {
-                return Ok(current);
+            // Feed the parser what the child has written, checking the region
+            // after every chunk so the first change is the one reported.
+            if self
+                .feed_pending_output(|runner| runner.region_text(x, y, width, height) != initial)
+                .await
+            {
+                return Ok(self.region_text(x, y, width, height));
             }
 
             if tokio::time::Instant::now() >= deadline {
@@ -986,16 +1026,15 @@ impl TuiTestRunner {
     pub async fn wait_for_text(&mut self, text: &str, timeout: Duration) -> Result<()> {
         let deadline = tokio::time::Instant::now() + timeout;
         loop {
-            // Drain any pending PTY output into the vt100 parser.
-            // Use a short non-blocking read — if no data is available yet we
-            // rely on the sleep below to avoid busy-spinning.
-            match tokio::time::timeout(Duration::from_millis(50), self.read_and_parse()).await {
-                Ok(Ok(_)) => {}
-                Ok(Err(_)) => {} // read error (EOF etc.) — keep trying until timeout
-                Err(_) => {}     // timeout on read — expected when no output yet
-            }
-
-            if self.vt100_parser.screen().contents().contains(text) {
+            // Feed the parser what the child has written, checking the screen
+            // after every chunk. A read error (EOF etc.) or no output yet just
+            // ends this round; the loop keeps trying until the timeout.
+            if self
+                .feed_pending_output(|runner| {
+                    runner.vt100_parser.screen().contents().contains(text)
+                })
+                .await
+            {
                 return Ok(());
             }
 
