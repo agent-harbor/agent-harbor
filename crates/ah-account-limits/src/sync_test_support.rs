@@ -70,6 +70,36 @@ pub fn clock_offset_ms() -> i64 {
 mod tests {
     use super::*;
 
+    /// AL16 review: a build without `test-support` (every shipped `ah`)
+    /// reads neither override, so no environment variable can make a daemon
+    /// post under another device's id or misreport its clock. Each test runs
+    /// in its own process under nextest, so setting the variables is
+    /// isolated.
+    #[cfg(not(feature = "test-support"))]
+    #[test]
+    fn a_shipped_build_reads_no_sync_override() {
+        std::env::set_var(DEVICE_ID_OVERRIDE_ENV, "0123456789abcdef0123456789abcdef");
+        std::env::set_var(CLOCK_OFFSET_ENV, "600000");
+        assert_eq!(device_id_override(), None);
+        assert_eq!(clock_offset_ms(), 0);
+    }
+
+    /// The `test-support` counterpart: a well-formed id and an integer offset
+    /// are honoured; a malformed id is not.
+    #[cfg(feature = "test-support")]
+    #[test]
+    fn a_test_support_build_honours_only_a_well_formed_device_id() {
+        std::env::set_var(DEVICE_ID_OVERRIDE_ENV, "0123456789abcdef0123456789abcdef");
+        std::env::set_var(CLOCK_OFFSET_ENV, "-600000");
+        assert_eq!(
+            device_id_override().as_deref(),
+            Some("0123456789abcdef0123456789abcdef")
+        );
+        assert_eq!(clock_offset_ms(), -600_000);
+        std::env::set_var(DEVICE_ID_OVERRIDE_ENV, "proxy:1");
+        assert_eq!(device_id_override(), None);
+    }
+
     #[test]
     fn a_device_id_is_lowercase_hex_of_bounded_length() {
         assert!(is_device_id("0123456789abcdef0123456789abcdef"));
