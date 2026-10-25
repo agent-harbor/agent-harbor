@@ -9,9 +9,10 @@
 > ("The `ah state` commands are fine. I think `ah db` may be a better name
 > though"). Their flags and exit codes as revised here, the run-time variables
 > `AH_SHARE_RELEASE_STATE` and `AH_TEST_ISOLATION`, the build-time variable
-> `AH_BUILD_CHANNEL` and the `ah health` additions are proposed by
-> [Local-State-Isolation.md](../Local-State-Isolation.md) and still need
-> approval. None of it exists yet.
+> `AH_BUILD_CHANNEL` and the `ah health` additions, specified with
+> [Local-State-Isolation.md](../Local-State-Isolation.md), were approved by
+> the operator on 2026-10-25 ("OK, sounds good. I think I don't have
+> objections to the other open items as well"). None of it exists yet.
 
 ## Local databases (`ah db ...`)
 
