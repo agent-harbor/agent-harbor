@@ -57,7 +57,9 @@ not see which contestant produced a finding. Its decisions are compared with a
 mechanical re-run of each finding's evidence, with its own decisions on
 replayed inputs (re-ordered, repeated, and seeded with canaries), with an
 independent check judge on a sample, and with later outcomes such as reverted
-fixes. Its preference for contestants related to its own model is measured.
+fixes. Its preference for contestants related to its own model is measured
+by randomizing which model supervises, before any correction for it is
+adopted.
 A supervisor configuration found biased or erratic marks the snapshots that
 count its decisions, and one that accepts a canary has them withheld. No
 human label is required, and none gates publication. A verdict an operator
@@ -67,8 +69,8 @@ order and cues, so its decisions are only as good as the checks on them. The
 operator wants the process fully autonomous, so the checks must not depend on
 people. Observed: each snapshot carries, per supervisor configuration, the
 accepted-without-evidence and contradicted-rejection rates, self-agreement,
-order stability, canary results, check-judge agreement and the related versus
-unrelated acceptance gap, with sample sizes. A snapshot is published with no
+order stability, canary results, check-judge agreement and the family-match
+effect with its basis (randomized or observational), with sample sizes. A snapshot is published with no
 operator label in its window.
 
 ## RVB-AREQ4: Each model receives a score with stated uncertainty
@@ -158,8 +160,11 @@ This initiative does not implement or change the account-selection policy, its
 weights or the reset planner. It does not forecast demand: forecasting is a
 separate subsystem, developed independently. It does not change what any
 reviewer role checks. It does not replace `ah review`'s production loop, and it
-does not make a curated benchmark its primary instrument. Rationale: each of
-these has an owner, or the operator has ruled it out. Observed: the selection
+does not make a curated benchmark its primary instrument. It does not
+attribute defects found after a review back to the reviewers that preceded
+them. Rationale: each of these has an owner, or the operator has ruled it out;
+deciding who reviewed what, and whether a later defect was detectable then, is
+too uncertain to be worth its cost. Observed: the selection
 tests and reviewer prompt files are unchanged by this initiative's milestones,
 except where a milestone states otherwise and the developer approved it.
 
@@ -243,3 +248,18 @@ work for a person. Rationale: the operator wants a fully autonomous process,
 and a step that waits on people stalls without notice. Observed: on a host with
 no operator interaction, reviews flow to published snapshots on schedule, and
 every withheld snapshot carries a machine-readable reason.
+
+## RVB-AREQ20: Competing work in the same match is compared, rating models on quality
+
+When several contestants' fixes address the same defect, or several
+contestants reviewed the same subject in the same role, the review supervisor
+records a graded preference between each pair, on a scale whose midpoint means
+equal quality. AH fits ratings from these comparisons, with intervals, as a
+separate axis beside the valid and invalid counts, which they never change.
+Rationale: duplicates otherwise carry no information, while the supervisor
+already chooses between competing fixes and may combine them; a graded
+comparison within one run needs no attribution across time, and lets models be
+ranked on the quality of their work as well as its validity. Observed: a
+snapshot carries, per contestant with enough comparisons, a fix-quality rating
+and a match rating with intervals and comparison counts, and a supervisor's
+comparison order stability.

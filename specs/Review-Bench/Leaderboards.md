@@ -30,11 +30,12 @@ without being blended.
 
 **Columns.** Rank (ties shared, per the ordering rule of
 [Scoring](Scoring.md#statistical-caveats-handled-by-construction)), model and
-effort, provider, value score with interval, precision (raw and corrected), unique yield, reviews, findings, assignment and, on the
+effort, provider, value score with interval, precision (raw and corrected), recall (match or ground truth), unique yield, fix-quality and match ratings, reviews, findings, assignment and, on the
 global board, contributors and the largest contributor's share. Each board
-links to its [methodology write-up](Methodology-Write-Up.md). It is not an ELO
-board: Arena's ratings come from human pairwise votes, and these scores come
-from adjudicated findings.
+links to its [methodology write-up](Methodology-Write-Up.md). Its ratings are
+on the Elo scale, like Arena's, but come from the review supervisor's graded
+comparisons of competing work ([Match ratings](Match-Ratings.md)), not from
+human votes, and the value score comes from adjudicated findings.
 
 ## Visibility
 

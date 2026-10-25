@@ -23,9 +23,13 @@ for the version a snapshot was computed under:
   and invalid and the decision vocabulary (in full) with its version, how
   duplicates and undecided findings are treated and why
   ([Adjudication](Adjudication.md)), and the supervisor checks: blinding, the
-  mechanical re-run, the relatedness measure and rotation, replays, planted
+  mechanical re-run, the randomized family-match effect and what was done
+  about it, replays, planted
   findings and canaries, check judges, later outcomes, and the role of
   optional gold labels;
+- the match comparisons: the grading scale and its wording, how ratings are
+  fitted, and why defects found later are not attributed to earlier reviews
+  ([Match ratings](Match-Ratings.md));
 - **that adjudication is fully automated**, and what that cannot settle
   ([Literature § Limits](Literature.md#limits-this-design-cannot-remove));
 - the scoring: every formula, $\lambda$ and the range over which the

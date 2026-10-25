@@ -154,7 +154,7 @@ Problem in LLM-as-a-judge._ ICLR 2026.
 - **Key finding.** Judges favour models related to them: the same model, a
   model in an inheritance relation such as distillation, or a model of the same
   family. The bias is harder to detect than previously known judge biases.
-- **How review-bench uses it.** Relatedness between the supervisor and a contestant is defined by a relatedness graph, not by family alone, and the related versus unrelated acceptance gap is published (supervisor check 3).
+- **How review-bench uses it.** Relatedness between the supervisor and a contestant is defined by a relatedness graph, not by family alone. The supervisor's model is randomized across runs, so the family-match effect on its decisions and grades is measured causally, and published (supervisor check 3).
 
 ## Juries and agreement
 
@@ -399,6 +399,8 @@ states them.
   rejected, which biases scores against the strongest models.
 - **Style survives blinding**, and undisclosed distillation makes relatedness
   incomplete ([panickssery-2024](#panickssery-2024), [li-2025](#li-2025)).
+  Randomizing the supervisor's model measures the effect, but corrects for it
+  only once a methodology version adopts a correction.
 - **Ground truth is not representative.** Seeded defects and decoys differ from
   real findings, so calibration may not transfer. Prediction-powered inference
   on gold-labelled real findings would address this, at the cost of human

@@ -28,8 +28,8 @@ commit authors and committers are neutralized in its view, and strings naming
 a model or vendor in reports and commit messages are masked. This changes
 nothing the supervisor needs to decide: the evidence, the fix and the report
 are all still there. It removes the cue that self-preference acts through most
-directly ([Panickssery 2024](Literature.md#ref-panickssery-2024)). Blinding by
-style is imperfect, which is why check 3 measures what is left.
+directly ([Panickssery 2024](Literature.md#ref-panickssery-2024)). Blinding does not
+hide style, which is why check 3 measures what is left.
 
 ## 2. The supervisor's evidence is re-run mechanically
 
@@ -55,28 +55,50 @@ count its decisions `degraded`. The mechanical result never overrides the
 decision. A test can be right and still not demonstrate the claim, which only
 the supervisor judges.
 
-## 3. Self-preference and relatedness
+## 3. The supervisor's family effect, measured by randomization
 
 The supervisor's model may share a family with some reviewers, or be related to
 them by distillation or synthetic training data, in either direction. Judges
-favour related models in ways that are hard to see
-([Li 2025](Literature.md#ref-li-2025); [Panickssery 2024](Literature.md#ref-panickssery-2024)).
-AH keeps the relationship graph as data: the model-family table, extended with
-known lineage edges. Every decision records whether the supervisor was related
-to the finding's contestant.
+favour related models ([Li 2025](Literature.md#ref-li-2025);
+[Panickssery 2024](Literature.md#ref-panickssery-2024)), and not only through
+recognizing them. A model that likes the code patterns its family writes will
+prefer them when reading, so blinding (check 1) cannot remove the effect: the
+style is in the code itself. Whether the effect is large enough to matter in
+review is not known, so it is **measured first, and corrected for only if it
+is found**. AH keeps the relationship graph as data: the model-family table,
+extended with known lineage edges. Every decision records whether the
+supervisor was related to the finding's contestant, and to the change's
+authoring model.
 
-- **Measured.** Each snapshot compares a configuration's acceptance rate for
-  related and unrelated contestants, among findings with the same mechanical
-  result (check 2), so that a related reviewer that simply writes better tests
-  is not mistaken for favouritism. A gap whose interval excludes zero marks the
-  configuration **biased** toward related contestants, and the snapshot
-  `degraded` for those contestants.
-- **De-biased by rotation.** `[review.bench] rotate-supervisor = [...]` draws
-  the supervisor configuration for each run from a list, and records the draw.
-  Over many runs every contestant then meets related and unrelated
-  supervisors, and published per-model figures can be restricted to decisions
-  by unrelated supervisors when the evidence suffices. Each snapshot states
-  which it used.
+- **Randomized assignment.** `[review.bench] rotate-supervisor = [...]` draws
+  the supervisor configuration of each measured run at random from a list of
+  configurations the operator accepts to merge their work, and records the
+  draw and its seed. Because the draw is random, a contestant's outcomes under
+  related and unrelated supervisors differ only by the supervisor, so the
+  difference is the family effect rather than a difference in quality.
+- **Cross-family replays.** On a share of the replay budget (check 4), a past
+  run's findings and fixes are decided again by a supervisor of another family,
+  from the same inputs. This is a paired comparison and needs far fewer runs
+  than live randomization to give a first estimate.
+- **What is published.** Each snapshot publishes the **family-match effect**:
+  the difference in acceptance rate, and in fix-comparison grade
+  ([Match ratings](Match-Ratings.md#controls-on-the-comparisons)), between
+  findings decided by a related and by an unrelated supervisor, among findings
+  with the same mechanical result (check 2), with its interval and sample
+  sizes. The same estimate relative to the authoring model is published beside
+  the [self vs. cross report](Scoring.md#does-adversarial-review-help), because
+  a supervisor that favours its own family's code would also tilt that
+  comparison.
+- **Without randomization**, only the observational gap between related and
+  unrelated contestants can be computed. It is published labelled
+  `observational`, because a related contestant that simply reviews better
+  produces the same gap.
+- **What follows from it.** A randomized effect whose interval excludes zero
+  marks the configuration **biased** toward related contestants, and the
+  snapshot `degraded` for them. Correcting for the effect (a family-match term
+  in the rating fit, restricting figures to unrelated supervisors, or balancing
+  which supervisor families each contestant meets) is adopted only by a new
+  [methodology version](Methodology-Write-Up.md) that cites the measurement.
 
 ## 4. Replays
 
@@ -132,8 +154,13 @@ decision, and each kind checks the supervisor:
 
 - **Accepted, then reverted**: an accepted fix later reverted, or one that a
   later commit fixes as a regression.
-- **Rejected, but real**: a rejected finding whose defect a later commit fixes,
-  recognized as escaped defects are ([Data sources](Data-Sources.md#production-reviews-are-the-primary-source)).
+- **Rejected, but real**: a rejected finding whose demonstrating test, re-run
+  on the subject's later mainline, starts to pass after a later commit. That
+  commit fixed the defect the supervisor rejected. The re-run is mechanical
+  and concerns one finding's own test, so it needs no attribution of later
+  defects to reviews ([Decisions, item 12](../Adversarial-Review-Measurement.md#decisions)).
+  A test can also start passing for unrelated reasons, so the rate is a signal
+  about the supervisor and never changes the decision.
 
 Both rates are published per configuration, for windows old enough to have
 collected them.
