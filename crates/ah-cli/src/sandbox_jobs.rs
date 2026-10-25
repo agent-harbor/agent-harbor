@@ -602,11 +602,11 @@ mod tests {
     #[test]
     fn a_job_launcher_inherits_the_daemons_identity_and_never_the_request_s() {
         let daemon_env = |key: &str| match key {
-            "AH_HOME" => Some(abs("/fixture/daemon/ah-home").to_string_lossy().into_owned()),
+            "AH_HOME" => Some(abs("/fixture/daemon/ah-home")),
             "AH_DEV_MODE" => Some("1".to_string()),
             _ => None,
         };
-        let db = abs("/fixture/daemon/state/daemon.sqlite");
+        let db = PathBuf::from(abs("/fixture/daemon/state/daemon.sqlite"));
         let pinned = daemon_pinned_env(
             daemon_env,
             Ok(db.clone()),
@@ -629,10 +629,7 @@ mod tests {
         ah_rest_server::sandbox_jobs::apply_pinned_env(&mut env, &pinned);
         assert_eq!(env[DAEMON_DB_ENV], db.to_string_lossy());
         assert_eq!(env[SNAPSHOTS_SOCKET_ENV], "/fixture/daemon/snapshots.sock");
-        assert_eq!(
-            env["AH_HOME"],
-            abs("/fixture/daemon/ah-home").to_string_lossy()
-        );
+        assert_eq!(env["AH_HOME"], abs("/fixture/daemon/ah-home"));
         assert_eq!(env["AH_DEV_MODE"], "1");
         assert!(
             !env.contains_key("AH_DAEMON_CONTROL_SOCK"),
