@@ -142,11 +142,13 @@ const REAL_HOSTED_SIGNED_REQUEST_TENANT_TABLES: [(&str, &str, &str); 15] = [
 /// tokens, device revocations and registrations: their routes are mounted on
 /// the open server only (`handlers::llm_proxy`). So are the account limits
 /// dashboard's tables (`20261021000100_account_limits`), which only the local
-/// daemon and the open server use. The feed log itself has hosted
+/// daemon and the open server use. So are the learned prompt-cache lifetime
+/// samples (`20261024000200_cache_gap_samples`), which the cache-warmth
+/// tracker persists only off the real-hosted plane. The feed log itself has hosted
 /// writers ([`validate_real_hosted_workspace_feed_events_posture`]), and the
 /// commit sweep's repository baselines and branch tips are the background
 /// login's ([`validate_real_hosted_workspace_feed_sweep_posture`]).
-const REAL_HOSTED_UNSERVED_TENANT_TABLES: [&str; 17] = [
+const REAL_HOSTED_UNSERVED_TENANT_TABLES: [&str; 18] = [
     "agents",
     "runtimes",
     "operations",
@@ -164,6 +166,7 @@ const REAL_HOSTED_UNSERVED_TENANT_TABLES: [&str; 17] = [
     "account_limit_collector_state",
     "account_limit_sync_cursors",
     "account_limit_sync_devices",
+    "cache_gap_samples",
 ];
 
 /// Exact effective request privileges on `share_grants`, sorted and
@@ -4560,6 +4563,41 @@ impl DefaultServerDependencies {
             ah_user_presence::SystemUserPresence::shared(),
             data_access_alerts,
         ));
+        // Every session's prompt-cache warmth estimate (Inbox Prioritization
+        // M2): fed by the session store's events, the learned-lifetime
+        // samples and the account plan states of this database. Neither is
+        // read or written on the real-hosted plane, whose request login holds
+        // no authority over those tables (`REAL_HOSTED_UNSERVED_TENANT_TABLES`).
+        let cache_warmth = {
+            let mut builder = crate::cache_warmth::CacheWarmthTracker::builder()
+                .agent_env(
+                    config
+                        .execution
+                        .agent_env_overrides
+                        .iter()
+                        .map(|(key, value)| (key.as_str(), value.as_str())),
+                )
+                .recordings_dir(config.recordings_dir.clone());
+            if !real_hosted {
+                builder = builder
+                    .gap_samples(Arc::new(crate::cache_warmth::DatabaseGapSamples::new(
+                        Arc::clone(&db),
+                    )))
+                    .plan_states(
+                        Arc::new(crate::cache_warmth::DatabasePlanStates::new(Arc::clone(
+                            &db,
+                        ))),
+                        Some(Arc::clone(db.account_limit_changes())),
+                    );
+            }
+            if let Some(registry) = config.credential_registry.clone() {
+                builder = builder.auth_modes(Arc::new(
+                    crate::cache_warmth::RegistryAuthModes::new(registry),
+                ));
+            }
+            builder.build()
+        };
+        cache_warmth.watch_store(&session_store_trait);
         let credentials = crate::registry_credentials_provider::provider_for(&config, &db);
         let state = AppState {
             db,
@@ -4604,6 +4642,7 @@ impl DefaultServerDependencies {
             editor_windows: Arc::new(crate::state::EditorWindowRegistry::new()),
             workspace_events: Default::default(),
             side_effects,
+            cache_warmth,
             voice_always_on: Arc::new(crate::state::VoiceAlwaysOnStore::new()),
             voice_calls: Arc::new(crate::state::VoiceCallStore::new()),
             manager_thinking_assistants: Arc::new(

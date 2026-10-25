@@ -784,10 +784,15 @@ The first production integration is in place:
   listener's `CONNECT` policy only; the remote proxy service below refuses
   such targets.
 - `ah agent record` creates and advertises a notification socket for supported
-  `ah agent start --agent <agent> ...` recordings when the local proxy and
-  redirect shims are available, allowing `ah agent start` to wrap the final
-  third-party process with transparent request capture when monitoring is
-  enabled.
+  `ah agent start --agent <agent> ...` recordings, and for the direct launchers
+  of the same agents (`ah claude --no-record ...`, how the REST server's
+  executor starts a native agent), when the local proxy and redirect shims are
+  available, allowing `ah agent start` to wrap the final third-party process
+  with transparent request capture when monitoring is enabled. The headless
+  passthrough recorder the executor uses forwards each captured request it
+  receives there as an `LlmRequest` event, into the recording and to the
+  session's task-manager socket, as the foreground recorder does; the event's
+  timestamp is the request's start where the capture measured it.
 - Launch wrapping is **fail-open only for trusted local sessions**: if the proxy
   binary, redirect shim, routes, or connect origins cannot be resolved, or the
   capture directory or socket directory cannot be written (a read-only static

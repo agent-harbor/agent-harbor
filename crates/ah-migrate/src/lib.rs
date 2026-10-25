@@ -553,6 +553,13 @@ const TASK_WAIT_EVENTS_REQUEST_PRIVILEGES: &str = "SELECT, INSERT, UPDATE, DELET
 /// * `account_limit_collector_state`, `account_limit_sync_cursors`,
 ///   `account_limit_sync_devices`: refresh and synchronization bookkeeping.
 ///
+/// Learned prompt-cache lifetime samples (Inbox-Prioritization.md "Sources, in
+/// order of precedence"; migration `20261024000200_cache_gap_samples`), which
+/// the cache-warmth tracker persists in the local daemon and on the open
+/// server only:
+///
+/// * `cache_gap_samples`: (idle gap, hit) pairs per surface and model.
+///
 /// The feed log itself, `workspace_feed_events`, has hosted writers and is
 /// converged separately (see [`WORKSPACE_FEED_EVENTS_REQUEST_PRIVILEGES`]),
 /// as are the commit sweep's own tables (see
@@ -560,7 +567,7 @@ const TASK_WAIT_EVENTS_REQUEST_PRIVILEGES: &str = "SELECT, INSERT, UPDATE, DELET
 ///
 /// The real-hosted boot posture check in
 /// `crates/ah-rest-server/src/dependencies.rs` asserts the same posture.
-const UNSERVED_TENANT_TABLES: [&str; 17] = [
+const UNSERVED_TENANT_TABLES: [&str; 18] = [
     "agents",
     "runtimes",
     "operations",
@@ -578,6 +585,7 @@ const UNSERVED_TENANT_TABLES: [&str; 17] = [
     "account_limit_collector_state",
     "account_limit_sync_cursors",
     "account_limit_sync_devices",
+    "cache_gap_samples",
 ];
 
 /// The workspace feed's commit sweep (Coordinator-Agent.md "What it is fed";

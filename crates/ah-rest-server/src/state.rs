@@ -2431,6 +2431,14 @@ pub struct AppState {
     /// executor. See [`crate::side_effects`].
     pub side_effects: Arc<crate::side_effects::SideEffectCounters>,
 
+    /// Every session's prompt-cache warmth estimate
+    /// (`specs/Inbox-Prioritization.md` § "Where it lives"): `cacheWarmth` on
+    /// session list and detail responses and the `cache_warmth` SSE event.
+    /// The production dependencies wire it to the session store's events, the
+    /// database's learned-lifetime samples and account plan states; the
+    /// default tracker estimates only from what list and detail reads hand it.
+    pub cache_warmth: crate::cache_warmth::CacheWarmthTracker,
+
     /// Bounded store for server-side always-on voice VAD sessions.
     pub voice_always_on: Arc<VoiceAlwaysOnStore>,
 

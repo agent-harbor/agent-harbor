@@ -278,6 +278,219 @@ fn agent_start_args_have_request_capture_target(args: &[String]) -> bool {
     )
 }
 
+/// The `ah` direct launchers whose agent's traffic the transparent request
+/// capture wraps (the agents of [`agent_start_args_have_request_capture_target`]).
+const CAPTURE_LAUNCHER_SUBCOMMANDS: &[&str] = &[
+    "claude",
+    "codex",
+    "cursor",
+    "cursor-cli",
+    "gemini",
+    "opencode",
+    "qwen",
+    "goose",
+];
+
+/// Whether the recorded command is a direct launcher of such an agent,
+/// `ah <agent> ...`: how the REST server's executor and a task manager start a
+/// native agent under the recorder (`ah agent record -- ah claude --no-record
+/// ...`). The launch runs `ah agent start` in process, whose capture wrapper
+/// binds the notification socket the recorder exports as
+/// `AH_NOTIFICATION_SOCKET`; without one the captured requests reach no
+/// listener and the session gets no `LlmRequest` events
+/// (`specs/LLM-Request-Capture.md`; the prompt-cache warmth estimate of
+/// `specs/Inbox-Prioritization.md` reads them).
+fn command_is_ah_capture_launcher(command: &str, args: &[String]) -> bool {
+    let program = Path::new(command).file_name().and_then(OsStr::to_str).unwrap_or(command);
+    matches!(
+        program,
+        "ah" | "ah.exe" | "agent-harbor" | "agent-harbor.exe"
+    ) && args
+        .first()
+        .is_some_and(|subcommand| CAPTURE_LAUNCHER_SUBCOMMANDS.contains(&subcommand.as_str()))
+}
+
+/// The notification socket the recorded command's LLM request capture
+/// reports on (`specs/LLM-Request-Capture.md`), and the scope that owns a
+/// socket the recorder allocated for it: `--notification-socket`, else an
+/// inherited `AH_NOTIFICATION_SOCKET`, else one of its own when the command
+/// is a launch the capture wraps and capture is not disabled. `None` with
+/// monitoring off. The recorder exports it to the command as
+/// `AH_NOTIFICATION_SOCKET`, where the capture wrapper binds it, and listens
+/// on it for the captured requests.
+fn recorder_notification_socket(
+    args: &RecordArgs,
+) -> Result<(
+    Option<String>,
+    Option<ah_core::task_manager_wire::ScopedSocketPath>,
+)> {
+    if args.no_monitoring {
+        return Ok((None, None));
+    }
+    if let Some(socket) = args
+        .notification_socket
+        .clone()
+        .or_else(|| env::var("AH_NOTIFICATION_SOCKET").ok())
+    {
+        return Ok((Some(socket), None));
+    }
+    let capture_wraps_the_command = RequestCaptureSetting::from_env(request_capture::process_env)
+        != RequestCaptureSetting::Disabled
+        && !request_capture::request_capture_nested(request_capture::process_env)
+        && ((command_is_ah_agent_start(&args.command, &args.args)
+            && agent_start_args_have_request_capture_target(&args.args))
+            || command_is_ah_capture_launcher(&args.command, &args.args))
+        && !agent_start_args_disable_monitoring(&args.args)
+        && request_capture_wrapper_prereqs_available();
+    if !capture_wraps_the_command {
+        return Ok((None, None));
+    }
+    let scope = allocate_scoped_recorder_socket("notify-", "events.sock")
+        .context("Failed to allocate notification socket endpoint")?;
+    let path = scope.path().to_string_lossy().into_owned();
+    Ok((Some(path), Some(scope)))
+}
+
+/// How long [`forward_captured_llm_requests`] keeps reading the notification
+/// socket once the recorder has stopped its producers: the requests the
+/// capture wrote before the agent exited are already buffered and arrive at
+/// once, so the drain ends after the socket has been quiet this long (or the
+/// capture closes it).
+const CAPTURED_REQUEST_DRAIN_IDLE: Duration = Duration::from_millis(200);
+
+/// Forward the captured LLM requests the capture reports on `socket_path` as
+/// `LlmRequest` session events of `session_id`, into the passthrough
+/// recording and the session's event sink (the REST task-manager socket),
+/// until the recorder stops its producers (`stop`). The requests still
+/// buffered on the socket when it does are forwarded before this returns:
+/// the last request of a turn is the prompt-cache warmth anchor
+/// (`specs/Inbox-Prioritization.md` § "Anchor"), so losing it would date the
+/// session's cache by an earlier request. The foreground recorder does the
+/// same in its notification listener.
+async fn forward_captured_llm_requests(
+    socket_path: String,
+    session_id: Option<String>,
+    feed: mpsc::Sender<ah_recorder::passthrough_recorder::SessionEventFeed>,
+    sink: Option<mpsc::Sender<SessionEvent>>,
+    stop: Arc<AtomicBool>,
+) {
+    let mut client = None;
+    for attempt in 0..NOTIFICATION_SOCKET_CONNECT_RETRIES {
+        if stop.load(Ordering::SeqCst) {
+            return;
+        }
+        match ah_core::expected_events_client::ExpectedEventsClient::connect(Path::new(
+            &socket_path,
+        ))
+        .await
+        {
+            Ok(connected) => {
+                info!(%socket_path, attempt, "Connected to LLM proxy notification socket");
+                client = Some(connected);
+                break;
+            }
+            Err(error) => {
+                if attempt + 1 < NOTIFICATION_SOCKET_CONNECT_RETRIES {
+                    tokio::time::sleep(NOTIFICATION_SOCKET_CONNECT_RETRY_INTERVAL).await;
+                } else {
+                    // No capture proxy bound it: the launch runs uncaptured.
+                    debug!(%error, "No LLM proxy on the notification socket");
+                }
+            }
+        }
+    }
+    let Some(client) = client else {
+        return;
+    };
+    // One read is in flight at a time, and it survives the ticks that poll
+    // `stop`: `recv_request` is not cancel-safe (dropping it part-way through
+    // a frame loses the bytes it consumed and desynchronises the
+    // length-prefixed stream), so the read owns the client and hands it back
+    // with what it read.
+    let mut pending = Box::pin(read_captured_request(client));
+    let mut tick = tokio::time::interval(Duration::from_millis(100));
+    loop {
+        if stop.load(Ordering::SeqCst) {
+            // Drain what the capture already wrote, as the anti-halting
+            // forwarder drains its channel, before the session's terminal
+            // status follows.
+            while let Ok((client, request)) =
+                tokio::time::timeout(CAPTURED_REQUEST_DRAIN_IDLE, &mut pending).await
+            {
+                if forward_captured_request(request, session_id.as_deref(), &feed, sink.as_ref())
+                    .await
+                    .is_break()
+                {
+                    return;
+                }
+                pending.set(read_captured_request(client));
+            }
+            return;
+        }
+        tokio::select! {
+            (client, request) = &mut pending => {
+                if forward_captured_request(request, session_id.as_deref(), &feed, sink.as_ref())
+                    .await
+                    .is_break()
+                {
+                    return;
+                }
+                pending.set(read_captured_request(client));
+            }
+            // Wakes the loop to look at `stop`.
+            _ = tick.tick() => {}
+        }
+    }
+}
+
+/// The next request on the notification socket, with the client that read it.
+async fn read_captured_request(
+    mut client: ah_core::expected_events_client::ExpectedEventsClient,
+) -> (
+    ah_core::expected_events_client::ExpectedEventsClient,
+    Result<
+        ah_core::expected_events_client::ExpectedEventRequest,
+        ah_core::expected_events_client::ExpectedEventsClientError,
+    >,
+) {
+    let request = client.recv_request().await;
+    (client, request)
+}
+
+/// Forward one read of [`forward_captured_llm_requests`]; `Break` when the
+/// socket or the event feed is gone and forwarding ends.
+async fn forward_captured_request(
+    request: Result<
+        ah_core::expected_events_client::ExpectedEventRequest,
+        ah_core::expected_events_client::ExpectedEventsClientError,
+    >,
+    session_id: Option<&str>,
+    feed: &mpsc::Sender<ah_recorder::passthrough_recorder::SessionEventFeed>,
+    sink: Option<&mpsc::Sender<SessionEvent>>,
+) -> std::ops::ControlFlow<()> {
+    match request {
+        Ok(ah_core::expected_events_client::ExpectedEventRequest::LlmApiCall(data)) => {
+            let event = session_event_from_llm_api_call(data, session_id);
+            let tag = ah_recorder::format::session_event_kind_tag(&event);
+            if let Err(error) = forward_passthrough_session_event(feed, sink, event, tag).await {
+                warn!(%error, "Failed to record a captured LLM request");
+                return std::ops::ControlFlow::Break(());
+            }
+            std::ops::ControlFlow::Continue(())
+        }
+        // Expected tool events and the rest belong to the snapshot
+        // machinery, which the passthrough recorder does not run.
+        Ok(_) => std::ops::ControlFlow::Continue(()),
+        Err(ah_core::expected_events_client::ExpectedEventsClientError::ConnectionClosed) => {
+            std::ops::ControlFlow::Break(())
+        }
+        Err(error) => {
+            warn!(%error, "Error receiving from the notification socket");
+            std::ops::ControlFlow::Break(())
+        }
+    }
+}
+
 fn agent_start_args_disable_monitoring(args: &[String]) -> bool {
     args.iter().any(|arg| arg == "--no-monitoring")
 }
@@ -2280,6 +2493,21 @@ fn session_event_from_shielding(
     })
 }
 
+/// The `LlmRequest` timestamp of a captured call, in seconds: when the
+/// request STARTED, where the capture measured it, else when its response was
+/// received. A provider refreshes a cached prefix when it processes the
+/// prompt, so the prompt-cache warmth estimate anchors its lifetime at the
+/// request's start (`specs/Inbox-Prioritization.md` § "Anchor"); the
+/// response's arrival is later by the whole generation time.
+fn llm_request_timestamp_secs(data: &ah_core::expected_events_client::LlmApiCallData) -> u64 {
+    let at_ns = if data.request_started_at_ns > 0 {
+        data.request_started_at_ns
+    } else {
+        data.received_at_ns
+    };
+    at_ns / 1_000_000_000
+}
+
 /// The AHR `LlmRequest` for one captured LLM API call.
 ///
 /// `recorder_session_id` is the session this recorder is recording. EP14
@@ -2292,6 +2520,7 @@ fn session_event_from_llm_api_call(
     recorder_session_id: Option<&str>,
 ) -> SessionEvent {
     let usage = token_usage_from_llm_api_call(&data);
+    let timestamp = llm_request_timestamp_secs(&data);
     let non_empty = |bytes: &[u8]| (!bytes.is_empty()).then(|| bytes.to_vec());
     let session_id = non_empty(&data.session_id)
         .or_else(|| recorder_session_id.map(|id| id.as_bytes().to_vec()));
@@ -2311,7 +2540,7 @@ fn session_event_from_llm_api_call(
         // None (unattributed).
         serving_credential_account: non_empty(&data.serving_credential_account),
         is_session_tied,
-        timestamp: data.received_at_ns / 1_000_000_000,
+        timestamp,
         capture: Some(std::sync::Arc::new(
             ah_rest_api_contract::types::SessionLlmRequestCapture {
                 session_id,
@@ -2372,6 +2601,122 @@ mod request_capture_record_tests {
             serving_credential_account: b"primary".to_vec(),
             ..Default::default()
         }
+    }
+
+    /// The event is stamped with the request's start, the prompt-cache
+    /// warmth anchor, and with the response's arrival only when the capture
+    /// measured no start.
+    ///
+    /// @tag inbox-prioritization
+    /// @spec specs/Inbox-Prioritization.md#anchor
+    #[test]
+    fn llm_request_timestamp_is_the_request_start() {
+        let mut data = llm_call(serde_json::json!({"input_tokens": 10, "output_tokens": 1}));
+        data.request_started_at_ns = 1_800_000_000_400_000_000;
+        data.received_at_ns = 1_800_000_090_000_000_000;
+        let SessionEvent::LlmRequest(event) = session_event_from_llm_api_call(data.clone(), None)
+        else {
+            panic!("expected an LlmRequest event");
+        };
+        assert_eq!(event.timestamp, 1_800_000_000);
+        data.request_started_at_ns = 0;
+        let SessionEvent::LlmRequest(event) = session_event_from_llm_api_call(data, None) else {
+            panic!("expected an LlmRequest event");
+        };
+        assert_eq!(event.timestamp, 1_800_000_090);
+    }
+
+    /// The captured requests still buffered on the notification socket when
+    /// the recorder signals stop all reach the recording and the session, in
+    /// order: the last request of a turn is the prompt-cache warmth anchor.
+    /// The recording feed (capacity 1, unread until stop is set) holds the
+    /// forwarder on the second request, so the later ones are provably unread
+    /// when stop is signalled. A real IPC socket carries real frames, and the
+    /// forwarder's channels are the real ones; nothing is mocked.
+    ///
+    /// @tag inbox-prioritization
+    /// @spec specs/Inbox-Prioritization.md#anchor
+    #[tokio::test]
+    async fn captured_requests_buffered_at_stop_are_all_forwarded() {
+        use ssz::Encode as _;
+        use tokio::io::AsyncWriteExt as _;
+
+        const REQUESTS: usize = 4;
+        const PATIENCE: Duration = Duration::from_secs(10);
+        let model_of = |event: SessionEvent| match event {
+            SessionEvent::LlmRequest(event) => String::from_utf8(event.model).expect("utf-8 model"),
+            other => panic!("expected an LlmRequest event, got {other:?}"),
+        };
+
+        let scope =
+            allocate_scoped_recorder_socket("notify-drain-", "events.sock").expect("socket path");
+        let mut listener =
+            ah_ipc::IpcListener::bind(scope.path()).expect("bind the notification socket");
+        let (feed_tx, mut feed_rx) = mpsc::channel(1);
+        let (sink_tx, mut sink_rx) = mpsc::channel(REQUESTS);
+        let stop = Arc::new(AtomicBool::new(false));
+        let forwarder = tokio::spawn(forward_captured_llm_requests(
+            scope.path().to_string_lossy().into_owned(),
+            Some("drain-session".to_string()),
+            feed_tx,
+            Some(sink_tx),
+            Arc::clone(&stop),
+        ));
+        let mut capture = tokio::time::timeout(PATIENCE, listener.accept())
+            .await
+            .expect("the forwarder connects")
+            .expect("accept the forwarder");
+        for index in 0..REQUESTS {
+            let mut data = llm_call(serde_json::json!({"input_tokens": 10, "output_tokens": 1}));
+            data.model = format!("model-{index}").into_bytes();
+            let frame = ah_core::expected_events_client::ExpectedEventRequest::LlmApiCall(data)
+                .as_ssz_bytes();
+            let length = u32::try_from(frame.len()).expect("frame length");
+            capture.write_all(&length.to_le_bytes()).await.expect("write frame length");
+            capture.write_all(&frame).await.expect("write frame");
+        }
+        capture.flush().await.expect("flush frames");
+
+        // The first request fills the feed; the forwarder now waits on it,
+        // with the rest unread on the socket.
+        let first = tokio::time::timeout(PATIENCE, sink_rx.recv())
+            .await
+            .expect("the first request is forwarded")
+            .expect("the sink is open");
+        stop.store(true, Ordering::SeqCst);
+
+        // The capture keeps the socket open, as a capture proxy does when its
+        // agent has just exited; the forwarder ends by itself.
+        let feed_reader = tokio::spawn(async move {
+            let mut recorded = 0;
+            while feed_rx.recv().await.is_some() {
+                recorded += 1;
+            }
+            recorded
+        });
+        let mut models = vec![model_of(first)];
+        while let Some(event) = tokio::time::timeout(PATIENCE, sink_rx.recv())
+            .await
+            .expect("the forwarder finishes")
+        {
+            models.push(model_of(event));
+        }
+        tokio::time::timeout(PATIENCE, forwarder)
+            .await
+            .expect("the forwarder returns")
+            .expect("the forwarder does not panic");
+
+        let expected: Vec<String> = (0..REQUESTS).map(|index| format!("model-{index}")).collect();
+        assert_eq!(
+            models, expected,
+            "every buffered request reaches the session"
+        );
+        assert_eq!(
+            feed_reader.await.expect("feed reader"),
+            REQUESTS,
+            "every buffered request reaches the recording"
+        );
+        drop(capture);
     }
 
     /// EP14: a capture that names no session is attributed to the session the
@@ -2939,6 +3284,44 @@ mod request_capture_record_tests {
         assert_eq!(event.model, b"gemini-2.5-flash");
         assert_eq!(event.message_count, 1);
         assert!(event.usage.is_some());
+    }
+
+    /// A recorded direct launcher of a capturable agent (the REST executor's
+    /// `ah claude --no-record ...`) gets the recorder's notification socket
+    /// too; other commands and launchers do not.
+    ///
+    /// @tag inbox-prioritization
+    /// @spec specs/LLM-Request-Capture.md
+    #[test]
+    fn recorder_auto_socket_covers_direct_capture_launchers() {
+        let args = |words: &[&str]| words.iter().map(|word| word.to_string()).collect::<Vec<_>>();
+        assert!(command_is_ah_capture_launcher(
+            "/home/u/.cache/ah/target/debug/ah",
+            &args(&[
+                "claude",
+                "--no-record",
+                "--model",
+                "claude-sonnet-4-5",
+                "hi"
+            ])
+        ));
+        assert!(command_is_ah_capture_launcher(
+            "ah",
+            &args(&["codex", "--no-record"])
+        ));
+        assert!(!command_is_ah_capture_launcher(
+            "ah",
+            &args(&["session", "list"])
+        ));
+        assert!(!command_is_ah_capture_launcher(
+            "ah",
+            &args(&["agent", "start"])
+        ));
+        assert!(!command_is_ah_capture_launcher(
+            "claude",
+            &args(&["--no-record"])
+        ));
+        assert!(!command_is_ah_capture_launcher("ah", &[]));
     }
 
     #[test]
@@ -5894,6 +6277,14 @@ pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
     if let Some(ref session_id) = args.session_id {
         env_vars.push(("AH_SESSION_ID".to_string(), session_id.clone()));
     }
+    // The captured LLM requests reach the session as `LlmRequest` events
+    // through this socket (forwarded below, once the event feed exists).
+    let (passthrough_notification_socket, _passthrough_notification_scope) =
+        recorder_notification_socket(&args)?;
+    if let Some(socket) = &passthrough_notification_socket {
+        env_vars.push(("AH_NOTIFICATION_SOCKET".to_string(), socket.clone()));
+    }
+    let llm_request_session_id = args.session_id.clone();
 
     // REST-owned sessions request direct delivery to the REST task-manager
     // socket. Standalone recordings retain daemon reconnect-with-resume. Both
@@ -6192,6 +6583,15 @@ pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
     // recorder's fusion buffer. The remote path never enters this branch.
     let session_watcher_stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let feed_tx = recorder.session_event_feed_sender_with_source_stop(session_watcher_stop.clone());
+    let llm_request_forwarder = passthrough_notification_socket.map(|socket| {
+        tokio::spawn(forward_captured_llm_requests(
+            socket,
+            llm_request_session_id,
+            feed_tx.clone(),
+            event_forwarder.as_ref().map(|forwarder| forwarder.sender()),
+            session_watcher_stop.clone(),
+        ))
+    });
     let hook_feed = feed_tx.clone();
     let hook_events = event_forwarder.as_ref().map(|sink| sink.sender());
     let hook_stop = session_watcher_stop.clone();
@@ -6454,6 +6854,10 @@ pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
         bridge.shutdown().await;
     }
     if let Some(forwarder) = anti_halting_forwarder {
+        let _ = tokio::time::timeout(Duration::from_secs(5), forwarder).await;
+    }
+    // Every captured request reaches the session before its terminal status.
+    if let Some(forwarder) = llm_request_forwarder {
         let _ = tokio::time::timeout(Duration::from_secs(5), forwarder).await;
     }
 
@@ -6986,36 +7390,8 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
     // Expected-event notification settings are needed before command-trace
     // setup so the recorder can avoid injecting the shim when protocol
     // ToolResult or terminal-marker snapshots are the configured mechanism.
-    let mut notification_socket_scope = None;
-    let auto_notification_socket_path = if !args.no_monitoring
-        && RequestCaptureSetting::from_env(request_capture::process_env)
-            != RequestCaptureSetting::Disabled
-        && !request_capture::request_capture_nested(request_capture::process_env)
-        && args.notification_socket.is_none()
-        && env::var_os("AH_NOTIFICATION_SOCKET").is_none()
-        && command_is_ah_agent_start(&args.command, &args.args)
-        && agent_start_args_have_request_capture_target(&args.args)
-        && !agent_start_args_disable_monitoring(&args.args)
-        && request_capture_wrapper_prereqs_available()
-    {
-        let scope = allocate_scoped_recorder_socket("notify-", "events.sock")
-            .context("Failed to allocate notification socket endpoint")?;
-        let path = scope.path().to_string_lossy().into_owned();
-        notification_socket_scope = Some(scope);
-        Some(path)
-    } else {
-        None
-    };
-    let _notification_socket_scope = notification_socket_scope;
-
-    let notification_socket_path = if args.no_monitoring {
-        None
-    } else {
-        args.notification_socket
-            .clone()
-            .or_else(|| env::var("AH_NOTIFICATION_SOCKET").ok())
-            .or(auto_notification_socket_path)
-    };
+    let (notification_socket_path, _notification_socket_scope) =
+        recorder_notification_socket(&args)?;
     let has_notification_socket = notification_socket_path.is_some();
     if let Some(socket_path) = notification_socket_path.as_ref() {
         pty_config.env_vars.push(("AH_NOTIFICATION_SOCKET".into(), socket_path.clone()));

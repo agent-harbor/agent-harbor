@@ -12,6 +12,7 @@ pub mod active_team;
 pub mod admission;
 pub mod binding_budgets;
 pub mod branch_workspaces;
+pub mod cache_gap_samples;
 pub mod chat_history;
 pub mod chat_history_keys;
 pub mod command_journal;
@@ -188,6 +189,11 @@ pub use account_limits::{
     AccountLimitStore, CollectorStateRow, DeviceIngestProgress, ImportReport, LatestChange,
     LatestWindowRow, LimitObservationRow, RecordOutcome, WindowKey,
 };
+/// Learned prompt-cache lifetime samples: the idle gap before a session-tied
+/// request on a `learned` cache surface and whether it read the cache, from
+/// which the cache-warmth estimate fits a surface's lifetime
+/// (specs/Inbox-Prioritization.md).
+pub use cache_gap_samples::{CacheGapSampleRow, CacheGapSampleStore};
 
 /// The remote LLM proxy's tokens, device revocations and fingerprint report
 /// (specs/Remote-LLM-Proxy.md).

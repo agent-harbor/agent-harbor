@@ -2725,7 +2725,9 @@ fn session_event_timestamp_ms(event: &SessionEvent) -> u64 {
     }
 }
 
-fn event_timestamp_to_datetime(timestamp: u64) -> Option<DateTime<Utc>> {
+/// An event timestamp as a time: legacy recordings carry seconds, current
+/// events milliseconds.
+pub(crate) fn event_timestamp_to_datetime(timestamp: u64) -> Option<DateTime<Utc>> {
     let timestamp = i64::try_from(timestamp).ok()?;
     if timestamp < 10_000_000_000 {
         DateTime::<Utc>::from_timestamp(timestamp, 0)
@@ -2821,8 +2823,24 @@ fn session_ids_from_event_maps(
 }
 
 async fn load_session_events_with_ahr(state: &AppState, session_id: &str) -> LoadedSessionEvents {
-    let sql_events = state.session_store.get_session_events(session_id).await.unwrap_or_default();
-    let loaded_ahr = load_ahr_session_events(state, session_id);
+    load_session_events_from(
+        state.session_store.as_ref(),
+        state.config.recordings_dir.as_deref(),
+        session_id,
+    )
+    .await
+}
+
+/// A session's events from both of its sources, the store's (SQL and cache)
+/// and its AHR recording, merged in time order: what every reader of a
+/// session's history sees.
+async fn load_session_events_from(
+    store: &dyn crate::models::SessionStore,
+    recordings_dir: Option<&FsPath>,
+    session_id: &str,
+) -> LoadedSessionEvents {
+    let sql_events = store.get_session_events(session_id).await.unwrap_or_default();
+    let loaded_ahr = load_ahr_session_events(recordings_dir, session_id);
     let ahr_events = loaded_ahr.events;
     let ahr_event_count = ahr_events.len();
     LoadedSessionEvents {
@@ -2832,16 +2850,26 @@ async fn load_session_events_with_ahr(state: &AppState, session_id: &str) -> Loa
     }
 }
 
+/// [`load_session_events_from`]'s events alone, for the cache-warmth
+/// tracker ([`crate::cache_warmth`]), which hydrates a session from them.
+pub(crate) async fn load_session_history(
+    store: &dyn crate::models::SessionStore,
+    recordings_dir: Option<&FsPath>,
+    session_id: &str,
+) -> Vec<SessionEvent> {
+    load_session_events_from(store, recordings_dir, session_id).await.events
+}
+
 #[derive(Debug, Clone, Default)]
 struct LoadedAhrEvents {
     events: Vec<SessionEvent>,
     path: Option<PathBuf>,
 }
 
-fn load_ahr_session_events(state: &AppState, session_id: &str) -> LoadedAhrEvents {
+fn load_ahr_session_events(recordings_dir: Option<&FsPath>, session_id: &str) -> LoadedAhrEvents {
     let Some(events_path) = select_ahr_events_path(
         live_agent_record_out_file(session_id),
-        state.config.recordings_dir.as_deref(),
+        recordings_dir,
         session_id,
     ) else {
         return LoadedAhrEvents::default();
@@ -4027,6 +4055,15 @@ pub async fn list_sessions(
         )
         .await;
     }
+    // Each session's prompt-cache warmth estimate (`specs/Inbox-Prioritization.md`
+    // § "Where it lives"), for the page being returned only.
+    state
+        .cache_warmth
+        .attach(&mut filtered_sessions, |session_id| {
+            let state = &state;
+            async move { load_session_events_with_ahr(state, &session_id).await.events }
+        })
+        .await;
 
     let response_total = session_list_response_total(total)?;
     Ok(Json(SessionListResponse {
@@ -4438,6 +4475,14 @@ pub async fn get_session(
         )
         .await;
     }
+    // The session's prompt-cache warmth estimate (`specs/Inbox-Prioritization.md`
+    // § "Where it lives").
+    internal_session.session.activity.cache_warmth = state
+        .cache_warmth
+        .session_warmth(&internal_session.session, || async {
+            load_session_events_with_ahr(&state, &session_id).await.events
+        })
+        .await;
     // Expose the authoritative Live/Dormant/Resuming liveness alongside the
     // session (Session-Lifecycle M0). A dormant session resolved here is fully
     // addressable; clients deserializing a bare `Session` ignore the extra
@@ -11047,6 +11092,9 @@ pub(crate) async fn build_session_event_sse(
             session_id = %session_id,
             "SSE: subscribed successfully, sending historical + live events"
         );
+        // The session's `cache_warmth` updates ride the same live stream as
+        // their own SSE event type (module `crate::cache_warmth`).
+        let warmth_stream = cache_warmth_sse_stream(state, &session_id);
         let live_stream = BroadcastStream::new(receiver).filter_map(move |result| {
             let item = match result {
                 Ok(event) => {
@@ -11065,7 +11113,15 @@ pub(crate) async fn build_session_event_sse(
             };
             async move { item }
         });
-        Box::pin(history_stream.chain(live_stream))
+        // The merged stream ends when the timeline stream does (the warmth
+        // stream never ends on its own).
+        let timeline =
+            history_stream.chain(live_stream).map(Some).chain(stream::once(async { None }));
+        Box::pin(
+            stream::select(timeline, warmth_stream.map(Some))
+                .take_while(|item| futures::future::ready(item.is_some()))
+                .filter_map(|item| async move { item }),
+        )
     } else if !history_is_terminal {
         if let Some(ahr_events_path) = ahr_events_path {
             tracing::info!(
@@ -11096,6 +11152,33 @@ pub(crate) async fn build_session_event_sse(
 
     Ok(Sse::new(stream)
         .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)).text("keep-alive")))
+}
+
+/// The `cache_warmth` SSE frames of `session_id`: every later change of the
+/// session's warmth estimate's state or deadline
+/// ([`ah_rest_api_contract::SessionCacheWarmthEvent`]). Frames carry no id,
+/// so a client's `Last-Event-ID` keeps naming the timeline cursor; the
+/// estimate is derived state and is never replayed.
+fn cache_warmth_sse_stream(state: &AppState, session_id: &str) -> SessionSseStream {
+    let session_id = session_id.to_string();
+    let updates = BroadcastStream::new(state.cache_warmth.subscribe());
+    Box::pin(updates.filter_map(move |update| {
+        let frame = match update {
+            Ok(update) if update.session_id == session_id => match serde_json::to_string(&update) {
+                Ok(payload) => Some(Ok(Event::default()
+                    .event(ah_rest_api_contract::CACHE_WARMTH_SSE_EVENT)
+                    .data(payload))),
+                Err(error) => {
+                    tracing::warn!(%error, "SSE: could not encode a cache_warmth update");
+                    None
+                }
+            },
+            // Another session's, or a lagged receiver's gap: the next read
+            // of the session has the estimate.
+            Ok(_) | Err(_) => None,
+        };
+        async move { frame }
+    }))
 }
 
 fn history_replay_filter(history: &[SessionEvent]) -> HashMap<Vec<u8>, usize> {

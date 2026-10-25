@@ -979,6 +979,13 @@ pub trait SessionStore: Send + Sync + ah_local_db::session_git_state::Store {
     /// runs, so a stale concurrent replay cannot recreate a cleared target.
     async fn clear_persisted_delivery_publications(&self, _operation_id: &str) {}
 
+    /// Tell `observer` of every event this store publishes from now on,
+    /// after storing it. Returns whether the store supports observers; the
+    /// default (a store that keeps no live event path of its own) does not.
+    fn add_event_observer(&self, _observer: Arc<dyn SessionEventObserver>) -> bool {
+        false
+    }
+
     /// Optional subscription for live session events (used by mock implementations).
     async fn subscribe_session_events(
         &self,
@@ -1049,6 +1056,44 @@ fn is_legacy_unscoped_session_tenant(org_id: &str) -> bool {
     org_id == "default" || TenantId::new(org_id).is_err()
 }
 
+/// Something told of every event a session store has stored and is
+/// publishing to its live subscribers: the cache-warmth tracker
+/// ([`crate::cache_warmth::CacheWarmthTracker`]) recomputes its estimate from
+/// them. Called on the publishing task, after the event is durable; it must
+/// not block (hand the work to a task of its own).
+pub trait SessionEventObserver: Send + Sync {
+    fn observe(&self, session_id: &str, event: &SessionEvent);
+}
+
+/// The observers of one store; clones share the list, so a store built for
+/// another database principal over the same runtime state notifies them too.
+#[derive(Clone, Default)]
+pub struct SessionEventObservers(Arc<std::sync::RwLock<Vec<Arc<dyn SessionEventObserver>>>>);
+
+impl SessionEventObservers {
+    /// Tell `observer` of every later event.
+    pub fn add(&self, observer: Arc<dyn SessionEventObserver>) {
+        self.0.write().unwrap_or_else(|poison| poison.into_inner()).push(observer);
+    }
+
+    /// Tell every observer of `event`.
+    pub fn notify(&self, session_id: &str, event: &SessionEvent) {
+        // Clone the list out of the lock so an observer cannot deadlock a
+        // concurrent `add`.
+        let observers = self.0.read().unwrap_or_else(|poison| poison.into_inner()).clone();
+        for observer in observers {
+            observer.observe(session_id, event);
+        }
+    }
+}
+
+impl std::fmt::Debug for SessionEventObservers {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let count = self.0.read().map(|list| list.len()).unwrap_or_default();
+        f.debug_struct("SessionEventObservers").field("count", &count).finish()
+    }
+}
+
 /// In-memory session store implementation (for development/testing)
 pub struct InMemorySessionStore {
     inspection: ah_local_db::session_git_state::MemoryStore,
@@ -1058,6 +1103,8 @@ pub struct InMemorySessionStore {
     parent_registry: tokio::sync::RwLock<HashMap<String, BTreeSet<String>>>,
     /// Optional AHR event writer for persisting events to AHR files.
     ahr_event_writers: Option<Arc<AhrEventWriterRegistry>>,
+    /// Told of every published event ([`SessionStore::add_event_observer`]).
+    event_observers: SessionEventObservers,
 }
 
 impl InMemorySessionStore {
@@ -1068,6 +1115,7 @@ impl InMemorySessionStore {
             broadcasters: tokio::sync::RwLock::new(HashMap::new()),
             parent_registry: tokio::sync::RwLock::new(HashMap::new()),
             ahr_event_writers: None,
+            event_observers: SessionEventObservers::default(),
         }
     }
 
@@ -1079,6 +1127,7 @@ impl InMemorySessionStore {
             broadcasters: tokio::sync::RwLock::new(HashMap::new()),
             parent_registry: tokio::sync::RwLock::new(HashMap::new()),
             ahr_event_writers: Some(ahr_event_writers),
+            event_observers: SessionEventObservers::default(),
         }
     }
 }
@@ -1091,6 +1140,11 @@ impl Default for InMemorySessionStore {
 
 #[async_trait::async_trait]
 impl SessionStore for InMemorySessionStore {
+    fn add_event_observer(&self, observer: Arc<dyn SessionEventObserver>) -> bool {
+        self.event_observers.add(observer);
+        true
+    }
+
     async fn create_session(&self, request: &CreateTaskRequest) -> anyhow::Result<Vec<String>> {
         crate::sub_session_workspace::refuse_server_owned_launch_labels(&request.labels)
             .map_err(anyhow::Error::msg)?;
@@ -1444,6 +1498,7 @@ impl SessionStore for InMemorySessionStore {
             );
             let _ = tx.send(event.clone());
         }
+        self.event_observers.notify(session_id, &event);
 
         if !matches!(event, SessionEvent::SubAgent(_)) {
             let parent_ids = self.parent_registry.read().await.get(session_id).cloned();
@@ -1572,6 +1627,7 @@ impl InMemorySessionStore {
             );
             let _ = tx.send(event.clone());
         }
+        self.event_observers.notify(session_id, &event);
 
         // Fan-out to parent session (if registered)
         // Don't fan out SubAgent events to avoid infinite recursion
@@ -1745,6 +1801,9 @@ pub struct DatabaseSessionStore {
     /// ([`Self::with_inbound_message_publisher`]). `None` disables the pointer
     /// events a finalized delivery would publish; nothing else changes.
     inbound_messages: Option<ah_notification_routing::AgentSessionProgress>,
+    /// Told of every published event ([`SessionStore::add_event_observer`]);
+    /// shared with the stores built over the same runtime state.
+    event_observers: SessionEventObservers,
     /// Test-support seam into the session insert (see [`SessionInsertProbe`]).
     #[cfg(feature = "test-support")]
     insert_probe: Option<Arc<dyn SessionInsertProbe>>,
@@ -1986,6 +2045,7 @@ impl DatabaseSessionStore {
             events: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
             event_append_locks: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             delivery_projection_publications: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+            event_observers: SessionEventObservers::default(),
             broadcasters: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
             observed_timelines: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
             sessions: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
@@ -2041,6 +2101,7 @@ impl DatabaseSessionStore {
             events: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
             event_append_locks: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             delivery_projection_publications: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+            event_observers: SessionEventObservers::default(),
             broadcasters: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
             observed_timelines: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
             sessions: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
@@ -2073,6 +2134,7 @@ impl DatabaseSessionStore {
             events: Arc::clone(&self.events),
             event_append_locks: Arc::clone(&self.event_append_locks),
             delivery_projection_publications: Arc::clone(&self.delivery_projection_publications),
+            event_observers: self.event_observers.clone(),
             broadcasters: Arc::clone(&self.broadcasters),
             observed_timelines: Arc::clone(&self.observed_timelines),
             sessions: Arc::clone(&self.sessions),
@@ -2934,6 +2996,7 @@ impl DatabaseSessionStore {
                 "DatabaseSessionStore: no broadcaster found for session"
             );
         }
+        self.event_observers.notify(session_id, &event);
 
         Ok(())
     }
@@ -2953,8 +3016,9 @@ impl DatabaseSessionStore {
                 tool_execution_id = tool_id.as_deref().unwrap_or(""),
                 "REST DatabaseSessionStore: broadcasting uploaded recording event"
             );
-            let _ = sender.send(event);
+            let _ = sender.send(event.clone());
         }
+        self.event_observers.notify(session_id, &event);
     }
 
     /// Persist and publish a parent wrapper in the same order as a normal
@@ -3369,6 +3433,11 @@ where
 
 #[async_trait::async_trait]
 impl SessionStore for DatabaseSessionStore {
+    fn add_event_observer(&self, observer: Arc<dyn SessionEventObserver>) -> bool {
+        self.event_observers.add(observer);
+        true
+    }
+
     fn session_delivery_pool(&self) -> Option<sqlx::AnyPool> {
         matches!(
             self.database_access,
