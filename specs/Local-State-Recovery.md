@@ -104,7 +104,7 @@ else ever deletes one.
 
 ## The lineage reset
 
-Serves: DBISO-AREQ17, DBISO-AREQ5, DBISO-AREQ12, DBISO-AREQ6.
+Serves: DBISO-AREQ17, DBISO-AREQ5, DBISO-AREQ6.
 
 A store classified `retired`
 ([Local-State-Classes.md § Classes](Local-State-Classes.md#classes)) is

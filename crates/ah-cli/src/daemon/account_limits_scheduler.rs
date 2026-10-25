@@ -56,10 +56,23 @@ use tracing::warn;
 
 /// Start the scheduler against the daemon database at `database_path`.
 /// `None` (logged) when it cannot be set up; the daemon serves on.
-pub async fn start(database_path: &Path) -> Option<AccountLimitsSchedulerHandle> {
+///
+/// With the daemon's breakage-reports outbox (`breakage_reports`, BI5b), the
+/// scheduler reports its collectors' drift and persistent HTTP statuses into
+/// it while the operator's consent gate says reporting is on (milestone
+/// AL22, `ah_rest_server::account_limits::breakage`).
+pub async fn start(
+    database_path: &Path,
+    breakage_reports: Option<Arc<ah_breakage_report::client::OutboxService>>,
+) -> Option<AccountLimitsSchedulerHandle> {
     match build(database_path).await {
         Ok(scheduler) => Some(spawn_account_limits_scheduler(
-            Arc::new(scheduler),
+            Arc::new(match breakage_reports {
+                Some(service) => scheduler.with_breakage(Arc::new(
+                    ah_rest_server::account_limits::breakage::DaemonOutbox(service),
+                )),
+                None => scheduler,
+            }),
             DEFAULT_TICK_PERIOD,
         )),
         Err(error) => {

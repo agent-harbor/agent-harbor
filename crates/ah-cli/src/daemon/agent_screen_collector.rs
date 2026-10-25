@@ -268,28 +268,15 @@ impl AgentScreenCollector {
         let agent = account.agent;
         let none = Vec::new;
         let binary = self.launches.binary(agent).ok_or((CollectError::Unsupported, none()))?;
-        let plan = self.launches.capture_plan(agent).ok_or((
-            CollectError::Transport {
-                code: "capture_unavailable",
-            },
-            none(),
-        ))?;
-        let scratch = self.scratch_dir().map_err(|_| {
-            (
-                CollectError::Transport {
-                    code: "scratch_unavailable",
-                },
-                none(),
-            )
-        })?;
-        let dirs = RunDirs::create(scratch.path()).map_err(|_| {
-            (
-                CollectError::Transport {
-                    code: "scratch_unavailable",
-                },
-                none(),
-            )
-        })?;
+        let plan = self
+            .launches
+            .capture_plan(agent)
+            .ok_or((CollectError::transport("capture_unavailable"), none()))?;
+        let scratch = self
+            .scratch_dir()
+            .map_err(|_| (CollectError::transport("scratch_unavailable"), none()))?;
+        let dirs = RunDirs::create(scratch.path())
+            .map_err(|_| (CollectError::transport("scratch_unavailable"), none()))?;
         project_credential(&self.credentials, account, &dirs.home)
             .await
             .map_err(|error| {
@@ -298,9 +285,7 @@ impl AgentScreenCollector {
             })?;
 
         let deadline = Instant::now() + self.run_bound;
-        let mut outcome = Err(CollectError::Transport {
-            code: "route_unavailable",
-        });
+        let mut outcome = Err(CollectError::transport("route_unavailable"));
         for route in surface.routes() {
             let launch = Launch {
                 plan: &plan,
@@ -376,6 +361,17 @@ impl AccountLimitCollector for AgentScreenCollector {
         Some(ACCOUNT_SPACING)
     }
 
+    /// The agent's own version (`<agent> --version`), for the
+    /// `client.component_version` of an `agent_output` breakage report
+    /// (milestone AL22). Asked only when such a report is built; a version
+    /// the probe cannot read is none, never a guess.
+    async fn component_version(&self, account: &AccountRef) -> Option<String> {
+        let binary = self.launches.binary(account.agent)?;
+        ah_agents::installed_version::version_of(&binary, VERSION_PROBE_TIMEOUT)
+            .await
+            .ok()
+    }
+
     fn take_refused_requests(&self, account: &AccountRef) -> Option<Vec<RefusedRequest>> {
         self.refused
             .lock()
@@ -436,7 +432,7 @@ impl AccountLimitCollector for AgentScreenCollector {
             }
             ScreenState::SignedOut => Err(CollectError::SignedOut),
             ScreenState::NoPlanUsage => Err(CollectError::Unsupported),
-            ScreenState::NoReading => Err(CollectError::Transport { code: "no_reading" }),
+            ScreenState::NoReading => Err(CollectError::transport("no_reading")),
         }
     }
 }
@@ -552,9 +548,7 @@ async fn project_credential(
     account: &AccountRef,
     home: &Path,
 ) -> Result<(), CollectError> {
-    let unreadable = CollectError::Transport {
-        code: "credential_unreadable",
-    };
+    let unreadable = CollectError::transport("credential_unreadable");
     let registry = ah_credentials::storage::load_registry(config)
         .await
         .map_err(|_| unreadable.clone())?;
@@ -700,7 +694,14 @@ enum RouteOutcome {
     Unavailable,
 }
 
-const TIMEOUT: CollectError = CollectError::Transport { code: "timeout" };
+/// How long the agent's `--version` may take when a breakage report asks
+/// for it (milestone AL22).
+const VERSION_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+
+const TIMEOUT: CollectError = CollectError::Transport {
+    code: "timeout",
+    status: None,
+};
 
 async fn run_route(route: ScreenRoute, launch: &Launch<'_>, waits: ScreenWaits) -> RouteOutcome {
     match route {
@@ -733,7 +734,10 @@ fn drift(route: ScreenRoute, error: &VariantError) -> CollectError {
         error_class = error.error_class(),
         "account limits: the agent's usage screen is not a known variant"
     );
-    CollectError::drift(route.surface().id(), error)
+    CollectError::drift(
+        route.surface().id(),
+        ah_account_limits::screens::drift_detail(error),
+    )
 }
 
 fn wall_clock_ms() -> i64 {
@@ -789,13 +793,13 @@ async fn print_route(route: ScreenRoute, launch: &Launch<'_>, args: &[&str]) -> 
     command.stdin(std::process::Stdio::null());
     let child = match command.spawn() {
         Ok(child) => child,
-        Err(_) => return RouteOutcome::Failed(CollectError::Transport { code: "spawn" }),
+        Err(_) => return RouteOutcome::Failed(CollectError::transport("spawn")),
     };
     let pid = child.id();
     let _group = GroupKill(pid);
     let output = match tokio::time::timeout(launch.remaining(), child.wait_with_output()).await {
         Ok(Ok(output)) => output,
-        Ok(Err(_)) => return RouteOutcome::Failed(CollectError::Transport { code: "spawn" }),
+        Ok(Err(_)) => return RouteOutcome::Failed(CollectError::transport("spawn")),
         Err(_) => {
             kill_group(pid);
             return RouteOutcome::Failed(TIMEOUT);
@@ -832,13 +836,13 @@ async fn app_server_route(route: ScreenRoute, launch: &Launch<'_>) -> RouteOutco
     command.stdin(std::process::Stdio::piped());
     let mut child = match command.spawn() {
         Ok(child) => child,
-        Err(_) => return RouteOutcome::Failed(CollectError::Transport { code: "spawn" }),
+        Err(_) => return RouteOutcome::Failed(CollectError::transport("spawn")),
     };
     let pid = child.id();
     let _group = GroupKill(pid);
     let (Some(mut stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
         kill_group(pid);
-        return RouteOutcome::Failed(CollectError::Transport { code: "spawn" });
+        return RouteOutcome::Failed(CollectError::transport("spawn"));
     };
     let exchange = async {
         let mut lines = BufReader::new(stdout).lines();
@@ -924,7 +928,7 @@ async fn screen_route(
         pixel_height: 0,
     }) {
         Ok(pty) => pty,
-        Err(_) => return RouteOutcome::Failed(CollectError::Transport { code: "pty" }),
+        Err(_) => return RouteOutcome::Failed(CollectError::transport("pty")),
     };
     let mut builder = CommandBuilder::new(&launch.plan.proxy);
     builder.args(launch.wrapper_args(&[]));
@@ -935,7 +939,7 @@ async fn screen_route(
     builder.cwd(&launch.dirs.work);
     let mut child = match pty.slave.spawn_command(builder) {
         Ok(child) => child,
-        Err(_) => return RouteOutcome::Failed(CollectError::Transport { code: "spawn" }),
+        Err(_) => return RouteOutcome::Failed(CollectError::transport("spawn")),
     };
     drop(pty.slave);
     let pid = child.process_id();
@@ -945,7 +949,7 @@ async fn screen_route(
     else {
         kill_group(pid);
         let _ = child.kill();
-        return RouteOutcome::Failed(CollectError::Transport { code: "pty" });
+        return RouteOutcome::Failed(CollectError::transport("pty"));
     };
     let parser = Arc::new(Mutex::new(vt100::Parser::new(PTY_ROWS, PTY_COLUMNS, 0)));
     let changes = Arc::new(std::sync::atomic::AtomicU64::new(0));
@@ -1003,7 +1007,7 @@ async fn screen_route(
         }
         // The screen's command, then Enter.
         if !type_keys(command_text) || !type_keys("\r") {
-            break 'run RouteOutcome::Failed(CollectError::Transport { code: "pty" });
+            break 'run RouteOutcome::Failed(CollectError::transport("pty"));
         }
         let at_command = changes.load(std::sync::atomic::Ordering::SeqCst);
         let mut since = (at_command, Instant::now());

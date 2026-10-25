@@ -480,8 +480,8 @@ agentic` sits inside.
 
 **Freeze Set**
 
-- **Definition**: The migration files that a released build may have applied and that no change may rewrite except a flatten: the files at `dev`'s tip once `dev` is stabilised; during the interim in which releases are cut from `agents`, the files of every release and fleet-pin tag on `agents` (proposed) or of the whole `origin/agents` tip, as the operator decides.
-- **Not**: a branch. Outside the freeze set migrations may be rewritten; only dev-channel databases, and those of a host pinned to an untagged commit, can have applied them.
+- **Definition**: The migration files at the tip of `origin/dev`, which no change may rewrite except a flatten. While releases are also cut from `agents`, `agents` has none: a rewrite there that affects a released `agents` build ships with a flatten instead, and that build's databases are reset.
+- **Not**: a branch. Outside the freeze set migrations may be rewritten; a rewrite that strands a released build's databases without a flatten leaves them unrecognized, refused loudly and repaired with `ah db repair`.
 - **Notes**: See [Database-Promotion-Gates.md § The freeze set](Database-Promotion-Gates.md#the-freeze-set).
 
 **Genesis Migration**

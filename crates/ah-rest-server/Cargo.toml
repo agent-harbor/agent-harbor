@@ -299,7 +299,7 @@ tokio-rustls = { version = "0.26", default-features = false, features = [
 ] }
 tokio-stream = { version = "0.1", features = ["sync", "time"] }
 tokio-tungstenite = "0.23"
-tokio-util = { version = "0.7", features = ["codec", "compat"] }
+tokio-util = { version = "0.7", features = ["codec", "compat", "rt"] }
 toml = { workspace = true }
 tower = "0.5"
 tower-http = { version = "0.6", features = [

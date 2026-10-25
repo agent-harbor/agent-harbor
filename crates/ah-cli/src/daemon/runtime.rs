@@ -991,6 +991,23 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
     // In particular, port 0 must remain an atomic OS allocation: reading the
     // assigned port and dropping the listener before `Server` re-binds would
     // create a TOCTOU window where another process can claim the port.
+    // Breakage Ingestion BI5b: the device daemon is the installation's one
+    // sender of breakage reports (`specs/Breakage-Ingestion-API.md`
+    // § Architecture). Its outbox is fed by the local
+    // `POST /api/v1/breakage-reports/outbox` route and, in process, by the
+    // account limits scheduler (milestone AL22), and drained by the sender
+    // loop, which asks the consent gate (rebuilt from the configuration)
+    // before every cycle, so nothing is sent until the operator ran
+    // `ah breakage-reports enable`. Servers hold no outbox.
+    let breakage_reports = if account_limits_scheduler {
+        crate::breakage_reports_cmd::daemon_outbox_service()
+    } else {
+        None
+    };
+    if let Some(service) = &breakage_reports {
+        // Detached: the task ends with the runtime when the daemon exits.
+        let _sender = crate::breakage_reports_cmd::spawn_daemon_sender(Arc::clone(service));
+    }
     let (rest_endpoint, rest_join, rest_started_at, credential_minters) = if no_rest {
         (None, None, None, None)
     } else {
@@ -1125,23 +1142,6 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
                 None
             };
 
-        // Breakage Ingestion BI5b: the device daemon is the installation's one
-        // sender of breakage reports (`specs/Breakage-Ingestion-API.md`
-        // § Architecture). Its outbox is fed by the local
-        // `POST /api/v1/breakage-reports/outbox` route and drained by the
-        // sender loop, which asks the consent gate (rebuilt from the
-        // configuration) before every cycle, so nothing is sent until the
-        // operator ran `ah breakage-reports enable`. Servers hold no outbox.
-        let breakage_reports = if account_limits_scheduler {
-            crate::breakage_reports_cmd::daemon_outbox_service()
-        } else {
-            None
-        };
-        if let Some(service) = &breakage_reports {
-            // Detached: the task ends with the runtime when the daemon exits.
-            let _sender = crate::breakage_reports_cmd::spawn_daemon_sender(Arc::clone(service));
-        }
-
         let mut server_config = ah_rest_server::ServerConfig {
             bind_addr: bound,
             session_listener_addr: Some(session_bound),
@@ -1182,7 +1182,7 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
                 .ok(),
             // Account limits (AL11): installed below once the scheduler runs.
             account_limits_manual_refresh: account_limits_manual_refresh.clone(),
-            breakage_reports,
+            breakage_reports: breakage_reports.clone(),
             ..ah_rest_server::ServerConfig::default()
         }
         .with_auth_env_fallbacks(env_jwt_secret.clone(), env_api_key.clone())
@@ -2710,6 +2710,7 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
     let account_limits_handle = if account_limits_scheduler {
         crate::daemon::account_limits_scheduler::start(
             &ah_server::recorder::default_daemon_db_path(),
+            breakage_reports.clone(),
         )
         .await
     } else {

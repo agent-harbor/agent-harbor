@@ -232,7 +232,17 @@ fn test_bi1b_builder_output_always_validates() {
         let single_name_only = matches!(*collection_path, "proxy_header" | "agent_output");
         for _ in 0..field_count {
             let path = if single_name_only {
-                FieldPath::root().push_key(MEMBER_NAMES[rng.in_range(0, MEMBER_NAMES.len() - 1)])
+                let mut name = MEMBER_NAMES[rng.in_range(0, MEMBER_NAMES.len() - 1)];
+                // A header name is lower-case (the validator refuses
+                // capitals on `proxy_header`, spec § Field paths); the
+                // first `proxy_header` surfaces were registered by Account
+                // Limits AL22, so honest input there is a lower-case name.
+                if *collection_path == "proxy_header"
+                    && name.bytes().any(|b| b.is_ascii_uppercase())
+                {
+                    name = "anthropic-ratelimit-unified-5h-utilization";
+                }
+                FieldPath::root().push_key(name)
             } else {
                 arbitrary_path(&mut rng, &mut collapsed_keys)
             };

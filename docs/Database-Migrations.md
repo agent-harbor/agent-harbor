@@ -15,11 +15,10 @@ build must always open its own state, whatever other build ran on the machine
 (DBISO-AREQ1). Release builds are built only from commits on the
 [release refs](../specs/Local-State-Channels.md#release-refs), so the rules
 below that protect release databases bind from the moment a migration enters
-the **freeze set**: during the interim in which releases are still cut from
-`agents` (DBISO-AREQ16, DBISO-AREQ19), the migrations of released `agents`
-commits (release and fleet-pin tags, or the whole tip, as the operator
-decides); `dev`'s tip afterwards (DBISO-AREQ9). Outside the freeze set a
-migration may still be rewritten. The one sanctioned rewrite of a frozen
+the **freeze set**, the migrations at `dev`'s tip (DBISO-AREQ9). Outside the
+freeze set a migration may still be rewritten. While releases are also cut
+from `agents` (during this campaign), a rewrite there that affects a released
+`agents` build must ship with a flatten (rule 6). The one sanctioned rewrite of a frozen
 migration is a [flatten](#flattening). The
 gates are specified in
 [Database-Promotion-Gates.md](../specs/Database-Promotion-Gates.md). What a
@@ -100,9 +99,10 @@ modified`). Changing a statement, keyword, literal or identifier of a
    rewording, adding or removing `--`/`/* */` comments, or reformatting
    whitespace between tokens, does not and is always allowed. Once a migration
    is in the freeze set, never rename, renumber, delete or edit it beyond
-   comments (rule 6). Before that, the only databases that can have applied
-   it are dev-channel ones, which refuse the changed history and are repaired
-   with `ah db repair`.
+   comments (rule 6). Before that, the databases that can have applied it
+   are dev-channel ones, which refuse the changed history and are repaired
+   with `ah db repair`, and those of released `agents` builds, which rule 6
+   protects with a flatten.
 2. **Forward-only.** A schema change is a new migration appended after every
    existing one. The runner refuses to apply a migration whose version is below
    an already-applied version (`is back-dated`), and the pin test refuses such
@@ -124,21 +124,30 @@ modified`). Changing a statement, keyword, literal or identifier of a
    manifest's new SHA-384. Any other change to the manifest is a visible,
    reviewed act. The chain and lineage snapshots are pinned in the same
    manifest (by raw bytes; they are not SQL) and are never regenerated.
-6. **Frozen in the freeze set (DBISO-AREQ9, DBISO-AREQ16).** A migration in
+6. **Frozen in the freeze set (DBISO-AREQ9).** A migration in
    the [freeze set](../specs/Database-Promotion-Gates.md#the-freeze-set) is
    never renumbered, renamed, deleted or edited beyond comments, by anyone,
-   except by a registered [flatten](#flattening). Outside it (on branches,
-   and on `agents` where the freeze set leaves it free), rewrite migrations
-   freely, recomputing their manifest lines (rule 5). The databases that
-   applied the old form are dev-channel ones (or those of a host pinned to an
-   untagged commit); they refuse the changed history loudly and are repaired
-   with `ah db repair`
+   except by a registered [flatten](#flattening). Outside it (on branches
+   and on `agents`), rewrite migrations freely, recomputing their manifest
+   lines (rule 5). The databases that applied the old form are dev-channel
+   ones; they refuse the changed history loudly and are repaired with
+   `ah db repair`
    ([Local-State-Recovery.md § Repair](../specs/Local-State-Recovery.md#repair)).
+   **While `agents` is a release ref, a rewrite that affects a released
+   build ships with a flatten.** If your change renumbers, edits beyond
+   comments or deletes a migration that a release tag (`v*`) or a fleet pin
+   on `agents` contains, or adds one below such a build's newest version,
+   make the same push a registered [flatten](#flattening), so the fleet's
+   databases are reset loudly and imported instead of refused
+   ([Database-Promotion-Gates.md § Release refs outside the `dev` gates](../specs/Database-Promotion-Gates.md#release-refs-outside-the-dev-gates)).
+   The push hook's release-tag check warns when you forget; it cannot see
+   untagged fleet pins, so check those yourself. Until the lineage reset is
+   on `agents` (the DBISO-M10 push), no flatten can ship, so such a rewrite
+   waits for or joins that push.
 7. **Landing order is version order (DBISO-AREQ10).** Every migration you
-   push to a release ref, tag, or bring to `dev` in a promotion must be above
-   the maximum version in the freeze set. Renumber on your branch when it is
-   not; the push hook, the tag workflows and the `dev` gate's
-   [range check](#the-range-check) refuse it otherwise.
+   bring to `dev` or `stable` must be above the maximum version in the
+   freeze set. Renumber on your branch when it is not; the `dev` gate's
+   [range check](#the-range-check) refuses it otherwise.
 8. **Backward compatible within a lineage (DBISO-AREQ8).** Older releases
    keep writing a database that a newer release migrated, so a migration that
    enters the freeze set may only add tables, add nullable or defaulted
@@ -162,10 +171,11 @@ both backends paired, and no change beyond comments to a file that the
 locally known freeze set has (it normalizes both contents and requires them
 to be identical) unless the change is a registered flatten. It warns when an
 added version is not above the freeze set's maximum. On push to a release ref
-it runs the [range check](#the-range-check) against the freeze set computed
-from the remote. `SKIP` works for it, as for every local hook. It does not
-affect the tag workflows or the `dev` gate, and there is no way to reset or
-renumber a frozen migration other than a flatten.
+it runs the release-tag check (`--release-tags`) against the remote's tags
+and warns, without blocking, about each rewrite of a migration contained in a
+release tag that the push does not ship with a flatten (rule 6). `SKIP` works
+for it, as for every local hook. It does not affect the `dev` gate, and there
+is no way to reset or renumber a frozen migration other than a flatten.
 
 ### The range check
 
@@ -176,9 +186,7 @@ must be unchanged in normalized SQL at `<head>`, and so must their lines in
 the checksum manifest (recomputing the manifest in the same change does not
 get past it); files outside it must be above its maximum version, unique
 across roots that share a store, and within the statement allow-list. It
-runs in the `pre-push` hook for pushes to a release ref, in `release.yml`
-and `fleet-pin.yml` for each tag, and in the required CI gate of
-every pull request into `dev` (target `dev`, beside the fixture upgrade and
+runs in the required CI gate of every pull request into `dev` (target `dev`, beside the fixture upgrade and
 rollback tests) and into `stable` (target `stable`, plus a check that every
 migration file is already on `dev`'s tip: a hotfix that needs a migration
 lands on `dev` first).
@@ -297,7 +305,9 @@ imported into a fresh database at the same path
 ([Local-State-Recovery.md § The lineage reset](../specs/Local-State-Recovery.md#the-lineage-reset)).
 It is the only way to rewrite a frozen migration and the only way
 to ship a change that is not backward compatible, and each flatten needs an
-operator decision. The commit's required contents, the registration the hooks
+operator decision (one that ships with a rewrite on `agents` while it is a
+release ref cites the operator's standing decision of 2026-10-25 instead and
+names the released builds it rewrites). The commit's required contents, the registration the hooks
 check, and what is and is not flattened (`ah-notification-routing` and the
 platform crates are not) are in
 [Database-Promotion-Gates.md § The flatten](../specs/Database-Promotion-Gates.md#the-flatten).

@@ -16,23 +16,24 @@ last_updated: 2026-10-25
 ## Overview
 
 Release builds come only from commits on the
-[release refs](Local-State-Channels.md#release-refs), so a migration stops
-being changeable once it is in the [freeze set](#the-freeze-set): during the
-interim (DBISO-AREQ19) the migrations of released `agents` commits, afterwards
-those at the tip of `origin/dev`. Outside it, on branches and wherever the
-freeze set leaves `agents` free, migrations change freely. `agents` has no
-CI, by the branching policy of the Metacraft development guidelines
-("`agents` Has No CI: Local Gates Only"), so its gates are local hooks; the
-workflows that run on tag pushes check every release and fleet-pin tag. The
-hard gates run on every pull request into `dev`: tree checks, and tests that
-run the candidate release against populated databases written by earlier
-releases and run earlier releases against databases the candidate migrated.
-The one sanctioned way to rewrite a frozen migration is a
-[flatten](#the-flatten).
+[release refs](Local-State-Channels.md#release-refs). A migration stops
+being changeable once it is in the [freeze set](#the-freeze-set), the
+migrations at the tip of `origin/dev`. Outside it, on branches and on
+`agents`, migrations change freely. While `agents` is a
+[release ref](Local-State-Channels.md#release-refs), a rewrite there that would strand the databases of a released
+`agents` build ships with a [flatten](#the-flatten), which resets them loudly
+(DBISO-AREQ17), instead of being refused ([§ Release refs outside the `dev`
+gates](#release-refs-outside-the-dev-gates)). `agents` has no CI, by the
+branching policy of the Metacraft development guidelines ("`agents` Has No CI:
+Local Gates Only"), so its gates are local hooks. The hard gates run on every
+pull request into `dev`: tree checks, and tests that run the candidate release
+against populated databases written by earlier releases and run earlier
+releases against databases the candidate migrated. The one sanctioned way to
+rewrite a frozen migration is a flatten.
 
 ## Rules
 
-Serves: DBISO-AREQ9, DBISO-AREQ10, DBISO-AREQ11, DBISO-AREQ8, DBISO-AREQ14, DBISO-AREQ16.
+Serves: DBISO-AREQ9, DBISO-AREQ10, DBISO-AREQ11, DBISO-AREQ8, DBISO-AREQ14.
 
 1. **Frozen in the freeze set.** A migration file in the
    [freeze set](#the-freeze-set) never changes version, name or normalized
@@ -44,9 +45,8 @@ Serves: DBISO-AREQ9, DBISO-AREQ10, DBISO-AREQ11, DBISO-AREQ8, DBISO-AREQ14, DBIS
    that applied the earlier form are dev stores, which
    [refuse it and are repaired](Local-State-Recovery.md#repair)
    (DBISO-AREQ13).
-2. **Landing order is version order.** Every migration a change adds (a push
-   to `agents` during the interim, a release or fleet-pin tag, and every pull
-   request into `dev`) has a version above every version of its migration
+2. **Landing order is version order.** Every migration a pull request into
+   `dev` or `stable` adds has a version above every version of its migration
    root in the freeze set, and no version repeats
    across roots that share a store. Rationale for a landing-time check over a
    runner that tolerates out-of-order migrations: a tolerant runner applies
@@ -77,90 +77,96 @@ Serves: DBISO-AREQ9, DBISO-AREQ10, DBISO-AREQ11, DBISO-AREQ8, DBISO-AREQ14, DBIS
    only a run whose commit passes the same check. The one exception is the
    gate's own candidate build, which is never published.
 6. **Upgrade and rollback are proven at promotion to `dev`** by the fixture
-   tests. During the interim, releases cut from `agents` between promotions
-   rest on rules 1 to 3 and on the release workflow's check.
+   tests. Releases cut from `agents`, while it is a release ref, are
+   proven by neither; what keeps their databases usable is the flatten and
+   reset of [§ Release refs outside the `dev` gates](#release-refs-outside-the-dev-gates).
 
 ## The freeze set
 
-Serves: DBISO-AREQ16, DBISO-AREQ9, DBISO-AREQ10, DBISO-AREQ1.
+Serves: DBISO-AREQ9, DBISO-AREQ10, DBISO-AREQ1.
 
-The **freeze set** is the set of migration files that a released build may
-have applied, and so the set no change may rewrite (rule 1):
+The **freeze set** is the set of migration files at the tip of `origin/dev`
+(DBISO-AREQ9): the migrations every `dev` and `stable` release may have
+applied, and so the set no change may rewrite (rule 1). It is the same
+whichever refs `release-refs.toml` lists; no setting changes it.
 
-| Phase                                          | Freeze set                                                                                                              |
-| ---------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------- |
-| Steady state                                   | the files at the tip of `origin/dev` (DBISO-AREQ9)                                                                      |
-| Interim, option B, released commits (proposed) | the files of every release tag (`v*`) and fleet-pin tag (`fleet-pin/<yyyymmdd>-<n>`) on `agents` of the current lineage |
-| Interim, option A, the tip                     | the files at the tip of `origin/agents`                                                                                 |
+### Release refs outside the `dev` gates
 
-The interim option is the operator's decision
-([Local-State-Isolation.md open question 2](Local-State-Isolation.md#open-questions)).
-`release-refs.toml` records it (`interim_freeze = "released"` or `"tip"`),
-and the hooks and workflows read it from there, so the decision changes no
-code. Both options protect every tagged release; they differ for a fleet
-pinned to an untagged `agents` commit, which only A protects, and in what is
-left of DBISO-AREQ9's licence on `agents`, which only B keeps.
+While `release-refs.toml` lists `agents` (during this campaign, per the
+[milestone plan](../milestones/2026-10-24-Local-State-Isolation.milestones.org)),
+builds released from it reach
+fleets without passing the `dev` gates, and `agents` has no freeze set:
+its migrations may be renumbered, edited or deleted as on any branch. A
+change that would leave the databases of a released or fleet-pinned `agents`
+build with a history later builds do not recognize (it renumbers, edits or
+deletes a migration that build contains, or adds one below that build's
+newest version) ships with a registered [flatten](#the-flatten) in the same
+push. The flatten bumps the genesis, so those databases are classified
+`retired` and reset loudly, with quarantine and import (DBISO-AREQ17), rather
+than refused. A rewrite that touches only migrations no released build
+contains needs nothing. If a change that strands a released build ships
+without a flatten, its databases are `unrecognized`: refused loudly (DBISO-AREQ5), never
+silently misread. Each host then repairs them with `ah db repair`, or a
+flatten pushed afterwards retires their genesis so that the next build
+resets them as `retired`. A flatten needs the
+lineage reset in the builds it ships in, so until the reset is on `agents`
+([rollout order](Local-State-Channels.md#rollout-order) step 4) a rewrite
+that affects a released build cannot ship with a flatten: it waits for, or
+joins, the push that brings the first one ([§ The flatten](#the-flatten),
+order of landing). The operator chose this on 2026-10-25
+("OK, until we stabilize things onto dev, we'll keep nuking the databases and
+flatted the migrations"); how the current campaign applies it is in the
+[milestone plan](../milestones/2026-10-24-Local-State-Isolation.milestones.org).
 
-Under option B:
-
-- **Fleets pin tags.** `just fleet-pin <commit>` runs the range check
-  locally, then creates and pushes `fleet-pin/<yyyymmdd>-<n>` on the
-  `agents` commit; fleets pin the `ah-release` output at that tag. The
-  fleet-pin workflow checks the tag in CI, and a fleet does not deploy a pin
-  whose check failed.
-- **What is not tagged stays free.** A migration at the tip of `agents` that
-  no tag contains may still be renumbered or edited. A host pinned to such a
-  commit anyway is unprotected: its databases become `unrecognized` after the
-  rewrite, and are refused loudly and repaired with `ah db repair`.
-- **Ordering follows the tags.** A migration added after the newest tag needs
-  a version above every version in the freeze set (rule 2), not above every
-  version at the tip.
+The **release-tag check** is the one local aid: `check-migrations-append-only.py
+--release-tags <ref>` lists every release tag (`v*`) that is an ancestor of
+the ref and holds the ref's genesis file, and reports each migration of such
+a tag that the pushed tree renumbers, edits beyond comments or deletes, and
+each added migration whose version is below a tag's newest, unless the tree is
+a registered flatten. The `pre-push` hook runs it for pushes to a release ref
+and warns; it never blocks the push. It cannot see a fleet pin of an untagged
+commit; whoever rewrites such a commit's migrations checks the fleet pins
+themselves.
 
 ## Gates by branch
 
-Serves: DBISO-AREQ9, DBISO-AREQ10, DBISO-AREQ14, DBISO-AREQ16.
+Serves: DBISO-AREQ9, DBISO-AREQ10, DBISO-AREQ14.
 
-| Where                                                             | What it checks                                                                                                                                                                                                                                                                                       | Effect                                                                                 |
-| ----------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------- |
-| `pre-commit` hook `migrations-append-only` (local, every branch)  | Static only, no network: file naming and up/down pairing; no duplicate version in the tree; both backends paired; a file in the locally known freeze set is unchanged in normalized SQL unless the change is a registered flatten; warns when an added version is not above the freeze set's maximum | Blocks the commit; `SKIP` is honoured, as for every local hook                         |
-| `pre-push` hook (local, pushes to a ref in `release-refs.toml`)   | The [range check](#the-range-check) against the pushed ref's freeze set, computed from the remote: git passes the hook the remote's current value of each ref, and the hook fetches the remote's tags, so stale local refs do not matter                                                             | Blocks the push; `SKIP` is honoured                                                    |
-| Pull request into `dev`, and its merge queue (CI, required)       | The range check against `dev`'s tip; the [fixture tests](#fixture-tests); the embedded-digest test                                                                                                                                                                                                   | Blocks the merge; the job does not read `SKIP`                                         |
-| Pull request into `stable` (CI, required)                         | The range check against `stable`'s tip; every migration file at the head is on `dev`'s tip, identical (rule 1); the fixture upgrade test                                                                                                                                                             | Blocks the merge; the job does not read `SKIP`                                         |
-| Release workflows (`release.yml`, `publish-release.yml`)          | The commit is an ancestor of a release ref and `release.yml`'s checkout is clean; `release.yml` also runs the range check of the tagged commit against the freeze set of its parent                                                                                                                  | `release.yml`: no `release`-channel build; `publish-release.yml`: nothing is published |
-| Fleet-pin workflow (`fleet-pin.yml`, on `fleet-pin/*` tag pushes) | The same ancestry and range checks as `release.yml`, with no build                                                                                                                                                                                                                                   | A failed check means the pin must not be deployed                                      |
+| Where                                                            | What it checks                                                                                                                                                                                                                                                                                       | Effect                                                                                 |
+| ---------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------- |
+| `pre-commit` hook `migrations-append-only` (local, every branch) | Static only, no network: file naming and up/down pairing; no duplicate version in the tree; both backends paired; a file in the locally known freeze set is unchanged in normalized SQL unless the change is a registered flatten; warns when an added version is not above the freeze set's maximum | Blocks the commit; `SKIP` is honoured, as for every local hook                         |
+| `pre-push` hook (local, pushes to a ref in `release-refs.toml`)  | The [release-tag check](#release-refs-outside-the-dev-gates) against the remote: git passes the hook the remote's current value of each ref, and the hook fetches the remote's tags, so stale local refs do not matter                                                                               | Warns; never blocks the push                                                           |
+| Pull request into `dev`, and its merge queue (CI, required)      | The [range check](#the-range-check) against `dev`'s tip; the [fixture tests](#fixture-tests); the embedded-digest test                                                                                                                                                                               | Blocks the merge; the job does not read `SKIP`                                         |
+| Pull request into `stable` (CI, required)                        | The range check against `stable`'s tip; every migration file at the head is on `dev`'s tip, identical (rule 1); the fixture upgrade test                                                                                                                                                             | Blocks the merge; the job does not read `SKIP`                                         |
+| Release workflows (`release.yml`, `publish-release.yml`)         | The commit is an ancestor of a release ref and `release.yml`'s checkout is clean                                                                                                                                                                                                                     | `release.yml`: no `release`-channel build; `publish-release.yml`: nothing is published |
 
 The two pull request gates are one job, `migration-promotion-gate`, in its own
 workflow, `.github/workflows/migration-promotion-gate.yml`, triggered by
 `pull_request` into `dev` and `stable` and by `merge_group`. It is not part of
 `ci.yml`, whose `pull_request` trigger covers only `dev`. Like every workflow
 here it has no trigger on pushes to `agents`, which
-`tests/agents_branch_ci_contract.py` pins; `release.yml` and `fleet-pin.yml`
-trigger on tags.
+`tests/agents_branch_ci_contract.py` pins; `release.yml` triggers on tags.
 
-During the interim the push hook is the only check on a push to `agents`, and
-it can be skipped. Every release and fleet-pin tag is checked again in CI by
-its tag workflow, which is what protects released builds; a fleet pinned to
-an untagged commit has no such check (under option A of the
-[freeze set](#the-freeze-set) it is still protected by the push hook alone).
-When reprobuild's push gateway enforces the hooks at receive time (the
-branching policy's target state), they become enforced with no change here.
+Nothing refuses a migration change on `agents`: its freeze set is empty, and
+the push hook only warns. Released `agents` builds are protected by the
+flatten that ships with a rewrite affecting them
+([§ Release refs outside the `dev` gates](#release-refs-outside-the-dev-gates)).
 
 ### The range check
 
 `scripts/hooks/check-migrations-append-only.py --range <base>..<head> --target
-<ref>` compares trees, not a staged diff. The target's **frozen trees** are
-the trees that define its freeze set: the target tip's tree for `dev`,
-`stable` and option A, and under option B the tree of every release and
-fleet-pin tag that is an ancestor of the target tip and holds the same
-genesis file as the target tip (so tags of a retired lineage drop out):
+<ref>` compares trees, not a staged diff. The target's **frozen tree** is the
+target tip's tree (`dev` or `stable`). The release-tag check reuses the same
+comparison with the tree of each qualifying release tag in its place, and
+reports instead of refusing:
 
-- Files present in any frozen tree must be present and byte-identical in
+- Files present in the frozen tree must be present and byte-identical in
   normalized SQL at `<head>` (rule 1), and so must their lines in the
   checksum manifest
   (`crates/ah-local-db/tests/fixtures/migration_checksums.sha384`);
   recomputing the manifest in the same change does not help. The one
   exception is a [registered flatten](#the-flatten);
-- files at `<head>` that no frozen tree has are checked against the freeze
+- files at `<head>` that the frozen tree lacks are checked against the freeze
   set's maximum version per root, for duplicates across roots sharing a
   store, against their own manifest lines, and against the statement
   allow-list (rules 2 and 3);
@@ -175,7 +181,7 @@ branch; it proves the tree is self-consistent, which the range check assumes.
 
 ## The flatten
 
-Serves: DBISO-AREQ17, DBISO-AREQ9, DBISO-AREQ16, DBISO-AREQ20.
+Serves: DBISO-AREQ17, DBISO-AREQ9, DBISO-AREQ1, DBISO-AREQ20.
 
 A **flatten** replaces a migration set with one new genesis migration and
 retires the old one ([Local-State-Isolation.md § Lineages and flattens](Local-State-Isolation.md#lineages-and-flattens)).
@@ -187,6 +193,16 @@ resolve this mess"), to end the histories that the investigation of
 `dev`'s `20260930000001`: it is folded into the new genesis and never
 renumbered (operator, 2026-10-25: "As long as we are flattening the
 migrations again, we can drop the rename idea").
+
+The operator's decision of 2026-10-25 for `agents` ("we'll keep nuking the
+databases and flatted the migrations") is the decision for each later
+flatten that ships with a rewrite on `agents` while it is a release ref
+([§ Release refs outside the `dev` gates](#release-refs-outside-the-dev-gates)),
+so such a flatten is not recorded here again. Its commit message cites that
+decision and names the released builds (release tags and fleet-pinned
+commits) whose migrations it rewrites; those are the builds whose base sets
+it generates ([§ The corpus](#the-corpus)). Any other flatten needs a decision
+of its own.
 
 **Scope.**
 
@@ -275,7 +291,13 @@ The corpus holds:
   the old commit's `ah-release` output (its default package before DBISO-M1) and drives it with a legacy workload
   limited to the CLI commands that binary has, and `MANIFEST.json` records
   both commits. At a later flatten, the newest three sets of the genesis it
-  retires become that genesis's base sets.
+  retires become that genesis's base sets. A genesis that never reached
+  `dev` (one that an `agents` flatten created and a later `agents` flatten
+  retired) has no promotion sets, yet fleets ran it; its base sets are
+  generated the same way, by the retiring flatten's generator, from the
+  newest release tag and the last fleet-pinned commit of that genesis, as
+  that flatten's commit message names them. Without them the promotion that
+  brings the flatten fails closed ([§ Fails closed](#fails-closed)).
 
 Releases cut from `agents` during the interim get no set: the corpus follows
 `dev`, and the base sets cover what the interim's releases wrote.
@@ -311,7 +333,7 @@ rollback is a server fleet's, not one machine's. See
 ### Storage and pinning
 
 Fixture sets live in a separate repository, `agent-harbor-db-fixtures`
-(placeholder name, see [open question 1](#open-questions)):
+([open question 1](#open-questions)):
 
 ```text
 genesis-<version>/<yyyymmdd>-<dev commit, 12 hex>/{daemon.sqlite.zst,state.db.zst,readback.json,MANIFEST.json}
@@ -399,7 +421,7 @@ The fixture job fails, naming the missing piece and the command that supplies
 it, when: `fixtures.lock.toml` is missing or names no set; the fixture
 repository or the pinned commit cannot be fetched; a file's hash differs; the
 lock has no set for the pull request's base (`dev`'s tip; for the promotion
-that brings a flatten, a base set of the genesis it retires), so the release
+that brings a flatten, a base set of each genesis it retires), so the release
 the candidate would follow is untested (`just db-fixtures-generate <base>`,
 then `just db-fixtures-lock`); a rollback binary cannot be built; or a set does
 not decompress. It never skips a set, and it asserts that it ran at least one
@@ -408,29 +430,30 @@ retired genesis, at least one reset case.
 
 ## Open questions
 
-1. **Decision Needed: the fixture repository.** Name (placeholder
-   `agent-harbor-db-fixtures`), owner, whether files go through Git LFS, and
-   who holds the deploy key the `dev` workflow pushes with. Nothing has been
-   created.
-2. **Decision Needed: retention and the rollback window.** Proposed: the
-   upgrade test reads every set of the current genesis plus the base sets of
-   each retired genesis; the rollback test covers the newest three releases
-   (each needs its own binary). Rollback to an older release of the lineage
-   then rests on the statement allow-list.
-3. **Decision Needed: PostgreSQL fixtures and import.** Whether hosted
-   deployments need their own corpus (`pg_dump` sets restored into the
-   ephemeral PostgreSQL), their own rollback test, and an import from a
-   renamed retired database. Proposed: not in this initiative.
+1. **Resolved 2026-10-25 (operator, accepted recommendation): the fixture
+   repository** is `agent-harbor-db-fixtures`. Its owner, whether files go
+   through Git LFS, and who holds the deploy key the `dev` workflow pushes
+   with are confirmed when it is created, a setup task of DBISO-M8. Nothing
+   has been created.
+2. **Resolved 2026-10-25 (operator, accepted recommendation): retention and
+   the rollback window.** The upgrade test reads every set of the current
+   genesis plus the base sets of each retired genesis; the rollback test
+   covers the newest three releases (each needs its own binary). Rollback to
+   an older release of the lineage rests on the statement allow-list.
+3. **Resolved 2026-10-25 (operator, accepted recommendation): no PostgreSQL
+   fixtures or import.** Hosted deployments get no corpus of their own
+   (`pg_dump` sets), no rollback test of their own and no import from a
+   renamed retired database; they are out of scope.
 
 ## Implementation
 
 Planned entry points (none exist yet):
 
 - Range check and hooks: `scripts/hooks/check-migrations-append-only.py`
-  (`--range`, `--target`, flatten registration), `.pre-commit-config.yaml`
-  (the `pre-push` stage), `release-refs.toml`,
-  `.github/workflows/migration-promotion-gate.yml`, the ancestry and range
-  checks in `release.yml` and `publish-release.yml`; `.github/workflows/fleet-pin.yml` and the `just fleet-pin` recipe (option B of the freeze set).
+  (`--range`, `--target`, `--release-tags`, flatten registration),
+  `.pre-commit-config.yaml` (the `pre-push` stage running `--release-tags`),
+  `release-refs.toml`, `.github/workflows/migration-promotion-gate.yml`, the
+  ancestry check in `release.yml` and `publish-release.yml`.
 - The flatten: the new genesis files, `retired_geneses.toml`, the lineage
   snapshots, `migration_policy.rs`.
 - Fixture tooling: `tests/db-fixtures/` (workload, `readback.toml`,

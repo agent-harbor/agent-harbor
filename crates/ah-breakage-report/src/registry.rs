@@ -106,8 +106,8 @@ const USAGE_BODY_PATHS: &[&str] = &["proxy_body", "provider_api"];
 
 /// The first subsystem (spec § Account limits handoff). The surfaces are
 /// added by the milestones that create their collectors (AL8, AL14, AL19,
-/// AL24 for AL13's pages), server first; the header parser has no variants
-/// and no surface.
+/// AL24 for AL13's pages, AL22 for the header table), server first; the
+/// header parser has no variants.
 pub const ACCOUNT_LIMITS: SubsystemSpec = SubsystemSpec {
     id: "account-limits",
     // `LimitProvider` spellings with `has_limit_source()` (every provider but
@@ -228,8 +228,40 @@ pub const ACCOUNT_LIMITS: SubsystemSpec = SubsystemSpec {
             collection_paths: BROWSER_PAGE_PATHS,
             variants: &["grok_json_v1"],
         },
+        // The proxy's limit-header table, one surface per header family it
+        // reads (milestone AL22; `ah_account_limits::HeaderFamily::surface`).
+        // The header parser has no variants: a header's name is its schema,
+        // so its reports name `unknown`.
+        SurfaceSpec {
+            id: "anthropic.ratelimit_unified_headers",
+            provider: "anthropic",
+            collection_paths: PROXY_HEADER_PATHS,
+            variants: &[],
+        },
+        SurfaceSpec {
+            id: "anthropic_api.ratelimit_headers",
+            provider: "anthropic-api",
+            collection_paths: PROXY_HEADER_PATHS,
+            variants: &[],
+        },
+        SurfaceSpec {
+            id: "openai_chatgpt.codex_headers",
+            provider: "openai-chatgpt",
+            collection_paths: PROXY_HEADER_PATHS,
+            variants: &[],
+        },
+        SurfaceSpec {
+            id: "openai_api.ratelimit_headers",
+            provider: "openai-api",
+            collection_paths: PROXY_HEADER_PATHS,
+            variants: &[],
+        },
     ],
 };
+
+/// The header surfaces' collection path: the observations they yield carry
+/// `source = proxy_header` (milestone AL22).
+const PROXY_HEADER_PATHS: &[&str] = &["proxy_header"];
 
 /// The browser page surfaces' collection path: the observations they yield
 /// carry `source = browser_page` (milestone AL13).

@@ -759,6 +759,7 @@ dependencies = [
 name = "ah-account-limits"
 version = "0.6.16"
 dependencies = [
+ "ah-breakage-report",
  "ah-cred-test-server",
  "ah-domain-types",
  "async-trait",
@@ -12009,6 +12010,7 @@ version = "0.6.16"
 dependencies = [
  "ah-account-limits",
  "ah-agents",
+ "ah-breakage-report",
  "ah-cmdtrace-allowlist",
  "ah-command-trace-proto",
  "ah-command-trace-server",

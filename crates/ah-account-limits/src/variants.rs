@@ -30,6 +30,8 @@
 
 use std::fmt;
 
+use ah_breakage_report::FieldChange;
+
 /// The class of a strict parse failure (spec § Variant recognition, rule 4),
 /// the `error_class` a breakage report names.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -78,7 +80,31 @@ pub enum VariantError {
         variant: &'static str,
         /// What kind of field failed.
         class: FieldClass,
+        /// The expected member that failed, when the parse function names
+        /// it (the body parsers do, milestone AL22): a path built from the
+        /// parser's own member names ([`ah_breakage_report::FieldPath`]),
+        /// what the parser expected there and the JSON type it found, never
+        /// a value. `None` for a parser that knows only the class.
+        field: Option<FieldChange>,
     },
+}
+
+/// A strict parse failure as a parse function reports it: the class, and the
+/// expected member that failed when the parser can name it (see
+/// [`VariantError::Parse`]). A function that knows only the class returns a
+/// [`FieldClass`], which converts into this.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParseFailure {
+    /// What kind of field failed.
+    pub class: FieldClass,
+    /// The expected member that failed, when known.
+    pub field: Option<FieldChange>,
+}
+
+impl From<FieldClass> for ParseFailure {
+    fn from(class: FieldClass) -> Self {
+        ParseFailure { class, field: None }
+    }
 }
 
 impl VariantError {
@@ -104,17 +130,19 @@ impl VariantError {
 /// implicit `unknown` variant).
 pub const UNKNOWN_VARIANT: &str = "unknown";
 
-/// One known shape of a surface over input `I`, producing `O`.
-pub struct Variant<I: ?Sized, O> {
+/// One known shape of a surface over input `I`, producing `O`. Its parse
+/// function fails with `E`: a [`FieldClass`] (the default), or a
+/// [`ParseFailure`] that also names the member that failed.
+pub struct Variant<I: ?Sized, O, E = FieldClass> {
     /// The id, registered for the surface in the breakage registry.
     pub id: &'static str,
     /// Whether `input` has this variant's anchors. Must not read values.
     pub recognise: fn(&I) -> bool,
     /// The strict parse of an input this variant recognised.
-    pub parse: fn(&I) -> Result<O, FieldClass>,
+    pub parse: fn(&I) -> Result<O, E>,
 }
 
-impl<I: ?Sized, O> fmt::Debug for Variant<I, O> {
+impl<I: ?Sized, O, E> fmt::Debug for Variant<I, O, E> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Variant").field("id", &self.id).finish_non_exhaustive()
     }
@@ -123,17 +151,19 @@ impl<I: ?Sized, O> fmt::Debug for Variant<I, O> {
 /// Read `input` through `variants` (module docs, rules 2-5): exactly one
 /// recogniser must match, and its parse must succeed. Returns the variant id
 /// and the reading.
-pub fn read_variant<I: ?Sized, O>(
-    variants: &[Variant<I, O>],
+pub fn read_variant<I: ?Sized, O, E: Into<ParseFailure>>(
+    variants: &[Variant<I, O, E>],
     input: &I,
 ) -> Result<(&'static str, O), VariantError> {
-    let matched: Vec<&Variant<I, O>> =
+    let matched: Vec<&Variant<I, O, E>> =
         variants.iter().filter(|variant| (variant.recognise)(input)).collect();
     match matched.as_slice() {
-        [only] => (only.parse)(input).map(|reading| (only.id, reading)).map_err(|class| {
+        [only] => (only.parse)(input).map(|reading| (only.id, reading)).map_err(|failure| {
+            let ParseFailure { class, field } = failure.into();
             VariantError::Parse {
                 variant: only.id,
                 class,
+                field,
             }
         }),
         _ => Err(VariantError::UnknownVariant {
@@ -144,7 +174,10 @@ pub fn read_variant<I: ?Sized, O>(
 
 /// The ids of the variants whose recogniser matches `input`, in list order.
 /// Tests use it to prove that each known fixture matches exactly one.
-pub fn matching_variants<I: ?Sized, O>(variants: &[Variant<I, O>], input: &I) -> Vec<&'static str> {
+pub fn matching_variants<I: ?Sized, O, E>(
+    variants: &[Variant<I, O, E>],
+    input: &I,
+) -> Vec<&'static str> {
     variants
         .iter()
         .filter(|variant| (variant.recognise)(input))
@@ -236,7 +269,8 @@ mod tests {
             error,
             VariantError::Parse {
                 variant: "starts_a",
-                class: FieldClass::MissingField
+                class: FieldClass::MissingField,
+                field: None,
             }
         );
         assert_eq!(error.error_class(), "missing_field");

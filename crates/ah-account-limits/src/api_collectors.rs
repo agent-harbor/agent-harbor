@@ -116,8 +116,12 @@
 //!   endpoint, though it may still serve inference) is
 //!   [`CollectError::NoUsageScope`], never a verdict on the credential; 429
 //!   (and a 503 with `Retry-After`) is [`CollectError::Throttled`], a body
-//!   the parser does not know is [`CollectError::Drift`], and no error holds
-//!   body text;
+//!   the parser does not know is [`CollectError::Drift`] (a 3xx is drift of
+//!   class `unexpected_redirect`, a body over [`MAX_USAGE_BODY_BYTES`]
+//!   `body_too_large`), a 5xx and any other status are
+//!   [`CollectError::Transport`] keeping the status class
+//!   ([`crate::HttpStatusClass`], for the breakage report rules), and no
+//!   error holds body text;
 //! * its base URL is the provider's origin; only a build with the
 //!   `test-support` feature reads a loopback override from the environment
 //!   ([`loopback_base_url_override`]).
@@ -132,9 +136,12 @@ use crate::bodies::{
     BodyWindow, UsageBodyError, UsageEndpoint, parse_chatgpt_wham_plan_type, parse_copilot_plan,
     read_load_code_assist,
 };
+use ah_breakage_report::ErrorClass;
+
+use crate::breakage::DriftDetail;
 use crate::collector::{
     AccountLimitCollector, AccountRef, CollectContext, CollectError, CollectedLimits, CollectorId,
-    CollectorRank,
+    CollectorRank, HttpStatusClass,
 };
 use crate::model::{
     CredentialFacts, CredentialKindFact, LimitProvider, LimitSource, ObservationId, SignedInState,
@@ -442,14 +449,14 @@ async fn send(
     now_ms: i64,
 ) -> Result<Answer, CollectError> {
     // A redirect or an oversized body is no usage body at all: no known
-    // variant matches it.
-    let drift = || CollectError::unknown_variant(surface);
-    let response = request.send().await.map_err(|error| CollectError::Transport {
-        code: if error.is_timeout() {
+    // variant matches it, and its class says which (milestone AL22).
+    let drift = |class| CollectError::drift(surface, DriftDetail::of_class(class));
+    let response = request.send().await.map_err(|error| {
+        CollectError::transport(if error.is_timeout() {
             "timeout"
         } else {
             "connect"
-        },
+        })
     })?;
     let status = response.status();
     let retry_after = response
@@ -459,7 +466,11 @@ async fn send(
         .and_then(|value| parse_retry_after(value, now_ms));
     match status.as_u16() {
         200..=299 => {}
-        401 => return Err(CollectError::Invalid),
+        401 => {
+            return Err(CollectError::Invalid {
+                status: Some(HttpStatusClass::Unauthorized),
+            });
+        }
         // A 403 refuses this endpoint, not the credential: a Claude login
         // without `user:profile`, a Code Assist project the account may not
         // read, a ChatGPT workspace that does not expose usage. The
@@ -468,11 +479,17 @@ async fn send(
         403 => return Err(CollectError::NoUsageScope),
         429 => return Err(CollectError::Throttled { retry_after }),
         503 if retry_after.is_some() => return Err(CollectError::Throttled { retry_after }),
-        500..=599 => return Err(CollectError::Transport { code: "status_5xx" }),
-        300..=399 => return Err(drift()),
-        _ => {
+        500..=599 => {
+            return Err(CollectError::Transport {
+                code: "status_5xx",
+                status: Some(HttpStatusClass::ServerError),
+            });
+        }
+        300..=399 => return Err(drift(ErrorClass::UnexpectedRedirect)),
+        other => {
             return Err(CollectError::Transport {
                 code: "status_other",
+                status: Some(HttpStatusClass::of(other)),
             });
         }
     }
@@ -480,19 +497,19 @@ async fn send(
         .content_length()
         .is_some_and(|length| length > MAX_USAGE_BODY_BYTES as u64)
     {
-        return Err(drift());
+        return Err(drift(ErrorClass::BodyTooLarge));
     }
     // A timeout while the body streams is a timeout, like one before the
     // headers.
-    let body = response.bytes().await.map_err(|error| CollectError::Transport {
-        code: if error.is_timeout() {
+    let body = response.bytes().await.map_err(|error| {
+        CollectError::transport(if error.is_timeout() {
             "timeout"
         } else {
             "body"
-        },
+        })
     })?;
     if body.len() > MAX_USAGE_BODY_BYTES {
-        return Err(drift());
+        return Err(drift(ErrorClass::BodyTooLarge));
     }
     Ok(Answer {
         body: body.to_vec(),
@@ -503,7 +520,7 @@ async fn send(
 /// A body that no known variant read, as the collector's drift (the
 /// surface, the variant and the field class; never the body).
 fn body_drift(error: &UsageBodyError) -> CollectError {
-    CollectError::drift(error.surface(), error.variant_error())
+    CollectError::drift(error.surface(), error.detail())
 }
 
 /// `windows` as `provider_api` observations of `account` by this device.

@@ -26,7 +26,6 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use ah_account_limits::UsageBodyError;
 use ah_account_limits::bodies::{
     LOAD_CODE_ASSIST_VARIANT, UsageBody, UsageEndpoint, read_load_code_assist, read_usage_body,
 };
@@ -716,16 +715,14 @@ fn test_drift_in_a_known_variant_records_no_partial_window() {
         }
         let bytes = serde_json::to_vec(&broken).expect("serialize");
         let result = endpoint.read(&bytes, NOW_MS);
-        assert_eq!(
-            result,
-            Err(UsageBodyError::Drift {
-                surface: endpoint.surface(),
-                error: VariantError::Parse {
-                    variant: "v1",
-                    class,
-                },
-            }),
-            "{endpoint:?}: the other windows parsed, none is returned"
+        let drift = result.as_ref().expect_err("the other windows parsed, none is returned");
+        assert_eq!(drift.surface(), endpoint.surface());
+        assert!(
+            matches!(
+                drift.variant_error(),
+                VariantError::Parse { variant: "v1", class: got, field: Some(_) } if *got == class
+            ),
+            "{endpoint:?}: the recognised variant, the class and the member that failed: {drift:?}"
         );
         let error = result.expect_err("drift");
         assert_eq!(error.variant(), "v1");

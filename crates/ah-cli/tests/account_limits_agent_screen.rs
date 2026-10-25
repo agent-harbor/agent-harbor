@@ -1053,16 +1053,13 @@ async fn test_agent_screen_collector_paces_and_honours_its_switch() {
     let started = std::time::Instant::now();
     assert_eq!(
         collector.collect(&gemini, &ctx).await,
-        Err(CollectError::Transport { code: "timeout" })
+        Err(CollectError::transport("timeout"))
     );
     assert!(
         started.elapsed() < Duration::from_secs(15),
         "killed at the bound"
     );
-    assert_eq!(
-        CollectError::Transport { code: "timeout" }.code(),
-        "timeout"
-    );
+    assert_eq!(CollectError::transport("timeout").code(), "timeout");
     assert_eq!(world.scratch_left(), 0);
 }
 
