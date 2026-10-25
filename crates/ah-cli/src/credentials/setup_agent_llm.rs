@@ -491,6 +491,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn the_endpoint_is_the_deployment_proxy_and_its_model() {
         let none = resolve_setup_llm_endpoint(&lookup(&[]), &[], None).unwrap_err();
         assert_eq!(none.code(), "no-llm-endpoint");
@@ -529,6 +530,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn subscription_renames_map_back_to_the_tools() {
         for name in tool_names() {
             let renamed = llm_api_proxy::transform_tool_name(&name);
@@ -553,6 +555,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn browser_backed_tool_calls_parse_into_the_same_call() {
         use llm_api_proxy::converters::ApiFormat;
         use llm_api_proxy::tool_calling::{
@@ -592,6 +595,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn answers_become_replies() {
         let text_only = json!({ "choices": [{ "message": { "content": "thinking" } }] });
         let parsed = parse_answer(&text_only).unwrap();
@@ -627,6 +631,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn the_conversation_replays_the_models_ids_and_wraps_page_content() {
         let redactor = Redactor::for_login_address("alice.login-0f3a9c2e7b@mail.example.test");
         let tools = tool_schema();

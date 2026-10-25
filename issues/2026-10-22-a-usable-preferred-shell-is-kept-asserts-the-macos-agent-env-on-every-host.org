@@ -1,0 +1,42 @@
+#+TITLE: =a_usable_preferred_shell_is_kept= asserts the macOS agent environment on every host
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-22
+  :observed_in: agent-harbor @ 41c3e0b7eb and again @ e79db663f1 (clean worktrees of origin/agents), NixOS x86_64 host without =/bin/bash=, =just test-rust-package-focused ah-recorder a_usable_preferred_shell_is_kept=
+  :area: crates/ah-recorder/src/agent_shell.rs (tests::a_usable_preferred_shell_is_kept, ShellRouting::agent_env)
+  :END:
+
+* Observed
+
+  The unit test fails on a clean =origin/agents= checkout:
+
+  #+begin_example
+  thread 'agent_shell::tests::a_usable_preferred_shell_is_kept' panicked at crates/ah-recorder/src/agent_shell.rs:753:9:
+  assertion `left == right` failed
+    left: 1
+   right: 2
+  #+end_example
+
+  The host has no =/bin/bash= (NixOS: =/bin/sh= only), so the routing
+  reroutes and =agent_env()= returns =SHELL=. It adds =CLAUDE_CODE_SHELL=
+  only when =agent_recognition_required()= is true, which it is not on this
+  Linux host, so the environment has one entry. The test asserts
+  =env.len() == 2= and that =CLAUDE_CODE_SHELL= is present unconditionally,
+  whichever branch it took above (=/bin/bash= kept, or rerouted).
+
+* Expected
+
+  Not specified by a spec beyond the routing itself
+  (=specs/Agent-Safety-Prompts.md=, S5: the agent's shell is routed so the
+  veto is live). Proposed: the test asserts what =agent_env()= documents for
+  the host it runs on: =SHELL= exactly when the routing reroutes, and
+  =CLAUDE_CODE_SHELL= exactly when =agent_recognition_required()=, so it
+  passes on macOS and Linux, with or without =/bin/bash=.
+
+* Notes
+
+  Found while reviewing Fleet Session Archive FSA3, which does not touch
+  =ah-recorder='s shell routing; the failure reproduces on the clean
+  =origin/agents= worktree, so it is not an FSA3 regression.

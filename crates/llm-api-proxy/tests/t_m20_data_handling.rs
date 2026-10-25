@@ -747,6 +747,7 @@ async fn t_binding_without_a_resolved_directory_creates_nothing() {
         monitor_bootstrap: None,
         notification_injector: None,
         task_tracker: None,
+        collection_mode: None,
     })
     .await
     .expect("bind with no plaintext directory");
@@ -812,6 +813,7 @@ async fn t_binding_without_a_resolved_directory_creates_nothing() {
         monitor_bootstrap: None,
         notification_injector: None,
         task_tracker: None,
+        collection_mode: None,
     })
     .await
     .expect("bind with a resolved plaintext directory");

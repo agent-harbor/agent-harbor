@@ -316,7 +316,17 @@ async fn run() -> Result<()> {
                     {
                         use std::io::Write as _;
                         let mut stdout = std::io::stdout();
-                        writeln!(stdout, "{}", lifecycle.session_id())?;
+                        // Line 1: the session id. Line 2: the environment
+                        // the agent would receive, for the tests of the
+                        // agent-owned session. One write, so a reader that
+                        // takes only the first line and closes the pipe
+                        // cannot make the second one fail.
+                        let set: std::collections::BTreeMap<String, String> =
+                            lifecycle.env_pairs().into_iter().collect();
+                        let env = serde_json::json!({"set": set, "unset": lifecycle.env_unset()});
+                        stdout
+                            .write_all(format!("{}\n{env}\n", lifecycle.session_id()).as_bytes())?;
+                        stdout.flush()?;
                     }
                     let hold_ms = std::env::var("AH_AGENT_START_WITH_DESKTOP_PROBE_HOLD_MS")
                         .ok()
@@ -665,7 +675,14 @@ async fn run() -> Result<()> {
                         unsafe { std::env::set_var("AH_NET_CONFIG_JSON", json) };
                     }
                 }
-                args.run().await
+                // `--priority` of the command itself (the launchers resolve
+                // their own): validated before any side effect, and reported
+                // when this launch has no session record to store it on.
+                let adopted = args.settle_local_session_priority().await?;
+                adopted.hand_to(&mut args);
+                let result = args.run().await;
+                adopted.settle(&result).await;
+                result
             }
             AgentCommands::Models(ref args) => {
                 let mut args = args.clone();
@@ -857,6 +874,7 @@ async fn run() -> Result<()> {
         Some(Commands::Daemon(args)) => args.run(&config_result, cli.json).await,
         Some(Commands::Webui(args)) => args.run().await,
         Some(Commands::Audit(args)) => args.run(cli.json).await,
+        Some(Commands::BreakageReports(args)) => args.run(&config_result, cli.json).await,
         // Handled via early return above; this arm is unreachable but required
         // for exhaustiveness.
         Some(Commands::ShellCompletion(_)) => {

@@ -513,6 +513,7 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn agent_catalog_includes_codex_for_webui_byo_tasks() {
         let Json(response) = list_agents().await.expect("list agent capabilities");
         assert!(
@@ -541,6 +542,7 @@ mod tests {
     /// @tag ah-rest-server
     /// @tag fleet-connect
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn an_unentitled_caller_receives_no_inventory_from_either_arm_of_the_route() {
         use ah_domain_types::executor_features::{
             FeatureDescriptor, FeatureHealth, FeatureName, FeatureScope,

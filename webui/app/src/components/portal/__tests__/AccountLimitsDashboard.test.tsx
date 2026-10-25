@@ -9,7 +9,10 @@
  * cannot: that the once-a-second rebuild of the model updates the existing DOM
  * instead of replacing it (an expanded "more devices" stays open, a re-ordered
  * card is the same element), that wire text is rendered as text, never as
- * markup, and that the meters and controls carry their accessible names.
+ * markup, and that the meters and controls carry their accessible names. For
+ * the Refresh button (AL11b): it is the same element, keeps keyboard focus
+ * while it is disabled and re-enabled, reports through a polite live region,
+ * and calls back only when it may.
  * No mocks: the component is presentational and takes the model as a prop.
  * Every account name and device id is an invented fixture.
  */
@@ -26,7 +29,12 @@ import type {
 import { AccountLimitsDashboard } from '../AccountLimitsDashboard';
 import {
   DEFAULT_FILTERS,
+  applyRefreshFinished,
+  refreshRefused,
+  refreshRequested,
   toDashboardModel,
+  toRefreshAllModel,
+  type RefreshStates,
   type AccountLimitsSortMode,
   type DashboardModel,
 } from '../../../viewmodel/account-limits-vm';
@@ -268,5 +276,100 @@ describe('AccountLimitsDashboard', () => {
       'No data yet',
     );
     expect(screen.getByTestId('account-limits-no-windows-claude-work-b')).toBeTruthy();
+  });
+});
+
+describe('AccountLimitsDashboard Refresh buttons (AL11b)', () => {
+  const accounts = [
+    account('claude:work-a'),
+    account('opencode:work-a', { limit_provider: 'opencode', no_limit_source: true }, []),
+  ];
+  const modelAt = (states: RefreshStates, at = NOW) =>
+    toDashboardModel(accounts, 'provider', DEFAULT_FILTERS, at, { ...UTC, refreshStates: states });
+
+  function renderWithRefresh(initial: DashboardModel) {
+    const [model, setModel] = createSignal(initial);
+    const refreshed: string[] = [];
+    let refreshedAll = 0;
+    render(() => (
+      <AccountLimitsDashboard
+        model={model()}
+        sort="provider"
+        onSortChange={() => {}}
+        filters={DEFAULT_FILTERS}
+        onFiltersChange={() => {}}
+        live="live"
+        onRefresh={accountId => refreshed.push(accountId)}
+        onRefreshAll={() => {
+          refreshedAll += 1;
+        }}
+        refreshAll={toRefreshAllModel({ phase: 'idle' }, {}, NOW)}
+      />
+    ));
+    return { setModel, refreshed, refreshedAll: () => refreshedAll };
+  }
+
+  it('is named after its account, described by a live outcome line, and absent without a source', () => {
+    renderWithRefresh(modelAt({}));
+    const button = screen.getByRole('button', { name: 'Refresh limits of work-a (claude)' });
+    const status = screen.getByTestId('account-limits-refresh-status-claude-work-a');
+    expect(status.getAttribute('role')).toBe('status');
+    expect(button.getAttribute('aria-describedby')).toBe(status.id);
+    expect(status.textContent).toBe('');
+    expect(screen.queryByTestId('account-limits-refresh-opencode-work-a')).toBeNull();
+    expect(screen.getByRole('button', { name: 'Refresh all' })).toBeTruthy();
+  });
+
+  it('stays the same focused element through a refresh, and calls back only when enabled', () => {
+    const { setModel, refreshed, refreshedAll } = renderWithRefresh(modelAt({}));
+    const button = screen.getByTestId('account-limits-refresh-claude-work-a');
+    button.focus();
+    button.click();
+    expect(refreshed).toEqual(['claude:work-a']);
+
+    // The route marks the account running: the button is aria-disabled and
+    // busy, keeps focus, and a further press does nothing.
+    let states = refreshRequested({}, 'claude:work-a', NOW);
+    setModel(modelAt(states));
+    expect(screen.getByTestId('account-limits-refresh-claude-work-a')).toBe(button);
+    expect(button.getAttribute('aria-disabled')).toBe('true');
+    expect(button.getAttribute('aria-busy')).toBe('true');
+    expect(button.textContent).toBe('Refreshing…');
+    expect(document.activeElement).toBe(button);
+    button.click();
+    expect(refreshed).toEqual(['claude:work-a']);
+
+    // The outcome arrives: re-enabled, still focused, the line says how it went.
+    states = applyRefreshFinished(states, {
+      refresh_id: 'r-1',
+      account_id: 'claude:work-a',
+      outcome: 'ok',
+      windows: 2,
+      now_ms: NOW + SECOND,
+    });
+    setModel(modelAt(states, NOW + SECOND));
+    expect(screen.getByTestId('account-limits-refresh-claude-work-a')).toBe(button);
+    expect(button.hasAttribute('aria-disabled')).toBe(false);
+    expect(document.activeElement).toBe(button);
+    expect(screen.getByTestId('account-limits-refresh-status-claude-work-a').textContent).toBe(
+      'Refreshed from the provider API (2 windows)',
+    );
+
+    // A 409 backoff holds it, with the time.
+    states = refreshRefused(
+      states,
+      'claude:work-a',
+      { reason: 'backoff', until_ms: NOW + 2 * HOUR + 32 * MINUTE },
+      NOW + 2 * SECOND,
+    );
+    setModel(modelAt(states, NOW + 2 * SECOND));
+    const line = screen.getByTestId('account-limits-refresh-status-claude-work-a');
+    expect(line.textContent).toBe('Backing off until 14:32');
+    expect(line.getAttribute('data-tone')).toBe('warning');
+    button.click();
+    expect(refreshed).toEqual(['claude:work-a']);
+
+    screen.getByTestId('account-limits-refresh-all').click();
+    expect(refreshedAll()).toBe(1);
   });
 });

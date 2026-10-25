@@ -180,7 +180,11 @@ pub struct SessionStartRequest {
     pub name: Option<String>,
     /// `(width, height)` of the primary display.
     pub size: Option<(u32, u32)>,
+    /// Physical pixels per logical point of the primary display
+    /// (`--scale`); `None` leaves GuiAssert's default.
+    pub scale: Option<f64>,
     pub lifetime: Lifetime,
+    /// Ask for the session's loopback VNC endpoint (`Session.vnc`).
     pub vnc: bool,
 }
 
@@ -191,6 +195,7 @@ impl SessionStartRequest {
             kind,
             name: None,
             size: None,
+            scale: None,
             lifetime: Lifetime::Detached,
             vnc: false,
         }
@@ -205,6 +210,9 @@ impl VerbCall {
             .opt_flag("--name", request.name.clone());
         if let Some((w, h)) = request.size {
             call = call.flag("--width", w.to_string()).flag("--height", h.to_string());
+        }
+        if let Some(scale) = request.scale {
+            call = call.flag("--scale", scale.to_string());
         }
         call.flag("--lifetime", request.lifetime.as_str()).switch("--vnc", request.vnc)
     }
@@ -675,6 +683,10 @@ pub struct DragRequest {
     /// Waypoints between `from` and `to` (change request C17).
     pub path: Vec<Point>,
     pub button: Option<PointerButton>,
+    /// How long the whole drag takes (`--duration-ms`); `None` leaves
+    /// GuiAssert's default. Agent Harbor's human-cadence motion sets it to
+    /// the duration of the path it generated.
+    pub duration_ms: Option<u64>,
 }
 
 /// The unit of a scroll.
@@ -767,7 +779,10 @@ impl VerbCall {
             let path: Vec<String> = request.path.iter().copied().map(point).collect();
             call = call.flag("--path", path.join(";"));
         }
-        call.opt_flag("--button", request.button.map(PointerButton::as_str))
+        call.opt_flag("--button", request.button.map(PointerButton::as_str)).opt_flag(
+            "--duration-ms",
+            request.duration_ms.map(|ms| ms.to_string()),
+        )
     }
 
     /// `scroll --at x,y --dx N --dy N --unit line|pixel`.
@@ -868,9 +883,53 @@ mod tests {
                 to: [5, 5],
                 path: vec![[1, 1], [2, 3]],
                 button: None,
+                duration_ms: None,
             })
             .argv(),
             ["drag", "--from", "0,0", "--to", "5,5", "--path", "1,1;2,3"]
+        );
+        assert_eq!(
+            VerbCall::drag(&DragRequest {
+                from: [0, 0],
+                to: [5, 5],
+                path: Vec::new(),
+                button: None,
+                duration_ms: Some(420),
+            })
+            .argv(),
+            [
+                "drag",
+                "--from",
+                "0,0",
+                "--to",
+                "5,5",
+                "--duration-ms",
+                "420"
+            ]
+        );
+        let mut start = SessionStartRequest::new(SessionKind::Headless);
+        start.name = Some("d-0123456789ab".into());
+        start.size = Some((1280, 800));
+        start.scale = Some(2.0);
+        start.vnc = true;
+        assert_eq!(
+            VerbCall::session_start(&start).argv(),
+            [
+                "session-start",
+                "--kind",
+                "headless",
+                "--name",
+                "d-0123456789ab",
+                "--width",
+                "1280",
+                "--height",
+                "800",
+                "--scale",
+                "2",
+                "--lifetime",
+                "detached",
+                "--vnc"
+            ]
         );
         assert_eq!(
             VerbCall::app_launch(&AppLaunchRequest {

@@ -307,6 +307,7 @@ mod tests {
 
     /// Verifies tool start detection with Codex shell patterns.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_codex_output_matcher_shell_patterns() {
         let matcher = CodexOutputMatcher::new();
 
@@ -353,6 +354,7 @@ mod tests {
 
     /// Verifies tool end detection with Codex patterns.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_codex_output_matcher_tool_end() {
         let matcher = CodexOutputMatcher::new();
 
@@ -372,6 +374,7 @@ mod tests {
 
     /// Verifies indicator position finding with terminal state.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_codex_output_matcher_indicator_position() {
         let matcher = CodexOutputMatcher::new();
         let mut terminal = TerminalState::new(24, 80);
@@ -394,6 +397,7 @@ mod tests {
 
     /// Verifies is_prompt_line helper.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_codex_is_prompt_line() {
         assert!(CodexOutputMatcher::is_prompt_line("shell> ls"));
         assert!(CodexOutputMatcher::is_prompt_line("python> x = 1"));
@@ -406,6 +410,7 @@ mod tests {
 
     /// Verifies agent type is correctly returned.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_codex_output_matcher_agent_type() {
         let matcher = CodexOutputMatcher::new();
         assert_eq!(matcher.agent_type(), AgentType::Codex);
@@ -417,6 +422,7 @@ mod tests {
 
     /// Verifies agent message detection.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_codex_is_agent_message() {
         let matcher = CodexOutputMatcher::new();
 
@@ -444,6 +450,7 @@ mod tests {
 
     /// Verifies message content extraction.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_codex_extract_message_content() {
         let matcher = CodexOutputMatcher::new();
 
@@ -467,6 +474,7 @@ mod tests {
 
     /// Verifies tool output detection.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_codex_is_tool_output() {
         let matcher = CodexOutputMatcher::new();
 
@@ -492,6 +500,7 @@ mod tests {
 
     /// Verifies message detection with ANSI codes.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_codex_message_detection_with_ansi() {
         let matcher = CodexOutputMatcher::new();
 
@@ -504,6 +513,7 @@ mod tests {
 
     /// Test message detection with unicode.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_codex_message_detection_unicode() {
         let matcher = CodexOutputMatcher::new();
 
@@ -516,6 +526,7 @@ mod tests {
 
     /// Test the is_message_line helper.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_codex_is_message_line() {
         // Text with spaces is a message
         assert!(CodexOutputMatcher::is_message_line("This is a message"));

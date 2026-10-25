@@ -792,6 +792,7 @@ mod tests {
     /// simulates a crash by erroring before returning an identity. The durable
     /// `creating` intent must survive with no identity and be reap-eligible.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_branch_create_persists_intent_before_allocation() {
         let db = Database::open_in_memory().await.expect("open db");
         let store = ResourceIntentStore::new(db.pool());
@@ -853,6 +854,7 @@ mod tests {
     /// `terminating` (so the reaper retries); a confirmed-gone delete reaches
     /// `terminated`.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_branch_delete_confirms_gone_before_terminal() {
         let db = Database::open_in_memory().await.expect("open db");
         let store = ResourceIntentStore::new(db.pool());
@@ -1010,6 +1012,7 @@ mod tests {
     /// branch (seeded through the very R1/R2 helper `ah branch create` uses) is
     /// left untouched.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_orphaned_branch_resource_reaped_by_shared_loop() {
         let db = Database::open_in_memory().await.expect("open db");
         let store = ResourceIntentStore::new(db.pool());
@@ -1117,6 +1120,7 @@ mod tests {
     /// quarantine would `Hold(UnknownAge)` forever. A destroy therefore proves
     /// the owning-branch MATCH drove the reap.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn e2e_branch_orphan_reaped_by_owning_branch_id() {
         let db = Database::open_in_memory().await.expect("open db");
         let store = ResourceIntentStore::new(db.pool());
@@ -1175,6 +1179,7 @@ mod tests {
     /// exact false-discharge bug M13 held on). Only once the branch is ACTUALLY
     /// deleted (no longer listed) does its intent discharge.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn e2e_branch_intent_not_false_discharged() {
         let db = Database::open_in_memory().await.expect("open db");
         let store = ResourceIntentStore::new(db.pool());

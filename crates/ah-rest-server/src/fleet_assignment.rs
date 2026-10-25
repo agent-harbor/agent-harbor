@@ -583,6 +583,7 @@ mod tests {
 
     /// Verifies that OsRequirement bounds validation works correctly.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_os_requirement_validation() {
         // Valid: min <= max
         let valid = OsRequirement::new(1, Some(2));
@@ -603,6 +604,7 @@ mod tests {
 
     /// Verifies that FleetShape can retrieve OS requirements.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_fleet_shape_get() {
         let shape = FleetShape::new()
             .with_linux(OsRequirement::exact(2))
@@ -615,6 +617,7 @@ mod tests {
 
     /// Verifies that FleetConfig validation catches empty shape in MultiOs mode.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_fleet_config_empty_shape_multi_os() {
         let config = FleetConfig {
             mode: FleetMode::MultiOs,
@@ -627,6 +630,7 @@ mod tests {
 
     /// Verifies that FleetConfig validation passes for valid configs.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_fleet_config_valid() {
         let config = FleetConfig::multi_os(
             FleetShape::new()
@@ -643,6 +647,7 @@ mod tests {
 
     /// Verifies that required hosts are assigned first.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_assign_required_hosts() {
         let registry = MockHostRegistry::standard_multi_os();
         let config = FleetConfig::single()
@@ -663,6 +668,7 @@ mod tests {
 
     /// Verifies that missing required hosts cause failure.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_assign_missing_required_host() {
         let registry = MockHostRegistry::standard_multi_os();
         let config =
@@ -680,6 +686,7 @@ mod tests {
 
     /// Verifies that shape requirements are filled after required hosts.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_assign_shape_requirements() {
         let registry = MockHostRegistry::standard_multi_os();
         let config = FleetConfig::multi_os(
@@ -700,6 +707,7 @@ mod tests {
 
     /// Verifies that insufficient hosts for shape cause failure.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_assign_insufficient_hosts_for_shape() {
         let registry =
             MockHostRegistry::new(vec![AvailableHost::new("linux-01", OperatingSystem::Linux)]);
@@ -720,6 +728,7 @@ mod tests {
 
     /// Verifies that optional hosts are added when available.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_assign_optional_hosts() {
         let registry = MockHostRegistry::standard_multi_os();
         let config = FleetConfig::multi_os(FleetShape::new().with_linux(OsRequirement::exact(1)))
@@ -738,6 +747,7 @@ mod tests {
 
     /// Verifies that missing optional hosts don't cause failure.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_assign_missing_optional_host_ok() {
         let registry = MockHostRegistry::standard_multi_os();
         let config = FleetConfig::multi_os(FleetShape::new().with_linux(OsRequirement::exact(1)))
@@ -756,6 +766,7 @@ mod tests {
 
     /// Verifies that explicit host preference takes priority.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_leader_selection_explicit_host() {
         let registry = MockHostRegistry::standard_multi_os();
         let config = FleetConfig::multi_os(
@@ -774,6 +785,7 @@ mod tests {
 
     /// Verifies that OS preference works when no explicit host is set.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_leader_selection_os_preference() {
         let registry = MockHostRegistry::standard_multi_os();
         let config = FleetConfig::multi_os(
@@ -791,6 +803,7 @@ mod tests {
 
     /// Verifies that Linux is preferred by default.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_leader_selection_default_linux() {
         let registry = MockHostRegistry::standard_multi_os();
         let config = FleetConfig::multi_os(
@@ -807,6 +820,7 @@ mod tests {
 
     /// Verifies that first host is used when no Linux available.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_leader_selection_fallback_first() {
         let registry = MockHostRegistry::new(vec![
             AvailableHost::new("macos-01", OperatingSystem::Macos),
@@ -831,6 +845,7 @@ mod tests {
 
     /// Verifies single host assignment prefers Linux.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_assign_single_host_prefers_linux() {
         let registry = MockHostRegistry::standard_multi_os();
         let result = assign_single_host(&registry).unwrap();
@@ -841,6 +856,7 @@ mod tests {
 
     /// Verifies single host assignment falls back to other OS.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_assign_single_host_fallback() {
         let registry =
             MockHostRegistry::new(vec![AvailableHost::new("macos-01", OperatingSystem::Macos)]);
@@ -853,6 +869,7 @@ mod tests {
 
     /// Verifies error when no hosts available.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_assign_no_hosts_available() {
         let registry = MockHostRegistry::new(vec![]);
         let result = assign_single_host(&registry);
@@ -869,6 +886,7 @@ mod tests {
 
     /// Verifies that duplicate hosts in required_hosts are handled.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_duplicate_required_hosts() {
         let registry = MockHostRegistry::standard_multi_os();
         let config = FleetConfig::single().with_required_hosts(vec![
@@ -884,6 +902,7 @@ mod tests {
 
     /// Verifies that required and optional hosts don't double-count.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_required_and_optional_same_host() {
         let registry = MockHostRegistry::standard_multi_os();
         let config = FleetConfig::single()
@@ -898,6 +917,7 @@ mod tests {
 
     /// Verifies handling of zero minimum requirement.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_zero_minimum_requirement() {
         let registry =
             MockHostRegistry::new(vec![AvailableHost::new("linux-01", OperatingSystem::Linux)]);
@@ -921,6 +941,7 @@ mod tests {
 
     /// Verifies that DynamicHostRegistry starts empty.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_dynamic_registry_empty() {
         let registry = DynamicHostRegistry::new();
         assert!(registry.get_available_hosts().is_empty());
@@ -929,6 +950,7 @@ mod tests {
 
     /// Verifies register and get_available_hosts.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_dynamic_registry_register() {
         let registry = DynamicHostRegistry::new();
         registry.register(AvailableHost::new("linux-01", OperatingSystem::Linux));
@@ -942,6 +964,7 @@ mod tests {
 
     /// Verifies unregister removes hosts and returns correct bool.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_dynamic_registry_unregister() {
         let registry = DynamicHostRegistry::new();
         registry.register(AvailableHost::new("linux-01", OperatingSystem::Linux));
@@ -959,6 +982,7 @@ mod tests {
 
     /// Verifies with_standard_hosts pre-populates correctly.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_dynamic_registry_with_standard_hosts() {
         let registry = DynamicHostRegistry::with_standard_hosts();
         let hosts = registry.get_available_hosts();
@@ -973,6 +997,7 @@ mod tests {
 
     /// Verifies DynamicHostRegistry works with assign_fleet.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_dynamic_registry_with_fleet_assignment() {
         let registry = DynamicHostRegistry::new();
         registry.register(AvailableHost::new("linux-01", OperatingSystem::Linux));
@@ -991,6 +1016,7 @@ mod tests {
 
     /// Verifies unavailable hosts are filtered out.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_dynamic_registry_filters_unavailable() {
         let registry = DynamicHostRegistry::new();
 

@@ -1370,6 +1370,7 @@ mod tests {
     // ---- path_to_xpath ----
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_path_to_xpath_preserves_omitted_ancestor_indices() {
         assert_xpath_cases(
             "test_path_to_xpath_preserves_omitted_ancestor_indices",
@@ -1385,6 +1386,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_path_to_xpath_handles_xml_and_quoted_names_without_xpath_injection() {
         assert_xpath_cases(
             "test_path_to_xpath_handles_xml_and_quoted_names_without_xpath_injection",
@@ -1410,6 +1412,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_xpath_string_literal_quotes_single_and_double_quotes() {
         let value = "say'\"hello";
         let actual = xpath_string_literal(value);
@@ -1422,11 +1425,13 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_path_to_xpath_empty() {
         assert_xpath_cases("test_path_to_xpath_empty", &[("/", "//*"), ("", "//*")]);
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     #[cfg(target_os = "linux")]
     fn test_parsed_nested_tree_path_round_trips_to_xpath() {
         let source = r#"<desktop_frame name="main">
@@ -1473,6 +1478,7 @@ mod tests {
     // ---- parse_segment ----
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_segment_with_index() {
         let actual = [parse_segment("push button[0]"), parse_segment("text[37]")];
         let expected = [("push button", Some(0)), ("text", Some(37))];
@@ -1484,6 +1490,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_segment_distinguishes_omitted_and_malformed_indices() {
         let overflow = format!("entry[{}]", usize::MAX);
         let actual = [
@@ -1508,6 +1515,7 @@ mod tests {
     // ---- parse_key_name ----
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_key_name_known() {
         assert_eq!(parse_key_name("ctrl"), Some(w3c_keys::CONTROL));
         assert_eq!(parse_key_name("Control"), Some(w3c_keys::CONTROL));
@@ -1524,6 +1532,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_key_name_unknown() {
         assert_eq!(parse_key_name("x"), None);
         assert_eq!(parse_key_name("unknown"), None);
@@ -1532,6 +1541,7 @@ mod tests {
     // ---- parse_key_combo ----
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_key_combo_single() {
         let keys = parse_key_combo("Return");
         assert_eq!(keys.len(), 1);
@@ -1539,6 +1549,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_key_combo_ctrl_s() {
         let keys = parse_key_combo("ctrl+s");
         assert_eq!(keys.len(), 2);
@@ -1547,6 +1558,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_key_combo_ctrl_shift_a() {
         let keys = parse_key_combo("ctrl+shift+a");
         assert_eq!(keys.len(), 3);
@@ -1556,6 +1568,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_key_combo_alt_f4() {
         let keys = parse_key_combo("alt+F4");
         assert_eq!(keys.len(), 2);
@@ -1566,6 +1579,7 @@ mod tests {
     // ---- build_key_actions_payload ----
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_build_key_actions_payload_structure() {
         let payload = build_key_actions_payload("ctrl+s");
         let actions_arr = payload["actions"].as_array().unwrap();
@@ -1585,6 +1599,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_build_key_actions_payload_single_key() {
         let payload = build_key_actions_payload("Tab");
         let key_actions = payload["actions"][0]["actions"].as_array().unwrap();
@@ -1594,6 +1609,7 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    #[serial_test::parallel(env)]
     fn test_wtype_args_for_key_combo_ctrl_s() {
         assert_eq!(
             wtype_args_for_key_combo("ctrl+s").unwrap(),
@@ -1603,6 +1619,7 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    #[serial_test::parallel(env)]
     fn test_wtype_args_for_key_combo_ctrl_shift_tab() {
         assert_eq!(
             wtype_args_for_key_combo("ctrl+shift+Tab").unwrap(),
@@ -1621,6 +1638,7 @@ mod tests {
     /// fails when the delay is removed.
     #[cfg(target_os = "linux")]
     #[test]
+    #[serial_test::parallel(env)]
     fn test_wtype_waits_for_the_client_keyboard_before_the_first_key() {
         let settle = wtype_keyboard_bind_settle_args();
         assert_eq!(settle[0], "-s");
@@ -1633,6 +1651,7 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    #[serial_test::parallel(env)]
     fn test_wtype_args_for_key_combo_rejects_non_modifier_prefix() {
         let error = wtype_args_for_key_combo("x+y").unwrap_err().to_string();
         assert!(

@@ -282,6 +282,7 @@ mod tests {
     use tempfile::TempDir;
 
     #[test]
+    #[serial_test::parallel(env)]
     fn maps_supported_agents_to_subscription_providers() {
         let codex = provider_login_for_agent(AgentSoftware::Codex).unwrap();
         assert_eq!(codex.service, "chatgpt");
@@ -297,6 +298,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn maps_named_services_to_providers() {
         let figma = provider_login_for_service("figma").expect("figma provider");
         assert_eq!(figma.service, "figma");
@@ -307,11 +309,13 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn shell_quote_handles_single_quotes() {
         assert_eq!(shell_quote("a'b"), "'a'\\''b'");
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn writes_executable_browser_wrapper_without_embedding_tokens() {
         let tmp = TempDir::new().unwrap();
         let wrapper = tmp.path().join("browser");

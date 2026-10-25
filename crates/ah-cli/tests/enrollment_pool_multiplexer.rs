@@ -425,6 +425,7 @@ fn entry(name: &str, remote: &str) -> EnrollmentEntry {
         // `ah-enroll-config`'s registry round-trip test.
         source: ah_enroll_config::EnrollmentSource::Operator,
         last_error: None,
+        operations_config: None,
     }
 }
 

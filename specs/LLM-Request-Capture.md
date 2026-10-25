@@ -213,15 +213,32 @@ origins are capture routes: `api.openai.com` (API-key authentication) and
   No base URL is set, because Codex's base-URL override also moves a ChatGPT
   login off `chatgpt.com`
   ([`ModelProviderInfo::to_api_provider`](https://github.com/openai/codex/blob/main/codex-rs/model-provider-info/src/lib.rs)).
-- **There is nothing to keep, or a hermetic test chose a scenario key with
+- **There is nothing to keep.** Capture still adds only the proxy environment
+  and the CA: no key, no base URL and no `CODEX_HOME`. Codex then behaves as
+  it would without Agent Harbor: an interactive Codex shows its own login,
+  and a one-shot launch (`codex exec`, `--non-interactive`) is refused before
+  it starts, naming what was checked and how to log in
+  ([direct-launchers.md § One-shot launches fail fast](CLI/direct-launchers.md#one-shot-launches-fail-fast)).
+- **A hermetic test chose a scenario key with
   `AH_REQUEST_CAPTURE_CODEX_API_KEY`.** Codex is pinned to the OpenAI API
-  origin with that key, or with the non-secret `ah-mock-api-key` placeholder,
-  and given a fresh AH-owned `CODEX_HOME`. A broken redirect is then rejected
-  by the real provider instead of reaching it with a user's token.
+  origin with that key and given a fresh AH-owned `CODEX_HOME`, so the test's
+  capture route answers it. This is the only route that pins a key, and it is
+  never taken without that variable.
+
+There used to be a third route: with nothing to keep, Codex was pinned to the
+OpenAI API origin with the non-secret `ah-mock-api-key` placeholder. That broke
+the rule above that a placeholder is never sent to a real provider: when the
+redirect was not a test's, the placeholder reached OpenAI, which answered 401
+(the first `ai --ah-lite` fleet matrix, 2026-10-24). Codex's own unattended
+guard did not stop it, because it treated any base URL as an endpoint of the
+caller's own. OpenAI's own origins (`api.openai.com`, `chatgpt.com`) named as
+a base URL are the real provider, so Codex refuses a known placeholder for
+them as it does without a base URL, and never writes its custom-endpoint
+placeholder for them.
 
 Placeholder keys, and an `auth.json` holding only placeholder key material, are
-not credentials and select the second case. Capture never writes the credential
-files themselves
+not credentials, so a launch holding only those has nothing to keep. Capture
+never writes the credential files themselves
 ([Credentials-Management.md § Credential Precedence for Proxied Agent Sessions](Credentials-Management.md#credential-precedence-for-proxied-agent-sessions)).
 
 #### Egress capture guard
@@ -784,10 +801,15 @@ The first production integration is in place:
   listener's `CONNECT` policy only; the remote proxy service below refuses
   such targets.
 - `ah agent record` creates and advertises a notification socket for supported
-  `ah agent start --agent <agent> ...` recordings when the local proxy and
-  redirect shims are available, allowing `ah agent start` to wrap the final
-  third-party process with transparent request capture when monitoring is
-  enabled.
+  `ah agent start --agent <agent> ...` recordings, and for the direct launchers
+  of the same agents (`ah claude --no-record ...`, how the REST server's
+  executor starts a native agent), when the local proxy and redirect shims are
+  available, allowing `ah agent start` to wrap the final third-party process
+  with transparent request capture when monitoring is enabled. The headless
+  passthrough recorder the executor uses forwards each captured request it
+  receives there as an `LlmRequest` event, into the recording and to the
+  session's task-manager socket, as the foreground recorder does; the event's
+  timestamp is the request's start where the capture measured it.
 - Launch wrapping is **fail-open only for trusted local sessions**: if the proxy
   binary, redirect shim, routes, or connect origins cannot be resolved, or the
   capture directory or socket directory cannot be written (a read-only static
@@ -922,10 +944,14 @@ llm-api-proxy serve-remote rotate-ca --state-dir DIR --public-name NAME...
 - `POST /.well-known/agent-harbor/capture-sessions` (token-authenticated,
   never forwarded) opens a **capture session**. Its JSON body is
   `{"ah_session_id": "...", "agent": "claude", "account": "work"}`, with
-  `account` optional. The proxy checks at once that the selection resolves to
-  a credential it can inject (below), so a launch fails before its agent
-  starts, and answers `201` with
-  `{"capture_session_id", "ah_session_id", "agent", "account", "created_at"}`.
+  `account` optional, and the optional `associated_account` and
+  `llm_policy` of
+  [Remote-LLM-Proxy-Account-Selection.md § The capture-session request](Remote-LLM-Proxy-Account-Selection.md#the-capture-session-request)
+  (at most 64 KiB). The proxy selects the account and checks at once that it
+  resolves to a credential it can inject (below), so a launch fails before
+  its agent starts, and answers `201` with
+  `{"capture_session_id", "ah_session_id", "agent", "account",
+"selection_reason", "created_at"}`, `account` naming the bound account.
   The id is a UUIDv7. The session is bound to the device and to the token it
   was opened with.
 - Every `CONNECT` tunnel and base-URL request must name a capture session in
@@ -967,7 +993,9 @@ llm-api-proxy serve-remote rotate-ca --state-dir DIR --public-name NAME...
   `remote_proxy_unsupported_credential`, `remote_proxy_provider_not_routed`,
   `remote_proxy_host_not_served_by_account`,
   `remote_proxy_credential_store_unavailable` or
-  `remote_proxy_no_injection_rule`. The last code is for an intercepted host
+  `remote_proxy_no_injection_rule`; a session whose repository LLM policy
+  admits no proxy-host account is refused `403`
+  `disjoint-repository-llm-policy`. The `no_injection_rule` code is for an intercepted host
   that no storable account's credential belongs to. Today those are
   `opencode.ai` and the Gemini and agy Cloud Code hosts. The registry stores
   no OpenCode accounts, so the proxy never holds OpenCode's own key; if one is
@@ -981,17 +1009,180 @@ llm-api-proxy serve-remote rotate-ca --state-dir DIR --public-name NAME...
   `oauth-2025-04-20` entry in `anthropic-beta`. Credential values are never
   logged; `RUST_LOG=trace` cannot enable the one third-party trace line that
   would print a forwarded WebSocket upgrade.
+- **Path allowlist** (decision Q42). The credential is presented only for
+  the requests on its host's allowlist: the method and path that the agents
+  the proxy serves send there for inference and for the normal operation
+  of a session. Any other request to an injected host is answered `403`
+  `{"error": "remote_proxy_path_refused", ...}` before any credential is
+  looked up, and nothing is forwarded, whatever the account (held login,
+  API key, setup token). This keeps a device from turning the proxy's
+  credential into one it keeps: Anthropic's
+  `/api/oauth/claude_cli/create_api_key` answers with a new API key for the
+  bearer that serves `/v1/messages`. The path matched is the upstream URL's
+  path, the one the provider receives, after dot segments are resolved. It
+  is matched exactly, or one `*` segment at a time (a `*` part is
+  `[A-Za-z0-9._~-]+`), or with a final `**`. A path holding `%`, `\`, `;` or
+  an empty segment matches nothing. Queries are not part of the match, except
+  on Amp's `/api/internal`. `HEAD` counts as `GET`, and a WebSocket upgrade
+  is a `GET`. A request carrying a method-override header
+  (`X-HTTP-Method-Override`, `X-HTTP-Method`, `X-Method-Override`) is
+  refused too: Google's front ends and many web frameworks honour one, which
+  would run an allowed `GET` as a `PATCH` or `DELETE`, and no agent sends it. agy's identity host keeps its own, stricter rule
+  (`remote_proxy_identity_path_refused`). The allowlists
+  (`llm_api_proxy::remote::path_policy`), and the evidence they rest on
+  (the real binaries' code and the requests the real-binary checks
+  recorded):
+  - `api.anthropic.com` (Claude Code 2.1.300; OpenCode 1.19.0's Anthropic
+    provider):
+    - Inference: `POST /v1/messages`, `/v1/messages/count_tokens` and
+      `/v1/messages/cache_touch`; `GET /v1/models` and `/v1/models/*`.
+    - Session: `GET /v1/me`, `GET /v1/mcp_servers`, `GET /api/oauth/profile`,
+      `GET /api/oauth/usage` and `GET /api/oauth/account/settings`;
+      `POST /api/oauth/account/grove_notice_viewed`;
+      `GET /api/claude_cli_profile` and `GET /api/claude_cli/bootstrap`;
+      `GET /api/claude_code/settings`, `/policy_limits` and
+      `/organizations/metrics_enabled`; `POST /api/claude_code/metrics`;
+      `GET /api/claude_code_penguin_mode` and `GET /api/claude_code_grove`;
+      `GET /api/organization/claude_code_first_token_date`;
+      `GET /api/organizations/*/model_selector/*` and
+      `/api/model_selector/*`.
+    - Telemetry and flags: `POST /api/event_logging/batch` and
+      `/api/event_logging/v2/batch`; `GET|POST /api/eval/*` and
+      `/api/eval-authed/*` (GrowthBook).
+    - No credential needed: `GET /api/hello` and `GET /api/web/domain_info`.
+    - Observed: `POST /v1/messages`, `GET /api/oauth/profile`,
+      `GET /v1/mcp_servers`, `GET /api/claude_code/settings`,
+      `GET /api/claude_code/policy_limits`.
+    - Refused, among others: `/api/oauth/claude_cli/create_api_key` (mints
+      an API key), `/api/oauth/claude_cli/roles`, `/api/auth/trusted_devices`
+      (issues a device token), the billing, overage, prepaid-credit and
+      rate-limit-reset endpoints, the account settings `PATCH`, the cloud
+      session, Remote Control, Files, skills and memory APIs, and the admin
+      API of the bundled SDK (`/v1/organizations/...`).
+  - `api.openai.com` (Codex 0.162.1 and OpenCode with an API key):
+    - Allowed: `GET|POST /v1/responses`; `POST /v1/responses/compact` and
+      `/v1/chat/completions`; `GET /v1/models` and `/v1/models/*`;
+      `GET /v1/realtime`; `POST /v1/realtime/calls`; `GET /v1/live`;
+      `POST /v1/images/generations` and `/v1/images/edits`;
+      `POST /v1/alpha/search`.
+    - Refused: `/v1/organization/...` (admin and project API keys, service
+      accounts, users, billing), `/v1/realtime/client_secrets` and the other
+      client-secret endpoints, files, uploads, batches, fine-tuning and
+      `/dashboard/...`.
+  - `chatgpt.com` (Codex 0.162.1 and OpenCode on a ChatGPT login):
+    - Inference: `GET|POST /backend-api/codex/responses` (also as a
+      WebSocket); `GET /backend-api/codex/models`.
+    - Codex tools: `POST /backend-api/codex/alpha/search`, `/images/...` and
+      `/realtime/calls`; `GET /backend-api/codex/realtime` and `/live`.
+    - Analytics: `POST /backend-api/codex/analytics-events/events`.
+    - Session reads: `/backend-api/wham/accounts/check`, `/settings/user`,
+      `/usage` (and `plan_limit_history`, the `thread_usage` and
+      `thread-estimates` queries), `/profiles/me`, `/workspace-messages`,
+      `/config/bundle` and `/agent-identities/jwks`.
+    - Plugins and connectors: the listings (`/backend-api/plugins/featured`,
+      `/plugins/export/curated`, `/ps/plugins/list`, `/installed` and
+      `/suggested/*`), `POST /backend-api/ps/mcp` and `/ps/apps/batch`, and
+      the connector directory.
+    - Observed: the responses, models, accounts check, user settings and
+      plugin requests, and `ps/mcp`.
+    - Refused: cloud tasks and environments (`codex cloud`), plugin install,
+      uninstall and sharing, rate-limit reset credits, billing nudges,
+      security setup, and every ChatGPT web endpoint (`/api/auth/session`,
+      accounts, settings, payments).
+    - Codex's exchange of a ChatGPT login for an API key is a token-exchange
+      grant on `auth.openai.com`, an auth host where the proxy answers only
+      placeholder refreshes.
+  - `api.x.ai` (grok 1.0.52 with an API key; OpenCode's xAI provider):
+    - Allowed: `POST /v1/responses` and `/v1/chat/completions`;
+      `GET /v1/models`, `/v1/models/*` and `/v1/language-models`;
+      `GET /v1/api-key` (the key's read-only description); grok's image and
+      video tools.
+    - xAI's key management is on `management-api.x.ai`, which the proxy does
+      not intercept.
+  - `cli-chat-proxy.grok.com` (`grok login`):
+    - Allowed: `GET /`; `POST /v1/responses` and `/v1/chat/completions`;
+      `GET /v1/models`, `/v1/settings`, `/v1/bundle/archive`,
+      `/v1/feedback/config` and `/v1/user`; and grok's session register and
+      search, consent, trace and tokenizer calls.
+    - Observed: the responses, settings, bundle archive, feedback config,
+      user and `/` requests.
+  - `generativelanguage.googleapis.com` (Gemini CLI with an API key):
+    - Allowed: `POST /v1beta/models/*:generateContent`,
+      `:streamGenerateContent`, `:countTokens`, `:embedContent` and
+      `:batchEmbedContents`; the model list and model reads. The same under
+      `/v1/`.
+  - Cloud Code (`cloudcode-pa`, `daily-cloudcode-pa`, `businessaicode`; agy's
+    Google login):
+    - Allowed: `GET|POST /v1internal:*` and `GET /v1internal/**`.
+    - Denied: `:getBundleWriteMint`, `:listAuthorizedDevices`,
+      `:revokeAuthorizedDevice`, `:registerWebPush`, `:setUserSettings`,
+      `:setCodeAssistGlobalUserSetting`, `:listInstances`,
+      `:connectInstance` and `:proxyCommand`.
+    - This host is a namespace less a denylist: agy adds methods between
+      releases, and no agy 1.4 binary was available to observe. It is the
+      weakest of the allowlists: a minting or account method Google adds
+      later is forwarded until it is added to the denylist. The exposure is
+      bounded because agy's Google login is not held (decision Q32) and its
+      token serves Code Assist only; an allowlist of methods should replace
+      the denylist once an agy 1.4 binary can be observed.
+  - `opencode.ai` (OpenCode's Zen and Go gateways):
+    - Allowed: `POST /zen/v1/responses`, `/chat/completions`, `/messages`,
+      and `/models/*:generateContent` and `:streamGenerateContent`;
+      `GET /zen/v1/models`. The same under `/zen/go/v1/`.
+    - Observed: `POST /zen/v1/responses`.
+    - Refused: the console's device login and token endpoints
+      (`/console/auth/device/...`) and its account API (`/console/api/...`).
+  - `api.githubcopilot.com` (OpenCode's Copilot login):
+    - Allowed: `GET /models`; `POST /chat/completions`, `/responses` and
+      `/v1/messages`.
+  - `ampcode.com` (Amp 0.0.1792022479):
+    - Allowed: `POST /api/internal`, `/api/telemetry`, `/api/thread-actors`,
+      `/api/thread-actors/*` and `/api/user-actor-credentials`;
+      `GET /api/threads/find` and the thread diff captures; attachments;
+      the thread gateway (`GET /actors/metadata`, `/actors`, and the
+      WebSocket `GET /actors/gateway/**`).
+    - `/api/internal` names its method in the query and the body. Both must
+      be one of the 40 session methods, and so must every other bare name
+      in the query; a body that is not a JSON object, or names `"method"`
+      twice (parsers disagree on which duplicate wins), is refused. The
+      40 are: identity and notices, model
+      catalog, modes, plugins and skills, threads (list, read, metadata,
+      labels, archive, messages), web search, page extraction, MCP apps,
+      balance display and reports.
+    - Refused: `createAccessToken`, `createGitAccessToken`,
+      `getGitHubGitAccessToken`, `mintPortalLoginURL`, the provider-key,
+      environment-secret, project, app and automation methods, and
+      `/api/auth/...` (CLI login redemption mints a token; OAuth logout
+      would revoke the held login).
+    - Observed: `POST /api/internal`, `/api/thread-actors`,
+      `/api/telemetry`; `GET /actors/metadata`.
+  - `api2.cursor.sh` (`cursor-agent` 2026.10.14; Connect RPC paths):
+    - Allowed: the agent run, its models, server configuration, analytics,
+      and the dashboard reads it makes at start.
+    - Refused: `/auth/...`. `/auth/exchange_user_api_key` would give the
+      device an access token for the proxy's API key, and `/auth/poll` hands
+      over a login. Also refused: every key, token and secret method, plugin
+      installs, background composers and automations.
+    - For a session served a Cursor account, the device's
+      `/auth/exchange_user_api_key` of the remote-mode placeholder is
+      answered by the proxy itself with a placeholder token and never
+      forwarded; the proxy exchanges the account's key on its own host
+      (decision Q45,
+      [Remote-LLM-Proxy-Cursor.md](Remote-LLM-Proxy-Cursor.md#api-key-accounts-decision-q45)).
 - `--credentials-config FILE` names an Agent Harbor configuration file whose
-  `[credentials]` table (`storage-path`, `default-accounts`) locates the
-  registry and names each agent's default account; `--credentials-dir DIR`
-  overrides the registry directory. Both are re-read for every new
-  connection, so a changed default or a re-added account applies without a
-  restart. Without them the host's standard credentials directory is used and
-  no account is a default.
+  `[credentials]` table (`storage-path`, `default-accounts`,
+  `[credentials.selection]`, `[credentials.switching]`) locates the registry,
+  names each agent's preferred default account, the per-account cap and the
+  wait-out threshold; `--credentials-dir DIR` overrides the registry
+  directory. Both are re-read for every selection, so a changed setting or a
+  re-added account applies without a restart. Without them the host's
+  standard credentials directory and the defaults are used.
 - **Capture logs.** Each session has a directory
   `STATE_DIR/capture-sessions/<id>/` (`0700`) holding `session.json` (the
-  device id, the token's SHA-256, the AHR session id, the agent, the account
-  selection and the creation time) and `requests.jsonl`, one line per served
+  device id, the token's SHA-256, the AHR session id, the agent, the
+  bound account, its source, the session's portable LLM policy and the
+  creation time), `events.jsonl` (account selection, switches and limit
+  waits) and `requests.jsonl`, one line per served
   request: time, method, host, path without its query, status, request and
   response byte counts, latency and the account presented. No body and no
   header value is written; both files are `0600`. A restarted proxy reloads
@@ -1093,7 +1284,11 @@ provider traffic goes.
    resolves it, so an account that exists only on the proxy host works and
    one the proxy does not have fails the launch before the agent starts
    (`remote_proxy_account_not_found`). The device's own registry is not
-   consulted.
+   consulted. Without `--account` the proxy host selects the account
+   ([Remote-LLM-Proxy-Account-Selection.md](Remote-LLM-Proxy-Account-Selection.md)).
+   A session under a repository LLM policy sends the policy in portable form
+   and is served within it on the proxy host
+   ([Credentials-Management.md § Repository LLM policy in remote mode](Credentials-Management.md#-repository-llm-policy-in-remote-mode)).
 
    When the proxy's `201` answer carries a `placeholder` descriptor (the
    account is a Codex ChatGPT or grok login the proxy host holds), the
@@ -1193,11 +1388,8 @@ and would need the CA in the login keychain, which a launch never modifies;
 the ACP client and the browser-automation agents (no local agent process the
 relay could attribute); devcontainer and VM executors (the guest starts the
 agent outside this device's relay; ☐ served by the relay on the host,
-RLP-AREQ5); non-Unix hosts (no credential pipe); a
-session whose repository LLM policy (or persisted allow-lists) restricts
-providers or accounts (☐ served with the policy enforced on the proxy host,
-RLP-AREQ6,
-[Credentials-Management.md § Repository LLM policy in remote mode](Credentials-Management.md#-repository-llm-policy-in-remote-mode)); and a launch whose configuration cannot say whether `[llm-proxy]` is set because
+RLP-AREQ5); non-Unix hosts (no credential pipe); and a launch whose
+configuration cannot say whether `[llm-proxy]` is set because
 the configuration did not load, or a layer was dropped as invalid, while one of
 the sources it could not use mentions `llm-proxy`. When none of them does,
 remote mode is ruled out and the launch proceeds as before.

@@ -1286,6 +1286,7 @@ mod electron_rpc_timeout_tests {
     /// grandchild's pid through the file named by its first argument.
     #[cfg(unix)]
     #[test]
+    #[serial_test::parallel(env)]
     fn dropping_client_kills_the_automation_process_group() {
         use std::os::unix::fs::PermissionsExt;
 
@@ -1348,6 +1349,7 @@ mod electron_rpc_timeout_tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn electron_stdout_receive_times_out_when_process_stays_silent() {
         let log_path = test_log_path("electron_stdout_receive_times_out_when_process_stays_silent");
         let (_tx, rx) = mpsc::channel::<Result<String, String>>();
@@ -1389,6 +1391,7 @@ mod electron_rpc_timeout_tests {
     // in agreement about how a JSON-RPC line is decoded.
 
     #[test]
+    #[serial_test::parallel(env)]
     fn match_rpc_response_ignores_lines_that_are_not_our_response() {
         let log_path = test_log_path("match_rpc_response_ignores_lines_that_are_not_our_response");
         // A notification (no id) and a response for another id must both yield
@@ -1406,6 +1409,7 @@ mod electron_rpc_timeout_tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn match_rpc_response_returns_result_for_matching_id() {
         let log_path = test_log_path("match_rpc_response_returns_result_for_matching_id");
         let line = r#"{"jsonrpc":"2.0","id":7,"result":{"threads":[{"id":"c_1"}]}}"#;
@@ -1420,6 +1424,7 @@ mod electron_rpc_timeout_tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn match_rpc_response_surfaces_rpc_error_with_details() {
         let log_path = test_log_path("match_rpc_response_surfaces_rpc_error_with_details");
         let line =
@@ -1443,6 +1448,7 @@ mod electron_rpc_timeout_tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn session_open_result_accepts_both_string_and_object_shapes() {
         let log_path = test_log_path("session_open_result_accepts_both_string_and_object_shapes");
         let from_string =
@@ -3411,6 +3417,7 @@ mod authentication_error_tests {
     use anyhow::anyhow;
 
     #[test]
+    #[serial_test::parallel(env)]
     fn detects_both_supported_authentication_error_signatures() {
         assert!(is_authentication_error(&anyhow!(
             "Not authenticated with provider"
@@ -3421,6 +3428,7 @@ mod authentication_error_tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn ignores_non_authentication_failures() {
         assert!(!is_authentication_error(&anyhow!(
             "Timed out waiting for provider response"
@@ -3430,6 +3438,7 @@ mod authentication_error_tests {
     /// The JSON-RPC code decides, whatever the message says, and survives
     /// context added on the way up.
     #[test]
+    #[serial_test::parallel(env)]
     fn the_json_rpc_code_decides_over_the_message() {
         use super::{AutomationRpcError, RPC_AUTHENTICATION_FAILED, automation_rpc_error};
 
@@ -3465,6 +3474,7 @@ mod electron_spawn_flag_tests {
     use std::process::Command;
 
     #[test]
+    #[serial_test::parallel(env)]
     fn cdp_listener_is_pinned_to_loopback() {
         let mut command = Command::new("electron");
         append_cdp_loopback_flags(&mut command);
@@ -3487,6 +3497,7 @@ mod verify_display_session_tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    #[serial_test::parallel(env)]
     fn reuses_existing_display_session_without_reinitializing() {
         let session = DisplaySession::for_test_wayland("wayland-test-verify");
         let ensure_calls = AtomicUsize::new(0);
@@ -4460,7 +4471,6 @@ mod profile_resolution_tests {
         ENV_BASE_DIR, ENV_DEFAULT_PROFILE, LoginExpectation, METADATA_FILE_NAME, ProfileMetadata,
     };
     use chrono::Utc;
-    use serial_test::serial;
     use std::env;
     use std::fs;
     use std::io::Write;
@@ -4551,8 +4561,9 @@ mod profile_resolution_tests {
     /// When a user specifies `--browser-profile my-profile`, the command should
     /// resolve to that specific profile in the profiles directory.
     #[test]
-    #[serial]
+    #[serial_test::serial(env)]
     fn test_profile_resolution_explicit() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let _log_path = write_log("test_profile_resolution_explicit");
         let temp = TempDir::new().unwrap();
         let base = temp.path().join("profiles");
@@ -4588,8 +4599,9 @@ mod profile_resolution_tests {
     /// When no --browser-profile is specified and AGENT_BROWSER_PROFILE is not set,
     /// the command should resolve to the "default" profile.
     #[test]
-    #[serial]
+    #[serial_test::serial(env)]
     fn test_profile_resolution_default() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let _log_path = write_log("test_profile_resolution_default");
         let temp = TempDir::new().unwrap();
         let base = temp.path().join("profiles");
@@ -4623,8 +4635,9 @@ mod profile_resolution_tests {
     /// - Show the path where it was expected
     /// - Provide guidance on how to create the profile
     #[test]
-    #[serial]
+    #[serial_test::serial(env)]
     fn test_profile_resolution_missing() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let _log_path = write_log("test_profile_resolution_missing");
         let temp = TempDir::new().unwrap();
         let base = temp.path().join("profiles");
@@ -4666,8 +4679,9 @@ mod profile_resolution_tests {
     /// When AGENT_BROWSER_PROFILES_DIR is set, profiles should be resolved
     /// from that directory instead of the platform default.
     #[test]
-    #[serial]
+    #[serial_test::serial(env)]
     fn test_profile_resolution_env_var() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let _log_path = write_log("test_profile_resolution_env_var");
         let temp = TempDir::new().unwrap();
 
@@ -4706,8 +4720,9 @@ mod profile_resolution_tests {
     /// When AGENT_BROWSER_PROFILE is set and no --browser-profile is specified,
     /// the env var value should be used instead of "default".
     #[test]
-    #[serial]
+    #[serial_test::serial(env)]
     fn test_profile_resolution_default_env_override() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let _log_path = write_log("test_profile_resolution_default_env_override");
         let temp = TempDir::new().unwrap();
         let base = temp.path().join("profiles");
@@ -4738,8 +4753,9 @@ mod profile_resolution_tests {
     ///
     /// Even when AGENT_BROWSER_PROFILE is set, explicit --browser-profile should win.
     #[test]
-    #[serial]
+    #[serial_test::serial(env)]
     fn test_profile_resolution_explicit_overrides_env() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let _log_path = write_log("test_profile_resolution_explicit_overrides_env");
         let temp = TempDir::new().unwrap();
         let base = temp.path().join("profiles");
@@ -4776,8 +4792,9 @@ mod profile_resolution_tests {
 
     /// Verifies invalid profile name produces helpful error.
     #[test]
-    #[serial]
+    #[serial_test::serial(env)]
     fn test_profile_resolution_invalid_name() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let _log_path = write_log("test_profile_resolution_invalid_name");
         let temp = TempDir::new().unwrap();
         let base = temp.path().join("profiles");
@@ -4810,8 +4827,9 @@ mod profile_resolution_tests {
 
     /// Verifies profile with missing metadata.json produces helpful error.
     #[test]
-    #[serial]
+    #[serial_test::serial(env)]
     fn test_profile_resolution_missing_metadata() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let _log_path = write_log("test_profile_resolution_missing_metadata");
         let temp = TempDir::new().unwrap();
         let base = temp.path().join("profiles");
@@ -4847,6 +4865,7 @@ mod profile_resolution_tests {
 
     /// Verifies ChatService::expected_origin returns correct domains.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_chat_service_expected_origins() {
         let _log_path = write_log("test_chat_service_expected_origins");
 
@@ -4866,7 +4885,6 @@ mod research_config_tests {
     use super::*;
     use ah_config_types::research::{ResearchConfig, ResearchService};
     use chrono::Utc;
-    use serial_test::serial;
     use std::env;
     use std::io::Write;
     use std::path::PathBuf;
@@ -4912,8 +4930,9 @@ mod research_config_tests {
 
     /// Test that CLI args take precedence over everything else.
     #[test]
-    #[serial]
+    #[serial_test::serial(env)]
     fn test_config_precedence_cli_wins() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let _log_path = write_log("test_config_precedence_cli_wins");
 
         // Set up environment variables
@@ -4959,8 +4978,9 @@ mod research_config_tests {
 
     /// Test that environment variables override config file.
     #[test]
-    #[serial]
+    #[serial_test::serial(env)]
     fn test_config_precedence_env_over_config() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let _log_path = write_log("test_config_precedence_env_over_config");
 
         let _guard = EnvGuard::set(&[
@@ -5003,8 +5023,9 @@ mod research_config_tests {
 
     /// Test that config file values are used when env vars not set.
     #[test]
-    #[serial]
+    #[serial_test::serial(env)]
     fn test_config_precedence_config_used() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let _log_path = write_log("test_config_precedence_config_used");
 
         // Clear all environment variables
@@ -5052,8 +5073,9 @@ mod research_config_tests {
 
     /// Test that defaults are used when nothing is configured.
     #[test]
-    #[serial]
+    #[serial_test::serial(env)]
     fn test_config_defaults() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let _log_path = write_log("test_config_defaults");
 
         // Clear all environment variables
@@ -5088,8 +5110,9 @@ mod research_config_tests {
 
     /// Test that AGENT_BROWSER_PROFILE is used as fallback for profile.
     #[test]
-    #[serial]
+    #[serial_test::serial(env)]
     fn test_config_browser_profile_fallback() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let _log_path = write_log("test_config_browser_profile_fallback");
 
         // Set only the generic browser profile env var
@@ -5125,8 +5148,9 @@ mod research_config_tests {
 
     /// Test that AGENT_RESEARCH_PROFILE takes precedence over AGENT_BROWSER_PROFILE.
     #[test]
-    #[serial]
+    #[serial_test::serial(env)]
     fn test_config_research_profile_over_browser_profile() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let _log_path = write_log("test_config_research_profile_over_browser_profile");
 
         let _guard = EnvGuard::set(&[
@@ -5158,8 +5182,9 @@ mod research_config_tests {
 
     /// Test that invalid environment variable values are ignored with warning.
     #[test]
-    #[serial]
+    #[serial_test::serial(env)]
     fn test_config_invalid_env_values_ignored() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let _log_path = write_log("test_config_invalid_env_values_ignored");
 
         let _guard = EnvGuard::set(&[
@@ -5200,8 +5225,9 @@ mod research_config_tests {
 
     /// Test that stream flag from CLI always wins (it's a boolean flag).
     #[test]
-    #[serial]
+    #[serial_test::serial(env)]
     fn test_config_stream_flag_behavior() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let _log_path = write_log("test_config_stream_flag_behavior");
 
         let _guard = EnvGuard::set(&[
@@ -5244,8 +5270,9 @@ mod research_config_tests {
 
     /// Test browser_executable CLI/env/config inputs are ignored.
     #[test]
-    #[serial]
+    #[serial_test::serial(env)]
     fn test_browser_executable_cli_ignored() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let _log_path = write_log("test_browser_executable_cli_ignored");
 
         // Create a temp file to use as a mock browser executable
@@ -5288,8 +5315,9 @@ mod research_config_tests {
 
     /// Test browser_executable env var is ignored when CLI is not set.
     #[test]
-    #[serial]
+    #[serial_test::serial(env)]
     fn test_browser_executable_env_ignored() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let _log_path = write_log("test_browser_executable_env_ignored");
 
         // Create a temp file to use as a mock browser executable
@@ -5331,8 +5359,9 @@ mod research_config_tests {
 
     /// Test browser_executable config is ignored when CLI and env are not set.
     #[test]
-    #[serial]
+    #[serial_test::serial(env)]
     fn test_browser_executable_config_ignored() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let _log_path = write_log("test_browser_executable_config_ignored");
 
         // Create a temp file to use as a mock browser executable
@@ -5366,8 +5395,9 @@ mod research_config_tests {
 
     /// Test that non-existent browser_executable in env var is ignored.
     #[test]
-    #[serial]
+    #[serial_test::serial(env)]
     fn test_browser_executable_nonexistent_env_ignored() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let _log_path = write_log("test_browser_executable_nonexistent_env_ignored");
 
         // Set env var to a non-existent path
@@ -5405,8 +5435,9 @@ mod research_config_tests {
 
     /// Test deep_research CLI flag takes precedence over env and config.
     #[test]
-    #[serial]
+    #[serial_test::serial(env)]
     fn test_deep_research_cli_precedence() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let _log_path = write_log("test_deep_research_cli_precedence");
 
         let _guard = EnvGuard::set(&[
@@ -5435,8 +5466,9 @@ mod research_config_tests {
 
     /// Test deep_research env var is used when CLI is not set.
     #[test]
-    #[serial]
+    #[serial_test::serial(env)]
     fn test_deep_research_env_over_config() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let _log_path = write_log("test_deep_research_env_over_config");
 
         let _guard = EnvGuard::set(&[
@@ -5465,8 +5497,9 @@ mod research_config_tests {
 
     /// Test deep_research config is used when CLI and env are not set.
     #[test]
-    #[serial]
+    #[serial_test::serial(env)]
     fn test_deep_research_config_used() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let _log_path = write_log("test_deep_research_config_used");
 
         let _guard = EnvGuard::set(&[
@@ -5494,8 +5527,9 @@ mod research_config_tests {
 
     /// Test deep_research defaults to false when not configured.
     #[test]
-    #[serial]
+    #[serial_test::serial(env)]
     fn test_deep_research_defaults_to_false() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let _log_path = write_log("test_deep_research_defaults_to_false");
 
         let _guard = EnvGuard::set(&[
@@ -5523,8 +5557,9 @@ mod research_config_tests {
 
     /// Test deep_research flag behavior (similar to stream flag behavior).
     #[test]
-    #[serial]
+    #[serial_test::serial(env)]
     fn test_deep_research_flag_behavior() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let _log_path = write_log("test_deep_research_flag_behavior");
 
         let _guard = EnvGuard::set(&[
@@ -5590,6 +5625,7 @@ mod ask_expert_tests {
     ///
     /// These provider strings must match the ProviderType enum in automation-rpc.ts.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_chat_service_to_provider_string() {
         let _log_path = write_log("test_chat_service_to_provider_string");
 
@@ -5603,6 +5639,7 @@ mod ask_expert_tests {
     ///
     /// The request must follow JSON-RPC 2.0 spec: jsonrpc, method, params, id.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_json_rpc_request_serialization() {
         let _log_path = write_log("test_json_rpc_request_serialization");
 
@@ -5624,6 +5661,7 @@ mod ask_expert_tests {
 
     /// Verifies JSON-RPC response deserialization for success case.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_json_rpc_response_success_deserialization() {
         let _log_path = write_log("test_json_rpc_response_success_deserialization");
 
@@ -5646,6 +5684,7 @@ mod ask_expert_tests {
 
     /// Verifies JSON-RPC response deserialization for error case.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_json_rpc_response_error_deserialization() {
         let _log_path = write_log("test_json_rpc_response_error_deserialization");
 
@@ -5668,6 +5707,7 @@ mod ask_expert_tests {
 
     /// Verifies JSON-RPC notification deserialization.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_json_rpc_notification_deserialization() {
         let _log_path = write_log("test_json_rpc_notification_deserialization");
 
@@ -5685,6 +5725,7 @@ mod ask_expert_tests {
 
     /// Verifies ChatStreamEventJson text_delta deserialization.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_chat_stream_event_text_delta() {
         let _log_path = write_log("test_chat_stream_event_text_delta");
 
@@ -5701,6 +5742,7 @@ mod ask_expert_tests {
 
     /// Verifies ChatStreamEventJson thinking_delta deserialization.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_chat_stream_event_thinking_delta() {
         let _log_path = write_log("test_chat_stream_event_thinking_delta");
 
@@ -5723,6 +5765,7 @@ mod ask_expert_tests {
     ///
     /// Note: TypeScript uses camelCase (durationMs, messageId).
     #[test]
+    #[serial_test::parallel(env)]
     fn test_chat_stream_event_completed() {
         let _log_path = write_log("test_chat_stream_event_completed");
 
@@ -5742,6 +5785,7 @@ mod ask_expert_tests {
     ///
     /// Note: TypeScript uses camelCase (errorCode).
     #[test]
+    #[serial_test::parallel(env)]
     fn test_chat_stream_event_failed() {
         let _log_path = write_log("test_chat_stream_event_failed");
 
@@ -5763,6 +5807,7 @@ mod ask_expert_tests {
 
     /// Verifies ChatStreamEventJson handles unknown event types gracefully.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_chat_stream_event_unknown() {
         let _log_path = write_log("test_chat_stream_event_unknown");
 
@@ -5781,6 +5826,7 @@ mod ask_expert_tests {
     ///
     /// The Electron RPC server expects camelCase field names.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_submit_research_brief_params_serialization() {
         let _log_path = write_log("test_submit_research_brief_params_serialization");
 
@@ -5817,6 +5863,7 @@ mod ask_expert_tests {
 
     /// Verifies SubmitResearchBriefParams serialization cannot include browserExecutable.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_submit_research_brief_params_never_include_browser_executable() {
         let _log_path =
             write_log("test_submit_research_brief_params_never_include_browser_executable");
@@ -5849,6 +5896,7 @@ mod ask_expert_tests {
 
     /// Verifies SubmitResearchBriefParams serialization includes deepResearch when set.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_submit_research_brief_params_with_deep_research() {
         let _log_path = write_log("test_submit_research_brief_params_with_deep_research");
 
@@ -5882,6 +5930,7 @@ mod ask_expert_tests {
 
     /// Verifies deepResearch is not serialized when false (uses skip_serializing_if).
     #[test]
+    #[serial_test::parallel(env)]
     fn test_submit_research_brief_params_deep_research_none() {
         let _log_path = write_log("test_submit_research_brief_params_deep_research_none");
 
@@ -5910,6 +5959,7 @@ mod ask_expert_tests {
 
     /// Verifies SubmitResearchBriefResponse deserialization with camelCase.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_submit_research_brief_response_deserialization() {
         let _log_path = write_log("test_submit_research_brief_response_deserialization");
 
@@ -5931,6 +5981,7 @@ mod ask_expert_tests {
 
     /// Verifies ResearchBriefEvent deserialization.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_research_brief_event_deserialization() {
         let _log_path = write_log("test_research_brief_event_deserialization");
 
@@ -5980,6 +6031,7 @@ mod streaming_tests {
     ///
     /// M4 requirement: Output text_delta events to stderr in real-time.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_streaming_text_delta() {
         let _log_path = write_log("test_streaming_text_delta");
 
@@ -6015,6 +6067,7 @@ mod streaming_tests {
 
     /// Verifies text deltas with special characters are handled correctly.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_streaming_text_delta_special_chars() {
         let _log_path = write_log("test_streaming_text_delta_special_chars");
 
@@ -6053,6 +6106,7 @@ mod streaming_tests {
     ///
     /// M4 requirement: Output thinking_delta events to stderr with distinct formatting.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_streaming_thinking_delta() {
         let _log_path = write_log("test_streaming_thinking_delta");
 
@@ -6093,6 +6147,7 @@ mod streaming_tests {
     ///
     /// Note: TypeScript uses camelCase field names (tokenCount, durationMs).
     #[test]
+    #[serial_test::parallel(env)]
     fn test_streaming_thinking_complete() {
         let _log_path = write_log("test_streaming_thinking_complete");
 
@@ -6120,6 +6175,7 @@ mod streaming_tests {
     ///
     /// M4 requirement: Parse and display research_plan_created events.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_streaming_research_plan_created() {
         let _log_path = write_log("test_streaming_research_plan_created");
 
@@ -6160,6 +6216,7 @@ mod streaming_tests {
     ///
     /// M4 requirement: Parse and display research_step_update events.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_streaming_research_step_update() {
         let _log_path = write_log("test_streaming_research_step_update");
 
@@ -6224,6 +6281,7 @@ mod streaming_tests {
     ///
     /// M4 requirement: Parse and display research_source events.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_streaming_research_source() {
         let _log_path = write_log("test_streaming_research_source");
 
@@ -6285,6 +6343,7 @@ mod streaming_tests {
     ///
     /// Note: TypeScript uses camelCase field names (artifactId, artifactType).
     #[test]
+    #[serial_test::parallel(env)]
     fn test_streaming_artifact_events() {
         let _log_path = write_log("test_streaming_artifact_events");
 
@@ -6347,6 +6406,7 @@ mod streaming_tests {
 
     /// Verifies different artifact types are parsed correctly.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_streaming_artifact_types() {
         let _log_path = write_log("test_streaming_artifact_types");
 
@@ -6378,6 +6438,7 @@ mod streaming_tests {
 
     /// Verifies code block events are parsed correctly.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_streaming_code_block_events() {
         let _log_path = write_log("test_streaming_code_block_events");
 
@@ -6425,6 +6486,7 @@ mod streaming_tests {
     ///
     /// Note: TypeScript uses camelCase field names (toolId, toolName).
     #[test]
+    #[serial_test::parallel(env)]
     fn test_streaming_tool_call_events() {
         let _log_path = write_log("test_streaming_tool_call_events");
 
@@ -6482,6 +6544,7 @@ mod streaming_tests {
     ///
     /// Note: TypeScript uses camelCase field names (revisedPrompt).
     #[test]
+    #[serial_test::parallel(env)]
     fn test_streaming_image_events() {
         let _log_path = write_log("test_streaming_image_events");
 
@@ -6530,6 +6593,7 @@ mod streaming_tests {
 
     /// Verifies citation events are parsed correctly.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_streaming_citation_events() {
         let _log_path = write_log("test_streaming_citation_events");
 
@@ -6570,6 +6634,7 @@ mod streaming_tests {
     ///
     /// M4 requirement: Buffer and aggregate final response for stdout.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_streaming_final_aggregation() {
         let _log_path = write_log("test_streaming_final_aggregation");
 
@@ -6611,6 +6676,7 @@ mod streaming_tests {
 
     /// Verifies StreamFormatter color support detection works.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_stream_formatter_creation() {
         let _log_path = write_log("test_stream_formatter_creation");
 
@@ -6625,6 +6691,7 @@ mod streaming_tests {
 
     /// Verifies StreamFormatter formatting methods work correctly.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_stream_formatter_formatting() {
         let _log_path = write_log("test_stream_formatter_formatting");
 
@@ -6674,6 +6741,7 @@ mod streaming_tests {
 
     /// Verifies ResearchStepStatus display formatting.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_research_step_status_display() {
         let _log_path = write_log("test_research_step_status_display");
 
@@ -7063,6 +7131,7 @@ mod mock_rpc_tests {
 
     /// Verifies MockRpcConfigBuilder creates correct default configuration.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_mock_rpc_config_defaults() {
         let _log_path = write_log("test_mock_rpc_config_defaults");
 
@@ -7076,6 +7145,7 @@ mod mock_rpc_tests {
 
     /// Verifies MockRpcConfigBuilder creates success responses correctly.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_mock_rpc_config_success_response() {
         let _log_path = write_log("test_mock_rpc_config_success_response");
 
@@ -7093,6 +7163,7 @@ mod mock_rpc_tests {
 
     /// Verifies MockRpcConfigBuilder creates error responses correctly.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_mock_rpc_config_error_response() {
         let _log_path = write_log("test_mock_rpc_config_error_response");
 
@@ -7112,6 +7183,7 @@ mod mock_rpc_tests {
 
     /// Verifies MockRpcConfigBuilder handles streaming events.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_mock_rpc_config_streaming_events() {
         let _log_path = write_log("test_mock_rpc_config_streaming_events");
 
@@ -7132,6 +7204,7 @@ mod mock_rpc_tests {
 
     /// Verifies create_text_delta_event creates valid events.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_create_text_delta_event() {
         let _log_path = write_log("test_create_text_delta_event");
 
@@ -7147,6 +7220,7 @@ mod mock_rpc_tests {
 
     /// Verifies create_text_delta_event handles special characters.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_create_text_delta_event_special_chars() {
         let _log_path = write_log("test_create_text_delta_event_special_chars");
 
@@ -7162,6 +7236,7 @@ mod mock_rpc_tests {
 
     /// Verifies create_thinking_delta_event creates valid events.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_create_thinking_delta_event() {
         let _log_path = write_log("test_create_thinking_delta_event");
 
@@ -7189,6 +7264,7 @@ mod mock_rpc_tests {
 
     /// Verifies create_started_event creates valid events.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_create_started_event() {
         let _log_path = write_log("test_create_started_event");
 
@@ -7204,6 +7280,7 @@ mod mock_rpc_tests {
 
     /// Verifies create_completed_event creates valid events.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_create_completed_event() {
         let _log_path = write_log("test_create_completed_event");
 
@@ -7219,6 +7296,7 @@ mod mock_rpc_tests {
 
     /// Verifies create_failed_event creates valid events.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_create_failed_event() {
         let _log_path = write_log("test_create_failed_event");
 
@@ -7253,6 +7331,7 @@ mod mock_rpc_tests {
 
     /// Verifies create_ready_notification creates valid JSON-RPC notification.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_create_ready_notification() {
         let _log_path = write_log("test_create_ready_notification");
 
@@ -7266,6 +7345,7 @@ mod mock_rpc_tests {
 
     /// Verifies create_success_response creates valid JSON-RPC response.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_create_success_response() {
         let _log_path = write_log("test_create_success_response");
 
@@ -7281,6 +7361,7 @@ mod mock_rpc_tests {
 
     /// Verifies create_error_response creates valid JSON-RPC error response.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_create_error_response() {
         let _log_path = write_log("test_create_error_response");
 
@@ -7296,6 +7377,7 @@ mod mock_rpc_tests {
 
     /// Verifies create_research_brief_notification creates valid notification.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_create_research_brief_notification() {
         let _log_path = write_log("test_create_research_brief_notification");
 
@@ -7316,6 +7398,7 @@ mod mock_rpc_tests {
 
     /// Verifies create_successful_scenario generates complete streaming sequence.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_create_successful_scenario() {
         let _log_path = write_log("test_create_successful_scenario");
 
@@ -7357,6 +7440,7 @@ mod mock_rpc_tests {
 
     /// Verifies create_auth_failure_scenario generates correct error config.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_create_auth_failure_scenario() {
         let _log_path = write_log("test_create_auth_failure_scenario");
 
@@ -7373,6 +7457,7 @@ mod mock_rpc_tests {
 
     /// Verifies create_timeout_scenario generates correct delay config.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_create_timeout_scenario() {
         let _log_path = write_log("test_create_timeout_scenario");
 
@@ -7389,6 +7474,7 @@ mod mock_rpc_tests {
 
     /// Verifies simulate_stream_events calls handler for each event.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_simulate_stream_events() {
         let _log_path = write_log("test_simulate_stream_events");
 
@@ -7415,6 +7501,7 @@ mod mock_rpc_tests {
 
     /// Verifies simulate_stream_events handles empty event list.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_simulate_stream_events_empty() {
         let _log_path = write_log("test_simulate_stream_events_empty");
 
@@ -7434,6 +7521,7 @@ mod mock_rpc_tests {
 
     /// Verifies create_mock_research_brief_response creates valid response.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_create_mock_research_brief_response() {
         let _log_path = write_log("test_create_mock_research_brief_response");
 
@@ -7488,6 +7576,7 @@ mod e2e_scenarios {
     /// 3. Server sends final response
     /// 4. Client aggregates content correctly
     #[test]
+    #[serial_test::parallel(env)]
     fn e2e_ask_expert_success_flow() {
         let _log_path = write_log("e2e_ask_expert_success_flow");
 
@@ -7536,6 +7625,7 @@ mod e2e_scenarios {
     /// Tests that when the mock server returns an auth error, the client
     /// correctly propagates the error with helpful messaging.
     #[test]
+    #[serial_test::parallel(env)]
     fn e2e_ask_expert_auth_failure() {
         let _log_path = write_log("e2e_ask_expert_auth_failure");
 
@@ -7574,6 +7664,7 @@ mod e2e_scenarios {
     ///
     /// Tests that timeout scenarios are correctly configured.
     #[test]
+    #[serial_test::parallel(env)]
     fn e2e_ask_expert_timeout_config() {
         let _log_path = write_log("e2e_ask_expert_timeout_config");
 
@@ -7601,6 +7692,7 @@ mod e2e_scenarios {
 
     /// E2E test: Verifies streaming events are processed correctly.
     #[test]
+    #[serial_test::parallel(env)]
     fn e2e_ask_expert_streaming() {
         let _log_path = write_log("e2e_ask_expert_streaming");
 
@@ -7649,6 +7741,7 @@ mod e2e_scenarios {
 
     /// E2E test: Verifies research events are processed correctly.
     #[test]
+    #[serial_test::parallel(env)]
     fn e2e_ask_expert_research_events() {
         let _log_path = write_log("e2e_ask_expert_research_events");
 
@@ -7696,6 +7789,7 @@ mod e2e_scenarios {
 
     /// E2E test: Verifies various error scenarios are properly configured.
     #[test]
+    #[serial_test::parallel(env)]
     fn e2e_ask_expert_error_scenarios() {
         let _log_path = write_log("e2e_ask_expert_error_scenarios");
 
@@ -7728,6 +7822,7 @@ mod e2e_scenarios {
 
     /// E2E test: Verifies streaming failure events are handled.
     #[test]
+    #[serial_test::parallel(env)]
     fn e2e_ask_expert_streaming_failure() {
         let _log_path = write_log("e2e_ask_expert_streaming_failure");
 
@@ -7820,6 +7915,7 @@ mod performance_tests {
     /// Verifies that the JSON deserialization of streaming events is fast enough
     /// to handle high event rates (target: >10,000 events/second).
     #[test]
+    #[serial_test::parallel(env)]
     #[allow(clippy::disallowed_methods)] // Performance metrics output to stderr
     fn test_streaming_event_parsing_throughput() {
         let _log_path = write_log("test_streaming_event_parsing_throughput");
@@ -7855,6 +7951,7 @@ mod performance_tests {
     ///
     /// Verifies that accumulating text content from many events is efficient.
     #[test]
+    #[serial_test::parallel(env)]
     #[allow(clippy::disallowed_methods)] // Performance metrics output to stderr
     fn test_streaming_content_aggregation_throughput() {
         let _log_path = write_log("test_streaming_content_aggregation_throughput");
@@ -7895,6 +7992,7 @@ mod performance_tests {
 
     /// Performance test: Measures JSON-RPC message creation throughput.
     #[test]
+    #[serial_test::parallel(env)]
     #[allow(clippy::disallowed_methods)] // Performance metrics output to stderr
     fn test_json_rpc_message_creation_throughput() {
         let _log_path = write_log("test_json_rpc_message_creation_throughput");
@@ -7928,6 +8026,7 @@ mod performance_tests {
     /// Creates a realistic scenario with mixed event types and measures
     /// total processing time.
     #[test]
+    #[serial_test::parallel(env)]
     #[allow(clippy::disallowed_methods)] // Performance metrics output to stderr
     fn test_realistic_streaming_session() {
         let _log_path = write_log("test_realistic_streaming_session");
@@ -7992,6 +8091,7 @@ mod performance_tests {
     /// Simulates a very long streaming session with many events to verify that
     /// memory usage remains reasonable (no excessive allocations or leaks).
     #[test]
+    #[serial_test::parallel(env)]
     #[allow(clippy::disallowed_methods)] // Performance metrics output to stderr
     fn test_streaming_memory_efficiency() {
         let _log_path = write_log("test_streaming_memory_efficiency");
@@ -8038,6 +8138,7 @@ mod performance_tests {
     /// Simulates rapid-fire events arriving in bursts to verify the system
     /// can handle high-frequency event streams without falling behind.
     #[test]
+    #[serial_test::parallel(env)]
     #[allow(clippy::disallowed_methods)] // Performance metrics output to stderr
     fn test_streaming_burst_handling() {
         let _log_path = write_log("test_streaming_burst_handling");
@@ -8097,6 +8198,7 @@ mod performance_tests {
     /// Tests handling of large text deltas (e.g., when a service sends
     /// larger chunks of text at once rather than word-by-word).
     #[test]
+    #[serial_test::parallel(env)]
     #[allow(clippy::disallowed_methods)] // Performance metrics output to stderr
     fn test_streaming_large_events() {
         let _log_path = write_log("test_streaming_large_events");
@@ -8144,6 +8246,7 @@ mod performance_tests {
     /// Simulates realistic sessions with diverse event types including
     /// thinking, code blocks, artifacts, research, and citations.
     #[test]
+    #[serial_test::parallel(env)]
     #[allow(clippy::disallowed_methods)] // Performance metrics output to stderr
     fn test_streaming_mixed_event_types() {
         let _log_path = write_log("test_streaming_mixed_event_types");
@@ -8228,6 +8331,7 @@ mod performance_tests {
     /// Tests the complete parsing chain from raw JSON-RPC notification
     /// to extracted ChatStreamEventJson.
     #[test]
+    #[serial_test::parallel(env)]
     #[allow(clippy::disallowed_methods)] // Performance metrics output to stderr
     fn test_streaming_notification_parsing_throughput() {
         let _log_path = write_log("test_streaming_notification_parsing_throughput");
@@ -8273,6 +8377,7 @@ mod performance_tests {
     /// Simulates how events would be processed in a real streaming scenario
     /// with separate parsing and aggregation phases.
     #[test]
+    #[serial_test::parallel(env)]
     #[allow(clippy::disallowed_methods)] // Performance metrics output to stderr
     fn test_streaming_pipeline_throughput() {
         let _log_path = write_log("test_streaming_pipeline_throughput");
@@ -8335,6 +8440,7 @@ mod performance_tests {
     /// Tests the throughput of the mock event creation helpers, which are
     /// used extensively in tests and should be fast.
     #[test]
+    #[serial_test::parallel(env)]
     #[allow(clippy::disallowed_methods)] // Performance metrics output to stderr
     fn test_event_creation_helper_throughput() {
         let _log_path = write_log("test_event_creation_helper_throughput");
@@ -8372,6 +8478,7 @@ mod performance_tests {
     /// This is a stress test that simulates a very long streaming session
     /// (simulating minutes of continuous streaming). Run with `--ignored` flag.
     #[test]
+    #[serial_test::parallel(env)]
     #[ignore] // Long-running benchmark - run with: cargo test -p ah-cli performance -- --ignored
     #[allow(clippy::disallowed_methods)] // Performance metrics output to stderr
     fn benchmark_extended_streaming_session() {
@@ -8465,6 +8572,7 @@ mod performance_tests {
     /// Tests that the system can handle accumulating very large amounts
     /// of content without excessive memory fragmentation.
     #[test]
+    #[serial_test::parallel(env)]
     #[ignore] // Long-running benchmark - run with: cargo test -p ah-cli performance -- --ignored
     #[allow(clippy::disallowed_methods)] // Performance metrics output to stderr
     fn benchmark_memory_pressure() {
@@ -8528,6 +8636,7 @@ mod incognito_fallback_tests {
     /// retried once in ordinary chat mode; any other failure, and any failure of
     /// an ordinary-mode query, is not.
     #[test]
+    #[serial_test::parallel(env)]
     fn only_an_incognito_authentication_failure_is_retried_in_ordinary_mode() {
         let auth = anyhow::anyhow!(
             "RPC error (code -32003): Not authenticated with chatgpt. Please login first. \

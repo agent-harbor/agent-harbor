@@ -151,6 +151,13 @@ pub const ACP_AGENT_FORBIDDEN_ENV_KEYS: &[&str] = &[
     crate::task_manager_wire::TASK_MANAGER_DIRECT_SOCKET_DAEMON_PID_FILE_ENV,
     "AH_TASK_MANAGER_PIPE",
     "AH_TASK_MANAGER_SOCKET",
+    // The command supervisor a launch runs under (macOS), named for that one
+    // hop (`ah_proc_contain::walk::tree_signal_sender`): a vendor agent, its
+    // tools or a launch it makes that inherited it would read every
+    // `kill(2)` from that pid as a tree-wide stop and not pass it on.
+    // `ah_proc_contain::walk::TREE_SIGNAL_SENDER_ENV`, spelled out because
+    // that module is Unix-only; a test pins the two.
+    "AH_TREE_SIGNAL_SENDER",
 ];
 
 /// Spell `project_path` exactly the way Gemini CLI keys its project registry
@@ -638,12 +645,36 @@ pub fn opencode_data_dir_candidates_for_current_env(home: &Path) -> Vec<PathBuf>
 mod tests {
     use super::*;
 
+    /// The command supervisor's pid, named to the launch it starts on macOS
+    /// (`ah_proc_contain::walk::TREE_SIGNAL_SENDER_ENV`), is control-plane
+    /// state of that one hop: an ACP vendor agent that inherited it would
+    /// make every `ah` launch it runs read a `kill(2)` from that pid as a
+    /// tree-wide stop and not pass it on. Both the ACP client's override
+    /// filter and the vendor spawn strip the keys listed here
+    /// (`ah_agents::agent_init`'s vendor-environment regression iterates
+    /// them), so the key must be listed, spelled as the supervisor exports it.
+    ///
+    /// @tag inbox-prioritization
+    /// @tag unit
+    /// @spec specs/CLI/server.md#signals-and-exit-status
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::parallel(env)]
+    fn the_tree_signal_sender_never_reaches_an_acp_agent() {
+        assert!(
+            ACP_AGENT_FORBIDDEN_ENV_KEYS.contains(&ah_proc_contain::walk::TREE_SIGNAL_SENDER_ENV),
+            "{} must be stripped from ACP agents",
+            ah_proc_contain::walk::TREE_SIGNAL_SENDER_ENV
+        );
+    }
+
     /// Normalize to `/` so one expectation can describe both separators.
     fn norm(path: &Path) -> String {
         path.to_string_lossy().replace('\\', "/")
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn java_hash_matches_javascript() {
         assert_eq!(java_string_hash_base36(""), "0");
         assert_eq!(java_string_hash_base36("a"), "2p");
@@ -655,6 +686,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn claude_project_dir_name_matches_claude_code_for_a_long_non_ascii_path() {
         // Claude Code 2.1.300, run (with a temporary CLAUDE_CONFIG_DIR and the
         // API pointed at a closed local port) in this 344-unit directory,
@@ -678,6 +710,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn goose_paths_follow_the_platform_strategy() {
         let home = Path::new("/home/user");
         let sessions = norm(&goose_sessions_dir(home));
@@ -703,6 +736,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn goose_data_home_root_matches_home_derivation() {
         let home = Path::new("/home/user");
         let data_home = if cfg!(windows) {
@@ -736,6 +770,7 @@ mod tests {
     /// workspace-trust helper in `utils/paths.ts` does), so folding everywhere
     /// case-insensitive would break resume on macOS instead.
     #[test]
+    #[serial_test::parallel(env)]
     fn gemini_project_key_folds_case_on_windows_only() {
         let dir = tempfile::tempdir().expect("temp dir");
         // A mixed-case leaf whose folding is observable, and which contains no
@@ -786,6 +821,7 @@ mod tests {
     /// panicking or emptying out — the forker computes the key for a workspace
     /// whose directory may not be materialized yet.
     #[test]
+    #[serial_test::parallel(env)]
     fn gemini_project_key_falls_back_when_canonicalization_fails() {
         let missing = if cfg!(windows) {
             PathBuf::from(r"C:\ah-does-not-exist\Gemini Workspace")
@@ -803,6 +839,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn goose_relative_paths_are_relative() {
         for relative in [
             goose_data_dir_relative(),
@@ -893,6 +930,7 @@ mod tests {
     /// `%LOCALAPPDATA%\opencode`, defaulting `%LOCALAPPDATA%` to
     /// `<home>\AppData\Local`.
     #[test]
+    #[serial_test::parallel(env)]
     fn opencode_data_dir_is_the_xdg_default_on_every_platform() {
         let mut log = PathsLog::new("opencode_data_dir_is_the_xdg_default_on_every_platform");
         let home = absolute("home/user");
@@ -914,6 +952,7 @@ mod tests {
     /// candidate, since a store written before the variable was set is still
     /// there.
     #[test]
+    #[serial_test::parallel(env)]
     fn opencode_xdg_data_home_override_comes_first() {
         let mut log = PathsLog::new("opencode_xdg_data_home_override_comes_first");
         let home = absolute("home/user");
@@ -935,6 +974,7 @@ mod tests {
     /// which no reader knows: both fall back to the default, and neither
     /// becomes a candidate relative to the reader's working directory.
     #[test]
+    #[serial_test::parallel(env)]
     fn opencode_ignores_an_empty_or_relative_xdg_data_home() {
         let mut log = PathsLog::new("opencode_ignores_an_empty_or_relative_xdg_data_home");
         let home = absolute("home/user");
@@ -958,6 +998,7 @@ mod tests {
     /// `XDG_DATA_HOME` IS `%LOCALAPPDATA%`, lists that directory once.
     /// Elsewhere `LOCALAPPDATA` means nothing.
     #[test]
+    #[serial_test::parallel(env)]
     fn opencode_local_app_data_candidate_is_windows_only_and_listed_once() {
         let mut log =
             PathsLog::new("opencode_local_app_data_candidate_is_windows_only_and_listed_once");

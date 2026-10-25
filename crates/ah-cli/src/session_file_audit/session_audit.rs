@@ -68,8 +68,9 @@ use super::structure::{
 };
 use crate::session_file_cmd::{
     NativeReadError, NativeReadOptions, NativeSessionRead, SessionFileAgent, read_ahr_events,
-    read_native_session, reads_jsonl, write_timeline_to_ahr,
+    read_native_session, reads_jsonl,
 };
+use crate::session_import::{convert_native_read, write_frames_to_ahr};
 
 /// One session to audit: a file, or one session of a SQLite store.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -587,19 +588,19 @@ pub(crate) async fn audit_session(
     }
 }
 
-/// Write the session's timeline as AHR and read it back. Returns the number
-/// of events the timeline should yield (its events, plus the `SessionInfo`
-/// the writer adds when none of them names the session) and the number read
-/// back.
+/// Convert the session with the import pipeline
+/// ([`crate::session_import::convert_native_read`], the conversion `ah
+/// session import` writes), write its frames as AHR and read them back.
+/// Returns the number of frames the conversion produced and the number of
+/// agent events read back. The origin host is a fixed placeholder: the dry
+/// run reports no provenance values.
 fn convert_to_ahr(session: &NativeSessionRead, scratch: &Path) -> anyhow::Result<(u64, u64)> {
     let output = scratch.join("audit.ahr");
     // A leftover from a session that died mid-conversion.
     let _ = std::fs::remove_file(&output);
-    let expected = session.timeline.events.len() as u64
-        + u64::from(!crate::session_file_cmd::timeline_names_session(
-            &session.timeline,
-        ));
-    let written = write_timeline_to_ahr(&session.timeline, &output);
+    let converted = convert_native_read(session, "audit".to_string())?;
+    let expected = converted.frames.len() as u64;
+    let written = write_frames_to_ahr(&converted.frames, &output);
     let read_back = written.and_then(|_| read_ahr_events(&output));
     let _ = std::fs::remove_file(&output);
     let read_back = read_back?
@@ -1130,6 +1131,7 @@ mod tests {
     /// Grok's transcript records no time; the `summary.json` beside it does,
     /// and a session without one has none.
     #[test]
+    #[serial_test::parallel(env)]
     fn grok_sessions_take_their_times_from_the_summary_beside_them() {
         let dir = tempfile::tempdir().expect("temp dir");
         let transcript = dir.path().join("chat_history.jsonl");
@@ -1171,6 +1173,7 @@ mod tests {
     /// anywhere outside the session directory.
     #[cfg(unix)]
     #[test]
+    #[serial_test::parallel(env)]
     fn a_symlinked_grok_summary_is_not_read() {
         let dir = tempfile::tempdir().expect("temp dir");
         let transcript = dir.path().join("chat_history.jsonl");
@@ -1185,6 +1188,7 @@ mod tests {
 
     /// A SQLite store session's times come with its job, from its row.
     #[test]
+    #[serial_test::parallel(env)]
     fn store_sessions_take_their_times_from_the_job() {
         let dir = tempfile::tempdir().expect("temp dir");
         let store = dir.path().join("sessions.db");
@@ -1208,6 +1212,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn every_line_lands_in_exactly_one_kind() {
         let user = r#"{"type":"user","content":"a"}"#;
         let lost = r#"{"type":"lost_kind","content":"s"}"#;
@@ -1279,6 +1284,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn a_line_with_any_converted_event_is_converted() {
         let line = r#"{"type":"assistant","content":"a","tool_calls":[]}"#;
         let structure = scan_jsonl(SessionFileAgent::Grok, format!("{line}\n").as_bytes())
@@ -1308,6 +1314,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn without_lines_each_event_is_a_record() {
         let session = session(
             vec![
@@ -1338,6 +1345,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn lost_records_under_a_missing_parent_are_marked_broken() {
         let lines = [
             r#"{"type":"user","uuid":"a","parentUuid":null}"#,
@@ -1382,6 +1390,7 @@ mod tests {
     /// skipped inside a record that converted to another call, and both from
     /// a duplicate result whose call converted and took the first one.
     #[test]
+    #[serial_test::parallel(env)]
     fn orphan_tool_results_say_where_their_call_is() {
         let lines = [
             r#"{"type":"user","uuid":"r1","parentUuid":"in-the-parent-file","id":"toolu_gone"}"#,
@@ -1445,6 +1454,7 @@ mod tests {
     /// orphan, and the audit counts orphans apart; ranking the record as
     /// converted would hide the orphan.
     #[test]
+    #[serial_test::parallel(env)]
     fn a_record_with_a_paired_and_an_orphan_result_counts_as_an_orphan() {
         let lines = [
             r#"{"type":"assistant","uuid":"a1","parentUuid":null,"ids":["toolu_seen"]}"#,
@@ -1487,6 +1497,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn records_lost_after_the_last_read_one_are_marked_as_the_tail() {
         let lines = [
             r#"{"type":"user","content":"a"}"#,
@@ -1520,6 +1531,7 @@ mod tests {
     /// (`event_msg/user_message`) says whether the response item before it
     /// converted the prompt. `paired=no` would be a lost prompt.
     #[test]
+    #[serial_test::parallel(env)]
     fn codex_records_skipped_by_design_carry_the_converters_reason() {
         let prompt = r#"{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"a"}]}}"#;
         let copied = r#"{"type":"event_msg","payload":{"type":"user_message","message":"a"}}"#;
@@ -1594,6 +1606,7 @@ mod tests {
     /// subtype or an attachment kind the reader does not know stays
     /// `unknown`. A Codex turn marker carried as `Unknown` is `ignored` too.
     #[test]
+    #[serial_test::parallel(env)]
     fn class10_records_not_converted_by_design_are_ignored_not_unknown() {
         let unknown = |raw: &str| {
             event(
@@ -1653,6 +1666,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn a_refused_session_reports_its_records_as_unread() {
         let input = "{\"type\":\"summary\"}\nnot json\n";
         let structure = scan_jsonl(SessionFileAgent::ClaudeCode, input.as_bytes()).expect("scan");
@@ -1667,6 +1681,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn error_classes_never_carry_messages() {
         let error = anyhow::Error::new(std::io::Error::new(
             std::io::ErrorKind::PermissionDenied,

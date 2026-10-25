@@ -3707,6 +3707,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn codex_watch_root_prefers_codex_home() {
         let roots =
             native_session_watch_roots(&AgentType::Codex, &env(&[("CODEX_HOME", "/w/.codex")]));
@@ -3722,6 +3723,7 @@ mod tests {
     /// its own working directory, falls back to the child's HOME instead of
     /// becoming a root relative to the recorder's working directory.
     #[test]
+    #[serial_test::parallel(env)]
     fn opencode_watch_root_follows_a_rooted_xdg_data_home_only() -> Result<()> {
         let log = RecorderIngestTestLog::new("opencode-watch-root-xdg-data-home")?;
         let local_app_data = r"C:\Users\u\AppData\Local";
@@ -3757,6 +3759,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn codex_watch_root_honors_explicit_child_home() -> Result<()> {
         let log = RecorderIngestTestLog::new("codex-watch-root-explicit-child-home")?;
         let roots = native_session_watch_roots(&AgentType::Codex, &env(&[("HOME", "/home/u")]));
@@ -3771,6 +3774,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn gemini_watch_root_prefers_explicit_gemini_cli_home() -> Result<()> {
         let log = RecorderIngestTestLog::new("gemini-watch-root-explicit-cli-home")?;
         let roots = native_session_watch_roots(
@@ -3793,6 +3797,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn gemini_watch_root_and_metadata_follow_current_project_registry() -> Result<()> {
         let log = RecorderIngestTestLog::new("gemini-current-project-registry-metadata")?;
         let temp = tempfile::TempDir::new().context("create Gemini metadata fixture")?;
@@ -3856,6 +3861,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    #[serial_test::parallel(env)]
     fn gemini_metadata_rejects_linked_special_and_replaced_ownership_files() -> Result<()> {
         use std::os::unix::ffi::OsStrExt as _;
         use std::os::unix::fs::symlink;
@@ -3950,6 +3956,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn gemini_recorder_watcher_projects_one_owned_turn_and_fails_closed_on_ambiguity()
     -> Result<()> {
         let log = RecorderIngestTestLog::new("gemini-owned-turn-and-ambiguity")?;
@@ -4058,6 +4065,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn qwen_runtime_override_and_metadata_bind_exact_session_workspace() -> Result<()> {
         let log = RecorderIngestTestLog::new("qwen-runtime-and-ownership-metadata")?;
         let roots = native_session_watch_roots(
@@ -4141,6 +4149,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    #[serial_test::parallel(env)]
     fn qwen_metadata_rejects_links_special_files_and_source_replacement() -> Result<()> {
         use std::os::unix::ffi::OsStrExt as _;
         use std::os::unix::fs::symlink;
@@ -4237,6 +4246,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn qwen_recorder_projects_exact_owned_turn_and_rejects_ambiguity() -> Result<()> {
         let log = RecorderIngestTestLog::new("qwen-owned-turn-and-ambiguity")?;
         let temp = tempfile::TempDir::new().context("create Qwen watcher fixture")?;
@@ -4339,6 +4349,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn wrapper_environment_adds_explicit_ah_managed_native_roots() -> Result<()> {
         let log = RecorderIngestTestLog::new("wrapper-environment-ah-managed-native-roots")?;
         let wrapper_env = env(&[
@@ -4428,6 +4439,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn copilot_root_and_file_filter_follow_installed_1_0_40_layout() -> Result<()> {
         let log = RecorderIngestTestLog::new("copilot-root-and-file-filter")?;
         let roots = native_session_watch_roots(
@@ -4472,6 +4484,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn copilot_ownership_requires_matching_header_path_workspace_and_start_time() -> Result<()> {
         let log = RecorderIngestTestLog::new("copilot-ownership-metadata")?;
         let temp = tempfile::TempDir::new().context("create Copilot ownership fixture")?;
@@ -4555,6 +4568,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn copilot_recorder_discovers_only_new_launch_owned_events_jsonl() -> Result<()> {
         let log = RecorderIngestTestLog::new("copilot-recorder-launch-isolation")?;
         let temp = tempfile::TempDir::new().context("create Copilot recorder fixture")?;
@@ -4675,6 +4689,7 @@ mod tests {
     /// directory, which is what `prepare_session_home` provisions and what the
     /// launched goose actually writes) so the two can never drift again.
     #[test]
+    #[serial_test::parallel(env)]
     fn goose_watch_root_matches_the_launcher_session_store() -> Result<()> {
         use crate::traits::AgentExecutor as _;
 
@@ -4740,6 +4755,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn default_roots_exclude_ambient_native_home() -> Result<()> {
         let log = RecorderIngestTestLog::new("default-roots-exclude-ambient-native-home")?;
         let roots = native_session_watch_roots(
@@ -4762,6 +4778,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn claude_watch_root_uses_config_dir_then_home() {
         let roots = native_session_watch_roots(
             &AgentType::ClaudeCode,
@@ -4774,6 +4791,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn antigravity_watch_root_and_file_classification_are_production_scoped() -> Result<()> {
         let log = RecorderIngestTestLog::new("antigravity-watch-root-and-classification")?;
         let roots = native_session_watch_roots(
@@ -4816,6 +4834,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn antigravity_ownership_requires_unique_prompt_history_correlation() -> Result<()> {
         let log = RecorderIngestTestLog::new("antigravity-ownership-correlation")?;
         let temp = tempfile::tempdir().context("create AntiGravity ownership fixture")?;
@@ -4909,6 +4928,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn antigravity_headless_ownership_uses_conversation_workspace_metadata() -> Result<()> {
         let log = RecorderIngestTestLog::new("antigravity-headless-metadata-correlation")?;
         let temp = tempfile::tempdir().context("create AntiGravity metadata fixture")?;
@@ -5066,6 +5086,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn antigravity_headless_ownership_uses_log_project_correlation() -> Result<()> {
         let log = RecorderIngestTestLog::new("antigravity-log-project-correlation")?;
         let temp = tempfile::tempdir().context("create AntiGravity log fixture")?;
@@ -5328,6 +5349,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn antigravity_classification_and_ownership_accept_either_transcript() -> Result<()> {
         let log = RecorderIngestTestLog::new("antigravity-either-transcript-ownership")?;
         let fixture = AgyRecorderFixture::new("either transcript prompt")?;
@@ -5370,6 +5392,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn antigravity_discovery_keeps_one_transcript_per_conversation() -> Result<()> {
         let log = RecorderIngestTestLog::new("antigravity-collapse-transcripts")?;
         let logs = |id: &str| {
@@ -5459,6 +5482,7 @@ mod tests {
     /// content, each step exactly once, and the second file is not a second
     /// session (no ambiguity, no fail-closed).
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn antigravity_recorder_tails_the_full_transcript_once() -> Result<()> {
         let log = RecorderIngestTestLog::new("antigravity-recorder-tails-full")?;
         let fixture = AgyRecorderFixture::new("record the full transcript")?;
@@ -5524,6 +5548,7 @@ mod tests {
     /// once, nothing from the full file is replayed, and the recording is not
     /// failed closed as a second session.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn antigravity_recorder_falls_back_and_ignores_a_late_full_transcript() -> Result<()> {
         let log = RecorderIngestTestLog::new("antigravity-recorder-late-full")?;
         let fixture = AgyRecorderFixture::new("record the lossy fallback")?;
@@ -5594,6 +5619,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn native_file_classification() {
         assert!(is_native_session_file(
             Path::new("/x/rollout-2026-01-01-abc.jsonl"),
@@ -5618,6 +5644,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn native_discovery_and_metadata_reads_are_resource_bounded() -> Result<()> {
         use std::io::Write as _;
 
@@ -5702,12 +5729,14 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn no_watcher_for_unwatched_agent() {
         assert!(!agent_has_recorder_session_watcher(&AgentType::MockAgent));
         assert!(agent_has_recorder_session_watcher(&AgentType::Codex));
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn native_api_projection_truncates_agent_messages_on_char_boundaries() -> Result<()> {
         let log = RecorderIngestTestLog::new(
             "native-api-projection-truncates-agent-messages-on-char-boundaries",
@@ -5746,6 +5775,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn native_api_projection_correlates_tool_result_name_and_execution_id() -> Result<()> {
         let log = RecorderIngestTestLog::new(
             "native-api-projection-correlates-tool-result-name-and-execution-id",
@@ -5834,6 +5864,7 @@ mod tests {
     /// `agy:<step>:<ordinal>`, have no tool name in them: splitting one made
     /// a tool `agy` with execution ID `3:0`.
     #[test]
+    #[serial_test::parallel(env)]
     fn an_uncorrelated_result_keeps_its_id_and_names_no_tool() -> Result<()> {
         let log = RecorderIngestTestLog::new("uncorrelated-result-keeps-its-id")?;
         for (agent, tool_id) in [
@@ -5879,6 +5910,7 @@ mod tests {
     /// must select exactly one launch-owned row and pin its ID; another matching
     /// row makes the store ambiguous and therefore ineligible.
     #[test]
+    #[serial_test::parallel(env)]
     fn opencode_sqlite_discovery_pins_one_launch_owned_session() -> Result<()> {
         let log = RecorderIngestTestLog::new("opencode-sqlite-discovery-pins-one-session")?;
         let temp = tempfile::TempDir::new().context("create OpenCode fixture")?;
@@ -5960,6 +5992,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn opencode_sqlite_baseline_rejects_preexisting_row_but_accepts_new_session() -> Result<()>
     {
         let log = RecorderIngestTestLog::new("opencode-sqlite-row-baseline")?;
@@ -6075,6 +6108,7 @@ mod tests {
     /// later. The recorder must stop all forwarding as soon as a second
     /// launch-valid same-workspace identity appears.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn watched_opencode_store_fails_closed_on_late_identity_ambiguity() -> Result<()> {
         let log = RecorderIngestTestLog::new("opencode-late-identity-ambiguity")?;
         let temp = tempfile::TempDir::new().context("create OpenCode ambiguity fixture")?;
@@ -6210,6 +6244,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn replaced_shared_sqlite_store_cannot_inherit_pre_spawn_trust() -> Result<()> {
         let log = RecorderIngestTestLog::new("replaced-shared-sqlite-store-is-rejected")?;
         let temp = tempfile::TempDir::new().context("create SQLite replacement fixture")?;
@@ -6309,6 +6344,7 @@ mod tests {
     /// guards the Windows `GetFileInformationByHandle` path against silently
     /// degrading to a constant — which would disable rotation detection.
     #[test]
+    #[serial_test::parallel(env)]
     fn native_file_identity_distinguishes_files_and_is_stable() -> Result<()> {
         let log =
             RecorderIngestTestLog::new("native-file-identity-distinguishes-files-and-is-stable")?;
@@ -6360,6 +6396,7 @@ mod tests {
     /// the same workspace and a launch-adjacent timestamp. A running forwarder
     /// must stop rather than cross into the replacement session.
     #[test]
+    #[serial_test::parallel(env)]
     fn replaced_codex_rollout_invalidates_pinned_source() -> Result<()> {
         let log = RecorderIngestTestLog::new("replaced-codex-rollout-invalidates-pinned-source")?;
         let temp = tempfile::TempDir::new().context("create replacement fixture directory")?;
@@ -6429,6 +6466,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn same_size_copilot_replacement_cannot_inherit_recorder_source_proof() -> Result<()> {
         let log = RecorderIngestTestLog::new("copilot-same-size-replacement-source-proof")?;
         let temp = tempfile::TempDir::new().context("create Copilot replacement fixture")?;
@@ -6478,6 +6516,7 @@ mod tests {
     /// is simulated: the candidate carries a baseline `(dev, ino)` but was
     /// created later, as a new file given a deleted baseline file's number is.
     #[test]
+    #[serial_test::parallel(env)]
     fn baseline_identity_match_with_a_later_creation_time_is_a_recycled_inode() -> Result<()> {
         let log = RecorderIngestTestLog::new("baseline-recycled-inode-identity")?;
         let reused = NativeSessionFileIdentity {
@@ -6524,6 +6563,7 @@ mod tests {
     /// A pre-spawn rollout renamed within the watched root keeps its identity
     /// and creation time, so it stays a baseline object.
     #[test]
+    #[serial_test::parallel(env)]
     fn renamed_baseline_rollout_stays_a_baseline_object() -> Result<()> {
         let log = RecorderIngestTestLog::new("renamed-baseline-rollout-stays-baseline")?;
         let temp = tempfile::TempDir::new().context("create isolated Codex home")?;
@@ -6568,6 +6608,7 @@ mod tests {
     /// baseline: the new rollout's identity is entered with the deleted
     /// file's creation time, exactly what a recycled number leaves behind.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn new_rollout_given_a_deleted_baseline_files_inode_is_recorded() -> Result<()> {
         let log = RecorderIngestTestLog::new("new-rollout-recycled-baseline-inode")?;
         let temp = tempfile::TempDir::new().context("create isolated Codex home")?;
@@ -6705,6 +6746,7 @@ mod tests {
     /// Codex rollout. Mutation after the baseline is not ownership proof, even
     /// when the old header has a launch-adjacent timestamp.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn codex_baseline_ignores_historical_rollouts_and_bounds_descriptors() -> Result<()> {
         const HISTORICAL_FILES: usize = 256;
         let log = RecorderIngestTestLog::new(
@@ -6833,6 +6875,7 @@ mod tests {
     /// A delegated rollout has its own thread ID and must join the pinned
     /// recording only through Codex's declared `parent_thread_id` lineage.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn codex_wrapper_home_records_lineage_bound_subagents() -> Result<()> {
         let log = RecorderIngestTestLog::new("codex-wrapper-home-lineage-subagents")?;
         let temp = tempfile::TempDir::new().context("create Codex wrapper-home fixture")?;
@@ -6932,6 +6975,7 @@ mod tests {
     /// poll, as happens for short delegated turns, and must be drained without
     /// admitting an arbitrary second same-workspace transcript.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn claude_wrapper_home_records_canonical_sidechain_family() -> Result<()> {
         let log = RecorderIngestTestLog::new("claude-wrapper-home-canonical-sidechain-family")?;
         let temp = tempfile::TempDir::new().context("create Claude wrapper-home fixture")?;
@@ -7033,6 +7077,7 @@ mod tests {
     /// home, but its declared workspace is not the recorder's workspace and no
     /// payload from it may cross the watcher channel.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn claude_concurrent_foreign_workspace_never_enters_target_stream() -> Result<()> {
         let log = RecorderIngestTestLog::new(
             "claude-concurrent-foreign-workspace-never-enters-target-stream",
@@ -7131,6 +7176,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn claude_same_workspace_session_ids_are_ambiguous_and_emit_nothing() -> Result<()> {
         let log = RecorderIngestTestLog::new("claude-same-workspace-session-id-ambiguity")?;
         let temp = tempfile::TempDir::new().context("create same-workspace Claude fixture")?;
@@ -7171,6 +7217,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn same_workspace_shared_home_is_exclusive_but_isolated_homes_are_independent() -> Result<()> {
         let log = RecorderIngestTestLog::new(
             "same-workspace-shared-home-is-exclusive-but-isolated-homes-are-independent",
@@ -7216,6 +7263,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    #[serial_test::parallel(env)]
     fn canonical_roots_share_one_lease_and_session_symlinks_are_rejected() -> Result<()> {
         use std::os::unix::fs::symlink;
 
@@ -7280,6 +7328,7 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn replaced_native_root_stops_discovery_before_forwarding() -> Result<()> {
         let log = RecorderIngestTestLog::new("replaced-native-root-stops-discovery")?;
         let temp = tempfile::TempDir::new().context("create root replacement fixture")?;
@@ -7335,6 +7384,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn stop_request_performs_final_discovery_and_drains_events() -> Result<()> {
         let log = RecorderIngestTestLog::new("stop-request-final-discovery-and-drain")?;
         let temp = tempfile::TempDir::new().context("create final-drain fixture")?;
@@ -7403,6 +7453,7 @@ mod tests {
     /// record every time, and one that drains the channel until it closes
     /// keeps it.
     #[tokio::test(start_paused = true)]
+    #[serial_test::parallel(env)]
     async fn stop_delivers_records_the_causal_gate_still_holds() -> Result<()> {
         let log = RecorderIngestTestLog::new("stop-delivers-records-the-causal-gate-still-holds")?;
         let temp = tempfile::TempDir::new().context("create held-record fixture")?;
@@ -7489,6 +7540,7 @@ mod tests {
     /// the expected one exists. The decision is pure, so it is checked for the
     /// Windows forms on every host.
     #[test]
+    #[serial_test::parallel(env)]
     fn opencode_forward_slash_cwd_matches_the_native_windows_recorder_cwd() -> Result<()> {
         let log = RecorderIngestTestLog::new(
             "opencode-forward-slash-cwd-matches-the-native-windows-recorder-cwd",
@@ -7555,6 +7607,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn ownership_filter_handles_time_bounds_partial_metadata_and_aliases() -> Result<()> {
         let log = RecorderIngestTestLog::new(
             "ownership-filter-handles-time-bounds-partial-metadata-and-aliases",
@@ -7690,6 +7743,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    #[serial_test::parallel(env)]
     fn grok_uuid_v7_path_proves_session_time_without_filesystem_timestamps() -> Result<()> {
         let log = RecorderIngestTestLog::new("grok-uuid-v7-path-proves-session-time")?;
         let temp = tempfile::TempDir::new().context("create Grok ownership fixture")?;
@@ -7753,6 +7807,7 @@ mod tests {
     /// structured events when the expected replacement arrives.
     #[cfg(unix)]
     #[test]
+    #[serial_test::parallel(env)]
     fn grok_initial_atomic_replacement_requires_consecutive_source_proof() -> Result<()> {
         let log = RecorderIngestTestLog::new("grok-initial-atomic-replacement-stability")?;
         let temp = tempfile::TempDir::new().context("create Grok replacement fixture")?;
@@ -7838,6 +7893,7 @@ mod tests {
     /// workflow journal for the session it records. It sits in the projects
     /// store beside the workflow's sub-agent transcripts, which are sessions.
     #[test]
+    #[serial_test::parallel(env)]
     fn class9_claude_workflow_journal_is_not_a_native_session_file() -> Result<()> {
         let log = RecorderIngestTestLog::new("class9-claude-workflow-journal")?;
         let workflow = Path::new(

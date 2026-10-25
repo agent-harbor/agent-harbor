@@ -2493,11 +2493,11 @@
         ]
       },
       "locked": {
-        "lastModified": 1792758408,
-        "narHash": "sha256-Jg0m0ytbsly0mzHeDF3k0M1ObUKW61IzMKwCl8GPFnk=",
+        "lastModified": 1792793309,
+        "narHash": "sha256-RjpEmSi4c3+LtUwiDNgL3fYnnLpTqV9ptTN6IY35I18=",
         "owner": "metacraft-labs",
         "repo": "GuiAssert",
-        "rev": "dfff95faa3fd8c074b9a07f435735cf6a0757c61",
+        "rev": "09ce0ce31d70177363b967a5b61072f4536a81d2",
         "type": "github"
       },
       "original": {
@@ -4914,11 +4914,11 @@
     "platform": {
       "flake": false,
       "locked": {
-        "lastModified": 1792765832,
-        "narHash": "sha256-YgMR5lWzGVoj9BQ8Uz8MxzQe54fYC95lmION7pWZBQg=",
+        "lastModified": 1792814819,
+        "narHash": "sha256-nxgM61ZvUY2bkTOFZSEXRrVKjgf1+JlH+pEaYkhGU3I=",
         "owner": "agent-harbor",
         "repo": "platform",
-        "rev": "57ce57d40ceccb72386c7b1e42c24924777a1003",
+        "rev": "1c92a3a32ea57e4cde0ab9ac74c54a08a0c4a0a7",
         "type": "github"
       },
       "original": {

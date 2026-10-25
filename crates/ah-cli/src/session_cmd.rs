@@ -27,7 +27,7 @@ use crate::rest_cli::{
 };
 use crate::session_file_cmd::{
     SessionFileAgent, SessionIdentityArgs, export_ahr_to_native_session_file,
-    format_convert_result, import_native_session_file_to_ahr,
+    format_convert_result, format_import_result, import_native_session_file_to_ahr,
 };
 
 const DEFAULT_SESSION_LIST_PAGE: u32 = 1;
@@ -92,6 +92,11 @@ pub enum SessionCommands {
     Stop(SessionControlArgs),
     /// Force-cancel a REST session.
     Cancel(SessionControlArgs),
+    /// Change a session's priority (urgent, high, normal or low).
+    ///
+    /// Recorded on the session's timeline as `priority_changed` and broadcast
+    /// to every open view. See `specs/Inbox-Prioritization.md`.
+    Priority(SessionPriorityArgs),
     /// List files modified in a session.
     Files(SessionFilesArgs),
     /// Preview one file from a session snapshot.
@@ -345,6 +350,18 @@ pub struct SessionControlArgs {
     pub reason: Option<String>,
 }
 
+/// Args for `ah session priority <SESSION_ID> <LEVEL>`.
+#[derive(Args, Clone)]
+pub struct SessionPriorityArgs {
+    #[command(flatten)]
+    pub rest: RestTargetArgs,
+    /// The session to change.
+    pub session_id: String,
+    /// The new level: urgent, high, normal or low.
+    #[arg(value_enum)]
+    pub level: ah_domain_types::SessionPriority,
+}
+
 #[derive(Args, Clone)]
 pub struct SessionResumeArgs {
     #[command(flatten)]
@@ -545,6 +562,20 @@ pub struct SessionAttachArgs {
         conflicts_with = "running"
     )]
     pub title: Option<String>,
+    /// How long the first connection to the server keeps being retried
+    /// while it fails transiently — nothing listening yet, a dropped or
+    /// timed-out connection, a `5xx` from a server that is starting —
+    /// before its error is reported (`30s`, `2m`, `500ms`, or seconds; `0`
+    /// tries once). Default: 30s. A refusal (`401`, `403`, `404`) is
+    /// reported at once.
+    #[arg(
+        long = "connect-timeout",
+        value_name = "DURATION",
+        env = "AH_ATTACH_CONNECT_TIMEOUT",
+        hide_env = true,
+        value_parser = crate::session_attach::parse_connect_timeout
+    )]
+    pub connect_timeout: Option<std::time::Duration>,
     /// The multiplexer to place the attachment in (`tmux`, `zellij`,
     /// `screen`, `wezterm`, `kitty`, …); defaults to `terminal-multiplexer`
     /// in the configuration, then to the multiplexer this command runs in.
@@ -1125,6 +1156,24 @@ pub async fn handle_session_command(
                 write_stdout_line(format!("cancelled {}", args.session_id))
             }
         }
+        SessionCommands::Priority(args) => {
+            // `PATCH /api/v1/sessions/{id}`: the server owns the change, the
+            // `priority_changed` timeline event and its SSE broadcast. The level
+            // was validated by clap, so nothing invalid is ever sent.
+            let target = args.rest.client_or_observe_local_daemon(config).await?;
+            let session = target
+                .rest_client()
+                .update_session_priority(&args.session_id, args.level)
+                .await?;
+            if json {
+                print_json_value(serde_json::to_value(&session)?)
+            } else {
+                write_stdout_line(format!(
+                    "{} priority {}",
+                    args.session_id, session.session.priority
+                ))
+            }
+        }
         SessionCommands::Resume(args) => {
             // Session-Lifecycle M2: `/resume` now runs the production resume
             // continuation (SessionForker + import_session + resume flags),
@@ -1224,7 +1273,21 @@ pub async fn handle_session_command(
         }
         SessionCommands::View(args) => handle_session_view(config, args).await,
         SessionCommands::Join(args) => handle_session_join(config, args).await,
-        SessionCommands::Attach(args) => handle_session_attach(config, args).await,
+        SessionCommands::Attach(args) => {
+            let session_id = args.session_id.clone();
+            let result = handle_session_attach(config, args).await;
+            // An attach placed in a multiplexer pane (`--split`, `--running`)
+            // runs where nobody may read its terminal: a GNU screen window
+            // closes the moment the command exits. Say in the log why it
+            // ended, so a pane that vanished can be explained afterwards.
+            if let Err(error) = &result {
+                tracing::error!(
+                    session_id = session_id.as_deref().unwrap_or("-"),
+                    "ah session attach ended: {error:#}"
+                );
+            }
+            result
+        }
         SessionCommands::Snapshots(args) => {
             let target = args.rest.client_or_observe_local_daemon(config).await?;
             let response = target
@@ -1465,14 +1528,7 @@ pub async fn handle_session_command(
             if json {
                 print_json(&result)
             } else {
-                write_stdout_line(format!(
-                    "{} -> {} ({}, {} events, {} bytes)",
-                    result.input.display(),
-                    result.output.display(),
-                    result.from.as_str(),
-                    result.output_events,
-                    result.output_bytes
-                ))
+                write_stdout(format_import_result(&result))
             }
         }
         SessionCommands::ResumeAhr(args) => {
@@ -1617,6 +1673,7 @@ fn session_id_slots(
             slots.push(same(&a.rest, &mut a.session_id));
         }
         SessionCommands::Resume(a) => slots.push(same(&a.rest, &mut a.session_id)),
+        SessionCommands::Priority(a) => slots.push(same(&a.rest, &mut a.session_id)),
         SessionCommands::Files(a) => slots.push(same(&a.rest, &mut a.session_id)),
         SessionCommands::File(a) => slots.push(same(&a.rest, &mut a.session_id)),
         SessionCommands::Diff(a) => slots.push(same(&a.rest, &mut a.session_id)),
@@ -1833,6 +1890,12 @@ async fn handle_session_attach(config: &Config, args: SessionAttachArgs) -> Resu
     // terminal WebSocket upgrade.
     let mut via_local_daemon = false;
     let mut fleet_client: Option<ah_rest_client::RestClient> = None;
+    // One budget for the whole first connection — the lookup and the
+    // WebSocket upgrade — so `--connect-timeout` bounds what the user waits.
+    let mut first_connect = crate::session_attach::FirstConnectBackoff::new(
+        args.connect_timeout
+            .unwrap_or(crate::session_attach::DEFAULT_FIRST_CONNECT_DEADLINE),
+    );
     let (server, fleet_has_it) = if local_socket.is_some() {
         (
             server.map(|value| resolve_server_origin(config, &value).unwrap_or(value)),
@@ -1843,7 +1906,9 @@ async fn handle_session_attach(config: &Config, args: SessionAttachArgs) -> Resu
             Some(value) => {
                 let target = args.rest.client_for_server(value, config)?;
                 let origin = target.base_url().as_str().trim_end_matches('/').to_string();
-                let has_it = session_exists_in_fleet(&target, &session_id, &origin).await?;
+                let has_it =
+                    session_exists_in_fleet(&target, &session_id, &origin, &mut first_connect)
+                        .await?;
                 fleet_client = Some(target.rest_client().clone());
                 (Some(origin), has_it)
             }
@@ -1892,15 +1957,18 @@ async fn handle_session_attach(config: &Config, args: SessionAttachArgs) -> Resu
         }
         AttachRoute::Fleet { session_id, server } => {
             let (cols, rows) = crate::session_attach_terminal::current_viewport();
-            let stream = crate::session_attach::connect(crate::session_attach::AttachRequest {
-                server,
-                session_id,
-                read_only: args.read_only,
-                backlog: args.backlog.clone(),
-                cols,
-                rows,
-                client: fleet_client.clone(),
-            })
+            let stream = crate::session_attach::connect_within(
+                crate::session_attach::AttachRequest {
+                    server,
+                    session_id,
+                    read_only: args.read_only,
+                    backlog: args.backlog.clone(),
+                    cols,
+                    rows,
+                    client: fleet_client.clone(),
+                },
+                &mut first_connect,
+            )
             .await?;
             run_attached_terminal(
                 stream,
@@ -1965,26 +2033,82 @@ async fn handle_session_attach(config: &Config, args: SessionAttachArgs) -> Resu
 /// path rather than fail here — the next step produces a message that names
 /// the real problem.
 ///
+/// A failure that may pass by itself (nothing listening yet, a dropped or
+/// timed-out connection, a `5xx` from a server that is starting) is asked
+/// again, with `backoff`'s capped backoff, until its deadline: under load the
+/// first request routinely misses, and answering "no such session" then made
+/// an attach placed in a pane exit at once. Only once the deadline passes is
+/// the server taken to be unreachable.
+///
 /// A server that refuses the credential is different: it was reached, and
 /// "no such session" would send the user looking for the wrong problem. That
-/// fails here, naming how to authenticate (Self-Hosted-Fleet.md §3.5).
+/// fails here, at once, naming how to authenticate (Self-Hosted-Fleet.md
+/// §3.5). Any other answer (a `404` for an unknown session, …) is final too.
 pub(crate) async fn session_exists_in_fleet(
     target: &crate::rest_cli::RestTarget,
     session_id: &str,
     origin: &str,
+    backoff: &mut crate::session_attach::FirstConnectBackoff,
 ) -> Result<bool> {
     use ah_rest_client::RestClientError;
-    match target.rest_client().get_session(session_id).await {
-        Ok(_) => Ok(true),
-        Err(RestClientError::ServerError { status, .. })
-            if status == reqwest::StatusCode::UNAUTHORIZED =>
-        {
-            bail!("{}", unauthorized_message(origin, target.rest_client()))
+    loop {
+        // Bounded: the REST client has no request timeout of its own, and a
+        // server that accepted the connection but never answers must not
+        // hang the attach. Running out of time counts as transient.
+        let answer = tokio::time::timeout(
+            crate::session_attach::CONNECT_ATTEMPT_TIMEOUT,
+            target.rest_client().get_session(session_id),
+        )
+        .await
+        .unwrap_or(Err(RestClientError::Timeout));
+        match answer {
+            Ok(_) => return Ok(true),
+            Err(RestClientError::ServerError { status, .. })
+                if status == reqwest::StatusCode::UNAUTHORIZED =>
+            {
+                bail!("{}", unauthorized_message(origin, target.rest_client()))
+            }
+            // A renewal that could not produce a credential says why itself (it
+            // names `ah login`).
+            Err(RestClientError::Auth(message)) => bail!("{message}"),
+            Err(err) if rest_error_is_transient(&err) => {
+                tracing::debug!(
+                    origin,
+                    session_id,
+                    error = %err,
+                    "the session lookup failed transiently; retrying"
+                );
+                if !backoff.pause().await {
+                    tracing::warn!(
+                        origin,
+                        session_id,
+                        error = %err,
+                        "the server did not answer the session lookup within {}s",
+                        backoff.budget().as_secs_f32()
+                    );
+                    return Ok(false);
+                }
+            }
+            Err(_) => return Ok(false),
         }
-        // A renewal that could not produce a credential says why itself (it
-        // names `ah login`).
-        Err(RestClientError::Auth(message)) => bail!("{message}"),
-        Err(_) => Ok(false),
+    }
+}
+
+/// Whether a REST failure may pass by itself: the server could not be reached
+/// or did not answer in time, or answered `5xx`. A `4xx` is the server's
+/// answer, and a malformed response will not improve by asking again.
+pub(crate) fn rest_error_is_transient(err: &ah_rest_client::RestClientError) -> bool {
+    use ah_rest_client::RestClientError;
+    match err {
+        RestClientError::Http(err) => {
+            err.is_connect()
+                || err.is_timeout()
+                || err.is_request()
+                || err.status().is_some_and(|status| status.is_server_error())
+        }
+        RestClientError::ServerError { status, .. } => status.is_server_error(),
+        RestClientError::Timeout => true,
+        _ => false,
     }
 }
 
@@ -4403,6 +4527,9 @@ fn format_session_detail(session: &Session) -> String {
     let mut out = String::new();
     out.push_str(&format!("ID:        {}\n", session.id));
     out.push_str(&format!("Status:    {}\n", session.status));
+    // The user-set priority (`specs/Inbox-Prioritization.md`), shown for every
+    // level so `ah session show` answers what `ah session priority` changed.
+    out.push_str(&format!("Priority:  {}\n", session.priority));
     out.push_str(&format!(
         "Awaiting input: {}\n",
         session.activity.awaiting_input
@@ -4618,6 +4745,7 @@ mod tests {
     use clap::FromArgMatches as _;
 
     #[test]
+    #[serial_test::parallel(env)]
     fn session_model_preserves_configured_override_and_ignores_default_sentinel() {
         let log =
             std::env::temp_dir().join(format!("session-model-config-{}.log", uuid::Uuid::new_v4()));
@@ -4661,6 +4789,7 @@ mod tests {
     /// @tag cli
     /// @tag unit
     #[test]
+    #[serial_test::parallel(env)]
     fn test_session_new_resolves_the_agent_from_configuration() {
         let nested = serde_json::json!({
             "default-agents": [
@@ -4788,6 +4917,7 @@ mod tests {
     /// @tag cli
     /// @tag unit
     #[test]
+    #[serial_test::parallel(env)]
     fn a_configured_spelling_is_read_as_a_files_spelling_and_not_the_command_lines() {
         let everything = |_: AgentSoftware| true;
 
@@ -4863,6 +4993,7 @@ mod tests {
     /// @tag cli
     /// @tag unit
     #[test]
+    #[serial_test::parallel(env)]
     fn test_session_new_shares_the_launcher_flag_surface() {
         let longs = |command: clap::Command| -> BTreeSet<String> {
             command
@@ -4924,6 +5055,7 @@ mod tests {
     /// @tag cli
     /// @tag unit
     #[test]
+    #[serial_test::parallel(env)]
     fn test_session_prompt_takes_the_message_as_a_positional_or_a_flag() {
         let parse = |argv: &[&str]| -> std::result::Result<SessionPromptArgs, clap::Error> {
             let matches = SessionPromptArgs::augment_args(clap::Command::new("probe"))
@@ -4977,6 +5109,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn session_list_filters_default_to_bounded_first_page() {
         let args = sample_list_args();
         let filters = session_list_filters(&args);
@@ -4991,6 +5124,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn session_list_filters_all_requests_unbounded_per_page_zero() {
         let mut args = sample_list_args();
         args.all = true;
@@ -5065,6 +5199,7 @@ mod tests {
                 events: "/api/v1/sessions/demo-repo/feature/events".to_string(),
                 logs: "/api/v1/sessions/demo-repo/feature/logs".to_string(),
             },
+            priority: Default::default(),
         }
     }
 
@@ -5073,6 +5208,7 @@ mod tests {
     /// (`specs/Sub-Session-Reporting.md` § "How the result reaches the
     /// parent"); a session with none shows no outcome column.
     #[test]
+    #[serial_test::parallel(env)]
     fn session_list_rows_carry_the_reported_outcome() {
         let mut session = sample_session();
         assert!(
@@ -5091,6 +5227,7 @@ mod tests {
     /// `ah session show` surfaces a restore by prompt replay with its
     /// warning (`specs/Agent-Time-Travel.md`); a resumed session shows none.
     #[test]
+    #[serial_test::parallel(env)]
     fn session_detail_surfaces_a_replay_reconstruction() {
         let mut session = sample_session();
         assert!(!format_session_detail(&session).contains("Context:"));
@@ -5107,6 +5244,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn format_session_detail_surfaces_every_user_visible_field() {
         let session = sample_session();
         let rendered = format_session_detail(&session);
@@ -5147,6 +5285,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn session_owner_rest_base_url_reads_structured_task_label() {
         let mut session = sample_session();
         assert_eq!(session_owner_rest_base_url(&session), None);
@@ -5168,6 +5307,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn owner_rest_base_url_ignores_qemu_guest_gateway_from_host_loopback() {
         let current = url::Url::parse("http://127.0.0.1:36355/").unwrap();
         let owner = url::Url::parse("http://10.0.2.2:36355/").unwrap();
@@ -5178,6 +5318,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn owner_rest_base_url_allows_qemu_gateway_when_current_target_is_guest_gateway() {
         let current = url::Url::parse("http://10.0.2.2:36355/").unwrap();
         let owner = url::Url::parse("http://10.0.2.2:36355/").unwrap();
@@ -5188,6 +5329,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn owner_rest_base_url_allows_normal_remote_owner_from_host_loopback() {
         let current = url::Url::parse("http://127.0.0.1:36355/").unwrap();
         let owner = url::Url::parse("http://192.0.2.10:36355/").unwrap();
@@ -5198,6 +5340,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn format_session_logs_prints_each_entry_with_timestamp_and_level() {
         let response = SessionLogsResponse {
             items: vec![
@@ -5234,6 +5377,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn format_session_logs_is_empty_for_empty_response() {
         let response = SessionLogsResponse {
             items: vec![],
@@ -5243,6 +5387,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn format_session_timeline_surfaces_moments_and_snapshots() {
         let response = SessionTimelineResponse {
             session_id: "demo-repo/feature".to_string(),
@@ -5349,6 +5494,7 @@ mod tests {
     /// another asserted field. The list is checked against the leaf
     /// JSON-pointer path AND the leaf value to keep the policy explicit.
     #[test]
+    #[serial_test::parallel(env)]
     fn format_session_detail_surfaces_every_rest_leaf_value() {
         let session = sample_session();
         let json = serde_json::to_value(&session).expect("Session serializes");
@@ -5519,6 +5665,7 @@ mod tests {
     /// @tag unit
     /// @spec specs/CLI/session.md
     #[test]
+    #[serial_test::parallel(env)]
     fn test_the_children_projection_reads_parentage_not_the_branch_dag() {
         let sessions = vec![
             child_of("run", &[], SessionStatus::Running),
@@ -5576,6 +5723,7 @@ mod tests {
     /// @tag unit
     /// @spec specs/CLI/session.md
     #[test]
+    #[serial_test::parallel(env)]
     fn test_session_tree_terminates_on_a_cycle() {
         // root -> a -> b -> a. Reachable only by the recursive walk, which is
         // the walk that could run forever.
@@ -5640,6 +5788,7 @@ mod tests {
     /// @tag unit
     /// @spec specs/CLI/session.md
     #[test]
+    #[serial_test::parallel(env)]
     fn a_child_count_that_could_not_be_computed_is_not_zero() {
         assert!(format_session_child_count("run", Some(0)).contains("Children:  0"));
         assert!(format_session_child_count("run", Some(3)).contains("Children:  3"));

@@ -215,6 +215,7 @@ fn any_problem(check: &CaCheck, needle: &str) -> bool {
 // ---- `ah health`: one report per broken state ----------------------------
 
 #[test]
+#[serial_test::parallel(env)]
 fn health_reports_a_missing_device_ca() {
     let fixture = mac(store());
     let report = checks(&fixture.ctx, &inspect(&fixture.ctx));
@@ -228,6 +229,7 @@ fn health_reports_a_missing_device_ca() {
 }
 
 #[test]
+#[serial_test::parallel(env)]
 fn health_reports_an_untrusted_device_ca_and_passes_once_trusted() {
     let fixture = mac(store());
     let (ca, _) = fixture.ctx.device_ca().load_or_generate(&[]).expect("device CA");
@@ -246,6 +248,7 @@ fn health_reports_an_untrusted_device_ca_and_passes_once_trusted() {
 /// The trust settings trust a CA Agent Harbor added earlier, not the current
 /// one: the current CA is reported untrusted and the old one stale.
 #[test]
+#[serial_test::parallel(env)]
 fn health_reports_trust_of_a_mismatched_ca() {
     let fixture = mac(store());
     let device = fixture.ctx.device_ca();
@@ -272,6 +275,7 @@ fn health_reports_trust_of_a_mismatched_ca() {
 }
 
 #[test]
+#[serial_test::parallel(env)]
 fn health_reports_a_key_in_a_file() {
     let mut fixture = mac(store());
     let dir = legacy_serve_remote(&mut fixture);
@@ -293,6 +297,7 @@ fn health_reports_a_key_in_a_file() {
 }
 
 #[test]
+#[serial_test::parallel(env)]
 fn health_reports_a_file_key_on_linux_without_a_secret_service() {
     let mut fixture = mac(Arc::new(KeyringCaKeyStore::new(
         KeyringSource::Absent,
@@ -312,6 +317,7 @@ fn health_reports_a_file_key_on_linux_without_a_secret_service() {
 }
 
 #[test]
+#[serial_test::parallel(env)]
 fn health_reports_a_missing_key() {
     let key_store = store();
     let fixture = mac(key_store.clone());
@@ -324,6 +330,7 @@ fn health_reports_a_missing_key() {
 }
 
 #[test]
+#[serial_test::parallel(env)]
 fn health_reports_a_wrong_key_access_list() {
     let key_store = Arc::new(WrongAclStore {
         inner: KeyringCaKeyStore::in_memory("the fake Keychain").expect("store"),
@@ -342,6 +349,7 @@ fn health_reports_a_wrong_key_access_list() {
 }
 
 #[test]
+#[serial_test::parallel(env)]
 fn health_reports_an_unfetched_or_untrusted_remote_ca() {
     let mut fixture = mac(store());
     fixture.ctx.platform = CustodyPlatform::Linux; // no device CA entry
@@ -366,6 +374,7 @@ fn health_reports_an_unfetched_or_untrusted_remote_ca() {
 }
 
 #[test]
+#[serial_test::parallel(env)]
 fn health_json_has_the_specified_shape() {
     let fixture = mac(store());
     let report = checks(&fixture.ctx, &inspect(&fixture.ctx));
@@ -466,6 +475,7 @@ impl SystemTrust for UnreadableTrust {
 }
 
 #[test]
+#[serial_test::parallel(env)]
 fn health_reports_a_key_readable_by_any_application() {
     let fixture = mac(Arc::new(AnyApplicationStore(
         KeyringCaKeyStore::in_memory("the fake Keychain").expect("store"),
@@ -480,6 +490,7 @@ fn health_reports_a_key_readable_by_any_application() {
 }
 
 #[test]
+#[serial_test::parallel(env)]
 fn health_reports_a_store_that_cannot_be_asked() {
     let mut fixture = mac(store());
     // The device CA was created (its key in the store), but the store now
@@ -494,6 +505,7 @@ fn health_reports_a_store_that_cannot_be_asked() {
 }
 
 #[test]
+#[serial_test::parallel(env)]
 fn health_reports_a_ca_without_name_constraints() {
     let mut fixture = mac(store());
     // A device CA directory whose certificate is not name-constrained (an
@@ -516,6 +528,7 @@ fn health_reports_a_ca_without_name_constraints() {
 }
 
 #[test]
+#[serial_test::parallel(env)]
 fn health_reports_an_unparsable_certificate() {
     let mut fixture = mac(store());
     let device_dir = fixture.ctx.device_ca_dir();
@@ -534,6 +547,7 @@ fn health_reports_an_unparsable_certificate() {
 }
 
 #[test]
+#[serial_test::parallel(env)]
 fn health_reports_a_distrusted_ca_and_unreadable_trust_settings() {
     let fixture = mac(store());
     let (ca, _) = fixture.ctx.device_ca().load_or_generate(&[]).expect("device CA");
@@ -557,6 +571,7 @@ fn health_reports_a_distrusted_ca_and_unreadable_trust_settings() {
 // ---- `ah health fix-proxy-trust` ---------------------------------------------
 
 #[tokio::test]
+#[serial_test::parallel(env)]
 async fn repair_fixes_every_check_when_the_operator_agrees() {
     let mut fixture = mac(store());
     let serve_dir = legacy_serve_remote(&mut fixture);
@@ -598,6 +613,7 @@ async fn repair_fixes_every_check_when_the_operator_agrees() {
 }
 
 #[tokio::test]
+#[serial_test::parallel(env)]
 async fn a_declined_deletion_keeps_the_file_and_fails() {
     let mut fixture = mac(store());
     fixture.ctx.platform = CustodyPlatform::Linux;
@@ -624,6 +640,7 @@ async fn a_declined_deletion_keeps_the_file_and_fails() {
 }
 
 #[tokio::test]
+#[serial_test::parallel(env)]
 async fn a_declined_move_never_asks_to_delete() {
     let mut fixture = mac(store());
     fixture.ctx.platform = CustodyPlatform::Linux;
@@ -638,6 +655,7 @@ async fn a_declined_move_never_asks_to_delete() {
 
 /// `--dry-run`, or no terminal: everything is explained, nothing changes.
 #[tokio::test]
+#[serial_test::parallel(env)]
 async fn explain_mode_changes_nothing() {
     let mut fixture = mac(store());
     let serve_dir = legacy_serve_remote(&mut fixture);
@@ -664,6 +682,7 @@ async fn explain_mode_changes_nothing() {
 }
 
 #[tokio::test]
+#[serial_test::parallel(env)]
 async fn a_stale_ca_agent_harbor_added_is_untrusted() {
     let fixture = mac(store());
     let device = fixture.ctx.device_ca();
@@ -694,6 +713,7 @@ async fn a_stale_ca_agent_harbor_added_is_untrusted() {
 
 /// A CA the system trusts that Agent Harbor did not add is never touched.
 #[tokio::test]
+#[serial_test::parallel(env)]
 async fn a_trusted_ca_agent_harbor_did_not_add_is_left_alone() {
     let fixture = mac(store());
     let (current, _) = fixture.ctx.device_ca().load_or_generate(&[]).expect("device CA");
@@ -707,6 +727,7 @@ async fn a_trusted_ca_agent_harbor_did_not_add_is_left_alone() {
 }
 
 #[tokio::test]
+#[serial_test::parallel(env)]
 async fn an_unconstrained_remote_ca_is_never_trusted() {
     let mut fixture = mac(store());
     fixture.ctx.platform = CustodyPlatform::Linux; // only the remote entry
@@ -728,6 +749,7 @@ async fn an_unconstrained_remote_ca_is_never_trusted() {
 }
 
 #[tokio::test]
+#[serial_test::parallel(env)]
 async fn a_remote_ca_that_fails_verification_is_not_trusted() {
     let mut fixture = mac(store());
     fixture.ctx.platform = CustodyPlatform::Linux;
@@ -744,6 +766,7 @@ async fn a_remote_ca_that_fails_verification_is_not_trusted() {
 }
 
 #[tokio::test]
+#[serial_test::parallel(env)]
 async fn without_a_secret_service_the_key_cannot_move() {
     let mut fixture = mac(Arc::new(KeyringCaKeyStore::new(
         KeyringSource::Absent,
@@ -763,6 +786,7 @@ async fn without_a_secret_service_the_key_cannot_move() {
 }
 
 #[tokio::test]
+#[serial_test::parallel(env)]
 async fn a_wrong_access_list_is_restored() {
     let key_store = Arc::new(WrongAclStore {
         inner: KeyringCaKeyStore::in_memory("the fake Keychain").expect("store"),
@@ -781,6 +805,7 @@ async fn a_wrong_access_list_is_restored() {
 }
 
 #[tokio::test]
+#[serial_test::parallel(env)]
 async fn a_passing_setup_changes_nothing() {
     let fixture = mac(store());
     let (ca, _) = fixture.ctx.device_ca().load_or_generate(&[]).expect("device CA");
@@ -795,6 +820,7 @@ async fn a_passing_setup_changes_nothing() {
 // ---- The privileged command lines -------------------------------------------
 
 #[test]
+#[serial_test::parallel(env)]
 fn trust_commands_trust_for_ssl_only_in_the_system_keychain() {
     use super::system_trust::{
         Elevation, choose_elevation, elevated_argv, trust_commands, untrust_commands,
@@ -851,6 +877,7 @@ fn trust_commands_trust_for_ssl_only_in_the_system_keychain() {
 }
 
 #[test]
+#[serial_test::parallel(env)]
 fn sha1_for_delete_certificate_is_uppercase_hex() {
     let der = super::pem_to_der(&remote_ca_pem()).expect("der");
     let sha1 = super::system_trust::sha1_hex(&der);

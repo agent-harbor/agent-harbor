@@ -511,6 +511,7 @@ mod tests {
 
     /// Verifies that OperationType converts to FsOperation correctly.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_operation_type_conversion() {
         assert_eq!(FsOperation::from(OperationType::Read), FsOperation::Read);
         assert_eq!(FsOperation::from(OperationType::Write), FsOperation::Write);
@@ -530,6 +531,7 @@ mod tests {
 
     /// Verifies that OutputFormat has a sensible default.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_output_format_default() {
         let format = OutputFormat::default();
         assert!(matches!(format, OutputFormat::Table));
@@ -537,6 +539,7 @@ mod tests {
 
     /// Verifies that AuditListArgs can be created with default values.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_audit_list_args_defaults() {
         // Test that the struct compiles with expected fields
         let _args = AuditListArgs {
@@ -553,6 +556,7 @@ mod tests {
 
     /// Verifies that AuditStatsArgs can be created.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_audit_stats_args() {
         let _args = AuditStatsArgs {
             session: Some("test-session".to_string()),
@@ -562,6 +566,7 @@ mod tests {
 
     /// Verifies that AuditCleanupArgs can be created.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_audit_cleanup_args() {
         let _args = AuditCleanupArgs {
             older_than_days: 30,
@@ -571,6 +576,7 @@ mod tests {
 
     /// Tests that AuditEventFilter is constructed correctly from AuditListArgs.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_filter_construction() {
         let args = AuditListArgs {
             session: Some("test-session".to_string()),
@@ -603,6 +609,7 @@ mod tests {
 
     /// Tests print_events_table with various event scenarios.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_print_events_table_doesnt_panic() {
         use ah_local_db::{AuditEventId, AuditEventType};
 
@@ -642,6 +649,7 @@ mod tests {
 
     /// Tests print_events_compact with various events.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_print_events_compact_doesnt_panic() {
         use ah_local_db::{AuditEventId, AuditEventType};
 
@@ -665,6 +673,7 @@ mod tests {
 
     /// Tests print_event_detail with various event scenarios.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_print_event_detail_doesnt_panic() {
         use ah_local_db::{AuditEventId, AuditEventType};
 

@@ -214,6 +214,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn bootstrap_token_identity_accepts_current_and_compatibility_org_spelling() {
         let mut log =
             TestLog::new("bootstrap_token_identity_accepts_current_and_compatibility_org_spelling");
@@ -243,6 +244,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn bootstrap_token_identity_rejects_missing_single_use_or_identity_scope() {
         let mut log =
             TestLog::new("bootstrap_token_identity_rejects_missing_single_use_or_identity_scope");
@@ -255,6 +257,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn bootstrap_token_identity_rejects_conflicting_tenant_aliases() {
         let mut log = TestLog::new("bootstrap_token_identity_rejects_conflicting_tenant_aliases");
         let mut claims = valid_claims();
@@ -287,6 +290,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn bootstrap_token_identity_rejects_wrong_protocol_and_malformed_jwt() {
         let mut log =
             TestLog::new("bootstrap_token_identity_rejects_wrong_protocol_and_malformed_jwt");

@@ -184,8 +184,6 @@ export {
   type GemInfo,
   type GeminiResearchOptions,
   type GeminiService,
-  getGeminiUsageInfo,
-  parseGeminiQuotaPayload,
 } from './gemini/index.js';
 
 // Re-export Grok adapter and selectors

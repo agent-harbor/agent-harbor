@@ -498,6 +498,7 @@ mod tests {
     /// holds it once, read from the store; a session only one of them holds
     /// is kept from that one.
     #[test]
+    #[serial_test::parallel(env)]
     fn migrated_json_session_is_one_session_read_from_the_store() -> Result<()> {
         let log = IndexTestLog::new("migrated-json-session-dedup")?;
         let data = DataDir::new()?;
@@ -553,6 +554,7 @@ mod tests {
     /// was updated after the store's copy, and is the one read; so is the
     /// store copy a later build appended to.
     #[test]
+    #[serial_test::parallel(env)]
     fn the_copy_a_later_build_kept_writing_is_read() -> Result<()> {
         let log = IndexTestLog::new("copy-with-more-messages-wins")?;
         let data = DataDir::new()?;
@@ -586,6 +588,7 @@ mod tests {
     /// left a message short (an unparsable message file) ties on update time
     /// and loses to the JSON copy that still holds the file.
     #[test]
+    #[serial_test::parallel(env)]
     fn the_copy_updated_last_is_read_even_with_fewer_messages() -> Result<()> {
         let log = IndexTestLog::new("copy-updated-last-wins")?;
         let data = DataDir::new()?;
@@ -615,6 +618,7 @@ mod tests {
     /// Two channels' stores (`opencode.db` and `opencode-<channel>.db`)
     /// holding one session: it is read once, from the store updated last.
     #[test]
+    #[serial_test::parallel(env)]
     fn a_session_in_two_channel_stores_is_read_once() -> Result<()> {
         let log = IndexTestLog::new("two-channel-stores-dedup")?;
         let data = DataDir::new()?;
@@ -643,6 +647,7 @@ mod tests {
     /// FSA2m class M3: a JSON session with no message directory is indexed
     /// with no messages (an empty session), not left to the converter.
     #[test]
+    #[serial_test::parallel(env)]
     fn json_session_without_messages_has_none() -> Result<()> {
         let log = IndexTestLog::new("json-session-without-messages")?;
         let data = DataDir::new()?;
@@ -664,6 +669,7 @@ mod tests {
     /// only one; a file outside the storage layout and a store that is not a
     /// database are reported, not dropped.
     #[test]
+    #[serial_test::parallel(env)]
     fn unreadable_and_foreign_inputs_are_kept_visible() -> Result<()> {
         let log = IndexTestLog::new("unreadable-and-foreign-inputs")?;
         let data = DataDir::new()?;
@@ -702,6 +708,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn store_names_follow_opencode_channels() {
         for name in [
             "opencode.db",
@@ -723,6 +730,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn json_session_storage_dir_requires_the_storage_layout() {
         let storage = Path::new("/h/.local/share/opencode/storage");
         assert_eq!(

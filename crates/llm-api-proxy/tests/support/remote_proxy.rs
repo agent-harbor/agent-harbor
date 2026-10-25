@@ -183,6 +183,28 @@ where
     Some((head, body))
 }
 
+/// A simulated provider's answer to one request.
+#[derive(Debug, Clone)]
+pub struct SimResponse {
+    pub status: u16,
+    pub headers: Vec<(String, String)>,
+    pub body: String,
+}
+
+impl SimResponse {
+    /// `200` with [`PROVIDER_BODY`].
+    pub fn ok() -> Self {
+        Self {
+            status: 200,
+            headers: vec![("content-type".into(), "application/json".into())],
+            body: PROVIDER_BODY.to_string(),
+        }
+    }
+}
+
+/// Decides a simulated provider's answer from the request it received.
+pub type Responder = Arc<dyn Fn(&ObservedRequest) -> SimResponse + Send + Sync>;
+
 /// Loopback HTTPS provider simulator that counts accepted TCP connections.
 pub struct ProviderSim {
     pub addr: SocketAddr,
@@ -202,6 +224,12 @@ impl Drop for ProviderSim {
 impl ProviderSim {
     /// An HTTPS simulator (throwaway CA, `localhost` leaf).
     pub async fn start(dir: &Path) -> Self {
+        Self::start_with(dir, Arc::new(|_: &ObservedRequest| SimResponse::ok())).await
+    }
+
+    /// An HTTPS simulator whose answers `responder` decides (a WebSocket
+    /// upgrade is still answered `101`).
+    pub async fn start_with(dir: &Path, responder: Responder) -> Self {
         let ca = generate_ca("agent-harbor-test-provider-ca").expect("provider CA");
         let leaf = issue_server_certificate(&ca.cert_pem, &ca.key_pem, &["localhost".to_string()])
             .expect("provider leaf");
@@ -219,7 +247,13 @@ impl ProviderSim {
                 PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(leaf.key_der)),
             )
             .expect("provider TLS config");
-        Self::spawn(Some(TlsAcceptor::from(Arc::new(tls))), ca_path, "https").await
+        Self::spawn(
+            Some(TlsAcceptor::from(Arc::new(tls))),
+            ca_path,
+            "https",
+            responder,
+        )
+        .await
     }
 
     /// A plaintext simulator. The MITM's WebSocket upstream client trusts
@@ -227,10 +261,21 @@ impl ProviderSim {
     /// WebSocket forwarding site routes its host to a plaintext `ws://`
     /// simulator instead.
     pub async fn start_plaintext(dir: &Path) -> Self {
-        Self::spawn(None, dir.join("no-provider-ca.pem"), "http").await
+        Self::spawn(
+            None,
+            dir.join("no-provider-ca.pem"),
+            "http",
+            Arc::new(|_: &ObservedRequest| SimResponse::ok()),
+        )
+        .await
     }
 
-    async fn spawn(acceptor: Option<TlsAcceptor>, ca_path: PathBuf, scheme: &'static str) -> Self {
+    async fn spawn(
+        acceptor: Option<TlsAcceptor>,
+        ca_path: PathBuf,
+        scheme: &'static str,
+        responder: Responder,
+    ) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind provider");
         let addr = listener.local_addr().expect("provider addr");
         let accepted = Arc::new(AtomicUsize::new(0));
@@ -244,14 +289,15 @@ impl ProviderSim {
                 counter.fetch_add(1, Ordering::SeqCst);
                 let acceptor = acceptor.clone();
                 let tx = tx.clone();
+                let responder = responder.clone();
                 tokio::spawn(async move {
                     match acceptor {
                         Some(acceptor) => {
                             if let Ok(stream) = acceptor.accept(stream).await {
-                                Self::serve_one(stream, tx).await;
+                                Self::serve_one(stream, tx, responder).await;
                             }
                         }
-                        None => Self::serve_one(stream, tx).await,
+                        None => Self::serve_one(stream, tx, responder).await,
                     }
                 });
             }
@@ -269,8 +315,11 @@ impl ProviderSim {
     /// Record one request and answer it: `200` with [`PROVIDER_BODY`], or,
     /// for a WebSocket upgrade, `101` (RFC 6455 §4.2.2) followed by a close
     /// (the tests only inspect what the upgrade carried).
-    async fn serve_one<S>(mut stream: S, tx: mpsc::UnboundedSender<ObservedRequest>)
-    where
+    async fn serve_one<S>(
+        mut stream: S,
+        tx: mpsc::UnboundedSender<ObservedRequest>,
+        responder: Responder,
+    ) where
         S: AsyncRead + AsyncWrite + Unpin,
     {
         let Some((head, body)) = read_request(&mut stream).await else {
@@ -281,7 +330,9 @@ impl ProviderSim {
             .filter_map(|line| line.split_once(':'))
             .find(|(name, _)| name.trim().eq_ignore_ascii_case("sec-websocket-key"))
             .map(|(_, value)| value.trim().to_string());
-        let _ = tx.send(ObservedRequest { head, body });
+        let observed = ObservedRequest { head, body };
+        let answer = responder(&observed);
+        let _ = tx.send(observed);
         if let Some(key) = websocket_key {
             let accept =
                 tokio_tungstenite::tungstenite::handshake::derive_accept_key(key.as_bytes());
@@ -298,9 +349,23 @@ impl ProviderSim {
             let _ = stream.shutdown().await;
             return;
         }
+        let reason = match answer.status {
+            200 => "OK",
+            401 => "Unauthorized",
+            403 => "Forbidden",
+            429 => "Too Many Requests",
+            _ => "Status",
+        };
+        let headers: String = answer
+            .headers
+            .iter()
+            .map(|(name, value)| format!("{name}: {value}\r\n"))
+            .collect();
         let response = format!(
-            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{PROVIDER_BODY}",
-            PROVIDER_BODY.len()
+            "HTTP/1.1 {} {reason}\r\n{headers}content-length: {}\r\nconnection: close\r\n\r\n{}",
+            answer.status,
+            answer.body.len(),
+            answer.body
         );
         let _ = stream.write_all(response.as_bytes()).await;
         let _ = stream.shutdown().await;
@@ -400,34 +465,16 @@ pub struct ProxySetup {
     /// example `--token-verifier server:<URL> --server-service-token-file
     /// <FILE>`).
     pub token_verifier_args: Option<Vec<String>>,
+    /// Further configuration-file text after `[credentials.default-accounts]`
+    /// (for example `[credentials.selection]`).
+    pub config_extra: String,
 }
 
 impl ProxySetup {
     /// A setup with one device token ([`VALID_TOKEN`] for [`DEVICE_ID`]) and
     /// a registry holding a default Claude and a default Codex account.
     pub async fn new(work: &Path) -> Self {
-        let tokens_file = work.join("device-tokens");
-        std::fs::write(
-            &tokens_file,
-            format!(
-                "# throwaway test token\n{} {DEVICE_ID}\n",
-                DeviceToken::new(VALID_TOKEN).sha256_hex()
-            ),
-        )
-        .expect("write token file");
-        let mut setup = Self {
-            work: work.to_path_buf(),
-            // Not created up front: serve-remote creates it.
-            state_dir: work.join("state"),
-            tokens_file,
-            routes: Vec::new(),
-            upstream_ca: None,
-            credentials_dir: work.join("proxy-host-credentials"),
-            credentials_config: work.join("proxy-host-config.toml"),
-            default_accounts: Vec::new(),
-            extra_args: Vec::new(),
-            token_verifier_args: None,
-        };
+        let mut setup = Self::bare(work);
         setup
             .add_account(
                 ah_credentials::AgentSoftware::Claude,
@@ -445,6 +492,53 @@ impl ProxySetup {
         setup.set_default_account("claude", HOST_CLAUDE_ACCOUNT);
         setup.set_default_account("codex", HOST_CODEX_ACCOUNT);
         setup
+    }
+
+    /// A setup with one device token and an empty registry, no default
+    /// account and no further configuration.
+    pub fn bare(work: &Path) -> Self {
+        let tokens_file = work.join("device-tokens");
+        std::fs::write(
+            &tokens_file,
+            format!(
+                "# throwaway test token\n{} {DEVICE_ID}\n",
+                DeviceToken::new(VALID_TOKEN).sha256_hex()
+            ),
+        )
+        .expect("write token file");
+        let setup = Self {
+            work: work.to_path_buf(),
+            // Not created up front: serve-remote creates it.
+            state_dir: work.join("state"),
+            tokens_file,
+            routes: Vec::new(),
+            upstream_ca: None,
+            credentials_dir: work.join("proxy-host-credentials"),
+            credentials_config: work.join("proxy-host-config.toml"),
+            default_accounts: Vec::new(),
+            extra_args: Vec::new(),
+            token_verifier_args: None,
+            config_extra: String::new(),
+        };
+        setup.write_config();
+        setup
+    }
+
+    /// Replace the configuration text after the default accounts (for
+    /// example `[credentials.selection]`) and rewrite the file the running
+    /// proxy re-reads.
+    pub fn set_config_extra(&mut self, text: &str) {
+        self.config_extra = text.to_string();
+        self.write_config();
+    }
+
+    fn write_config(&self) {
+        let mut text = String::from("[credentials.default-accounts]\n");
+        for (agent, account) in &self.default_accounts {
+            text.push_str(&format!("{agent} = \"{account}\"\n"));
+        }
+        text.push_str(&self.config_extra);
+        std::fs::write(&self.credentials_config, text).expect("write credentials config");
     }
 
     fn credentials_config(&self) -> ah_credentials::CredentialsConfig {
@@ -484,11 +578,7 @@ impl ProxySetup {
     pub fn set_default_account(&mut self, agent: &str, account: &str) {
         self.default_accounts.retain(|(existing, _)| existing != agent);
         self.default_accounts.push((agent.to_string(), account.to_string()));
-        let mut text = String::from("[credentials.default-accounts]\n");
-        for (agent, account) in &self.default_accounts {
-            text.push_str(&format!("{agent} = \"{account}\"\n"));
-        }
-        std::fs::write(&self.credentials_config, text).expect("write credentials config");
+        self.write_config();
     }
 
     /// Add another device token to the token file (before `start`).
@@ -525,6 +615,9 @@ impl ProxySetup {
             // The key stays in ca-key.pem (debug builds only): a test never
             // touches the login Keychain or the Secret Service (RLP-AREQ3).
             .env(ah_proxy_ca_custody::TEST_KEY_IN_FILE_ENV, "1")
+            // Nothing the proxy calls itself may reach a real provider: a host
+            // not routed to a simulator is refused (ah_credentials::outbound_guard).
+            .env(ah_credentials::outbound_guard::LOOPBACK_ONLY_ENV, "1")
             .args(["--listen", "127.0.0.1:0"])
             .arg("--state-dir")
             .arg(&self.state_dir)
@@ -571,6 +664,9 @@ impl ProxySetup {
     pub fn rotate_ca(&self, log: &mut TestLog) {
         let output = Command::new(proxy_binary())
             .env(ah_proxy_ca_custody::TEST_KEY_IN_FILE_ENV, "1")
+            // Nothing the proxy calls itself may reach a real provider: a host
+            // not routed to a simulator is refused (ah_credentials::outbound_guard).
+            .env(ah_credentials::outbound_guard::LOOPBACK_ONLY_ENV, "1")
             .args(["serve-remote", "rotate-ca", "--state-dir"])
             .arg(&self.state_dir)
             .args(["--public-name", PUBLIC_NAME])

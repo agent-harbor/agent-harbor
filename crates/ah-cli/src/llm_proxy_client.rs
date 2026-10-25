@@ -289,9 +289,18 @@ pub struct CaptureSessionParams {
     pub ah_session_id: String,
     /// The agent (`claude`, `codex`, …).
     pub agent: String,
-    /// The proxy-host account; `None` selects the host's default.
+    /// The proxy-host account (`--account`); `None` lets the proxy host
+    /// select one (`specs/Remote-LLM-Proxy-Account-Selection.md`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub account: Option<String>,
+    /// The session's persisted `associated_account` (a fork's inherited one,
+    /// a resumed or migrated session's): the affinity hint of decision Q34.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub associated_account: Option<String>,
+    /// The session's effective repository LLM policy in portable form
+    /// (RLP-AREQ6, decision Q35).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub llm_policy: Option<ah_credentials::remote_policy::PortableRepoLlmPolicy>,
 }
 
 /// Everything a remote-mode launch needs from the proxy and the server.
@@ -926,7 +935,7 @@ impl RemoteProxyClient {
                 proxy_url: self.proxy.url.origin().to_string(),
                 ca,
                 token: stored.token,
-                capture_session,
+                capture_session: *capture_session,
             }),
             CaptureOutcome::TokenRejected if fresh => Err(RemoteProxyClientError::TokenRefused(
                 TokenRefusal::RejectedNewlyIssued,
@@ -1136,7 +1145,7 @@ impl RemoteProxyClient {
             .map_err(|detail| self.proxy_invalid(detail))?;
         match status {
             StatusCode::CREATED => serde_json::from_slice::<CaptureSessionIssued>(&body)
-                .map(CaptureOutcome::Issued)
+                .map(|issued| CaptureOutcome::Issued(Box::new(issued)))
                 .map_err(|error| self.proxy_invalid(format!("capture session response: {error}"))),
             // 401: the proxy's verifier rejected the token (unknown, revoked,
             // expired); 407 would mean the header never arrived.
@@ -1200,9 +1209,11 @@ pub fn allow_plain_http(config: &crate::config::ConfigResult) -> bool {
     config.config.llm_proxy().is_some_and(|section| section.allow_plain_http)
 }
 
-/// The capture-session step's two non-error outcomes.
+/// The capture-session step's two non-error outcomes. The issued session is
+/// boxed: it is far larger than the empty rejection (it carries the held
+/// login's placeholder descriptor), and the enum is returned by value.
 enum CaptureOutcome {
-    Issued(CaptureSessionIssued),
+    Issued(Box<CaptureSessionIssued>),
     TokenRejected,
 }
 
@@ -1325,6 +1336,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[serial_test::parallel(env)]
     fn device_proxy_token_debug_is_redacted() {
         let token = DeviceProxyToken("ahpx_secretvalue".into());
         assert!(!format!("{token:?}").contains("secretvalue"));
@@ -1333,6 +1345,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn default_state_dir_follows_xdg_state_home() {
         let dir = default_state_dir().expect("state dir");
         assert!(dir.ends_with("agent-harbor/llm-proxy"), "{}", dir.display());

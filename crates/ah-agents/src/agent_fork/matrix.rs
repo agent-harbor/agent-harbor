@@ -312,6 +312,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn a_fork_that_extends_the_parent_matches_despite_moved_breakpoints() {
         let parent = anthropic(json!([
             {"role": "user", "content": [{"type": "text", "text": "T1", "cache_control": {"type": "ephemeral"}}]}
@@ -328,6 +329,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn a_changed_tool_set_diverges_at_tools() {
         let parent = json!({"tools": [{"name": "a"}, {"name": "get_goal"}], "input": [], "prompt_cache_key": "p"});
         let fork = json!({"tools": [{"name": "a"}], "input": [], "prompt_cache_key": "f"});
@@ -341,6 +343,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn a_matching_prefix_under_another_cache_key_is_not_cache_eligible() {
         let parent = json!({"tools": [], "input": [{"t": 1}], "prompt_cache_key": "parent"});
         let fork = json!({"tools": [], "input": [{"t": 1}, {"a": "A"}, {"q": "Q"}], "prompt_cache_key": "fork"});
@@ -362,6 +365,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn wire_format_is_detected_from_path_then_body() {
         assert_eq!(
             WireFormat::detect(Some("/v1/responses"), &json!({})),

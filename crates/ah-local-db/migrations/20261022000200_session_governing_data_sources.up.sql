@@ -1,0 +1,21 @@
+-- Copyright 2026 Schelling Point Labs Inc
+-- SPDX-License-Identifier: AGPL-3.0-only
+
+-- A session's data-source governing set (SDS7;
+-- specs/Sensitive-Data-Sources.md § "Session availability", condition 3).
+--
+-- Reading a sensitive data source (or being granted a directory source at
+-- launch) puts its content in the session's transcript, so from then on the
+-- session's LLM account must be one the source allows, exactly as reading a
+-- repository adds it to the governed repositories.
+--
+-- * `governing_data_sources`: JSON array of
+--   ah_domain_types::DataSourceGovernance ({source, allowed_providers?,
+--   allowed_accounts?}), the governance each source imposed when it joined,
+--   oldest first. It only grows: ah_local_db::SessionStore writes it under the
+--   session row's lock (record_data_source_read, record_account_affinity,
+--   record_account_switch), a lifecycle upsert never changes it, and a fork
+--   inherits it. An account switch or binding outside any entry is refused.
+--
+-- Rows written before this migration read as an empty set.
+ALTER TABLE sessions ADD COLUMN governing_data_sources TEXT NOT NULL DEFAULT '[]';

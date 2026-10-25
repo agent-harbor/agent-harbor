@@ -515,6 +515,7 @@ mod tests {
 
     /// Test that the detector is created with correct agent type.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_detector_creation() {
         let detector = AgentMessageDetector::new(AgentType::ClaudeCode);
         assert_eq!(detector.agent_type(), &AgentType::ClaudeCode);
@@ -529,6 +530,7 @@ mod tests {
 
     /// Test detection of a simple Claude Code message.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_detect_simple_claude_message() {
         let mut detector = AgentMessageDetector::new(AgentType::ClaudeCode);
 
@@ -553,6 +555,7 @@ mod tests {
 
     /// Test detection with tool boundary.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_detect_message_with_tool_boundary() {
         let mut detector = AgentMessageDetector::new(AgentType::ClaudeCode);
 
@@ -566,6 +569,7 @@ mod tests {
 
     /// Test that tool output is not detected as a message.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_tool_output_not_detected() {
         let mut detector = AgentMessageDetector::new(AgentType::ClaudeCode);
 
@@ -584,6 +588,7 @@ mod tests {
 
     /// Test multi-line message detection.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_multiline_message() {
         let mut detector = AgentMessageDetector::new(AgentType::ClaudeCode);
 
@@ -606,6 +611,7 @@ mod tests {
 
     /// Test that partial lines are buffered correctly.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_partial_line_buffering() {
         let mut detector = AgentMessageDetector::new(AgentType::ClaudeCode);
 
@@ -625,6 +631,7 @@ mod tests {
 
     /// Test byte offset tracking.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_byte_offset_tracking() {
         let mut detector = AgentMessageDetector::new(AgentType::ClaudeCode);
         detector.set_byte_offset(1000);
@@ -642,6 +649,7 @@ mod tests {
 
     /// Test the line buffer correctly splits lines.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_line_buffer_splits_lines() {
         let mut buffer = LineBuffer::new();
 
@@ -652,6 +660,7 @@ mod tests {
 
     /// Test the line buffer handles partial lines.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_line_buffer_partial() {
         let mut buffer = LineBuffer::new();
 
@@ -666,6 +675,7 @@ mod tests {
 
     /// Test line buffer with CRLF line endings.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_line_buffer_crlf() {
         let mut buffer = LineBuffer::new();
 
@@ -679,6 +689,7 @@ mod tests {
 
     /// Test detection with unknown agent type (should not detect anything).
     #[test]
+    #[serial_test::parallel(env)]
     fn test_unknown_agent_type() {
         let mut detector = AgentMessageDetector::new(AgentType::Unknown("custom".to_string()));
 
@@ -695,6 +706,7 @@ mod tests {
 
     /// Test flush with no pending data.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_flush_empty() {
         let mut detector = AgentMessageDetector::new(AgentType::ClaudeCode);
         let msg = detector.flush();
@@ -703,6 +715,7 @@ mod tests {
 
     /// Test flush with pending message.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_flush_pending() {
         let mut detector = AgentMessageDetector::new(AgentType::ClaudeCode);
 
@@ -722,6 +735,7 @@ mod tests {
 
     /// Test detection of Codex messages.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_detect_codex_message() {
         let mut detector = AgentMessageDetector::new(AgentType::Codex);
 
@@ -740,6 +754,7 @@ mod tests {
 
     /// Test detection of Goose messages.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_detect_goose_message() {
         let mut detector = AgentMessageDetector::new(AgentType::Goose);
 
@@ -754,6 +769,7 @@ mod tests {
 
     /// Test detection of AntiGravity messages.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_detect_antigravity_message() {
         let mut detector = AgentMessageDetector::new(AgentType::AntiGravity);
 

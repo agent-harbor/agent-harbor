@@ -454,6 +454,9 @@ impl Proxy {
             // The key stays in ca-key.pem (debug builds only): a test never
             // touches the login Keychain or the Secret Service (RLP-AREQ3).
             .env(ah_proxy_ca_custody::TEST_KEY_IN_FILE_ENV, "1")
+            // Nothing the proxy calls itself may reach a real provider: a host
+            // not routed to a simulator is refused (ah_credentials::outbound_guard).
+            .env(ah_credentials::outbound_guard::LOOPBACK_ONLY_ENV, "1")
             .args(["--listen", &format!("127.0.0.1:{}", self.port)])
             .args(["--public-name", PUBLIC_NAME])
             .arg("--state-dir")
@@ -533,6 +536,9 @@ impl Proxy {
     fn rotate_ca(&self, log: &mut TestLog) {
         let output = Command::new(ah_test_paths::require_executable("llm-api-proxy"))
             .env(ah_proxy_ca_custody::TEST_KEY_IN_FILE_ENV, "1")
+            // Nothing the proxy calls itself may reach a real provider: a host
+            // not routed to a simulator is refused (ah_credentials::outbound_guard).
+            .env(ah_credentials::outbound_guard::LOOPBACK_ONLY_ENV, "1")
             .args(["serve-remote", "rotate-ca", "--state-dir"])
             .arg(&self.state_dir)
             .args(["--public-name", PUBLIC_NAME])
@@ -2059,6 +2065,71 @@ async fn e2e_remote_proxy_account_resolved_on_proxy_host() {
     }
 }
 
+/// RLP-AREQ6 (`specs/Remote-LLM-Proxy-Account-Selection.md` § The portable
+/// policy): a remote-mode launch from a repository whose LLM policy admits
+/// only the proxy host's team account is served, by that account — not by
+/// the host's configured default, which an ungoverned launch prefers — and
+/// when the policy admits no account of the proxy host the launch fails
+/// with the policy error before the agent starts and before any provider
+/// request. The device itself holds no permitted account (a local launch
+/// would fail closed).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_remote_proxy_serves_a_governed_session_within_its_policy() {
+    let mut log = TestLog::new("e2e_remote_proxy_serves_a_governed_session_within_its_policy");
+    let (_work, _server, mut provider, _proxy, mut device) = topology(&mut log).await;
+    let git = std::process::Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(&device.work)
+        .status()
+        .expect("git init");
+    assert!(git.success(), "git init the device's working copy");
+    let policy_file = device.work.join(".agents").join("config.toml");
+    std::fs::create_dir_all(policy_file.parent().expect("parent")).expect("mkdir .agents");
+    std::fs::write(
+        &policy_file,
+        format!("[repo.llm-policy]\nallowed-accounts = [\"{HOST_TEAM_ACCOUNT}\"]\n"),
+    )
+    .expect("repository policy");
+
+    // Vacuity guard: without the policy the host's default would serve.
+    let governed = launch(&mut device, &provider, LaunchOptions::default(), &mut log).await;
+    log.check(
+        governed.status.success() && governed.report()["request"]["status"] == 200,
+        format!("the governed launch is served: {}", governed.describe()),
+    );
+    let seen: Vec<Vec<String>> =
+        provider.seen().iter().map(|seen| seen.header_values("x-api-key")).collect();
+    log.check(
+        seen == vec![vec![HOST_TEAM_KEY.to_string()]],
+        format!("the provider saw only the permitted account's key: {seen:?}"),
+    );
+
+    // A policy no proxy-host account satisfies: refused, nothing upstream.
+    std::fs::write(
+        &policy_file,
+        "[repo.llm-policy]\nallowed-accounts = [\"nobody-on-the-proxy\"]\n",
+    )
+    .expect("repository policy");
+    let before = provider.accepted();
+    let refused = launch(&mut device, &provider, LaunchOptions::default(), &mut log).await;
+    log.check(
+        !refused.status.success() && refused.report.is_none(),
+        format!(
+            "the launch fails before the agent starts: {}",
+            refused.describe()
+        ),
+    );
+    log.check(
+        refused.stderr.contains("disjoint-repository-llm-policy"),
+        "the diagnostic is the policy error",
+    );
+    sleep(Duration::from_millis(200)).await;
+    log.check(
+        provider.accepted() == before,
+        "the refused launch caused no provider request",
+    );
+}
+
 /// Run `ah --json servers proxy register` on `device` (no `--server`: the
 /// `[llm-proxy] server` the launches use) and return its exit status and
 /// parsed JSON output.
@@ -2237,7 +2308,7 @@ fn launched_directly(launch: &Launch) -> bool {
 /// 1. an agent in `llm-proxy.direct-agents` launches directly with its own
 ///    login, announced on stderr, and the proxy issues no capture session;
 /// 2. with `llm-proxy.unserved-agents = "direct"`, an agent the proxy has no
-///    account for (its default account removed on the proxy host) launches
+///    account for (its registry set aside on the proxy host) launches
 ///    directly, with the line naming `remote_proxy_no_account`;
 /// 3. the same agent goes through the proxy again once the proxy host serves
 ///    it (the vacuity guard: the setting does not bypass a servable agent);
@@ -2286,9 +2357,12 @@ async fn e2e_remote_proxy_scopes_agents_and_falls_back_only_for_unserved_agents(
     // ---- 2. unserved-agents = "direct", the proxy serves no claude account ----
     device.write_config(&server, Some(&proxy.url()), None);
     device.append_llm_proxy("unserved-agents = \"direct\"\n");
-    let proxy_config = work.path().join("proxy-host-config.toml");
-    let served_config = std::fs::read_to_string(&proxy_config).expect("proxy-host config");
-    std::fs::write(&proxy_config, "[credentials.default-accounts]\n").expect("unserve claude");
+    // The proxy host serves no claude account while its registry is set
+    // aside (decision Q33: an unnamed session takes any active account, so
+    // dropping the configured default no longer unserves the agent).
+    let registry_file = work.path().join("proxy-host-credentials").join("accounts.toml");
+    let set_aside = registry_file.with_extension("toml.set-aside");
+    std::fs::rename(&registry_file, &set_aside).expect("unserve claude");
     let accepted = provider.accepted();
     let unserved = launch(&mut device, &provider, direct(), &mut log).await;
     log.check(
@@ -2309,7 +2383,7 @@ async fn e2e_remote_proxy_scopes_agents_and_falls_back_only_for_unserved_agents(
     );
 
     // ---- 3. a servable agent still goes through the proxy ----
-    std::fs::write(&proxy_config, &served_config).expect("serve claude again");
+    std::fs::rename(&set_aside, &registry_file).expect("serve claude again");
     let sessions = capture_session_count(&proxy);
     let served = launch(&mut device, &provider, direct(), &mut log).await;
     log.check(
@@ -2364,7 +2438,7 @@ async fn e2e_remote_proxy_scopes_agents_and_falls_back_only_for_unserved_agents(
         .to_string();
     let (status, body) = server.call(reqwest::Method::DELETE, &format!("/tokens/{id}"), None).await;
     assert_eq!(status, 200, "revoke: {body}");
-    std::fs::write(&proxy_config, "[credentials.default-accounts]\n").expect("unserve claude");
+    std::fs::rename(&registry_file, &set_aside).expect("unserve claude");
     let revoked = launch(&mut device, &provider, direct(), &mut log).await;
     log.check(
         !revoked.status.success() && revoked.report.is_none(),

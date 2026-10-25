@@ -1,7 +1,16 @@
 // Copyright 2026 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Usage-limit refresh plumbing for browser-backed credential telemetry.
+//! Recording browser-page usage readings (`UsageRecord`s) in the account
+//! limits store.
+//!
+//! `ah credentials refresh-usage` is an alias of `ah credentials status
+//! --refresh` (milestone AL11; `specs/Account-Limits-Dashboard.md` § CLI):
+//! its foreground loop and its browser runner are gone, and a refresh is the
+//! daemon's manual refresh. What stays here is the hidden `--fixture-json`
+//! path, which records a fixture's readings exactly as a browser reading is
+//! recorded, so the recording rules stay tested until the browser collector
+//! (milestone AL13) records its own.
 //!
 //! Each reading is recorded in the account limits store of the daemon database
 //! as one observation per window (`source = browser_page`;
@@ -12,8 +21,6 @@
 use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
-use std::time::Duration;
 
 use ah_credentials::{
     Account, AccountStatus, AgentSoftware, CredentialsConfig, UsageRecord,
@@ -22,9 +29,6 @@ use ah_credentials::{
 use anyhow::{Context as _, Result, anyhow, bail};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
-use tokio::io::AsyncWriteExt;
-use tokio::process::Command;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct UsageRefreshReport {
@@ -65,38 +69,23 @@ trait UsageRecordRunner {
 
 struct UsageRefreshRequest {
     account_name: String,
-    service: &'static str,
     browser_profile: String,
 }
 
-pub async fn run_refresh_usage_command(
+/// `ah credentials refresh-usage --fixture-json <path>`: record the fixture's
+/// readings for the registry's accounts (or `account`) as browser readings,
+/// and print the report.
+pub async fn record_fixture_usage(
     config: &CredentialsConfig,
     account: Option<&str>,
-    once: bool,
-    fixture_json: Option<&Path>,
+    fixture_json: &Path,
     json_output: bool,
 ) -> Result<()> {
-    if let Some(path) = fixture_json {
-        let runner = FixtureUsageRunner::from_path(path)?;
-        let store = UsageStore::for_this_device()?;
-        let report = refresh_usage_once(config, account, &runner, &store).await?;
-        print_refresh_report(&report, json_output)?;
-        return finish_refresh_report(report);
-    }
-
-    if !config.usage_refresh.enabled {
-        bail!("credential usage refresh is disabled; set credentials.usage-refresh.enabled = true");
-    }
-
-    let runner = BrowserUsageRunner;
+    let runner = FixtureUsageRunner::from_path(fixture_json)?;
     let store = UsageStore::for_this_device()?;
-    if once {
-        let report = refresh_usage_once(config, account, &runner, &store).await?;
-        print_refresh_report(&report, json_output)?;
-        return finish_refresh_report(report);
-    }
-
-    run_usage_refresh_loop(config, account, &runner, &store, json_output).await
+    let report = refresh_usage_once(config, account, &runner, &store).await?;
+    print_refresh_report(&report, json_output)?;
+    finish_refresh_report(report)
 }
 
 /// Where usage readings are recorded: the account limits store of the daemon
@@ -154,24 +143,6 @@ impl UsageStore {
     }
 }
 
-async fn run_usage_refresh_loop<R>(
-    config: &CredentialsConfig,
-    account: Option<&str>,
-    runner: &R,
-    store: &UsageStore,
-    json_output: bool,
-) -> Result<()>
-where
-    R: UsageRecordRunner + Sync,
-{
-    let interval = Duration::from_secs(config.usage_refresh.interval_seconds.max(1));
-    loop {
-        let report = refresh_usage_once(config, account, runner, store).await?;
-        print_refresh_report(&report, json_output)?;
-        tokio::time::sleep(interval).await;
-    }
-}
-
 async fn refresh_usage_once<R>(
     config: &CredentialsConfig,
     account_filter: Option<&str>,
@@ -218,14 +189,13 @@ where
                 service: None,
                 status: UsageRefreshStatus::Skipped,
                 usage: None,
-                error: Some("agent has no browser usage adapter".to_string()),
+                error: Some(no_browser_usage_reason(&account.agent).to_string()),
             });
             continue;
         };
 
         let request = UsageRefreshRequest {
             account_name: account.name.clone(),
-            service,
             browser_profile,
         };
 
@@ -328,16 +298,32 @@ fn print_refresh_report(report: &UsageRefreshReport, json_output: bool) -> Resul
 fn usage_source_detail(service: &str) -> &'static str {
     match service {
         "claude" => "/settings/usage",
-        "gemini" => "/v1internal:retrieveUserQuota",
         _ => "browser",
     }
 }
 
+/// The browser usage adapter of `agent`'s accounts. Claude only: Gemini has
+/// no browser usage source. Its former one, a cookie-authenticated `GET` of
+/// `/v1internal:retrieveUserQuota` on gemini.google.com, is not an API
+/// Google serves (the RPC is a `POST` to cloudcode-pa.googleapis.com with
+/// the Gemini CLI OAuth token), so it never produced a reading; the daemon's
+/// `google_code_assist.retrieve_user_quota` collector makes the real call
+/// (`specs/Account-Limits-Dashboard.md`, milestone AL12b).
 fn usage_service_for_agent(agent: &AgentSoftware) -> Option<&'static str> {
     match agent {
         AgentSoftware::Claude => Some("claude"),
-        AgentSoftware::Gemini => Some("gemini"),
         _ => None,
+    }
+}
+
+/// Why an account of `agent` is skipped by the browser usage refresh.
+fn no_browser_usage_reason(agent: &AgentSoftware) -> &'static str {
+    match agent {
+        AgentSoftware::Gemini => {
+            "Gemini has no browser usage source; the google-code-assist provider API collector \
+             reads its quota (ah credentials status --refresh --provider google-code-assist)"
+        }
+        _ => "agent has no browser usage adapter",
     }
 }
 
@@ -348,60 +334,6 @@ fn browser_profile_for_account(account: &Account) -> String {
         .filter(|profile| !profile.trim().is_empty())
         .unwrap_or(&account.name)
         .to_string()
-}
-
-struct BrowserUsageRunner;
-
-#[async_trait]
-impl UsageRecordRunner for BrowserUsageRunner {
-    async fn collect_usage(&self, request: &UsageRefreshRequest) -> Result<UsageRecord> {
-        let executable = std::env::current_exe().context("resolving current ah executable")?;
-        let service = request.service;
-        let mut child = Command::new(executable)
-            .args([
-                "browser",
-                "run-script",
-                "--profile",
-                &request.browser_profile,
-                "--service",
-                service,
-                "--json",
-                "--timeout",
-                "60",
-            ])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .with_context(|| format!("starting browser usage adapter for {service}"))?;
-
-        let mut stdin = child
-            .stdin
-            .take()
-            .ok_or_else(|| anyhow!("browser usage adapter stdin unavailable"))?;
-        stdin
-            .write_all(b"return await globalThis.ahBrowserUsage.getUsageInfo();\n")
-            .await?;
-        drop(stdin);
-
-        let output = child.wait_with_output().await?;
-        if !output.status.success() {
-            bail!(
-                "browser usage adapter for {service} exited with {}: {}",
-                output.status,
-                String::from_utf8_lossy(&output.stderr)
-            );
-        }
-
-        let envelope: Value = serde_json::from_slice(&output.stdout)
-            .with_context(|| format!("parsing browser usage adapter JSON for {service}"))?;
-        let payload = envelope
-            .pointer("/result/payload")
-            .cloned()
-            .ok_or_else(|| anyhow!("browser usage adapter response missing result.payload"))?;
-        serde_json::from_value(payload)
-            .with_context(|| format!("parsing {service} UsageRecord from browser output"))
-    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -439,5 +371,49 @@ impl UsageRecordRunner for FixtureUsageRunner {
                 })
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Milestone AL12b (the Gemini quota issue): only Claude accounts have a
+    /// browser usage adapter. A Gemini account is skipped with the reason
+    /// and the command that reads its quota, never sent to the retired
+    /// cookie `GET` (`browser_usage_runtime.js` refuses the service too).
+    #[test]
+    #[serial_test::parallel(env)]
+    fn gemini_accounts_have_no_browser_usage_source() {
+        assert_eq!(
+            usage_service_for_agent(&AgentSoftware::Claude),
+            Some("claude")
+        );
+        assert_eq!(usage_service_for_agent(&AgentSoftware::Gemini), None);
+        assert!(
+            no_browser_usage_reason(&AgentSoftware::Gemini)
+                .contains("--refresh --provider google-code-assist")
+        );
+        assert_eq!(
+            no_browser_usage_reason(&AgentSoftware::Codex),
+            "agent has no browser usage adapter"
+        );
+        assert_eq!(usage_source_detail("gemini"), "browser");
+    }
+
+    /// The runtime injected into `ah browser run-script --service gemini`
+    /// refuses the service before any request, with a typed error, and no
+    /// longer names the quota path at all.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn the_browser_usage_runtime_makes_no_gemini_quota_request() {
+        let runtime = include_str!("../browser_usage_runtime.js");
+        assert!(
+            !runtime.contains("retrieveUserQuota'"),
+            "no quota path literal"
+        );
+        assert!(!runtime.contains("async function geminiUsage"));
+        assert!(runtime.contains("if (service === 'gemini') throw geminiUsageUnavailable();"));
+        assert!(runtime.contains("USAGE_SOURCE_UNAVAILABLE"));
     }
 }

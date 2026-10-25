@@ -46,8 +46,10 @@ const WINDOW_POLL_INTERVAL: Duration = Duration::from_millis(500);
 pub struct DesktopWindow {
     /// Owning application name.
     pub app: String,
-    /// Window title.
-    #[serde(default)]
+    /// Window title (empty when the window has none: the GuiAssert
+    /// substrate, the Linux default, reports an untitled window's title as
+    /// `null`).
+    #[serde(default, deserialize_with = "null_as_empty")]
     pub title: String,
     /// `AXDocument`-style workspace identity, when the application publishes it.
     #[serde(default)]
@@ -58,6 +60,14 @@ pub struct DesktopWindow {
     /// `[x, y, width, height]` in screen coordinates.
     #[serde(default)]
     pub bounds: Option<[f64; 4]>,
+}
+
+/// Deserialize a string that may be `null` as the empty string.
+fn null_as_empty<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::<String>::deserialize(deserializer)?.unwrap_or_default())
 }
 
 /// Why window verification failed.
@@ -308,8 +318,27 @@ mod tests {
         }
     }
 
+    /// `ah desktop windows --json` on the GuiAssert substrate: camelCase
+    /// fields of its own beside these, `bounds` as `[x, y, w, h]`, and a
+    /// `null` title for an untitled window, which must parse.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn parses_a_guiassert_window_listing() {
+        let listed: Vec<DesktopWindow> = serde_json::from_str(
+            r#"[{"id":"5","pid":4711,"app":"cursor","appId":"org.invented.Editor",
+                 "title":null,"document":null,"bounds":[0,0,1280,800],
+                 "display":"HEADLESS-1","layer":0,"onScreen":true,"focused":true,
+                 "minimized":false}]"#,
+        )
+        .expect("a GuiAssert window listing parses");
+        assert_eq!(listed[0].title, "");
+        assert_eq!(listed[0].bounds, Some([0.0, 0.0, 1280.0, 800.0]));
+        assert!(listed[0].focused);
+    }
+
     /// AXDocument is authoritative and must match the full path.
     #[test]
+    #[serial_test::parallel(env)]
     fn matches_workspace_by_document_url() {
         let workspace = Path::new("/work/branches/feature-a");
         assert!(window_matches_workspace(
@@ -327,6 +356,7 @@ mod tests {
     /// branches of one repository share a directory basename, so a window whose
     /// document points at a sibling branch must NOT match.
     #[test]
+    #[serial_test::parallel(env)]
     fn rejects_sibling_branch_with_same_basename() {
         let workspace = Path::new("/work/branches/feature-a/repo");
         let sibling = window(Some("file:///work/branches/feature-b/repo"), "repo");
@@ -336,6 +366,7 @@ mod tests {
     /// Without a document, only a full-path title match counts — a bare
     /// basename in the title is not evidence of identity.
     #[test]
+    #[serial_test::parallel(env)]
     fn title_fallback_requires_the_full_path() {
         let workspace = Path::new("/work/branches/feature-a/repo");
         assert!(window_matches_workspace(
@@ -348,6 +379,7 @@ mod tests {
     /// A window with an empty document string must fall through to the title
     /// rather than matching an empty workspace prefix.
     #[test]
+    #[serial_test::parallel(env)]
     fn empty_document_falls_back_to_title() {
         let workspace = Path::new("/work/repo");
         assert!(!window_matches_workspace(
@@ -361,6 +393,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn parses_desktop_windows_json() {
         let json = r#"[
             {"app":"Cursor","title":"repo","document":"file:///work/repo","focused":true,

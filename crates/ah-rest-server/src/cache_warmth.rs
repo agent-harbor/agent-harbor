@@ -1,0 +1,1592 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! The server-side prompt-cache WARMTH estimate of every session
+//! (`specs/Inbox-Prioritization.md` § "Where it lives"; milestone M2 of
+//! `milestones/2026-10-14-Inbox-Prioritization.milestones.org`).
+//!
+//! [`CacheWarmthTracker`] keeps, per session, what the shared estimate
+//! ([`ah_llm_cost::warmth`]) needs: the captured LLM requests, the last agent
+//! activity event, the session's configured agent, model and endpoint, and
+//! its credentials account's auth mode and plan state. It recomputes the
+//! estimate on every `LlmRequest` event, status change and plan-state
+//! change, publishes it as `cacheWarmth` on session list and detail
+//! responses ([`CacheWarmthTracker::session_warmth`]), and broadcasts a
+//! `cache_warmth` SSE event ([`SessionCacheWarmthEvent`]) whenever its state
+//! or deadline changes, including the timed `warm → expiring → cold`
+//! transitions: each session has exactly one pending wake-up, at the next
+//! instant its state would change, so nothing is pushed once a second.
+//!
+//! Sources, in the spec's order of precedence: the provider's reported
+//! expiry, the captured traffic, a learned lifetime, and activity alone.
+//! The precedence itself is the shared function's; this module feeds it.
+//! Learned-lifetime samples ((idle gap, hit) pairs on `learned` surfaces)
+//! are recorded here as captured requests arrive and persisted per
+//! organization ([`ah_local_db::CacheGapSampleStore`]).
+//!
+//! The stake the estimate carries is never serialized: [`public_warmth`] is
+//! the only conversion to the client shape, and it has no field for it.
+//!
+//! Concurrency: one worker task applies every change (live events, history
+//! installs, plan-state changes, clock wake-ups) in order; request handlers
+//! read the per-session state under a short lock and hand anything that
+//! needs I/O to the worker. Time comes from an injectable [`WarmthClock`] so
+//! tests advance it instead of waiting out real cache lifetimes.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fmt;
+use std::future::Future;
+use std::path::PathBuf;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex, RwLock, Weak};
+
+use ah_domain_types::AgentSoftware;
+use ah_llm_cost::{
+    ActivityAnchor, AuthMode, CacheObservation, CacheWarmth, GapSample, ObservedRequest, PlanState,
+    PriceTable, ReachMargin, SessionContext, SessionObservations, SurfaceCatalog, TimerClass,
+    UsageBreakdown, WarmthConfidence, WarmthSource, WarmthState,
+};
+use ah_rest_api_contract::{
+    CacheWarmthConfidence, CacheWarmthSource, CacheWarmthState, Session, SessionCacheWarmth,
+    SessionCacheWarmthEvent, SessionEvent,
+};
+use async_trait::async_trait;
+use chrono::{DateTime, Duration as ChronoDuration, Utc};
+use tokio::sync::{broadcast, mpsc, oneshot, watch};
+use tracing::{debug, warn};
+
+use crate::models::{SessionEventObserver, SessionStore};
+
+/// The capacity of the `cache_warmth` broadcast. A subscriber this far behind
+/// misses updates; the next list or detail read still has the estimate.
+const UPDATE_CAPACITY: usize = 256;
+
+/// The most requests kept per session. The anchor is the last session-tied
+/// request; older ones only serve as delta-encoding bases and gap samples.
+const MAX_REQUESTS_PER_SESSION: usize = 1_000;
+
+/// The most learned-lifetime samples kept (and loaded) per organization.
+/// The fit needs 20 of one surface and model; the newest are the relevant
+/// ones when a provider changes its lifetime.
+pub const MAX_GAP_SAMPLES_PER_ORG: usize = 5_000;
+
+/// How many times a history install that raced live events is retried.
+const MAX_INSTALL_RETRIES: u32 = 3;
+
+// ---------------------------------------------------------------------------
+// Clock
+
+/// The tracker's clock. Injectable so tests move time instead of sleeping.
+pub trait WarmthClock: Send + Sync + fmt::Debug {
+    /// Now.
+    fn now(&self) -> DateTime<Utc>;
+
+    /// Resolve once [`Self::now`] has reached `at`.
+    fn sleep_until(&self, at: DateTime<Utc>) -> Pin<Box<dyn Future<Output = ()> + Send + '_>>;
+}
+
+/// The wall clock, with sleeps on tokio's timer (so paused tokio time drives
+/// it too).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SystemWarmthClock;
+
+impl WarmthClock for SystemWarmthClock {
+    fn now(&self) -> DateTime<Utc> {
+        Utc::now()
+    }
+
+    fn sleep_until(&self, at: DateTime<Utc>) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+        Box::pin(async move {
+            // Re-read the wall clock after each sleep: it can be stepped.
+            loop {
+                let now = Utc::now();
+                if now >= at {
+                    return;
+                }
+                let wait = (at - now).to_std().unwrap_or(std::time::Duration::from_millis(1));
+                tokio::time::sleep(wait).await;
+            }
+        })
+    }
+}
+
+/// A clock that moves only when told to: the server's injectable clock for
+/// tests (`ManualWarmthClock::set` / `advance` wake every pending sleep).
+#[derive(Debug)]
+pub struct ManualWarmthClock {
+    now: watch::Sender<DateTime<Utc>>,
+}
+
+impl ManualWarmthClock {
+    /// A clock reading `at`.
+    pub fn new(at: DateTime<Utc>) -> Self {
+        Self {
+            now: watch::Sender::new(at),
+        }
+    }
+
+    /// Set the clock to `at` (it may move backwards; sleeps re-check).
+    pub fn set(&self, at: DateTime<Utc>) {
+        self.now.send_replace(at);
+    }
+
+    /// Move the clock forward by `by`.
+    pub fn advance(&self, by: ChronoDuration) {
+        self.now.send_modify(|now| *now += by);
+    }
+}
+
+impl WarmthClock for ManualWarmthClock {
+    fn now(&self) -> DateTime<Utc> {
+        *self.now.borrow()
+    }
+
+    fn sleep_until(&self, at: DateTime<Utc>) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+        let mut moved = self.now.subscribe();
+        Box::pin(async move {
+            loop {
+                if *moved.borrow_and_update() >= at {
+                    return;
+                }
+                if moved.changed().await.is_err() {
+                    // The clock is gone: it will never reach `at`.
+                    std::future::pending::<()>().await;
+                }
+            }
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Injected sources
+
+/// Where learned-lifetime samples persist.
+#[async_trait]
+pub trait GapSampleStore: Send + Sync + fmt::Debug {
+    /// Record one sample of `org_id` (idempotent per request).
+    async fn record(
+        &self,
+        org_id: &str,
+        sample: &ah_local_db::CacheGapSampleRow,
+    ) -> anyhow::Result<()>;
+    /// The newest `limit` samples of `org_id`.
+    async fn recent(
+        &self,
+        org_id: &str,
+        limit: usize,
+    ) -> anyhow::Result<Vec<ah_local_db::CacheGapSampleRow>>;
+}
+
+/// [`GapSampleStore`] over the server's database
+/// ([`ah_local_db::CacheGapSampleStore`]).
+#[derive(Debug, Clone)]
+pub struct DatabaseGapSamples {
+    db: Arc<ah_local_db::Database>,
+}
+
+impl DatabaseGapSamples {
+    pub fn new(db: Arc<ah_local_db::Database>) -> Self {
+        Self { db }
+    }
+}
+
+#[async_trait]
+impl GapSampleStore for DatabaseGapSamples {
+    async fn record(
+        &self,
+        org_id: &str,
+        sample: &ah_local_db::CacheGapSampleRow,
+    ) -> anyhow::Result<()> {
+        ah_local_db::CacheGapSampleStore::new(self.db.pool())
+            .record(org_id, sample)
+            .await?;
+        Ok(())
+    }
+
+    async fn recent(
+        &self,
+        org_id: &str,
+        limit: usize,
+    ) -> anyhow::Result<Vec<ah_local_db::CacheGapSampleRow>> {
+        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        Ok(ah_local_db::CacheGapSampleStore::new(self.db.pool())
+            .recent(org_id, limit)
+            .await?)
+    }
+}
+
+/// The plan state of a credentials account (`specs/Inbox-Prioritization.md`
+/// § "Surface identification": a Claude Code subscription drawing on usage
+/// credits drops to the 5-minute lifetime).
+#[async_trait]
+pub trait PlanStates: Send + Sync + fmt::Debug {
+    /// The plan state of `account_id` (`<agent>:<name>`) of `org_id` at `now`.
+    async fn plan_state(&self, org_id: &str, account_id: &str, now: DateTime<Utc>) -> PlanState;
+}
+
+/// [`PlanStates`] from the account limits the server's database records
+/// (the windows `ah-account-limits` reads from the proxy's limit headers),
+/// by [`ah_credentials::LimitSnapshotSource::draws_on_usage_credits`].
+#[derive(Debug, Clone)]
+pub struct DatabasePlanStates {
+    db: Arc<ah_local_db::Database>,
+}
+
+impl DatabasePlanStates {
+    pub fn new(db: Arc<ah_local_db::Database>) -> Self {
+        Self { db }
+    }
+}
+
+#[async_trait]
+impl PlanStates for DatabasePlanStates {
+    async fn plan_state(&self, org_id: &str, account_id: &str, now: DateTime<Utc>) -> PlanState {
+        use ah_credentials::LimitSnapshotSource as _;
+        let store = ah_local_db::AccountLimitStore::new(self.db.pool());
+        match ah_credentials::StoreLimitSnapshots::load_account(&store, org_id, account_id).await {
+            Ok(snapshots) => PlanState::from_usage_credits(
+                snapshots.draws_on_usage_credits(account_id, now.timestamp_millis()),
+            ),
+            Err(error) => {
+                // Unknown is the documented within-plan default; the next
+                // change notification reads again.
+                warn!(%error, "cache warmth: could not read the account's limit windows");
+                PlanState::Unknown
+            }
+        }
+    }
+}
+
+/// [`PlanStates`] over any per-window source held in memory (an embedder
+/// that already holds the windows, and the unit tests).
+#[derive(Debug, Default)]
+pub struct SnapshotPlanStates<S> {
+    source: RwLock<S>,
+}
+
+impl<S: ah_credentials::LimitSnapshotSource> SnapshotPlanStates<S> {
+    pub fn new(source: S) -> Self {
+        Self {
+            source: RwLock::new(source),
+        }
+    }
+
+    /// Replace the windows; follow with
+    /// [`CacheWarmthTracker::plan_state_changed`].
+    pub fn replace(&self, source: S) {
+        *self.source.write().unwrap_or_else(|poison| poison.into_inner()) = source;
+    }
+}
+
+#[async_trait]
+impl<S: ah_credentials::LimitSnapshotSource + 'static> PlanStates for SnapshotPlanStates<S> {
+    async fn plan_state(&self, _org_id: &str, account_id: &str, now: DateTime<Utc>) -> PlanState {
+        let source = self.source.read().unwrap_or_else(|poison| poison.into_inner());
+        PlanState::from_usage_credits(
+            source.draws_on_usage_credits(account_id, now.timestamp_millis()),
+        )
+    }
+}
+
+/// The authentication mode of a credentials account: subscription or API
+/// key (`specs/Inbox-Prioritization.md` § "Surface identification").
+#[async_trait]
+pub trait AccountAuthModes: Send + Sync + fmt::Debug {
+    /// The mode of the account named `name` of `agent`, `None` when unknown.
+    async fn auth_mode(&self, agent: AgentSoftware, name: &str) -> Option<AuthMode>;
+}
+
+/// [`AccountAuthModes`] from the credential registry: the account's limit
+/// provider, as the account limits dashboard classifies its stored
+/// credential (`ah_credentials::account_limits::account_ref_for`).
+#[derive(Debug, Clone)]
+pub struct RegistryAuthModes {
+    registry: ah_credentials::CredentialsConfig,
+}
+
+impl RegistryAuthModes {
+    pub fn new(registry: ah_credentials::CredentialsConfig) -> Self {
+        Self { registry }
+    }
+}
+
+/// The auth mode a limit provider implies, `None` where it does not say.
+fn auth_mode_of_limit_provider(provider: ah_account_limits::LimitProvider) -> Option<AuthMode> {
+    use ah_account_limits::LimitProvider as P;
+    match provider {
+        P::AnthropicApi | P::OpenAiApi | P::GoogleApi => Some(AuthMode::ApiKey),
+        P::Anthropic
+        | P::OpenAiChatgpt
+        | P::GoogleCodeAssist
+        | P::GithubCopilot
+        | P::Cursor
+        | P::Qwen => Some(AuthMode::Subscription),
+        _ => None,
+    }
+}
+
+#[async_trait]
+impl AccountAuthModes for RegistryAuthModes {
+    async fn auth_mode(&self, agent: AgentSoftware, name: &str) -> Option<AuthMode> {
+        // Never log the registry's own diagnostic: it can quote a secret.
+        let registry = ah_credentials::storage::load_registry(&self.registry).await.ok()?;
+        let account = registry
+            .accounts
+            .iter()
+            .find(|account| account.agent == agent && account.name == name)?;
+        let reference = ah_credentials::account_limits::account_ref_for(&self.registry, account)
+            .await
+            .ok()?;
+        auth_mode_of_limit_provider(reference.limit_provider)
+    }
+}
+
+/// [`AccountAuthModes`] from a fixed map of account ids (`<agent>:<name>`),
+/// for embedders that know their accounts' modes, and the unit tests.
+#[derive(Debug, Clone, Default)]
+pub struct FixedAuthModes(pub HashMap<String, AuthMode>);
+
+#[async_trait]
+impl AccountAuthModes for FixedAuthModes {
+    async fn auth_mode(&self, agent: AgentSoftware, name: &str) -> Option<AuthMode> {
+        self.0.get(&ah_account_limits::account_id(agent, name)).copied()
+    }
+}
+
+/// Loads a session's record and history for the tracker's own hydration (a
+/// live event for a session it has not seen yet).
+#[async_trait]
+pub trait SessionHistorySource: Send + Sync {
+    async fn session(&self, session_id: &str) -> Option<Session>;
+    async fn history(&self, session_id: &str) -> Vec<SessionEvent>;
+}
+
+/// [`SessionHistorySource`] over a session store, holding it weakly (the
+/// store holds the tracker as an observer).
+struct StoreHistory {
+    store: Weak<dyn SessionStore>,
+    recordings_dir: Option<PathBuf>,
+}
+
+#[async_trait]
+impl SessionHistorySource for StoreHistory {
+    async fn session(&self, session_id: &str) -> Option<Session> {
+        let store = self.store.upgrade()?;
+        match store.get_session(session_id).await {
+            Ok(session) => session.map(|internal| internal.session),
+            Err(error) => {
+                debug!(%session_id, %error, "cache warmth: could not read the session");
+                None
+            }
+        }
+    }
+
+    async fn history(&self, session_id: &str) -> Vec<SessionEvent> {
+        let Some(store) = self.store.upgrade() else {
+            return Vec::new();
+        };
+        crate::handlers::sessions::load_session_history(
+            store.as_ref(),
+            self.recordings_dir.as_deref(),
+            session_id,
+        )
+        .await
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The client shape
+
+fn public_state(state: WarmthState) -> CacheWarmthState {
+    match state {
+        WarmthState::Warm => CacheWarmthState::Warm,
+        WarmthState::Expiring => CacheWarmthState::Expiring,
+        WarmthState::Cold => CacheWarmthState::Cold,
+        WarmthState::Neutral => CacheWarmthState::Neutral,
+        WarmthState::Unknown => CacheWarmthState::Unknown,
+    }
+}
+
+fn public_confidence(confidence: WarmthConfidence) -> CacheWarmthConfidence {
+    match confidence {
+        WarmthConfidence::Exact => CacheWarmthConfidence::Exact,
+        WarmthConfidence::Estimated => CacheWarmthConfidence::Estimated,
+        WarmthConfidence::Learned => CacheWarmthConfidence::Learned,
+    }
+}
+
+fn public_source(source: WarmthSource) -> CacheWarmthSource {
+    match source {
+        WarmthSource::Agent => CacheWarmthSource::Agent,
+        WarmthSource::Provider => CacheWarmthSource::Provider,
+        WarmthSource::Capture => CacheWarmthSource::Capture,
+        WarmthSource::Learned => CacheWarmthSource::Learned,
+        WarmthSource::Activity => CacheWarmthSource::Activity,
+    }
+}
+
+/// The estimate as clients see it. The ONLY conversion to the wire shape:
+/// the stake (an internal ranking weight, `specs/Inbox-Prioritization.md`
+/// § "Stake") has no field in [`SessionCacheWarmth`] and is dropped here.
+pub fn public_warmth(estimate: &CacheWarmth) -> SessionCacheWarmth {
+    SessionCacheWarmth {
+        state: public_state(estimate.state),
+        deadline: estimate.deadline,
+        confidence: public_confidence(estimate.confidence),
+        surface: estimate.surface.as_ref().map(|surface| surface.as_str().to_string()),
+        ttl_secs: estimate.ttl_secs,
+        anchor: estimate.anchor,
+        prefix_tokens: estimate.prefix_tokens,
+        source: estimate.source.map(public_source),
+    }
+}
+
+/// The instant `estimate`'s state next changes on its own: the end of the
+/// reach margin while `warm` (the first instant it reads `expiring`, so
+/// 1 ms past `deadline - margin`: at exactly that instant the margin is not
+/// yet "less than"), the deadline while `expiring`; never otherwise.
+fn next_transition(estimate: &CacheWarmth, reach_margin: ReachMargin) -> Option<DateTime<Utc>> {
+    let deadline = estimate.deadline?;
+    match estimate.state {
+        WarmthState::Warm => {
+            let margin = reach_margin.secs_for(estimate.ttl_secs.unwrap_or(0));
+            let margin = ChronoDuration::seconds(i64::try_from(margin).unwrap_or(i64::MAX / 4));
+            Some(deadline - margin + ChronoDuration::milliseconds(1))
+        }
+        WarmthState::Expiring => Some(deadline),
+        WarmthState::Cold | WarmthState::Neutral | WarmthState::Unknown => None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Per-session state
+
+/// What the session's record says about its cache surface.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct SessionProfile {
+    org_id: String,
+    agent: Option<AgentSoftware>,
+    agent_version: Option<String>,
+    model: Option<String>,
+    /// The host of the session's configured endpoint (`llmProvider`), else
+    /// the agent's own provider host.
+    configured_host: Option<String>,
+    /// The session names its own endpoint and API key (`llmProvider`).
+    explicit_api_endpoint: bool,
+}
+
+/// The host (with an explicit port) of `url`, as the catalog matches hosts.
+fn url_host(url: &url::Url) -> Option<String> {
+    let host = url.host_str()?.to_ascii_lowercase();
+    Some(match url.port() {
+        Some(port) => format!("{host}:{port}"),
+        None => host,
+    })
+}
+
+impl SessionProfile {
+    fn of(session: &Session) -> Self {
+        let software = session.agent.agent.software;
+        let version = session.agent.agent.version.trim();
+        let configured_host = match &session.llm_provider {
+            Some(provider) => url_host(&provider.base_url),
+            None => software
+                .provider_model()
+                .production_redirect_hosts()
+                .next()
+                .map(|host| host.host.to_string()),
+        };
+        Self {
+            org_id: session
+                .org_id
+                .clone()
+                .filter(|org| !org.is_empty())
+                .unwrap_or_else(|| ah_local_db::DEFAULT_TENANT_ID.to_string()),
+            agent: Some(software),
+            // A placeholder such as "test" is no version at all.
+            agent_version: ah_llm_cost::surfaces::AgentVersion::parse(version)
+                .map(|_| version.to_string()),
+            model: Some(session.agent.model.trim().to_string()).filter(|model| !model.is_empty()),
+            configured_host,
+            explicit_api_endpoint: session.llm_provider.is_some(),
+        }
+    }
+}
+
+/// A learned-lifetime sample a request produced, with where it belongs.
+#[derive(Debug, Clone)]
+struct NewSample {
+    org_id: String,
+    row: ah_local_db::CacheGapSampleRow,
+}
+
+#[derive(Debug, Default)]
+struct TrackedSession {
+    profile: SessionProfile,
+    /// The shared estimate's input; requests are appended in place.
+    observations: SessionObservations,
+    /// The provider host the capture last reported for this session.
+    capture_host: Option<String>,
+    /// The serving credentials account of the last request (`<agent>:<name>`).
+    account: Option<String>,
+    /// The account's name as the registry knows it.
+    account_name: Option<String>,
+    /// The auth mode and plan state resolved for `account`.
+    account_auth: Option<AuthMode>,
+    account_resolved: Option<String>,
+    plan_state: PlanState,
+    /// The last agent activity event (the activity-only anchor).
+    activity_at: Option<DateTime<Utc>>,
+    /// What was last broadcast for the session.
+    published: Option<SessionCacheWarmth>,
+    /// The session's one pending wake-up.
+    wake_at: Option<DateTime<Utc>>,
+    /// Whether the state was rebuilt from the session's history.
+    hydrated: bool,
+    /// A hydration is under way.
+    hydrating: bool,
+    /// Live events observed so far: a history install loaded before the
+    /// latest of them would miss it and is retried.
+    live_events: u64,
+}
+
+impl TrackedSession {
+    /// Whether anything was observed to estimate from.
+    fn has_material(&self) -> bool {
+        !self.observations.requests.is_empty() || self.activity_at.is_some()
+    }
+}
+
+/// The timestamp of an event as a time (seconds or milliseconds on the wire).
+fn event_time(event: &SessionEvent) -> Option<DateTime<Utc>> {
+    crate::handlers::sessions::event_timestamp_to_datetime(event.timestamp())
+}
+
+/// Whether `event` is agent activity: the activity-only anchor is the last
+/// of them (`specs/Inbox-Prioritization.md` § "Sources", item 5). Reasoning,
+/// tool calls and their results, file edits and reads, plan updates, the
+/// turn's own completion, and the agent parking for the user at the end of
+/// its turn (`session_awaiting_input`, which a native agent's stop hook
+/// reports, and `agent_question`) are the agent at work or ending it. Status
+/// changes, user input, logs (a native session's transcript is ingested
+/// after the turn, stamped with the time it was read) and lifecycle
+/// bookkeeping are not.
+fn is_agent_activity(event: &SessionEvent) -> bool {
+    matches!(
+        event,
+        SessionEvent::Thought(_)
+            | SessionEvent::ToolUse(_)
+            | SessionEvent::ToolResult(_)
+            | SessionEvent::FileEdit(_)
+            | SessionEvent::FileRead(_)
+            | SessionEvent::Plan(_)
+            | SessionEvent::TurnComplete(_)
+            | SessionEvent::SessionAwaitingInput(_)
+            | SessionEvent::AgentQuestion(_)
+    )
+}
+
+/// Whether the tracker acts on `event` at all.
+fn is_relevant(event: &SessionEvent) -> bool {
+    matches!(event, SessionEvent::LlmRequest(_) | SessionEvent::Status(_))
+        || is_agent_activity(event)
+}
+
+/// Whether `host` is the bare loopback name a capture reports for Agent
+/// Harbor's OWN loopback capture listener rather than for a provider: Claude
+/// Code is pointed at the listener (`ANTHROPIC_BASE_URL={mitm_url}` and the
+/// loopback route of `ah_cli::agent_launchers::append_loopback_mitm_route`),
+/// so its captured requests carry the loopback host the capture normalizes to. The provider is then the session's own (its configured
+/// or agent host). A local inference server always has a port and is not one.
+fn is_loopback_mitm_alias(host: &str) -> bool {
+    matches!(host, "127.0.0.1" | "localhost" | "::1" | "[::1]")
+}
+
+fn utf8(bytes: &[u8]) -> Option<String> {
+    let text = String::from_utf8_lossy(bytes).trim().to_string();
+    (!text.is_empty()).then_some(text)
+}
+
+// ---------------------------------------------------------------------------
+// The tracker
+
+/// How a [`CacheWarmthTracker`] is put together. Every source is optional:
+/// the default tracker estimates from what the sessions carry, on the wall
+/// clock, without persistence.
+#[derive(Default)]
+pub struct CacheWarmthTrackerBuilder {
+    clock: Option<Arc<dyn WarmthClock>>,
+    samples: Option<Arc<dyn GapSampleStore>>,
+    plan_states: Option<Arc<dyn PlanStates>>,
+    plan_changes: Option<Arc<ah_local_db::AccountLimitChanges>>,
+    auth_modes: Option<Arc<dyn AccountAuthModes>>,
+    agent_env_keys: HashSet<String>,
+    recordings_dir: Option<PathBuf>,
+    reach_margin: ReachMargin,
+}
+
+impl CacheWarmthTrackerBuilder {
+    pub fn clock(mut self, clock: Arc<dyn WarmthClock>) -> Self {
+        self.clock = Some(clock);
+        self
+    }
+
+    /// Persist learned-lifetime samples there.
+    pub fn gap_samples(mut self, samples: Arc<dyn GapSampleStore>) -> Self {
+        self.samples = Some(samples);
+        self
+    }
+
+    /// Read plan states there. `changes`, when given, announces this
+    /// process's writes of limit windows, on which the plan states of the
+    /// sessions on the written account are re-read; every captured request
+    /// re-reads its account's too, which covers the capture proxy's own
+    /// writes (another process).
+    pub fn plan_states(
+        mut self,
+        plan_states: Arc<dyn PlanStates>,
+        changes: Option<Arc<ah_local_db::AccountLimitChanges>>,
+    ) -> Self {
+        self.plan_states = Some(plan_states);
+        self.plan_changes = changes;
+        self
+    }
+
+    pub fn auth_modes(mut self, auth_modes: Arc<dyn AccountAuthModes>) -> Self {
+        self.auth_modes = Some(auth_modes);
+        self
+    }
+
+    /// The environment the server gives every agent it launches
+    /// (`execution.agent_env_overrides`): an agent given its provider's API
+    /// key variable authenticates with that key.
+    pub fn agent_env<'a>(mut self, env: impl IntoIterator<Item = (&'a str, &'a str)>) -> Self {
+        self.agent_env_keys = env
+            .into_iter()
+            .filter(|(_, value)| !value.trim().is_empty())
+            .map(|(key, _)| key.to_string())
+            .collect();
+        self
+    }
+
+    /// Where the server keeps session recordings (history hydration reads
+    /// their events too).
+    pub fn recordings_dir(mut self, dir: Option<PathBuf>) -> Self {
+        self.recordings_dir = dir;
+        self
+    }
+
+    pub fn reach_margin(mut self, margin: ReachMargin) -> Self {
+        self.reach_margin = margin;
+        self
+    }
+
+    pub fn build(self) -> CacheWarmthTracker {
+        let (commands, receiver) = mpsc::unbounded_channel();
+        let (updates, _) = broadcast::channel(UPDATE_CAPACITY);
+        let inner = Arc::new(Inner {
+            clock: RwLock::new(self.clock.unwrap_or_else(|| Arc::new(SystemWarmthClock))),
+            sessions: Mutex::new(HashMap::new()),
+            samples: Mutex::new(HashMap::new()),
+            sample_store: self.samples,
+            plan_states: self.plan_states,
+            auth_modes: self.auth_modes,
+            agent_env_keys: self.agent_env_keys,
+            history: RwLock::new(None),
+            recordings_dir: self.recordings_dir,
+            reach_margin: self.reach_margin,
+            updates,
+            commands,
+            pending: Mutex::new(Some(PendingWorker {
+                receiver,
+                plan_changes: self.plan_changes,
+            })),
+        });
+        CacheWarmthTracker { inner }
+    }
+}
+
+/// The worker's inputs, until the worker starts (on first use inside a
+/// tokio runtime).
+struct PendingWorker {
+    receiver: mpsc::UnboundedReceiver<Command>,
+    plan_changes: Option<Arc<ah_local_db::AccountLimitChanges>>,
+}
+
+struct Inner {
+    clock: RwLock<Arc<dyn WarmthClock>>,
+    sessions: Mutex<HashMap<String, TrackedSession>>,
+    /// Per organization: samples keyed by (request time ms, session), so the
+    /// oldest is evicted first and a replayed request is one sample.
+    samples: Mutex<HashMap<String, OrgSamples>>,
+    sample_store: Option<Arc<dyn GapSampleStore>>,
+    plan_states: Option<Arc<dyn PlanStates>>,
+    auth_modes: Option<Arc<dyn AccountAuthModes>>,
+    agent_env_keys: HashSet<String>,
+    history: RwLock<Option<Arc<dyn SessionHistorySource>>>,
+    recordings_dir: Option<PathBuf>,
+    reach_margin: ReachMargin,
+    updates: broadcast::Sender<SessionCacheWarmthEvent>,
+    commands: mpsc::UnboundedSender<Command>,
+    pending: Mutex<Option<PendingWorker>>,
+}
+
+#[derive(Debug, Default)]
+struct OrgSamples {
+    loaded: bool,
+    samples: BTreeMap<(i64, String), GapSample>,
+}
+
+enum Command {
+    /// A live event the store published.
+    Event {
+        session_id: String,
+        event: SessionEvent,
+    },
+    /// A session's record and history, loaded at `generation` live events.
+    Install {
+        session_id: String,
+        session: Option<Box<Session>>,
+        history: Vec<SessionEvent>,
+        generation: u64,
+        attempt: u32,
+        reply: Option<oneshot::Sender<Option<SessionCacheWarmth>>>,
+    },
+    /// An account's plan state may have changed (`None`: any).
+    PlanChanged {
+        org_id: Option<String>,
+        account_id: Option<String>,
+    },
+    /// The clock was replaced or moved in a way the worker's sleep misses.
+    Rescan,
+    /// For tests: answer once every command sent before has been applied.
+    Barrier(oneshot::Sender<()>),
+}
+
+/// The server's cache-warmth estimates (module docs). Cloning shares it.
+#[derive(Clone)]
+pub struct CacheWarmthTracker {
+    inner: Arc<Inner>,
+}
+
+impl Default for CacheWarmthTracker {
+    fn default() -> Self {
+        Self::builder().build()
+    }
+}
+
+impl fmt::Debug for CacheWarmthTracker {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let sessions = self.inner.sessions.lock().map(|sessions| sessions.len()).unwrap_or(0);
+        f.debug_struct("CacheWarmthTracker")
+            .field("sessions", &sessions)
+            .finish_non_exhaustive()
+    }
+}
+
+/// The shipped surface catalog, loaded once.
+fn catalog() -> Option<&'static SurfaceCatalog> {
+    static CATALOG: std::sync::OnceLock<Result<SurfaceCatalog, String>> =
+        std::sync::OnceLock::new();
+    match CATALOG.get_or_init(|| SurfaceCatalog::builtin().map_err(|error| error.to_string())) {
+        Ok(catalog) => Some(catalog),
+        Err(error) => {
+            // A shipped catalog that does not load is a build defect its own
+            // unit tests catch; estimates are then simply unavailable.
+            warn!(%error, "cache warmth: the surface catalog does not load");
+            None
+        }
+    }
+}
+
+fn prices() -> Option<&'static PriceTable> {
+    match crate::budget::price_table() {
+        Ok(table) => Some(table),
+        Err(error) => {
+            warn!(%error, "cache warmth: the price table does not load");
+            None
+        }
+    }
+}
+
+/// The variables through which each agent is handed an API key.
+fn api_key_variables(agent: AgentSoftware) -> &'static [&'static str] {
+    match agent {
+        AgentSoftware::Claude => &["ANTHROPIC_API_KEY"],
+        AgentSoftware::Codex => &["OPENAI_API_KEY"],
+        AgentSoftware::Gemini => &["GEMINI_API_KEY", "GOOGLE_API_KEY"],
+        AgentSoftware::Grok => &["XAI_API_KEY"],
+        _ => &[],
+    }
+}
+
+impl CacheWarmthTracker {
+    pub fn builder() -> CacheWarmthTrackerBuilder {
+        CacheWarmthTrackerBuilder::default()
+    }
+
+    /// Watch `store`: every event it publishes reaches the tracker, and a
+    /// session it has not seen yet is hydrated from the store's history.
+    /// Returns whether the store supports observers.
+    pub fn watch_store(&self, store: &Arc<dyn SessionStore>) -> bool {
+        *self.inner.history.write().unwrap_or_else(|poison| poison.into_inner()) =
+            Some(Arc::new(StoreHistory {
+                store: Arc::downgrade(store),
+                recordings_dir: self.inner.recordings_dir.clone(),
+            }));
+        store.add_event_observer(Arc::new(self.clone()) as Arc<dyn SessionEventObserver>)
+    }
+
+    /// Hydrate sessions through `source` instead of a store.
+    pub fn set_history_source(&self, source: Arc<dyn SessionHistorySource>) {
+        *self.inner.history.write().unwrap_or_else(|poison| poison.into_inner()) = Some(source);
+    }
+
+    /// Replace the clock (the server's injectable clock: tests install a
+    /// [`ManualWarmthClock`] before driving a session).
+    pub fn use_clock(&self, clock: Arc<dyn WarmthClock>) {
+        *self.inner.clock.write().unwrap_or_else(|poison| poison.into_inner()) = clock;
+        self.send(Command::Rescan);
+    }
+
+    /// The clock in use.
+    pub fn clock(&self) -> Arc<dyn WarmthClock> {
+        self.inner.clock.read().unwrap_or_else(|poison| poison.into_inner()).clone()
+    }
+
+    /// Every later `cache_warmth` update, of every session.
+    pub fn subscribe(&self) -> broadcast::Receiver<SessionCacheWarmthEvent> {
+        self.inner.updates.subscribe()
+    }
+
+    /// An account's plan state may have changed: re-read it for the sessions
+    /// on it (`None` matches any) and recompute their estimates.
+    pub fn plan_state_changed(&self, org_id: Option<&str>, account_id: Option<&str>) {
+        self.send(Command::PlanChanged {
+            org_id: org_id.map(str::to_string),
+            account_id: account_id.map(str::to_string),
+        });
+    }
+
+    /// The session's estimate now, for a list or detail response. A session
+    /// the tracker has not hydrated is installed from `history` first.
+    /// `None` when nothing was observed to estimate from.
+    pub async fn session_warmth<F, Fut>(
+        &self,
+        session: &Session,
+        history: F,
+    ) -> Option<SessionCacheWarmth>
+    where
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = Vec<SessionEvent>>,
+    {
+        self.ensure_worker();
+        let generation = {
+            let mut sessions = self.inner.sessions.lock().unwrap_or_else(|p| p.into_inner());
+            let tracked = sessions.entry(session.id.clone()).or_default();
+            if tracked.hydrated {
+                return self.inner.current(tracked);
+            }
+            tracked.live_events
+        };
+        let history = history().await;
+        let (reply, answer) = oneshot::channel();
+        self.send(Command::Install {
+            session_id: session.id.clone(),
+            session: Some(Box::new(session.clone())),
+            history,
+            generation,
+            attempt: 0,
+            reply: Some(reply),
+        });
+        answer.await.ok().flatten()
+    }
+
+    /// Attach [`Self::session_warmth`] to each of `sessions` (`cacheWarmth`).
+    pub async fn attach<F, Fut>(&self, sessions: &mut [Session], history: F)
+    where
+        F: Fn(String) -> Fut,
+        Fut: Future<Output = Vec<SessionEvent>>,
+    {
+        for session in sessions {
+            let id = session.id.clone();
+            session.activity.cache_warmth =
+                self.session_warmth(session, || history(id.clone())).await;
+        }
+    }
+
+    /// The full estimate of a session the tracker holds, stake included, at
+    /// the clock's now: for in-process consumers that rank by the stake (the
+    /// inbox selector) and never for a response. `None` for a session it has
+    /// not hydrated or has nothing to estimate from.
+    pub fn estimate(&self, session_id: &str) -> Option<CacheWarmth> {
+        let mut sessions = self.inner.sessions.lock().unwrap_or_else(|p| p.into_inner());
+        let tracked = sessions.get_mut(session_id).filter(|tracked| tracked.hydrated)?;
+        let now = self.inner.now();
+        self.inner.estimate(tracked, now)
+    }
+
+    /// The session's pending wake-up, if any (exactly one per session).
+    pub fn scheduled_wake_up(&self, session_id: &str) -> Option<DateTime<Utc>> {
+        let sessions = self.inner.sessions.lock().unwrap_or_else(|p| p.into_inner());
+        sessions.get(session_id).and_then(|tracked| tracked.wake_at)
+    }
+
+    /// Every session's pending wake-up, for inspection.
+    pub fn scheduled_wake_ups(&self) -> Vec<(String, DateTime<Utc>)> {
+        let sessions = self.inner.sessions.lock().unwrap_or_else(|p| p.into_inner());
+        let mut wake_ups: Vec<_> = sessions
+            .iter()
+            .filter_map(|(id, tracked)| tracked.wake_at.map(|at| (id.clone(), at)))
+            .collect();
+        wake_ups.sort();
+        wake_ups
+    }
+
+    /// Resolve once every change sent before has been applied (tests use it
+    /// instead of sleeping).
+    pub async fn settled(&self) {
+        self.ensure_worker();
+        let (done, wait) = oneshot::channel();
+        self.send(Command::Barrier(done));
+        let _ = wait.await;
+    }
+
+    fn send(&self, command: Command) {
+        self.ensure_worker();
+        // The receiver lives as long as `inner`; a send fails only while the
+        // tracker is being dropped.
+        let _ = self.inner.commands.send(command);
+    }
+
+    /// Start the worker once, inside the current tokio runtime. Outside one
+    /// (a synchronous caller) the commands wait for the first async use.
+    fn ensure_worker(&self) {
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let pending = self.inner.pending.lock().unwrap_or_else(|p| p.into_inner()).take();
+        if let Some(pending) = pending {
+            let worker = Worker {
+                inner: Arc::downgrade(&self.inner),
+                commands: self.inner.commands.clone(),
+            };
+            let plan_changes = pending.plan_changes.map(|changes| changes.subscribe());
+            runtime.spawn(worker.run(pending.receiver, plan_changes));
+        }
+    }
+}
+
+impl SessionEventObserver for CacheWarmthTracker {
+    fn observe(&self, session_id: &str, event: &SessionEvent) {
+        if is_relevant(event) {
+            self.send(Command::Event {
+                session_id: session_id.to_string(),
+                event: event.clone(),
+            });
+        }
+    }
+}
+
+impl Inner {
+    fn now(&self) -> DateTime<Utc> {
+        self.clock.read().unwrap_or_else(|poison| poison.into_inner()).now()
+    }
+
+    fn org_samples(&self, org_id: &str) -> Vec<GapSample> {
+        let samples = self.samples.lock().unwrap_or_else(|p| p.into_inner());
+        samples
+            .get(org_id)
+            .map(|org| org.samples.values().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    /// Keep `sample` in memory (evicting the oldest past the cap); returns
+    /// whether it is new.
+    fn remember_sample(&self, org_id: &str, row: &ah_local_db::CacheGapSampleRow) -> bool {
+        let mut samples = self.samples.lock().unwrap_or_else(|p| p.into_inner());
+        let org = samples.entry(org_id.to_string()).or_default();
+        let key = (row.request_at_ms, row.session_id.clone());
+        if org.samples.contains_key(&key) {
+            return false;
+        }
+        org.samples.insert(
+            key,
+            GapSample {
+                surface: ah_llm_cost::SurfaceId(row.surface.clone()),
+                model: row.model.clone(),
+                gap_secs: row.gap_secs,
+                hit: row.hit,
+            },
+        );
+        while org.samples.len() > MAX_GAP_SAMPLES_PER_ORG {
+            org.samples.pop_first();
+        }
+        true
+    }
+
+    /// The auth mode the session runs with: its own API endpoint, else its
+    /// account's mode, else an API key the server hands the agent.
+    fn auth_of(&self, tracked: &TrackedSession) -> Option<AuthMode> {
+        if tracked.profile.explicit_api_endpoint {
+            return Some(AuthMode::ApiKey);
+        }
+        if let Some(mode) = tracked.account_auth {
+            return Some(mode);
+        }
+        let agent = tracked.profile.agent?;
+        api_key_variables(agent)
+            .iter()
+            .any(|key| self.agent_env_keys.contains(*key))
+            .then_some(AuthMode::ApiKey)
+    }
+
+    /// The estimate of `tracked` at `now`, `None` without material.
+    fn estimate(&self, tracked: &mut TrackedSession, now: DateTime<Utc>) -> Option<CacheWarmth> {
+        if !tracked.has_material() {
+            return None;
+        }
+        let (catalog, prices) = (catalog()?, prices()?);
+        tracked.observations.context = SessionContext {
+            host: tracked
+                .capture_host
+                .clone()
+                .or_else(|| tracked.profile.configured_host.clone())
+                .unwrap_or_default(),
+            agent: tracked.profile.agent,
+            agent_version: tracked.profile.agent_version.clone(),
+            auth: self.auth_of(tracked),
+            plan: None,
+            plan_state: tracked.plan_state,
+        };
+        tracked.observations.activity = tracked
+            .activity_at
+            .zip(tracked.profile.model.clone())
+            .map(|(at, model)| ActivityAnchor { at, model });
+        tracked.observations.gap_samples = self.org_samples(&tracked.profile.org_id);
+        tracked.observations.reach_margin = self.reach_margin;
+        Some(ah_llm_cost::warmth(
+            &tracked.observations,
+            catalog,
+            prices,
+            now,
+        ))
+    }
+
+    /// The client shape of the estimate now.
+    fn current(&self, tracked: &mut TrackedSession) -> Option<SessionCacheWarmth> {
+        let now = self.now();
+        self.estimate(tracked, now).map(|estimate| public_warmth(&estimate))
+    }
+
+    /// Recompute, broadcast when the state or deadline changed, and keep the
+    /// one pending wake-up at the next transition.
+    fn recompute_and_publish(&self, session_id: &str, tracked: &mut TrackedSession) {
+        let now = self.now();
+        let Some(estimate) = self.estimate(tracked, now) else {
+            tracked.wake_at = None;
+            return;
+        };
+        // The wake-up is set before the update goes out, so a subscriber that
+        // reacts to the update sees the schedule that goes with it.
+        tracked.wake_at = next_transition(&estimate, self.reach_margin);
+        let public = public_warmth(&estimate);
+        let changed = tracked.published.as_ref().is_none_or(|published| {
+            published.state != public.state || published.deadline != public.deadline
+        });
+        if changed {
+            tracked.published = Some(public.clone());
+            let _ = self.updates.send(SessionCacheWarmthEvent {
+                session_id: session_id.to_string(),
+                cache_warmth: public,
+            });
+        }
+    }
+
+    /// Apply one event to `tracked`; returns the sample it produced.
+    fn apply(
+        &self,
+        session_id: &str,
+        tracked: &mut TrackedSession,
+        event: &SessionEvent,
+    ) -> Option<NewSample> {
+        if is_agent_activity(event) {
+            if let Some(at) = event_time(event) {
+                tracked.activity_at = Some(tracked.activity_at.map_or(at, |last| last.max(at)));
+            }
+            return None;
+        }
+        let SessionEvent::LlmRequest(request) = event else {
+            return None;
+        };
+        let started_at = event_time(event)?;
+        let usage = request
+            .usage
+            .as_ref()
+            .map(|usage| {
+                UsageBreakdown::from_usage(&ah_domain_types::TokenUsage::from(usage.as_ref()))
+            })
+            .unwrap_or_default();
+        let capture = request.capture.as_deref();
+        if let Some(host) = capture
+            .and_then(|capture| capture.provider_host.as_deref())
+            .and_then(utf8)
+            .map(|host| host.to_ascii_lowercase())
+            .filter(|host| !is_loopback_mitm_alias(host))
+        {
+            tracked.capture_host = Some(host);
+        }
+        if let Some(name) = request.serving_credential_account.as_deref().and_then(utf8) {
+            let id = match (name.contains(':'), tracked.profile.agent) {
+                (false, Some(agent)) => ah_account_limits::account_id(agent, &name),
+                _ => name.clone(),
+            };
+            tracked.account_name =
+                Some(name.split_once(':').map_or(name.clone(), |(_, n)| n.to_string()));
+            tracked.account = Some(id);
+        }
+        let observed = ObservedRequest {
+            started_at,
+            is_session_tied: request.is_session_tied,
+            model: String::from_utf8_lossy(&request.model).into_owned(),
+            observation: capture
+                .and_then(|capture| capture.cache_observation.as_deref())
+                .and_then(|bytes| CacheObservation::from_json_slice(bytes).ok()),
+            usage,
+            shape: Default::default(),
+            agent_version: None,
+        };
+        let previous = tracked
+            .observations
+            .requests
+            .iter()
+            .rev()
+            .find(|request| request.is_session_tied)
+            .cloned();
+        let tied = observed.is_session_tied;
+        tracked.observations.requests.push(observed.clone());
+        if tracked.observations.requests.len() > MAX_REQUESTS_PER_SESSION {
+            let excess = tracked.observations.requests.len() - MAX_REQUESTS_PER_SESSION;
+            tracked.observations.requests.drain(..excess);
+        }
+        if !tied {
+            return None;
+        }
+        self.gap_sample(session_id, tracked, previous.as_ref(), &observed)
+    }
+
+    /// The learned-lifetime sample `request` gives after `previous`: only on
+    /// a `learned` surface, and only once the session's prompts have shown
+    /// they are cached at all, by this request's read or by an earlier
+    /// request's billed read or write. A miss on a prompt the provider never
+    /// caches (one below its cacheable minimum) says nothing of the lifetime.
+    /// An implicit cache bills no write, so the session's first hit is what
+    /// shows it.
+    fn gap_sample(
+        &self,
+        session_id: &str,
+        tracked: &mut TrackedSession,
+        previous: Option<&ObservedRequest>,
+        request: &ObservedRequest,
+    ) -> Option<NewSample> {
+        let previous = previous?;
+        let earlier = &tracked.observations.requests;
+        let session_caches = request.usage.cache_read > 0
+            || earlier.iter().any(|earlier| {
+                earlier.is_session_tied
+                    && earlier.started_at < request.started_at
+                    && (earlier.usage.cache_read > 0 || earlier.usage.cache_write() > 0)
+            });
+        if !session_caches {
+            return None;
+        }
+        let gap = (request.started_at - previous.started_at).num_seconds();
+        let gap_secs = u64::try_from(gap).ok()?;
+        let surface = self.estimate(tracked, request.started_at)?.surface?;
+        let row = catalog()?.row(surface.as_str())?;
+        if row.timer_class != TimerClass::Learned {
+            return None;
+        }
+        Some(NewSample {
+            org_id: tracked.profile.org_id.clone(),
+            row: ah_local_db::CacheGapSampleRow {
+                session_id: session_id.to_string(),
+                request_at_ms: request.started_at.timestamp_millis(),
+                surface: surface.as_str().to_string(),
+                model: request.model.clone(),
+                gap_secs,
+                hit: request.usage.cache_read > 0,
+            },
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The worker
+
+struct Worker {
+    inner: Weak<Inner>,
+    commands: mpsc::UnboundedSender<Command>,
+}
+
+impl Worker {
+    async fn run(
+        self,
+        mut receiver: mpsc::UnboundedReceiver<Command>,
+        mut plan_changes: Option<broadcast::Receiver<ah_local_db::AccountLimitChange>>,
+    ) {
+        loop {
+            let Some(inner) = self.inner.upgrade() else {
+                return;
+            };
+            let clock = inner.clock.read().unwrap_or_else(|p| p.into_inner()).clone();
+            let next_wake = {
+                let sessions = inner.sessions.lock().unwrap_or_else(|p| p.into_inner());
+                sessions.values().filter_map(|tracked| tracked.wake_at).min()
+            };
+            // Do not keep the tracker alive while waiting.
+            drop(inner);
+            let wake = async {
+                match next_wake {
+                    Some(at) => clock.sleep_until(at).await,
+                    None => std::future::pending().await,
+                }
+            };
+            let plan_change = async {
+                match plan_changes.as_mut() {
+                    Some(changes) => changes.recv().await.map(Some),
+                    None => std::future::pending().await,
+                }
+            };
+            tokio::select! {
+                biased;
+                command = receiver.recv() => {
+                    let Some(command) = command else { return };
+                    self.handle(command).await;
+                }
+                change = plan_change => match change {
+                    Ok(Some(change)) => {
+                        self.plan_changed(change.org_id, change.account_id).await;
+                    }
+                    Ok(None) => {}
+                    // A lagged receiver missed some: re-read all of them.
+                    Err(broadcast::error::RecvError::Lagged(_)) => {
+                        self.plan_changed(None, None).await;
+                    }
+                    Err(broadcast::error::RecvError::Closed) => plan_changes = None,
+                },
+                () = wake => self.fire_due(),
+            }
+        }
+    }
+
+    async fn handle(&self, command: Command) {
+        match command {
+            Command::Event { session_id, event } => self.live_event(session_id, event).await,
+            Command::Install {
+                session_id,
+                session,
+                history,
+                generation,
+                attempt,
+                reply,
+            } => {
+                self.install(session_id, session, history, generation, attempt, reply).await;
+            }
+            Command::PlanChanged { org_id, account_id } => {
+                self.plan_changed(org_id, account_id).await;
+            }
+            Command::Rescan => self.fire_due(),
+            Command::Barrier(done) => {
+                let _ = done.send(());
+            }
+        }
+    }
+
+    /// Recompute every session whose wake-up is due.
+    fn fire_due(&self) {
+        let Some(inner) = self.inner.upgrade() else {
+            return;
+        };
+        let now = inner.now();
+        let mut sessions = inner.sessions.lock().unwrap_or_else(|p| p.into_inner());
+        for (session_id, tracked) in sessions.iter_mut() {
+            if tracked.wake_at.is_some_and(|at| at <= now) {
+                inner.recompute_and_publish(session_id, tracked);
+            }
+        }
+    }
+
+    async fn live_event(&self, session_id: String, event: SessionEvent) {
+        let Some(inner) = self.inner.upgrade() else {
+            return;
+        };
+        let (sample, needs_hydration) = {
+            let mut sessions = inner.sessions.lock().unwrap_or_else(|p| p.into_inner());
+            let tracked = sessions.entry(session_id.clone()).or_default();
+            tracked.live_events += 1;
+            if tracked.hydrated {
+                let sample = inner.apply(&session_id, tracked, &event);
+                (sample, None)
+            } else if tracked.hydrating {
+                (None, None)
+            } else {
+                tracked.hydrating = true;
+                (None, Some(tracked.live_events))
+            }
+        };
+        if let Some(generation) = needs_hydration {
+            // The history the store already holds includes this event.
+            self.spawn_hydration(&inner, session_id, generation, 0);
+            return;
+        }
+        if let Some(sample) = sample {
+            self.keep_sample(&inner, sample);
+        }
+        // A request is when an account's plan state is most likely to have
+        // moved: its response's limit headers were just recorded, by this
+        // process or by the capture proxy's recorder (whose writes no
+        // in-process notification announces).
+        let refresh_plan = matches!(event, SessionEvent::LlmRequest(_));
+        self.resolve_account(&inner, &session_id, refresh_plan).await;
+        let mut sessions = inner.sessions.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(tracked) = sessions.get_mut(&session_id) {
+            inner.recompute_and_publish(&session_id, tracked);
+        }
+    }
+
+    fn spawn_hydration(
+        &self,
+        inner: &Arc<Inner>,
+        session_id: String,
+        generation: u64,
+        attempt: u32,
+    ) {
+        let source = inner.history.read().unwrap_or_else(|p| p.into_inner()).clone();
+        let commands = self.commands.clone();
+        tokio::spawn(async move {
+            let (session, history) = match source {
+                Some(source) => (
+                    source.session(&session_id).await.map(Box::new),
+                    source.history(&session_id).await,
+                ),
+                None => (None, Vec::new()),
+            };
+            let _ = commands.send(Command::Install {
+                session_id,
+                session,
+                history,
+                generation,
+                attempt,
+                reply: None,
+            });
+        });
+    }
+
+    async fn install(
+        &self,
+        session_id: String,
+        session: Option<Box<Session>>,
+        history: Vec<SessionEvent>,
+        generation: u64,
+        attempt: u32,
+        reply: Option<oneshot::Sender<Option<SessionCacheWarmth>>>,
+    ) {
+        let Some(inner) = self.inner.upgrade() else {
+            return;
+        };
+        let profile = match session.as_ref() {
+            Some(session) => Some(SessionProfile::of(session)),
+            None => {
+                let source = inner.history.read().unwrap_or_else(|p| p.into_inner()).clone();
+                match source {
+                    Some(source) => {
+                        source.session(&session_id).await.map(|s| SessionProfile::of(&s))
+                    }
+                    None => None,
+                }
+            }
+        };
+        if let Some(profile) = &profile {
+            self.load_org_samples(&inner, &profile.org_id).await;
+        }
+        let mut samples = Vec::new();
+        let retry = {
+            let mut sessions = inner.sessions.lock().unwrap_or_else(|p| p.into_inner());
+            let tracked = sessions.entry(session_id.clone()).or_default();
+            if tracked.hydrated {
+                let answer = inner.current(tracked);
+                if let Some(reply) = reply {
+                    let _ = reply.send(answer);
+                }
+                return;
+            }
+            let stale = tracked.live_events != generation;
+            let mut rebuilt = TrackedSession {
+                profile: profile.unwrap_or_default(),
+                published: tracked.published.take(),
+                live_events: tracked.live_events,
+                ..TrackedSession::default()
+            };
+            for event in &history {
+                if let Some(sample) = inner.apply(&session_id, &mut rebuilt, event) {
+                    samples.push(sample);
+                }
+            }
+            if stale && attempt < MAX_INSTALL_RETRIES {
+                // A live event arrived after this history was read: answer
+                // from it, but load again before trusting it.
+                let answer = inner.current(&mut rebuilt);
+                if let Some(reply) = reply {
+                    let _ = reply.send(answer);
+                }
+                tracked.published = rebuilt.published;
+                tracked.hydrating = true;
+                Some(tracked.live_events)
+            } else {
+                rebuilt.hydrated = true;
+                *tracked = rebuilt;
+                if let Some(reply) = reply {
+                    let _ = reply.send(inner.current(tracked));
+                }
+                None
+            }
+        };
+        if let Some(generation) = retry {
+            self.spawn_hydration(&inner, session_id, generation, attempt + 1);
+            return;
+        }
+        for sample in samples {
+            self.keep_sample(&inner, sample);
+        }
+        self.resolve_account(&inner, &session_id, true).await;
+        let mut sessions = inner.sessions.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(tracked) = sessions.get_mut(&session_id) {
+            inner.recompute_and_publish(&session_id, tracked);
+        }
+    }
+
+    /// Load the persisted samples of `org_id` once.
+    async fn load_org_samples(&self, inner: &Arc<Inner>, org_id: &str) {
+        let Some(store) = inner.sample_store.clone() else {
+            return;
+        };
+        {
+            let samples = inner.samples.lock().unwrap_or_else(|p| p.into_inner());
+            if samples.get(org_id).is_some_and(|org| org.loaded) {
+                return;
+            }
+        }
+        match store.recent(org_id, MAX_GAP_SAMPLES_PER_ORG).await {
+            Ok(rows) => {
+                for row in &rows {
+                    inner.remember_sample(org_id, row);
+                }
+                let mut samples = inner.samples.lock().unwrap_or_else(|p| p.into_inner());
+                samples.entry(org_id.to_string()).or_default().loaded = true;
+            }
+            Err(error) => {
+                // Retried on the next install of a session of the org.
+                warn!(%error, "cache warmth: could not load the learned-lifetime samples");
+            }
+        }
+    }
+
+    /// Keep a new sample in memory and persist it (in the background: the
+    /// fit does not wait for the database).
+    fn keep_sample(&self, inner: &Arc<Inner>, sample: NewSample) {
+        if !inner.remember_sample(&sample.org_id, &sample.row) {
+            return;
+        }
+        if let Some(store) = inner.sample_store.clone() {
+            tokio::spawn(async move {
+                if let Err(error) = store.record(&sample.org_id, &sample.row).await {
+                    warn!(%error, "cache warmth: could not persist a learned-lifetime sample");
+                }
+            });
+        }
+    }
+
+    /// Resolve the auth mode of the session's account when the account is new
+    /// to it, and its plan state then and whenever `refresh_plan`.
+    async fn resolve_account(&self, inner: &Arc<Inner>, session_id: &str, refresh_plan: bool) {
+        let pending = {
+            let sessions = inner.sessions.lock().unwrap_or_else(|p| p.into_inner());
+            sessions.get(session_id).and_then(|tracked| {
+                let account = tracked.account.clone()?;
+                let new_account = tracked.account_resolved.as_ref() != Some(&account);
+                (new_account || refresh_plan).then(|| {
+                    (
+                        account,
+                        new_account,
+                        tracked.account_name.clone(),
+                        tracked.profile.agent,
+                        tracked.profile.org_id.clone(),
+                    )
+                })
+            })
+        };
+        let Some((account, new_account, name, agent, org_id)) = pending else {
+            return;
+        };
+        let auth = match (new_account, &inner.auth_modes, agent, name.as_deref()) {
+            (true, Some(modes), Some(agent), Some(name)) => {
+                Some(modes.auth_mode(agent, name).await)
+            }
+            (true, ..) => Some(None),
+            (false, ..) => None,
+        };
+        let plan_state = match &inner.plan_states {
+            Some(plan_states) => plan_states.plan_state(&org_id, &account, inner.now()).await,
+            None => PlanState::Unknown,
+        };
+        let mut sessions = inner.sessions.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(tracked) = sessions.get_mut(session_id) {
+            if tracked.account.as_ref() == Some(&account) {
+                if let Some(auth) = auth {
+                    tracked.account_auth = auth;
+                }
+                tracked.plan_state = plan_state;
+                tracked.account_resolved = Some(account);
+            }
+        }
+    }
+
+    /// Re-read the plan state of the sessions on the changed account(s).
+    async fn plan_changed(&self, org_id: Option<String>, account_id: Option<String>) {
+        let Some(inner) = self.inner.upgrade() else {
+            return;
+        };
+        let Some(plan_states) = inner.plan_states.clone() else {
+            return;
+        };
+        let affected: Vec<(String, String, String)> = {
+            let sessions = inner.sessions.lock().unwrap_or_else(|p| p.into_inner());
+            sessions
+                .iter()
+                .filter_map(|(id, tracked)| {
+                    let account = tracked.account.clone()?;
+                    let org_matches =
+                        org_id.as_ref().is_none_or(|org| org == &tracked.profile.org_id);
+                    let account_matches = account_id.as_ref().is_none_or(|a| a == &account);
+                    (tracked.hydrated && org_matches && account_matches)
+                        .then(|| (id.clone(), tracked.profile.org_id.clone(), account))
+                })
+                .collect()
+        };
+        for (session_id, org, account) in affected {
+            let plan_state = plan_states.plan_state(&org, &account, inner.now()).await;
+            let mut sessions = inner.sessions.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(tracked) = sessions.get_mut(&session_id) {
+                if tracked.plan_state != plan_state {
+                    tracked.plan_state = plan_state;
+                    inner.recompute_and_publish(&session_id, tracked);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "cache_warmth_tests.rs"]
+mod tests;

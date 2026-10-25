@@ -9,7 +9,12 @@
 //!   credential facts, collectors and availability.
 //! - `GET /api/v1/account-limits/{account_id}`: one account.
 //! - `GET /api/v1/account-limits/events`: SSE, a `snapshot` then
-//!   `window_updated` and `credentials_updated`, with a 15 s keep-alive.
+//!   `window_updated` and `credentials_updated` (and, AL11, `refresh_started`
+//!   and `refresh_finished`), with a 15 s keep-alive.
+//! - `POST /api/v1/account-limits/{account_id}/refresh` and
+//!   `POST /api/v1/account-limits/refresh` (AL11): a manual refresh on the
+//!   daemon's refresh scheduler (`crate::account_limits::manual`), `202
+//!   {refresh_id}` or `409 {reason, until_ms}`.
 //!
 //! The routes are an SDS5 data endpoint of the `account-limits` source
 //! (`crate::data_auth`): on a single-user daemon they accept the GUI token,
@@ -49,19 +54,22 @@ use std::pin::Pin;
 use std::time::Duration;
 
 use ah_account_limits::{
-    Availability, AvailabilityEntry, AvailabilityReason, AvailabilityState, CredentialFacts,
-    Freshness, LimitProvider, SignedInState, WindowValues, availability, availability_order,
-    limit_provider_for, peak_used_percent, view_window,
+    Availability, AvailabilityEntry, AvailabilityReason, AvailabilityState, CollectorOutcome,
+    CredentialFacts, Freshness, LimitProvider, SignedInState, WindowValues, availability,
+    availability_order, limit_provider_for, peak_used_percent, signed_in_given_evidence,
+    view_window,
 };
 use ah_local_db::{
     AccountLimitChange, AccountLimitStore, CollectorStateRow, LatestWindowRow, TenantContext,
 };
 use ah_rest_api_contract::{
-    ACCOUNT_LIMITS_CREDENTIALS_UPDATED_EVENT, ACCOUNT_LIMITS_SNAPSHOT_EVENT,
+    ACCOUNT_LIMITS_CREDENTIALS_UPDATED_EVENT, ACCOUNT_LIMITS_REFRESH_FINISHED_EVENT,
+    ACCOUNT_LIMITS_REFRESH_STARTED_EVENT, ACCOUNT_LIMITS_SNAPSHOT_EVENT,
     ACCOUNT_LIMITS_WINDOW_UPDATED_EVENT, AccountAvailability, AccountCredentialFactor,
     AccountCredentialFacts, AccountCredentialSummary, AccountCredentialsUpdated,
-    AccountLimitCollector, AccountLimitWindow, AccountLimitWindowUpdated, AccountLimits,
-    AccountLimitsList, AccountLimitsQuery, AccountLimitsSort,
+    AccountLimitCollector, AccountLimitRefusedRequest, AccountLimitWindow,
+    AccountLimitWindowUpdated, AccountLimits, AccountLimitsList, AccountLimitsQuery,
+    AccountLimitsSort,
 };
 use axum::{
     Extension, Json,
@@ -75,6 +83,7 @@ use tokio::sync::broadcast::{
     error::{RecvError, TryRecvError},
 };
 
+use crate::account_limits::manual::{RefreshError, RefreshEvent};
 use crate::{ServerResult, error::ServerError, state::AppState};
 
 /// Interval of the SSE keep-alive comment (spec: "every 15 s, as in
@@ -197,7 +206,42 @@ async fn read_accounts_from(
             entry.collectors.push(row);
         }
     }
+    let now = now_ms();
+    for rows in accounts.values_mut() {
+        rows.weigh_later_evidence(now);
+    }
     Ok(accounts)
+}
+
+impl AccountRows {
+    /// Replace each device's stored `signed_in` with what the account's
+    /// later provider evidence makes of it
+    /// ([`ah_account_limits::signed_in_given_evidence`]; AL-INVALID-FIX): a
+    /// turn the proxy relayed after an `invalid` verification or a refused
+    /// collector shows the credential works. Applied once, here, so the
+    /// list, the SSE events, the credential summary and the CLI's offline
+    /// reading all serve the same state; the stored rows are not changed.
+    fn weigh_later_evidence(&mut self, now_ms: i64) {
+        // The latest attempt of a collector that was refused (AL10). It
+        // stays the verdict's time until a collector succeeds or the
+        // credential changes, which AL6's recomputation already applies.
+        let collector_verdict_at_ms = self
+            .collectors
+            .iter()
+            .filter(|row| {
+                matches!(
+                    row.last_outcome,
+                    Some(CollectorOutcome::SignedOut | CollectorOutcome::Invalid)
+                )
+            })
+            .filter_map(|row| row.last_attempt_at_ms)
+            .max();
+        let windows = self.window_values();
+        for facts in &mut self.facts {
+            facts.signed_in =
+                signed_in_given_evidence(facts, collector_verdict_at_ms, &windows, now_ms);
+        }
+    }
 }
 
 /// The rows of `account_id`. An account with no registry entry is added when
@@ -383,6 +427,16 @@ fn collector_view(row: &CollectorStateRow) -> AccountLimitCollector {
         last_success_at_ms: row.last_success_at_ms,
         next_due_at_ms: row.next_due_at_ms,
         backoff_until_ms: row.backoff_until_ms,
+        refused_requests: row
+            .refused_requests
+            .iter()
+            .map(|refused| AccountLimitRefusedRequest {
+                host: refused.host.clone(),
+                path: refused.path.clone(),
+                count: refused.count,
+            })
+            .collect(),
+        last_variant: row.last_variant.clone(),
     }
 }
 
@@ -578,7 +632,7 @@ pub async fn get_account_limits(
     path = "/api/v1/account-limits/events",
     params(AccountLimitsQuery),
     responses(
-        (status = 200, description = "SSE: `snapshot` (AccountLimitsList), then `window_updated` (AccountLimitWindowUpdated) and `credentials_updated` (AccountCredentialsUpdated); a keep-alive comment every 15 s", content_type = "text/event-stream"),
+        (status = 200, description = "SSE: `snapshot` (AccountLimitsList), then `window_updated` (AccountLimitWindowUpdated), `credentials_updated` (AccountCredentialsUpdated), `refresh_started` (AccountLimitsRefreshStarted) and `refresh_finished` (AccountLimitsRefreshFinished); a keep-alive comment every 15 s", content_type = "text/event-stream"),
         (status = 401, description = "No data credential (`data-auth-required`)"),
         (status = 403, description = "A session token not granted `account-limits`")
     ),
@@ -594,6 +648,11 @@ pub async fn account_limits_events(
     // Subscribe before the snapshot is read, so that a write committed while
     // it is read is announced afterwards rather than lost.
     let receiver = state.db.watch_account_limit_changes();
+    // Manual refreshes (AL11) run on this device's registry, which belongs to
+    // the daemon's default organization only.
+    let refresh_events = (org_id == ah_local_db::DEFAULT_TENANT_ID)
+        .then(|| state.config.account_limits_manual_refresh.subscribe())
+        .flatten();
     let accounts = read_accounts(&state, &org_id).await?;
     let now = now_ms();
     let snapshot = Event::default()
@@ -609,6 +668,7 @@ pub async fn account_limits_events(
             ..query
         },
         receiver,
+        refresh_events,
         sent: Sent::of(&accounts),
         pending: VecDeque::new(),
     };
@@ -635,7 +695,7 @@ type RowVersion = (String, i64, i64);
 #[derive(Debug, Default, PartialEq)]
 struct Sent {
     windows: BTreeMap<WindowKey, RowVersion>,
-    facts: BTreeMap<String, Vec<(String, String, i64)>>,
+    facts: BTreeMap<String, Vec<FactsVersion>>,
 }
 
 impl Sent {
@@ -667,7 +727,13 @@ fn row_version(row: &LatestWindowRow) -> RowVersion {
     )
 }
 
-fn facts_version(rows: &AccountRows) -> Vec<(String, String, i64)> {
+/// A device's facts as last sent: its device, observation, observation time
+/// and served `signed_in`, which later evidence can change while the stored
+/// row stays the same (AL-INVALID-FIX), so the change is sent as a
+/// `credentials_updated` event.
+type FactsVersion = (String, String, i64, &'static str);
+
+fn facts_version(rows: &AccountRows) -> Vec<FactsVersion> {
     rows.facts
         .iter()
         .map(|facts| {
@@ -675,6 +741,7 @@ fn facts_version(rows: &AccountRows) -> Vec<(String, String, i64)> {
                 facts.device_id.clone(),
                 facts.observation_id.as_str().to_string(),
                 facts.observed_at_ms,
+                facts.signed_in.as_str(),
             )
         })
         .collect()
@@ -685,8 +752,17 @@ struct Feed {
     org_id: String,
     query: AccountLimitsQuery,
     receiver: Receiver<AccountLimitChange>,
+    /// Manual-refresh events (AL11); `None` for another organization, or once
+    /// the channel closed.
+    refresh_events: Option<Receiver<RefreshEvent>>,
     sent: Sent,
     pending: VecDeque<Event>,
+}
+
+/// What a feed woke up for.
+enum Wake {
+    Change(Result<AccountLimitChange, RecvError>),
+    Refresh(Result<RefreshEvent, RecvError>),
 }
 
 impl Feed {
@@ -697,7 +773,28 @@ impl Feed {
             if let Some(event) = self.pending.pop_front() {
                 return Some(event);
             }
-            match self.receiver.recv().await {
+            let wake = match self.refresh_events.as_mut() {
+                Some(refresh_events) => tokio::select! {
+                    change = self.receiver.recv() => Wake::Change(change),
+                    event = refresh_events.recv() => Wake::Refresh(event),
+                },
+                None => Wake::Change(self.receiver.recv().await),
+            };
+            let change = match wake {
+                Wake::Refresh(Ok(event)) => {
+                    self.queue_refresh_event(&event);
+                    continue;
+                }
+                // A lagged subscriber missed refresh events; their windows
+                // still arrive as `window_updated`.
+                Wake::Refresh(Err(RecvError::Lagged(_))) => continue,
+                Wake::Refresh(Err(RecvError::Closed)) => {
+                    self.refresh_events = None;
+                    continue;
+                }
+                Wake::Change(change) => change,
+            };
+            match change {
                 Ok(change) if !self.concerns_this_org(&change) => continue,
                 // A lagged subscriber skipped notifications that all ask for
                 // the same re-read.
@@ -771,6 +868,17 @@ impl Feed {
         self.sent = current;
     }
 
+    fn queue_refresh_event(&mut self, event: &RefreshEvent) {
+        match event {
+            RefreshEvent::Started(started) => {
+                self.queue(ACCOUNT_LIMITS_REFRESH_STARTED_EVENT, started)
+            }
+            RefreshEvent::Finished(finished) => {
+                self.queue(ACCOUNT_LIMITS_REFRESH_FINISHED_EVENT, finished)
+            }
+        }
+    }
+
     fn queue(&mut self, name: &str, payload: &impl serde::Serialize) {
         match Event::default().event(name).json_data(payload) {
             Ok(event) => self.pending.push_back(event),
@@ -783,7 +891,134 @@ impl Feed {
 mod tests {
     use super::*;
 
+    /// AL-INVALID-FIX: the rows of a setup-token account whose verify
+    /// recorded `invalid` an hour before a turn the proxy relayed three
+    /// minutes ago (invented names). Reading them weighs the turn: the served
+    /// facts, the account's `signed_in` and its availability say the
+    /// credential works, the SSE change key moves with the served state, and
+    /// a collector refused after the turn keeps the verdict.
     #[test]
+    fn later_evidence_is_weighed_when_the_rows_are_read() {
+        use ah_account_limits::{
+            CredentialKindFact, LimitSource, ObservationId, VerifyResultFact, WindowKind,
+            WindowStatus,
+        };
+        const MINUTE_MS: i64 = 60_000;
+        let now = 1_800_000_000_000_i64;
+        let account = "claude:invented-setup";
+        let window = |kind, status, used_percent, reset_at_ms| LatestWindowRow {
+            values: WindowValues {
+                account_id: account.into(),
+                agent: "claude".into(),
+                limit_provider: LimitProvider::Anthropic,
+                window_kind: kind,
+                scope: String::new(),
+                label: None,
+                used_percent,
+                used: None,
+                limit_value: None,
+                unit: None,
+                status,
+                reset_at_ms,
+                window_seconds: None,
+                observed_at_ms: now - 3 * MINUTE_MS,
+                source: LimitSource::ProxyHeader,
+                source_detail: Some("anthropic-ratelimit-unified".into()),
+                device_id: "dev-invented".into(),
+                observation_id: ObservationId::derived(now, b"window"),
+            },
+            updated_at_ms: now - 3 * MINUTE_MS,
+        };
+        let verified_at = now - 60 * MINUTE_MS;
+        let facts = CredentialFacts {
+            account_id: account.into(),
+            device_id: "dev-invented".into(),
+            signed_in: SignedInState::Invalid,
+            credential_kind: Some(CredentialKindFact::LongLivedIssuedToken),
+            access_expires_at_ms: None,
+            refresh_expires_at_ms: None,
+            issued_token_expires_at_ms: Some(now + 352 * 24 * 60 * MINUTE_MS),
+            session_expires_at_ms: None,
+            plan_tier: None,
+            last_verified_at_ms: Some(verified_at),
+            last_verify_result: Some(VerifyResultFact::Invalid),
+            refresh_urgency: None,
+            factors: Vec::new(),
+            observed_at_ms: verified_at,
+            source: LimitSource::CredentialMetadata,
+            observation_id: ObservationId::derived(verified_at, b"facts"),
+        };
+        let stored = AccountRows {
+            agent: "claude".into(),
+            name: "invented-setup".into(),
+            registry_provider: Some(LimitProvider::Anthropic),
+            windows: vec![
+                window(
+                    WindowKind::Rolling5h,
+                    WindowStatus::Ok,
+                    Some(13.0),
+                    Some(now + 7_200_000),
+                ),
+                window(
+                    WindowKind::Weekly,
+                    WindowStatus::Ok,
+                    Some(4.0),
+                    Some(now + 259_200_000),
+                ),
+                window(WindowKind::Overage, WindowStatus::Limited, None, None),
+            ],
+            facts: vec![facts],
+            collectors: Vec::new(),
+        };
+        let before = facts_version(&stored);
+        assert_eq!(stored.signed_in(), SignedInState::Invalid, "as stored");
+
+        let mut rows = AccountRows {
+            facts: stored.facts.clone(),
+            windows: stored.windows.clone(),
+            ..AccountRows::default()
+        };
+        rows.agent = stored.agent.clone();
+        rows.name = stored.name.clone();
+        rows.registry_provider = stored.registry_provider;
+        rows.weigh_later_evidence(now);
+        assert_eq!(rows.signed_in(), SignedInState::SignedIn);
+        let view = account_view(account, &rows, now);
+        assert_eq!(view.signed_in, "signed_in");
+        assert_eq!(view.availability.state, "now");
+        assert_eq!(view.credentials[0].signed_in, "signed_in");
+        assert_ne!(
+            facts_version(&rows),
+            before,
+            "the served state change is sent"
+        );
+
+        // A collector refused after the turn: the verdict stands.
+        let mut refused = AccountRows {
+            facts: stored.facts.clone(),
+            windows: stored.windows.clone(),
+            collectors: vec![CollectorStateRow {
+                account_id: account.into(),
+                collector: "anthropic.oauth_usage".into(),
+                next_due_at_ms: None,
+                last_attempt_at_ms: Some(now - MINUTE_MS),
+                last_success_at_ms: None,
+                consecutive_failures: 1,
+                backoff_until_ms: None,
+                last_outcome: Some(CollectorOutcome::Invalid),
+                last_error_code: None,
+                refused_requests: Vec::new(),
+                last_variant: None,
+                updated_at_ms: now - MINUTE_MS,
+            }],
+            ..AccountRows::default()
+        };
+        refused.weigh_later_evidence(now);
+        assert_eq!(refused.signed_in(), SignedInState::Invalid);
+    }
+
+    #[test]
+    #[serial_test::parallel(env)]
     fn an_unregistered_account_id_splits_into_agent_and_name() {
         assert_eq!(
             split_account_id("claude:work-a"),
@@ -798,6 +1033,114 @@ mod tests {
             (String::new(), "orphan".to_string())
         );
     }
+}
+
+// ---------------------------------------------------------------------------
+// Manual refresh (milestone AL11)
+// ---------------------------------------------------------------------------
+
+/// The refresh request of a POST body: empty is `{}`.
+fn refresh_request(body: &[u8]) -> ServerResult<ah_rest_api_contract::AccountLimitsRefreshRequest> {
+    if body.iter().all(u8::is_ascii_whitespace) {
+        return Ok(Default::default());
+    }
+    serde_json::from_slice(body)
+        .map_err(|error| ServerError::BadRequest(format!("malformed refresh request: {error}")))
+}
+
+/// The response to a refresh POST.
+fn refresh_response(
+    result: Result<ah_rest_api_contract::AccountLimitsRefreshAccepted, RefreshError>,
+) -> ServerResult<axum::response::Response> {
+    use axum::response::IntoResponse as _;
+    match result {
+        Ok(accepted) => Ok((axum::http::StatusCode::ACCEPTED, Json(accepted)).into_response()),
+        Err(RefreshError::Refused(refused)) => {
+            Ok((axum::http::StatusCode::CONFLICT, Json(refused)).into_response())
+        }
+        Err(RefreshError::UnknownAccount) => {
+            Err(ServerError::NotFound("no such account".to_string()))
+        }
+        Err(RefreshError::NoScheduler) => Err(ServerError::ServiceUnavailable(
+            "manual refresh runs in a device daemon's account limits scheduler, and this \
+             server runs none"
+                .to_string(),
+        )),
+        Err(RefreshError::AccountsUnavailable) => Err(ServerError::ServiceUnavailable(
+            "the credential account registry could not be loaded".to_string(),
+        )),
+    }
+}
+
+#[utoipa::path(
+    post,
+    path = "/api/v1/account-limits/{account_id}/refresh",
+    params(("account_id" = String, Path, description = "`<agent>:<name>`, percent-encoded (`claude%3Awork-a`)")),
+    request_body(content = ah_rest_api_contract::AccountLimitsRefreshRequest, description = "Optional; an empty body is `{}`"),
+    responses(
+        (status = 202, description = "The refresh runs; `refresh_started` and `refresh_finished` follow on the event stream", body = ah_rest_api_contract::AccountLimitsRefreshAccepted),
+        (status = 400, description = "A malformed body"),
+        (status = 401, description = "No data credential (`data-auth-required`), or a WebUI cookie without `Sec-Fetch-Site: same-origin` and `X-AH-Requested-With: webui`"),
+        (status = 403, description = "A session token not granted `account-limits`"),
+        (status = 404, description = "The account is not in the registry"),
+        (status = 409, description = "Nothing was called: the reason and, when known, when it ends", body = ah_rest_api_contract::AccountLimitsRefreshRefused),
+        (status = 503, description = "This server runs no refresh scheduler")
+    ),
+    tag = "account-limits"
+)]
+/// `POST /api/v1/account-limits/{account_id}/refresh`: refresh one account
+/// now, whether or not unattended refresh is enabled (spec § Refresh
+/// scheduler, "Manual refresh").
+pub async fn refresh_account_limits(
+    Extension(tenant): Extension<TenantContext>,
+    State(state): State<AppState>,
+    Path(account_id): Path<String>,
+    body: axum::body::Bytes,
+) -> ServerResult<axum::response::Response> {
+    let request = refresh_request(&body)?;
+    // The registry the scheduler refreshes is the daemon's default
+    // organization's (spec § REST API, "Which accounts are listed").
+    if tenant.org_id().as_str() != ah_local_db::DEFAULT_TENANT_ID {
+        return Err(ServerError::NotFound("no such account".to_string()));
+    }
+    refresh_response(
+        state
+            .config
+            .account_limits_manual_refresh
+            .refresh_account(&account_id, request)
+            .await,
+    )
+}
+
+#[utoipa::path(
+    post,
+    path = "/api/v1/account-limits/refresh",
+    request_body(content = ah_rest_api_contract::AccountLimitsRefreshRequest, description = "Optional; an empty body is `{}`"),
+    responses(
+        (status = 202, description = "The refresh of every account that can be refreshed now runs; the others are listed in `skipped` with their reason", body = ah_rest_api_contract::AccountLimitsRefreshAccepted),
+        (status = 400, description = "A malformed body"),
+        (status = 401, description = "No data credential (`data-auth-required`), or a WebUI cookie without `Sec-Fetch-Site: same-origin` and `X-AH-Requested-With: webui`"),
+        (status = 403, description = "A session token not granted `account-limits`"),
+        (status = 503, description = "This server runs no refresh scheduler")
+    ),
+    tag = "account-limits"
+)]
+/// `POST /api/v1/account-limits/refresh`: refresh every account, under the
+/// same pacing.
+pub async fn refresh_all_account_limits(
+    Extension(tenant): Extension<TenantContext>,
+    State(state): State<AppState>,
+    body: axum::body::Bytes,
+) -> ServerResult<axum::response::Response> {
+    let request = refresh_request(&body)?;
+    if tenant.org_id().as_str() != ah_local_db::DEFAULT_TENANT_ID {
+        return refresh_response(Ok(ah_rest_api_contract::AccountLimitsRefreshAccepted {
+            refresh_id: uuid::Uuid::new_v4().to_string(),
+            accounts: Vec::new(),
+            skipped: Vec::new(),
+        }));
+    }
+    refresh_response(state.config.account_limits_manual_refresh.refresh_all(request).await)
 }
 
 // ---------------------------------------------------------------------------
@@ -1246,6 +1589,7 @@ mod ingest_tests {
     use super::*;
 
     #[test]
+    #[serial_test::parallel(env)]
     fn a_bare_ledger_name_matches_only_under_the_observations_agent() {
         let allowed = vec!["work-a".to_string(), "codex:work-b".to_string()];
         assert!(account_allowed(&allowed, "claude:work-a"));
@@ -1257,6 +1601,7 @@ mod ingest_tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn the_skew_estimate_starts_at_the_first_sample_and_moves_a_quarter_per_batch() {
         assert_eq!(smoothed_skew(None, 8_000), 8_000);
         assert_eq!(smoothed_skew(Some(8_000), 0), 6_000);

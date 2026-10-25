@@ -1,0 +1,19 @@
+/status
+
+╭──────────────────────────────────────────────────────────────────────────────╮
+│  >_ OpenAI Codex (v0.0.0)                                                    │
+│                                                                              │
+│  Visit https://chatgpt.com/settings/usage for up-to-date                     │
+│  information on rate limits and credits                                      │
+│                                                                              │
+│  Model:           gpt-fixture (reasoning none, summaries auto)               │
+│  Directory:       /tmp/ah-agent-screen-fixture                               │
+│  Permissions:     Custom (workspace with network access, Ask for approval)   │
+│  Agents.md:       <none>                                                     │
+│  Account:         screen-fixture-al19@example.com (Pro)                      │
+│                                                                              │
+│  Context window:  100% left (0 used / 272K)                                  │
+│  5h limit:        [███████████░░░░░░░░░] 55% left (resets 15:00)             │
+│  Weekly limit:    [██████████████░░░░░░] 70% left (resets 09:00 on 30 Oct)   │
+│  Credits:         Available                                                  │
+╰──────────────────────────────────────────────────────────────────────────────╯

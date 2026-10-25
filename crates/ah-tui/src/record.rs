@@ -278,6 +278,219 @@ fn agent_start_args_have_request_capture_target(args: &[String]) -> bool {
     )
 }
 
+/// The `ah` direct launchers whose agent's traffic the transparent request
+/// capture wraps (the agents of [`agent_start_args_have_request_capture_target`]).
+const CAPTURE_LAUNCHER_SUBCOMMANDS: &[&str] = &[
+    "claude",
+    "codex",
+    "cursor",
+    "cursor-cli",
+    "gemini",
+    "opencode",
+    "qwen",
+    "goose",
+];
+
+/// Whether the recorded command is a direct launcher of such an agent,
+/// `ah <agent> ...`: how the REST server's executor and a task manager start a
+/// native agent under the recorder (`ah agent record -- ah claude --no-record
+/// ...`). The launch runs `ah agent start` in process, whose capture wrapper
+/// binds the notification socket the recorder exports as
+/// `AH_NOTIFICATION_SOCKET`; without one the captured requests reach no
+/// listener and the session gets no `LlmRequest` events
+/// (`specs/LLM-Request-Capture.md`; the prompt-cache warmth estimate of
+/// `specs/Inbox-Prioritization.md` reads them).
+fn command_is_ah_capture_launcher(command: &str, args: &[String]) -> bool {
+    let program = Path::new(command).file_name().and_then(OsStr::to_str).unwrap_or(command);
+    matches!(
+        program,
+        "ah" | "ah.exe" | "agent-harbor" | "agent-harbor.exe"
+    ) && args
+        .first()
+        .is_some_and(|subcommand| CAPTURE_LAUNCHER_SUBCOMMANDS.contains(&subcommand.as_str()))
+}
+
+/// The notification socket the recorded command's LLM request capture
+/// reports on (`specs/LLM-Request-Capture.md`), and the scope that owns a
+/// socket the recorder allocated for it: `--notification-socket`, else an
+/// inherited `AH_NOTIFICATION_SOCKET`, else one of its own when the command
+/// is a launch the capture wraps and capture is not disabled. `None` with
+/// monitoring off. The recorder exports it to the command as
+/// `AH_NOTIFICATION_SOCKET`, where the capture wrapper binds it, and listens
+/// on it for the captured requests.
+fn recorder_notification_socket(
+    args: &RecordArgs,
+) -> Result<(
+    Option<String>,
+    Option<ah_core::task_manager_wire::ScopedSocketPath>,
+)> {
+    if args.no_monitoring {
+        return Ok((None, None));
+    }
+    if let Some(socket) = args
+        .notification_socket
+        .clone()
+        .or_else(|| env::var("AH_NOTIFICATION_SOCKET").ok())
+    {
+        return Ok((Some(socket), None));
+    }
+    let capture_wraps_the_command = RequestCaptureSetting::from_env(request_capture::process_env)
+        != RequestCaptureSetting::Disabled
+        && !request_capture::request_capture_nested(request_capture::process_env)
+        && ((command_is_ah_agent_start(&args.command, &args.args)
+            && agent_start_args_have_request_capture_target(&args.args))
+            || command_is_ah_capture_launcher(&args.command, &args.args))
+        && !agent_start_args_disable_monitoring(&args.args)
+        && request_capture_wrapper_prereqs_available();
+    if !capture_wraps_the_command {
+        return Ok((None, None));
+    }
+    let scope = allocate_scoped_recorder_socket("notify-", "events.sock")
+        .context("Failed to allocate notification socket endpoint")?;
+    let path = scope.path().to_string_lossy().into_owned();
+    Ok((Some(path), Some(scope)))
+}
+
+/// How long [`forward_captured_llm_requests`] keeps reading the notification
+/// socket once the recorder has stopped its producers: the requests the
+/// capture wrote before the agent exited are already buffered and arrive at
+/// once, so the drain ends after the socket has been quiet this long (or the
+/// capture closes it).
+const CAPTURED_REQUEST_DRAIN_IDLE: Duration = Duration::from_millis(200);
+
+/// Forward the captured LLM requests the capture reports on `socket_path` as
+/// `LlmRequest` session events of `session_id`, into the passthrough
+/// recording and the session's event sink (the REST task-manager socket),
+/// until the recorder stops its producers (`stop`). The requests still
+/// buffered on the socket when it does are forwarded before this returns:
+/// the last request of a turn is the prompt-cache warmth anchor
+/// (`specs/Inbox-Prioritization.md` § "Anchor"), so losing it would date the
+/// session's cache by an earlier request. The foreground recorder does the
+/// same in its notification listener.
+async fn forward_captured_llm_requests(
+    socket_path: String,
+    session_id: Option<String>,
+    feed: mpsc::Sender<ah_recorder::passthrough_recorder::SessionEventFeed>,
+    sink: Option<mpsc::Sender<SessionEvent>>,
+    stop: Arc<AtomicBool>,
+) {
+    let mut client = None;
+    for attempt in 0..NOTIFICATION_SOCKET_CONNECT_RETRIES {
+        if stop.load(Ordering::SeqCst) {
+            return;
+        }
+        match ah_core::expected_events_client::ExpectedEventsClient::connect(Path::new(
+            &socket_path,
+        ))
+        .await
+        {
+            Ok(connected) => {
+                info!(%socket_path, attempt, "Connected to LLM proxy notification socket");
+                client = Some(connected);
+                break;
+            }
+            Err(error) => {
+                if attempt + 1 < NOTIFICATION_SOCKET_CONNECT_RETRIES {
+                    tokio::time::sleep(NOTIFICATION_SOCKET_CONNECT_RETRY_INTERVAL).await;
+                } else {
+                    // No capture proxy bound it: the launch runs uncaptured.
+                    debug!(%error, "No LLM proxy on the notification socket");
+                }
+            }
+        }
+    }
+    let Some(client) = client else {
+        return;
+    };
+    // One read is in flight at a time, and it survives the ticks that poll
+    // `stop`: `recv_request` is not cancel-safe (dropping it part-way through
+    // a frame loses the bytes it consumed and desynchronises the
+    // length-prefixed stream), so the read owns the client and hands it back
+    // with what it read.
+    let mut pending = Box::pin(read_captured_request(client));
+    let mut tick = tokio::time::interval(Duration::from_millis(100));
+    loop {
+        if stop.load(Ordering::SeqCst) {
+            // Drain what the capture already wrote, as the anti-halting
+            // forwarder drains its channel, before the session's terminal
+            // status follows.
+            while let Ok((client, request)) =
+                tokio::time::timeout(CAPTURED_REQUEST_DRAIN_IDLE, &mut pending).await
+            {
+                if forward_captured_request(request, session_id.as_deref(), &feed, sink.as_ref())
+                    .await
+                    .is_break()
+                {
+                    return;
+                }
+                pending.set(read_captured_request(client));
+            }
+            return;
+        }
+        tokio::select! {
+            (client, request) = &mut pending => {
+                if forward_captured_request(request, session_id.as_deref(), &feed, sink.as_ref())
+                    .await
+                    .is_break()
+                {
+                    return;
+                }
+                pending.set(read_captured_request(client));
+            }
+            // Wakes the loop to look at `stop`.
+            _ = tick.tick() => {}
+        }
+    }
+}
+
+/// The next request on the notification socket, with the client that read it.
+async fn read_captured_request(
+    mut client: ah_core::expected_events_client::ExpectedEventsClient,
+) -> (
+    ah_core::expected_events_client::ExpectedEventsClient,
+    Result<
+        ah_core::expected_events_client::ExpectedEventRequest,
+        ah_core::expected_events_client::ExpectedEventsClientError,
+    >,
+) {
+    let request = client.recv_request().await;
+    (client, request)
+}
+
+/// Forward one read of [`forward_captured_llm_requests`]; `Break` when the
+/// socket or the event feed is gone and forwarding ends.
+async fn forward_captured_request(
+    request: Result<
+        ah_core::expected_events_client::ExpectedEventRequest,
+        ah_core::expected_events_client::ExpectedEventsClientError,
+    >,
+    session_id: Option<&str>,
+    feed: &mpsc::Sender<ah_recorder::passthrough_recorder::SessionEventFeed>,
+    sink: Option<&mpsc::Sender<SessionEvent>>,
+) -> std::ops::ControlFlow<()> {
+    match request {
+        Ok(ah_core::expected_events_client::ExpectedEventRequest::LlmApiCall(data)) => {
+            let event = session_event_from_llm_api_call(data, session_id);
+            let tag = ah_recorder::format::session_event_kind_tag(&event);
+            if let Err(error) = forward_passthrough_session_event(feed, sink, event, tag).await {
+                warn!(%error, "Failed to record a captured LLM request");
+                return std::ops::ControlFlow::Break(());
+            }
+            std::ops::ControlFlow::Continue(())
+        }
+        // Expected tool events and the rest belong to the snapshot
+        // machinery, which the passthrough recorder does not run.
+        Ok(_) => std::ops::ControlFlow::Continue(()),
+        Err(ah_core::expected_events_client::ExpectedEventsClientError::ConnectionClosed) => {
+            std::ops::ControlFlow::Break(())
+        }
+        Err(error) => {
+            warn!(%error, "Error receiving from the notification socket");
+            std::ops::ControlFlow::Break(())
+        }
+    }
+}
+
 fn agent_start_args_disable_monitoring(args: &[String]) -> bool {
     args.iter().any(|arg| arg == "--no-monitoring")
 }
@@ -1216,6 +1429,7 @@ mod session_metadata_tests {
             hooks_available: false,
             no_monitoring: false,
             task_manager_socket: None,
+            daemon_unreachable_after: None,
             passthrough: false,
             cmd: None,
             session_socket: None,
@@ -1227,8 +1441,10 @@ mod session_metadata_tests {
             initial_input_submit_delay_ms: 500,
             native_tui_auto_answer: false,
             session_state_dir: None,
+            agent_home: None,
             auto_answer: None,
             safety_prompt_notifier: None,
+            one_shot_agent: None,
         }
     }
 
@@ -2278,6 +2494,36 @@ fn session_event_from_shielding(
     })
 }
 
+/// The `LlmRequest` timestamp of a captured call, in seconds: when the
+/// request STARTED, where the capture measured it, else when its response was
+/// received. A provider refreshes a cached prefix when it processes the
+/// prompt, so the prompt-cache warmth estimate anchors its lifetime at the
+/// request's start (`specs/Inbox-Prioritization.md` § "Anchor"); the
+/// response's arrival is later by the whole generation time.
+fn llm_request_timestamp_secs(data: &ah_core::expected_events_client::LlmApiCallData) -> u64 {
+    let at_ns = if data.request_started_at_ns > 0 {
+        data.request_started_at_ns
+    } else {
+        data.received_at_ns
+    };
+    at_ns / 1_000_000_000
+}
+
+/// The AHR `ProxyRateLimitAbsorbed` prevented-halt event for one request
+/// whose provider overload the proxy absorbed (`specs/Halt-Discovery.md` §
+/// "Provider overload absorption"; `specs/Prevented-Halts-Metric.md`,
+/// "Rate-limit absorbed").
+fn session_event_from_rate_limit_absorbed(
+    data: &ah_core::expected_events_client::RateLimitAbsorbedData,
+) -> SessionEvent {
+    SessionEvent::proxy_rate_limit_absorbed(
+        String::from_utf8_lossy(&data.upstream_request_id).into_owned(),
+        data.attempts,
+        data.cumulative_wait_ms,
+        data.received_at_ns / 1_000_000_000,
+    )
+}
+
 /// The AHR `LlmRequest` for one captured LLM API call.
 ///
 /// `recorder_session_id` is the session this recorder is recording. EP14
@@ -2290,6 +2536,7 @@ fn session_event_from_llm_api_call(
     recorder_session_id: Option<&str>,
 ) -> SessionEvent {
     let usage = token_usage_from_llm_api_call(&data);
+    let timestamp = llm_request_timestamp_secs(&data);
     let non_empty = |bytes: &[u8]| (!bytes.is_empty()).then(|| bytes.to_vec());
     let session_id = non_empty(&data.session_id)
         .or_else(|| recorder_session_id.map(|id| id.as_bytes().to_vec()));
@@ -2309,7 +2556,7 @@ fn session_event_from_llm_api_call(
         // None (unattributed).
         serving_credential_account: non_empty(&data.serving_credential_account),
         is_session_tied,
-        timestamp: data.received_at_ns / 1_000_000_000,
+        timestamp,
         capture: Some(std::sync::Arc::new(
             ah_rest_api_contract::types::SessionLlmRequestCapture {
                 session_id,
@@ -2324,6 +2571,29 @@ fn session_event_from_llm_api_call(
 #[cfg(test)]
 mod request_capture_record_tests {
     use super::*;
+
+    /// HD-AREQ1: the proxy's absorbed-overload notification becomes the AHR
+    /// `ProxyRateLimitAbsorbed` event the prevented-halts metric counts, with
+    /// the request id it dedups on and the episode's attempts and wait.
+    #[test]
+    fn rate_limit_absorbed_notification_becomes_prevented_halt_event() {
+        let data = ah_core::expected_events_client::RateLimitAbsorbedData {
+            session_id: b"sess".to_vec(),
+            upstream_request_id: b"req-7".to_vec(),
+            attempts: 2,
+            cumulative_wait_ms: 3_000,
+            received_at_ns: 42_000_000_000,
+        };
+        match session_event_from_rate_limit_absorbed(&data) {
+            SessionEvent::ProxyRateLimitAbsorbed(event) => {
+                assert_eq!(event.upstream_request_id, b"req-7");
+                assert_eq!(event.attempts, 2);
+                assert_eq!(event.cumulative_wait_ms, 3_000);
+                assert_eq!(event.timestamp, 42);
+            }
+            other => panic!("expected ProxyRateLimitAbsorbed, got {other:?}"),
+        }
+    }
 
     /// EP16: the recorder's reconstruction labels remote compactions as the
     /// proxy does.
@@ -2370,6 +2640,122 @@ mod request_capture_record_tests {
             serving_credential_account: b"primary".to_vec(),
             ..Default::default()
         }
+    }
+
+    /// The event is stamped with the request's start, the prompt-cache
+    /// warmth anchor, and with the response's arrival only when the capture
+    /// measured no start.
+    ///
+    /// @tag inbox-prioritization
+    /// @spec specs/Inbox-Prioritization.md#anchor
+    #[test]
+    fn llm_request_timestamp_is_the_request_start() {
+        let mut data = llm_call(serde_json::json!({"input_tokens": 10, "output_tokens": 1}));
+        data.request_started_at_ns = 1_800_000_000_400_000_000;
+        data.received_at_ns = 1_800_000_090_000_000_000;
+        let SessionEvent::LlmRequest(event) = session_event_from_llm_api_call(data.clone(), None)
+        else {
+            panic!("expected an LlmRequest event");
+        };
+        assert_eq!(event.timestamp, 1_800_000_000);
+        data.request_started_at_ns = 0;
+        let SessionEvent::LlmRequest(event) = session_event_from_llm_api_call(data, None) else {
+            panic!("expected an LlmRequest event");
+        };
+        assert_eq!(event.timestamp, 1_800_000_090);
+    }
+
+    /// The captured requests still buffered on the notification socket when
+    /// the recorder signals stop all reach the recording and the session, in
+    /// order: the last request of a turn is the prompt-cache warmth anchor.
+    /// The recording feed (capacity 1, unread until stop is set) holds the
+    /// forwarder on the second request, so the later ones are provably unread
+    /// when stop is signalled. A real IPC socket carries real frames, and the
+    /// forwarder's channels are the real ones; nothing is mocked.
+    ///
+    /// @tag inbox-prioritization
+    /// @spec specs/Inbox-Prioritization.md#anchor
+    #[tokio::test]
+    async fn captured_requests_buffered_at_stop_are_all_forwarded() {
+        use ssz::Encode as _;
+        use tokio::io::AsyncWriteExt as _;
+
+        const REQUESTS: usize = 4;
+        const PATIENCE: Duration = Duration::from_secs(10);
+        let model_of = |event: SessionEvent| match event {
+            SessionEvent::LlmRequest(event) => String::from_utf8(event.model).expect("utf-8 model"),
+            other => panic!("expected an LlmRequest event, got {other:?}"),
+        };
+
+        let scope =
+            allocate_scoped_recorder_socket("notify-drain-", "events.sock").expect("socket path");
+        let mut listener =
+            ah_ipc::IpcListener::bind(scope.path()).expect("bind the notification socket");
+        let (feed_tx, mut feed_rx) = mpsc::channel(1);
+        let (sink_tx, mut sink_rx) = mpsc::channel(REQUESTS);
+        let stop = Arc::new(AtomicBool::new(false));
+        let forwarder = tokio::spawn(forward_captured_llm_requests(
+            scope.path().to_string_lossy().into_owned(),
+            Some("drain-session".to_string()),
+            feed_tx,
+            Some(sink_tx),
+            Arc::clone(&stop),
+        ));
+        let mut capture = tokio::time::timeout(PATIENCE, listener.accept())
+            .await
+            .expect("the forwarder connects")
+            .expect("accept the forwarder");
+        for index in 0..REQUESTS {
+            let mut data = llm_call(serde_json::json!({"input_tokens": 10, "output_tokens": 1}));
+            data.model = format!("model-{index}").into_bytes();
+            let frame = ah_core::expected_events_client::ExpectedEventRequest::LlmApiCall(data)
+                .as_ssz_bytes();
+            let length = u32::try_from(frame.len()).expect("frame length");
+            capture.write_all(&length.to_le_bytes()).await.expect("write frame length");
+            capture.write_all(&frame).await.expect("write frame");
+        }
+        capture.flush().await.expect("flush frames");
+
+        // The first request fills the feed; the forwarder now waits on it,
+        // with the rest unread on the socket.
+        let first = tokio::time::timeout(PATIENCE, sink_rx.recv())
+            .await
+            .expect("the first request is forwarded")
+            .expect("the sink is open");
+        stop.store(true, Ordering::SeqCst);
+
+        // The capture keeps the socket open, as a capture proxy does when its
+        // agent has just exited; the forwarder ends by itself.
+        let feed_reader = tokio::spawn(async move {
+            let mut recorded = 0;
+            while feed_rx.recv().await.is_some() {
+                recorded += 1;
+            }
+            recorded
+        });
+        let mut models = vec![model_of(first)];
+        while let Some(event) = tokio::time::timeout(PATIENCE, sink_rx.recv())
+            .await
+            .expect("the forwarder finishes")
+        {
+            models.push(model_of(event));
+        }
+        tokio::time::timeout(PATIENCE, forwarder)
+            .await
+            .expect("the forwarder returns")
+            .expect("the forwarder does not panic");
+
+        let expected: Vec<String> = (0..REQUESTS).map(|index| format!("model-{index}")).collect();
+        assert_eq!(
+            models, expected,
+            "every buffered request reaches the session"
+        );
+        assert_eq!(
+            feed_reader.await.expect("feed reader"),
+            REQUESTS,
+            "every buffered request reaches the recording"
+        );
+        drop(capture);
     }
 
     /// EP14: a capture that names no session is attributed to the session the
@@ -2939,6 +3325,44 @@ mod request_capture_record_tests {
         assert!(event.usage.is_some());
     }
 
+    /// A recorded direct launcher of a capturable agent (the REST executor's
+    /// `ah claude --no-record ...`) gets the recorder's notification socket
+    /// too; other commands and launchers do not.
+    ///
+    /// @tag inbox-prioritization
+    /// @spec specs/LLM-Request-Capture.md
+    #[test]
+    fn recorder_auto_socket_covers_direct_capture_launchers() {
+        let args = |words: &[&str]| words.iter().map(|word| word.to_string()).collect::<Vec<_>>();
+        assert!(command_is_ah_capture_launcher(
+            "/home/u/.cache/ah/target/debug/ah",
+            &args(&[
+                "claude",
+                "--no-record",
+                "--model",
+                "claude-sonnet-4-5",
+                "hi"
+            ])
+        ));
+        assert!(command_is_ah_capture_launcher(
+            "ah",
+            &args(&["codex", "--no-record"])
+        ));
+        assert!(!command_is_ah_capture_launcher(
+            "ah",
+            &args(&["session", "list"])
+        ));
+        assert!(!command_is_ah_capture_launcher(
+            "ah",
+            &args(&["agent", "start"])
+        ));
+        assert!(!command_is_ah_capture_launcher(
+            "claude",
+            &args(&["--no-record"])
+        ));
+        assert!(!command_is_ah_capture_launcher("ah", &[]));
+    }
+
     #[test]
     fn recorder_auto_socket_detection_is_limited_to_agent_start() {
         assert!(command_is_ah_agent_start(
@@ -3425,6 +3849,17 @@ pub struct RecordArgs {
     #[arg(long, value_name = "PATH")]
     pub task_manager_socket: Option<String>,
 
+    /// How long an attempt to start the local daemon took that already failed
+    /// in this process — set by an in-process caller, never a flag.
+    ///
+    /// A recorded foreground launch starts the daemon before it registers its
+    /// session row; when that fails, this recorder's daemon client starts
+    /// inside the failure's backoff window instead of repeating the same
+    /// discovery before the first event
+    /// (`ah_server::recorder::DaemonSessionClient::defer_discovery_after_failure`).
+    #[arg(skip)]
+    pub daemon_unreachable_after: Option<std::time::Duration>,
+
     /// Enable passthrough mode (shim-launched); exposes session socket for followers
     #[arg(long, default_value_t = false)]
     pub passthrough: bool,
@@ -3583,6 +4018,33 @@ pub struct RecordArgs {
     )]
     pub auto_answer: Option<Vec<ah_domain_types::AutoAnswerCategory>>,
 
+    /// The HOME the agent will really be presented, as the LAUNCHER resolved
+    /// it (milestone S4 of `specs/Agent-Safety-Prompts.md`).
+    ///
+    /// The recorder cannot see it otherwise, and that matters for exactly one
+    /// reason: a launcher that provisions an isolated home *inside* its own
+    /// launch (`AgentLaunchConfig::uses_isolated_home`) presents a home the
+    /// recorded child's `--env HOME=...` does not name, so the session's
+    /// removal policy would protect the recorder's home instead of the
+    /// agent's. The agent's home would then be covered only by the
+    /// writable-root rule — a removal outside every writable root is denied —
+    /// rather than as a critical path with its own criticality, which is what
+    /// the spec's `Criticality::Home` is for.
+    ///
+    /// It is the launcher's *resolved* path, not a flag: the launcher derives
+    /// it the same way `ah agent start` does
+    /// (`AgentStartArgs::managed_agent_home_path`), one level before it spawns
+    /// the recorder. Unset means the recorder falls back to what the child's
+    /// environment names, which is the right answer whenever the launcher is
+    /// told the home with `--env HOME=...`.
+    #[arg(
+        long = "agent-home",
+        value_name = "DIR",
+        hide = true,
+        env = "AH_AGENT_HOME"
+    )]
+    pub agent_home: Option<String>,
+
     /// The Class 1 publisher a safety prompt the gate refused is announced
     /// through, resolved by the launcher the way `anti_halting` is.
     ///
@@ -3591,6 +4053,17 @@ pub struct RecordArgs {
     /// loudly when it parks one without a channel.
     #[arg(skip)]
     pub safety_prompt_notifier: Option<crate::session_safety::SafetyPromptNotifierHandle>,
+
+    /// The agent of a one-shot launch, whose output the recorder watches
+    /// (`specs/CLI/direct-launchers.md` § "One-shot launches fail fast",
+    /// [`ah_agents::one_shot::OneShotOutputWatch`]). When the agent prints
+    /// its login prompt the recorder stops it and fails with a message saying
+    /// how to log in; when it prints nothing for a long time the recorder
+    /// stops it the same way if its one-shot mode streams its output
+    /// (OpenCode), and otherwise says so once. `None` (every interactive
+    /// launch) watches nothing.
+    #[arg(skip)]
+    pub one_shot_agent: Option<ah_domain_types::AgentSoftware>,
 
     /// The remote LLM proxy the recorded launch routes through, as the JSON
     /// object [`RecordedLlmProxy`] (`{"url", "capture_session_id"}`), recorded
@@ -3751,17 +4224,48 @@ fn daemon_control_socket_path_for_recording() -> PathBuf {
         .unwrap_or_else(ah_server::paths::default_control_socket_path)
 }
 
-fn open_daemon_session_client(session_id: &str) -> ah_server::recorder::DaemonSessionClient {
+/// The daemon discovery a recorder that reports to the local daemon runs
+/// ([`ah_server::recorder::DaemonSessionClient`]): its PID file, control
+/// socket and the `daemon serve` command it starts one with, accepting any
+/// daemon payload that is running (a recorder never replaces a daemon).
+///
+/// For a command the recorder records that must reach the same daemon
+/// before the recorder's first event does — `ah agent start` registering the
+/// session row it runs in — without racing the recorder's own start: both
+/// discoveries take the same per-PID-file spawn lock, so one starts the daemon
+/// and the other joins it.
+#[must_use]
+pub fn recording_daemon_ensure_options() -> ah_server::client::EnsureDaemonOptions {
+    let (spawn_args, spawn_env) = daemon_spawn_args_for_recording();
+    ah_server::client::EnsureDaemonOptions {
+        pid_file_path: daemon_pid_file_path_for_recording(),
+        control_sock_path: daemon_control_socket_path_for_recording(),
+        spawn_args,
+        spawn_env,
+        expected_version: None,
+        version_match: ah_server::client::PayloadVersionMatch::Exact,
+        overall_timeout: ah_server::client::DEFAULT_DAEMON_DISCOVERY_TIMEOUT,
+    }
+}
+
+fn open_daemon_session_client(
+    session_id: &str,
+    daemon_unreachable_after: Option<std::time::Duration>,
+) -> ah_server::recorder::DaemonSessionClient {
     let pid_file_path = daemon_pid_file_path_for_recording();
     let control_sock_path = daemon_control_socket_path_for_recording();
     let (spawn_args, spawn_env) = daemon_spawn_args_for_recording();
-    ah_server::recorder::DaemonSessionClient::open(
+    let mut client = ah_server::recorder::DaemonSessionClient::open(
         session_id.to_string(),
         pid_file_path,
         control_sock_path,
         spawn_args,
         spawn_env,
-    )
+    );
+    if let Some(cost) = daemon_unreachable_after {
+        client.defer_discovery_after_failure(cost);
+    }
+    client
 }
 
 async fn send_daemon_session_event_best_effort(
@@ -3791,17 +4295,28 @@ struct PassthroughSessionEventForwarder {
 const PASSTHROUGH_EVENT_FORWARDER_CAPACITY: usize = 512;
 
 impl PassthroughSessionEventForwarder {
-    async fn start(task_manager_socket: &str, session_id: &str) -> Result<Self> {
+    async fn start(
+        task_manager_socket: &str,
+        session_id: &str,
+        daemon_unreachable_after: Option<std::time::Duration>,
+    ) -> Result<Self> {
         let prefer_direct = std::env::var("AH_TASK_MANAGER_DIRECT_SOCKET")
             .ok()
             .is_some_and(|value| value == "1" || value.eq_ignore_ascii_case("true"));
-        Self::start_with_mode(task_manager_socket, session_id, prefer_direct).await
+        Self::start_with_mode(
+            task_manager_socket,
+            session_id,
+            prefer_direct,
+            daemon_unreachable_after,
+        )
+        .await
     }
 
     async fn start_with_mode(
         task_manager_socket: &str,
         session_id: &str,
         prefer_direct: bool,
+        daemon_unreachable_after: Option<std::time::Duration>,
     ) -> Result<Self> {
         let (sender, mut receiver) =
             mpsc::channel::<SessionEvent>(PASSTHROUGH_EVENT_FORWARDER_CAPACITY);
@@ -3843,7 +4358,7 @@ impl PassthroughSessionEventForwarder {
                 }
             })
         } else {
-            let mut client = open_daemon_session_client(session_id);
+            let mut client = open_daemon_session_client(session_id, daemon_unreachable_after);
             let session_id = session_id.to_owned();
             tokio::spawn(async move {
                 while let Some(event) = receiver.recv().await {
@@ -5812,6 +6327,14 @@ pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
     if let Some(ref session_id) = args.session_id {
         env_vars.push(("AH_SESSION_ID".to_string(), session_id.clone()));
     }
+    // The captured LLM requests reach the session as `LlmRequest` events
+    // through this socket (forwarded below, once the event feed exists).
+    let (passthrough_notification_socket, _passthrough_notification_scope) =
+        recorder_notification_socket(&args)?;
+    if let Some(socket) = &passthrough_notification_socket {
+        env_vars.push(("AH_NOTIFICATION_SOCKET".to_string(), socket.clone()));
+    }
+    let llm_request_session_id = args.session_id.clone();
 
     // REST-owned sessions request direct delivery to the REST task-manager
     // socket. Standalone recordings retain daemon reconnect-with-resume. Both
@@ -5822,6 +6345,7 @@ pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
             PassthroughSessionEventForwarder::start(
                 socket,
                 args.session_id.as_deref().unwrap_or("unknown"),
+                args.daemon_unreachable_after,
             )
             .await?,
         ),
@@ -6109,6 +6633,15 @@ pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
     // recorder's fusion buffer. The remote path never enters this branch.
     let session_watcher_stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let feed_tx = recorder.session_event_feed_sender_with_source_stop(session_watcher_stop.clone());
+    let llm_request_forwarder = passthrough_notification_socket.map(|socket| {
+        tokio::spawn(forward_captured_llm_requests(
+            socket,
+            llm_request_session_id,
+            feed_tx.clone(),
+            event_forwarder.as_ref().map(|forwarder| forwarder.sender()),
+            session_watcher_stop.clone(),
+        ))
+    });
     let hook_feed = feed_tx.clone();
     let hook_events = event_forwarder.as_ref().map(|sink| sink.sender());
     let hook_stop = session_watcher_stop.clone();
@@ -6371,6 +6904,10 @@ pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
         bridge.shutdown().await;
     }
     if let Some(forwarder) = anti_halting_forwarder {
+        let _ = tokio::time::timeout(Duration::from_secs(5), forwarder).await;
+    }
+    // Every captured request reaches the session before its terminal status.
+    if let Some(forwarder) = llm_request_forwarder {
         let _ = tokio::time::timeout(Duration::from_secs(5), forwarder).await;
     }
 
@@ -6903,36 +7440,8 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
     // Expected-event notification settings are needed before command-trace
     // setup so the recorder can avoid injecting the shim when protocol
     // ToolResult or terminal-marker snapshots are the configured mechanism.
-    let mut notification_socket_scope = None;
-    let auto_notification_socket_path = if !args.no_monitoring
-        && RequestCaptureSetting::from_env(request_capture::process_env)
-            != RequestCaptureSetting::Disabled
-        && !request_capture::request_capture_nested(request_capture::process_env)
-        && args.notification_socket.is_none()
-        && env::var_os("AH_NOTIFICATION_SOCKET").is_none()
-        && command_is_ah_agent_start(&args.command, &args.args)
-        && agent_start_args_have_request_capture_target(&args.args)
-        && !agent_start_args_disable_monitoring(&args.args)
-        && request_capture_wrapper_prereqs_available()
-    {
-        let scope = allocate_scoped_recorder_socket("notify-", "events.sock")
-            .context("Failed to allocate notification socket endpoint")?;
-        let path = scope.path().to_string_lossy().into_owned();
-        notification_socket_scope = Some(scope);
-        Some(path)
-    } else {
-        None
-    };
-    let _notification_socket_scope = notification_socket_scope;
-
-    let notification_socket_path = if args.no_monitoring {
-        None
-    } else {
-        args.notification_socket
-            .clone()
-            .or_else(|| env::var("AH_NOTIFICATION_SOCKET").ok())
-            .or(auto_notification_socket_path)
-    };
+    let (notification_socket_path, _notification_socket_scope) =
+        recorder_notification_socket(&args)?;
     let has_notification_socket = notification_socket_path.is_some();
     if let Some(socket_path) = notification_socket_path.as_ref() {
         pty_config.env_vars.push(("AH_NOTIFICATION_SOCKET".into(), socket_path.clone()));
@@ -7074,10 +7583,32 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
     // attaching the policy have to happen together, which is why both are
     // decided here, before the bridge starts and long before the agent can
     // run anything. @spec specs/Agent-Safety-Prompts.md § "Exec-time veto"
-    let mut session_safety = crate::session_safety::SessionSafety::prepare(
+    //
+    // The headless surface's transport is allocated here too, with the same
+    // allocator and the same `sun_path` budget as the session's other
+    // endpoints. It is only a PATH at this point: nothing listens on it until
+    // the enforcement self-test has run, because the gate the host-side server
+    // answers under has to carry that measurement
+    // (`SessionSafety::serve_headless_gate`). The owner must outlive the
+    // server, which is why it is bound to a name here rather than inlined.
+    let safety_prompt_socket_scope =
+        match allocate_scoped_recorder_socket("safety-", "safety-prompt.sock") {
+            Ok(scope) => Some(scope),
+            Err(e) => {
+                warn!(
+                    error = %e,
+                    "could not allocate this session's safety-prompt endpoint; a headless agent \
+                     gets no permission-prompt host and its safety prompts are denied rather \
+                     than answered"
+                );
+                None
+            }
+        };
+    let mut session_safety = crate::session_safety::SessionSafety::prepare_with_headless_socket(
         &args,
         workspace_root.as_deref(),
         &cmdtrace_socket_path,
+        safety_prompt_socket_scope.as_ref().map(|scope| scope.path()),
     );
     let mut cmdtrace_bridge_config = CommandTraceBridgeConfig::new(cmdtrace_socket_path.clone());
     if let Some(policy) = session_safety.as_ref().map(|safety| safety.policy.clone()) {
@@ -7202,6 +7733,12 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
         if inject_command_trace_shim {
             pty_config.env_vars.extend(safety.child_env());
             safety.run_self_test(&pty_config.env_vars);
+            // After the self-test, never before: the host-side gate answers
+            // under the gate this process built, and that gate carries the
+            // verdict measured just now rather than reading it back off a
+            // directory (specs/Agent-Safety-Prompts.md § "Who may write the
+            // evidence").
+            safety.serve_headless_gate();
         } else {
             warn!(
                 session_id = ?args.session_id,
@@ -7287,6 +7824,7 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
         let session_id = args.session_id.as_ref().cloned().unwrap_or_else(|| "unknown".to_string());
         Some(DaemonEventForwarder::new(open_daemon_session_client(
             &session_id,
+            args.daemon_unreachable_after,
         )))
     } else {
         None
@@ -7660,6 +8198,10 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                                 data,
                                 llm_request_session_id.as_deref(),
                             ));
+                        }
+                        Ok(ah_core::expected_events_client::ExpectedEventRequest::RateLimitAbsorbed(data)) => {
+                            let _ = llm_request_event_tx
+                                .send(session_event_from_rate_limit_absorbed(&data));
                         }
                         Ok(ah_core::expected_events_client::ExpectedEventRequest::Shielding(data)) => {
                             use ah_core::expected_events_client::shielding_event_kinds as kinds;
@@ -8569,6 +9111,18 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
     let mut tui_offer_tick = tokio::time::interval(crate::notification_inject::OFFER_INTERVAL);
     tui_offer_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
+    // HL11: a one-shot launch's output watch (`args.one_shot_agent`). A login
+    // prompt stops the agent and fails the recording with a message saying how
+    // to log in; a long silence is reported once. Nobody can answer either in
+    // a one-shot launch, and the first fleet matrix measured both as waits
+    // until the caller's 300 s timeout.
+    let mut one_shot_watch = args.one_shot_agent.map(|agent| {
+        ah_agents::one_shot::OneShotOutputWatch::new(agent, std::time::Instant::now())
+    });
+    let mut one_shot_refusal: Option<String> = None;
+    let mut one_shot_tick = tokio::time::interval(std::time::Duration::from_secs(1));
+    one_shot_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
     // Main event loop - handle PTY events, IPC events, and user input. Re-render only
     // when something happened that could have changed what we display.
     let mut agent_event_idx: u32 = 1;
@@ -9339,6 +9893,42 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
             // FM1: periodically flush fusion items whose correlation counterpart
             // never arrived (e.g. a ToolUse with no shim snapshot for a read-only
             // tool), so they are not stranded until session end.
+            _ = one_shot_tick.tick(), if one_shot_watch.is_some() && !exited => {
+                let verdict = one_shot_watch
+                    .as_mut()
+                    .and_then(|watch| watch.silence(std::time::Instant::now()));
+                match verdict {
+                    // An agent whose one-shot mode streams its output and has
+                    // printed nothing is stuck: stop it and fail the launch
+                    // with the message, as for a login prompt.
+                    Some(ah_agents::one_shot::OneShotSilence::Stop(message)) => {
+                        if one_shot_refusal.is_none() {
+                            warn!(agent_pid = ?agent_pid, "{message}");
+                            arm_recorded_child_termination(
+                                &mut session,
+                                agent_pid,
+                                15,
+                                &mut termination_deadline,
+                            );
+                            one_shot_refusal = Some(message);
+                        }
+                    }
+                    Some(ah_agents::one_shot::OneShotSilence::Report(diagnostic)) => {
+                        warn!("{diagnostic}");
+                        // Written beside the agent's output only when no viewer
+                        // owns the terminal.
+                        // The user's notice (the "CLI user interface output"
+                        // escape hatch of `specs/Logging-Guidelines.md`).
+                        if viewer_setup.is_none() {
+                            #[allow(clippy::disallowed_methods)]
+                            {
+                                eprintln!("{diagnostic}");
+                            }
+                        }
+                    }
+                    None => {}
+                }
+            }
             _ = fusion_flush_tick.tick(), if session_watcher_active => {
                 if use_settle_heuristic {
                     if let Some(event) = turn_settle.settled(std::time::Instant::now()) {
@@ -9892,6 +10482,26 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                                     sock.broadcast(framed);
                                 }
                                 _ => {}
+                            }
+                        }
+
+                        if let (Some(watch), PtyEvent::Data(data)) =
+                            (one_shot_watch.as_mut(), &pty_event)
+                        {
+                            if let Some(message) = watch.observe(data, std::time::Instant::now()) {
+                                if one_shot_refusal.is_none() && !exited {
+                                    warn!(
+                                        agent_pid = ?agent_pid,
+                                        "{message}; stopping the one-shot launch"
+                                    );
+                                    arm_recorded_child_termination(
+                                        &mut session,
+                                        agent_pid,
+                                        15,
+                                        &mut termination_deadline,
+                                    );
+                                    one_shot_refusal = Some(message);
+                                }
                             }
                         }
 
@@ -10533,6 +11143,13 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
     // Drain any pending SessionEvents to the daemon before returning.
     if let Some(client) = daemon_client.take() {
         let _ = client.close().await;
+    }
+
+    // The agent was stopped at its login prompt, or after a long silence in a
+    // one-shot mode that streams its output: that, not the signal's exit
+    // status, is why the launch failed.
+    if let Some(message) = one_shot_refusal {
+        anyhow::bail!(message);
     }
 
     validate_recorded_process_exit(
@@ -13780,6 +14397,7 @@ mod passthrough_session_event_forwarder_tests {
             socket_path.to_str().expect("UTF-8 test socket path"),
             session_id,
             true,
+            None,
         )
         .await?;
         let mut stream = listener.accept().await?;

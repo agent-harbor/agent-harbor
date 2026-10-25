@@ -76,6 +76,8 @@ pub mod task_manager;
 pub mod task_manager_ipc;
 pub mod task_manager_wire;
 pub mod telegram_channel;
+#[cfg(test)]
+mod test_env;
 pub mod user_home;
 pub mod webui_channel;
 pub mod workspace;

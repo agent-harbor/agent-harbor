@@ -878,6 +878,7 @@ mod tests {
 
     #[cfg(not(target_os = "macos"))]
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn reset_fskitd_reports_unsupported_platform() {
         let _log_path = write_test_log(
             "reset-fskitd-unsupported-platform",

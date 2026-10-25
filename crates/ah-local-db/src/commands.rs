@@ -1508,6 +1508,43 @@ mod tests {
         assert_eq!(c.unwrap().attempt_count, 2, "attempt bumped on redelivery");
     }
 
+    /// A live gateway keeps its claim on a long call alive: an extended claim
+    /// survives the reclaim pass that would otherwise redeliver it, while a
+    /// stale owner — whose claim a peer already took — extends nothing.
+    #[tokio::test]
+    async fn an_extended_claim_is_not_reclaimed_and_only_its_owner_extends_it() {
+        let db = Database::open_in_memory().await.unwrap();
+        let store = CommandStore::new(db.pool());
+        store.enqueue(&cmd("long", "e1")).await.unwrap();
+        // Claimed with an already-expired TTL: without a keep-alive the next
+        // pass would reclaim it.
+        store.claim_next_for("A", &owns("e1"), -10).await.unwrap().expect("A claims");
+        assert!(store.mark_sent("long", "A").await.unwrap());
+        assert!(store.renew_claim("long", "A", 60).await.unwrap());
+        assert!(
+            store.claim_next_for("B", &owns("e1"), 60).await.unwrap().is_none(),
+            "an extended claim is not reclaimed and redelivered"
+        );
+        assert_eq!(
+            store.state_of("long").await.unwrap(),
+            Some(CommandState::Sent)
+        );
+        assert!(
+            !store.renew_claim("long", "B", 60).await.unwrap(),
+            "only the claim's owner extends it"
+        );
+
+        // Once A's claim lapses and B takes it, A extends nothing.
+        store.set_claim_deadline_for_test("long", -10).await.unwrap();
+        store.claim_next_for("B", &owns("e1"), 60).await.unwrap().expect("B re-claims");
+        assert!(!store.renew_claim("long", "A", 60).await.unwrap());
+        store.mark_succeeded("long", Some("{}"), "B").await.unwrap();
+        assert!(
+            !store.renew_claim("long", "B", 60).await.unwrap(),
+            "a finished command holds no claim to extend"
+        );
+    }
+
     /// Fix #3: after a peer reclaims + re-claims an expired-claim command, the
     /// original (stale) gateway's late `mark_succeeded` is fenced (NotOwner /
     /// no-op) and the row reflects the PEER's state, never the loser's.

@@ -398,6 +398,24 @@ impl AntiGravitySessionWatcher {
         self.parse_entry(line_offset, json_line)
     }
 
+    /// Convert one complete record of this watcher's source, without running
+    /// the watch loop: a transcript line, or a store step rendered by
+    /// [`trajectory::read_store`].
+    ///
+    /// The records of one source go through one watcher, in source order, so
+    /// they share its call pairing; a record's events then depend only on it,
+    /// the records before it and the conversation database the pairing may
+    /// consult. `ah session import` converts a session record by record this
+    /// way, so it can keep every record that yields no event
+    /// (`specs/Fleet-Session-Archive.md` §3 "Upload format").
+    pub fn convert_line(
+        &self,
+        line_offset: u64,
+        json_line: &str,
+    ) -> SessionWatcherResult<Vec<SessionFileEvent>> {
+        self.parse_entry(line_offset, json_line)
+    }
+
     /// Parse a transcript line (or a rendered store record) into zero or
     /// more events.
     fn parse_entry(
@@ -1101,6 +1119,7 @@ mod tests {
     /// USER_INPUT shape rather than the `{"type":"user"}` an earlier revision
     /// invented.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_antigravity_parse_user_message() {
         let watcher = AntiGravitySessionWatcher::new(PathBuf::from("/tmp/transcript.jsonl"));
         let json = r#"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-07-17T11:59:54Z","content":"<USER_REQUEST>\nhello world\n</USER_REQUEST>"}"#;
@@ -1118,6 +1137,7 @@ mod tests {
     /// single "tool result" discriminator and no tool-call id, so results pair
     /// with their call positionally.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_antigravity_parse_tool_result() {
         let watcher = AntiGravitySessionWatcher::new(PathBuf::from("/tmp/transcript.jsonl"));
         let json = r#"{"step_index":11,"source":"MODEL","type":"RUN_COMMAND","status":"DONE","created_at":"2026-07-17T11:59:59Z","content":"the command completed successfully"}"#;
@@ -1142,6 +1162,7 @@ mod tests {
     /// ERROR_MESSAGE is a SYSTEM retry diagnostic without a tool-call identity;
     /// it must not fabricate a failed tool result for the preceding call.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_antigravity_parse_error_entry() {
         let log_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("target/test-logs/antigravity-session-watcher");
@@ -1172,6 +1193,7 @@ mod tests {
     /// M8: assistant turns must parse out of the real transcript shape —
     /// prose, reasoning, and calls all arrive on one PLANNER_RESPONSE line.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_agy_parse_assistant_message() {
         let watcher = AntiGravitySessionWatcher::new(PathBuf::from("transcript.jsonl"));
         let line = r#"{"step_index":2,"source":"MODEL","type":"PLANNER_RESPONSE",
@@ -1207,6 +1229,7 @@ mod tests {
     /// that replayed the metadata block would feed a stale clock back as user
     /// intent.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_agy_unwraps_user_request_envelope() {
         let watcher = AntiGravitySessionWatcher::new(PathBuf::from("transcript.jsonl"));
         let line = r#"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-07-17T11:59:54Z","content":"<USER_REQUEST>\nFix the bug\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nThe current local time is: 2026-07-17T14:59:54+03:00\n</ADDITIONAL_METADATA>"}"#;
@@ -1223,6 +1246,7 @@ mod tests {
     /// would bury genuinely unrecognized entries under tens of thousands of
     /// events.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_agy_ignores_prompt_scaffolding() {
         let watcher = AntiGravitySessionWatcher::new(PathBuf::from("transcript.jsonl"));
         for entry_type in ["SYSTEM_MESSAGE", "CHECKPOINT", "CONVERSATION_HISTORY"] {
@@ -1358,6 +1382,7 @@ mod tests {
     /// the call it made pairs with the call the conversation database
     /// records on the result's step.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn m9_cleared_planner_steps_call_is_recovered_from_the_database() {
         let log = TestLog::new("m9-cleared-planner-recovered");
         let dir = tempfile::tempdir().expect("tempdir");
@@ -1397,6 +1422,7 @@ mod tests {
     /// M9: without a database the transcript still converts, and the result
     /// whose call was cleared is kept as a result without its call.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn m9_without_a_database_the_result_is_kept_without_its_call() {
         let log = TestLog::new("m9-cleared-planner-no-database");
         let dir = tempfile::tempdir().expect("tempdir");
@@ -1419,6 +1445,7 @@ mod tests {
     /// M9: every step type that converts to nothing names its reason, and
     /// the cleared planner step is one of them, not `Unknown`.
     #[test]
+    #[serial_test::parallel(env)]
     fn m9_skipped_steps_name_their_reason() {
         let log = TestLog::new("m9-skipped-steps-name-their-reason");
         let reason = |line: &str| {
@@ -1456,6 +1483,7 @@ mod tests {
     /// 43, holds counts and no text) is context the harness injects, named
     /// as such, and converts to nothing rather than `Unknown`.
     #[test]
+    #[serial_test::parallel(env)]
     fn m7_retrieve_memory_steps_are_injected_context() {
         let line = r#"{"step_index":4,"source":"SYSTEM","type":"RETRIEVE_MEMORY","status":"DONE","record_origin":"conversation-protobuf"}"#;
         assert_eq!(
@@ -1475,6 +1503,7 @@ mod tests {
     /// counts them as `ignored`. An `ERROR_MESSAGE` that answers a call is
     /// the call's failed result, and names none.
     #[test]
+    #[serial_test::parallel(env)]
     fn class10_system_checkpoint_and_error_steps_name_their_reason() {
         let reason = |line: &str| {
             AntiGravitySessionWatcher::no_event_reason(&serde_json::from_str(line).unwrap())
@@ -1513,6 +1542,7 @@ mod tests {
     /// A planner step with two calls: its results take the calls in order,
     /// each under its own positional ID.
     #[test]
+    #[serial_test::parallel(env)]
     fn results_take_a_multi_call_steps_calls_in_order() {
         let log = TestLog::new("results-take-multi-call-steps-calls-in-order");
         let watcher = AntiGravitySessionWatcher::new(PathBuf::from("transcript.jsonl"));
@@ -1547,6 +1577,7 @@ mod tests {
     /// earlier call stays unanswered rather than taking a result that is not
     /// its own.
     #[test]
+    #[serial_test::parallel(env)]
     fn a_result_after_a_cleared_planner_step_takes_no_earlier_call() {
         let log = TestLog::new("result-after-cleared-planner-takes-no-earlier-call");
         let watcher = AntiGravitySessionWatcher::new(PathBuf::from("transcript.jsonl"));
@@ -1579,6 +1610,7 @@ mod tests {
     /// with the language server's key) ends with an error instead of
     /// retrying the store forever.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn a_complete_read_of_an_undecryptable_store_fails_instead_of_waiting() {
         let log = TestLog::new("complete-read-of-undecryptable-store");
         let dir = tempfile::tempdir().expect("tempdir");
@@ -1606,6 +1638,7 @@ mod tests {
     /// A tool step the user ran in the IDE answers no call; it is an
     /// execution of its own, not an orphan.
     #[test]
+    #[serial_test::parallel(env)]
     fn a_user_run_tool_step_is_its_own_execution() {
         let log = TestLog::new("user-run-tool-step-is-its-own-execution");
         let watcher = AntiGravitySessionWatcher::new(PathBuf::from("transcript.jsonl"));
@@ -1736,6 +1769,7 @@ mod tests {
     /// the store's call IDs, the cleared planner step's call taken from its
     /// answer, and the original step times.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn m5_a_database_only_conversation_converts_from_its_steps() {
         let log = TestLog::new("m5-database-only");
         let dir = tempfile::tempdir().expect("tempdir");
@@ -1760,6 +1794,7 @@ mod tests {
     /// M4 (failed before the fix: a `.pb` was never read): the IDE's sealed
     /// trajectory converts like a database.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn m4_a_sealed_ide_trajectory_converts_from_its_steps() {
         let log = TestLog::new("m4-sealed-trajectory");
         let dir = tempfile::tempdir().expect("tempdir");
@@ -1855,6 +1890,7 @@ mod tests {
     /// cleared and the step it does not hold. The cleared planner step's
     /// call is not announced twice: the store names it on the file read.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn a_store_is_filled_from_the_transcript_beside_it() {
         let log = TestLog::new("store-filled-from-lossy-transcript");
         let dir = tempfile::tempdir().expect("tempdir");
@@ -1903,6 +1939,7 @@ mod tests {
     /// and file content were lost): a store in the IDE's root is filled from
     /// the lossy transcript the CLI wrote in its own root.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn a_store_is_filled_from_the_transcript_in_another_root() {
         let log = TestLog::new("store-filled-across-roots");
         let dir = tempfile::tempdir().expect("tempdir");
@@ -1947,6 +1984,7 @@ mod tests {
     /// transcript's. The recorded call accounts for one of the two, so each
     /// call is announced exactly once.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn a_call_matched_by_nothing_exact_is_still_announced_once() {
         let log = TestLog::new("store-call-announced-once");
         let dir = tempfile::tempdir().expect("tempdir");
@@ -2033,6 +2071,7 @@ mod tests {
     /// before the fix: the read ended with an error): the transcript beside
     /// it is read instead, and the store's failure is counted.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn an_unreadable_store_falls_back_to_the_transcript_beside_it() {
         let log = TestLog::new("unreadable-store-falls-back-to-transcript");
         let dir = tempfile::tempdir().expect("tempdir");

@@ -954,7 +954,12 @@ To guarantee that `ah agent monitor` is started under the agent harness's own
 stream watcher without relying on the model remembering a system-prompt
 instruction, the LLM API proxy performs a **first-response monitor bootstrap**
 on the session's first main-loop request whenever the agent's version-pinned
-capability record declares a background stream-watching tool:
+capability record declares a background stream-watching tool. A one-shot
+launch (`claude -p`, `--non-interactive`, …) is never bootstrapped, and gets
+no Active Proxy note or TUI injection either: Claude Code's print mode waits
+for the background watch and answers its expiry and events with new turns,
+and a one-shot launch must end after its answer
+([CLI/direct-launchers.md § One-shot launches end after the answer](CLI/direct-launchers.md#one-shot-launches-end-after-the-answer)):
 
 1. **Intercept Request #1**: When the session's own top-level agent loop sends
    its first LLM request through `llm-api-proxy`, and the session's own

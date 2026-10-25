@@ -37,7 +37,7 @@
 //! applies to"): an agent listed in `llm-proxy.direct-agents` is never routed
 //! ([`resolve_for_launch`]), and with `llm-proxy.unserved-agents = "direct"`
 //! an agent the proxy answers `remote_proxy_no_account` for launches directly
-//! ([`settle_unserved_agent`]). Both announce themselves on stderr.
+//! ([`open_capture_session`]). Both announce themselves on stderr.
 
 use std::path::{Path, PathBuf};
 
@@ -69,10 +69,39 @@ pub struct RemoteLlmProxyLaunch {
     config: std::sync::Arc<crate::config::ConfigResult>,
     /// `llm-proxy.unserved-agents` (decision Q31).
     unserved: UnservedAgents,
-    /// The capture session [`settle_unserved_agent`] opened to learn whether
-    /// the proxy serves the agent; the launch joins it rather than opening a
-    /// second one.
+    /// The capture session [`open_capture_session`] opened before the agent
+    /// is prepared; the launch joins it rather than opening a second one.
     opened: Option<RecordedLlmProxy>,
+    /// The session's effective repository LLM policy in portable form, sent
+    /// with the capture-session request (RLP-AREQ6, decision Q35).
+    llm_policy: Option<ah_credentials::remote_policy::PortableRepoLlmPolicy>,
+    /// The session's persisted `associated_account`, sent as the affinity
+    /// hint (decision Q34): a fork's inherited account, a resumed or migrated
+    /// session's.
+    associated_account: Option<String>,
+    /// The account the proxy bound the capture session this launch opened
+    /// to, with why (`selection_reason`).
+    selected: Option<(String, Option<String>)>,
+}
+
+impl RemoteLlmProxyLaunch {
+    /// Attach the session's policy and affinity hint, sent when the capture
+    /// session is opened.
+    pub fn with_session_context(
+        mut self,
+        llm_policy: Option<ah_credentials::remote_policy::PortableRepoLlmPolicy>,
+        associated_account: Option<String>,
+    ) -> Self {
+        self.llm_policy = llm_policy;
+        self.associated_account = associated_account;
+        self
+    }
+
+    /// The account the proxy bound the capture session this launch opened
+    /// to (`None` when it joined a session opened elsewhere).
+    pub fn selected_account(&self) -> Option<&str> {
+        self.selected.as_ref().map(|(account, _)| account.as_str())
+    }
 }
 
 /// The error code of a capture session refused because the proxy host has no
@@ -223,6 +252,14 @@ fn unsupported_agent_reason(agent: AgentSoftware) -> Option<&'static str> {
         | AgentSoftware::CloudJules => {
             Some("a browser-automation agent has no local agent process to route")
         }
+        // Decision Q47: `cursor -n` hands the window to the running Cursor
+        // application, whose network stack, trust store and login are its own
+        // and outlive the launch, so nothing of the relay reaches them.
+        AgentSoftware::Cursor => Some(
+            "the Cursor GUI opens its window in the running Cursor application, whose network, \
+             trust and login are not the launch's to route (use `cursor-cli`, or list \
+             `cursor-gui` in `llm-proxy.direct-agents`)",
+        ),
         _ => None,
     }
 }
@@ -359,21 +396,30 @@ pub fn resolve_for_launch(
         config: std::sync::Arc::new(config),
         unserved,
         opened: None,
+        llm_policy: None,
+        associated_account: None,
+        selected: None,
     }))
 }
 
-/// Decision Q31: with `llm-proxy.unserved-agents = "direct"` and no
-/// `--account`, open the launch's capture session now, before the agent is
-/// prepared, and launch directly when the proxy answers
-/// `remote_proxy_no_account` ([`falls_back_when_unserved`]). `Ok(None)` is
-/// that direct launch (announced on stderr when `announce`); otherwise the
-/// launch, which then joins the session opened here. Any other failure fails
-/// the launch here, as it would have when the agent was prepared.
+/// Open the launch's capture session now, before the agent is prepared, so
+/// the launch knows the account the proxy host bound it to
+/// ([`RemoteLlmProxyLaunch::selected_account`]) and fails before the agent
+/// starts on any refusal. The request carries `account` (`--account`), the
+/// session's policy and its affinity hint
+/// ([`RemoteLlmProxyLaunch::with_session_context`];
+/// `specs/Remote-LLM-Proxy-Account-Selection.md`).
 ///
-/// Without the setting, with `--account`, or when the recorded launcher
-/// already opened the session ([`RECORD_LLM_PROXY_ENV`]), nothing is asked
-/// and the launch is returned unchanged.
-pub async fn settle_unserved_agent(
+/// Decision Q31: with `llm-proxy.unserved-agents = "direct"` and no
+/// `--account`, a `remote_proxy_no_account` answer ([`falls_back_when_unserved`])
+/// is `Ok(None)`, a direct launch (announced on stderr when `announce`). A
+/// policy refusal (`disjoint-repository-llm-policy`) never falls back. Any
+/// other failure fails the launch here.
+///
+/// When the recorded launcher already opened the session
+/// ([`RECORD_LLM_PROXY_ENV`]) nothing is asked and the launch is returned
+/// unchanged; it joins that session.
+pub async fn open_capture_session(
     mut launch: RemoteLlmProxyLaunch,
     agent: AgentSoftware,
     session_id: Option<&str>,
@@ -381,15 +427,14 @@ pub async fn settle_unserved_agent(
     announce: bool,
 ) -> anyhow::Result<Option<RemoteLlmProxyLaunch>> {
     let params = capture_params(
+        &launch,
         agent,
         &session_id
             .map(str::to_string)
             .unwrap_or_else(|| format!("agent-start-{}", uuid::Uuid::new_v4())),
         account,
     );
-    if launch.unserved != UnservedAgents::Direct
-        || params.account.is_some()
-        || launch.opened.is_some()
+    if launch.opened.is_some()
         || joined_capture_session().is_some_and(|joined| joined.url == launch.proxy.url.origin())
     {
         return Ok(Some(launch));
@@ -398,11 +443,13 @@ pub async fn settle_unserved_agent(
         .context("prepare the remote LLM proxy client")?;
     match client.prepare(&params).await {
         Ok(prepared) => {
+            let issued = prepared.capture_session;
+            launch.selected =
+                issued.account.clone().map(|account| (account, issued.selection_reason.clone()));
             launch.opened = Some(RecordedLlmProxy {
                 url: prepared.proxy_url,
-                capture_session_id: prepared.capture_session.capture_session_id,
-                placeholder: prepared
-                    .capture_session
+                capture_session_id: issued.capture_session_id,
+                placeholder: issued
                     .placeholder
                     .as_ref()
                     .map(serde_json::to_value)
@@ -411,7 +458,11 @@ pub async fn settle_unserved_agent(
             });
             Ok(Some(launch))
         }
-        Err(error) if falls_back_when_unserved(&error) => {
+        Err(error)
+            if launch.unserved == UnservedAgents::Direct
+                && params.account.is_none()
+                && falls_back_when_unserved(&error) =>
+        {
             if announce {
                 announce_direct_launch(&unserved_agent_note(agent, &launch.proxy));
             }
@@ -423,32 +474,6 @@ pub async fn settle_unserved_agent(
             launch.proxy.url
         )),
     }
-}
-
-/// Refuse a remote-mode launch whose repository LLM policy (or the session's
-/// persisted allow-lists) restricts providers or accounts.
-///
-/// In remote mode `--account` names an account of the **proxy host's**
-/// registry (decision Q2), which the device neither holds nor resolves; the
-/// device's policy is evaluated against its own configured accounts, so it
-/// cannot say whether the proxy's account is permitted. Rather than send a
-/// governed repository's content through an account the policy never saw,
-/// the launch is refused.
-pub fn refuse_policy_restricted(
-    policy_restricts: bool,
-    proxy: &RemoteLlmProxy,
-) -> anyhow::Result<()> {
-    if policy_restricts {
-        anyhow::bail!(
-            "remote LLM proxy mode ([llm-proxy] url {}) selects the account on the proxy host, \
-             but this session's repository LLM policy restricts providers or accounts, which \
-             this device cannot check against the proxy host's accounts. The launch is refused \
-             rather than sent through an account the policy has not approved; remove [llm-proxy] \
-             url to launch with a permitted local account.",
-            proxy.url
-        );
-    }
-    Ok(())
 }
 
 /// What [`resolve_with`] decided for one launch.
@@ -647,14 +672,38 @@ async fn prepare_relay(
 
 /// The capture-session request for this launch.
 fn capture_params(
+    launch: &RemoteLlmProxyLaunch,
     agent: AgentSoftware,
     session_id: &str,
     account: Option<&str>,
 ) -> CaptureSessionParams {
+    session_params(
+        agent,
+        session_id,
+        account,
+        launch.associated_account.as_deref(),
+        launch.llm_policy.as_ref(),
+    )
+}
+
+/// [`capture_params`] from its parts: blank names are dropped, and a policy
+/// that restricts nothing is not sent.
+fn session_params(
+    agent: AgentSoftware,
+    session_id: &str,
+    account: Option<&str>,
+    associated_account: Option<&str>,
+    llm_policy: Option<&ah_credentials::remote_policy::PortableRepoLlmPolicy>,
+) -> CaptureSessionParams {
+    let trimmed = |value: Option<&str>| {
+        value.map(str::trim).filter(|value| !value.is_empty()).map(str::to_string)
+    };
     CaptureSessionParams {
         ah_session_id: session_id.to_string(),
         agent: agent.cli_arg().to_string(),
-        account: account.map(str::trim).filter(|account| !account.is_empty()).map(str::to_string),
+        account: trimmed(account),
+        associated_account: trimmed(associated_account),
+        llm_policy: llm_policy.filter(|policy| policy.restricts()).cloned(),
     }
 }
 
@@ -687,14 +736,26 @@ pub async fn prepare_recorded_launch(
     else {
         return Ok(None);
     };
+    // The session's repository LLM policy goes with the capture session the
+    // inner launch joins (RLP-AREQ6); a disjoint policy fails here.
+    let start = match cwd {
+        Some(cwd) => cwd.to_path_buf(),
+        None => std::env::current_dir().context("reading the working directory")?,
+    };
+    let llm_policy = crate::agent::repo_llm_policy::resolve_launch_remote_policy(
+        &start,
+        &crate::agent::repo_llm_policy::process_credentials_config()?,
+    )
+    .await?;
+    let launch = launch.with_session_context(llm_policy, None);
     let Some(launch) =
-        settle_unserved_agent(launch, agent, Some(session_id), account, false).await?
+        open_capture_session(launch, agent, Some(session_id), account, false).await?
     else {
         return Ok(None);
     };
     let prepared = prepare_relay(
         &launch,
-        &capture_params(agent, session_id, account),
+        &capture_params(&launch, agent, session_id, account),
         launch.opened.clone(),
     )
     .await?;
@@ -740,7 +801,7 @@ pub async fn prepare_agent_command(
     // an unreachable proxy fails the launch before the agent is even built.
     let relay = prepare_relay(
         launch,
-        &capture_params(agent_software, &session_id, account),
+        &capture_params(launch, agent_software, &session_id, account),
         launch.opened.clone().or_else(joined_capture_session),
     )
     .await?;
@@ -768,23 +829,77 @@ pub async fn prepare_agent_command(
              refused",
         )?;
     }
-    let config = match &relay.placeholder {
+    // Amp (G6) needs no placeholder login: the remote-mode placeholder in
+    // `AMP_API_KEY`, which every launch sets ([`agent_environment_overrides`])
+    // and which Amp prefers to its saved accounts, keeps the device's Amp
+    // from refreshing anything. Its descriptor only names the session-scoped
+    // hosts the relay forwards.
+    let login_placeholder = relay
+        .placeholder
+        .as_ref()
+        .filter(|descriptor| !matches!(descriptor, PlaceholderDescriptor::Amp { .. }));
+    let mut config = match login_placeholder {
         Some(_) => held_placeholder::held_login_config(config),
         None => config,
     };
+    let out_dir = crate::agent_launchers::request_capture_out_dir(agent_software, &session_id);
+    // Claude Code's placeholder lives in a directory of its own (its
+    // secure-storage directory), which needs nothing from the prepared
+    // command but the session `HOME`: it is written before the launch is
+    // prepared and named in the launch, so the adapter sees the session's
+    // login (Q40).
+    let early_placeholder_home = match login_placeholder {
+        Some(descriptor) if agent_software == AgentSoftware::Claude => {
+            let mut session = std::process::Command::new(agent_software.cli_arg());
+            if config.uses_isolated_home() {
+                session.env("HOME", &config.home_dir);
+            }
+            let home = held_placeholder::write_placeholder_home(
+                &session,
+                agent_software,
+                descriptor,
+                &out_dir,
+                chrono::Utc::now(),
+            )?;
+            for (var, value) in &home.vars {
+                config = config.env(*var, value.to_string_lossy().into_owned());
+            }
+            Some(home)
+        }
+        _ => None,
+    };
     let mut prepared = agent.prepare_launch(config).await?;
     ah_agents::prompt_stdin::mark_agent_launch(prepared.as_std_mut());
-    let out_dir = crate::agent_launchers::request_capture_out_dir(agent_software, &session_id);
-    let placeholder_home = match &relay.placeholder {
-        Some(descriptor) => Some(held_placeholder::write_placeholder_home(
-            prepared.as_std(),
-            agent_software,
-            descriptor,
-            &out_dir,
-            chrono::Utc::now(),
-        )?),
-        None => None,
+    // OpenCode reads its placeholder from `OPENCODE_AUTH_CONTENT`, so it
+    // needs no session-scoped directory (G5); the other agents read theirs
+    // from one.
+    let (placeholder_home, placeholder_env) = match login_placeholder {
+        Some(_) if early_placeholder_home.is_some() => (early_placeholder_home, Vec::new()),
+        Some(descriptor) if agent_software == AgentSoftware::Opencode => (
+            None,
+            held_placeholder::opencode_placeholder_env(descriptor, chrono::Utc::now())?,
+        ),
+        Some(descriptor) => (
+            Some(held_placeholder::write_placeholder_home(
+                prepared.as_std(),
+                agent_software,
+                descriptor,
+                &out_dir,
+                chrono::Utc::now(),
+            )?),
+            Vec::new(),
+        ),
+        None => (None, Vec::new()),
     };
+    // cursor-agent runs its agent turn over HTTP/1.1 through the proxy
+    // (decision Q45): a configuration directory of the session's own.
+    let agent_env: Vec<(&'static str, std::ffi::OsString)> =
+        if agent_software == AgentSoftware::CursorCli {
+            let dir = cursor_session_config_dir(prepared.as_std(), &out_dir)?;
+            vec![(CURSOR_CONFIG_DIR_ENV, dir.into_os_string())]
+        } else {
+            Vec::new()
+        };
     #[cfg(target_os = "linux")]
     let dial = in_linux_namespace_sandbox.then(|| launch.linux_sandbox_route().dial).flatten();
     #[cfg(not(target_os = "linux"))]
@@ -799,8 +914,23 @@ pub async fn prepare_agent_command(
         &proxy_bin,
         &out_dir,
         dial,
-        placeholder_home.as_ref(),
+        PlaceholderLaunch {
+            home: placeholder_home.as_ref(),
+            env: &placeholder_env,
+            agent_env: &agent_env,
+        },
     )
+}
+
+/// How the agent of a session with a placeholder login is given it: a
+/// session-scoped configuration directory (Codex, grok, agy) or variables
+/// (OpenCode's `OPENCODE_AUTH_CONTENT`). Both empty without one.
+struct PlaceholderLaunch<'a> {
+    home: Option<&'a held_placeholder::PlaceholderHome>,
+    env: &'a [(&'static str, String)],
+    /// Variables the agent needs in remote mode whatever its account
+    /// (cursor-agent's session-scoped configuration directory, Q45).
+    agent_env: &'a [(&'static str, std::ffi::OsString)],
 }
 
 /// The session-scoped hosts ([`ah_domain_types::REMOTE_PROXY_SESSION_SCOPED_HOSTS`])
@@ -815,6 +945,246 @@ fn session_scoped_hosts(placeholder: Option<&PlaceholderDescriptor>) -> Vec<&'st
         .collect()
 }
 
+/// The variables every remote-mode Claude Code launch removes besides the
+/// credential variables (decision Q44, read from Claude Code 2.1.300): each
+/// takes Claude Code's requests somewhere other than `api.anthropic.com`
+/// through the device relay, or authenticates them with something other than
+/// the session's placeholder.
+///
+/// - Another provider (`CLAUDE_CODE_USE_*`: Bedrock, Vertex, Foundry, the
+///   gateway login, Mantle, Anthropic on AWS or Google Cloud), with its base
+///   URL and credentials. A third-party provider also switches the claude.ai
+///   login off.
+/// - Another endpoint or transport: `ANTHROPIC_BASE_URL` (the inference
+///   client), `CLAUDE_CODE_API_BASE_URL` (the Files API and other calls),
+///   `ANTHROPIC_UNIX_SOCKET` (every API request over a Unix socket, which
+///   also makes Claude Code ignore its stored login), and Claude Code's own
+///   proxy variables, which outrank the relay's `HTTPS_PROXY`.
+/// - Other credentials: the gateway, WebSocket and session-ingress tokens,
+///   the cloud session's access token, a host-supplied credential
+///   (`CLAUDE_CODE_HOST_AUTH_ENV_VAR` names the variable that holds it;
+///   `CLAUDE_CODE_HOST_CREDS_FILE`, `CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST`),
+///   workload identity federation (which Claude Code prefers to the claude.ai
+///   login), trusted-device and bridge tokens and the background auth
+///   snapshot.
+///
+/// None of these is needed in remote mode, where the proxy presents the
+/// account; removing one never hands the device a credential.
+const CLAUDE_REMOTE_ROUTING_REMOVALS: &[&str] = &[
+    "CLAUDE_CODE_USE_BEDROCK",
+    "CLAUDE_CODE_USE_VERTEX",
+    "CLAUDE_CODE_USE_FOUNDRY",
+    "CLAUDE_CODE_USE_GATEWAY",
+    "CLAUDE_CODE_USE_MANTLE",
+    "CLAUDE_CODE_USE_ANTHROPIC_AWS",
+    "CLAUDE_CODE_USE_ANTHROPIC_GOOGLE_CLOUD",
+    "ANTHROPIC_BEDROCK_BASE_URL",
+    "ANTHROPIC_BEDROCK_MANTLE_BASE_URL",
+    "ANTHROPIC_VERTEX_BASE_URL",
+    "ANTHROPIC_FOUNDRY_BASE_URL",
+    "ANTHROPIC_FOUNDRY_RESOURCE",
+    "ANTHROPIC_FOUNDRY_API_KEY",
+    "ANTHROPIC_FOUNDRY_AUTH_TOKEN",
+    "ANTHROPIC_AWS_BASE_URL",
+    "ANTHROPIC_AWS_API_KEY",
+    "ANTHROPIC_GOOGLE_CLOUD_BASE_URL",
+    "AWS_BEARER_TOKEN_BEDROCK",
+    "ANTHROPIC_BASE_URL",
+    "CLAUDE_CODE_API_BASE_URL",
+    "ANTHROPIC_UNIX_SOCKET",
+    "CLAUDE_CODE_HTTP_PROXY",
+    "CLAUDE_CODE_HTTPS_PROXY",
+    "CLAUDE_CODE_PROXY_URL",
+    "CLAUDE_CODE_GATEWAY_TOKEN",
+    "CLAUDE_CODE_GATEWAY_TOKEN_FILE_DESCRIPTOR",
+    "CLAUDE_CODE_WEBSOCKET_AUTH_FILE_DESCRIPTOR",
+    "CLAUDE_SESSION_INGRESS_TOKEN_FILE",
+    "CLAUDE_CODE_SESSION_ACCESS_TOKEN",
+    "CLAUDE_CODE_HOST_AUTH_ENV_VAR",
+    "CLAUDE_CODE_HOST_CREDS_FILE",
+    "CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST",
+    "ANTHROPIC_IDENTITY_TOKEN",
+    "ANTHROPIC_IDENTITY_TOKEN_FILE",
+    "ANTHROPIC_FEDERATION_RULE_ID",
+    "CLAUDE_TRUSTED_DEVICE_TOKEN",
+    "CLAUDE_BRIDGE_OAUTH_TOKEN",
+    "CLAUDE_BG_AUTH_SNAPSHOT_PATH",
+];
+
+/// The variables every remote-mode `cursor-agent` launch removes besides the
+/// credential variables (decision Q45, read from cursor-agent 2026.10.14):
+/// each points it at another API or website origin than the one the relay
+/// routes to the proxy (`CURSOR_API_BASE_URL` for its sign-in and API-key
+/// exchange, `CURSOR_API_ENDPOINT` for its API client, `CURSOR_WEBSITE_URL`
+/// for its browser login).
+const CURSOR_REMOTE_ROUTING_REMOVALS: &[&str] = &[
+    "CURSOR_API_BASE_URL",
+    "CURSOR_API_ENDPOINT",
+    "CURSOR_WEBSITE_URL",
+];
+
+/// The variables every remote-mode Gemini CLI launch removes besides the
+/// credential variables (decision Q48, read from Gemini CLI 0.64's
+/// `contentGenerator.ts`, `code_assist/oauth2.ts`, `code_assist/server.ts`
+/// and `utils/paths.ts`): each takes its requests to another endpoint or
+/// authenticates them with something other than the session's account.
+///
+/// - Another endpoint: `GOOGLE_GEMINI_BASE_URL` (the Gemini API, or a
+///   gateway auth type), `CODE_ASSIST_ENDPOINT` and `CODE_ASSIST_API_VERSION`
+///   (Code Assist).
+/// - Another auth type or credential: `GOOGLE_GENAI_USE_VERTEXAI` (Vertex
+///   AI), `GOOGLE_GENAI_USE_GCA` with `GOOGLE_CLOUD_ACCESS_TOKEN` (an access
+///   token used in place of the stored login), `GOOGLE_APPLICATION_CREDENTIALS`
+///   (an Application Default Credentials file Gemini CLI also tries),
+///   `GEMINI_CLI_USE_COMPUTE_ADC` and `CLOUD_SHELL` (the metadata server's
+///   credentials), `GEMINI_FORCE_ENCRYPTED_FILE_STORAGE` (a login store other
+///   than `oauth_creds.json`).
+/// - Another home: `GEMINI_CLI_HOME`, which Gemini CLI reads its settings
+///   and login from instead of `HOME`; a Google-login session sets it again
+///   to its session-scoped home.
+const GEMINI_REMOTE_ROUTING_REMOVALS: &[&str] = &[
+    "GOOGLE_GEMINI_BASE_URL",
+    "CODE_ASSIST_ENDPOINT",
+    "CODE_ASSIST_API_VERSION",
+    "GOOGLE_GENAI_USE_VERTEXAI",
+    "GOOGLE_GENAI_USE_GCA",
+    "GOOGLE_CLOUD_ACCESS_TOKEN",
+    "GOOGLE_APPLICATION_CREDENTIALS",
+    "GEMINI_CLI_USE_COMPUTE_ADC",
+    "CLOUD_SHELL",
+    "GEMINI_FORCE_ENCRYPTED_FILE_STORAGE",
+    "GEMINI_CLI_HOME",
+];
+
+/// cursor-agent's credential-store selector (`AGENT_CLI_CREDENTIAL_STORE`:
+/// `file`, `memory`, else the platform default, the macOS Keychain or
+/// `$XDG_CONFIG_HOME/cursor/auth.json`).
+const CURSOR_CREDENTIAL_STORE_ENV: &str = "AGENT_CLI_CREDENTIAL_STORE";
+/// The in-memory store: nothing is read from or written to the device.
+const CURSOR_MEMORY_CREDENTIAL_STORE: &str = "memory";
+
+/// cursor-agent's configuration directory override (`CURSOR_CONFIG_DIR`,
+/// else `$XDG_CONFIG_HOME/cursor`, else `~/.cursor`; cursor-agent
+/// 2026.10.14 `cursor-config/dist/paths.js`).
+const CURSOR_CONFIG_DIR_ENV: &str = "CURSOR_CONFIG_DIR";
+/// cursor-agent's configuration file in that directory.
+const CURSOR_CLI_CONFIG_FILE: &str = "cli-config.json";
+/// cursor-agent's file credential store (`$XDG_CONFIG_HOME/cursor/auth.json`).
+const CURSOR_AUTH_FILE: &str = "auth.json";
+
+/// The value `cmd` gives its child for `name`: its own setting (`None` when
+/// it removes the variable), else this process's.
+fn command_env(cmd: &std::process::Command, name: &str) -> Option<std::ffi::OsString> {
+    match cmd.get_envs().find(|(key, _)| *key == std::ffi::OsStr::new(name)) {
+        Some((_, value)) => value.map(std::ffi::OsStr::to_os_string),
+        None => std::env::var_os(name),
+    }
+    .filter(|value| !value.is_empty())
+}
+
+/// Decision Q45: the session-scoped configuration directory a remote-mode
+/// cursor-agent runs with, `<out_dir>/cursor-config` (mode `0700`).
+///
+/// cursor-agent's agent turn is an HTTP/2 bidirectional stream
+/// (`agent.v1.AgentService/Run`) unless `network.useHttp1ForAgent` is set,
+/// when it is a server stream plus unary appends on `api2.cursor.sh`
+/// (`RunSSE`, `BidiAppend`), which the proxy forwards request by request.
+/// Over HTTP/2 the request side never ends during the turn, which the proxy
+/// cannot forward, and Cursor's server may also name other agent hosts for
+/// it. Cursor documents the setting for proxies; this directory sets it
+/// without touching the configuration the agent normally reads: every entry
+/// of that directory (`CURSOR_CONFIG_DIR`, else `$XDG_CONFIG_HOME/cursor`,
+/// else `$HOME/.cursor`, as the launch's environment names them) is linked,
+/// and `cli-config.json` is a copy with the setting forced on and the fields
+/// cursor-agent requires filled in when missing (an invalid file is
+/// discarded by cursor-agent, which then runs with its HTTP/2 default).
+/// Changes the agent makes to its configuration during the session stay in
+/// the copy.
+fn cursor_session_config_dir(
+    prepared: &std::process::Command,
+    out_dir: &Path,
+) -> anyhow::Result<PathBuf> {
+    let source = command_env(prepared, CURSOR_CONFIG_DIR_ENV)
+        .map(PathBuf::from)
+        .or_else(|| {
+            command_env(prepared, "XDG_CONFIG_HOME").map(|xdg| Path::new(&xdg).join("cursor"))
+        })
+        .or_else(|| {
+            command_env(prepared, "HOME")
+                .map(PathBuf::from)
+                .or_else(dirs::home_dir)
+                .map(|home| home.join(".cursor"))
+        });
+    let dir = out_dir.join("cursor-config");
+    if dir.symlink_metadata().is_ok() {
+        // A relaunch of the session: start afresh (links are removed, never
+        // followed).
+        std::fs::remove_dir_all(&dir)
+            .with_context(|| format!("remove the previous {}", dir.display()))?;
+    }
+    std::fs::create_dir_all(&dir).with_context(|| format!("create {}", dir.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))
+            .with_context(|| format!("restrict {}", dir.display()))?;
+    }
+    let mut config = serde_json::Map::new();
+    if let Some(source) = source.as_deref().filter(|source| source.is_dir()) {
+        for entry in std::fs::read_dir(source)
+            .with_context(|| format!("read cursor-agent's configuration {}", source.display()))?
+            .flatten()
+        {
+            let name = entry.file_name();
+            // cursor-agent's file credential store lives here on Linux; the
+            // session uses the in-memory one and gets no link to it.
+            if name == std::ffi::OsStr::new(CURSOR_AUTH_FILE) {
+                continue;
+            }
+            if name == std::ffi::OsStr::new(CURSOR_CLI_CONFIG_FILE) {
+                if let Some(object) = std::fs::read_to_string(entry.path())
+                    .ok()
+                    .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+                    .and_then(|value| value.as_object().cloned())
+                {
+                    config = object;
+                }
+                continue;
+            }
+            #[cfg(unix)]
+            std::os::unix::fs::symlink(entry.path(), dir.join(&name)).with_context(|| {
+                format!("link {} into {}", entry.path().display(), dir.display())
+            })?;
+        }
+    }
+    config.entry("version").or_insert_with(|| serde_json::json!(1));
+    config
+        .entry("editor")
+        .or_insert_with(|| serde_json::json!({ "vimMode": false }));
+    config
+        .entry("permissions")
+        .or_insert_with(|| serde_json::json!({ "allow": [], "deny": [] }));
+    let network = config.entry("network").or_insert_with(|| serde_json::json!({}));
+    if !network.is_object() {
+        *network = serde_json::json!({});
+    }
+    network["useHttp1ForAgent"] = serde_json::Value::Bool(true);
+    let path = dir.join(CURSOR_CLI_CONFIG_FILE);
+    let text = serde_json::to_string_pretty(&serde_json::Value::Object(config))
+        .context("serialise cursor-agent's configuration")?;
+    std::fs::write(&path, text).with_context(|| format!("write {}", path.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
+            .with_context(|| format!("restrict {}", path.display()))?;
+    }
+    Ok(dir)
+}
+
+/// grok's extra root bundle variable (grok 1.0.52, `xai-grok-extra-ca`).
+pub(crate) const GROK_EXTRA_CA_BUNDLE_ENV: &str = "GROK_EXTRA_CA_BUNDLE";
+
 /// Build the relay command around the prepared agent command.
 // Off Unix the credential hand-off refuses the launch before the relay is
 // built, so everything after it is unreachable there.
@@ -826,8 +1196,13 @@ fn wrap_in_relay(
     proxy_bin: &str,
     out_dir: &Path,
     dial: Option<std::net::SocketAddr>,
-    placeholder_home: Option<&held_placeholder::PlaceholderHome>,
+    placeholder: PlaceholderLaunch<'_>,
 ) -> anyhow::Result<tokio::process::Command> {
+    let PlaceholderLaunch {
+        home: placeholder_home,
+        env: placeholder_env,
+        agent_env,
+    } = placeholder;
     std::fs::create_dir_all(out_dir)
         .with_context(|| format!("create the relay's directory {}", out_dir.display()))?;
     // The relay and the agent read the CA from the launch's directory, which
@@ -861,7 +1236,7 @@ fn wrap_in_relay(
         "--remote-proxy".into(),
         relay.url.clone().into(),
         "--remote-proxy-ca".into(),
-        ca_copy.into(),
+        ca_copy.clone().into(),
         "--remote-proxy-ca-sha256".into(),
         relay.ca_sha256.clone().into(),
         "--remote-proxy-credential-fifo".into(),
@@ -913,16 +1288,33 @@ fn wrap_in_relay(
             None => relay_command.env_remove(key),
         };
     }
+    // G3: grok 1.0.52's own extra-CA loader (`xai-grok-extra-ca`) adds the
+    // roots of `GROK_EXTRA_CA_BUNDLE` (or `SSL_CERT_FILE`) to its HTTP
+    // client on every platform, independent of the platform verifier, so
+    // grok trusts the proxy's CA per process on macOS too. The variable is
+    // set to the CA, so a bundle the operator exported cannot take its place.
+    if agent == AgentSoftware::Grok {
+        relay_command.env(GROK_EXTRA_CA_BUNDLE_ENV, &ca_copy);
+    }
     // A held login: no credential variable at all (Codex would prefer an
     // API key over the placeholder login), and the agent reads its
-    // configuration from the session-scoped directory holding it.
-    if let Some(home) = placeholder_home {
-        for key in held_placeholder::held_login_environment_removals() {
+    // configuration from the session-scoped directory holding it, or, for
+    // OpenCode, its logins from the placeholder variables.
+    if placeholder_home.is_some() || !placeholder_env.is_empty() {
+        for key in held_placeholder::held_login_environment_removals(agent) {
             relay_command.env_remove(key);
         }
+    }
+    if let Some(home) = placeholder_home {
         for (var, value) in &home.vars {
             relay_command.env(var, value);
         }
+    }
+    for (var, value) in placeholder_env {
+        relay_command.env(var, value);
+    }
+    for (var, value) in agent_env {
+        relay_command.env(var, value);
     }
     Ok(relay_command)
 }
@@ -936,6 +1328,37 @@ fn wrap_in_relay(
 fn agent_environment_overrides(agent: AgentSoftware) -> Vec<(&'static str, Option<&'static str>)> {
     let mut overrides: Vec<(&'static str, Option<&'static str>)> =
         AGENT_CREDENTIAL_ENV_VARS.iter().map(|name| (*name, None)).collect();
+    // OpenCode's whole login store, when the operator exported it; an
+    // OpenCode placeholder login (G5) sets it again afterwards.
+    overrides.push((ah_credentials::opencode_login::AUTH_CONTENT_ENV, None));
+    // Amp's server: the proxy serves `ampcode.com` (G6), so an exported
+    // `AMP_URL` naming another server would take the device's Amp around
+    // it with the placeholder key.
+    if agent == AgentSoftware::Amp {
+        overrides.push((ah_credentials::amp_login::AMP_URL_ENV, None));
+    }
+    // Claude Code's provider, endpoint, transport and other credential
+    // variables (decision Q44): each would take the session around the
+    // proxy or off the account it serves.
+    if agent == AgentSoftware::Claude {
+        overrides.extend(CLAUDE_REMOTE_ROUTING_REMOVALS.iter().map(|name| (*name, None)));
+    }
+    // cursor-agent (decision Q45): its endpoint variables would take it
+    // around the proxy, and its credential store is the in-memory one, so it
+    // neither reads the device's own Cursor login (file or macOS Keychain)
+    // nor writes the placeholder token the proxy answers its exchange with.
+    // Gemini CLI (decision Q48): its endpoint, auth-type and home variables
+    // would take the session around the proxy or off its account.
+    if agent == AgentSoftware::Gemini {
+        overrides.extend(GEMINI_REMOTE_ROUTING_REMOVALS.iter().map(|name| (*name, None)));
+    }
+    if agent == AgentSoftware::CursorCli {
+        overrides.extend(CURSOR_REMOTE_ROUTING_REMOVALS.iter().map(|name| (*name, None)));
+        overrides.push((
+            CURSOR_CREDENTIAL_STORE_ENV,
+            Some(CURSOR_MEMORY_CREDENTIAL_STORE),
+        ));
+    }
     for role in launch_credential_roles(agent.cli_arg()) {
         for var in role.vars {
             overrides.push((var, Some(PROXY_PLACEHOLDER_API_KEY)));
@@ -966,6 +1389,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn remote_mode_follows_q5_and_refuses_unsupported_agents() {
         let config = section("https://proxy.example.com:18443");
         let Resolution::Remote(launch) =
@@ -1006,12 +1430,26 @@ mod tests {
         for agent in [AgentSoftware::Acp, AgentSoftware::CloudCodex] {
             assert!(resolve_with(Some(&config), None, agent).is_err());
         }
+        // Decision Q47: the Cursor GUI is refused, naming why and what to
+        // use instead; the Cursor CLI is served.
+        let gui = resolve_with(Some(&config), None, AgentSoftware::Cursor)
+            .expect_err("the Cursor GUI is refused")
+            .to_string();
+        assert!(
+            gui.contains("running Cursor application") && gui.contains("direct-agents"),
+            "{gui}"
+        );
+        assert!(matches!(
+            resolve_with(Some(&config), None, AgentSoftware::CursorCli).expect("cursor-cli"),
+            Resolution::Remote(_)
+        ));
     }
 
     /// Decision Q31: a listed agent is not routed, so even the agents remote
     /// mode refuses (the ACP client) launch directly, with the line naming
     /// the agent, the key and the proxy.
     #[test]
+    #[serial_test::parallel(env)]
     fn direct_agents_launch_directly_before_any_remote_refusal() {
         let mut config = section("https://proxy.example.com:18443");
         config.direct_agents = vec!["agy".into(), "acp".into()];
@@ -1036,6 +1474,7 @@ mod tests {
     /// names the repair command. Other agents and other platforms are not
     /// checked, and the check never changes the trust.
     #[test]
+    #[serial_test::parallel(env)]
     fn agy_on_macos_requires_the_system_trust_of_the_proxy_ca() {
         use crate::health::proxy_trust::system_trust::{SystemTrust, TrustState};
 
@@ -1093,6 +1532,7 @@ mod tests {
     /// Decision Q31: of every refusal a capture-session request can meet,
     /// only `remote_proxy_no_account` falls back to a direct launch.
     #[test]
+    #[serial_test::parallel(env)]
     fn only_an_unserved_agent_falls_back() {
         use crate::llm_proxy_client::{RemoteProxyClientError, TokenRefusal};
         let refused = |code: &str| RemoteProxyClientError::ProxyRefused {
@@ -1115,6 +1555,9 @@ mod tests {
             "remote_proxy_google_login_needs_login",
             "remote_proxy_google_login_refresh_unavailable",
             "remote_proxy_invalid_capture_session_request",
+            // RLP-AREQ6: a policy that admits no proxy account never
+            // becomes a direct launch.
+            "disjoint-repository-llm-policy",
             "Bad Gateway",
         ] {
             assert!(!falls_back_when_unserved(&refused(code)), "{code}");
@@ -1143,10 +1586,32 @@ mod tests {
         }
     }
 
+    /// Decision Q48: a Gemini CLI launch removes its endpoint, auth-type and
+    /// home variables, and a Google-login placeholder routes the Google
+    /// hosts for its session like agy's.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn gemini_launches_drop_their_routing_variables_and_route_the_google_hosts() {
+        let overrides = agent_environment_overrides(AgentSoftware::Gemini);
+        for name in GEMINI_REMOTE_ROUTING_REMOVALS {
+            assert!(overrides.contains(&(*name, None)), "{name} is removed");
+        }
+        assert!(overrides.contains(&("GEMINI_API_KEY", Some(PROXY_PLACEHOLDER_API_KEY))));
+        assert!(
+            !agent_environment_overrides(AgentSoftware::Codex)
+                .iter()
+                .any(|(name, _)| *name == "GOOGLE_GEMINI_BASE_URL")
+        );
+        let mut hosts = session_scoped_hosts(Some(&PlaceholderDescriptor::gemini_google()));
+        hosts.sort_unstable();
+        assert_eq!(hosts, vec!["oauth2.googleapis.com", "www.googleapis.com"]);
+    }
+
     /// Decision Q32: only an agy Google placeholder makes the relay forward
     /// Google's token endpoint and identity host; every other session
     /// tunnels them from the device.
     #[test]
+    #[serial_test::parallel(env)]
     fn only_a_google_placeholder_routes_the_google_hosts() {
         assert!(session_scoped_hosts(None).is_empty());
         let codex = PlaceholderDescriptor::CodexChatgpt {
@@ -1160,6 +1625,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn launch_config_sets_the_placeholder_and_copies_no_device_credential() {
         let base = AgentLaunchConfig::new(std::env::temp_dir())
             .api_key("sk-ant-api03-fake-device-key")
@@ -1174,6 +1640,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn llm_proxy_mentions_are_detected_in_every_spelling() {
         assert!(mentions_llm_proxy(
             "[llm-proxy]\nurl = \"https://proxy.example.com\"\n"
@@ -1186,6 +1653,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn environment_overrides_scrub_every_credential_and_set_the_placeholder() {
         let overrides = agent_environment_overrides(AgentSoftware::Claude);
         for name in AGENT_CREDENTIAL_ENV_VARS {
@@ -1207,15 +1675,144 @@ mod tests {
             assert_eq!(last.1, None, "{name} stays removed");
         }
         assert!(overrides.contains(&(RECORD_LLM_PROXY_ENV, None)));
+        // Decision Q44: Claude Code's routing variables are removed and never
+        // set again, whatever the adapter set before them.
+        for name in [
+            "ANTHROPIC_UNIX_SOCKET",
+            "ANTHROPIC_BASE_URL",
+            "CLAUDE_CODE_API_BASE_URL",
+            "CLAUDE_CODE_USE_BEDROCK",
+            "CLAUDE_CODE_USE_VERTEX",
+            "CLAUDE_CODE_USE_FOUNDRY",
+            "CLAUDE_CODE_USE_GATEWAY",
+            "CLAUDE_CODE_USE_MANTLE",
+            "CLAUDE_CODE_SESSION_ACCESS_TOKEN",
+            "CLAUDE_CODE_HOST_AUTH_ENV_VAR",
+            "CLAUDE_CODE_HTTPS_PROXY",
+        ] {
+            assert!(
+                CLAUDE_REMOTE_ROUTING_REMOVALS.contains(&name),
+                "{name} is listed"
+            );
+            let last = overrides.iter().rev().find(|(n, _)| *n == name).expect(name);
+            assert_eq!(last.1, None, "{name} is removed for Claude Code");
+        }
         let codex = agent_environment_overrides(AgentSoftware::Codex);
+        assert!(
+            !codex.iter().any(|(name, _)| *name == "ANTHROPIC_UNIX_SOCKET"),
+            "only Claude Code's launch removes Claude Code's routing variables"
+        );
         for name in ["OPENAI_API_KEY", "CODEX_API_KEY"] {
             let last = codex.iter().rev().find(|(n, _)| *n == name).expect(name);
             assert_eq!(last.1, Some(PROXY_PLACEHOLDER_API_KEY));
         }
+        // Decision Q45: cursor-agent exchanges the placeholder key (the one
+        // the proxy answers), its token never reaches a credential store of
+        // the device, and its endpoint variables are removed.
+        let cursor = agent_environment_overrides(AgentSoftware::CursorCli);
+        let last = |name: &str| cursor.iter().rev().find(|(n, _)| *n == name).map(|(_, v)| *v);
+        assert_eq!(
+            last("CURSOR_API_KEY"),
+            Some(Some(PROXY_PLACEHOLDER_API_KEY))
+        );
+        assert_eq!(
+            PROXY_PLACEHOLDER_API_KEY,
+            ah_credentials::cursor_login::PLACEHOLDER_API_KEY,
+            "the proxy answers the exchange of exactly the placeholder the launch sets"
+        );
+        assert_eq!(last("CURSOR_AUTH_TOKEN"), Some(None));
+        assert_eq!(last("AGENT_CLI_CREDENTIAL_STORE"), Some(Some("memory")));
+        for name in [
+            "CURSOR_API_BASE_URL",
+            "CURSOR_API_ENDPOINT",
+            "CURSOR_WEBSITE_URL",
+        ] {
+            assert_eq!(last(name), Some(None), "{name} is removed for cursor-agent");
+        }
+        assert!(
+            !codex.iter().any(|(name, _)| *name == "AGENT_CLI_CREDENTIAL_STORE"),
+            "only cursor-agent's launch selects its credential store"
+        );
+    }
+
+    /// Decision Q45: cursor-agent's session configuration directory forces
+    /// the HTTP/1.1 agent transport over the agent's own configuration,
+    /// keeps its other settings, links its other entries (never its file
+    /// credential store), leaves the original untouched, and starts afresh
+    /// on a relaunch.
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::parallel(env)]
+    fn cursor_session_config_dir_forces_http1_and_keeps_the_agent_configuration() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let source = temp.path().join("home/.config/cursor");
+        std::fs::create_dir_all(&source).expect("source");
+        let original = serde_json::json!({
+            "version": 1,
+            "editor": { "vimMode": true },
+            "permissions": { "allow": ["Shell(ls)"], "deny": [] },
+            "approvalMode": "allowlist",
+            "network": { "useHttp1ForAgent": false },
+        });
+        std::fs::write(source.join("cli-config.json"), original.to_string()).expect("config");
+        std::fs::write(source.join("mcp-approvals.json"), "{}").expect("approvals");
+        std::fs::write(source.join("auth.json"), r#"{"accessToken":"fake"}"#).expect("auth");
+        let out = temp.path().join("relay-out");
+        let mut prepared = std::process::Command::new("cursor-agent");
+        prepared.env("XDG_CONFIG_HOME", temp.path().join("home/.config"));
+        prepared.env_remove("CURSOR_CONFIG_DIR");
+
+        for _ in 0..2 {
+            let dir = cursor_session_config_dir(&prepared, &out).expect("session dir");
+            assert_eq!(dir, out.join("cursor-config"));
+            use std::os::unix::fs::PermissionsExt as _;
+            assert_eq!(
+                std::fs::metadata(&dir).expect("dir").permissions().mode() & 0o777,
+                0o700
+            );
+            let config: serde_json::Value = serde_json::from_str(
+                &std::fs::read_to_string(dir.join("cli-config.json")).expect("copy"),
+            )
+            .expect("json");
+            assert_eq!(config["network"]["useHttp1ForAgent"], true);
+            assert_eq!(config["editor"]["vimMode"], true);
+            assert_eq!(config["permissions"]["allow"][0], "Shell(ls)");
+            assert_eq!(config["approvalMode"], "allowlist");
+            assert_eq!(
+                std::fs::read_link(dir.join("mcp-approvals.json")).expect("link"),
+                source.join("mcp-approvals.json")
+            );
+            assert!(dir.join("auth.json").symlink_metadata().is_err());
+        }
+        let untouched: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(source.join("cli-config.json")).expect("original"),
+        )
+        .expect("json");
+        assert_eq!(untouched, original);
+
+        // No configuration at all: the fields cursor-agent requires.
+        let empty = temp.path().join("empty-relay-out");
+        let mut bare = std::process::Command::new("cursor-agent");
+        bare.env("CURSOR_CONFIG_DIR", temp.path().join("missing"));
+        let dir = cursor_session_config_dir(&bare, &empty).expect("session dir");
+        let config: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(dir.join("cli-config.json")).expect("config"),
+        )
+        .expect("json");
+        assert_eq!(
+            config,
+            serde_json::json!({
+                "version": 1,
+                "editor": { "vimMode": false },
+                "permissions": { "allow": [], "deny": [] },
+                "network": { "useHttp1ForAgent": true },
+            })
+        );
     }
 
     #[cfg(target_os = "linux")]
     #[test]
+    #[serial_test::parallel(env)]
     fn linux_sandbox_route_admits_only_the_proxy() {
         use ah_config_types::llm_proxy::LlmProxyUrl;
         let remote = LlmProxyUrl::parse("https://proxy.example.com:18443").expect("url");
@@ -1245,21 +1842,47 @@ mod tests {
         }
     }
 
+    /// RLP-AREQ6 and decision Q34: the capture-session request carries the
+    /// session's restricting policy and its affinity hint (a session under a
+    /// policy is no longer refused); blank names and a policy that restricts
+    /// nothing are not sent, and none of it is an account the device holds.
     #[test]
-    fn a_restricting_repository_policy_refuses_remote_mode() {
-        let Resolution::Remote(proxy) = resolve_with(
-            Some(&section("https://proxy.example.com:18443")),
-            None,
-            AgentSoftware::Claude,
-        )
-        .expect("resolves") else {
-            panic!("remote mode");
+    #[serial_test::parallel(env)]
+    fn capture_session_requests_carry_the_policy_and_the_affinity_hint() {
+        use ah_credentials::remote_policy::{PortableRepoConstraint, PortableRepoLlmPolicy};
+        let governed = PortableRepoLlmPolicy {
+            repositories: vec![PortableRepoConstraint {
+                id: "company-repo".into(),
+                allowed_providers: Some(vec!["anthropic".into()]),
+                account_sets: vec![vec!["work".into()]],
+            }],
+            preferred_accounts: vec!["work".into()],
         };
-        assert!(refuse_policy_restricted(false, &proxy).is_ok());
-        let error = refuse_policy_restricted(true, &proxy).expect_err("refused");
-        assert!(
-            error.to_string().contains("repository LLM policy"),
-            "{error}"
+        let params = session_params(
+            AgentSoftware::Claude,
+            "01J-session",
+            None,
+            Some("work"),
+            Some(&governed),
+        );
+        let json = serde_json::to_value(&params).expect("json");
+        assert_eq!(json["associated_account"], "work");
+        assert_eq!(json["llm_policy"]["repositories"][0]["id"], "company-repo");
+        assert!(json.get("account").is_none(), "{json}");
+
+        let open = PortableRepoLlmPolicy {
+            repositories: vec![PortableRepoConstraint {
+                id: "oss".into(),
+                ..PortableRepoConstraint::default()
+            }],
+            preferred_accounts: Vec::new(),
+        };
+        let params = session_params(AgentSoftware::Claude, "s", Some(" "), Some(""), Some(&open));
+        let json = serde_json::to_value(&params).expect("json");
+        assert_eq!(
+            json,
+            serde_json::json!({"ah_session_id": "s", "agent": "claude"}),
+            "nothing restricting or named is sent"
         );
     }
 }

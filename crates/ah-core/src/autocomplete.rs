@@ -424,6 +424,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[serial_test::parallel(env)]
     fn command_completion_returns_known_nested_subcommands() {
         let commands = complete_shell_commands("", "git re", 10);
 
@@ -435,6 +436,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn empty_path_query_lists_current_path_children() {
         let tempdir = tempfile::tempdir().expect("tempdir");
         let src = tempdir.path().join("src");

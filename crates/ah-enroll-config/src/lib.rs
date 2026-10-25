@@ -256,6 +256,20 @@ pub struct EnrollmentEntry {
         rename = "last-error"
     )]
     pub last_error: Option<String>,
+
+    /// The TOML file whose `[operations.workflow-commands]` registers the
+    /// workflow commands this executor runs for the enrollment's organization
+    /// (`specs/Graph-Workflows.md`, "Operation executions on an
+    /// organization's executor"), in the format of the server's own
+    /// `[operations]` section. The executor advertises them, with their
+    /// programs' digests, in its `operations.program` capability. `None`
+    /// registers none: the executor still runs `script` operations.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        rename = "operations-config"
+    )]
+    pub operations_config: Option<PathBuf>,
 }
 
 impl EnrollmentEntry {
@@ -284,6 +298,7 @@ impl EnrollmentEntry {
             state: EnrollmentState::Active,
             source: EnrollmentSource::Operator,
             last_error: None,
+            operations_config: None,
         }
     }
 

@@ -443,6 +443,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[serial_test::parallel(env)]
     fn codex_compacts_remotely_only_on_openai_and_azure() {
         use CompactionProvider::*;
         assert_eq!(
@@ -477,6 +478,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn the_codex_provider_is_read_from_its_overrides() {
         use CompactionProvider::*;
         let interactive: Vec<String> =
@@ -520,6 +522,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn refusal_names_what_is_missing() {
         let gemini = compaction_capability(&AgentType::Gemini, CompactionProvider::Gemini);
         let error = gemini.check_accumulating_host().unwrap_err();

@@ -29,7 +29,18 @@
 //! * [`schedule`]: the refresh scheduler's arithmetic: the adaptive,
 //!   jittered interval, the backoff and `Retry-After` (AL10);
 //! * [`api_collectors`]: the rank-2 provider API collectors (AL10 brings
-//!   `anthropic.oauth_usage`; AL12 the others).
+//!   `anthropic.oauth_usage`; AL12b `openai_chatgpt.wham_usage` and
+//!   `google_code_assist.retrieve_user_quota`; AL14
+//!   `github_copilot.copilot_internal_user` and `openrouter.key`);
+//! * [`coverage`]: the coverage table, every agent and credential shape
+//!   mapped to its sources or to `no_limit_source` (AL14);
+//! * [`variants`]: variant recognition, the declared known shapes of a
+//!   surface and the exactly-one rule (AL19; AL24 applies it to the bodies
+//!   and pages);
+//! * [`screens`]: the agents' own usage screens, their pure parsers and the
+//!   collection-mode allow-lists the capture proxy enforces (AL19);
+//! * [`browser_pages`]: the browser collector's page surfaces, the captures
+//!   the usage runtime answers and their variants (AL13).
 //!
 //! The storage is `ah_local_db::AccountLimitStore`, which depends on this
 //! crate. This crate depends on neither `ah-local-db` nor `ah-credentials`:
@@ -39,17 +50,26 @@
 
 pub mod api_collectors;
 pub mod bodies;
+pub mod browser_pages;
 pub mod collector;
+pub mod coverage;
 pub mod freshness;
 pub mod headers;
 pub mod merge;
 pub mod model;
 pub mod schedule;
+pub mod screens;
+pub mod variants;
 
-pub use api_collectors::{ANTHROPIC_OAUTH_USAGE, AnthropicOauthUsageCollector};
+pub use api_collectors::{
+    ANTHROPIC_OAUTH_USAGE, AnthropicOauthUsageCollector, ChatgptWhamUsageCollector,
+    GITHUB_COPILOT_COPILOT_INTERNAL_USER, GOOGLE_CODE_ASSIST_RETRIEVE_USER_QUOTA,
+    GithubCopilotUserCollector, GoogleCodeAssistQuotaCollector, OPENAI_CHATGPT_WHAM_USAGE,
+    OPENROUTER_KEY, OpenRouterKeyCollector,
+};
 pub use collector::{
     AccountHeaders, AccountLimitCollector, AccountRef, CollectContext, CollectError,
-    CollectedLimits, CollectorId, CollectorRank,
+    CollectedLimits, CollectorId, CollectorRank, RefusedRequest,
 };
 pub use schedule::{
     IntervalBounds, IntervalReason, NextCollection, exponential_backoff_ms, next_collection,
@@ -58,12 +78,15 @@ pub use schedule::{
 
 pub use bodies::{
     BodyWindow, UsageBodyError, UsageEndpoint, parse_anthropic_oauth_usage,
-    parse_chatgpt_wham_usage, parse_gemini_retrieve_user_quota, parse_usage_body,
+    parse_chatgpt_wham_plan_type, parse_chatgpt_wham_usage, parse_copilot_internal_user,
+    parse_copilot_plan, parse_gemini_retrieve_user_quota, parse_openrouter_key, parse_usage_body,
 };
 pub use freshness::{
     Availability, AvailabilityEntry, AvailabilityReason, AvailabilityState, Freshness,
     MIN_FRESHNESS_BUDGET_MS, WindowView, availability, availability_order, classify_freshness,
-    freshness_budget_ms, latest_held_window, peak_used_percent, sort_by_availability, view_window,
+    freshness_budget_ms, is_credential_acceptance, is_extra_usage_unavailable, is_plan_limit,
+    latest_held_window, peak_used_percent, signed_in_given_evidence, sort_by_availability,
+    view_window,
 };
 pub use headers::{HeaderFamily, HeaderWindow, ObservedAccount, parse_limit_headers};
 pub use merge::{

@@ -192,6 +192,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[serial_test::parallel(env)]
     fn detects_fixture_tool_in_anthropic_tools_array() {
         // Anthropic-style request: `tools` at the root, `name` shape.
         let body = json!({
@@ -211,6 +212,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn detects_fixture_tool_in_openai_function_tools_array() {
         // OpenAI chat-completions style: `function.name` shape.
         let body = json!({
@@ -225,6 +227,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn detects_skill_name_in_anthropic_system_string() {
         let body = json!({
             "system": "You may use the figma-wireframing skill when asked.",
@@ -234,6 +237,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn detects_skill_name_in_anthropic_system_block_array() {
         let body = json!({
             "system": [
@@ -245,6 +249,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn detects_skill_name_in_openai_system_message() {
         let body = json!({
             "messages": [
@@ -264,6 +269,7 @@ mod tests {
     /// first developer block is base instructions and whose second developer
     /// block is the skill catalog.
     #[test]
+    #[serial_test::parallel(env)]
     fn detects_skill_in_later_responses_developer_block() {
         let body = json!({
             "model": "gpt-5.6-sol",

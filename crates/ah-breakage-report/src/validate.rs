@@ -189,9 +189,10 @@ pub struct Rejection {
 }
 
 impl Rejection {
-    /// A refusal for `reason` at `pointer`. Only this module builds pointers,
-    /// from schema member names and indexes.
-    fn new(reason: RejectionReason, pointer: impl Into<String>) -> Self {
+    /// A refusal for `reason` at `pointer`. Only this module and the event
+    /// wire form (`crate::builder`) build pointers, from schema member names
+    /// and indexes.
+    pub(crate) fn new(reason: RejectionReason, pointer: impl Into<String>) -> Self {
         Self {
             reason,
             pointer: pointer.into(),
@@ -380,7 +381,7 @@ impl<'de> Visitor<'de> for StrictVisitor {
 /// Parse `bytes` as one strict JSON document. Every failure is
 /// `malformed_json`, and the `serde_json` error (which quotes input) is
 /// dropped here.
-fn parse_strict_json(bytes: &[u8]) -> Result<Value, Rejection> {
+pub(crate) fn parse_strict_json(bytes: &[u8]) -> Result<Value, Rejection> {
     let malformed = || Rejection::new(RejectionReason::MalformedJson, "");
     let mut deserializer = serde_json::Deserializer::from_slice(bytes);
     let StrictValue(value) =

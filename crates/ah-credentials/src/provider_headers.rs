@@ -167,6 +167,10 @@ pub enum ProviderKind {
     Cursor,
     /// OpenRouter.
     OpenRouter,
+    /// Amp's own API (`ampcode.com`): the Amp account's API key or OAuth
+    /// access token, as `Authorization: Bearer`. Amp's servers choose the
+    /// model provider.
+    Amp,
 }
 
 impl ProviderKind {
@@ -180,6 +184,7 @@ impl ProviderKind {
             Self::GitHub => "github",
             Self::Cursor => "cursor",
             Self::OpenRouter => "openrouter",
+            Self::Amp => "amp",
         }
     }
 
@@ -187,6 +192,9 @@ impl ProviderKind {
     /// (`allowed-providers`). OpenRouter is an aggregator whose upstream is a
     /// per-model fact, so it is `Openrouter`, permitted only where the policy
     /// names it.
+    ///
+    /// Amp's servers pick the upstream per model, so an Amp account has
+    /// none a policy can name.
     pub fn upstream_provider(self) -> Option<crate::config::UpstreamLlmProvider> {
         use crate::config::UpstreamLlmProvider as P;
         Some(match self {
@@ -196,6 +204,7 @@ impl ProviderKind {
             Self::GitHub => P::Github,
             Self::Cursor => P::Cursor,
             Self::OpenRouter => P::Openrouter,
+            Self::Amp => return None,
         })
     }
 
@@ -208,6 +217,7 @@ impl ProviderKind {
             Self::GitHub => "https://api.github.com",
             Self::Cursor => "https://api2.cursor.sh",
             Self::OpenRouter => "https://openrouter.ai/api/v1",
+            Self::Amp => "https://ampcode.com",
         }
     }
 
@@ -225,6 +235,7 @@ impl ProviderKind {
             AgentSoftware::Gemini => Self::Google,
             AgentSoftware::Copilot => Self::GitHub,
             AgentSoftware::CursorCli | AgentSoftware::Cursor => Self::Cursor,
+            AgentSoftware::Amp => Self::Amp,
             _ => Self::OpenRouter,
         }
     }
@@ -302,8 +313,30 @@ pub fn credential_info_from_stored(
         }
         AgentSoftware::Copilot => copilot_credential_info(credentials)
             .map(|credential| (ProviderKind::GitHub, credential)),
+        AgentSoftware::Amp => {
+            amp_credential_info(credentials).map(|credential| (ProviderKind::Amp, credential))
+        }
         _ => None,
     }
+}
+
+/// An Amp account ([`crate::amp_login`]): its API key, or its OAuth login's
+/// current access token, presented as `Authorization: Bearer`. Only an
+/// account of Amp's production server is mapped: the proxy presents it on
+/// `ampcode.com`, so a self-hosted server's key (`server_url` another
+/// server) must never be sent there.
+pub fn amp_credential_info(credentials: &serde_json::Value) -> Option<CredentialInfo> {
+    if !crate::amp_login::is_production_server(&crate::amp_login::stored_server_url(credentials)) {
+        return None;
+    }
+    let bearer = crate::amp_login::stored_bearer(credentials)?;
+    Some(
+        if crate::amp_login::stored_workos_client(credentials).is_some() {
+            CredentialInfo::oauth_subscription(bearer)
+        } else {
+            CredentialInfo::api_key(bearer)
+        },
+    )
 }
 
 /// A Claude account: a Claude Code OAuth login, a minted setup token, or an
@@ -438,16 +471,31 @@ pub fn opencode_provider_key_info(
         return Some((ProviderKind::Google, CredentialInfo::api_key(key)));
     }
 
+    // OpenCode's GitHub Copilot login: a non-expiring `gho_` GitHub OAuth
+    // token, sent to Copilot's API as `Authorization: Bearer`
+    // (`plugin/github-copilot/copilot.ts` of OpenCode 1.19.0;
+    // `specs/3rd-Party-Agents/OpenCode.md` § Credentials).
+    if let Some(token) = json_string_at(credentials, &["github-copilot", "refresh"])
+        .or_else(|| json_string_at(credentials, &["github-copilot", "access"]))
+    {
+        return Some((ProviderKind::GitHub, CredentialInfo::api_key(token)));
+    }
+
     None
 }
 
-/// OpenCode's own key (`OPENCODE_API_KEY`, else a bare `api_key` /
-/// `apiKey`): the key of OpenCode's hosted gateway, which speaks the
-/// OpenAI-compatible protocol (`Authorization: Bearer`). It is what an
-/// OpenCode account presents when it stores no provider key
-/// ([`opencode_provider_key_info`]).
+/// OpenCode's own key: the key of OpenCode's hosted gateway, as OpenCode
+/// stores it in `auth.json` (`opencode.key` for OpenCode Zen,
+/// `opencode-go.key` for OpenCode Go; `specs/3rd-Party-Agents/OpenCode.md`
+/// § Credentials), else `OPENCODE_API_KEY`, else a bare `api_key` /
+/// `apiKey`. The gateway speaks the OpenAI-compatible, Anthropic and Gemini
+/// protocols; the remote proxy presents the key in whichever of their
+/// headers the request carries. It is what an OpenCode account presents when
+/// it stores no provider key ([`opencode_provider_key_info`]).
 pub fn opencode_own_key(credentials: &serde_json::Value) -> Option<String> {
-    json_string_at(credentials, &["OPENCODE_API_KEY"])
+    json_string_at(credentials, &["opencode", "key"])
+        .or_else(|| json_string_at(credentials, &["opencode-go", "key"]))
+        .or_else(|| json_string_at(credentials, &["OPENCODE_API_KEY"]))
         .or_else(|| json_string_at(credentials, &["api_key"]))
         .or_else(|| json_string_at(credentials, &["apiKey"]))
 }
@@ -1377,13 +1425,55 @@ mod tests {
         );
 
         // Agents without a proxy mapping stay unmapped on both sides.
-        for agent in [AgentSoftware::AntiGravity, AgentSoftware::Amp] {
-            assert!(credential_info_from_stored(agent, &json!({"api_key": "x"})).is_none());
-            assert!(
-                legacy_proxy_credential_from_stored_credentials(agent, &json!({"api_key": "x"}))
-                    .is_none()
-            );
-        }
+        let agent = AgentSoftware::AntiGravity;
+        assert!(credential_info_from_stored(agent, &json!({"api_key": "x"})).is_none());
+        assert!(
+            legacy_proxy_credential_from_stored_credentials(agent, &json!({"api_key": "x"}))
+                .is_none()
+        );
+        // Amp is mapped for the remote proxy only (G6): its key or OAuth
+        // access token goes to Amp's own API, which the local capture proxy
+        // never served.
+        let (provider, info) =
+            credential_info_from_stored(AgentSoftware::Amp, &json!({"api_key": "sgamp_user_x"}))
+                .expect("amp api key");
+        assert_eq!(provider, ProviderKind::Amp);
+        assert_eq!(
+            provider_headers(provider.name(), &info)
+                .get("authorization")
+                .map(String::as_str),
+            Some("Bearer sgamp_user_x")
+        );
+        // A self-hosted server's key is never presented on `ampcode.com`.
+        assert!(
+            credential_info_from_stored(
+                AgentSoftware::Amp,
+                &json!({
+                    "auth_mode": "api-key",
+                    "server_url": "https://amp.example.test/",
+                    "api_key": "sgamp_user_x",
+                })
+            )
+            .is_none()
+        );
+        assert!(
+            credential_info_from_stored(
+                AgentSoftware::Amp,
+                &json!({
+                    "auth_mode": "api-key",
+                    "server_url": "https://ampcode.com",
+                    "api_key": "sgamp_user_x",
+                })
+            )
+            .is_some()
+        );
+        assert!(
+            legacy_proxy_credential_from_stored_credentials(
+                AgentSoftware::Amp,
+                &json!({"api_key": "x"})
+            )
+            .is_none()
+        );
     }
 
     #[test]
@@ -1406,5 +1496,46 @@ mod tests {
         )
         .expect("credential");
         assert_eq!(info.auth_mode, AuthMode::OAuthSubscription);
+    }
+
+    /// OpenCode stores its own key as `auth.json` `opencode.key` (Zen) or
+    /// `opencode-go.key` (Go), and its Copilot login as a `gho_` token
+    /// (`specs/Remote-LLM-Proxy-Coverage.md` G5).
+    #[test]
+    fn opencode_auth_json_entries_are_read_as_opencode_stores_them() {
+        for (payload, key) in [
+            (
+                json!({"opencode": {"type": "api", "key": "fake-zen"}}),
+                "fake-zen",
+            ),
+            (
+                json!({"opencode-go": {"type": "api", "key": "fake-go"}}),
+                "fake-go",
+            ),
+            (json!({"OPENCODE_API_KEY": "fake-env"}), "fake-env"),
+        ] {
+            assert_eq!(opencode_own_key(&payload).as_deref(), Some(key));
+            assert!(opencode_provider_key_info(&payload).is_none());
+            let (provider, info) =
+                credential_info_from_stored(AgentSoftware::Opencode, &payload).expect("mapped");
+            assert_eq!(provider, ProviderKind::OpenAi);
+            assert_eq!(info.token, key);
+        }
+        let copilot = json!({"github-copilot": {
+            "type": "oauth", "refresh": "gho_fake", "access": "gho_fake", "expires": 0
+        }});
+        let (provider, info) = opencode_provider_key_info(&copilot).expect("copilot");
+        assert_eq!(provider, ProviderKind::GitHub);
+        assert_eq!(
+            provider_headers(provider.name(), &info)
+                .get("authorization")
+                .map(String::as_str),
+            Some("Bearer gho_fake")
+        );
+        let anthropic = json!({"anthropic": {"type": "api", "key": "fake-anthropic"}});
+        assert_eq!(
+            opencode_provider_key_info(&anthropic).map(|(provider, _)| provider),
+            Some(ProviderKind::Anthropic)
+        );
     }
 }

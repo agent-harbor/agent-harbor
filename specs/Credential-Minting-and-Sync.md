@@ -218,6 +218,66 @@ against real Chromium, not the live provider's page. The real consent page's add
 verified by the operator on their workstation (the steps are in the M20 milestone) before a real
 provider adapter ships a default consent URL.
 
+### ChatGPT Sign-In: Codex, OpenCode and Amp Compared
+
+Researched 2026-10-23 for the remote LLM proxy's OpenCode and Amp gaps
+([Remote-LLM-Proxy-Coverage.md](Remote-LLM-Proxy-Coverage.md) G5, G6). Details and sources:
+[OpenCode.md § Credentials](3rd-Party-Agents/OpenCode.md#credentials) (OpenCode 1.19.0) and
+[Amp.md § Credentials](3rd-Party-Agents/Amp.md#credentials) (Amp 0.0.1792022479-ge66e24).
+
+**What Agent Harbor does today for a ChatGPT login.** `ah credentials mint --provider codex`
+runs `codex login` in an isolated `CODEX_HOME` and intercepts `BROWSER`
+([`mint.rs`](../crates/ah-cli/src/credentials/mint.rs)): the authorization-code flow with PKCE
+and Codex's loopback listener on port 1455. `ah_credentials::provider_login::CodexLoginAdapter`
+drives the same flow page by page (identifier, password, consent, code exchange) for automated
+logins. The CM3 consent mint skips `chatgpt`/`codex` pairs: `codex login` has no verified consent
+contract. On the proxy host, `ah_credentials::held` refreshes a held Codex login at
+`https://auth.openai.com/oauth/token` with `CODEX_CLIENT_ID`.
+
+**OpenCode.** OpenCode's ChatGPT sign-in is a port of Codex's, not a different design:
+
+| Aspect           | Codex CLI (`codex-rs/login`)                                                                 | OpenCode 1.19.0 (`plugin/openai/codex.ts`)                                       |
+| ---------------- | -------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------- |
+| Client id        | `app_EMoamEEZ73f0CkXaXp7hrann`                                                               | the same                                                                         |
+| Browser flow     | PKCE, `http://localhost:1455/auth/callback`                                                  | the same                                                                         |
+| Authorize extras | `id_token_add_organizations`, `codex_cli_simplified_flow`, `originator=codex_cli_rs`         | the same, `originator=opencode`                                                  |
+| Scopes           | `openid profile email offline_access api.connectors.read api.connectors.invoke`              | `openid profile email offline_access`                                            |
+| Device flow      | `codex login --device-auth`: `/api/accounts/deviceauth/usercode`, `…/token`, `/codex/device` | the same endpoints ("ChatGPT Pro/Plus (headless)")                               |
+| Refresh          | `POST /oauth/token`, the refresh token rotates, reuse revokes the family                     | the same request; the answer's `refresh_token` replaces the stored one           |
+| Account id       | `chatgpt_account_id` claim of the `id_token`                                                 | the same claim (then `organizations[0].id`), from the `id_token` or access token |
+| Stored           | `auth.json` with `id_token`, `access_token`, `refresh_token`, `account_id`                   | `auth.json` `openai`: `refresh`, `access`, `expires`, `accountId`; no `id_token` |
+| Model calls      | `chatgpt.com/backend-api/codex/responses`, `ChatGPT-Account-ID`                              | the same URL, `ChatGPT-Account-Id`                                               |
+
+**Amp.** Nothing to compare: Amp's ChatGPT sign-in happens on Amp's servers
+(`ampcode.com/settings/model-routing?add=chatgpt`). The CLI never holds an OpenAI token, and
+Amp calls OpenAI from its own servers.
+
+**Verdict: what adopting OpenCode's approach would change for Agent Harbor.**
+
+1. **Token handling: nothing to adopt.** The client id, token endpoint and rotation are the ones
+   `ah_credentials::held` already implements for Codex. An OpenCode ChatGPT login is a Codex
+   ChatGPT login in another file layout, so the held-login machinery serves it as it is. Only the
+   layout is new: an import that reads OpenCode's `openai` entry, and a placeholder written in
+   that layout.
+2. **Tokens are interchangeable, but rotation families are not shared.** Any ChatGPT login of this
+   client can serve Codex and OpenCode sessions alike: same bearer, same backend URL, same account
+   header. The proxy therefore presents one held login to both agents' capture sessions (decision
+   Q39 in [Remote-LLM-Proxy-Held-Logins.md](Remote-LLM-Proxy-Held-Logins.md#decisions)). Each
+   sign-in still starts its own rotation family. Importing an OpenCode login must retire
+   OpenCode's local copy, exactly as importing a Codex `auth.json` must retire Codex's, because
+   both refresh against the same reuse detection. Converting OpenCode to Codex needs the first
+   holder refresh to obtain an `id_token`; Codex to OpenCode needs no network call.
+3. **The device-code variant is worth adopting, for minting on the proxy host.** It is Codex's
+   own `--device-auth`; OpenCode shows that it is the same three HTTP calls from any client. If
+   Agent Harbor issues those calls itself (or runs `codex login --device-auth`), a login can be
+   minted on the holder: no loopback port, no `BROWSER` interception, no PTY. The user confirms
+   the code on any device with a browser. The login is born on the proxy host, so it never needs
+   to be moved and retired. It does not remove the human consent step: the user still signs in
+   to ChatGPT and confirms the code. Automating that confirmation in a signed-in profile (CM3)
+   needs a contract that types the user code, which CM3 does not do today. Codex treats a `404`
+   from `deviceauth/usercode` as "device code login is not enabled", so the browser flow stays
+   the fallback.
+
 ### Syncing Existing Browser Profiles and Batch Multi-Account Onboarding
 
 Serves: CRED-AREQ2, CRED-AREQ3, CRED-AREQ9.
@@ -656,7 +716,7 @@ credentials work for real agent and browser-chat sessions:
 3. **Cached soft-credential CI gate (Tier 2a):**
    - In CI (`M15`, `crates/ah-cred-test-server/test-accounts.toml`), cached soft credentials
      (`soft_secret_refs`: `LongLivedIssuedToken`, `StaticKey`, opt-in `RotatingToken`, and
-     `*-browser-session` `SessionBundle`s) are decoupled from `hard_secret_refs` (`*-totp-seed`,
+     `*-browser-session` `SessionBundle`s) are decoupled from `hard_secret_refs` (`*-password`, `*-totp-seed`,
      soft-passkeys, email magic-link channels).
    - The Tier-2a CI gate (`e2e_live_cached_soft_credentials_propagate_and_serve_ah_ask`) seals
      cached soft credentials on a source host/vault, pushes and pulls them through the blind relay to

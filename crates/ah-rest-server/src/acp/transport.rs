@@ -1405,8 +1405,16 @@ async fn create_acp_session(
                 None => None,
             };
             let session_id = uuid::Uuid::new_v4().to_string();
-            let internal =
-                crate::handlers::tasks::hosted_task_session(&session_id, &request, &agent);
+            let priority =
+                crate::models::creation_priority(app_state.session_store.as_ref(), &request)
+                    .await
+                    .map_err(|error| ServerError::Internal(format!("{error:#}")))?;
+            let internal = crate::handlers::tasks::hosted_task_session(
+                &session_id,
+                &request,
+                &agent,
+                priority,
+            );
             let record = crate::models::DatabaseSessionStore::record_for_insert(&internal, None)
                 .map_err(|err| {
                     ServerError::Internal(format!("failed to create the ACP session: {err}"))
@@ -3234,6 +3242,7 @@ fn translate_create_request(params: Value) -> ServerResult<CreateTaskRequest> {
         requires: Vec::new(),
         origin: None,
         sub_session_launch: None,
+        priority: None,
     })
 }
 
@@ -3302,6 +3311,7 @@ mod tests {
 
     /// Verifies terminal update serializes PTY data and resize events correctly.
     #[test]
+    #[serial_test::parallel(env)]
     fn terminal_update_encodes_and_resizes() {
         let data = TaskManagerMessage::PtyData(b"hi".to_vec());
         let json = terminal_to_params("sess", &data);
@@ -3340,6 +3350,7 @@ mod tests {
 
     /// Verifies command extraction prefers tool_use args over name.
     #[test]
+    #[serial_test::parallel(env)]
     fn command_from_tool_use_prefers_args() {
         let events = vec![SessionEvent::tool_use(
             "bash".into(),
@@ -3354,6 +3365,7 @@ mod tests {
 
     /// Verifies command extraction falls back to tool name when args are empty.
     #[test]
+    #[serial_test::parallel(env)]
     fn command_from_tool_use_falls_back_to_name() {
         let events = vec![SessionEvent::tool_use(
             "cargo fmt".into(),
@@ -3368,6 +3380,7 @@ mod tests {
 
     /// Verifies sanitize_command rejects newlines and empty strings.
     #[test]
+    #[serial_test::parallel(env)]
     fn sanitize_command_rejects_newlines_and_empty() {
         assert!(sanitize_command("echo hi").is_some());
         assert!(sanitize_command("   ").is_none());
@@ -3377,6 +3390,7 @@ mod tests {
 
     /// Verifies status events map to AgentMessageChunk with status text.
     #[test]
+    #[serial_test::parallel(env)]
     fn session_update_maps_status() {
         let params = json!({
             "sessionId": "sess",
@@ -3397,6 +3411,7 @@ mod tests {
 
     /// Verifies log and thought events map to appropriate session update variants.
     #[test]
+    #[serial_test::parallel(env)]
     fn session_update_maps_log_and_thought() {
         let log = session_update_from_json(&json!({
             "sessionId": "s1",
@@ -3427,6 +3442,7 @@ mod tests {
 
     /// Verifies tool_use and tool_result events map to ToolCall and ToolCallUpdate.
     #[test]
+    #[serial_test::parallel(env)]
     fn session_update_maps_tool_calls() {
         let call = session_update_from_json(&json!({
             "sessionId": "s1",
@@ -3475,6 +3491,7 @@ mod tests {
 
     /// Verifies terminal_follow events map to AgentMessageChunk.
     #[test]
+    #[serial_test::parallel(env)]
     fn session_update_maps_terminal() {
         let follow = session_update_from_json(&json!({
             "sessionId": "s1",
@@ -3492,6 +3509,7 @@ mod tests {
 
     /// Verifies notifier emits raw session/update JSON-RPC notifications.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn notifier_emits_raw_session_update() {
         let notifier = Notifier::new_threaded();
         let mut rx = notifier.subscribe().expect("subscription");
@@ -3521,6 +3539,7 @@ mod tests {
 
     /// Verifies CommandChunk serializes with stream and execution ID fields.
     #[test]
+    #[serial_test::parallel(env)]
     fn command_chunk_serializes_stream_and_execution() {
         let chunk = TaskManagerMessage::CommandChunk(CommandChunkPayload {
             execution_id: b"exec-1".to_vec(),

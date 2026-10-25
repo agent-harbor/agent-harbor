@@ -314,6 +314,7 @@ impl SessionStore for MockControlSessionStore {
                         events: format!("/api/v1/sessions/{}/events", session_id),
                         logs: format!("/api/v1/sessions/{}/logs", session_id),
                     },
+                    priority: request.priority.unwrap_or_default(),
                 };
 
                 // Create a broadcast channel for this session so subscribers
@@ -787,6 +788,7 @@ mod tests {
                     events: format!("/api/v1/sessions/{session_id}/events"),
                     logs: format!("/api/v1/sessions/{session_id}/logs"),
                 },
+                priority: Default::default(),
             },
             logs: Vec::new(),
             events: Vec::new(),
@@ -821,6 +823,7 @@ mod tests {
     // Exercises the real mock-server store and SQLite, rather than substituting
     // a fake lifecycle adapter. Recorder events must not be duplicated.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn recorder_terminal_publication_works_for_mock_control() -> anyhow::Result<()> {
         let mut log = TestLog::new("recorder-terminal-publication")?;
         let db = test_db().await?;
@@ -873,6 +876,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn task_scoped_list_sessions_uses_inserted_task_id() -> anyhow::Result<()> {
         let mut log = TestLog::new("inserted-task-id")?;
         let store = MockControlSessionStore::new(
@@ -911,6 +915,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn task_scoped_list_sessions_uses_associated_task_id() -> anyhow::Result<()> {
         let mut log = TestLog::new("associated-task-id")?;
         let store = MockControlSessionStore::new(
@@ -951,6 +956,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn list_sessions_for_tenant_honors_explicit_mock_scope() -> anyhow::Result<()> {
         let mut log = TestLog::new("explicit-single-user-scope")?;
         // SingleUser/Playwright scenario (`allow_unscoped = true`): the URL query
@@ -986,6 +992,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn multi_tenant_list_fails_closed_on_spoofed_scope_and_poisoned_bucket()
     -> anyhow::Result<()> {
         let mut log = TestLog::new("multi-tenant-list-fails-closed")?;
@@ -1069,6 +1076,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn get_session_for_tenant_reads_mock_control_session_by_id() -> anyhow::Result<()> {
         let mut log = TestLog::new("single-user-legacy-id-lookup")?;
         // SingleUser scenario (`allow_unscoped = true`): a legacy/unscoped
@@ -1098,6 +1106,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn multi_tenant_lookup_cannot_be_widened_by_unscoped_hint() -> anyhow::Result<()> {
         let mut log = TestLog::new("multi-tenant-lookup-fails-closed")?;
         // A MultiTenant session is only visible to its owning tenant. Even an
@@ -1142,6 +1151,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn single_user_cache_only_sessions_remain_partitioned_and_visible() -> anyhow::Result<()>
     {
         let mut log = TestLog::new("single-user-cache-only-partitioning")?;
@@ -1221,6 +1231,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn acp_bridge_delegates_multi_tenant_scope_guards() -> anyhow::Result<()> {
         let mut log = TestLog::new("acp-bridge-multi-tenant-scope")?;
         let tenant_a = "123e4567-e89b-12d3-a456-426614174000";

@@ -298,6 +298,7 @@ mod tests {
     const SIG: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
     #[test]
+    #[serial_test::parallel(env)]
     fn parses_parameters_in_any_order_with_spaces() {
         let parsed = SignatureHeader::parse(&format!(
             "sig={SIG} ,nonce=AAAAAAAAAAAAAAAA,  ts=1760529600, keyid=cf-worker.1"
@@ -310,6 +311,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn rejects_malformed_headers() {
         let ok_tail = format!("nonce=AAAAAAAAAAAAAAAA, sig={SIG}");
         let cases = [
@@ -338,6 +340,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn signature_round_trips_and_rejects_tampering() {
         let to = vec!["a.manager@mail.example.com".to_string()];
         let body_hash = body_sha256_hex(b"From: x@example.com\r\n\r\nhi");

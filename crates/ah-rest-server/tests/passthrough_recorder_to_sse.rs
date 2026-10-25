@@ -137,6 +137,7 @@ impl PassthroughRecorderTestHarness {
             editor_windows: Arc::new(ah_rest_server::state::EditorWindowRegistry::new()),
             workspace_events: Default::default(),
             side_effects: Default::default(),
+            cache_warmth: Default::default(),
             voice_always_on: Arc::new(ah_rest_server::state::VoiceAlwaysOnStore::new()),
             voice_calls: Arc::new(ah_rest_server::state::VoiceCallStore::new()),
             manager_thinking_assistants: Arc::new(
@@ -380,6 +381,7 @@ impl PassthroughRecorderTestHarness {
             requires: Vec::new(),
             origin: None,
             sub_session_launch: None,
+            priority: None,
         };
 
         let session_ids =

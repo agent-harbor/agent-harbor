@@ -250,6 +250,7 @@ impl Harness {
 
 fn task_request(workspace: &Path) -> CreateTaskRequest {
     CreateTaskRequest {
+        priority: None,
         execution_profile: None,
         budget: None,
         org_id: None,

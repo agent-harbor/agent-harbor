@@ -248,8 +248,7 @@ impl ServeConnection {
                         // GuiAssert keeps captured content out of them (C15);
                         // nothing here reads them.
                         .stderr(Stdio::null());
-                    let mut child =
-                        command.spawn().map_err(|e| unavailable(binary, &e.to_string()))?;
+                    let mut child = command.spawn().map_err(|e| spawn_failed(binary, &e))?;
                     let stdin = child.stdin.take().expect("piped stdin");
                     let stdout = child.stdout.take().expect("piped stdout");
                     (
@@ -620,6 +619,28 @@ fn reap(child: &mut Child) {
                 return;
             }
         }
+    }
+}
+
+/// The daemon could not be spawned: a missing or non-executable binary names
+/// the same fix as on the CLI transport
+/// ([`crate::config::missing_binary_remedy`]); any other failure is the
+/// generic [`unavailable`].
+fn spawn_failed(binary: &Path, error: &std::io::Error) -> GuiAssertError {
+    match error.kind() {
+        std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied => {
+            GuiAssertError::CapabilityUnavailable {
+                verb: "serve".to_string(),
+                feature: Some("guiassert serve".to_string()),
+                reason: Some("missing-binary".to_string()),
+                message: format!(
+                    "the GuiAssert binary `{}` is missing or not executable ({error})",
+                    binary.display()
+                ),
+                remedy: Some(crate::config::missing_binary_remedy().into()),
+            }
+        }
+        _ => unavailable(binary, &error.to_string()),
     }
 }
 

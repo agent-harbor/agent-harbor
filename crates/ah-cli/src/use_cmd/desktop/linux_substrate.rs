@@ -732,6 +732,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_private_runtime_dirs_are_unique_and_owner_only() {
         let log_path = test_log_path("test_private_runtime_dirs_are_unique_and_owner_only");
         let base = tempfile::tempdir().expect("runtime base");
@@ -766,6 +767,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_headless_sway_config_is_bundled_into_managed_runtime() {
         let log_path = test_log_path("test_headless_sway_config_is_bundled_into_managed_runtime");
         std::fs::write(&log_path, "starting bundled sway config regression test\n").unwrap_or_else(
@@ -876,6 +878,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_drop_reaps_owned_dbus_and_removes_runtime() {
         let log_path = test_log_path("test_drop_reaps_owned_dbus_and_removes_runtime");
         let base = tempfile::tempdir().expect("runtime base");
@@ -924,6 +927,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_drop_preserves_explicitly_reused_host_resources() {
         let log_path = test_log_path("test_drop_preserves_explicitly_reused_host_resources");
         let host_runtime = tempfile::tempdir().expect("host runtime");
@@ -961,6 +965,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_attach_local_preserves_host_runtime_without_owning_it() {
         let log_path = test_log_path("test_attach_local_preserves_host_runtime_without_owning_it");
         let host_runtime = tempfile::tempdir().expect("host runtime");
@@ -1016,6 +1021,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_configure_compositor_env_uses_private_accessibility_bus() {
         let log_path =
             test_log_path("test_configure_compositor_env_uses_private_accessibility_bus");
@@ -1109,6 +1115,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_apply_env_removes_host_accessibility_disablers() {
         let log_path = test_log_path("test_apply_env_removes_host_accessibility_disablers");
         let substrate = LinuxSubstrate {
@@ -1239,6 +1246,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_find_new_wayland_socket_detects_added_socket() {
         let log_path = test_log_path("test_find_new_wayland_socket_detects_added_socket");
         let existing = vec![wayland_socket("wayland-0", 1, 10)];
@@ -1252,6 +1260,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_find_new_wayland_socket_detects_replaced_stale_socket() {
         let log_path = test_log_path("test_find_new_wayland_socket_detects_replaced_stale_socket");
         let existing = vec![wayland_socket("wayland-1", 1, 10)];
@@ -1262,6 +1271,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_find_new_wayland_socket_does_not_reuse_live_host_socket() {
         let log_path =
             test_log_path("test_find_new_wayland_socket_does_not_reuse_live_host_socket");

@@ -56,6 +56,19 @@ use agentharborfs_proto::messages::{
 const FORWARDING_UNAVAILABLE: u32 = 1;
 
 const ENV_DAEMON_TIMEOUT_MS: &str = "AGENTHARBORFS_INTERPOSE_DAEMON_TIMEOUT_MS";
+/// The session's branch directory on the daemon's branch view (store-backed
+/// sessions); see `branch_view_path`.
+const ENV_INTERPOSE_BRANCH_VIEW: &str = "AGENTHARBORFS_INTERPOSE_BRANCH_VIEW";
+
+/// Whether a path operation the daemon applied is applied to the host
+/// filesystem too. A session with a path-mirrored upper keeps that upper in
+/// step this way; a store-backed session does not: the core holds the
+/// branch, and the branch view the sandbox binds over the workspace serves
+/// it, so the operation is applied once, by the core
+/// (`AgentHarborFS-Persistence.md` § The interpose transport).
+fn mirror_to_host() -> bool {
+    std::env::var_os(ENV_INTERPOSE_BRANCH_VIEW).is_none()
+}
 const DEFAULT_DAEMON_WRITE_TIMEOUT_MS: u64 = 5_000;
 const DEFAULT_DAEMON_RESPONSE_TIMEOUT_MS: u64 = 10_000;
 
@@ -3473,7 +3486,62 @@ mod interpose {
     }
 
     /// Send fd_open request and receive file descriptor via SCM_RIGHTS
+    /// Where the session's branch view serves `path`, a workspace path:
+    /// `AGENTHARBORFS_INTERPOSE_BRANCH_VIEW` is the branch's directory on
+    /// the view the daemon mounts for a store-backed session
+    /// (`specs/AgentHarborFS/AgentHarborFS-Persistence.md` § The interpose
+    /// transport, item 2). `None` without a branch view or outside the
+    /// workspace.
+    fn branch_view_path(path: &Path) -> Option<PathBuf> {
+        let view = PathBuf::from(std::env::var_os(ENV_INTERPOSE_BRANCH_VIEW)?);
+        let workspace_root =
+            PathBuf::from(std::env::var_os("AGENTHARBORFS_INTERPOSE_WORKSPACE_ROOT")?);
+        let rel = normalize_lexical_path(path)
+            .strip_prefix(normalize_lexical_path(&workspace_root))
+            .ok()?
+            .to_path_buf();
+        Some(view.join(rel))
+    }
+
+    /// Open `path` for the process, through the daemon. When the daemon
+    /// declines to forward the open (a directory of a store-backed session,
+    /// which has no content of its own), the object is opened on the
+    /// mounted branch view instead, for this open only
+    /// (`AgentHarborFS.md` § Overlay Mode, "falls back to the mounted
+    /// volume"); that still reaches AgentHarborFS.
     fn send_fd_open_request(path: &CStr, flags: c_int, mode: mode_t) -> Result<RawFd, String> {
+        use std::os::unix::ffi::OsStrExt;
+        match send_fd_open_request_to_daemon(path, flags, mode) {
+            Err(err) if err.contains("ForwardingUnavailable") => {
+                let absolute = absolutize_path_for_daemon(path);
+                let Some(view_path) = branch_view_path(Path::new(&absolute)) else {
+                    return Err(err);
+                };
+                let view_cpath = CString::new(view_path.as_os_str().as_bytes())
+                    .map_err(|e| format!("invalid branch view path: {e}"))?;
+                let fd =
+                    stackable_hooks::call_real!(open, view_cpath.as_ptr(), flags, mode as c_int);
+                if fd < 0 {
+                    return Err(format!(
+                        "open on the branch view failed: {}",
+                        std::io::Error::last_os_error()
+                    ));
+                }
+                log_message(&format!(
+                    "fd_open declined; opened {} on the branch view as fd {}",
+                    absolute, fd
+                ));
+                Ok(fd)
+            }
+            other => other,
+        }
+    }
+
+    fn send_fd_open_request_to_daemon(
+        path: &CStr,
+        flags: c_int,
+        mode: mode_t,
+    ) -> Result<RawFd, String> {
         if let Some(errno) = invalid_path_argument_errno(path) {
             return Err(format!(
                 "invalid empty path argument: {}",
@@ -4584,6 +4652,13 @@ mod interpose {
             with_dirfd_mapping(|mapping| mapping.cwd.clone()).join(requested)
         };
 
+        // A store-backed session executes through its branch view, where
+        // the core serves the file; no copy is staged
+        // (`AgentHarborFS-Persistence.md` § The interpose transport, item 3).
+        if let Some(view_path) = branch_view_path(&absolute) {
+            use std::os::unix::ffi::OsStrExt;
+            return CString::new(view_path.as_os_str().as_bytes()).ok();
+        }
         let workspace_root =
             PathBuf::from(std::env::var("AGENTHARBORFS_INTERPOSE_WORKSPACE_ROOT").ok()?);
         let backstore_root =
@@ -4591,6 +4666,15 @@ mod interpose {
         let rel = absolute.strip_prefix(&workspace_root).ok()?;
         let candidate = backstore_root.join(rel);
         CString::new(candidate.to_string_lossy().as_bytes()).ok()
+    }
+
+    /// The path `execve` runs: the branch view's file as it is, or, for a
+    /// session with a path-mirrored upper, a staged copy of it.
+    fn exec_target(candidate: CString) -> CString {
+        if std::env::var_os(ENV_INTERPOSE_BRANCH_VIEW).is_some() {
+            return candidate;
+        }
+        stage_backstore_exec(&candidate).unwrap_or(candidate)
     }
 
     fn stage_backstore_exec(candidate: &CStr) -> Option<CString> {
@@ -4670,7 +4754,7 @@ mod interpose {
                     c_path.to_string_lossy(),
                     candidate.to_string_lossy()
                 ));
-                let exec_path = stage_backstore_exec(&candidate).unwrap_or(candidate);
+                let exec_path = exec_target(candidate);
                 let rc = stackable_hooks::call_next!(exec_path.as_ptr(), argv, envp);
                 if unsafe { get_errno() } != libc::ENOENT {
                     return rc;
@@ -4695,7 +4779,7 @@ mod interpose {
                     c_path.to_string_lossy(),
                     candidate.to_string_lossy()
                 ));
-                let exec_path = stage_backstore_exec(&candidate).unwrap_or(candidate);
+                let exec_path = exec_target(candidate);
                 let rc = stackable_hooks::call_next!(exec_path.as_ptr(), argv);
                 if unsafe { get_errno() } != libc::ENOENT {
                     return rc;
@@ -4719,7 +4803,7 @@ mod interpose {
                     c_path.to_string_lossy(),
                     candidate.to_string_lossy()
                 ));
-                let exec_path = stage_backstore_exec(&candidate).unwrap_or(candidate);
+                let exec_path = exec_target(candidate);
                 let rc = stackable_hooks::call_next!(pid, exec_path.as_ptr(), file_actions, attrp, argv, envp);
                 if rc != libc::ENOENT {
                     return rc;
@@ -9316,7 +9400,9 @@ mod interpose {
                 Ok(()) => {
                     // Also rename on real filesystem to keep it in sync.
                     let saved_errno = unsafe { get_errno() };
-                    stackable_hooks::call_next!(old_path, new_path);
+                    if mirror_to_host() {
+                        stackable_hooks::call_next!(old_path, new_path);
+                    }
                     unsafe { set_errno(saved_errno) };
                     log_message("rename succeeded");
                     0 // Success
@@ -9364,7 +9450,9 @@ mod interpose {
             match send_renameat_request(old_dirfd, c_old_path, new_dirfd, c_new_path) {
                 Ok(()) => {
                     let saved_errno = unsafe { get_errno() };
-                    stackable_hooks::call_next!(old_dirfd, old_path, new_dirfd, new_path);
+                    if mirror_to_host() {
+                        stackable_hooks::call_next!(old_dirfd, old_path, new_dirfd, new_path);
+                    }
                     unsafe { set_errno(saved_errno) };
                     log_message("renameat succeeded");
                     0 // Success
@@ -9418,7 +9506,9 @@ mod interpose {
             match send_renameatx_np_request(old_dirfd, c_old_path, new_dirfd, c_new_path, flags as c_int) {
                 Ok(()) => {
                     let saved_errno = unsafe { get_errno() };
-                    stackable_hooks::call_next!(old_dirfd, old_path, new_dirfd, new_path, flags);
+                    if mirror_to_host() {
+                        stackable_hooks::call_next!(old_dirfd, old_path, new_dirfd, new_path, flags);
+                    }
                     unsafe { set_errno(saved_errno) };
                     log_message("renameatx_np succeeded");
                     0 // Success
@@ -9464,7 +9554,9 @@ mod interpose {
                     // workspace, and git surfaces "repeatedly vanishing
                     // file" + "unable to rename temporary".
                     let saved_errno = unsafe { get_errno() };
-                    stackable_hooks::call_next!(old_path, new_path);
+                    if mirror_to_host() {
+                        stackable_hooks::call_next!(old_path, new_path);
+                    }
                     unsafe { set_errno(saved_errno) };
                     log_message("link succeeded");
                     0 // Success
@@ -9499,7 +9591,9 @@ mod interpose {
             match send_linkat_request(old_dirfd, c_old_path, new_dirfd, c_new_path, flags) {
                 Ok(()) => {
                     let saved_errno = unsafe { get_errno() };
-                    stackable_hooks::call_next!(old_dirfd, old_path, new_dirfd, new_path, flags);
+                    if mirror_to_host() {
+                        stackable_hooks::call_next!(old_dirfd, old_path, new_dirfd, new_path, flags);
+                    }
                     unsafe { set_errno(saved_errno) };
                     log_message("linkat succeeded");
                     0 // Success
@@ -9534,7 +9628,9 @@ mod interpose {
             match send_symlink_request(c_target, c_linkpath) {
                 Ok(()) => {
                     let saved_errno = unsafe { get_errno() };
-                    stackable_hooks::call_next!(target, linkpath);
+                    if mirror_to_host() {
+                        stackable_hooks::call_next!(target, linkpath);
+                    }
                     unsafe { set_errno(saved_errno) };
                     log_message("symlink succeeded");
                     0 // Success
@@ -9569,7 +9665,9 @@ mod interpose {
             match send_symlinkat_request(c_target, new_dirfd, c_linkpath) {
                 Ok(()) => {
                     let saved_errno = unsafe { get_errno() };
-                    stackable_hooks::call_next!(target, new_dirfd, linkpath);
+                    if mirror_to_host() {
+                        stackable_hooks::call_next!(target, new_dirfd, linkpath);
+                    }
                     unsafe { set_errno(saved_errno) };
                     log_message("symlinkat succeeded");
                     0 // Success
@@ -9621,7 +9719,9 @@ mod interpose {
                     // Also remove from workspace lower_dir to keep the
                     // kernel's view aligned with the daemon's VFS.
                     let saved_errno = unsafe { get_errno() };
-                    stackable_hooks::call_next!(path);
+                    if mirror_to_host() {
+                        stackable_hooks::call_next!(path);
+                    }
                     unsafe { set_errno(saved_errno) };
                     log_message("unlink succeeded");
                     0 // Success
@@ -9672,7 +9772,9 @@ mod interpose {
                     // for the full rationale (lockfile leftovers).
                     let saved_errno = unsafe { get_errno() };
                     let resolved_path = resolve_at_path(dirfd, c_path);
-                    if let Ok(resolved_cpath) =
+                    if !mirror_to_host() {
+                        // The core applied it; nothing to mirror.
+                    } else if let Ok(resolved_cpath) =
                         CString::new(resolved_path.as_os_str().as_encoded_bytes())
                     {
                         if (flags & libc::AT_REMOVEDIR) != 0 {
@@ -9725,8 +9827,10 @@ mod interpose {
             match send_remove_request(c_path) {
                 Ok(()) => {
                     let saved_errno = unsafe { get_errno() };
-                    stackable_hooks::call_real!(unlink, path);
-                    stackable_hooks::call_real!(rmdir, path);
+                    if mirror_to_host() {
+                        stackable_hooks::call_real!(unlink, path);
+                        stackable_hooks::call_real!(rmdir, path);
+                    }
                     unsafe { set_errno(saved_errno) };
                     log_message("remove succeeded");
                     0 // Success
@@ -9769,7 +9873,9 @@ mod interpose {
                     // chdir and other kernel-level operations can see it.
                     // Ignore errors — the VFS is the source of truth.
                     let saved_errno = unsafe { get_errno() };
-                    stackable_hooks::call_next!(path, mode);
+                    if mirror_to_host() {
+                        stackable_hooks::call_next!(path, mode);
+                    }
                     unsafe { set_errno(saved_errno) };
                     log_message("mkdir succeeded");
                     0 // Success
@@ -9812,7 +9918,9 @@ mod interpose {
                 Ok(()) => {
                     // Also remove from real filesystem to stay in sync.
                     let saved_errno = unsafe { get_errno() };
-                    stackable_hooks::call_next!(path);
+                    if mirror_to_host() {
+                        stackable_hooks::call_next!(path);
+                    }
                     unsafe { set_errno(saved_errno) };
                     log_message("rmdir succeeded");
                     0 // Success
@@ -9859,7 +9967,9 @@ mod interpose {
                 Ok(()) => {
                     // Also create on real filesystem for chdir compatibility.
                     let saved_errno = unsafe { get_errno() };
-                    stackable_hooks::call_next!(dirfd, path, mode);
+                    if mirror_to_host() {
+                        stackable_hooks::call_next!(dirfd, path, mode);
+                    }
                     unsafe { set_errno(saved_errno) };
                     log_message("mkdirat succeeded");
                     0 // Success

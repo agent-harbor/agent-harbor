@@ -37,7 +37,7 @@
 //!
 //! ### 1. FsCore Mutex Protection
 //! ```rust
-//! core: Arc<Mutex<FsCore>>  // Exclusive access to filesystem state
+//! core: Arc<SharedCore>  // Exclusive access to filesystem state
 //! ```
 //! - All FsCore operations are performed within a Mutex guard
 //! - Ensures atomicity of complex operations (create+write, etc.)
@@ -54,7 +54,7 @@
 //! ### 3. Atomic Daemon Initialization
 //! ```rust
 //! // In AgentHarborFsDaemon::new_with_overlay()
-//! let core = Arc::new(Mutex::new(FsCore::new(config)?));
+//! let core = Arc::new(SharedCore::new(FsCore::new(config)?));
 //! let watch_service = Arc::new(WatchService::new());
 //! // Subscribe watch service to events BEFORE accepting clients
 //! ```
@@ -574,7 +574,10 @@ fn rename_error_to_errno(
 /// Map a string-based error (from fd_open) to an errno value.
 #[cfg(unix)]
 fn string_error_to_errno(msg: &str) -> u32 {
-    if msg.contains("File exists") {
+    if msg.contains("ForwardingUnavailable") {
+        // The shim opens the object on the mounted volume instead.
+        agentharborfs_core::error::FORWARDING_UNAVAILABLE_ERRNO
+    } else if msg.contains("File exists") {
         libc::EEXIST as u32
     } else if msg.contains("not found") || msg.contains("NotFound") || msg.contains("No such file")
     {
@@ -854,6 +857,57 @@ struct SessionState {
     branch_id: BranchId,
 }
 
+/// The daemon's core. The daemon's own operations take it exclusively, as
+/// they always have; a branch view mounted in the same process serves the
+/// same core concurrently through [`SharedCore::shared`], as every FUSE host
+/// serves its core (`AgentHarborFS-Persistence.md` § The interpose
+/// transport, item 2: one owner serves both transports).
+pub struct SharedCore {
+    core: Arc<FsCore>,
+    exclusive: Mutex<()>,
+}
+
+/// Exclusive access to the daemon's core.
+pub struct CoreGuard<'a> {
+    _exclusive: std::sync::MutexGuard<'a, ()>,
+    core: &'a FsCore,
+}
+
+impl std::ops::Deref for CoreGuard<'_> {
+    type Target = FsCore;
+    fn deref(&self) -> &FsCore {
+        self.core
+    }
+}
+
+impl SharedCore {
+    pub fn new(core: FsCore) -> Self {
+        Self {
+            core: Arc::new(core),
+            exclusive: Mutex::new(()),
+        }
+    }
+
+    /// The core, for the daemon's own operations.
+    pub fn lock(&self) -> std::sync::LockResult<CoreGuard<'_>> {
+        match self.exclusive.lock() {
+            Ok(guard) => Ok(CoreGuard {
+                _exclusive: guard,
+                core: &self.core,
+            }),
+            Err(poisoned) => Err(std::sync::PoisonError::new(CoreGuard {
+                _exclusive: poisoned.into_inner(),
+                core: &self.core,
+            })),
+        }
+    }
+
+    /// The core, for a transport that serves it concurrently.
+    pub fn shared(&self) -> Arc<FsCore> {
+        Arc::clone(&self.core)
+    }
+}
+
 pub struct BranchCreateOutcome {
     pub info: ProtoBranchInfo,
     pub cleanup_token: Vec<u8>,
@@ -861,7 +915,7 @@ pub struct BranchCreateOutcome {
 
 /// Real AgentHarborFS daemon using the core filesystem
 pub struct AgentHarborFsDaemon {
-    core: Arc<Mutex<FsCore>>,
+    core: Arc<SharedCore>,
     watch_service: Arc<WatchService>,
     processes: HashMap<u32, PID>,       // pid -> registered PID
     opened_files: HashMap<String, u32>, // path -> open count (for testing)
@@ -1058,7 +1112,7 @@ impl AgentHarborFsDaemon {
             }
         };
 
-        let core = Arc::new(Mutex::new(FsCore::new(config)?));
+        let core = Arc::new(SharedCore::new(FsCore::new(config)?));
         let watch_service = Arc::new(WatchService::new());
 
         // Create the daemon instance
@@ -1250,7 +1304,7 @@ impl AgentHarborFsDaemon {
         };
 
         // Initialize FsCore with the configuration
-        let core = Arc::new(Mutex::new(FsCore::new(config)?));
+        let core = Arc::new(SharedCore::new(FsCore::new(config)?));
 
         // Create watch service
         let watch_service = Arc::new(WatchService::new());
@@ -2131,7 +2185,7 @@ impl AgentHarborFsDaemon {
     }
 
     /// Get reference to the core (for testing)
-    pub fn core(&self) -> &Arc<Mutex<FsCore>> {
+    pub fn core(&self) -> &Arc<SharedCore> {
         &self.core
     }
 

@@ -140,6 +140,7 @@ mod tests {
 
     /// Verifies files copied correctly preserving directory structure.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_copy_files() {
         let temp = TempDir::new().unwrap();
         let src = temp.path().join("src");
@@ -164,6 +165,7 @@ mod tests {
     /// refuses with `os error 32` and the session dies at launch) and must not
     /// truncate the file (POSIX `copy` onto the same path does exactly that).
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn a_destination_that_links_back_to_the_source_is_not_copied_over() {
         let temp = TempDir::new().unwrap();
         let src = temp.path().join("src");
@@ -204,6 +206,7 @@ mod tests {
 
     /// Verifies directory copied recursively including subdirectories.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_copy_directory() {
         let temp = TempDir::new().unwrap();
         let src = temp.path().join("src");

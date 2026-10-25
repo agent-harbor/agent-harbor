@@ -1473,6 +1473,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn prompt_writes_text_and_newline_to_pty() {
         let (agent, mut reader) = make_agent("pty-1");
         let mut rx = agent.subscribe_events();
@@ -1493,6 +1494,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn keystrokes_write_raw_bytes() {
         let (agent, mut reader) = make_agent("pty-2");
         agent
@@ -1505,6 +1507,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn acp_request_rejected() {
         let (agent, _reader) = make_agent("pty-3");
         let err = agent
@@ -1515,6 +1518,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn set_model_and_permissions_are_not_supported() {
         let (agent, _reader) = make_agent("pty-4");
         let err = agent.set_model("claude-3.5").await.expect_err("must reject");
@@ -1524,6 +1528,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn output_buffer_is_bounded_and_observable() {
         let (agent, _reader) = make_agent("pty-5");
         agent.feed_output(b"hello").await;
@@ -1535,6 +1540,7 @@ mod tests {
     /// EP16: a subscriber sees every chunk fed after it subscribed, in order,
     /// which the rolling snapshot cannot promise.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn output_subscribers_see_the_stream_from_subscription() {
         let (agent, _reader) = make_agent("pty-5b");
         agent.feed_output(b"before").await;
@@ -1547,6 +1553,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn new_instance_rejects_redirect_and_reports_incapable() {
         // A `new`-wrapped adapter does not own a spawn, so it cannot inject a
         // redirect env — it must advertise `command_redirect: false` and reject
@@ -1564,6 +1571,85 @@ mod tests {
         assert_eq!(agent.active_redirect().await, CommandRedirect::Local);
     }
 
+    /// Write a stand-in for the command-trace shim into `dir` and return its path.
+    ///
+    /// The file is really handed to the dynamic loader of the spawned `/bin/sh`,
+    /// so it must be something the loader tolerates:
+    ///
+    /// * glibc's `ld.so` reports an unloadable `LD_PRELOAD` entry and carries on
+    ///   ("cannot be preloaded ... ignored"), so a few junk bytes suffice on
+    ///   Linux and keep the test free of any build dependency.
+    /// * macOS `dyld` instead ABORTS the process ("terminating because inserted
+    ///   dylib ... could not be loaded"), which `wait_for_exit` reports as `-1`.
+    ///   SIP normally hides this by scrubbing `DYLD_*` from protected binaries
+    ///   such as `/bin/sh`, but on a host with SIP disabled the variable
+    ///   survives and a junk file kills the "agent" before it runs. So on macOS
+    ///   the stand-in is a copy of a small, dependency-free system dylib
+    ///   (only `libSystem`) whose initialisers do nothing observable, which
+    ///   `dyld` loads cleanly whether or not SIP is enabled.
+    ///   See dyld(1) for `DYLD_INSERT_LIBRARIES` and
+    ///   <https://developer.apple.com/library/archive/documentation/Security/Conceptual/System_Integrity_Protection_Guide/RuntimeProtections/RuntimeProtections.html>
+    ///   for SIP's scrubbing of `DYLD_*` variables.
+    #[cfg(unix)]
+    fn write_stand_in_shim(dir: &std::path::Path) -> PathBuf {
+        if cfg!(target_os = "macos") {
+            // Both trampoline dylibs have shipped in /usr/lib (outside the
+            // dyld shared cache) on every supported macOS release.
+            const CANDIDATES: &[&str] = &[
+                "/usr/lib/libobjc-trampolines.dylib",
+                "/usr/lib/libffi-trampolines.dylib",
+            ];
+            let source = CANDIDATES
+                .iter()
+                .map(std::path::Path::new)
+                .find(|path| path.is_file())
+                .unwrap_or_else(|| {
+                    panic!(
+                        "no loadable stand-in dylib found among {CANDIDATES:?}; this test \
+                         needs one to stand in for the command-trace shim under dyld"
+                    )
+                });
+            let shim = dir.join("libah_command_trace_shim.dylib");
+            std::fs::copy(source, &shim).expect("copy stand-in shim dylib");
+            shim
+        } else {
+            let shim = dir.join("libah_command_trace_shim.so");
+            std::fs::write(&shim, b"\x7fELF fake shim").expect("write shim");
+            shim
+        }
+    }
+
+    /// Whether the preload variable `native_preload_var()` survives into a
+    /// child `/bin/sh`, probed directly with `std::process::Command` (no PTY).
+    ///
+    /// On Linux it always survives. On macOS, dyld removes every `DYLD_*`
+    /// variable from "restricted" processes, which with System Integrity
+    /// Protection enabled includes Apple-signed binaries such as `/bin/sh`;
+    /// with SIP disabled the variable survives. Probing the actual behaviour
+    /// (rather than parsing `csrutil status`, which also reports custom
+    /// configurations) tells the test exactly whether an empty `PRELOAD=` in
+    /// the agent's report is the platform scrubbing the variable or a product
+    /// regression that failed to inject it. `shim` must be loadable (see
+    /// [`write_stand_in_shim`]), because when the variable survives dyld really
+    /// inserts it into the probe shell.
+    #[cfg(unix)]
+    fn preload_var_reaches_protected_shell(shim: &std::path::Path) -> bool {
+        let var = native_preload_var();
+        let output = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg(format!("printf '%s' \"${var}\""))
+            .env(var, shim)
+            .output()
+            .expect("run /bin/sh preload probe");
+        assert!(
+            output.status.success(),
+            "/bin/sh preload probe failed ({}); stderr:\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        );
+        !output.stdout.is_empty()
+    }
+
     /// The core NATIVE-path proof: a spawn-owning `PtyRunningAgent` injects the
     /// command-trace shim `LD_PRELOAD` + `AH_REMOTE_COMMAND_EXEC_SOCKET` (from
     /// `CommandRedirect::agent_env()`) into the agent process at spawn time.
@@ -1578,10 +1664,9 @@ mod tests {
         use ah_running_agent::RunningAgent;
 
         let dir = tempfile::tempdir().expect("tempdir");
-        // A fake shim file: the explicit `AH_CMDTRACE_SHIM_PATH` override only
-        // checks `is_file()`, so any path resolves deterministically in CI.
-        let shim = dir.path().join("libah_command_trace_shim.so");
-        std::fs::write(&shim, b"\x7fELF fake shim").expect("write shim");
+        // A stand-in shim file: the explicit `AH_CMDTRACE_SHIM_PATH` override
+        // only checks `is_file()`, so the path resolves deterministically in CI.
+        let shim = write_stand_in_shim(dir.path());
         // The (already-forwarded) command-exec socket the redirect targets.
         let sock = dir.path().join("cmd-exec.sock");
         let out = dir.path().join("agent-env.out");
@@ -1640,16 +1725,33 @@ mod tests {
         }
 
         let contents = std::fs::read_to_string(&out).expect("agent wrote env file");
-        // On macOS, protected system binaries such as `/bin/sh` scrub
-        // DYLD_INSERT_LIBRARIES before the script can print it. The direct
-        // `command_redirect_agent_env` assertion above verifies the spawn
-        // contract; this runtime check remains valid for preload variables that
-        // survive into the shell process.
-        if !cfg!(target_os = "macos") {
+        // On macOS with System Integrity Protection enabled, protected system
+        // binaries such as `/bin/sh` have DYLD_INSERT_LIBRARIES scrubbed before
+        // the script can print it, so an empty value is the expected outcome
+        // there; the direct `command_redirect_agent_env` assertion above
+        // verifies the spawn contract. Whether the platform scrubs is probed,
+        // not assumed: wherever the variable reaches `/bin/sh` (Linux, or
+        // macOS with SIP disabled) the child's preload must name the shim, so
+        // a product regression that drops the injection fails here.
+        let preload_line = contents
+            .lines()
+            .find_map(|line| line.strip_prefix("PRELOAD="))
+            .unwrap_or_else(|| panic!("agent env file lacks a PRELOAD line; got:\n{contents}"));
+        if preload_var_reaches_protected_shell(&shim) {
             assert!(
-                contents.contains(&*shim.to_string_lossy()),
+                preload_line.split(':').any(|entry| entry == shim.to_string_lossy()),
                 "child preload must carry the command-trace shim; got:\n{contents}"
             );
+        } else {
+            // Semantically `assert!(cfg!(target_os = "macos"), ..)`, written as
+            // an `if` because the macro argument const-folds to `false` off
+            // macOS and `clippy::assertions_on_constants` rejects it under
+            // `-D warnings`. Behaviour is identical: reaching this branch is a
+            // failure everywhere except macOS, where dyld is what removes the
+            // variable.
+            if !cfg!(target_os = "macos") {
+                panic!("only macOS dyld scrubs the preload variable from /bin/sh");
+            }
         }
         // The redirect's command-exec socket reached the child.
         assert!(
@@ -1665,6 +1767,7 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn spawn_stop_kills_owned_child() {
         use ah_running_agent::RunningAgent;
 
@@ -1694,6 +1797,7 @@ mod tests {
     /// char by char for EP16.
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[serial_test::parallel(env)]
     async fn interleaved_input_and_output_lose_nothing() {
         use ah_running_agent::RunningAgent;
         // Echo every line back, while also printing continuously so reads are
@@ -1751,6 +1855,7 @@ mod tests {
     /// reaches a subscriber.
     #[cfg(unix)]
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn spawn_in_runs_the_agent_in_its_working_dir() {
         use ah_running_agent::RunningAgent;
         let dir = tempfile::tempdir().expect("tempdir");
@@ -1784,6 +1889,7 @@ mod tests {
     /// no-op-vs-real distinction only matters for LD_PRELOAD-immune agents).
     #[cfg(unix)]
     #[test]
+    #[serial_test::parallel(env)]
     fn agentharborfs_guard_dynamic_agent_is_unchanged() {
         let self_exe = std::env::current_exe().expect("current exe");
         // Sanity: the test runner IS dynamically linked (has PT_INTERP).
@@ -1816,6 +1922,7 @@ mod tests {
     /// the target were static. Returns `None`.
     #[cfg(unix)]
     #[test]
+    #[serial_test::parallel(env)]
     fn agentharborfs_guard_absent_when_no_interpose_env() {
         let self_exe = std::env::current_exe().expect("current exe");
         // Command-trace-only env (no AGENTHARBORFS_INTERPOSE_SOCKET) → no guard.
@@ -1830,6 +1937,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn notify_exited_wakes_waiters() {
         let (agent, _reader) = make_agent("pty-6");
         let agent = Arc::new(agent);
@@ -1854,6 +1962,7 @@ mod tests {
     /// for as long as the process lived. Observed through the runtime's count
     /// of live tasks, which returns to what it was before the attach.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn stopping_the_adapter_ends_the_attached_watchers_task() {
         let metrics = tokio::runtime::Handle::current().metrics();
         let dir = tempfile::TempDir::new().expect("temp dir");

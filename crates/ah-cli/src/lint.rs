@@ -547,6 +547,7 @@ mod tests {
     /// @tag ah-cli
     /// @tag unit
     #[test]
+    #[serial_test::parallel(env)]
     fn test_a_bare_org_under_issues_is_lintable_and_a_milestones_org_is_not() {
         let root = tree();
         let kind = |relative: &str| ah_lint_kind(&root.path().join(relative));
@@ -610,6 +611,7 @@ mod tests {
     /// @tag ah-cli
     /// @tag unit
     #[test]
+    #[serial_test::parallel(env)]
     fn test_discovery_and_the_single_file_predicate_agree_about_issues() {
         let root = tree();
         // Two decoys, and the second is the one the real tree actually has: a

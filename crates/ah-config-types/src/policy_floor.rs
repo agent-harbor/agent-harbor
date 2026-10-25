@@ -166,6 +166,9 @@ pub enum SecurityValue {
     Text(String),
     /// A list of strings — path lists and secret sources.
     List(Vec<String>),
+    /// A non-negative count where a smaller value is stricter (SDS7: the
+    /// data-source read budgets, and the step-up lifetime in seconds).
+    Count(u64),
 }
 
 impl SecurityValue {
@@ -189,6 +192,7 @@ impl fmt::Display for SecurityValue {
         match self {
             Self::Bool(b) => write!(f, "{b}"),
             Self::Text(s) => write!(f, "{s:?}"),
+            Self::Count(n) => write!(f, "{n}"),
             Self::List(items) => {
                 f.write_str("[")?;
                 for (index, item) in items.iter().enumerate() {
@@ -220,6 +224,10 @@ pub enum Monotonicity {
     /// A list where **adding** an entry tightens policy (`blacklist-paths`): a
     /// lower-trust scope may only extend it.
     GrowIsTightening,
+    /// A [`SecurityValue::Count`] where a **smaller** value is stricter (SDS7:
+    /// `data-sources.*.read-budget.*`, `step-up.lifetime`): a lower-trust
+    /// scope may lower it, never raise it.
+    AtMost,
     /// No lattice order over the value domain — reported by
     /// `ah config --explain-security`, never automatically clamped. `Configuration.md`
     /// says this explicitly for `agent-session-user`: there is no ordering over
@@ -852,6 +860,331 @@ security_critical_keys! {
         // absent floor: no default tags.
         AbsentFloor::LowerScopeStands,
         GrantFloor::LatticeOnly;
+    /// `[data-sources.<source>] agent-access` (SDS7, `SDS-AREQ2`): whether a
+    /// session may be granted the source at all. The source name is a
+    /// template (`*`): [`classify_key`] maps every
+    /// `data-sources.<source>.<field>` spelling onto these keys, and
+    /// [`crate::data_sources`] folds their layers with [`narrow_layer`].
+    DataSourceAgentAccess => "data-sources.*.agent-access",
+        Monotonicity::Ladder(&["granted", "never"]),
+        // absent floor: the default is `never` (a source is offered to agents
+        // only when the user's own configuration says so), which is also the
+        // strictest rung.
+        AbsentFloor::SafeValueIsTheDefault,
+        // A third-party grant constrains where a session runs, not which of the
+        // user's data the user chose to offer; the lattice is the whole rule.
+        GrantFloor::LatticeOnly;
+    /// `[data-sources.<source>] allowed-providers` (SDS7, `SDS-AREQ3`): the LLM
+    /// providers the source's content may reach, in the vocabulary of
+    /// `repo.llm-policy.allowed-providers` plus `custom:<id>`. Layers intersect.
+    DataSourceAllowedProviders => "data-sources.*.allowed-providers",
+        Monotonicity::Intersection { agent_qualified_tokens: false },
+        // absent floor: an absent key is unrestricted.
+        AbsentFloor::LowerScopeStands,
+        GrantFloor::LatticeOnly;
+    /// `[data-sources.<source>] allowed-accounts` (SDS7, `SDS-AREQ3`). Layers
+    /// intersect; `claude:personal` is inside a set holding `personal`.
+    DataSourceAllowedAccounts => "data-sources.*.allowed-accounts",
+        Monotonicity::Intersection { agent_qualified_tokens: true },
+        // absent floor: an absent key is unrestricted.
+        AbsentFloor::LowerScopeStands,
+        GrantFloor::LatticeOnly;
+    /// `[data-sources.<source>] human-access` (SDS6, `SDS-AREQ8`).
+    DataSourceHumanAccess => "data-sources.*.human-access",
+        Monotonicity::Ladder(&["open", "step-up", "locked"]),
+        // absent floor: the default is `open`, the weakest rung.
+        AbsentFloor::LowerScopeStands,
+        GrantFloor::LatticeOnly;
+    /// `[data-sources.<source>] masking` (SDS6, `SDS-AREQ7`).
+    DataSourceMasking => "data-sources.*.masking",
+        Monotonicity::BoolSafe(true),
+        // absent floor: masking is on by default.
+        AbsentFloor::SafeValueIsTheDefault,
+        GrantFloor::LatticeOnly;
+    /// `[data-sources.<source>] read-budget.sessions-per-hour` (SDS6).
+    DataSourceReadBudgetSessions => "data-sources.*.read-budget.sessions-per-hour",
+        Monotonicity::AtMost,
+        // absent floor: the default is a number the lattice does not know;
+        // `crate::data_sources` starts every fold from it.
+        AbsentFloor::LowerScopeStands,
+        GrantFloor::LatticeOnly;
+    /// `[data-sources.<source>] read-budget.snippets-per-hour` (SDS6).
+    DataSourceReadBudgetSnippets => "data-sources.*.read-budget.snippets-per-hour",
+        Monotonicity::AtMost,
+        // absent floor: as for sessions-per-hour.
+        AbsentFloor::LowerScopeStands,
+        GrantFloor::LatticeOnly;
+    /// `[data-sources.<source>] read-budget.bytes-per-hour` (SDS6).
+    DataSourceReadBudgetBytes => "data-sources.*.read-budget.bytes-per-hour",
+        Monotonicity::AtMost,
+        // absent floor: as for sessions-per-hour.
+        AbsentFloor::LowerScopeStands,
+        GrantFloor::LatticeOnly;
+    /// `[data-sources."directory:<name>"] writable` (SDS7, `SDS-AREQ10`):
+    /// whether a granted directory may be exposed read-write.
+    DataSourceWritable => "data-sources.*.writable",
+        Monotonicity::BoolSafe(false),
+        // absent floor: a directory is read-only by default.
+        AbsentFloor::SafeValueIsTheDefault,
+        GrantFloor::LatticeOnly;
+    /// `[step-up] methods` (SDS6): adding a method relaxes.
+    StepUpMethods => "step-up.methods",
+        Monotonicity::GrowIsRelaxing,
+        // absent floor: the default is every method, not the empty list.
+        AbsentFloor::LowerScopeStands,
+        GrantFloor::LatticeOnly;
+    /// `[step-up] lifetime` (SDS6), in seconds: a longer grant relaxes.
+    StepUpLifetime => "step-up.lifetime",
+        Monotonicity::AtMost,
+        // absent floor: the default (15 minutes) is not the shortest lifetime.
+        AbsentFloor::LowerScopeStands,
+        GrantFloor::LatticeOnly;
+    /// `[breakage-reports] enabled` (`specs/Breakage-Ingestion-API.md`
+    /// § Configuration keys): whether this installation sends breakage reports
+    /// to the Agent Harbor maintainers. A repository's `.agents/config.toml`
+    /// may turn reporting off, never on.
+    BreakageReportsEnabled => "breakage-reports.enabled",
+        Monotonicity::BoolSafe(false),
+        // absent floor: reporting is off by default, which is its safe value.
+        AbsentFloor::SafeValueIsTheDefault,
+        // Consent is the operator's; a third-party grant neither gives nor
+        // needs it, so the lattice is the whole rule.
+        GrantFloor::LatticeOnly;
+    /// `[breakage-reports] dry-run`: build and log reports, never send them.
+    ///
+    /// Not one of the spec's original three keys. Under ordinary precedence a
+    /// repository's `dry-run = false` would override the operator's own
+    /// `dry-run = true` and start sending, which is the same "a repository
+    /// enables reporting" hole as `enabled`, so it gets the same lattice with
+    /// the safe value reversed.
+    BreakageReportsDryRun => "breakage-reports.dry-run",
+        Monotonicity::BoolSafe(true),
+        // absent floor: the default is `false`, not the safe `true`; with no
+        // trusted value there is nothing to be stricter than.
+        AbsentFloor::LowerScopeStands,
+        GrantFloor::LatticeOnly;
+    /// `[breakage-reports] endpoint`: the ingest URL, which also receives the
+    /// installation token. Honoured only from trusted scopes, so a repository
+    /// cannot point the token at its own server.
+    BreakageReportsEndpoint => "breakage-reports.endpoint",
+        Monotonicity::TrustedScopesOnly,
+        // absent floor: an untrusted value is ignored whether or not a trusted
+        // scope named one; the compiled-in default then stands.
+        AbsentFloor::LowerScopeStands,
+        GrantFloor::LatticeOnly;
+    /// `[breakage-reports] subsystems`: the subsystems allowed to report.
+    /// Adding one relaxes, so an untrusted scope may only remove entries.
+    BreakageReportsSubsystems => "breakage-reports.subsystems",
+        Monotonicity::GrowIsRelaxing,
+        // absent floor: the default is every registered subsystem, the widest
+        // value, not the empty list.
+        AbsentFloor::LowerScopeStands,
+        GrantFloor::LatticeOnly;
+}
+
+/// The fields of a `[data-sources.<source>]` table that are security-critical
+/// keys, longest suffix first so `read-budget.*` is matched before a shorter
+/// suffix could be.
+const DATA_SOURCE_FIELD_KEYS: &[(&str, SecurityCriticalKey)] = &[
+    (
+        ".read-budget.sessions-per-hour",
+        SecurityCriticalKey::DataSourceReadBudgetSessions,
+    ),
+    (
+        ".read-budget.snippets-per-hour",
+        SecurityCriticalKey::DataSourceReadBudgetSnippets,
+    ),
+    (
+        ".read-budget.bytes-per-hour",
+        SecurityCriticalKey::DataSourceReadBudgetBytes,
+    ),
+    (
+        ".allowed-providers",
+        SecurityCriticalKey::DataSourceAllowedProviders,
+    ),
+    (
+        ".allowed-accounts",
+        SecurityCriticalKey::DataSourceAllowedAccounts,
+    ),
+    (".agent-access", SecurityCriticalKey::DataSourceAgentAccess),
+    (".human-access", SecurityCriticalKey::DataSourceHumanAccess),
+    (".masking", SecurityCriticalKey::DataSourceMasking),
+    (".writable", SecurityCriticalKey::DataSourceWritable),
+];
+
+/// The security-critical key a concrete `data-sources.<source>.<field>` path
+/// names (`data-sources.llm-chat-history.agent-access`,
+/// `data-sources.directory:finance.writable`).
+///
+/// Matched by suffix because a source name may itself contain dots (a mailbox
+/// partition such as `email:alice@corp.example`). `None` for any other path,
+/// for a path with an empty source name, and for a field that is not
+/// security-critical (`path`).
+pub fn data_source_key(dotted: &str) -> Option<SecurityCriticalKey> {
+    let rest = dotted.strip_prefix("data-sources.")?;
+    DATA_SOURCE_FIELD_KEYS.iter().find_map(|(suffix, key)| {
+        rest.strip_suffix(suffix).filter(|source| !source.is_empty()).map(|_| *key)
+    })
+}
+
+/// Scope tags of the **repository and workspace** configuration layers: the
+/// in-tree `.agents/config.toml` and `config.user.toml`, the workspace file,
+/// and the database repository and workspace layers (`config_core::Scope`'s
+/// `policy_tag`; `config-core` tests that this list names exactly those
+/// scopes).
+pub const REPOSITORY_AND_WORKSPACE_SCOPE_TAGS: &[&str] = &[
+    "workspace-file",
+    "db-workspace",
+    "repo",
+    "db-repo",
+    "repo-user",
+];
+
+/// Whether a configuration layer may **widen** a data-source or step-up key
+/// (SDS7; `specs/Sensitive-Data-Sources.md` § "Configuration": "Repository and
+/// workspace layers may only narrow them. Only user and organization layers
+/// may widen them").
+///
+/// Stricter than the general floor on purpose. These keys guard the user's
+/// own history, mail and files, which no repository or workspace
+/// administrator owns: a database repository layer is trusted to set a
+/// repository's own policy, not to offer the user's mailbox to the
+/// repository's agents. So a layer may widen only when its tier is trusted
+/// **and** it is not a repository or workspace layer.
+pub fn data_source_layer_may_widen(scope: &ScopeRef) -> bool {
+    scope.tier != ConfigScopeTier::Untrusted
+        && !REPOSITORY_AND_WORKSPACE_SCOPE_TAGS.contains(&scope.tag.as_str())
+}
+
+/// One layer's contribution to a key folded layer by layer, lowest
+/// precedence first ([`narrow_layer`]).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LayerNarrowing {
+    /// The value after this layer. `None` only for an
+    /// [`Monotonicity::Intersection`] key no layer has named yet (⊤).
+    pub value: Option<SecurityValue>,
+    /// What the layer asked for that it was not allowed to have (a
+    /// relaxation, or the entries outside the current set), for the caller to
+    /// report. `None` when the layer was honoured in full.
+    pub rejected: Option<SecurityValue>,
+}
+
+/// Fold one configuration layer's value into a key's current value.
+///
+/// This is the **sequential** form of the policy floor, for keys whose
+/// layers are applied in order on top of a known default (the data-source and
+/// step-up keys, SDS6/SDS7). [`apply_scope_floor`] judges a whole history by
+/// its winning scope against the strictest trusted value; that is right for
+/// the launch keys it serves, but here a later trusted layer may relax an
+/// earlier one (the user raising a budget the system file set), and every
+/// narrow-only layer, not only the winner, must be able to narrow. So each
+/// layer is judged against the value the layers below it produced:
+///
+/// - a layer that `may_widen` sets the value outright, except that an
+///   [`Monotonicity::Intersection`] key always intersects (its layers are
+///   *meant* to combine by intersection, as for `repo.llm-policy`);
+/// - a narrow-only layer is honoured only where it is stricter or equal
+///   ([`is_stricter`]); for a list key the entries it adds are dropped and
+///   the rest stands. Whatever it is refused is returned in
+///   [`LayerNarrowing::rejected`].
+///
+/// A value of the wrong shape for the key is not stricter than anything, so
+/// a narrow-only layer's mis-shaped value is refused rather than guessed at.
+pub fn narrow_layer(
+    key: SecurityCriticalKey,
+    current: Option<&SecurityValue>,
+    requested: &SecurityValue,
+    may_widen: bool,
+) -> LayerNarrowing {
+    let honoured = || LayerNarrowing {
+        value: Some(requested.clone()),
+        rejected: None,
+    };
+    let kept = || LayerNarrowing {
+        value: current.cloned(),
+        rejected: Some(requested.clone()),
+    };
+    match key.lattice() {
+        Monotonicity::Intersection {
+            agent_qualified_tokens,
+        } => {
+            let requested_tokens = policy_token_list(requested);
+            let Some(current) = current else {
+                return LayerNarrowing {
+                    value: Some(SecurityValue::List(requested_tokens)),
+                    rejected: None,
+                };
+            };
+            let current_tokens = policy_token_list(current);
+            let value = intersect_policy_token_lists(
+                [current_tokens.as_slice(), requested_tokens.as_slice()],
+                agent_qualified_tokens,
+            );
+            let outside: Vec<String> = requested_tokens
+                .iter()
+                .filter(|token| {
+                    !policy_token_covered(token, &current_tokens, agent_qualified_tokens)
+                })
+                .cloned()
+                .collect();
+            LayerNarrowing {
+                value: Some(SecurityValue::List(value)),
+                rejected: (!may_widen && !outside.is_empty())
+                    .then_some(SecurityValue::List(outside)),
+            }
+        }
+        _ if may_widen => honoured(),
+        Monotonicity::GrowIsRelaxing => {
+            let (Some(SecurityValue::List(current_items)), SecurityValue::List(asked)) =
+                (current, requested)
+            else {
+                return match current {
+                    None => honoured(),
+                    Some(_) => kept(),
+                };
+            };
+            let allowed: HashSet<&String> = current_items.iter().collect();
+            let (within, added): (Vec<String>, Vec<String>) =
+                asked.iter().cloned().partition(|item| allowed.contains(item));
+            LayerNarrowing {
+                value: Some(SecurityValue::List(within)),
+                rejected: (!added.is_empty()).then_some(SecurityValue::List(added)),
+            }
+        }
+        Monotonicity::GrowIsTightening => {
+            let (Some(SecurityValue::List(current_items)), SecurityValue::List(asked)) =
+                (current, requested)
+            else {
+                return match current {
+                    None => honoured(),
+                    Some(_) => kept(),
+                };
+            };
+            // Only extending is allowed: the entries it drops stay.
+            let mut union = current_items.clone();
+            for item in asked {
+                if !union.contains(item) {
+                    union.push(item.clone());
+                }
+            }
+            LayerNarrowing {
+                value: Some(SecurityValue::List(union)),
+                rejected: None,
+            }
+        }
+        Monotonicity::BoolSafe(_) | Monotonicity::Ladder(_) | Monotonicity::AtMost => match current
+        {
+            None => honoured(),
+            Some(current) if current == requested || is_stricter(key, requested, current) => {
+                honoured()
+            }
+            Some(_) => kept(),
+        },
+        Monotonicity::Unordered | Monotonicity::TrustedScopesOnly => match current {
+            None if key.lattice() == Monotonicity::Unordered => honoured(),
+            _ => kept(),
+        },
+    }
 }
 
 /// Classify any dotted configuration key.
@@ -859,7 +1192,9 @@ security_critical_keys! {
 /// Total over all strings: a key not in the security-critical set is an ordinary
 /// preference, which is the deliverable's two-class split stated as a function.
 pub fn classify_key(dotted: &str) -> KeyClass {
-    match SecurityCriticalKey::from_dotted(dotted) {
+    // A data-source path names its source, so it is matched against the
+    // templated `data-sources.*.<field>` keys rather than spelled literally.
+    match SecurityCriticalKey::from_dotted(dotted).or_else(|| data_source_key(dotted)) {
         Some(key) => KeyClass::SecurityCritical(key),
         None => KeyClass::OrdinaryPreference,
     }
@@ -1403,6 +1738,7 @@ pub fn apply_scope_floor(request: &KeyRequest) -> (Option<SecurityValue>, Constr
         Monotonicity::TrustedScopesOnly => return apply_trusted_scopes_only_floor(request),
         Monotonicity::BoolSafe(_)
         | Monotonicity::Ladder(_)
+        | Monotonicity::AtMost
         | Monotonicity::GrowIsRelaxing
         | Monotonicity::GrowIsTightening
         | Monotonicity::Unordered => {}
@@ -1575,6 +1911,7 @@ fn policy_token_list(value: &SecurityValue) -> Vec<String> {
         SecurityValue::List(items) => items.clone(),
         SecurityValue::Text(text) => vec![text.clone()],
         SecurityValue::Bool(_) => Vec::new(),
+        SecurityValue::Count(_) => Vec::new(),
     }
 }
 
@@ -1665,7 +2002,8 @@ pub fn intrinsic_safe_value(key: SecurityCriticalKey) -> Option<SecurityValue> {
         Monotonicity::GrowIsRelaxing => Some(SecurityValue::List(Vec::new())),
         // Growing tightens, so the safe fallback is "whatever was asked for" —
         // there is no strictest finite list.
-        Monotonicity::GrowIsTightening | Monotonicity::Unordered => None,
+        // A count has no strictest value: zero would forbid every read.
+        Monotonicity::GrowIsTightening | Monotonicity::Unordered | Monotonicity::AtMost => None,
         // An absent permission set is unrestricted, and an absent routing
         // attribute is simply absent: neither has a "safe" value to substitute.
         Monotonicity::Intersection { .. } | Monotonicity::TrustedScopesOnly => None,
@@ -1716,6 +2054,7 @@ pub fn monotonicity_is_stricter(
         (Monotonicity::GrowIsTightening, SecurityValue::List(c), SecurityValue::List(r)) => {
             is_proper_subset(r, c)
         }
+        (Monotonicity::AtMost, SecurityValue::Count(c), SecurityValue::Count(r)) => c < r,
         (Monotonicity::Unordered, _, _) => false,
         // A narrower permission set is stricter: every candidate token is covered
         // by the reference and the reference has a token the candidate lacks.
@@ -1977,9 +2316,14 @@ mod tests {
         // (default, trust.unsigned, trust.require-signature), 1 network, 3
         // credentials (storage, broker-isolation, native-projection — TPWI M18),
         // 1 agent-session-user, 5 repo.llm-policy (allowed-providers,
-        // allowed-accounts, classification, organization, tags — RAR2).
-        assert_eq!(10 + 3 + 3 + 1 + 2 + 3 + 1 + 3 + 1 + 5, 32);
-        assert_eq!(SecurityCriticalKey::ALL.len(), 32);
+        // allowed-accounts, classification, organization, tags — RAR2), 9
+        // data-source keys (agent-access, allowed-providers, allowed-accounts,
+        // human-access, masking, three read-budget dimensions, writable — SDS7)
+        // and 2 step-up keys (methods, lifetime — SDS6, registered by SDS7),
+        // and 4 breakage-report keys (enabled, dry-run, endpoint, subsystems —
+        // Breakage Ingestion API BI5).
+        assert_eq!(10 + 3 + 3 + 1 + 2 + 3 + 1 + 3 + 1 + 5 + 9 + 2 + 4, 47);
+        assert_eq!(SecurityCriticalKey::ALL.len(), 47);
 
         let mut seen: Vec<&str> = Vec::new();
         for key in SecurityCriticalKey::ALL {
@@ -2437,6 +2781,37 @@ mod tests {
             ),
             (K::RepoLlmPolicyOrganization, AbsentFloor::LowerScopeStands),
             (K::RepoLlmPolicyTags, AbsentFloor::LowerScopeStands),
+            // SDS7: `agent-access` defaults to `never`, masking to on and a
+            // directory to read-only, each its own safe value; the rest have a
+            // default the lattice does not know (a number, every method, `open`)
+            // or are unrestricted when absent.
+            (K::DataSourceAgentAccess, AbsentFloor::SafeValueIsTheDefault),
+            (K::DataSourceAllowedProviders, AbsentFloor::LowerScopeStands),
+            (K::DataSourceAllowedAccounts, AbsentFloor::LowerScopeStands),
+            (K::DataSourceHumanAccess, AbsentFloor::LowerScopeStands),
+            (K::DataSourceMasking, AbsentFloor::SafeValueIsTheDefault),
+            (
+                K::DataSourceReadBudgetSessions,
+                AbsentFloor::LowerScopeStands,
+            ),
+            (
+                K::DataSourceReadBudgetSnippets,
+                AbsentFloor::LowerScopeStands,
+            ),
+            (K::DataSourceReadBudgetBytes, AbsentFloor::LowerScopeStands),
+            (K::DataSourceWritable, AbsentFloor::SafeValueIsTheDefault),
+            (K::StepUpMethods, AbsentFloor::LowerScopeStands),
+            (K::StepUpLifetime, AbsentFloor::LowerScopeStands),
+            // BI5: reporting is off by default (its safe value); dry-run
+            // defaults to the unsafe `false`; the endpoint has no value to
+            // clamp to; every subsystem is the widest list.
+            (
+                K::BreakageReportsEnabled,
+                AbsentFloor::SafeValueIsTheDefault,
+            ),
+            (K::BreakageReportsDryRun, AbsentFloor::LowerScopeStands),
+            (K::BreakageReportsEndpoint, AbsentFloor::LowerScopeStands),
+            (K::BreakageReportsSubsystems, AbsentFloor::LowerScopeStands),
         ];
         assert_eq!(expected.len(), SecurityCriticalKey::ALL.len());
         for (key, want) in expected {
@@ -2473,6 +2848,10 @@ mod tests {
                 "monitoring.plaintext-artifacts",
                 "monitoring.record-llm-bodies",
                 "network.allow-dynamic-domains",
+                "data-sources.*.agent-access",
+                "data-sources.*.masking",
+                "data-sources.*.writable",
+                "breakage-reports.enabled",
             ]
         );
         // And the split is observable, not decorative: each half behaves
@@ -2484,6 +2863,8 @@ mod tests {
                 Monotonicity::GrowIsRelaxing => SecurityValue::list(["x"]),
                 // A lone untrusted permission list narrows from ⊤ and stands.
                 Monotonicity::Intersection { .. } => SecurityValue::list(["x"]),
+                // A lone untrusted count stands: no default is known to the lattice.
+                Monotonicity::AtMost => SecurityValue::Count(u64::MAX),
                 // Ignored outright from an untrusted scope, whatever the absent
                 // floor; asserted by `test_repo_llm_policy_security_monotonic_narrowing_and_pins`.
                 Monotonicity::GrowIsTightening
@@ -2966,6 +3347,7 @@ mod tests {
                     Monotonicity::Unordered | Monotonicity::TrustedScopesOnly => {
                         SecurityValue::text("x")
                     }
+                    Monotonicity::AtMost => SecurityValue::Count(1),
                     Monotonicity::Intersection { .. } => SecurityValue::list(["x"]),
                 };
                 let _ = evaluate_key(
@@ -3196,6 +3578,186 @@ mod tests {
         assert_eq!(ids.len(), before);
     }
 
+    #[test]
+    fn t_strictness_is_irreflexive_and_directional_sds7_shapes_included() {
+        // The SDS7 shapes are swept by `t_strictness_is_irreflexive_and_directional`
+        // through `ALL`; this pins the one comparison the new lattice adds.
+        assert!(is_stricter(
+            SecurityCriticalKey::StepUpLifetime,
+            &SecurityValue::Count(60),
+            &SecurityValue::Count(900)
+        ));
+        assert!(!is_stricter(
+            SecurityCriticalKey::StepUpLifetime,
+            &SecurityValue::Count(900),
+            &SecurityValue::Count(900)
+        ));
+        assert!(
+            !is_stricter(
+                SecurityCriticalKey::StepUpLifetime,
+                &SecurityValue::text("60"),
+                &SecurityValue::Count(900)
+            ),
+            "a mis-shaped count is not stricter"
+        );
+    }
+
+    /// SDS7: every `data-sources.<source>.<field>` spelling classifies as its
+    /// templated key, whatever the source name contains, and nothing else does.
+    #[test]
+    fn t_data_source_paths_classify_by_their_field() {
+        use SecurityCriticalKey as K;
+        for (dotted, key) in [
+            (
+                "data-sources.llm-chat-history.agent-access",
+                K::DataSourceAgentAccess,
+            ),
+            (
+                "data-sources.email:alice@corp.example.allowed-accounts",
+                K::DataSourceAllowedAccounts,
+            ),
+            (
+                "data-sources.directory:finance.writable",
+                K::DataSourceWritable,
+            ),
+            (
+                "data-sources.session-history.read-budget.bytes-per-hour",
+                K::DataSourceReadBudgetBytes,
+            ),
+            ("step-up.lifetime", K::StepUpLifetime),
+        ] {
+            assert_eq!(
+                classify_key(dotted),
+                KeyClass::SecurityCritical(key),
+                "{dotted}"
+            );
+        }
+        for ordinary in [
+            "data-sources.directory:finance.path",
+            "data-sources..agent-access",
+            "data-sources.agent-access",
+            "other.llm-chat-history.agent-access",
+        ] {
+            assert_eq!(
+                classify_key(ordinary),
+                KeyClass::OrdinaryPreference,
+                "{ordinary}"
+            );
+        }
+        // Every templated key is reachable from a concrete spelling.
+        for key in SecurityCriticalKey::ALL
+            .iter()
+            .filter(|key| key.dotted().starts_with("data-sources.*."))
+        {
+            let concrete = key.dotted().replace('*', "llm-chat-history");
+            assert_eq!(
+                classify_key(&concrete),
+                KeyClass::SecurityCritical(*key),
+                "{concrete}"
+            );
+        }
+    }
+
+    /// SDS7: `narrow_layer`, the sequential narrow-only fold the data-source and
+    /// step-up keys use, honours a narrowing, refuses and reports a relaxation,
+    /// and lets a layer that may widen set the value outright (except for an
+    /// intersection key, whose layers always intersect).
+    #[test]
+    fn t_narrow_layer_narrows_reports_relaxations_and_honours_widening_layers() {
+        use SecurityCriticalKey as K;
+        let never = SecurityValue::text("never");
+        let granted = SecurityValue::text("granted");
+        // Ladder: a narrow-only layer may refuse agents, not offer them.
+        let refused = narrow_layer(K::DataSourceAgentAccess, Some(&never), &granted, false);
+        assert_eq!(refused.value, Some(never.clone()));
+        assert_eq!(refused.rejected, Some(granted.clone()));
+        let tightened = narrow_layer(K::DataSourceAgentAccess, Some(&granted), &never, false);
+        assert_eq!(tightened.value, Some(never.clone()));
+        assert_eq!(tightened.rejected, None);
+        let widened = narrow_layer(K::DataSourceAgentAccess, Some(&never), &granted, true);
+        assert_eq!(widened.value, Some(granted.clone()));
+        assert_eq!(widened.rejected, None);
+        // Counts: lower only.
+        let raised = narrow_layer(
+            K::DataSourceReadBudgetSessions,
+            Some(&SecurityValue::Count(10)),
+            &SecurityValue::Count(1000),
+            false,
+        );
+        assert_eq!(raised.value, Some(SecurityValue::Count(10)));
+        assert_eq!(raised.rejected, Some(SecurityValue::Count(1000)));
+        // Intersection: every layer intersects; a narrow-only layer's extra
+        // entries are reported, a widening layer's are silently intersected.
+        let current = SecurityValue::list(["personal", "work"]);
+        let asked = SecurityValue::list(["personal", "company-a"]);
+        for may_widen in [false, true] {
+            let outcome = narrow_layer(
+                K::DataSourceAllowedAccounts,
+                Some(&current),
+                &asked,
+                may_widen,
+            );
+            assert_eq!(outcome.value, Some(SecurityValue::list(["personal"])));
+            assert_eq!(
+                outcome.rejected,
+                (!may_widen).then(|| SecurityValue::list(["company-a"]))
+            );
+        }
+        // An unnamed intersection key is ⊤: the first layer narrows it.
+        let first = narrow_layer(K::DataSourceAllowedAccounts, None, &asked, false);
+        assert_eq!(first.value, Some(asked.clone()));
+        assert_eq!(first.rejected, None);
+        // Grow-is-relaxing lists: added entries are dropped and reported.
+        let methods = narrow_layer(
+            K::StepUpMethods,
+            Some(&SecurityValue::list(["passkey"])),
+            &SecurityValue::list(["passkey", "os-user-presence"]),
+            false,
+        );
+        assert_eq!(methods.value, Some(SecurityValue::list(["passkey"])));
+        assert_eq!(
+            methods.rejected,
+            Some(SecurityValue::list(["os-user-presence"]))
+        );
+        // A mis-shaped value from a narrow-only layer is refused, not guessed.
+        let wrong = narrow_layer(
+            K::DataSourceMasking,
+            Some(&SecurityValue::Bool(true)),
+            &SecurityValue::text("false"),
+            false,
+        );
+        assert_eq!(wrong.value, Some(SecurityValue::Bool(true)));
+        assert!(wrong.rejected.is_some());
+    }
+
+    /// SDS7: which layers may widen a data-source key. Only the user's own and
+    /// the organization's layers, never a repository or workspace layer.
+    #[test]
+    fn t_only_user_and_organization_layers_widen_data_source_keys() {
+        for tag in REPOSITORY_AND_WORKSPACE_SCOPE_TAGS {
+            for tier in ConfigScopeTier::ALL {
+                assert!(
+                    !data_source_layer_may_widen(&ScopeRef::new(*tag, *tier)),
+                    "{tag} at {tier}"
+                );
+            }
+        }
+        for tag in [
+            "system",
+            "db-org",
+            "db-team",
+            "user",
+            "environment",
+            "command-line",
+        ] {
+            assert!(
+                !data_source_layer_may_widen(&untrusted(tag)),
+                "{tag} untrusted"
+            );
+            assert!(data_source_layer_may_widen(&configured(tag)), "{tag}");
+        }
+    }
+
     /// **Strictness is irreflexive, and this is asserted at the predicate rather
     /// than through a caller.**
     ///
@@ -3237,6 +3799,7 @@ mod tests {
                     SecurityValue::list(["a"]),
                     Some(SecurityValue::list(["a", "b"])),
                 ),
+                Monotonicity::AtMost => (SecurityValue::Count(1), Some(SecurityValue::Count(2))),
                 Monotonicity::Unordered | Monotonicity::TrustedScopesOnly => {
                     (SecurityValue::text("x"), None)
                 }

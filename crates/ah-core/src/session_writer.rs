@@ -383,6 +383,7 @@ mod tests {
 
     /// Test SessionFileContent creation and basic operations.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_session_file_content_creation() {
         let bytes = b"test content here".to_vec();
         let checksum = SessionFileContent::compute_checksum(&bytes);
@@ -397,6 +398,7 @@ mod tests {
 
     /// Test auto-checksum computation.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_session_file_content_with_auto_checksum() {
         let content =
             SessionFileContent::with_auto_checksum(b"hello world".to_vec(), "application/json");
@@ -409,6 +411,7 @@ mod tests {
 
     /// Test checksum consistency.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_checksum_consistency() {
         let bytes1 = b"identical content";
         let bytes2 = b"identical content";
@@ -430,6 +433,7 @@ mod tests {
 
     /// Test checksum verification.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_checksum_verification() {
         let content = SessionFileContent::with_auto_checksum(b"verify me".to_vec(), "text/plain");
 
@@ -447,6 +451,7 @@ mod tests {
 
     /// Test UTF-8 string conversion.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_as_str() {
         // Valid UTF-8
         let content = SessionFileContent::with_auto_checksum(b"hello world".to_vec(), "text/plain");
@@ -462,6 +467,7 @@ mod tests {
 
     /// Test empty content handling.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_empty_content() {
         let content = SessionFileContent::with_auto_checksum(Vec::new(), "text/plain");
 
@@ -473,6 +479,7 @@ mod tests {
 
     /// Test JSONL MIME type usage.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_jsonl_mime_type() {
         let jsonl_content = b"{\"key\":\"value\"}\n{\"key2\":\"value2\"}\n".to_vec();
         let content =
@@ -483,6 +490,7 @@ mod tests {
 
     /// Test large content handling.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_large_content() {
         // Create 1MB of content
         let large_bytes: Vec<u8> = (0..1_000_000).map(|i| (i % 256) as u8).collect();
@@ -499,6 +507,7 @@ mod tests {
 
     /// Test Clone and Eq implementations.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_clone_and_eq() {
         let content1 = SessionFileContent::with_auto_checksum(b"test data".to_vec(), "text/plain");
         let content2 = content1.clone();
@@ -512,6 +521,7 @@ mod tests {
 
     /// Test Debug implementation.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_debug_format() {
         let content = SessionFileContent::with_auto_checksum(b"debug test".to_vec(), "text/plain");
         let debug_str = format!("{:?}", content);

@@ -2470,6 +2470,9 @@ pub fn process_activity_event_with_clock(
         // Account events are session-header state (the bound-account badge
         // and the wait-out countdown, `RAR6`), not activity-log rows.
         SessionEvent::SessionAccount { .. } => {}
+        // A priority change re-sorts the dashboard (Inbox-Prioritization M7);
+        // it adds no row to the agent's activity.
+        SessionEvent::PriorityChanged { .. } => {}
     };
 
     // Keep only the most recent N events

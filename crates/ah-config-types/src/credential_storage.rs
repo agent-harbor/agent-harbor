@@ -380,6 +380,12 @@ pub struct CredentialsConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub switching: Option<crate::llm_policy::CredentialSwitchingConfig>,
 
+    /// `[credentials.selection]`: the per-account concurrency cap of the
+    /// scored account selection; see
+    /// [`crate::llm_policy::CredentialSelectionConfig`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selection: Option<crate::llm_policy::CredentialSelectionConfig>,
+
     /// `[credentials.account-limits]`: the device daemon's account limits
     /// refresh scheduler (`specs/Account-Limits-Dashboard.md` § Refresh
     /// scheduler); see [`crate::account_limits::AccountLimitsConfig`].

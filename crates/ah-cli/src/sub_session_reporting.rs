@@ -254,6 +254,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[serial_test::parallel(env)]
     fn sub_session_reporting_delivery_contract_for_every_agent() {
         let text = include_str!("../../../ah-lib/roles/fragments/sub-session-reporting.md");
         let directory = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/ah-report");

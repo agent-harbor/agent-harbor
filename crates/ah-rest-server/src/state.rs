@@ -2142,6 +2142,7 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn hosted_create_user_stores_argon2id_phc_and_verifies_passwords() {
         let store = HostedPlatformStore::new();
         let user = store
@@ -2430,6 +2431,14 @@ pub struct AppState {
     /// process starts, credential release, subscriptions), shared with the task
     /// executor. See [`crate::side_effects`].
     pub side_effects: Arc<crate::side_effects::SideEffectCounters>,
+
+    /// Every session's prompt-cache warmth estimate
+    /// (`specs/Inbox-Prioritization.md` § "Where it lives"): `cacheWarmth` on
+    /// session list and detail responses and the `cache_warmth` SSE event.
+    /// The production dependencies wire it to the session store's events, the
+    /// database's learned-lifetime samples and account plan states; the
+    /// default tracker estimates only from what list and detail reads hand it.
+    pub cache_warmth: crate::cache_warmth::CacheWarmthTracker,
 
     /// Bounded store for server-side always-on voice VAD sessions.
     pub voice_always_on: Arc<VoiceAlwaysOnStore>,

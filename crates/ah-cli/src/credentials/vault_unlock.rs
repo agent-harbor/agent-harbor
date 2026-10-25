@@ -301,6 +301,9 @@ mod tests {
     }
 
     #[test]
+    // The `keyring` default store is process-wide and installing the mock
+    // replaces it with an empty one: runs alone (`crate::test_env`).
+    #[serial_test::serial(env)]
     fn enrolled_os_keychain_unlocks_without_a_passphrase_or_prompt() {
         let log = TestLog::new(
             "vault_unlock_enrolled_os_keychain_unlocks_without_a_passphrase_or_prompt",
@@ -323,6 +326,9 @@ mod tests {
     }
 
     #[test]
+    // The `keyring` default store is process-wide and installing the mock
+    // replaces it with an empty one: runs alone (`crate::test_env`).
+    #[serial_test::serial(env)]
     fn enrolled_os_keychain_unlocks_even_when_prompting_is_not_allowed() {
         let log = TestLog::new(
             "vault_unlock_enrolled_os_keychain_unlocks_even_when_prompting_is_not_allowed",
@@ -338,6 +344,9 @@ mod tests {
     }
 
     #[test]
+    // The `keyring` default store is process-wide and installing the mock
+    // replaces it with an empty one: runs alone (`crate::test_env`).
+    #[serial_test::serial(env)]
     fn preferred_password_does_not_use_the_keystore() {
         let log = TestLog::new("vault_unlock_preferred_password_does_not_use_the_keystore");
         log.append("start");
@@ -368,6 +377,9 @@ mod tests {
     }
 
     #[test]
+    // The `keyring` default store is process-wide and installing the mock
+    // replaces it with an empty one: runs alone (`crate::test_env`).
+    #[serial_test::serial(env)]
     fn explicit_passphrase_wins_over_the_keystore() {
         let log = TestLog::new("vault_unlock_explicit_passphrase_wins_over_the_keystore");
         log.append("start");
@@ -397,6 +409,9 @@ mod tests {
     }
 
     #[test]
+    // The `keyring` default store is process-wide and installing the mock
+    // replaces it with an empty one: runs alone (`crate::test_env`).
+    #[serial_test::serial(env)]
     fn env_passphrase_wins_over_the_keystore() {
         let log = TestLog::new("vault_unlock_env_passphrase_wins_over_the_keystore");
         log.append("start");
@@ -411,6 +426,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn not_enrolled_without_env_or_tty_reports_the_missing_passphrase() {
         let log = TestLog::new(
             "vault_unlock_not_enrolled_without_env_or_tty_reports_the_missing_passphrase",
@@ -434,6 +450,9 @@ mod tests {
     }
 
     #[test]
+    // The `keyring` default store is process-wide and installing the mock
+    // replaces it with an empty one: runs alone (`crate::test_env`).
+    #[serial_test::serial(env)]
     fn keystore_failure_falls_back_to_the_prompt_and_names_both_causes() {
         let log = TestLog::new(
             "vault_unlock_keystore_failure_falls_back_to_the_prompt_and_names_both_causes",
@@ -467,6 +486,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn prompt_passphrase_strips_the_line_terminator() {
         let log = TestLog::new("vault_unlock_prompt_passphrase_strips_the_line_terminator");
         log.append("start");

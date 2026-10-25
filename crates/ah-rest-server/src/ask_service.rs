@@ -351,6 +351,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[serial_test::parallel(env)]
     fn accounting_is_per_task_and_bounded() {
         let accounting = AskAccounting::with_limit(2);
         assert_eq!(accounting.charge("t-1"), Ok(1));
@@ -365,6 +366,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn modality_round_trips_over_the_wire_in_the_sdk_vocabulary() {
         // The TypeScript side sends the same kebab-case tokens the CLI flags
         // use, so an operator reading a request body recognises `ah ask`.
@@ -382,6 +384,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn unconfigured_service_refuses_rather_than_faking_an_answer() {
         let err = UnconfiguredAskService
             .ask(&AskRequest {

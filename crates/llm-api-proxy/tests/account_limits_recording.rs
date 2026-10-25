@@ -871,6 +871,7 @@ impl Mitm {
             monitor_bootstrap: None,
             notification_injector: None,
             task_tracker: None,
+            collection_mode: None,
         })
         .await
         .expect("bind the MITM");
@@ -976,6 +977,130 @@ async fn mitm_records_limit_headers_for_the_attributed_account() {
         2
     );
     assert_no_credential_stored(&database).await;
+}
+
+// ---------------------------------------------------------------------------
+// AL-INVALID-FIX: a refused credential records nothing
+// ---------------------------------------------------------------------------
+
+/// One reply of `status` for `credential`, carrying a
+/// unified 5-hour window at `utilization`.
+fn refusal_script(
+    credential: &str,
+    account: &str,
+    status: u16,
+    utilization: f64,
+) -> InferenceScript {
+    let mut reply = InferenceReply::ok(unified_headers(&[UnifiedWindow {
+        label: "5h",
+        utilization,
+        reset_unix_secs: now_secs() + 3_600,
+        status: "allowed",
+    }]))
+    .for_account(account);
+    reply.status = status;
+    let mut script = InferenceScript::default();
+    script.by_credential.insert(credential.to_string(), reply);
+    script
+}
+
+/// After the 200's row is in, the refusals' writes (spawned before the
+/// 200's) would have landed too; a short grace covers a slow spawn.
+async fn assert_only_the_accepted_reading(database: &Path, account: &str) {
+    let rows = wait_for_windows(database, account, |rows| {
+        has_kind(rows, WindowKind::Rolling5h)
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_close(
+        window(&rows, WindowKind::Rolling5h, "").values.used_percent,
+        25.0,
+    );
+    assert_eq!(
+        history_len(database, account, WindowKind::Rolling5h).await,
+        1,
+        "a 401 or 403 must record no window: a proxy_header row newer than an \
+         invalid verdict is read as proof that the credential works"
+    );
+}
+
+/// The raw TLS MITM path: a 401 and a 403 that carry limit headers record
+/// nothing; the 200 after them records its window (positive control).
+#[tokio::test]
+async fn mitm_records_no_limit_headers_from_a_refused_credential() {
+    let dir = TestDir::new("mitm-refused");
+    let database = dir.path().join("daemon.sqlite");
+    let provider = Provider::start(refusal_script(CREDENTIAL_WORK_M, "work-m", 401, 0.9)).await;
+    let mitm = Mitm::start(
+        dir.path(),
+        &provider.url,
+        &["api.anthropic.test"],
+        ah_domain_types::AgentSoftware::Claude,
+        "work-m",
+        &database,
+    )
+    .await;
+    let turn = || async {
+        mitm.client("api.anthropic.test", true)
+            .post("https://api.anthropic.test/v1/messages")
+            .bearer_auth(CREDENTIAL_WORK_M)
+            .json(&json!({"model": "claude-fixture", "max_tokens": 16, "messages": []}))
+            .send()
+            .await
+            .expect("request through the MITM")
+            .status()
+            .as_u16()
+    };
+
+    assert_eq!(turn().await, 401);
+    provider
+        .state
+        .set_inference_script(refusal_script(CREDENTIAL_WORK_M, "work-m", 403, 0.8));
+    assert_eq!(turn().await, 403);
+    provider
+        .state
+        .set_inference_script(refusal_script(CREDENTIAL_WORK_M, "work-m", 200, 0.25));
+    assert_eq!(turn().await, 200);
+    assert_only_the_accepted_reading(&database, "claude:work-m").await;
+}
+
+/// The base-URL proxy path: an upstream 401 that carries limit headers
+/// records nothing; the 200 after it records its window.
+#[tokio::test]
+async fn e2e_proxy_records_no_limit_headers_from_a_refused_credential() {
+    let dir = TestDir::new("refused");
+    let database = dir.path().join("daemon.sqlite");
+    let provider = Provider::start(refusal_script(CREDENTIAL_WORK_A, "work-a", 401, 0.9)).await;
+    let proxy = ProxyProcess::start(dir.path()).await;
+    proxy
+        .prepare(session(
+            "session-key-refused",
+            anthropic_provider(&provider.url, CREDENTIAL_WORK_A, json!([])),
+            "Claude",
+            "work-a",
+            Some(&database),
+            900,
+        ))
+        .await;
+
+    // The proxy answers an upstream error it does not handle with its own
+    // error answer (whatever status that carries); this only shows that the
+    // upstream 401 was the one answered.
+    let (_, refused) = proxy.anthropic_turn("session-key-refused").await;
+    assert!(
+        String::from_utf8_lossy(&refused).contains("401"),
+        "the answer is not the upstream 401 (see the proxy log)"
+    );
+    assert_eq!(
+        provider.calls(),
+        BTreeMap::from([("work-a".to_string(), 1)])
+    );
+    provider
+        .state
+        .set_inference_script(refusal_script(CREDENTIAL_WORK_A, "work-a", 200, 0.25));
+    let (status, _) = proxy.anthropic_turn("session-key-refused").await;
+    assert_eq!(status, 200, "unexpected proxy answer (see the proxy log)");
+    assert_only_the_accepted_reading(&database, "claude:work-a").await;
 }
 
 // ---------------------------------------------------------------------------

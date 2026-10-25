@@ -6,7 +6,9 @@
 //! `milestones/2026-10-21-Account-Limits-Dashboard.milestones.org`).
 //!
 //! Every provider response the proxy relays, successful or not, carries the
-//! account's limit state in its headers at no extra request cost. An
+//! account's limit state in its headers at no extra request cost. A response
+//! that refused the credential (401 or 403) is not recorded
+//! ([`response_refuses_credential`]; AL-INVALID-FIX). An
 //! [`AccountLimitRecorder`] reads them with the shared header table
 //! ([`ah_account_limits::parse_limit_headers`]), attributes the windows to the
 //! account the proxy injected for that request, and hands them to an
@@ -673,6 +675,18 @@ impl AccountLimitRecorder {
     }
 }
 
+/// Whether an upstream response of HTTP `status` refused the credential it
+/// carried (401 or 403). Its limit headers are not recorded: whatever they
+/// say, no row may suggest that the provider accepted a refused credential,
+/// because a `proxy_header` row newer than an `invalid` verdict is read as
+/// proof that the credential works
+/// (`ah_account_limits::signed_in_given_evidence`; AL-INVALID-FIX). Every
+/// other status is recorded, a 429 included: the provider authenticated the
+/// account to report its limits.
+pub fn response_refuses_credential(status: u16) -> bool {
+    status == 401 || status == 403
+}
+
 /// The read side of a proxy session's account limits store: the cached reset
 /// fallback of the wait-out, when a limit response carries no reset time
 /// (milestone AL9; `specs/Credentials-Management.md` § Extracting the Limit
@@ -830,6 +844,18 @@ mod tests {
         AccountLimitRecorder::new(Arc::new(MemorySink::default()), agent, "device-a".into())
     }
 
+    /// AL-INVALID-FIX: only an authentication refusal is left unrecorded;
+    /// a 2xx and a 429 (the provider knew the account) are recorded.
+    #[test]
+    fn only_a_refused_credential_is_left_unrecorded() {
+        for status in [401, 403] {
+            assert!(response_refuses_credential(status), "{status}");
+        }
+        for status in [200, 201, 400, 404, 429, 500, 529] {
+            assert!(!response_refuses_credential(status), "{status}");
+        }
+    }
+
     #[test]
     fn observations_name_the_qualified_account_and_its_provider() {
         let claude = recorder(AgentSoftware::Claude);
@@ -926,9 +952,66 @@ mod tests {
                 5_000
             ),
             Err(UsageBodyError::Drift {
-                surface: UsageEndpoint::ChatgptWhamUsage.surface()
+                surface: UsageEndpoint::ChatgptWhamUsage.surface(),
+                error: ah_account_limits::variants::VariantError::UnknownVariant {
+                    matched: Vec::new()
+                },
             })
         );
+    }
+
+    /// Account Limits Dashboard AL14 review: every `proxy_body` source the
+    /// coverage table (`ah_account_limits::coverage`) lists for an agent is
+    /// one this recorder attributes. The recorder knows the session's agent
+    /// but not the stored credential's shape, so a body is recorded only
+    /// when the agent's shapeless provider is the endpoint's; the table must
+    /// not claim a body source the proxy drops (it did for OpenCode's
+    /// Copilot login and OpenRouter key).
+    #[test]
+    fn coverage_proxy_body_sources_are_bodies_this_recorder_attributes() {
+        use ah_account_limits::coverage::{CoverageSource, LimitSourceDecision, decide};
+        use ah_account_limits::{CredentialAuth as Auth, CredentialKindFact};
+
+        let mut shapes = vec![None];
+        for family in CredentialFamily::ALL {
+            for auth in Auth::ALL {
+                shapes.push(Some(CredentialShape {
+                    family: *family,
+                    auth: *auth,
+                }));
+            }
+        }
+        let kinds = std::iter::once(None).chain(CredentialKindFact::ALL.iter().copied().map(Some));
+        let kinds: Vec<_> = kinds.collect();
+        let mut listed = 0;
+        for agent in AgentSoftware::all() {
+            let attributed = recorder(*agent).observed_account("work-a", None).limit_provider;
+            for shape in &shapes {
+                for kind in &kinds {
+                    let Some(coverage) = decide(*agent, *shape, *kind) else {
+                        continue;
+                    };
+                    let LimitSourceDecision::Sources(sources) = coverage.decision else {
+                        continue;
+                    };
+                    for source in sources.iter().filter(|s| s.source == CoverageSource::ProxyBody) {
+                        listed += 1;
+                        let endpoint = UsageEndpoint::ALL
+                            .iter()
+                            .find(|endpoint| endpoint.surface() == source.surface)
+                            .expect("a proxy_body source names a matched endpoint");
+                        assert_eq!(
+                            attributed,
+                            endpoint.limit_provider(),
+                            "{agent:?} {shape:?} {kind:?}: the table lists {} but the proxy \
+                             attributes this agent's bodies to {attributed}",
+                            source.surface
+                        );
+                    }
+                }
+            }
+        }
+        assert!(listed > 0, "the table lists some proxy_body source");
     }
 
     #[test]

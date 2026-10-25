@@ -713,6 +713,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_get_status() {
         let (app, _state) = test_router().await;
         let req = Request::builder().uri("/status").body(Body::empty()).unwrap();
@@ -727,6 +728,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_list_channels_empty() {
         let (app, _state) = test_router().await;
         let req = Request::builder().uri("/channels").body(Body::empty()).unwrap();
@@ -740,6 +742,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_get_channel_not_found() {
         let (app, _state) = test_router().await;
         let req = Request::builder().uri("/channels/nonexistent").body(Body::empty()).unwrap();
@@ -752,6 +755,7 @@ mod tests {
     /// DELETE round-trip the data through `DbChannelStore` (no filesystem).
     /// The token never leaks in plaintext on the wire.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn manager_channels_handler_uses_db_store() {
         let (app, state) = test_router().await;
 

@@ -40,6 +40,12 @@ pub const ACCOUNT_LIMITS_SNAPSHOT_EVENT: &str = "snapshot";
 pub const ACCOUNT_LIMITS_WINDOW_UPDATED_EVENT: &str = "window_updated";
 /// SSE event name of an account's changed credential facts.
 pub const ACCOUNT_LIMITS_CREDENTIALS_UPDATED_EVENT: &str = "credentials_updated";
+/// SSE event name of a manual refresh that is about to call a collector
+/// ([`AccountLimitsRefreshStarted`], milestone AL11).
+pub const ACCOUNT_LIMITS_REFRESH_STARTED_EVENT: &str = "refresh_started";
+/// SSE event name of a manual refresh that has ended
+/// ([`AccountLimitsRefreshFinished`], milestone AL11).
+pub const ACCOUNT_LIMITS_REFRESH_FINISHED_EVENT: &str = "refresh_finished";
 
 /// How the list is ordered.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -202,6 +208,33 @@ pub struct AccountLimitCollector {
     pub next_due_at_ms: Option<i64>,
     /// No run before this time.
     pub backoff_until_ms: Option<i64>,
+    /// What the collector's last run refused locally instead of sending to
+    /// the provider, by host and path template (the agent-screen collector's
+    /// collection mode, milestone AL19); empty for every other collector.
+    /// Never a body, a header or a query string.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub refused_requests: Vec<AccountLimitRefusedRequest>,
+    /// The id of the known variant the collector's last parsed answer
+    /// matched (a breakage-registry variant id such as `v1` or
+    /// `claude_dom_meters_v1`), or `unknown` when none did; `null` until a
+    /// run parsed an answer (spec § Collector health, "Variant
+    /// recognition", rule 6; milestone AL24). Never text of an answer.
+    #[serde(default)]
+    pub last_variant: Option<String>,
+}
+
+/// One request a collection refused locally (spec § Collectors, "Rank 3,
+/// active: the agents' own usage screens").
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct AccountLimitRefusedRequest {
+    /// The origin host.
+    pub host: String,
+    /// The path template: the path without its query, identifiers replaced
+    /// by `{id}`.
+    pub path: String,
+    /// How many requests to it the run refused.
+    pub count: u64,
 }
 
 /// One account's limits, as of the response.
@@ -483,6 +516,152 @@ pub struct AccountCredentialsUpdated {
     /// a server that predates it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub credential_summary: Option<AccountCredentialSummary>,
+    /// The server time of the event (Unix milliseconds).
+    pub now_ms: i64,
+}
+
+// ---------------------------------------------------------------------------
+// Manual refresh (milestone AL11)
+// ---------------------------------------------------------------------------
+
+/// The reasons and outcomes of a manual refresh, as `409 {reason}`, a
+/// skipped account's `reason` and a `refresh_finished` `outcome` spell them.
+/// Clients accept values not listed here (a later collector may add some).
+pub mod refresh_reason {
+    /// A collector was called and its reading recorded.
+    pub const OK: &str = "ok";
+    /// The collector is backing off (a provider `Retry-After`, a 429, a
+    /// transport failure, a changed response shape) until `until_ms`.
+    pub const BACKOFF: &str = "backoff";
+    /// This device already made its calls to the provider host this minute;
+    /// retry at `until_ms`.
+    pub const HOST_CAP: &str = "host_cap";
+    /// No collector supports the account: a Claude setup token, an API key,
+    /// a ChatGPT login without its account id, a Gemini login with no Code
+    /// Assist setup. With the `detail` `collectors_disabled`, a collector
+    /// would support it but this device's configuration
+    /// (`credentials.account-limits.collectors`) does not allow its class.
+    pub const NO_COLLECTOR: &str = "no_collector";
+    /// The account's access token has expired; the agent refreshes it the
+    /// next time it runs (collectors never refresh a credential).
+    pub const AWAITING_AGENT_REFRESH: &str = "awaiting_agent_refresh";
+    /// The account's credential cannot be handed to a collector; `detail`
+    /// says why (`credential_encrypted`, `credential_missing`, …).
+    pub const CREDENTIAL_UNAVAILABLE: &str = "credential_unavailable";
+    /// The provider refused the credential as signed out; refresh stops
+    /// until the credential changes.
+    pub const SIGNED_OUT: &str = "signed_out";
+    /// The provider refused the credential (401/403); refresh stops until
+    /// the credential changes.
+    pub const INVALID: &str = "invalid";
+    /// The provider asked the collector to wait (429, `Retry-After`).
+    pub const THROTTLED: &str = "throttled";
+    /// The provider's answer changed shape; the collector needs an update.
+    pub const DRIFT: &str = "drift";
+    /// The call failed (a transport failure or an unexpected status).
+    pub const ERROR: &str = "error";
+    /// The configuration could not be read.
+    pub const SETTINGS_INVALID: &str = "settings_invalid";
+    /// A refresh of the account is already running (a refresh of all
+    /// accounts skips it).
+    pub const IN_PROGRESS: &str = "in_progress";
+}
+
+/// Body of `POST /account-limits/{account_id}/refresh` and
+/// `POST /account-limits/refresh`. Every field is optional, and an empty body
+/// is the same as `{}`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct AccountLimitsRefreshRequest {
+    /// Only these collector ids (`anthropic.oauth_usage`, …).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub collectors: Option<Vec<String>>,
+    /// Allow the browser collectors. Reserved: no browser collector exists
+    /// before milestone AL13, so it changes nothing yet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allow_browser: Option<bool>,
+}
+
+/// An account a refresh of all accounts did not start, and why.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct AccountLimitsRefreshSkipped {
+    /// The account.
+    pub account_id: String,
+    /// Why ([`refresh_reason`]).
+    pub reason: String,
+    /// When the reason ends (Unix milliseconds), when it has a known end.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub until_ms: Option<i64>,
+    /// A fixed detail code, when the reason has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+/// `202` reply to a refresh POST: the refresh runs in the background, and
+/// each account's `refresh_started` and `refresh_finished` events carry
+/// `refresh_id`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct AccountLimitsRefreshAccepted {
+    /// The refresh's id. A POST for an account whose refresh is still running
+    /// answers that refresh's id rather than starting another.
+    pub refresh_id: String,
+    /// The accounts being refreshed.
+    pub accounts: Vec<String>,
+    /// The accounts not refreshed, and why (a refresh of all accounts only).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skipped: Vec<AccountLimitsRefreshSkipped>,
+}
+
+/// `409` reply to `POST /account-limits/{account_id}/refresh`: nothing was
+/// called.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct AccountLimitsRefreshRefused {
+    /// Why ([`refresh_reason`]).
+    pub reason: String,
+    /// When the reason ends (Unix milliseconds), when it has a known end.
+    pub until_ms: Option<i64>,
+    /// A fixed detail code, when the reason has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+/// SSE `refresh_started`: a manual refresh of `account_id` is starting.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct AccountLimitsRefreshStarted {
+    /// The refresh ([`AccountLimitsRefreshAccepted::refresh_id`]).
+    pub refresh_id: String,
+    /// The account.
+    pub account_id: String,
+    /// The server time of the event (Unix milliseconds).
+    pub now_ms: i64,
+}
+
+/// SSE `refresh_finished`: a manual refresh of `account_id` has ended. Its
+/// windows reach subscribers as `window_updated` events.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct AccountLimitsRefreshFinished {
+    /// The refresh ([`AccountLimitsRefreshAccepted::refresh_id`]).
+    pub refresh_id: String,
+    /// The account.
+    pub account_id: String,
+    /// How it ended ([`refresh_reason`]: `ok`, or why it made no reading).
+    pub outcome: String,
+    /// The collector called, when one was.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub collector: Option<String>,
+    /// Windows recorded.
+    pub windows: u32,
+    /// When a refusal ends (Unix milliseconds), when it has a known end.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub until_ms: Option<i64>,
+    /// A fixed detail code, when the outcome has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
     /// The server time of the event (Unix milliseconds).
     pub now_ms: i64,
 }

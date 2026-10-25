@@ -360,6 +360,7 @@ fn drive_form_scenario(ga: &GuiAssert, state: &Path, click_submit: bool, log: &m
             to: [60, 60],
             path: vec![[40, 30]],
             button: None,
+            duration_ms: None,
         })
         .expect("drag");
     assert_eq!(
@@ -1158,6 +1159,65 @@ fn test_ah_maps_ocr_boxes_to_desktop_coordinates() {
     );
 }
 
+/// `ocr` with no capture target reads the session's primary display, as
+/// `ah desktop ocr` without `--region` / `--app` does on the native path:
+/// GuiAssert's `ocr` itself requires a target (exit 2 / `missing-argument`),
+/// so the binding resolves the primary display through `displays` and sends
+/// `--display <id>` (`GuiAssert::ocr`). Negative control: the same request
+/// sent verbatim, with no target flag, is the real binary's own refusal.
+#[test]
+fn test_ah_ocr_without_a_target_reads_the_primary_display() {
+    let test = "test_ah_ocr_without_a_target_reads_the_primary_display";
+    let Some(fixture) = require_fixture(test) else {
+        return;
+    };
+    let mut log = TestLog::new(test);
+    let state = scratch();
+    for transport in [TransportKind::Cli, TransportKind::Serve] {
+        let ga = binding(&fixture, transport, state.path(), &[]);
+        let primary = ga.primary_display().expect("primary display");
+        log.step(&format!("{transport:?} primary display"), &primary);
+        let out = state.path().join(format!("primary-{transport:?}.png"));
+        let request = OcrRequest {
+            source: OcrSource::Capture {
+                target: CaptureTarget::PrimaryDisplay,
+                out: out.to_str().unwrap().to_string(),
+            },
+            languages: vec!["eng".to_string()],
+        };
+        let raw = ga.call(&VerbCall::ocr(&request)).expect_err("ocr with no target");
+        log.step(&format!("{transport:?} verbatim"), &raw);
+        assert!(
+            matches!(
+                &raw,
+                GuiAssertError::InvalidRequest { reason: Some(r), .. } if r == "missing-argument"
+            ),
+            "GuiAssert itself refuses ocr with no target: {raw:?}"
+        );
+        let ocr = ga.ocr(&request).expect("ocr of the primary display");
+        log.step(&format!("{transport:?} ocr"), &ocr);
+        assert_eq!(
+            ocr.image.source.kind,
+            ah_desktop_guiassert::contract::ImageSourceKind::Display,
+            "a display capture"
+        );
+        assert_eq!(
+            ocr.image.origin,
+            [primary.bounds[0], primary.bounds[1]],
+            "of the primary display"
+        );
+        assert_eq!(
+            (ocr.image.width as f64 / ocr.image.scale).round() as i64,
+            primary.bounds[2],
+            "the whole display"
+        );
+        assert!(out.is_file(), "the frame is where Agent Harbor said");
+        if transport == TransportKind::Serve {
+            ga.shutdown(false).expect("shutdown");
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // GA4: the vision verbs
 // ---------------------------------------------------------------------------
@@ -1641,4 +1701,82 @@ fn test_ah_scrolls_x11_sessions_in_wheel_notches() {
         recorded.contains("scroll --at 400,300 --dx -1 --dy 0 --unit line"),
         "{recorded}"
     );
+}
+
+// ---------------------------------------------------------------------------
+// GA5a: the session options and the paced drag Agent Harbor now sends
+// ---------------------------------------------------------------------------
+
+/// `session-start` with Agent Harbor's session options (its `sessionId` as
+/// `--name`, a display size and scale, `--vnc`) and a `drag` with a
+/// duration, over both transports, against the real fixture.
+#[test]
+fn test_ah_session_options_and_paced_drag_via_guiassert_fixture() {
+    let test = "test_ah_session_options_and_paced_drag_via_guiassert_fixture";
+    let Some(fixture) = require_fixture(test) else {
+        return;
+    };
+    let mut log = TestLog::new(test);
+    for transport in [TransportKind::Cli, TransportKind::Serve] {
+        let state = scratch();
+        let ga = binding(&fixture, transport, state.path(), &[]);
+        let name = "d-0a1b2c3d4e5f";
+        let mut request = SessionStartRequest::new(SessionKind::Headless);
+        request.name = Some(name.to_string());
+        request.size = Some((800, 600));
+        request.scale = Some(2.0);
+        let session = ga.session_start(&request).expect("session-start");
+        log.step("session-start with size and scale", &session);
+        assert_eq!(session.id, name, "the Agent Harbor id is the GuiAssert id");
+        assert_eq!(session.state, SessionState::Running);
+        assert_eq!(session.displays[0].bounds, [0, 0, 800, 600]);
+        assert_eq!(session.displays[0].scale, 2.0, "--scale reached GuiAssert");
+        // Negative control: the same name again is GuiAssert's name-in-use,
+        // which Agent Harbor never mistakes for another session.
+        let again = ga.session_start(&request).expect_err("name in use");
+        log.step("session-start again", &again);
+        assert!(
+            matches!(&again, GuiAssertError::InvalidRequest { reason: Some(r), .. } if r == "name-in-use"),
+            "{again:?}"
+        );
+        // `--vnc` is passed through: the fixture has no VNC endpoint and says
+        // so as a missing capability naming its feature.
+        let mut vnc = SessionStartRequest::new(SessionKind::Headless);
+        vnc.vnc = true;
+        let refused = ga.session_start(&vnc).expect_err("the fixture has no VNC");
+        log.step("session-start --vnc", &refused);
+        assert_eq!(refused.feature(), Some("session-vnc"), "{refused:?}");
+
+        let bound = ga.with_session(name);
+        let dragged = bound
+            .drag(&DragRequest {
+                from: [10, 10],
+                to: [50, 50],
+                path: vec![[20, 20], [30, 40]],
+                button: None,
+                duration_ms: Some(300),
+            })
+            .expect("drag with a duration");
+        log.step("drag --duration-ms", &dragged);
+        assert_eq!(
+            dragged.path,
+            Some(vec![[10, 10], [20, 20], [30, 40], [50, 50]])
+        );
+        let stopped = ga.session_stop(name, false).expect("session-stop");
+        assert_eq!(stopped.state, SessionState::Stopped);
+        let gone = ga.session_info(name).expect_err("stopped");
+        assert!(
+            matches!(
+                gone,
+                GuiAssertError::NotFound {
+                    object: NotFoundObject::Session,
+                    ..
+                }
+            ),
+            "{gone:?}"
+        );
+        if transport == TransportKind::Serve {
+            let _ = ga.shutdown(false);
+        }
+    }
 }

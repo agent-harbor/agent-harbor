@@ -130,7 +130,7 @@ impl QwenSessionWatcher {
     /// `_is_first_line` is accepted for signature parity with the other
     /// watchers; qwen has no metadata header line (the first record is a `user`
     /// turn), so it is ignored.
-    pub(crate) fn parse_line(json_line: &str, _is_first_line: bool) -> Vec<SessionEntryType> {
+    pub fn parse_line(json_line: &str, _is_first_line: bool) -> Vec<SessionEntryType> {
         let Ok(value) = serde_json::from_str::<serde_json::Value>(json_line) else {
             return Vec::new();
         };
@@ -439,6 +439,7 @@ mod tests {
     use tokio::time::{Duration, timeout};
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_user_record() {
         let line = r#"{"uuid":"u1","parentUuid":null,"sessionId":"s","type":"user","cwd":"/w","version":"0.19.9","message":{"role":"user","parts":[{"text":"Hello Qwen"}]}}"#;
         let entries = QwenSessionWatcher::parse_line(line, true);
@@ -449,6 +450,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_assistant_with_function_call() {
         let line = r#"{"uuid":"u2","parentUuid":"u1","sessionId":"s","type":"assistant","message":{"role":"model","parts":[{"text":"Running command"},{"functionCall":{"id":"call_1","name":"run_shell_command","args":{"command":"ls -la"}}}]}}"#;
         let entries = QwenSessionWatcher::parse_line(line, false);
@@ -467,6 +469,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_tool_result_record() {
         let line = r#"{"uuid":"u3","parentUuid":"u2","sessionId":"s","type":"tool_result","message":{"role":"user","parts":[{"functionResponse":{"id":"call_1","name":"run_shell_command","response":{"output":"file1.txt\nfile2.txt"}}}]}}"#;
         let entries = QwenSessionWatcher::parse_line(line, false);
@@ -479,6 +482,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_tool_result_error() {
         let line = r#"{"type":"tool_result","message":{"role":"user","parts":[{"functionResponse":{"id":"c1","name":"run_shell_command","response":{"error":"boom"}}}]}}"#;
         let entries = QwenSessionWatcher::parse_line(line, false);
@@ -489,6 +493,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_system_records_are_skipped() {
         let line = r#"{"type":"system","subtype":"ui_telemetry","systemPayload":{"uiEvent":{}}}"#;
         assert!(QwenSessionWatcher::parse_line(line, false).is_empty());
@@ -500,6 +505,7 @@ mod tests {
     /// design now name their reason; a `system` record of another subtype,
     /// a record of an unknown type and a converted record name none.
     #[test]
+    #[serial_test::parallel(env)]
     fn fsa2m_system_records_without_an_event_name_their_reason() {
         let telemetry = serde_json::json!({"type": "system", "subtype": "ui_telemetry",
             "systemPayload": {"uiEvent": {"event.name": "qwen-code.api_response",
@@ -532,6 +538,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_watcher_creation() {
         let path = PathBuf::from("/tmp/d9ba2ef0-c85a-42c5-a352-9b5f15ac946c.jsonl");
         let watcher = QwenSessionWatcher::new(path.clone());
@@ -541,6 +548,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_watcher_reads_full_session() {
         let temp = TempDir::new().unwrap();
         let path = temp.path().join("d9ba2ef0-c85a-42c5-a352-9b5f15ac946c.jsonl");

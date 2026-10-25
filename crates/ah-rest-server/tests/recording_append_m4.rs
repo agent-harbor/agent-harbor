@@ -385,6 +385,7 @@ async fn ahr_recording_append_over_quic_stream() {
         db.clone(),
         registry.clone(),
         tmp.path(),
+        &ah_local_db::TenantContext::default(),
         quic_session,
         &mut rx,
     )
@@ -427,6 +428,7 @@ async fn ahr_recording_append_over_quic_stream() {
         db.clone(),
         registry.clone(),
         tmp.path(),
+        &ah_local_db::TenantContext::default(),
         quic_session,
         &mut rx2,
     )

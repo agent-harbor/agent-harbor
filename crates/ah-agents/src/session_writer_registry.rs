@@ -153,6 +153,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn register_production_session_writers_includes_grok() {
         let provider = Arc::new(RegistryTestProvider::new());
         let mut forker = SessionForker::new(provider);
@@ -176,6 +177,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn production_session_forker_includes_grok() {
         let provider = Arc::new(RegistryTestProvider::new());
         let forker = production_session_forker(provider);
@@ -235,6 +237,7 @@ mod tests {
     /// R5). The recorded version makes this independent of whatever `claude`
     /// the machine has: the installed one is only asked when none is recorded.
     #[test]
+    #[serial_test::parallel(env)]
     fn production_claude_writer_stamps_the_forked_sessions_version() {
         let forker = production_session_forker(Arc::new(RegistryTestProvider::new()));
         let writer = forker.get_writer(&AgentType::ClaudeCode).expect("claude writer");
@@ -274,6 +277,7 @@ mod tests {
     /// recorded version makes this independent of whatever `codex` the
     /// machine has.
     #[test]
+    #[serial_test::parallel(env)]
     fn production_codex_writer_keeps_the_forked_sessions_cli_version() {
         let forker = production_session_forker(Arc::new(RegistryTestProvider::new()));
         let writer = forker.get_writer(&AgentType::Codex).expect("codex writer");
@@ -288,6 +292,7 @@ mod tests {
     /// A Codex time-travel fork stamps the recorded `cli_version`, and the
     /// installed Codex's when the source records none.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn codex_forks_stamp_the_recorded_cli_version_else_the_installed_one() {
         let temp = tempfile::tempdir().expect("temp dir");
         let workspace = temp.path().join("fork-workspace");
@@ -331,6 +336,7 @@ mod tests {
     /// in the file name and whose `cwd` is the fork's directory, followed by
     /// `response_item`/`event_msg` lines; the launch resumes that UUID.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn codex_fork_is_a_rollout_codex_resume_finds() {
         let temp = tempfile::tempdir().expect("temp dir");
         let workspace = temp.path().join("fork-workspace");
@@ -421,6 +427,7 @@ mod tests {
     /// turn) and the in-place fork both stamp the recorded version, and fall
     /// back to the installed Claude Code's when the timeline records none.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn forks_stamp_the_recorded_version_else_the_installed_one() {
         let temp = tempfile::tempdir().expect("temp dir");
         let workspace = temp.path().join("fork-workspace");
@@ -489,6 +496,7 @@ mod tests {
     /// With no recorded version and no determinable installed Claude Code the
     /// fork fails before writing a session file, rather than guessing.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn a_fork_with_no_version_anywhere_fails_cleanly() {
         let temp = tempfile::tempdir().expect("temp dir");
         let mut forker = SessionForker::new(Arc::new(RegistryTestProvider {

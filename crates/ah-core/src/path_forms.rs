@@ -291,6 +291,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[serial_test::parallel(env)]
     fn verbatim_and_device_prefixes_are_stripped_to_the_ordinary_form() {
         for (path, ordinary) in [
             (r"\\?\C:\Windows\Temp\x", r"C:\Windows\Temp\x"),
@@ -315,6 +316,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn windows_forms_are_recognized_on_every_host() {
         for path in [
             r"C:\w\p",
@@ -335,6 +337,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn absoluteness_is_read_from_the_form_not_from_the_host() {
         for path in [
             "/home/u/p",
@@ -360,6 +363,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn windows_spellings_of_one_directory_are_the_same_cwd() {
         for (a, b) in [
             ("C:/w/p", r"C:\w\p"),
@@ -395,6 +399,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn comparison_keys_are_the_ordinary_spelling() {
         assert_eq!(cwd_comparison_key("c:/w/p/", false), r"C:\w\p");
         assert_eq!(cwd_comparison_key(r"\\?\UNC\s\sh\", false), r"\\s\sh");
@@ -407,6 +412,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn file_uris_are_percent_decoded_to_paths() {
         use std::path::PathBuf;
         let path = |uri: &str| file_uri_to_path_any_form(uri);
@@ -447,6 +453,7 @@ mod tests {
     /// on a POSIX host (and panic in a debug build for `file:///D:`), and
     /// nothing for a POSIX URI on Windows.
     #[test]
+    #[serial_test::parallel(env)]
     fn file_uris_keep_the_path_form_they_were_written_in() {
         use std::path::PathBuf;
         for (uri, path) in [

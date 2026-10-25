@@ -2,10 +2,10 @@
 
 * Document
 :PROPERTIES:
-:next_steps: Run just test-guiassert-binding itself to close GA4 (reviewed; operator sudo is needed for the snapshot daemon), then tick the GS8 consumer follow-up in GuiAssert's ledger. Route the GA3 Outstanding Tasks (session lifecycle, record-start/record-stop, capture-pass, run-script, human cadence), and run just test-guiassert-binding itself once this worktree's snapshot daemon can be started (operator sudo). GA1 keeps its open lint-milestone-files task.
-:last_updated: 2026-10-23
+:next_steps: GA5a (the Linux default flip) completed 2026-10-24: independently reviewed and committed (Agent Harbor ecdd0307d1, 04df4b7999, 911431b091, the review fixes 5746b24f64, 3d2d4a0d0a, 8dfbca5383, merged with origin/agents as 30fa43d34a). The review fixed four defects: the --json results of launch and the input verbs lost their native fields on the new default (now both substrates carry the fields specs/CLI/desktop.md § JSON results lists), the desktop MCP config of --with-desktop agents was never loaded (no `type`), an untitled GuiAssert window broke the GUI launchers' window parser, and Session.envUnset on a real agent launch was untested (new e2e test). Open: GA4's gate recipe (GA4 BLOCKED: snapshot daemon needs operator sudo), the get-text fallback trace verb, the MCP tools still refused on GuiAssert (GA5a Outstanding Tasks). Next: GA5b after GuiAssert GS12, GA5c after GS14. Earlier: GA5a's remaining Linux steps implemented 2026-10-24, awaiting independent review (uncommitted): ah agent start --with-desktop routed as a --lifetime owner GuiAssert session (owned by the agent process's own serve daemon; the agent gets Session.env, minus Session.envUnset; torn down on exit, on SIGKILL and through the owner-record sweep), step 4 (the Linux computer-use suite restated for the selected substrate, just computer-use-guiassert-linux, 22/22 not failing on linux-sway and linux-xvfb with no selection) and step 5 (GuiAssert is the Linux default; --substrate native still selects native; macOS and Windows unchanged). Next: the review of those steps, then GA5b (after GuiAssert GS12) and GA5c (after GS14); the native removal is GA6, after every platform. Remaining Linux items: the get-text fallback trace verb (on neither substrate), the launch data-shape spec question. Earlier: GA5a steps 1-3 (session lifecycle, recordings by id, capture-pass, run-script, human cadence) are implemented and independently reviewed 2026-10-24 (review fixes: record-stop scoped by session tested end to end, --new refused, orphaned GuiAssert desktops of a killed lifecycle host stopped, run-script bridge peer check, private pointer and owner-record directory, G6 falsifiable on sway); all 40 GuiAssert rows of the consumer leg pass on linux-sway and linux-xvfb with the pinned guiassert. Next: route ah agent start --with-desktop (a --lifetime owner session; refused under the GuiAssert substrate today, a blocker of the flip), step 4 (the restated e2e recipe) and step 5 (the Linux default flip). Earlier: GA5a step one (GS13-Linux completion) is done and independently verified 2026-10-24 by review: with the pinned guiassert (GuiAssert agents 09ce0ce; flake.lock bumped in 58e3624576) the consumer leg, tests/computer-use/parity_linux_guiassert_substrate.sh, passes every GuiAssert row on linux-sway and linux-xvfb (evidence: GuiAssert tests/parity/evidence/linux-consumer-substrate.json, at df7083c12b). Next, steps 1-5 of the GA5a plan: route the session lifecycle, recordings, capture-pass, run-script and cadence, restate the native-specific e2e assertions, flip the Linux default. Run just test-guiassert-binding itself to close GA4 (reviewed; operator sudo is needed for the snapshot daemon); the GS8 consumer follow-up is ticked in GuiAssert's ledger. Route the GA3 Outstanding Tasks (session lifecycle, record-start/record-stop, capture-pass, run-script, human cadence), and run just test-guiassert-binding itself once this worktree's snapshot daemon can be started (operator sudo). GA1 keeps its open lint-milestone-files task.
+:last_updated: 2026-10-24
 :current_milestone: GA4
-:executive_summary: GuiAssert Nix packaging verified complete; the binding and its fixture contract tests are reviewed and green, with session, recording-start/stop, capture-pass and script routing still open; GA4 (vision verbs, archive change and window detection, X11 scroll units) is implemented and reviewed, awaiting only a run of its gate recipe; native stays default.
+:executive_summary: GuiAssert Nix packaging verified complete; the binding and its fixture contract tests are reviewed and green; the session lifecycle, recordings by id, capture-pass, run-script and human cadence are routed and reviewed (GA5a steps 1-3); GA4 (vision verbs, archive change and window detection, X11 scroll units) is implemented and reviewed, awaiting only a run of its gate recipe; agent-owned --with-desktop sessions are routed and GuiAssert is the Linux default substrate (GA5a completed and reviewed; the Linux computer-use suite green on it); native stays the default on macOS and Windows.
 :END:
 
 * Introduction
@@ -160,7 +160,8 @@ against what Agent Harbor uses, before GuiAssert GS2 freezes contract 1.0.
   typed text kept off =argv=, OCR box to desktop coordinate mapping); no
   capture, OCR, tree, input or session logic of its own.
 - [x] Opt-in selection: =ah desktop --substrate native|guiassert= and
-  =AH_DESKTOP_SUBSTRATE=, with =native= the default on every platform; the
+  =AH_DESKTOP_SUBSTRATE=, with =native= the default on every platform (GA5a
+  step 5, 2026-10-24, makes =guiassert= the Linux default); the
   =AH_GUIASSERT_BIN=, =AH_GUIASSERT_TRANSPORT=, =AH_GUIASSERT_SOCKET=,
   =AH_GUIASSERT_STATE_DIR= and =AH_GUIASSERT_TIMEOUT_MS= variables.
 - [ ] =provider.rs=, =capture.rs=, =ocr.rs=, =doctor.rs=, =convenience.rs= and
@@ -170,7 +171,8 @@ against what Agent Harbor uses, before GuiAssert GS2 freezes contract 1.0.
   (=screenshot=, =record=), =ocr= and =doctor= verbs and the MCP server (serve
   by default); =session.rs= (the session lifecycle), =record-start= /
   =record-stop=, =capture-pass= and =run-script= are refused under the
-  GuiAssert substrate instead (Outstanding Tasks).
+  GuiAssert substrate instead (Outstanding Tasks); GA5a steps 1–3 route them
+  (2026-10-24, reviewed).
 - [x] Justfile recipe =test-guiassert-binding= (mirrors
   =test-gosti-binding=; sets ~AH_REQUIRE_GUIASSERT_FIXTURE=1~; needs no
   ephemeral Postgres) and a CI step running it on the required Linux and macOS
@@ -211,11 +213,11 @@ against what Agent Harbor uses, before GuiAssert GS2 freezes contract 1.0.
   status: passing 2026-10-21 (x86_64-linux, twice; origin [200, 120], scale 2, and a click at the mapped point presses the button)
   negative_control: The same word mapped with scale 1 lands outside the button.
   falsifying_mutation: Dropping the division by scale turned it red (tried 2026-10-21).
-- test_name: test_ah_desktop_substrate_defaults_to_native
-  file: crates/ah-cli/tests/desktop_substrate_selection.rs
-  description: With neither --substrate nor AH_DESKTOP_SUBSTRATE set, no guiassert process is spawned on any platform; an unknown value is a usage error; guiassert selected with the binary missing is a capability error, not a native fallback.
-  status: passing 2026-10-21 (x86_64-linux, twice; also --substrate native winning over the variable, a verb not routed yet refused, and a positive control in which the selected substrate reaches guiassert)
-  falsifying_mutation: Defaulting to guiassert turned it red; so did answering a missing absolute AH_GUIASSERT_BIN with the native path (tried 2026-10-21).
+- test_name: the_default_is_per_platform_and_guiassert_on_linux
+  file: crates/ah-cli/src/use_cmd/desktop/substrate.rs
+  description: (GA3's integration test test_ah_desktop_substrate_defaults_to_native in crates/ah-cli/tests/desktop_substrate_selection.rs was restated by GA5a step 5 for the Linux default flip as e2e_linux_desktop_substrate_default_is_guiassert, see GA5a; this unit test covers the selection rule itself, resolve_with_default, for every platform's default.) With neither --substrate nor AH_DESKTOP_SUBSTRATE set, the platform default runs; an unknown value is a usage error; guiassert selected with the binary missing is a capability error, not a native fallback.
+  status: passing 2026-10-21 as test_ah_desktop_substrate_defaults_to_native (x86_64-linux, twice; no guiassert spawned by default, --substrate native winning over the variable, a verb not routed yet refused, and a positive control in which the selected substrate reaches guiassert); restated 2026-10-24 for the per-platform default (GA5a)
+  falsifying_mutation: Defaulting to guiassert turned the GA3 form red; so did answering a missing absolute AH_GUIASSERT_BIN with the native path (tried 2026-10-21).
 - test_name: just test-guiassert-binding
   description: The binding's gate, with AH_REQUIRE_GUIASSERT_FIXTURE=1 so a missing guiassert-fixture fails instead of recording a skip.
   status: pending (the recipe's two nextest selections passed 2026-10-21 with AH_TEST_RESOURCE_GUARD=1, and again twice in review with 42 binding tests; the recipe itself goes through scripts/run-test-suite.sh, which this host's worktree cannot run until its snapshot daemon is started with operator sudo; a missing fixture under AH_REQUIRE_GUIASSERT_FIXTURE=1 failed all six contract tests, and without the variable recorded six skips)
@@ -246,10 +248,12 @@ against what Agent Harbor uses, before GuiAssert GS2 freezes contract 1.0.
   =session-info= / =session-stop=, keeping Agent Harbor's registry entry and
   lifecycle host for policy; until then they are refused under the GuiAssert
   substrate and verbs target =--session=, =AH_DESKTOP_SESSION= or =host=.
+  Implemented 2026-10-24 as GA5a step 1, reviewed 2026-10-24 (GA5a).
 - [ ] Route =record-start= / =record-stop= (recording ids), =capture-pass= and
   =run-script= (serve transport), and the human-cadence options (per-step
   serve requests and =drag --path=); they are refused under the GuiAssert
-  substrate today.
+  substrate today. Implemented 2026-10-24 as GA5a steps 2 and 3, reviewed
+  2026-10-24 (GA5a).
 - [ ] Run =just test-guiassert-binding= itself once this worktree's snapshot
   daemon is running (=just clean-restart-ah-fs-snapshots-daemon= needs operator
   sudo on the companion host); its test selection is green.
@@ -348,13 +352,14 @@ against what Agent Harbor uses, before GuiAssert GS2 freezes contract 1.0.
   operator sudo on the companion host).
 - [ ] macOS: run the gate on the macOS CI leg (the X11 scroll test is
   Linux-only; the vision tests run there too).
-- [ ] Tick the consumer follow-up in GuiAssert's ledger (GS8 Deviations,
+- [x] Tick the consumer follow-up in GuiAssert's ledger (GS8 Deviations,
   review 2026-10-23) when this lands; GuiAssert changes go through its own
-  milestones.
+  milestones. (Ticked 2026-10-23 with GuiAssert GS13, naming 565099f99a.)
 
 ** GA5a: Default flip on Linux
 :PROPERTIES:
-:status: planned
+:status: completed
+:status_note: Completed 2026-10-24: the remaining Linux steps independently reviewed and committed (Agent Harbor ecdd0307d1, 04df4b7999, 911431b091, the review fixes 5746b24f64, 3d2d4a0d0a, 8dfbca5383, merged with origin/agents as 30fa43d34a; GuiAssert's ledger and evidence follow on GuiAssert agents). Review (x86_64-linux, NixOS, inside nix develop, the pinned guiassert of GuiAssert agents 09ce0ce): the flip is Linux-only (cfg target_os = "linux"; FreeBSD and every other target keep native), flag > variable > platform default is unit-tested, and a missing guiassert never falls back. Four defects fixed, each with a test: the --json results of launch, type, key, click, scroll, drag, action and focus lost the native fields on the new default (now both substrates carry the fields of specs/CLI/desktop.md § JSON results, GuiAssert's own report beside them); the desktop MCP config of --with-desktop agents had no `type` and was never loaded, on either substrate; ah-agents' window parser rejected GuiAssert's null title; Session.envUnset on a real agent launch had no test (a stand-in agent now proves it absent). just computer-use-guiassert-linux 22/22 not failing on two runs per session backend, --substrate native 7/11 (host failures as before), the consumer leg 40/40 GuiAssert rows (45/49 with --with-native), nine mutations red. Open items under Outstanding Tasks. Before review: remaining Linux steps implemented 2026-10-24 by companion/linux (on Agent Harbor 1f0e7697a4 and GuiAssert agents 2e5bc81, the pinned guiassert of flake.lock, GuiAssert agents 09ce0ce, unchanged): agent-owned sessions (ah agent start --with-desktop) are routed as a --lifetime owner GuiAssert session on the agent process's own serve daemon, with Session.env and Agent Harbor's targeting variables handed to the agent and Session.envUnset removed from its command, and teardown on exit, on SIGKILL (the daemon's closed stdin) and on the death of both (the owner-record sweep); step 4, the Linux computer-use suite restated for the selected substrate (tests/computer-use/support/linux_desktop_lib.sh; native-only assertions kept only under AH_DESKTOP_SUBSTRATE=native) with its recipe just computer-use-guiassert-linux, green with no selection on linux-sway and linux-xvfb (22/22 not failing: 20 pass, the unimplemented get-text fallback trace skips on both); step 5, the Linux default flipped to guiassert (substrate::PLATFORM_DEFAULT; macOS and Windows stay native; --substrate native and AH_DESKTOP_SUBSTRATE=native select native; a missing guiassert names the fix on both transports). The native opt-out runs: doctor passes, zero-touch and click/scroll/drag fail only their cleanup check (click/scroll/drag passed once in two runs), find, form, wait, MCP and run-script skip with no Appium (and the fallback trace, unimplemented, on both substrates), OCR returns no text and recording prints invalid JSON, as before on this host. Gates, tests and mutations are under Verification and Outstanding Tasks. Earlier: first step (GS13-Linux completion, the start of GuiAssert GS15) implemented 2026-10-23 and independently verified 2026-10-24 by review: every consumer-leg row passes on linux-sway and linux-xvfb with the pinned guiassert (GuiAssert agents 09ce0ce, which carries the GuiAssert half), and the Agent Harbor half maps Agent Harbor's documented output contract onto GuiAssert's (roles, doctor feature keys and reasonCode rule, ocr with no target). Steps 1–3 of the plan below (session lifecycle, record-start/stop by id, capture-pass, run-script, --cadence/--motion) implemented 2026-10-24 and independently reviewed the same day (fixes under Outstanding Tasks): the consumer leg's G1–G10 are now checked rows and all 40 GuiAssert rows pass on linux-sway and linux-xvfb with the pinned guiassert; tests, gates and mutations are under Verification and the plan. Before this step: GuiAssert GS13 (cf8ebcb) passed its nine restated scenarios, and this leg (agents ad6fe9586f, pinned guiassert of GuiAssert dfff95f) passed 8 of 9 rows per session, failing A3 at desktop focus on GTK 4, with 25 gaps. Evidence: GuiAssert tests/parity/evidence/linux-consumer-substrate.json.
 :depends_on: GA3
 :external_prereqs: GuiAssert/GS13
 :requires: os.linux desktop.automation
@@ -363,20 +368,458 @@ against what Agent Harbor uses, before GuiAssert GS2 freezes contract 1.0.
 
 *** Deliverables
 
-- [ ] Agent Harbor's Linux computer-use suite (=tests/computer-use/e2e_linux_*=)
-  green with ~AH_DESKTOP_SUBSTRATE=guiassert~, through a recipe that runs it so.
-- [ ] Every change request the Linux mappings rely on is in the contract.
-- [ ] The Linux default of =AH_DESKTOP_SUBSTRATE= becomes =guiassert=;
-  =--substrate native= still works.
+- [X] Agent Harbor's Linux computer-use suite (=tests/computer-use/e2e_linux_*=)
+  green with GuiAssert as the substrate, through a recipe that runs it so:
+  =just computer-use-guiassert-linux= (2026-10-24, on the default, with no
+  selection; reviewed 2026-10-24). Out of its scope, with reasons, in the
+  recipe's script and in GuiAssert-Substrate.md § "Switch-over and the parity
+  gate".
+- [X] Every change request the Linux mappings rely on is in the contract
+  (C1–C17, accepted in GuiAssert GS2.1, contract 1.0 frozen; the pointer-position query, spec
+  request (c) in GuiAssert GS15, is not relied on: motion starts at the last
+  point Agent Harbor delivered).
+- [X] The Linux default of =AH_DESKTOP_SUBSTRATE= becomes =guiassert=;
+  =--substrate native= still works (reviewed 2026-10-24, 04df4b7999).
+- [X] The GS13 consumer-leg inputs that block the scenario rows (done
+  2026-10-23 by companion/linux, verified 2026-10-24 by review):
+  1. =ah desktop focus <path>= on GTK 4 (form row A3): fixed in GuiAssert
+     (linux-atspi =element-action focus= focuses the element's window, then
+     uses GrabFocus, a set-focus action or, on a toolkit with neither, as GTK
+     4 has none, a click at the centre of an editable, focusable, visible
+     text field; it succeeds only once the element reports =focused=;
+     GuiAssert ledger GS13 / GS7). Nothing changes in Agent Harbor's
+     mapping (=focus= → =element-action <path> focus=).
+  2. =ah desktop ocr= with no =--region= / =--app=: the binding
+     (=GuiAssert::ocr=) sends =--display <primary id>= from =displays=, as
+     the native verb reads the whole primary screen; GuiAssert's own =ocr=
+     requires a target (spec request (a) in GuiAssert's ledger).
+  3. Focus after Tab on sway: fixed in GuiAssert (its linux-sway session
+     holds a keyboard device for the session's lifetime, so the toolkit keeps
+     the keyboard focus between verbs); the leg's A3 now checks it.
+  4. Vocabulary (=ah_desktop_guiassert::mapping=, =substrate.rs=), decided per
+     item against Agent Harbor's documented output contract:
+     - roles: TRANSLATED. Computer-Use.md documents the AT-SPI spellings
+       (=push button=, =text=, =frame=, and =password text= for a protected
+       field) and the native macOS reader already translates into them, so
+       =mapping::ah_role= maps GuiAssert's normalized roles onto them on
+       every platform (paths stay GuiAssert's); the MCP =desktop_find_elements=
+       maps an Agent Harbor =role= back (=mapping::contract_roles=) and keeps
+       exactly the nodes whose translated role matches, as the CLI's =find=
+       filter over the mapped tree does.
+     - doctor feature names and the reasonCode rule: TRANSLATED.
+       =substrate::doctor_entries_with= reports Agent Harbor's stable keys
+       (=tree.read= ← =tree-read=; =tree.write= ← =element-actions=,
+       =pointer-input=, =keyboard-input=; =screenshot= ← =display-capture=,
+       =window-capture=, =region-capture=; =recording= ← =recording=; =ocr= ←
+       =ocr=, =display-capture=; the worst state wins, with its reason), then
+       the features Agent Harbor implements itself on both substrates
+       (=doctor::agent_harbor_policy_entries=: =script=, =screen_reader=,
+       =remote_view=, =browser_profile_login=), then GuiAssert's own features
+       as =guiassert.<feature>=. GuiAssert's =supported= and =available= are
+       both Agent Harbor's =available=, so every non-available entry carries a
+       =reasonCode= as Computer-Use.md requires.
+     - the =desktop frame= tree root: NATIVE-SPECIFIC. GuiAssert-Substrate.md
+       maps =tree= without =--app= to =tree --focused=; no spec promises a
+       desktop root. The zero-touch e2e test is restated at the flip.
+     - =click= =.data.provider == "wlrctl"= and =launch=
+       =.data.launch_method == "swaymsg"=: NATIVE-SPECIFIC (implementation
+       tool names no spec documents); the zero-touch and pointer e2e tests are
+       restated at the flip.
+     - =get-text --fallback --trace=: OPEN, on neither substrate (the native
+       test skips); the policy test is Agent Harbor's to write.
+  Tests (2026-10-23, inside nix develop, AH_TEST_RESOURCE_GUARD=1
+  AH_REQUIRE_GUIASSERT_FIXTURE=1, none touching AgentHarborFS, snapshots or
+  Postgres): cargo nextest -p ah-desktop-guiassert -p ah-screen-activity
+  57/57 (new: =test_ah_ocr_without_a_target_reads_the_primary_display= on both
+  transports, the role translation and role-filter mapping tests); -p ah-cli
+  for =desktop::substrate=, =desktop::doctor= and =desktop::elements= 29/29
+  (new: the doctor derivation tests and =mcp_find_matches_agent_harbors_role_names=
+  against the pinned guiassert-fixture) and =--test
+  desktop_substrate_selection= 1/1; cargo fmt --check, cargo clippy
+  --all-targets -D warnings for both crates and prek on the changed files
+  clean. At review (2026-10-24, after merging origin/agents at 1a066c72da,
+  same environment): -p ah-desktop-guiassert -p ah-screen-activity 57/57,
+  -p ah-cli every =use_cmd::desktop::= test plus =desktop_substrate_selection=
+  359/359; cargo fmt --check and the pre-commit hook's workspace clippy
+  (=--workspace --all-targets --all-features -D warnings=) clean, the latter
+  after fe50079c88 repaired two test files that broke it on agents (a
+  =SelfTestOutcome= missing two new fields in ah-agents, a
+  bool_assert_comparison in ah-local-db; the latter touches Postgres and was
+  compile-checked only). Mutations re-applied and reverted: =GuiAssert::ocr=
+  without the primary-display resolution (=test_ah_ocr_without_a_target_reads_the_primary_display=
+  red), =doctor_entries_with= passing GuiAssert's features through unchanged
+  (=doctor_reports_agent_harbors_feature_keys_derived_from_guiassert= and
+  =a_degraded_source_degrades_the_derived_feature= red).
 
 *** Verification
 
+- test_name: e2e_ah_desktop_session_lifecycle_via_guiassert
+  file: crates/ah-cli/tests/desktop_guiassert_routing.rs
+  description: The built ah against guiassert-fixture: session new (name, size, idle timeout 0) is a running GuiAssert session with the Agent Harbor id and the requested display, with a live lifecycle host; list and info (by friendly name) join the registry with GuiAssert's state; type --session <friendly name> lands in that session; kill makes GuiAssert's session-info exit 3, empties the list, ends the host and makes info exit 69; --idle-timeout 1 is reaped through GuiAssert; mock is refused. Every effect read back by a separate guiassert-fixture process.
+  status: passing 2026-10-24 (x86_64-linux, AH_TEST_RESOURCE_GUARD=1 AH_REQUIRE_GUIASSERT_FIXTURE=1, cargo nextest; reviewed)
+  negative_control: before session new GuiAssert lists only host; a used name is refused and starts no second session; the typed text does not reach the host session.
+  falsifying_mutation: a lifecycle host that never runs session-stop (the reaper check times out) and a target resolution that passes friendly names through untranslated each turned it red (2026-10-24, reverted); the host's session-stop replaced by a no-op turned it red again at review (2026-10-24, reverted, rebuilt).
+- test_name: e2e_ah_desktop_records_by_id_via_guiassert
+  file: crates/ah-cli/tests/desktop_guiassert_routing.rs
+  description: record-start prints a recording id that GuiAssert lists as recording; record-stop (no id) stops the session's only recording and prints the manifest at the given path with GuiAssert's measured duration and frame count; with two in progress record-stop without an id names both and refuses, and with an id stops exactly that one.
+  status: passing 2026-10-24 (x86_64-linux; reviewed)
+  negative_control: record-stop with nothing recording is refused.
+  falsifying_mutation: recording_to_stop ignoring the session turns the unit test substrate_session::tests::record_stop_takes_the_sessions_only_recording_in_progress red, and, at review, the two-session e2e test below (2026-10-24, reverted).
+- test_name: e2e_ah_desktop_record_stop_is_scoped_to_its_session_via_guiassert
+  file: crates/ah-cli/tests/desktop_guiassert_routing.rs
+  description: Two sessions, one recording in progress in each: record-stop naming B's recording while targeting A (by friendly name) is refused and B keeps recording (GuiAssert's own recordings listing); record-stop --session A with no id stops A's recording only and prints its manifest; B's own stop takes B's.
+  status: passing 2026-10-24 (x86_64-linux; added at review)
+  negative_control: both recordings are in progress before any stop; B is still recording after A's.
+  falsifying_mutation: recording_to_stop ignoring the session turned it red at the cross-session stop (GuiAssert lists and stops another session's recording when asked, so the refusal is Agent Harbor's) (2026-10-24, reverted).
+- test_name: e2e_ah_desktop_capture_pass_via_guiassert
+  file: crates/ah-cli/tests/desktop_guiassert_routing.rs
+  description: A two-route plan (one types into the form) yields one screen titled by the focused window, captured at the window's 600x400, with both routes, a PNG and the manifest; GuiAssert's tree holds the typed text.
+  status: passing 2026-10-24 (x86_64-linux; reviewed)
+  negative_control: a session that does not exist is refused as display-gone and stores nothing.
+  falsifying_mutation: capturing the display instead of the window's region turned it red (2026-10-24, reverted).
+- test_name: e2e_ah_desktop_run_script_via_guiassert
+  file: crates/ah-cli/tests/desktop_guiassert_routing.rs
+  description: A Node.js script finds the text field and Submit through desktop.findElements, focuses, types, clicks and screenshots; GuiAssert's tree then holds the text and the submitted label, and the screenshot is in the artifact manifest.
+  status: passing 2026-10-24 (x86_64-linux; reviewed)
+  negative_control: the label is absent before the script; an XPath query is refused with a clear error; a screenshot name with ../ is refused and writes nothing outside.
+  falsifying_mutation: the screenshot-name check accepting every name turned it red (outside.png written beside the artifact directory) (2026-10-24, review, reverted).
+- test_name: e2e_ah_desktop_human_cadence_via_guiassert
+  file: crates/ah-cli/tests/desktop_guiassert_routing.rs
+  description: With a tee in front of the fixture's serve daemon: type --cadence sends one type request per character at 200 ms (no jitter) and the field holds the text; typo_rate 1 adds one BackSpace per typo and the field is still exact; strict on the CLI transport is refused, best-effort is unpaced with a warning, an invalid cadence is refused; click --motion is a series of move requests ending in the click that presses Submit; drag --motion is one drag with --path and --duration-ms.
+  status: passing 2026-10-24 (x86_64-linux; reviewed)
+  negative_control: without --cadence the text is one request on the CLI transport; no typed character is ever an argv element of a type request (each has --stdin).
+  falsifying_mutation: typing the whole text in one request and a paced drag without --duration-ms each turned it red (2026-10-24, reverted).
+- test_name: test_ah_session_options_and_paced_drag_via_guiassert_fixture
+  file: crates/ah-desktop-guiassert/tests/guiassert_fixture_contract.rs
+  description: Over CLI and serve, session-start with --name, a size and --scale 2 (read back in the session's display), name-in-use on a second start, --vnc reaching GuiAssert (the fixture's session-vnc capability error), drag --path with --duration-ms, session-stop then session-info not-found.
+  status: passing 2026-10-24 (x86_64-linux; reviewed)
+  falsifying_mutation: dropping --scale from session-start turned it and requests::tests::argv_follows_the_contract_spellings red (2026-10-24, reverted). At review the reverted file still had the mutation's build (the revert kept its old mtime, so cargo did not rebuild): both tests were red until the file was touched; re-run green 2026-10-24 after a forced rebuild.
+- test_name: e2e_ah_desktop_orphan_of_a_killed_host_is_stopped_via_guiassert
+  file: crates/ah-cli/tests/desktop_guiassert_routing.rs
+  description: Two sessions; one lifecycle host is killed with SIGKILL (no teardown runs, and the registry drops its entry). The next session list stops that GuiAssert session through its owner record (GuiAssert's session-info exits 3) and forgets the record, while the other session, whose host lives, keeps running with its record; an orderly kill leaves no record either.
+  status: passing 2026-10-24 (x86_64-linux; added at review)
+  negative_control: right after the SIGKILL GuiAssert still reports the orphan running.
+  falsifying_mutation: session list without the orphan sweep turned it red (2026-10-24, reverted).
+- test_name: e2e_ah_desktop_new_flag_is_refused_via_guiassert
+  file: crates/ah-cli/tests/desktop_guiassert_routing.rs
+  description: type, tree, find, focus, click, screenshot and run-script with --new are each refused with the same clear error under the GuiAssert substrate (they were silently ignored before review); no session is started, nothing is typed or captured.
+  status: passing 2026-10-24 (x86_64-linux; added at review)
+  negative_control: the same type without --new types into the named session.
+  falsifying_mutation: the up-front --new check disabled turned it red (2026-10-24, reverted).
+- test_name: e2e_ah_agent_start_with_desktop_owns_a_guiassert_session
+  file: crates/ah-cli/tests/desktop_guiassert_routing.rs
+  description: ah agent start --with-desktop (its desktop probe, which builds the agent's desktop lifecycle exactly as a launch does and runs no agent) under the GuiAssert substrate: GuiAssert reports the session running, headless, with lifetime owner and the Agent Harbor id; session info resolves it (ready, idle timeout 0, owned by the probe process); the owner record and metadata exist; the agent's environment carries every Session.env variable, AH_DESKTOP_SESSION, AH_DESKTOP_SUBSTRATE=guiassert and the pinned registry and GuiAssert state directories, and Session.envUnset minus anything set; an ah desktop type run with exactly that environment and no --session lands in the session. When the probe exits, GuiAssert's session-info exits 3, the registry is empty, the owner record and metadata are gone and no serve daemon is left.
+  status: passing 2026-10-24 (x86_64-linux, inside nix develop, AH_TEST_RESOURCE_GUARD=1 AH_REQUIRE_GUIASSERT_FIXTURE=1, cargo nextest; reviewed 2026-10-24)
+  negative_control: only host before the probe; the typed text does not reach host.
+  falsifying_mutation: the session started detached (with the lifetime check disabled) turned it red at lifetime owner, and the SIGKILL test below red; no owner record turned it red; Session.env left out of the agent's environment turned it red (2026-10-24, each reverted, touched and rebuilt).
+- test_name: e2e_ah_agent_start_with_desktop_sigkill_stops_its_guiassert_session
+  file: crates/ah-cli/tests/desktop_guiassert_routing.rs
+  description: The probe killed with SIGKILL (no teardown runs): with no Agent Harbor command run, GuiAssert stops the owner session (its serve daemon's stdin closed) and the daemon exits. Then the probe and its serve daemon both killed: the session is still running (nothing stopped it) until the next session list, whose orphan sweep stops it through the owner record and forgets the record.
+  status: passing 2026-10-24 (x86_64-linux; reviewed 2026-10-24)
+  negative_control: GuiAssert reports the session running before the first kill, and after the second until the sweep.
+  falsifying_mutation: a detached session (the lifetime check disabled) turned the first half red (the session outlives the agent); no owner record turned the second half red (2026-10-24, reverted).
+- test_name: e2e_ah_agent_start_with_desktop_native_opt_out
+  file: crates/ah-cli/tests/desktop_guiassert_routing.rs
+  description: With AH_DESKTOP_SUBSTRATE=native (mock backend) ah agent start --with-desktop creates its native session and starts no GuiAssert session; under GuiAssert the mock backend is refused with the same error as session new, starting nothing. (Replaces e2e_ah_agent_start_with_desktop_refused_only_under_guiassert of steps 1–3, whose refusal this step removes.)
+  status: passing 2026-10-24 (x86_64-linux; reviewed 2026-10-24)
 - test_name: just computer-use-guiassert-linux
-  description: The Linux computer-use suite with the GuiAssert substrate selected, in an isolated session.
-  status: pending
+  file: Justfile
+  description: GuiAssert GS15's e2e_ah_computer_use_suite_on_guiassert_backend for Linux. tests/computer-use/run_linux_computer_use_suite.sh runs the in-scope Linux computer-use scripts with no --substrate and no AH_DESKTOP_SUBSTRATE, after checking that the default is guiassert, once per GuiAssert session backend (linux-sway, linux-xvfb; each script starts its own private GuiAssert session with Agent Harbor's GTK fixture), each in a private XDG_RUNTIME_DIR whose leftovers fail the script; a SKIP fails the run except the get-text fallback trace (no such verb on either substrate). In scope: doctor, zero-touch, click/scroll/drag, find, form, wait, OCR, screenshot/recording, the MCP roundtrip and run-script (both routed in GA5a), the fallback trace. Out of scope, with reasons in the script: remote view and RustDesk (Agent Harbor surfaces), Orca/speech-dispatcher/Appium-with-Orca (speech capture), the Appium backend's own test, the browser profile (no desktop verb). --substrate native runs the native opt-out. Needs no AgentHarborFS, snapshot, branch or database.
+  status: passing 2026-10-24 (x86_64-linux, inside nix develop, the pinned guiassert, Agent Harbor 1f0e7697a4 plus this step, uncommitted; reviewed 2026-10-24, review runs below): 22/22 not failing on linux-sway and linux-xvfb (each: doctor, zero-touch, click/scroll/drag, find, form, wait, OCR, screenshot/recording, MCP, run-script PASS; fallback trace SKIP as expected), on two consecutive runs of about 2 min 30 s each, no process, runtime directory or GuiAssert session left. --substrate native on the same host: 7/11 not failing (doctor PASS; zero-touch and click/scroll/drag FAIL at their cleanup check, leaked owned resources; find, form, wait, MCP, run-script SKIP with no Appium; fallback SKIP; OCR FAIL, no text, and screenshot/recording FAIL, invalid record JSON, each also leaving its own sway, dbus and native lifecycle host behind, which the runner ends), as on this host before the flip.
+  negative_control: the suite refuses to run when the default is not guiassert; on the GuiAssert substrate a step a native script would skip is a failure; each scenario keeps its negative controls (an early wait times out, OCR before the canvas reads nothing, the disabled button is not enabled).
+  falsifying_mutation: GuiAssert's button role left untranslated (mapping::ah_role) turned find and form red on linux-xvfb (zero-touch, which reads by name, stayed green) (2026-10-24, reverted, touched, rebuilt). At review: a script that leaves a process running in its runtime directory (a setsid sleep added to the doctor script) is FAIL "left behind" and the process is ended (2026-10-24, reverted).
+  review run: 2026-10-24, after a forced rebuild, with the review fixes (the zero-touch script now also asserts the shared --json fields of launch, click, scroll, drag and action on both substrates): 22/22 not failing on linux-sway and linux-xvfb on two runs (once per backend, once both together), 20 PASS and the fallback trace SKIP; --substrate native 7/11 not failing, the same host failures as before (doctor PASS; zero-touch and click/scroll/drag FAIL at cleanup, gvfs and portal directories left in the native runtime directory; four Appium SKIPs; OCR no text; recording invalid JSON).
 - test_name: e2e_linux_desktop_substrate_default_is_guiassert
-  description: With no selection set, a Linux ah desktop tree runs through guiassert; with --substrate native it runs through the native provider.
-  status: pending
+  file: crates/ah-cli/tests/desktop_substrate_selection.rs
+  description: With no selection set, a Linux ah desktop tree runs through guiassert (the spy sees it spawned, the fixture's tree comes back, not the native mock session's) and doctor reports substrate guiassert; with AH_DESKTOP_SUBSTRATE=native or --substrate native (also over AH_DESKTOP_SUBSTRATE=guiassert) it runs through the native provider, spawns no guiassert, and doctor reports substrate native; on macOS and Windows the default stays native. A missing guiassert under the default, on the CLI and the serve transport, is a capability error naming the fix (--substrate native, AH_GUIASSERT_BIN), never the native tree. Plus the unit test use_cmd::desktop::substrate::tests::the_default_is_per_platform_and_guiassert_on_linux over every platform's default.
+  status: passing 2026-10-24 (x86_64-linux; reviewed 2026-10-24)
+  falsifying_mutation: PLATFORM_DEFAULT native on Linux turned it and the unit test red; the missing-binary remedy without the native opt-out turned it red (2026-10-24, reverted, touched, rebuilt). Re-applied at review: PLATFORM_DEFAULT native on Linux, both red (2026-10-24, reverted).
+- test_name: e2e_ah_desktop_json_results_carry_the_native_fields_via_guiassert
+  file: crates/ah-cli/tests/desktop_guiassert_routing.rs
+  description: Added at review. Against guiassert-fixture, the --json data of launch (launched, args, pid equal to app.pid and to the pid GuiAssert recorded the launch under, launch_method guiassert, app_name, app_id from the window), type (length, the text not echoed), key, click (x, y, button), scroll (x, y, direction, amount), drag (from/to {x, y}), focus (path) and action (path, action), each beside GuiAssert's own report. Plus the unit tests substrate::tests::launch_json_carries_the_native_fields and native_fields_sit_beside_the_guiassert_report.
+  status: passing 2026-10-24 (x86_64-linux; added at review)
+  falsifying_mutation: launch rendering GuiAssert's AppLaunchData unmapped turned it red (2026-10-24, reverted).
+- test_name: e2e_ah_agent_start_with_desktop_real_agent_never_inherits_env_unset
+  file: crates/ah-cli/tests/desktop_guiassert_routing.rs
+  description: Added at review. A real ah agent start --agent claude --with-desktop (spawn+wait path, a stand-in agent script behind AH_CLAUDE_BINARY, --working-copy in-place --fs-snapshots disable --no-monitoring, no snapshot or database) on the GuiAssert substrate: the agent's own recorded environment has every Session.env variable (read from GuiAssert's session-info while the agent runs) and AH_DESKTOP_SESSION / AH_DESKTOP_SUBSTRATE, none of Session.envUnset although the launching process set them to invented host values, the other host values pass through; the agent receives --mcp-config; the session is stopped after the agent exits.
+  status: passing 2026-10-24 (x86_64-linux; added at review)
+  negative_control: the launching process sets at least one envUnset name (asserted, so the absence is not vacuous); host values outside envUnset reach the agent.
+  falsifying_mutation: the spawn+wait env_remove of Session.envUnset taken out turned it red (DISPLAY reached the agent); the MCP config without `type` turned it red (no --mcp-config) (2026-10-24, reverted). The namespace-sandbox path's removal is covered by build_sandbox_process_environment honouring removed entries, not by this e2e test.
+- test_name: gui_launcher::tests::parses_a_guiassert_window_listing
+  file: crates/ah-agents/src/gui_launcher.rs
+  description: Added at review. A GuiAssert windows --json listing (camelCase extras, bounds [x, y, w, h], a null title) parses into the GUI launchers' DesktopWindow.
+  status: passing 2026-10-24 (x86_64-linux; added at review)
+- test_name: just computer-use-guiassert-parity-linux
+  file: Justfile
+  description: GS13's consumer leg (tests/computer-use/parity_linux_guiassert_substrate.sh). The Linux e2e scenarios through ah desktop with AH_DESKTOP_SUBSTRATE=guiassert against Agent Harbor's GTK 4 fixture in linux-sway and linux-xvfb sessions started with ah desktop session new (GUIASSERT_SESSION_BACKEND, set by the harness only, picks the GuiAssert session backend; a private registry, metadata and state directory); every effect read back through GuiAssert itself, the tree, the file or ffprobe, a negative control per scenario; native e2e assertions that do not hold on the substrate recorded as gaps with a disposition (open, or native-specific: not promised by Agent Harbor's output contract); the GA5a-routed verbs are rows G1–G10 (G1 session new, G2 list/info, G3 kill, G4 record-start, G5 record-stop, G6 capture-pass, G7 run-script, G8 type --cadence, G9 click --motion, G10 drag --motion); --with-native runs the native e2e scripts unchanged, each in a private runtime directory, for comparison. Needs no AgentHarborFS, snapshot, branch or database.
+  status: passing for every GuiAssert row in GA5a steps 1–3, 2026-10-24 (x86_64-linux, inside nix develop, the PINNED guiassert of flake.lock, GuiAssert agents 09ce0ce, unchanged; Agent Harbor 32a90f2371 plus this step, uncommitted; --with-native; evidence GuiAssert tests/parity/evidence/linux-consumer-substrate.json): 40 of 40 GuiAssert rows not failing, on linux-sway and linux-xvfb each G1 (6/6), G2 (5/5), A7 (3/3), A0 (4/4), A1 (10/10), A2 (8/8), A3 (15/15), A4 (13/13), A5 (6/6), A6 (7/7), G4 (3/3), G5 (4/4), G6 (5/5), G7 (6/6), G8 (7/7), G9 (3/3), G10 (4/4), G3 (5/5), A9 (2/2) pass and A8 n/a; 4 gaps per session (3 native-specific, the open fallback trace). The run without --with-native took 1 min 54 s and left no process or runtime directory behind. Native rows (same host): doctor and zero-touch pass; click/scroll/drag fails its cleanup check (leaked owned resources); find, form, wait and fallback skip with no Appium; OCR returns no text and recording prints invalid JSON (the host's unconfigured sway), as before.
+  falsifying_mutation (GA5a steps 1–3, 2026-10-24, reverted): capture-pass capturing the whole display instead of the focused window's region turns G6 red on linux-xvfb ("the capture is the focused window's size"). Before review G6 stayed green on linux-sway (the single tiled window fills the output); at review G6 gained a precondition check (the focused window is smaller than the display) and, when the window fills the output, opens a second window so the tiles are half the output: the same mutation now turns G6 red on linux-sway too, and the ah-cli e2e test (the fixture's 600x400 window) (2026-10-24, reverted).
+  flip run (GA5a steps 4–5, 2026-10-24, awaiting review; x86_64-linux, inside nix develop, the pinned guiassert, GuiAssert agents 09ce0ce; Agent Harbor 1f0e7697a4 plus agent-owned sessions and the Linux default flip, uncommitted; the native comparison now selects AH_DESKTOP_SUBSTRATE=native, since unsetting the variable selects GuiAssert): 40 of 40 GuiAssert rows not failing on linux-sway and linux-xvfb, 4 gaps per session as before (3 native-specific, the open fallback trace), 1 min 48 s; with --with-native 46 of 49 rows not failing: native doctor and click/scroll/drag pass, zero-touch fails its cleanup check, find, form and wait skip with no Appium, the fallback trace skips (no such verb), OCR returns no text and recording prints invalid JSON. Evidence refreshed: GuiAssert tests/parity/evidence/linux-consumer-substrate.json. No process, runtime directory or GuiAssert session left.
+  GA5a review run: 2026-10-24 (x86_64-linux, inside nix develop, the pinned guiassert, GuiAssert agents 09ce0ce; Agent Harbor 30fa43d34a, committed, clean tree): 40 of 40 GuiAssert rows not failing on linux-sway and linux-xvfb, 4 gaps per session; with --with-native 45 of 49 (native doctor pass; zero-touch and click/scroll/drag fail their cleanup check; find, form, wait skip with no Appium; OCR no text; recording invalid JSON; fallback skip). Evidence regenerated from this run: GuiAssert tests/parity/evidence/linux-consumer-substrate.json (agentHarbor.commit v0.6.16-446-g30fa43d34a).
+  review run (steps 1–3): 2026-10-24 (x86_64-linux, inside nix develop, the pinned guiassert, Agent Harbor 32a90f2371 plus this step and the review fixes): 40 of 40 GuiAssert rows not failing on linux-sway and linux-xvfb (G6 now 6/6 with the precondition, and last on the fixture), 1 min 53 s; with --with-native: doctor pass, zero-touch and click/scroll/drag fail their cleanup check (gvfs and portal directories left in the native runtime directory), find, form, wait and fallback skip with no Appium, OCR returns no text and recording prints invalid JSON, as on this host before. No process, runtime directory or GuiAssert session (session-list of each run's state directory: only host) left behind.
+  previous status: passing for every GuiAssert row 2026-10-24 at review with the PINNED guiassert (GuiAssert agents 09ce0ce, no dev-build wrapper; x86_64-linux, inside nix develop, Agent Harbor df7083c12b, --with-native; evidence GuiAssert tests/parity/evidence/linux-consumer-substrate.json): the same rows and counts as the run below. Implemented 2026-10-23 (Agent Harbor 07e0ece025 plus this step, uncommitted; guiassert = GuiAssert cf8ebcb plus its GS13-Linux completion, uncommitted, run as AH_GUIASSERT_BIN through a wrapper with the pinned package's environment): linux-sway and linux-xvfb each A0 (4/4), A1 (10/10), A2 (8/8), A3 form (15/15, now with focus moved from the password entry, read back as the entry's own focused state, and focus after Tab), A4 doctor (13/13, Agent Harbor's keys and reasonCode rule), A5 OCR with no target (6/6), A6 (7/7), A7 (3/3), A9 (4/4) pass; A8 n/a; G1–G10 gap rows (refused); 28 gaps per run, 6 native-specific and 22 open (the ten unrouted verbs per session and the fallback trace). The script exits 1 only for the native rows (--with-native, same host: doctor pass; zero-touch and click/scroll/drag fail at their cleanup check; find, form, wait, fallback skip with no Appium; OCR and screenshot/recording fail, as in GS13).
+  falsifying_mutation: the same leg against the pinned guiassert (GuiAssert dfff95f, which has neither focus fix): A3 red on both sessions ("desktop focus on it", "the entry reports focused") and, on sway only, "after Tab one element reports focused" (the seat-keyboard defect); the binding with no primary-display resolution and the mapping with no role translation turn the fixture contract test test_ah_ocr_without_a_target_reads_the_primary_display and the mapping tests red (cargo nextest, 2026-10-23, reverted); doctor_entries_with passing GuiAssert's supported through turns doctor_reports_agent_harbors_feature_keys_derived_from_guiassert red; find_by_ah_role without its role filter turns mcp_find_matches_agent_harbors_role_names red (password text returned for text).
+
+*** Outstanding Tasks
+
+- [X] Route agent-owned sessions (=ah agent start --with-desktop=, the
+  =--lifetime owner= serve session whose daemon is the agent's child, spec §
+  "Sessions"). Implemented 2026-10-24, reviewed 2026-10-24 (ecdd0307d1):
+  =substrate_session::AgentOwnedDesktop= (behind
+  =DesktopSessionLifecycle=) starts =session-start --lifetime owner --name
+  <sessionId>= over =substrate::owner_binding= (always serve, always a
+  =--stdio= child of the =ah agent start= process, never a shared socket),
+  refuses a session reported with another lifetime, records its owner
+  record, writes the metadata and registers the process's own entry (never
+  idle-reaped); its =Drop= unregisters, runs the reconciled =session-stop=,
+  forgets the record and shuts the daemon down. The agent gets =Session.env=
+  plus =AH_DESKTOP_SESSION=, =AH_DESKTOP_SUBSTRATE=guiassert= and the pinned
+  registry, metadata and GuiAssert state directories (=Session.env=
+  replaces =XDG_RUNTIME_DIR=, which would move the default registry), also in
+  its desktop MCP server's config; =Session.envUnset= is removed from the
+  prepared agent command on the namespace-sandbox and spawn+wait paths
+  (=desktop_env_unset= in =agent/start.rs=). The with-desktop probe prints
+  the agent's environment on a second line for the tests, in one write with
+  the id (a reader that takes only the id and closes the pipe made a second
+  write fail with EPIPE: =e2e_desktop_session_agent_owned_not_reaped= caught
+  it). Teardown on
+  SIGKILL is GuiAssert's (the daemon's stdin closes), and on the death of
+  both, the orphan sweep's.
+- [X] Independent review of the agent-owned sessions and steps 4–5
+  (2026-10-24; committed as ecdd0307d1, 04df4b7999 and 911431b091, the
+  fixes as 5746b24f64, 3d2d4a0d0a and 8dfbca5383, merged with origin/agents
+  as 30fa43d34a). Checked: only Linux defaults to GuiAssert (cfg
+  target_os = "linux"; FreeBSD and every other target keep native until a
+  parity milestone of their own); flag over variable over default, and no
+  fallback, tested; no other code path assumed native as the default except
+  the ones below; CI (ci.yml's test-guiassert-binding step, the Rust
+  baseline) runs no native-only expectation without selecting native.
+  Defects fixed, each with a test:
+  1. The --json results of =launch=, =type=, =key=, =click=, =scroll=,
+     =drag=, =action= and =focus= on GuiAssert dropped every field the
+     native verb reports (compared verb by verb on the GTK fixture in a
+     native and a GuiAssert session): =launch= gave ={app, window}= instead
+     of =pid= / =app_name= / =launch_method=, the input verbs only
+     ={input}=, =action= / =focus= only ={element}=. Both substrates now
+     carry the shared fields (specs/CLI/desktop.md § JSON results;
+     =launch_method= =guiassert=; =type= reports =length=, never the text),
+     GuiAssert's report beside them (5746b24f64).
+  2. =ah agent start --with-desktop= generated a desktop MCP config with no
+     =type=, which =ah_agents::mcp_config= requires, so the agent never got
+     its desktop MCP server, on either substrate (3d2d4a0d0a).
+  3. =ah-agents='s GUI launcher parser required a string title; GuiAssert
+     reports an untitled window's as =null=, and =ah desktop windows= now
+     answers on Linux (8dfbca5383).
+  4. =Session.envUnset= on a real agent launch was untested (now
+     =e2e_ah_agent_start_with_desktop_real_agent_never_inherits_env_unset=).
+  Output-shape comparison, the rest: =tree=, =find=, =element=, =text= and
+  =wait= share Agent Harbor's reader; =screenshot=, =record= and =ocr=
+  print Agent Harbor's manifest and =OcrResult= on both; =list-apps= differs
+  beyond =name= / =appId= (GuiAssert lists processes: =pid=, =frontmost=,
+  =hidden=, =accessible=; the native Linux reader tree applications:
+  =role=, =states=, =childCount=), recorded in both specs, not imitated;
+  =windows= has no native Linux implementation to differ from.
+  Gates (inside nix develop, AH_TEST_RESOURCE_GUARD=1
+  AH_REQUIRE_GUIASSERT_FIXTURE=1, plain cargo nextest, none touching
+  AgentHarborFS, snapshots or Postgres; re-run after merging origin/agents):
+  -p ah-desktop-guiassert -p ah-screen-activity 58/58; -p ah-cli lib tests
+  matching desktop, mcp or sandbox_process_environment 389/389; =--test
+  desktop_guiassert_routing= 13/13, =desktop_session= 30/30,
+  =desktop_substrate_selection= 1/1, =desktop_macos_current_user=; ah-agents
+  gui_launcher 6/6; cargo fmt --check; cargo clippy --workspace
+  --all-targets -D warnings clean before the merge (after it, only
+  =crates/ah-cli/tests/sandbox_repository_boundary.rs=, which arrived with
+  origin/agents in fc5e646e36, fails two type_complexity lints and one
+  manual-contains lint; nothing of this change); prek on every changed file;
+  =just lint-specs= clean; this file's lint. Mutations re-applied red,
+  reverted, touched and rebuilt: native Linux default; no owner record (the
+  owned-session and SIGKILL tests); envUnset not removed on spawn+wait (the
+  new real-agent test); launch JSON unmapped (the new JSON test); MCP config
+  without =type=; a leftover process in a suite script (FAIL "left
+  behind").
+- [X] Review of steps 1–3 (2026-10-24). Fixed: =record-stop= scoping now has
+  a two-session e2e test; =--new= on every verb is refused under GuiAssert
+  (it was silently ignored); a lifecycle host killed with SIGKILL no longer
+  leaves its =detached= GuiAssert session running (owner records and the
+  orphan sweep of =session list= / =new= / =kill=, spec § "Sessions"); the
+  run-script bridge checks each peer's uid and is Unix-only (elsewhere
+  refused); remembered pointer positions and owner records live in a =0700=
+  directory this user owns and are forgotten with the session; G6 can
+  falsify a display capture on linux-sway. Mutations re-applied red, then
+  reverted and rebuilt: recording_to_stop ignoring the session, the host's
+  session-stop a no-op, capture-pass capturing the display (G6 red on both
+  sessions), the screenshot-name check accepting =../=, no orphan sweep, no
+  =--new= check. Gates: cargo nextest (AH_TEST_RESOURCE_GUARD=1
+  AH_REQUIRE_GUIASSERT_FIXTURE=1) -p ah-desktop-guiassert -p
+  ah-screen-activity 58/58 (stale before a forced rebuild, see the fixture
+  contract entry), -p ah-cli =use_cmd::desktop::= 371/371, =--test
+  desktop_guiassert_routing= 9/9, =--test desktop_substrate_selection= 1/1,
+  =--test desktop_session= (the native path) 30/30; cargo fmt --check;
+  clippy -D warnings (the pre-commit hook's workspace run); prek on the
+  changed files; the consumer leg on linux-sway and linux-xvfb and once with
+  =--with-native=.
+- [X] The next GS15 step, in order (steps 1–3 implemented and reviewed
+  2026-10-24; steps 4–5 and the agent-owned sessions implemented and
+  reviewed 2026-10-24; each is a reviewed change of its own, with a fixture
+  contract test and the consumer leg's gap row turned into checked rows):
+  1. DONE 2026-10-24 (reviewed), as planned except: the
+     =session new= process (not the host) runs =session-start= and the host
+     (=internal-session-host --guiassert-session <id> --substrate guiassert=)
+     takes the policy over, the GuiAssert id is recorded in the registry's
+     =rpc_endpoint= (=guiassert:<id>=, profile =guiassert=) and in the
+     metadata's =appiumEndpoint=; =--width/--height/--scale/--vnc= are new
+     =session new= options (GuiAssert substrate only; VNC accepted on loopback
+     only); =macos-isolated= is not mapped (Linux scope; =mock= is refused);
+     the =with_desktop_*= MCP tools exist on neither substrate (spec ☐), so
+     there was nothing to route; =ah agent start --with-desktop= (the
+     =--lifetime owner= case) is refused under the GuiAssert substrate
+     instead of booting the native desktop. Design decision on the two
+     state directories: GuiAssert-Substrate.md § "The session registry and
+     GuiAssert's state directory". Rows G1–G3 are checks.
+  2. DONE 2026-10-24 (reviewed). Deviation: recording ids are
+     not stored in Agent Harbor's session metadata; GuiAssert's
+     =recordings= is the record (=record-stop= without an id stops the
+     session's only recording in progress), so Agent Harbor keeps no
+     recorder state that could disagree with GuiAssert's. =capture-pass= is a
+     =CaptureDriver= over GuiAssert verbs; =run-script= talks to the =ah=
+     process over a private Unix socket and runs each call through the routed
+     MCP executor (serve). Rows G4–G7 are checks.
+  3. DONE 2026-10-24 (reviewed): one =type --stdin= per
+     character (not chunks: each keystroke has its own sampled delay),
+     typo = wrong character + =key BackSpace=; =click --motion= is timed
+     =move= requests then =click=; =drag --motion= is one =drag --path=
+     with =--duration-ms=. A motion starts at the last point Agent Harbor
+     put the pointer (GuiAssert has no pointer query: request recorded in
+     its ledger, GS15) or the primary display's centre. Rows G8–G10 are
+     checks.
+  Gates for steps 1–3 (2026-10-24, inside nix develop, AH_TEST_RESOURCE_GUARD=1
+  AH_REQUIRE_GUIASSERT_FIXTURE=1, none touching AgentHarborFS, snapshots or
+  Postgres): cargo nextest -p ah-desktop-guiassert -p ah-screen-activity
+  58/58; -p ah-cli every =use_cmd::desktop::= unit test 369/369 (new:
+  =substrate_pacing=, =substrate_runner=, =substrate_session= tests);
+  =--test desktop_guiassert_routing= 5/5 and =--test
+  desktop_substrate_selection= 1/1 (its unrouted verb is now =session
+  restart-appium=); cargo fmt --check, cargo clippy --workspace --all-targets
+  --all-features -D warnings clean; the consumer leg above.
+  Original plan of steps 1–3:
+  1. Route =ah desktop session new / list / info / kill= (and the
+     =with_desktop_*= MCP tools) in =session.rs=: =new= keeps allocating the
+     =sessionId=, the registry entry and the =DesktopSession= metadata and
+     still runs the lifecycle host for policy only (idle reaper, owner
+     tracking, remote-view teardown); the desktop is =session-start --kind
+     <AH_DESKTOP_SESSION_BACKEND mapped: real → headless, macos-isolated →
+     isolated, local → host> --name <sessionId> --lifetime detached
+     [--width W --height H] [--vnc]=, its =Session.env= fills
+     =displayHandle= / =accessibilityHandle=; =list= joins =session-list= with
+     the registry; =info= / status is =session-info= (=state: error= is
+     dead); =kill= is =session-stop= (never =host=). The leg then starts its
+     sessions with =ah desktop session new= (rows G1–G3 become checks of A0 /
+     A9).
+  2. Route =record-start= / =record-stop= through recording ids (stored in
+     the session metadata; Agent Harbor keeps the manifest), then
+     =capture-pass= (plan, settling rule, frame validation and manifest stay
+     Agent Harbor's; probe, steps and captures are routed verbs over the serve
+     transport) and =run-script= (its verbs under the serve transport).
+  3. =--cadence= / =--motion=: per-step serve requests (=type= in chunks with
+     Agent Harbor's intervals; =drag --path= and =move= paths with Agent
+     Harbor's curve, then =click=).
+  4. DONE 2026-10-24 (reviewed 2026-10-24), as planned except: the scripts are
+     not unchanged but substrate-aware through
+     =tests/computer-use/support/linux_desktop_lib.sh= (the substrate read
+     from =ah desktop doctor --json=, whose report gained =substrate=), so
+     each asserts Agent Harbor's documented contract on the selected
+     substrate and keeps the native-only assertions (the =desktop frame=
+     root, =launch_method=, the =wlrctl= provider and injection point, the
+     bundled sway config and IPC socket, the WebDriver endpoint, the fixed
+     1920x1080 layout, the process group, Appium/grim/zenity
+     preconditions) under the native substrate only; on GuiAssert each
+     script starts a private session with the GTK fixture, a native SKIP is
+     a FAIL, and the teardown is read back through GuiAssert; run-script
+     now uses the documented =desktop.getTree()= /
+     =desktop.screenshot(filename)= (it called =desktop.tree()= and
+     =screenshot({output})=, which exist on neither substrate; the native
+     run never got that far without Appium); the MCP script reads the tool
+     result's text (=result.content[0].text=). The recipe runs the suite on
+     the default with no selection (=run_linux_computer_use_suite.sh=). The
+     fallback trace policy test is NOT written: =get-text --fallback
+     --trace= exists on neither substrate (remaining item below).
+  5. DONE 2026-10-24 (reviewed 2026-10-24): =substrate::PLATFORM_DEFAULT=
+     (=guiassert= on Linux, =native= elsewhere) behind =resolve=, with
+     =resolve_with_default= unit-tested for every platform's default; the
+     missing-binary error names the dev shell, the =ah= package,
+     =AH_GUIASSERT_BIN= and =--substrate native= on both transports;
+     =desktop_session.rs= (the native tests) and three native-posture unit
+     tests select native explicitly; the out-of-scope e2e scripts that
+     drive routed verbs pin =AH_DESKTOP_SUBSTRATE=native=; the parity leg's
+     native comparison selects native. =--substrate native= stays until
+     GA6.
+  6. DONE 2026-10-24 (review): =flake.lock='s =guiassert= input bumped to
+     GuiAssert 09ce0ce, which carries the GS13-Linux completion
+     (58e3624576), and the leg re-run with the pinned package.
+  Gates for the agent-owned sessions and steps 4–5 (2026-10-24, inside nix
+  develop, AH_TEST_RESOURCE_GUARD=1 AH_REQUIRE_GUIASSERT_FIXTURE=1, none
+  touching AgentHarborFS, snapshots or Postgres): cargo nextest -p
+  ah-desktop-guiassert -p ah-screen-activity 58/58; -p ah-cli every
+  =use_cmd::desktop::= unit test 372/372 (new:
+  =the_agent_gets_session_env_minus_env_unset_and_agent_harbors_targeting=,
+  =the_default_is_per_platform_and_guiassert_on_linux=); =--test
+  desktop_guiassert_routing= 11/11 and =--test desktop_substrate_selection=
+  1/1; =--test desktop_session= (the native path, now selecting native)
+  30/30; cargo fmt --check; prek on every changed file (the workspace
+  clippy -D warnings among its hooks); =just lint-specs= (no new finding in
+  a changed file); this file's lint; =just computer-use-guiassert-linux= on
+  the default and with =--substrate native=; the consumer leg with
+  =--with-native=. Mutations re-applied red, reverted, touched and rebuilt:
+  a detached agent-owned session, no owner record, no =Session.env= for
+  the agent, a native Linux default, a remedy without =--substrate native=,
+  GuiAssert's button role untranslated (the suite). Not covered end to end
+  at implementation: the =env_remove= of =Session.envUnset= on the real
+  launch paths (covered at review for spawn+wait by
+  =e2e_ah_agent_start_with_desktop_real_agent_never_inherits_env_unset=).
+- [ ] Agent Harbor spec question: Computer-Use.md requires a =reasonCode= on
+  every capability that is not =available=, while the native macOS doctor
+  reports =supported= entries without one (=doctor::build_macos_report=);
+  either the rule exempts =supported= or the macOS report is wrong. The
+  GuiAssert substrate avoids the question by reporting =available=.
+- [ ] The fallback trace policy test (=e2e_linux_visual_fallback_trace_shows_tree_then_ocr=):
+  =ah desktop get-text --fallback --trace= exists on neither substrate, so
+  the script skips on both (it now checks for the verb before setting
+  anything up) and the suite expects that one skip. Writing it means
+  implementing the verb (Agent Harbor policy over the routed =tree= and
+  =ocr --region=), not a substrate change.
+- [X] Agent Harbor spec question: =ah desktop launch --json= had two data
+  shapes no spec documented. Resolved at review (5746b24f64): specs/CLI/desktop.md
+  § JSON results documents the fields both substrates produce, and the
+  GuiAssert rendering maps =AppLaunchData= onto them.
+- [ ] MCP tools refused on the GuiAssert default: =desktop_scroll=,
+  =desktop_drag=, =desktop_launch=, =desktop_wait=, =desktop_screenshot=,
+  =desktop_ocr= and the screen-reader and remote-view tools are refused by
+  name (spec "Routed in GA3"), where the native Linux server only described
+  them (describe-only: no native Linux MCP tool executes). Not a lost
+  capability, but each has a routed CLI verb it could map onto.
+- [ ] Not verified end to end: a sandboxed (=--sandbox=) =--with-desktop=
+  agent reaching the session's display. The namespace sandbox hides the
+  host's runtime directory and no desktop directory is mounted into it on
+  either substrate; the envUnset removal there is covered only by
+  =build_sandbox_process_environment= honouring removed entries.
+- [ ] GA4's gate recipe =just test-guiassert-binding= still needs this
+  worktree's snapshot daemon (it runs through scripts/run-test-suite.sh):
+  GA4 BLOCKED: snapshot daemon needs operator sudo. Its tests pass as plain
+  cargo nextest (58/58 at this review).
+- [ ] The native suite is not green on the companion host either (cleanup of
+  portal and gvfs daemons in zero-touch and click/scroll/drag, no Appium for
+  four scripts, unconfigured sway in OCR and screenshot/recording): the GA5a
+  gate compares against the substrate rows. Unchanged with the default
+  flipped and =--substrate native= selected (2026-10-24): click/scroll/drag
+  passed once in two runs; the MCP and run-script scripts also skip with
+  no Appium; OCR and screenshot/recording also leave their own sway, D-Bus
+  and native lifecycle host behind, which the suite runner now reports.
+- [X] Commit order for this step (the GuiAssert half is a dependency):
+  commit GuiAssert first (its GS13-Linux completion on =agents=), then bump
+  this repository's =guiassert= flake input to it, then commit this
+  repository's half. Done 2026-10-24 by review: GuiAssert agents 09ce0ce,
+  then cfc1b92125 (this step), 58e3624576 (the bump) and df7083c12b (the
+  focus row of GuiAssert-Substrate.md).
 
 ** GA5b: Default flip on macOS
 :PROPERTIES:

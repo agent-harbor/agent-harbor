@@ -624,6 +624,7 @@ mod tests {
     use ah_config_types::policy_floor::ConfigScopeTier;
 
     #[test]
+    #[serial_test::parallel(env)]
     fn a_step_up_policy_refuses_direct_store_reads() {
         let open = DataAccessPolicy::default();
         assert!(refuse_direct_read_under_step_up(&open, "show").is_ok());
@@ -639,6 +640,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn the_policy_is_resolved_from_layers_with_the_repository_only_narrowing() {
         let user = json!({"data-sources": {"llm-chat-history": {"human-access": "step-up"}}});
         let repo = json!({"data-sources": {"llm-chat-history": {"human-access": "open"}}});
@@ -651,6 +653,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn the_audit_listing_renders_reads_step_ups_and_the_chain() {
         let body = json!({
             "records": [
@@ -683,6 +686,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn the_step_up_status_names_each_method_state() {
         let body = json!({
             "humanAccess": "step-up",
@@ -703,6 +707,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn passphrase_files_yield_their_first_line() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("p");

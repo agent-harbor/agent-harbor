@@ -227,6 +227,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[serial_test::parallel(env)]
     fn urls_must_be_http_with_a_host() {
         assert!(parse_http_url("x", "https://claude.example.test/consent").is_ok());
         assert!(parse_http_url("x", "http://127.0.0.1:8080/c").is_ok());
@@ -236,6 +237,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn profile_dir_in_use_is_refused() {
         let dir = tempfile::tempdir().unwrap();
         #[cfg(unix)]
@@ -247,6 +249,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn missing_profile_dir_is_refused() {
         let err = open_profile(&ProfileSource::Dir(PathBuf::from(
             "/nonexistent/ah-profile",
@@ -257,6 +260,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn mint_without_consent_url_fails_closed_with_the_fallback() {
         let dir = tempfile::tempdir().unwrap();
         let err = mint_in_profile(

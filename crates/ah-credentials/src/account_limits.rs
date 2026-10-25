@@ -89,6 +89,7 @@ pub fn credential_shape_from_stored(
             ProviderKind::GitHub => CredentialFamily::GitHub,
             ProviderKind::Cursor => CredentialFamily::Cursor,
             ProviderKind::OpenRouter => CredentialFamily::OpenRouter,
+            ProviderKind::Amp => CredentialFamily::Amp,
         },
         auth: match info.auth_mode {
             AuthMode::ApiKey => CredentialAuth::ApiKey,

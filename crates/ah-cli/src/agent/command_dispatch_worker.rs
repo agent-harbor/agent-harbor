@@ -56,8 +56,10 @@ use tracing::{info, warn};
 
 /// The claim TTL (seconds) a gateway holds on a command while dispatching it. If
 /// the gateway dies mid-dispatch, the claim expires after this and a peer
-/// reclaims + redelivers (executor-side dedupe prevents double execution).
-const CLAIM_TTL_SECS: i64 = 60;
+/// reclaims + redelivers (executor-side dedupe prevents double execution). A
+/// live gateway waiting on a long-running call renews its claim every third of
+/// it ([`claim_renewal_interval`]).
+pub const CLAIM_TTL_SECS: i64 = 60;
 
 /// Backoff (seconds) before a retryable command is re-claimed.
 const RETRY_BACKOFF_SECS: i64 = 5;
@@ -85,7 +87,7 @@ pub async fn drain_once_budgeted(
     gateway_node: &str,
     budget: Option<&ConnectionBudget>,
 ) -> usize {
-    drain_pass(pool, presence, gateway_node, budget, false).await
+    drain_pass(pool, presence, gateway_node, budget, false, CLAIM_TTL_SECS).await
 }
 
 /// One drain pass of the production worker loop
@@ -104,16 +106,19 @@ pub async fn drain_once_concurrent(
     gateway_node: &str,
     budget: Option<&ConnectionBudget>,
 ) -> usize {
-    drain_pass(pool, presence, gateway_node, budget, true).await
+    drain_pass(pool, presence, gateway_node, budget, true, CLAIM_TTL_SECS).await
 }
 
 /// Whether a command is delivered on a task of its own by
-/// [`drain_once_concurrent`]: the verbs that answer only when an agent run
-/// ends.
+/// [`drain_once_concurrent`]: the verbs that answer only when an agent run or
+/// an operation's program ends. A running program then never holds back the
+/// `CancelOperation` that stops it.
 pub fn is_long_running(request: &PullRpcRequest) -> bool {
     matches!(
         request,
-        PullRpcRequest::ExecuteAgent { .. } | PullRpcRequest::AwaitAgentResult { .. }
+        PullRpcRequest::ExecuteAgent { .. }
+            | PullRpcRequest::AwaitAgentResult { .. }
+            | PullRpcRequest::ExecuteOperation(_)
     )
 }
 
@@ -123,6 +128,7 @@ async fn drain_pass(
     gateway_node: &str,
     budget: Option<&ConnectionBudget>,
     detach_long_running: bool,
+    claim_ttl_secs: i64,
 ) -> usize {
     let _permit = match budget {
         Some(b) => match b.acquire(Workload::CommandWorker).await {
@@ -139,7 +145,7 @@ async fn drain_pass(
     let mut dispatched = 0usize;
     // Bound per-pass work so a flood can't starve the loop.
     for _ in 0..256 {
-        let claimed = match store.claim_next_for(gateway_node, &owned, CLAIM_TTL_SECS).await {
+        let claimed = match store.claim_next_for(gateway_node, &owned, claim_ttl_secs).await {
             Ok(Some(c)) => c,
             Ok(None) => break,
             Err(e) => {
@@ -147,7 +153,15 @@ async fn drain_pass(
                 break;
             }
         };
-        dispatch_claimed(pool, presence, gateway_node, &claimed, detach_long_running).await;
+        dispatch_claimed(
+            pool,
+            presence,
+            gateway_node,
+            &claimed,
+            detach_long_running,
+            claim_ttl_secs,
+        )
+        .await;
         dispatched += 1;
     }
     dispatched
@@ -173,12 +187,15 @@ pub async fn dispatch_claimed_command(
     gateway_node: &str,
     cmd: &ClaimedCommand,
 ) {
-    dispatch_claimed(pool, presence, gateway_node, cmd, false).await;
+    dispatch_claimed(pool, presence, gateway_node, cmd, false, CLAIM_TTL_SECS).await;
 }
 
-/// The interval at which a long-running command's claim is renewed while it is
-/// in flight: well inside [`CLAIM_TTL_SECS`].
-const CLAIM_RENEWAL_INTERVAL: Duration = Duration::from_secs(20);
+/// The interval at which a long-running command claimed for `claim_ttl_secs`
+/// has its claim renewed while it is in flight: a third of the TTL (20 s for
+/// [`CLAIM_TTL_SECS`]), so two renewals can fail before a peer may reclaim it.
+fn claim_renewal_interval(claim_ttl_secs: i64) -> Duration {
+    Duration::from_secs(u64::try_from(claim_ttl_secs / 3).unwrap_or(0).max(1))
+}
 
 async fn dispatch_claimed(
     pool: &AnyPool,
@@ -186,6 +203,7 @@ async fn dispatch_claimed(
     gateway_node: &str,
     cmd: &ClaimedCommand,
     detach_long_running: bool,
+    claim_ttl_secs: i64,
 ) {
     let Some((conn, fencing, request)) = prepare_dispatch(pool, presence, gateway_node, cmd).await
     else {
@@ -206,11 +224,11 @@ async fn dispatch_claimed(
                 let command_id = cmd.command_id.clone();
                 async move {
                     let store = CommandStore::new(&pool);
-                    let mut ticker = tokio::time::interval(CLAIM_RENEWAL_INTERVAL);
+                    let mut ticker = tokio::time::interval(claim_renewal_interval(claim_ttl_secs));
                     ticker.tick().await;
                     loop {
                         ticker.tick().await;
-                        match store.renew_claim(&command_id, &gateway_node, CLAIM_TTL_SECS).await {
+                        match store.renew_claim(&command_id, &gateway_node, claim_ttl_secs).await {
                             Ok(true) => {}
                             Ok(false) => {
                                 warn!(
@@ -587,22 +605,58 @@ fn decode_payload_vec<T: DeserializeOwned>(
 }
 
 /// Spawn the periodic command-dispatch worker loop. Any gateway may run one; the
-/// claim is leaderless. Returns immediately; the loop runs until the process
-/// exits. A periodic retention purge runs alongside the dispatch drain.
+/// claim is leaderless. Returns immediately with the loop's handle; the loop
+/// runs until the process exits or the handle is aborted. Each long-running
+/// command is delivered on a task of its own ([`drain_once_concurrent`]),
+/// which outlives an aborted loop until its call ends. A periodic retention
+/// purge runs alongside the dispatch drain.
 pub fn spawn_command_dispatch_worker(
     pool: AnyPool,
     presence: Arc<ExecutorPresenceRegistry>,
     gateway_node: String,
     interval: Duration,
     budget: Option<Arc<ConnectionBudget>>,
-) {
+) -> tokio::task::JoinHandle<()> {
+    spawn_command_dispatch_worker_with_claim_ttl(
+        pool,
+        presence,
+        gateway_node,
+        interval,
+        budget,
+        CLAIM_TTL_SECS,
+    )
+}
+
+/// [`spawn_command_dispatch_worker`] claiming each command for
+/// `claim_ttl_secs` instead of [`CLAIM_TTL_SECS`] (at least one second): how
+/// long a peer waits to redeliver the command of a gateway that died
+/// mid-dispatch, and the period (a third of it) at which a live gateway renews
+/// a long-running call's claim. A shorter TTL lets a test observe the
+/// keep-alive within one run of a short program.
+pub fn spawn_command_dispatch_worker_with_claim_ttl(
+    pool: AnyPool,
+    presence: Arc<ExecutorPresenceRegistry>,
+    gateway_node: String,
+    interval: Duration,
+    budget: Option<Arc<ConnectionBudget>>,
+    claim_ttl_secs: i64,
+) -> tokio::task::JoinHandle<()> {
+    let claim_ttl_secs = claim_ttl_secs.max(1);
     tokio::spawn(async move {
         let mut ticker = tokio::time::interval(interval);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut purge_counter = 0u64;
         loop {
             ticker.tick().await;
-            let n = drain_once_concurrent(&pool, &presence, &gateway_node, budget.as_deref()).await;
+            let n = drain_pass(
+                &pool,
+                &presence,
+                &gateway_node,
+                budget.as_deref(),
+                true,
+                claim_ttl_secs,
+            )
+            .await;
             if n > 0 {
                 info!(
                     dispatched = n,
@@ -623,7 +677,7 @@ pub fn spawn_command_dispatch_worker(
                 }
             }
         }
-    });
+    })
 }
 
 #[cfg(test)]
@@ -647,6 +701,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn execute_agent_command_preserves_scoped_credentials() {
         let cmd = claimed_command(
             "execute_agent",
@@ -696,6 +751,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn execute_agent_command_rejects_malformed_credential_payload() {
         let cmd = claimed_command(
             "execute_agent",

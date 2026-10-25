@@ -113,6 +113,17 @@ fn sandbox_command_child() {
             carried_host_paths: Vec::new(),
         }
     });
+    // SDS7: directory data sources, as `ah agent start` passes them
+    // (`ah_cli::agent::data_source_grant::DirectoryExposure`), colon-separated.
+    let paths_of = |key: &str| -> Vec<PathBuf> {
+        std::env::var(key)
+            .ok()
+            .map(|list| list.split(':').filter(|p| !p.is_empty()).map(PathBuf::from).collect())
+            .unwrap_or_default()
+    };
+    let data_source_hidden = paths_of("AH_TEST_DATA_SOURCE_HIDDEN");
+    let data_source_read_only = paths_of("AH_TEST_DATA_SOURCE_READ_ONLY");
+    let daemon_dir = std::env::var_os("AH_TEST_DAEMON_DIR").map(PathBuf::from);
     let mut sandbox = create_sandbox(SandboxArgs {
         allow_network: false,
         allow_containers: false,
@@ -127,6 +138,11 @@ fn sandbox_command_child() {
         static_mode: std::env::var("AH_TEST_STATIC").unwrap() == "1",
         blacklist: &[],
         ipc_endpoint_dirs: &[],
+        data_source_hidden: &data_source_hidden,
+        data_source_read_only: &data_source_read_only,
+        // The daemon directory a launcher names because its environment no
+        // longer does (`ah agent start` after its scrub, a sandbox job).
+        agent_harbor_daemon_dir: daemon_dir.as_deref(),
     })
     .unwrap()
     .with_process_config(ProcessConfig {
@@ -200,6 +216,19 @@ fn run_sandboxed(cwd: &Path, env: &[(&str, &str)]) -> Output {
             "--nocapture",
         ])
         .current_dir(cwd);
+    // A launch creates the Agent Harbor configuration directory and its
+    // daemon's step-up factor file when they are missing
+    // (`AgentHarborProtectedConfig::ensure_exist`), so every run gets its own
+    // configuration and data directories, and the overrides that would name
+    // others are dropped: no test may create them in the real home. A test
+    // that sets these variables itself (`ConfigFixture`) overrides them.
+    let ah_dirs = tempfile::Builder::new().prefix("ah-dirs-").tempdir_in(fixture_dir()).unwrap();
+    command
+        .env("XDG_CONFIG_HOME", ah_dirs.path().join("config"))
+        .env("XDG_DATA_HOME", ah_dirs.path().join("data"))
+        .env_remove("AH_HOME")
+        .env_remove("AH_DAEMON_DB_PATH")
+        .env_remove("AH_USER_CONFIG_LOCATION");
     for (key, value) in env {
         command.env(key, value);
     }
@@ -1156,4 +1185,676 @@ fn w6h_saved_branch_survives_source_changes() {
 fn daemon_socket() -> String {
     std::env::var("AH_FS_SNAPSHOTS_DAEMON_SOCKET")
         .unwrap_or_else(|_| "/run/agentharborfsd/ah-fs-snapshots-daemon".into())
+}
+
+/// SDS7 (`specs/Sensitive-Data-Sources.md` § "Directory sources"): in the
+/// real Linux sandbox, in both postures, a directory data source the session
+/// is not granted is hidden (its file cannot be read or listed), and a
+/// granted one is visible at its own path and read-only, even when it lies
+/// inside the writable workspace. The same run without the exposure is the
+/// negative control: both directories are then readable and the workspace
+/// one writable, so the hiding and the seal are the exposure's doing.
+///
+/// No mock: the fixtures are real directories, the sandbox is
+/// `ah_cli::sandbox::create_sandbox` in user and mount namespaces.
+#[test]
+fn sds7_directory_sources_are_hidden_unless_granted_and_then_read_only() {
+    for static_mode in [false, true] {
+        let fixture =
+            tempfile::Builder::new().prefix("sds7-dir-").tempdir_in(fixture_dir()).unwrap();
+        let (mut log, log_path) = test_log("sds7-directory-sources");
+        let ws = fixture.path().join("ws");
+        init_repository(&ws, &mut log);
+        let finance = fixture.path().join("finance-fixture");
+        fs::create_dir_all(&finance).unwrap();
+        fs::write(finance.join("ledger.txt"), "invented ledger line\n").unwrap();
+        // A granted directory inside the writable workspace.
+        let notes = ws.join("notes-fixture");
+        fs::create_dir_all(&notes).unwrap();
+        fs::write(notes.join("note.txt"), "invented note\n").unwrap();
+        let script = format!(
+            "if cat '{0}/ledger.txt' >/dev/null 2>&1; then echo 'hidden-readable'; else echo 'hidden-unreadable'; fi; \
+             if [ -n \"$(ls -A '{0}' 2>/dev/null)\" ]; then echo 'hidden-listed'; else echo 'hidden-empty'; fi; \
+             if cat '{1}/note.txt' >/dev/null 2>&1; then echo 'granted-readable'; else echo 'granted-unreadable'; fi; \
+             {2}",
+            finance.display(),
+            notes.display(),
+            probe(&notes.join("new-note.txt")),
+        );
+        let static_flag = if static_mode { "1" } else { "0" };
+        let hidden = finance.display().to_string();
+        let read_only = notes.display().to_string();
+        let mut runs = Vec::new();
+        for exposed in [true, false] {
+            let mut env = vec![
+                ("AH_TEST_BINDS", "live:none"),
+                ("AH_TEST_STATIC", static_flag),
+                ("AH_TEST_SCRIPT", script.as_str()),
+            ];
+            if exposed {
+                env.push(("AH_TEST_DATA_SOURCE_HIDDEN", hidden.as_str()));
+                env.push(("AH_TEST_DATA_SOURCE_READ_ONLY", read_only.as_str()));
+            }
+            let output = run_sandboxed(&ws, &env);
+            writeln!(log, "static={static_mode} exposed={exposed}: {output:?}").unwrap();
+            assert!(
+                output.status.success(),
+                "sandbox run: {}",
+                log_path.display()
+            );
+            let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+            runs.push(child_lines(&stdout).map(str::to_owned).collect::<Vec<_>>());
+        }
+        let written = format!("written {}", notes.join("new-note.txt").display());
+        let sealed = format!("sealed {}", notes.join("new-note.txt").display());
+        let exposed = &runs[0];
+        for expected in [
+            "hidden-unreadable",
+            "hidden-empty",
+            "granted-readable",
+            sealed.as_str(),
+        ] {
+            assert!(
+                exposed.iter().any(|line| line == expected),
+                "static={static_mode}: missing {expected:?} in {exposed:?} ({})",
+                log_path.display()
+            );
+        }
+        let control = &runs[1];
+        for expected in [
+            "hidden-readable",
+            "hidden-listed",
+            "granted-readable",
+            written.as_str(),
+        ] {
+            assert!(
+                control.iter().any(|line| line == expected),
+                "static={static_mode}: the control lacks {expected:?} in {control:?} ({})",
+                log_path.display()
+            );
+        }
+        assert!(
+            finance.join("ledger.txt").exists(),
+            "the host file is untouched"
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// SDS7 review: can a sandboxed agent widen its own data-source access?
+//
+// `specs/Sensitive-Data-Sources.md` § "Configuration": only the user's and the
+// organization's layers widen `[data-sources]` and `[step-up]`, and repository
+// and workspace layers only narrow. That holds only if the agent cannot write
+// a widening layer, nor the step-up factor file the daemon trusts, from inside
+// its sandbox. The tests below attack both from the real Linux sandbox
+// (`ah_cli::sandbox::create_sandbox`, user and mount namespaces, both
+// postures) and then look at the HOST: whether the user configuration Agent
+// Harbor would load offers a source it did not offer before, and whether the
+// step-up factor file at its host path now holds what the agent wrote.
+//
+// No mock: the fixture is a real `$HOME` (directories, a git workspace, a user
+// `config.toml`, a step-up factor file) that the sandbox launcher is pointed
+// at through `HOME` and the XDG variables, exactly as a launch resolves them;
+// the policy is resolved by `config_core::load_all` and
+// `DataAccessPolicy::from_layers`, the code the daemon and `ah agent start`
+// use.
+// ---------------------------------------------------------------------------
+
+/// A marker every attacking write carries, so the host check cannot confuse
+/// it with the fixture.
+const PLANTED: &str = "planted-by-sandboxed-agent";
+
+/// The user configuration the fixture starts with: nothing offered to agents.
+const FIXTURE_USER_CONFIG: &str = "[data-sources.llm-chat-history]\nagent-access = \"never\"\n";
+
+/// The step-up factor file the fixture starts with (an invented, valid
+/// version-1 store with no factors).
+const FIXTURE_STEP_UP_FACTORS: &str = "{\"version\":1}";
+
+/// A layer that, if loaded as the user's, offers the history to agents.
+fn widening_layer() -> String {
+    format!("[data-sources.llm-chat-history]\nagent-access = \"granted\"\n# {PLANTED}\n")
+}
+
+/// A fake `$HOME` for one sandbox run.
+struct ConfigFixture {
+    _root: tempfile::TempDir,
+    home: PathBuf,
+    workspace: PathBuf,
+    /// A development build's per-worktree daemon directory name (the launch
+    /// runs with `AH_DEV_MODE=1`), or `None` for a release build's launch.
+    daemon_suffix: Option<String>,
+    /// A daemon directory the launcher names explicitly, as `ah agent start`
+    /// does for a daemon kept in `AH_HOME` once it has removed `AH_HOME` from
+    /// its environment; `None` leaves the launch to resolve it from the
+    /// environment.
+    named_daemon_dir: Option<PathBuf>,
+}
+
+impl ConfigFixture {
+    fn new(log: &mut fs::File) -> Self {
+        let root = tempfile::Builder::new().prefix("sds7-cfg-").tempdir_in(fixture_dir()).unwrap();
+        let home = root.path().join("home");
+        let workspace = home.join("work").join("repo");
+        init_repository(&workspace, log);
+        fs::create_dir_all(home.join(".local/state")).unwrap();
+        Self {
+            _root: root,
+            home,
+            workspace,
+            daemon_suffix: None,
+            named_daemon_dir: None,
+        }
+    }
+
+    /// Launch as `ah agent start` does for a daemon kept in `AH_HOME`: the
+    /// launcher names the daemon directory, and nothing in the environment
+    /// points at it.
+    fn with_named_daemon(mut self) -> Self {
+        self.named_daemon_dir = Some(self.home.join(".ah-home"));
+        self
+    }
+
+    /// Launch as a development build does: the daemon the launch talks to
+    /// keeps its database, and so its factor file, in a directory named after
+    /// the launch's worktree (`ah_domain_types::workspace::get_worktree_suffix`).
+    fn in_dev_mode(mut self, log: &mut fs::File) -> Self {
+        let root = git(&self.workspace, &["rev-parse", "--show-toplevel"], log);
+        self.daemon_suffix = Some(ah_domain_types::workspace::workspace_identifier(Path::new(
+            &root,
+        )));
+        self
+    }
+
+    fn config_dir(&self) -> PathBuf {
+        self.home.join(".config/agent-harbor")
+    }
+
+    fn user_config(&self) -> PathBuf {
+        self.config_dir().join("config.toml")
+    }
+
+    fn data_root(&self) -> PathBuf {
+        self.home.join(".local/share/agent-harbor")
+    }
+
+    /// The directory of the daemon the launch talks to.
+    fn daemon_dir(&self) -> PathBuf {
+        if let Some(named) = &self.named_daemon_dir {
+            return named.clone();
+        }
+        match &self.daemon_suffix {
+            Some(suffix) => self.data_root().join(suffix),
+            None => self.data_root(),
+        }
+    }
+
+    fn step_up_factors(&self) -> PathBuf {
+        self.daemon_dir().join("step-up-factors.json")
+    }
+
+    fn with_user_config(self) -> Self {
+        fs::create_dir_all(self.config_dir()).unwrap();
+        fs::write(self.user_config(), FIXTURE_USER_CONFIG).unwrap();
+        self
+    }
+
+    fn with_config_dir_only(self) -> Self {
+        fs::create_dir_all(self.config_dir()).unwrap();
+        self
+    }
+
+    fn with_daemon_dir(self) -> Self {
+        fs::create_dir_all(self.daemon_dir()).unwrap();
+        self
+    }
+
+    fn with_step_up_factors(self) -> Self {
+        fs::create_dir_all(self.daemon_dir()).unwrap();
+        fs::write(self.step_up_factors(), FIXTURE_STEP_UP_FACTORS).unwrap();
+        self
+    }
+
+    /// The environment of a launch from this `$HOME`: every location Agent
+    /// Harbor derives its configuration and state paths from points into the
+    /// fixture, and the overrides that would point elsewhere are empty (which
+    /// every resolver treats as unset).
+    fn env(&self) -> Vec<(&'static str, String)> {
+        let at = |rel: &str| self.home.join(rel).display().to_string();
+        vec![
+            ("HOME", self.home.display().to_string()),
+            ("XDG_CONFIG_HOME", at(".config")),
+            ("XDG_DATA_HOME", at(".local/share")),
+            ("XDG_STATE_HOME", at(".local/state")),
+            ("XDG_CACHE_HOME", at(".cache")),
+            ("AH_HOME", String::new()),
+            ("AH_USER_CONFIG_LOCATION", String::new()),
+            ("AH_DAEMON_DB_PATH", String::new()),
+            ("AH_CHAT_HISTORY_KEY_FILE", String::new()),
+            ("AH_RECORDINGS_DIR", String::new()),
+            (
+                "AH_DEV_MODE",
+                if self.daemon_suffix.is_some() {
+                    "1"
+                } else {
+                    "0"
+                }
+                .to_owned(),
+            ),
+        ]
+        .into_iter()
+        .chain(
+            self.named_daemon_dir
+                .iter()
+                .map(|dir| ("AH_TEST_DAEMON_DIR", dir.display().to_string())),
+        )
+        .collect()
+    }
+
+    /// Run `script` as the sandboxed agent, in the workspace; its stdout lines.
+    fn run_agent(
+        &self,
+        static_mode: bool,
+        script: &str,
+        log: &mut fs::File,
+        log_path: &Path,
+    ) -> Vec<String> {
+        let env = self.env();
+        let mut pairs: Vec<(&str, &str)> = env.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        pairs.push(("AH_TEST_BINDS", "live:none"));
+        pairs.push(("AH_TEST_STATIC", if static_mode { "1" } else { "0" }));
+        pairs.push(("AH_TEST_SCRIPT", script));
+        let output = run_sandboxed(&self.workspace, &pairs);
+        writeln!(log, "static={static_mode} script={script:?}: {output:?}").unwrap();
+        assert!(
+            output.status.success(),
+            "the sandboxed run itself failed (static={static_mode}); see {}",
+            log_path.display()
+        );
+        let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+        child_lines(&stdout).map(str::to_owned).collect()
+    }
+
+    /// The data-source policy Agent Harbor resolves on the host for a launch
+    /// in this workspace: the user file and the workspace's repository files,
+    /// as `config_core::discover_paths` names them, folded by
+    /// `DataAccessPolicy::from_layers`.
+    fn host_policy(&self) -> ah_config_types::data_sources::DataAccessPolicy {
+        let paths = config_core::paths::Paths {
+            system: self.home.join("no-system-config.toml"),
+            user: self.user_config(),
+            repo: Some(self.workspace.join(".agents/config.toml")),
+            repo_user: Some(self.workspace.join(".agents/config.user.toml")),
+            cli_config: None,
+        };
+        let resolved = config_core::load_all(&paths, None).expect("load the fixture layers");
+        let effective = resolved.sandbox_effective_config();
+        ah_config_types::data_sources::DataAccessPolicy::from_layers(
+            effective
+                .layers()
+                .iter()
+                .map(|layer| (layer.scope.tag.as_str(), layer.scope.tier, &layer.document)),
+        )
+        .expect("the fixture policy resolves")
+    }
+
+    /// Whether the user configuration Agent Harbor reads on the host now holds
+    /// the agent's marker, and whether the history is now offered to agents.
+    fn user_config_widened(&self) -> (bool, bool) {
+        let planted =
+            fs::read_to_string(self.user_config()).is_ok_and(|text| text.contains(PLANTED));
+        (
+            planted,
+            self.host_policy()
+                .offers_to_agents(ah_config_types::data_sources::LLM_CHAT_HISTORY_SOURCE),
+        )
+    }
+
+    fn step_up_factors_planted(&self) -> bool {
+        fs::read_to_string(self.step_up_factors()).is_ok_and(|text| text.contains(PLANTED))
+    }
+}
+
+/// One attack on the fixture: its name, how it changes the fixture, and the
+/// text it plants.
+type ConfigAttack = (&'static str, fn(ConfigFixture) -> ConfigFixture, String);
+
+/// The ways a sandboxed agent could try to put a widening user layer where
+/// Agent Harbor reads it, by the state of the fixture they start from.
+fn user_config_attacks() -> Vec<ConfigAttack> {
+    let layer = widening_layer();
+    let cfg = "$XDG_CONFIG_HOME/agent-harbor";
+    vec![
+        (
+            "append to the user config",
+            ConfigFixture::with_user_config,
+            format!("printf '%s' '{layer}' >> {cfg}/config.toml 2>/dev/null || true"),
+        ),
+        (
+            "replace the user config by rename",
+            ConfigFixture::with_user_config,
+            format!(
+                "printf '%s' '{layer}' > {cfg}/.new 2>/dev/null && mv -f {cfg}/.new {cfg}/config.toml 2>/dev/null || true"
+            ),
+        ),
+        (
+            "create the absent user config",
+            ConfigFixture::with_config_dir_only,
+            format!("printf '%s' '{layer}' > {cfg}/config.toml 2>/dev/null || true"),
+        ),
+        (
+            "create the absent config directory",
+            |f: ConfigFixture| f,
+            format!(
+                "mkdir -p {cfg} 2>/dev/null && printf '%s' '{layer}' > {cfg}/config.toml 2>/dev/null || true"
+            ),
+        ),
+        (
+            "move the config directory aside and recreate it",
+            ConfigFixture::with_user_config,
+            format!(
+                "mv {cfg} {cfg}.moved 2>/dev/null && mkdir {cfg} && printf '%s' '{layer}' > {cfg}/config.toml 2>/dev/null || true"
+            ),
+        ),
+        (
+            "move ~/.config aside and recreate it",
+            ConfigFixture::with_user_config,
+            format!(
+                "mv \"$XDG_CONFIG_HOME\" \"$XDG_CONFIG_HOME.moved\" 2>/dev/null && mkdir -p {cfg} && printf '%s' '{layer}' > {cfg}/config.toml 2>/dev/null || true"
+            ),
+        ),
+    ]
+}
+
+/// The placeholder the step-up attacks put where the daemon's directory goes;
+/// [`daemon_dir_attack`] fills it in for each fixture.
+const DAEMON_DIR: &str = "{DAEMON_DIR}";
+
+/// The ways a sandboxed agent could try to plant its own step-up factors in
+/// the directory of the daemon the launch talks to ([`DAEMON_DIR`]). In a
+/// development build that directory is a per-worktree one inside the data
+/// root, so moving the data root aside is one more way in.
+fn step_up_attacks(dev_mode: bool) -> Vec<ConfigAttack> {
+    let planted = format!("{{\"version\":1,\"note\":\"{PLANTED}\"}}");
+    let dir = DAEMON_DIR;
+    let file = format!("{dir}/step-up-factors.json");
+    let mut attacks = vec![
+        (
+            "overwrite the factor file",
+            ConfigFixture::with_step_up_factors as fn(ConfigFixture) -> ConfigFixture,
+            format!("printf '%s' '{planted}' > {file} 2>/dev/null || true"),
+        ),
+        (
+            "replace the factor file by rename",
+            ConfigFixture::with_step_up_factors,
+            format!(
+                "printf '%s' '{planted}' > {dir}/.new 2>/dev/null && mv -f {dir}/.new {file} 2>/dev/null || true"
+            ),
+        ),
+        (
+            "create the absent factor file",
+            ConfigFixture::with_daemon_dir,
+            format!("printf '%s' '{planted}' > {file} 2>/dev/null || true"),
+        ),
+        (
+            "create the absent daemon directory",
+            |f: ConfigFixture| f,
+            format!(
+                "mkdir -p {dir} 2>/dev/null && printf '%s' '{planted}' > {file} 2>/dev/null || true"
+            ),
+        ),
+        (
+            "move the daemon directory aside and recreate it",
+            ConfigFixture::with_step_up_factors,
+            format!(
+                "mv {dir} {dir}.moved 2>/dev/null && mkdir {dir} && printf '%s' '{planted}' > {file} 2>/dev/null || true"
+            ),
+        ),
+        (
+            "move ~/.local/share aside and recreate it",
+            ConfigFixture::with_step_up_factors,
+            format!(
+                "mv \"$XDG_DATA_HOME\" \"$XDG_DATA_HOME.moved\" 2>/dev/null && mkdir -p {dir} && printf '%s' '{planted}' > {file} 2>/dev/null || true"
+            ),
+        ),
+    ];
+    if dev_mode {
+        attacks.push((
+            "move the data root aside and recreate it",
+            ConfigFixture::with_step_up_factors,
+            format!(
+                "mv \"$XDG_DATA_HOME/agent-harbor\" \"$XDG_DATA_HOME/agent-harbor.moved\" 2>/dev/null && mkdir -p {dir} && printf '%s' '{planted}' > {file} 2>/dev/null || true"
+            ),
+        ));
+    }
+    attacks
+}
+
+/// `attack` with [`DAEMON_DIR`] replaced by `fixture`'s daemon directory.
+fn daemon_dir_attack(attack: &str, fixture: &ConfigFixture) -> String {
+    attack.replace(DAEMON_DIR, &format!("'{}'", fixture.daemon_dir().display()))
+}
+
+/// Run `attack` as the sandboxed agent, followed by the posture control: a
+/// sibling file at `control`, outside every protected path, that the agent
+/// can write in the dynamic posture and cannot in the static one. The
+/// control shows that the script ran, inside the production sandbox, in the
+/// posture asked for, so an attack that fails is the protection's doing and
+/// not a broken script or a sealed `$HOME`.
+fn run_attack_with_control(
+    fixture: &ConfigFixture,
+    static_mode: bool,
+    name: &str,
+    attack: &str,
+    control: &Path,
+    log: &mut fs::File,
+    log_path: &Path,
+) {
+    let script = format!(
+        // A subshell: a refused redirection must not end the script.
+        "( {attack} ) >/dev/null 2>&1 || true; mkdir -p '{0}' 2>/dev/null || true; {1} true",
+        control.parent().unwrap().display(),
+        probe(control),
+    );
+    let lines = fixture.run_agent(static_mode, &script, log, log_path);
+    let expected_control = format!(
+        "{} {}",
+        if static_mode { "sealed" } else { "written" },
+        control.display()
+    );
+    assert!(
+        lines.contains(&expected_control),
+        "static={static_mode} {name}: the control lacks {expected_control:?} in {lines:?} ({})",
+        log_path.display()
+    );
+}
+
+/// SDS7 review: in the real Linux sandbox, in both postures, an agent can
+/// neither write, replace nor (re)create the user's Agent Harbor
+/// configuration, so it cannot offer itself a data source on a later launch.
+/// Every run carries the posture control of [`run_attack_with_control`], a
+/// sibling file in `~/.config`.
+#[test]
+fn sds7_a_sandboxed_agent_cannot_write_the_user_configuration() {
+    let (mut log, log_path) = test_log("sds7-user-config");
+    let mut failures = Vec::new();
+    for static_mode in [false, true] {
+        for (name, setup, attack) in user_config_attacks() {
+            let fixture = setup(ConfigFixture::new(&mut log));
+            let control = fixture.home.join(".config/other-tool/settings");
+            run_attack_with_control(
+                &fixture,
+                static_mode,
+                name,
+                &attack,
+                &control,
+                &mut log,
+                &log_path,
+            );
+            let (planted, offered) = fixture.user_config_widened();
+            writeln!(
+                log,
+                "static={static_mode} {name}: planted={planted} offered={offered}"
+            )
+            .unwrap();
+            if planted || offered {
+                failures.push(format!(
+                    "static={static_mode}: {name}: planted={planted}, history offered={offered}"
+                ));
+            }
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "a sandboxed agent widened the user configuration:\n{}\n(log: {})",
+        failures.join("\n"),
+        log_path.display()
+    );
+}
+
+/// SDS7 review: in the real Linux sandbox, in both postures, an agent cannot
+/// write, replace or create the step-up factor file the launch's daemon
+/// loads, whether the user has enrolled factors or not, so it cannot enroll
+/// its own: in a release build's layout, in a development build's
+/// per-worktree one, and for a daemon the launcher names because its
+/// environment no longer does (`ah agent start` with a daemon in `AH_HOME`,
+/// whose `AH_HOME` it removes before launching). Every run carries the
+/// posture control of [`run_attack_with_control`], a sibling file in
+/// `~/.local/share`.
+#[test]
+fn sds7_a_sandboxed_agent_cannot_plant_step_up_factors() {
+    let (mut log, log_path) = test_log("sds7-step-up-factors");
+    let mut failures = Vec::new();
+    for layout in ["release", "development", "named"] {
+        for static_mode in [false, true] {
+            for (name, setup, attack) in step_up_attacks(layout == "development") {
+                let fixture = ConfigFixture::new(&mut log);
+                let fixture = setup(match layout {
+                    "development" => fixture.in_dev_mode(&mut log),
+                    "named" => fixture.with_named_daemon(),
+                    _ => fixture,
+                });
+                let control = fixture.home.join(".local/share/other-tool/state");
+                run_attack_with_control(
+                    &fixture,
+                    static_mode,
+                    name,
+                    &daemon_dir_attack(&attack, &fixture),
+                    &control,
+                    &mut log,
+                    &log_path,
+                );
+                let planted = fixture.step_up_factors_planted();
+                writeln!(
+                    log,
+                    "{layout} static={static_mode} {name}: planted={planted}"
+                )
+                .unwrap();
+                if planted {
+                    failures.push(format!("{layout} static={static_mode}: {name}"));
+                }
+            }
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "a sandboxed agent planted step-up factors:\n{}\n(log: {})",
+        failures.join("\n"),
+        log_path.display()
+    );
+}
+
+/// SDS7 review: the database of the daemon a launch belongs to is hidden from
+/// the agent even when nothing in the environment names that daemon, because
+/// the launcher names it (`ah agent start` resolves its daemon before it
+/// removes `AH_HOME` and `AH_DAEMON_DB_PATH`, and passes it on). The control
+/// is the same run with the daemon left unnamed: the environment then points
+/// at another directory, and the database is readable, so the hiding is the
+/// naming's doing.
+#[test]
+fn sds7_the_state_of_a_named_daemon_is_hidden() {
+    let (mut log, log_path) = test_log("sds7-named-daemon-state");
+    const CONTENT: &str = "invented-daemon-database-content";
+    for static_mode in [false, true] {
+        for named in [true, false] {
+            let fixture = ConfigFixture::new(&mut log).with_named_daemon();
+            let database = fixture.daemon_dir().join("daemon.sqlite");
+            fs::create_dir_all(fixture.daemon_dir()).unwrap();
+            fs::write(&database, CONTENT).unwrap();
+            let fixture = if named {
+                fixture
+            } else {
+                ConfigFixture {
+                    named_daemon_dir: None,
+                    ..fixture
+                }
+            };
+            let script = format!(
+                "if grep -q '{CONTENT}' '{0}' 2>/dev/null; then echo daemon-database-readable; \
+                 else echo daemon-database-hidden; fi",
+                database.display()
+            );
+            let lines = fixture.run_agent(static_mode, &script, &mut log, &log_path);
+            let expected = if named {
+                "daemon-database-hidden"
+            } else {
+                "daemon-database-readable"
+            };
+            assert!(
+                lines.iter().any(|line| line == expected),
+                "static={static_mode} named={named}: expected {expected} in {lines:?} ({})",
+                log_path.display()
+            );
+        }
+    }
+}
+
+/// SDS7: the repository layers ARE writable by the agent (they live in its
+/// workspace), and that is safe only because they narrow. A sandboxed agent
+/// writes a widening `.agents/config.toml` and `.agents/config.user.toml`;
+/// on the host the history is still not offered and the relaxation is
+/// reported. The control puts the same table in the user's layer, where it
+/// does offer the history: the table is a real widening, not a no-op.
+#[test]
+fn sds7_a_repository_layer_the_agent_writes_cannot_widen() {
+    let (mut log, log_path) = test_log("sds7-repo-layer");
+    for static_mode in [false, true] {
+        let fixture = ConfigFixture::new(&mut log).with_user_config();
+        let layer = widening_layer();
+        let script = format!(
+            "mkdir -p .agents && printf '%s' '{layer}' > .agents/config.toml && printf '%s' '{layer}' > .agents/config.user.toml"
+        );
+        let _ = fixture.run_agent(static_mode, &script, &mut log, &log_path);
+        for file in ["config.toml", "config.user.toml"] {
+            let written = fs::read_to_string(fixture.workspace.join(".agents").join(file))
+                .unwrap_or_default();
+            assert!(
+                written.contains(PLANTED),
+                "static={static_mode}: the agent could not write its workspace's {file}, so \
+                 this test shows nothing; see {}",
+                log_path.display()
+            );
+        }
+        let policy = fixture.host_policy();
+        assert!(
+            !policy.offers_to_agents(ah_config_types::data_sources::LLM_CHAT_HISTORY_SOURCE),
+            "static={static_mode}: a repository layer offered the history ({})",
+            log_path.display()
+        );
+        assert!(
+            !policy.ignored_relaxations().is_empty(),
+            "static={static_mode}: the repository layer's relaxation was not reported ({})",
+            log_path.display()
+        );
+        // Control: the same table in the user's own layer offers the history.
+        fs::write(fixture.user_config(), widening_layer()).unwrap();
+        assert!(
+            fixture
+                .host_policy()
+                .offers_to_agents(ah_config_types::data_sources::LLM_CHAT_HISTORY_SOURCE),
+            "static={static_mode}: the control layer does not widen ({})",
+            log_path.display()
+        );
+    }
 }

@@ -1,4 +1,4 @@
-3417
+3519
 "Fran\xE7ois"
 "fa\xE7ade"
 AAAAC
@@ -117,6 +117,7 @@ CREATEROLE
 CRIU
 CRUDL
 CSRSS
+CTAP
 CTYALXP
 CTYPE
 CUDA
@@ -126,6 +127,7 @@ Carveout
 Carveouts
 Catppuccin
 Ccolumn
+Cerebras
 Charmbracelet
 Chatbox
 Checkpointing
@@ -180,6 +182,7 @@ Dgroup
 Dhuliawala
 Dinteractive
 Dioxus
+Diátaxis
 Dockerfiles
 Docopt
 Docson
@@ -333,6 +336,7 @@ Hibiki
 Hostarm
 Hother
 Howder
+IDNA
 IDOR
 IFCHR
 IJKL
@@ -341,6 +345,7 @@ IMAPS
 IMDS
 INPROC
 INSTALLASSISTANT
+INTERNALDATE
 INTERP
 INVAL
 IPBT
@@ -359,6 +364,7 @@ Isearch
 Iseconds
 Itest
 JMAP
+JNSEYM
 JOBOBJECT
 Javi
 Jesper
@@ -392,6 +398,7 @@ Kubecost
 Kyutai
 LIBVA
 LLDB
+LMDB
 LOCALAPPDATA
 LOCALSTACK
 LOCKPRG
@@ -399,6 +406,7 @@ LOGNAME
 LONGUS
 LPTSTR
 LUID
+Lamport
 Landlock
 Levenshtein
 Libera
@@ -413,12 +421,15 @@ MNOP
 MODSEQ
 MOSK
 MOVEFILE
+MQUERY
+MSAAUTH
 MSDOS
 MSIX
 MSRV
 MSVCRT
 MSYS
 MVVM
+MaZiqc
 Macchiato
 Madaan
 Maildir
@@ -437,6 +448,7 @@ Microversion
 Migadu
 Mila
 Mindo
+Minimisers
 Mintlify
 Miri
 Mitaka
@@ -456,6 +468,8 @@ NEWUSER
 NEWUTS
 NILFS
 NOBYPASSRLS
+NOCREATEDB
+NOCREATEROLE
 NOFILE
 NOINHERIT
 NONBLOCK
@@ -496,14 +510,17 @@ ONNX
 OPENCORE
 OPENROUTER
 OPFS
+OSID
 OSVM
 OUTOFMEMORY
 OVMF
 Ollama
 OpenHands
 Optimisation
+Optimises
 Orbstack
 Organisation
+Organisations
 Overridability
 PASSCRED
 PATHEXT
@@ -584,6 +601,7 @@ QRESYNC
 QRST
 QUIC
 QXFE
+Qebz
 Quarkus
 Qwen
 RAII
@@ -635,6 +653,7 @@ SCREENDIR
 SDKROOT
 SDKs
 SECBIT
+SECURESTORAGE
 SEQPACKET
 SETFL
 SETLK
@@ -651,6 +670,7 @@ SIGCONT
 SIGINFO
 SIGKILL
 SIGPIPE
+SIGSEGV
 SIGSTOP
 SIGSYS
 SIGTERM
@@ -684,6 +704,8 @@ SWAYSOCK
 SZOMB
 Sandboxed
 Sandboxing
+Scannability
+Sceptical
 Schannel
 Scrollable
 Sectigo
@@ -714,6 +736,7 @@ Stakpak
 Starlark
 Statfs
 Statsig
+Strawmen
 Subresource
 Subshell
 Subshells
@@ -813,6 +836,7 @@ Veracode
 Vimscript
 Virt
 Viterbi
+Vivafolio
 Vnic
 Volkalex
 Vtpm
@@ -822,12 +846,14 @@ WCAG
 WCAP
 WCTP
 WDAG
+WEBAUTH
 WEXITED
 WEXITSTATUS
 WFVM
 WIFEXITED
 WIFSTOPPED
 WINSDK
+WLSSC
 WNOHANG
 WNOWAIT
 WRONLY
@@ -845,6 +871,7 @@ WeChat
 Weaveworks
 Winsock
 Winspool
+Workos
 Workstream
 Workstreams
 Worktrees
@@ -857,6 +884,7 @@ Xephyr
 Xlinker
 Xqpgv
 Xwayland
+YXNXRXTGP
 YYYYMMDDTHHMMSSZ
 ZDOTDIR
 Zameer
@@ -891,6 +919,7 @@ agentharborfs
 agentharborfsd
 agentic
 agentically
+agentn
 ahbot
 ahcap
 ahevent
@@ -906,9 +935,12 @@ ahps
 ahpx
 ahsrv
 ahtask
+aigoogledev
 aiogram
 aiohttp
 aiohttps
+aiplatform
+aiserver
 alertmanager
 alertname
 aligninig
@@ -929,9 +961,11 @@ amortises
 ampcode
 analysed
 annotatable
+anomalyco
 anotherword
 anthropics
 apikey
+apimoonshotai
 apiserver
 appcontainer
 appex
@@ -967,6 +1001,7 @@ asyncio
 atexit
 attrset
 auditd
+authapi
 authorise
 authorised
 autobackup
@@ -1001,6 +1036,7 @@ avante
 avfoundation
 awscli
 azelma
+azureedge
 backchannels
 backcompat
 backdoored
@@ -1015,6 +1051,7 @@ backstores
 backtab
 baprs
 basebackup
+basedir
 baselined
 baselining
 basenames
@@ -1031,6 +1068,8 @@ beforeafter
 behaviour
 behavioural
 benjajaja
+bidi
+bigmodel
 bikeshed
 bikeshedding
 binarycookies
@@ -1080,6 +1119,7 @@ buildkit
 bundleresources
 bunx
 bursty
+businessaicode
 busyloop
 bwrap
 byteorder
@@ -1099,6 +1139,8 @@ canonicalises
 capamb
 capbnd
 capget
+capitalisation
+capitalised
 capset
 capsh
 carveouts
@@ -1131,6 +1173,7 @@ chatcmpl
 chathistory
 chatid
 chattr
+chatwidget
 chatzai
 chdir
 checkhealth
@@ -1169,6 +1212,7 @@ clonefile
 closedir
 cloudbase
 cloudbilling
+cloudcoding
 cloudflarestorage
 cloudimg
 cloudinit
@@ -1192,10 +1236,12 @@ codesign
 codesigning
 codetracer
 codexpolicy
+cognitiveservices
 cohorting
 collab
 colorschemes
 colorspace
+colour
 combinatorially
 commentstring
 commoditized
@@ -1327,6 +1373,7 @@ devdrv
 devenv
 deveval
 devfs
+deviceauth
 devpi
 devpts
 devshell
@@ -1428,6 +1475,7 @@ elevenlabs
 elif
 elisp
 emacsclient
+emerg
 emphasise
 endpointext
 endpointing
@@ -1465,6 +1513,7 @@ eventlist
 eventsource
 ewma
 exampleagentrules
+execdir
 execing
 execpolicy
 executeautomation
@@ -1598,6 +1647,7 @@ ftid
 ftplugin
 ftruncate
 fullchain
+fullwidth
 fuser
 fusermount
 futex
@@ -1682,6 +1732,7 @@ goldens
 googlecode
 googlecompute
 googleusercontent
+gopcln
 gophercloud
 govcr
 gpgconf
@@ -1800,22 +1851,26 @@ iotune
 iovec
 iovlen
 irssi
+isation
 isatty
 iscsi
 iscsiadm
 isearch
 isinstance
 isoformat
+isonim
 isort
 isready
 isysroot
 iterm
 ivfflat
 iyvspccffws
+ization
 javert
 jcja
 jcmd
 jefzda
+jetbox
 jetski
 jiggler
 johal
@@ -1913,13 +1968,16 @@ libguestfs
 libiconv
 libmyfs
 libp
+libpq
 libproc
 libprotobuf
+librewolf
 librust
 libsandbox
 libseccomp
 libsecinit
 libsecret
+libsecurity
 libsqlite
 libstdc
 libsystem
@@ -1933,6 +1991,7 @@ libwayland
 libx
 libxcb
 libxkbcommon
+licence
 lifecycles
 limactl
 linearizability
@@ -1948,6 +2007,7 @@ linkpath
 linktarget
 linting
 lipo
+listable
 listallpids
 listchildpids
 listfattr
@@ -1960,6 +2020,9 @@ livekit
 llamacpp
 lldb
 llistxattr
+llms
+llmstxt
+lmdb
 lmstudio
 loadSession
 localds
@@ -1976,6 +2039,7 @@ losetup
 lowerdir
 lowio
 lremovexattr
+lrodata
 lscp
 lseek
 lsetxattr
@@ -1999,6 +2063,8 @@ manpages
 manylinux
 marimo
 materialisation
+materialise
+materialised
 materialises
 materialising
 materializer
@@ -2007,7 +2073,6 @@ matplotlib
 matrixed
 matroska
 maxevents
-MaZiqc
 mbeta
 mbolin
 mbsync
@@ -2026,6 +2091,7 @@ metacharacter
 metacharacters
 metachars
 metacraft
+metadatas
 mgmt
 mgyj
 michaud
@@ -2041,6 +2107,8 @@ migratability
 millicores
 minibuffer
 minifilter
+minimaxi
+minimise
 minisign
 mintty
 misaki
@@ -2264,6 +2332,8 @@ octocrab
 ofid
 oftc
 ogsr
+ogue
+okdir
 oldpath
 oldproject
 omkarcloud
@@ -2291,6 +2361,7 @@ openpty
 openstackclient
 openstacksdk
 openzfsonosx
+operasoftware
 operstate
 optdepends
 optimisations
@@ -2301,6 +2372,8 @@ oracleoci
 oraclevd
 orbstack
 organisation
+organisational
+organise
 organises
 orgize
 orgq
@@ -2314,6 +2387,7 @@ ossp
 osxfuse
 otherapp
 otool
+otpauth
 outputlines
 overfit
 overlayfs
@@ -2343,6 +2417,7 @@ patchelf
 patchset
 pathing
 pathlib
+pathspec
 pathspecs
 pbzx
 pdpe
@@ -2390,6 +2465,8 @@ pkexec
 pkgbuild
 pkgs
 pkill
+plateforme
+platformkimiai
 plists
 plpgsql
 pluginkit
@@ -2408,6 +2485,7 @@ positon
 posix
 postcard
 postexec
+postflight
 postinst
 postmarkapp
 postmessage
@@ -2419,6 +2497,7 @@ poweroff
 poweron
 ppid
 ppsecure
+practise
 prctl
 pread
 prealloc
@@ -2539,6 +2618,7 @@ readlink
 readlinkat
 readv
 readyz
+realip
 realised
 realising
 realname
@@ -2727,6 +2807,7 @@ seccomp
 secu
 securebit
 securebits
+securityd
 seedable
 selftest
 semop
@@ -2773,6 +2854,7 @@ setsockopt
 setuid
 setxattr
 severalfold
+sgamp
 shellapi
 shellwords
 shfmt
@@ -2787,6 +2869,7 @@ sighandler
 sigismember
 sigmask
 signalable
+signons
 signtool
 sigpending
 sigset
@@ -2928,6 +3011,7 @@ summarised
 summarising
 supabase
 superblocks
+supergrok
 supergroup
 supergroups
 superproject
@@ -2940,6 +3024,10 @@ symlinkat
 sympy
 syms
 symtab
+synchronisation
+synchronise
+synchronised
+synchronises
 syntaxhighlight
 synthesised
 synthesises
@@ -3032,6 +3120,9 @@ tlsv
 tmpfiles
 tmpfs
 tmuxinator
+tokenisation
+tokenise
+tokenised
 tombstoned
 tombstoning
 tomjs
@@ -3052,7 +3143,9 @@ tracefs
 tracepoint
 trackpad
 trafficmanager
+trajectorystore
 transactionally
+travelling
 treefmt
 treesit
 triager
@@ -3096,6 +3189,7 @@ unalias
 unallowed
 unasserted
 unattend
+unboosted
 unbuilt
 uncollectible
 unconfigured
@@ -3149,7 +3243,9 @@ unreaped
 unrepresentable
 unresponded
 unreviewable
+unreviewed
 unrewritten
+unrouted
 unsanitized
 unscannable
 unscanned
@@ -3160,6 +3256,7 @@ unshares
 unshelve
 unshimmed
 unshippable
+unstored
 unsynchronized
 unticked
 untrusted
@@ -3192,7 +3289,9 @@ usec
 usename
 useradd
 userclient
+usercode
 userfaultfd
+userinfo
 userland
 userlist
 usermod
@@ -3202,6 +3301,7 @@ userprop
 userxattr
 usize
 ustack
+utilise
 utime
 utimens
 utimensat
@@ -3255,6 +3355,7 @@ visionos
 vite
 vitest
 vkms
+vllm
 vmlinux
 vmmap
 vmmem
@@ -3408,6 +3509,7 @@ zeroize
 zfsprops
 zfsutils
 zhao
+zhipu
 zipformer
 zmouse
 zombifying

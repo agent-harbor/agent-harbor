@@ -205,6 +205,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[serial_test::parallel(env)]
     fn one_holder_at_a_time_and_stale_locks_are_replaced() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join(PROFILE_LOCK_FILE);

@@ -19,6 +19,7 @@ mod common;
 
 use std::collections::BTreeSet;
 
+use ah_account_limits::browser_pages::BrowserService;
 use ah_account_limits::{LimitProvider, LimitSource, UsageEndpoint};
 use ah_breakage_report::registry::{
     self, PRODUCTION_SUBSYSTEMS, SubsystemSpec, UNKNOWN_VARIANT, grammar,
@@ -156,7 +157,9 @@ fn test_bi1_registry_matches_snapshot() {
 }
 
 /// The `account-limits` entry agrees with the account limits model it
-/// describes (spec § Account limits handoff), so the two cannot drift apart.
+/// describes (spec § Account limits handoff), so the two cannot drift apart:
+/// every surface's registered variants are the ones its parsers declare
+/// (spec § Collector health, "Variant recognition", rule 1; milestone AL24).
 #[test]
 fn test_bi1_registry_account_limits_entry_matches_the_model() {
     let entry = registry::subsystem("account-limits").expect("registered");
@@ -194,8 +197,58 @@ fn test_bi1_registry_account_limits_entry_matches_the_model() {
                         collection_path.as_str()
                     )
                 });
-            assert_eq!(surface.variants, ["v1"]);
+            // Milestone AL24: the registered variants are exactly the ones
+            // the body parsers declare (the Code Assist surface also names
+            // the collector's `loadCodeAssist` answer).
+            assert_eq!(
+                surface.variants,
+                endpoint.variant_ids().as_slice(),
+                "{}",
+                endpoint.surface()
+            );
         }
     }
-    assert_eq!(entry.surfaces.len(), UsageEndpoint::ALL.len());
+    // Milestone AL19: the agents' usage screens, with every variant the
+    // screen parsers declare, read through `agent_output`.
+    for surface in ah_account_limits::screens::ScreenSurface::ALL {
+        let registered = entry
+            .surface_for(
+                surface.id(),
+                surface.limit_provider().as_str(),
+                LimitSource::AgentOutput.as_str(),
+            )
+            .unwrap_or_else(|| panic!("{} is registered for agent_output", surface.id()));
+        assert_eq!(
+            registered.variants,
+            ah_account_limits::screens::surface_variant_ids(*surface).as_slice(),
+            "{}",
+            surface.id()
+        );
+    }
+    // Milestone AL24: the browser collector's page surfaces, with every
+    // variant the page parsers declare (the in-page JSON and the DOM
+    // fallback), read through `browser_page`.
+    for service in BrowserService::ALL {
+        let registered = entry
+            .surface_for(
+                service.surface(),
+                service.limit_provider().as_str(),
+                LimitSource::BrowserPage.as_str(),
+            )
+            .unwrap_or_else(|| panic!("{} is registered for browser_page", service.surface()));
+        assert_eq!(
+            registered.variants,
+            service.variant_ids().as_slice(),
+            "{}",
+            service.surface()
+        );
+    }
+    // Every surface the registry lists is one of these, so a surface added
+    // on either side alone fails here.
+    assert_eq!(
+        entry.surfaces.len(),
+        UsageEndpoint::ALL.len()
+            + ah_account_limits::screens::ScreenSurface::ALL.len()
+            + BrowserService::ALL.len()
+    );
 }

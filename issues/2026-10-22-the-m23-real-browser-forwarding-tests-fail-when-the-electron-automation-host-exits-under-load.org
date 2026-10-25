@@ -39,3 +39,17 @@
     --test forwarding_setup_browser_m23 --test credential_enrollment_m17 \
     --test credentials_email_forwarding --test claude_email_login_m23 --test setup_agent_llm_m23
   #+end_src
+
+* Also observed (account-limits AL24, 2026-10-24)
+
+  The same host exit reached the account-limits browser collector's e2e
+  (=crates/ah-cli/tests/account_limits_browser.rs=). A second refresh step
+  added to a new e2e of that binary, run in its first seconds while the
+  binary's other browser tests started Chromium in parallel, failed in 5 of
+  6 runs during the page's 5 s meter wait with
+  =Electron process exited before sessionEvalScript response= (=INTERNAL=);
+  run serially it passed 4 of 4. The step was moved into an existing e2e of
+  the binary, which runs later, so the account-limits tests do not depend on
+  it; the host's exit under parallel Chromium load is still unexplained.
+  Invented fixture accounts only (=claude:work-e=, ah-cred-test-server
+  pages).

@@ -2,10 +2,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Start HL6 (agy, opencode and amp carriers; HL5 left notes there). HL7 and HL8 can run in parallel.
-  :last_updated: 2026-10-21
-  :current_milestone: HL6
-  :executive_summary: HL1-HL5 done: arguments after `--` reach all agents verbatim, captured Codex keeps its own login, recordings report request capture only when it ran, capture is on by default with the helpers shipped in the package, and claude, codex and grok launch with the host HOME either with their own login (no account picker) or with a projected `--account` that never touches the HOME. 2 of 9 gaps (G8, G9) remain, plus G6 for agy, opencode and amp (HL6).
+  :next_steps: The deferred interactive work: HL7 (ESC reaches the agent), then the rest of HL9 (the viewer status row on a terminal and the direct-launcher flag documentation). HL10 waits until a launch needs an explicit encrypted --account or a daemon-synced account.
+  :last_updated: 2026-10-25
+  :current_milestone: HL7
+  :executive_summary: HL1-HL6 and HL8 done: arguments after `--` reach all agents verbatim, captured Codex keeps its own login, capture is on by default and reported truthfully, each permission bypass is emitted once and OpenCode's policy model needs a credential, and claude, codex, grok, opencode and amp launch with the host HOME on their own login or a projected stored account that never touches the HOME, while agy keeps its host login and refuses an explicit --account (until HL12). The non-interactive half of HL9 (`ai --ah-lite <agent> -p hi` for all six agents) is verified. Deferred: HL7, HL9's terminal/viewer checks and flag documentation, and HL10. HL11 (from the first fleet matrix) makes one-shot launches fail fast: no mock key reaches OpenAI, codex and agy with no login are refused before they start, agy and amp login prompts stop the launch, and opencode says when it falls back to OpenCode Zen. HL12 (from the second fleet matrix): one-shot launches get no monitor bootstrap, proxy note or TUI injection, so `claude -p` ends after its answer; agy gets stored accounts with the host HOME through a mirrored HOME (explicit --account no longer refused); a one-shot opencode silent for 120 s is stopped and fails.
   :END:
 
 * Introduction
@@ -357,7 +357,7 @@
     - test_name: codex_capture_preserves_native_auth_and_codex_home
       description: With capture on and a host-home `auth.json` present, the Codex child keeps the caller's `CODEX_HOME` (or an AH-owned home holding only that auth file) and carries no placeholder API key.
       file: crates/ah-cli/src/agent/start_tests.rs
-      status: passing 2026-10-17; fails with the old Codex capture environment restored (placeholder templates and a fresh CODEX_HOME for a ChatGPT login)
+      status: passing 2026-10-17; fails with the old Codex capture environment restored (placeholder templates and a fresh CODEX_HOME for a ChatGPT login); cases updated by HL11, passing 2026-10-24; fails with the mock fallback restored in `request_capture_codex_api_key` (the interactive "nothing to keep" launch is pinned to `api.openai.com` with `ah-mock-api-key`, and the one-shot launch is not refused)
     - test_name: capture_wrapper_unavailable_records_degraded_capability
       description: When `llm-api-proxy` cannot be found, the AHR capability event reports `llm_request_capture: false` and a degraded event fusion profile.
       file: crates/ah-command-trace-e2e-tests/tests/transparent_capture_ahr.rs
@@ -629,16 +629,16 @@
     - test_name: host_home_launch_without_account_never_prompts_for_account
       description: The operator repro. With two active stored accounts for the agent, the agent's own (fake) login and the managed home's stored Claude setup token in the temporary HOME, and no `--account`, `ah <agent> --no-sandbox --working-copy in-place --fs-snapshots disable --home-isolation host` runs with stdin on a pseudo-terminal the test allocates (answering only cursor-position queries; no keystroke is written), for claude, codex and grok. It never shows "Select account", finishes on its own, and the agent gets an auto-selected stored account through its carrier (Claude's stand-in sends it through default capture and the backend sees that account's marker token; codex and grok get the stored key and a `CODEX_HOME` / `GROK_HOME` in the projection directory), never the managed setup token; the projection directory is gone afterwards.
       file: crates/ah-command-trace-e2e-tests/tests/host_home_credential_capture.rs
-      status: passing 2026-10-22 (claude, codex, grok); fails with the prompt restored for host-home launches (interactive resolution, `default` strategy): the pseudo-terminal claude run is still running at the 90 s timeout
+      status: passing 2026-10-22 (claude, codex, grok); fails with the prompt restored for host-home launches (interactive resolution, `default` strategy): the pseudo-terminal claude run is still running at the 90 s timeout; extended to agy, opencode and amp by HL6, passing 2026-10-23
       falsifying_mutation: Restoring the prompt for host-home launches (interactive resolution with the `default` strategy) stops the pseudo-terminal run at the picker until the timeout.
     - test_name: host_home_non_tty_launch_with_several_accounts_auto_selects_without_prompting
       description: The same matrix with stdin not a terminal: the agent starts with an auto-selected stored account and no prompt text appears on its output.
       file: crates/ah-command-trace-e2e-tests/tests/host_home_credential_capture.rs
-      status: passing 2026-10-22; fails with host-home launches falling back to the host login instead of selecting (the agent's bearer is not a stored account's)
+      status: passing 2026-10-22; fails with host-home launches falling back to the host login instead of selecting (the agent's bearer is not a stored account's); extended to agy, opencode and amp by HL6, passing 2026-10-23
     - test_name: host_home_launch_without_stored_accounts_keeps_the_host_login
       description: With no stored account for the agent, on a pseudo-terminal and without one, the launch never prompts and the agent keeps its host login: no stored credential and no managed setup token reach its environment or (Claude) the provider, and nothing points it into `AH_HOME`.
       file: crates/ah-command-trace-e2e-tests/tests/host_home_credential_capture.rs
-      status: passing 2026-10-22; fails with the managed home's setup token given to host-home Claude launches again (`CLAUDE_CODE_OAUTH_TOKEN` carries it)
+      status: passing 2026-10-22; fails with the managed home's setup token given to host-home Claude launches again (`CLAUDE_CODE_OAUTH_TOKEN` carries it); extended to agy, opencode and amp by HL6, passing 2026-10-23
     - test_name: host_home_launch_without_account_auto_selects_and_honours_the_rebound_account
       description: An interactive host-home claude launch with two active accounts and no `--account` resolves an account without prompting and projects it; with a continuation's re-bound account (session affinity), that account is chosen every time and its setup token reaches the agent.
       file: crates/ah-cli/src/agent/start_tests.rs
@@ -829,38 +829,160 @@
 
 ** HL6: Credential projection for agy, opencode and amp
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: HL5
    :complexity: medium
    :END:
 
 *** Deliverables
-    - [ ] Project each agent's native credential where the agent actually
-      reads it: opencode =auth.json= or a provider key, amp =AMP_API_KEY= or its
-      secrets file, agy its Cloud Code OAuth files. This applies in both
-      isolated and host modes, and replaces the unread =.credentials/<agent>.json=.
-    - [ ] Where an agent has no environment or config-directory carrier that
-      leaves the host HOME untouched, fail with a typed error that names the
-      agent and the reason. Never write into the host HOME.
-    - [ ] With =--home-isolation host= and no =--account=, agy, opencode and
-      amp follow HL5's rule: never the "Select account (1-N)" picker; an
-      active registry account chosen by the selection policy and projected
-      when the agent has a carrier; the host login only when it has no active
-      account (or no carrier). HL5's =host_home_launch_without_account_never_prompts_for_account=,
-      =host_home_non_tty_launch_with_several_accounts_auto_selects_without_prompting=
-      and =host_home_launch_without_stored_accounts_keeps_the_host_login=,
-      extended to these three agents.
+    - [X] Project each agent's native credential where the agent actually
+      reads it, in both isolated and host modes, replacing the unread
+      =.credentials/<agent>.json=:
+      - opencode: in a managed home the account is
+        =.local/share/opencode/auth.json= (the adapter sets =XDG_DATA_HOME=
+        there), in OpenCode's =auth.json= shape; with the host HOME it is
+        =OPENCODE_AUTH_CONTENT=, which OpenCode 1.19.0's =Auth.all= reads
+        instead of the file. An account stored as OpenCode's own =auth.json=
+        keeps its entries; provider keys in the other accepted spellings
+        (=OPENAI_API_KEY=, ={"anthropic": {"key": …}}=, OpenCode's own
+        =OPENCODE_API_KEY=, …) become =type: api= entries
+        (=ah_agents::opencode::auth_content_from_account=). The key variables
+        of the account's providers are blanked against exported ones, and the
+        policy model follows the account's providers (=native_model_policy=
+        reads =OPENCODE_AUTH_CONTENT= in place of =auth.json=).
+      - amp: =AMP_API_KEY= in both modes (=ah_agents::amp::api_key_from_account=:
+        =AMP_API_KEY=, =api_key=, =apiKey= or an =apiKey@<url>= entry of
+        Amp's =secrets.json=); Amp documents it as its access token, taking
+        "precedence over stored credentials". The payload lands at
+        =.local/share/amp/secrets.json= in the managed or projection home.
+      - agy: its two token files in a managed home (already the case before
+        HL6, =agent_home_credential_relative_path= and the jetski mirror).
+      - The credential registry holds OpenCode and Amp accounts
+        (=AgentSoftware::credential_capable_variants=). When HL6 started,
+        storing either failed with "does not support credential storage", so
+        no such account could exist to project. OpenCode became storable
+        upstream meanwhile (=1a066c72dab=, Remote LLM Proxy G5, with
+        =ah credentials import opencode= storing OpenCode's own =auth.json=
+        entries, which HL6's carrier passes through unchanged, and the
+        proxy's =opencode.ai= rule); HL6 adds Amp.
+    - [X] Where an agent has no carrier that leaves the host HOME untouched,
+      a host-home =--account= fails with the typed
+      =HostHomeProjectionRefusal= naming the agent, the account and the
+      reason, before anything is written: agy (its login stack reads
+      =$HOME/.gemini/jetski-standalone-oauth-token= whatever =GEMINI_DIR=
+      says, and keeping it off the OS keyring takes markers under
+      =$HOME/.gemini=), and an OpenCode account holding an =oauth= entry
+      (OpenCode refreshes it by rewriting =auth.json= under the real HOME,
+      which =OPENCODE_AUTH_CONTENT= does not redirect). Nothing is written
+      into the host HOME (asserted byte-for-byte over =.claude=, =.codex=,
+      =.grok=, =.config=, =.local= and =.gemini=).
+    - [X] With =--home-isolation host= and no =--account=, HL5's rule holds
+      for the three agents: never the picker; opencode and amp auto-select an
+      active registry account and project it; agy, without a carrier, keeps
+      its host login whatever the registry holds; an OpenCode OAuth account
+      the launch chose itself falls back to the host login (logged), like an
+      unreadable one. HL5's three no-prompt / auto-select / host-login e2e
+      tests and the HL9 matrix cover agy, opencode and amp.
 
 *** Verification
     - test_name: host_home_account_projection_covers_agy_opencode_amp
-      description: Each agent's launch command carries its credential through a carrier that agent reads, or fails with the typed refusal; the temporary HOME stays unchanged.
+      description: Through the real resolution, `build_agent_config` and the adapters, with `ANTHROPIC_API_KEY`, `OPENAI_API_KEY` and `AMP_API_KEY` exported: a host-home `--account` of an OpenCode account in its own `auth.json` shape and of one holding `OPENAI_API_KEY` carries the account as `OPENCODE_AUTH_CONTENT` (`{provider: {type: api, key}}`), blanks the provider's exported key, picks a `<provider>/` policy model, keeps the projection 0700/0600 and releases it; an Amp account (Amp `secrets.json` shape) reaches Amp as `AMP_API_KEY` over the exported one; agy and an OpenCode OAuth account are refused with `HostHomeProjectionRefusal` naming agent, account and reason, with nothing projected; isolated launches put the OpenCode account in the managed home's `.local/share/opencode/auth.json` (with `XDG_DATA_HOME` there and no `OPENCODE_AUTH_CONTENT`) and the Amp token in `AMP_API_KEY`, never `.credentials/<agent>.json`; the temporary HOME's native paths stay byte-identical throughout.
       file: crates/ah-cli/src/agent/start_tests.rs
-      status: pending
+      status: passing 2026-10-23; fails with the carrier gate restored to claude, codex and grok (the OpenCode case refuses: "no credential carrier for that agent")
+    - HL5's =host_home_launch_without_account_never_prompts_for_account=,
+      =host_home_non_tty_launch_with_several_accounts_auto_selects_without_prompting=
+      and =host_home_launch_without_stored_accounts_keeps_the_host_login=
+      (crates/ah-command-trace-e2e-tests/tests/host_home_credential_capture.rs)
+      now run agy, opencode and amp too (their =AGENTS= list): opencode gets
+      an auto-selected stored account as =OPENCODE_AUTH_CONTENT=, amp as
+      =AMP_API_KEY=, and agy keeps its host login with nothing from the
+      registry. All three pass 2026-10-23; with Amp's =AMP_API_KEY= carrier
+      removed the two auto-select tests (and the HL9 matrix) fail ("Amp gets
+      an auto-selected stored account's token"). Their status lines are under
+      HL5.
 
 *** Implementation Details
-    Run: =just test-rust-package-focused ah-cli host_home_account_projection_covers_agy_opencode_amp=.
+    Run: =just test-rust-package-focused ah-cli host_home_account_projection_covers_agy_opencode_amp=
+    and =just test-rust-package ah-command-trace-e2e-tests host_home_=.
 
-    What HL5 left in place for HL6 (2026-10-21):
+    - =crates/ah-cli/src/agent/start.rs=: =agent_home_credential_relative_path=
+      (OpenCode =.local/share/opencode/auth.json=, Amp
+      =.local/share/amp/secrets.json=); =copy_registry_credentials= writes the
+      OpenCode account in =auth.json= shape; =project_host_home_account=
+      returns the typed refusal (and reads the OpenCode account to refuse an
+      OAuth login); =apply_projected_account_env= sets =AMP_API_KEY= in both
+      modes and blanks an inherited =OPENCODE_AUTH_CONTENT= for a managed
+      home; =apply_host_home_config_dirs= sets =OPENCODE_AUTH_CONTENT= from
+      the projection home's file and blanks the account's provider keys; the
+      host-home branch of =build_agent_config= falls back to the host login
+      on a refusal of an implicitly chosen account.
+    - =crates/ah-cli/src/agent/start_host_home_projection.rs=:
+      =has_host_home_carrier= adds opencode and amp;
+      =HostHomeProjectionRefusal= (=Display= + =Error=, downcastable).
+    - =crates/ah-agents/src/opencode.rs=: =AUTH_CONTENT_ENV=,
+      =provider_env_keys= (moved from =native_model_policy=, plus OpenCode's
+      own =OPENCODE_API_KEY=), =auth_content_from_account=,
+      =auth_content_has_oauth=. =crates/ah-agents/src/amp.rs=:
+      =api_key_from_account=.
+    - =crates/ah-domain-types/src/agent.rs=: Amp is credential-capable
+      (OpenCode already was, from G5), and =supports_credentials= reads the
+      one list. =ah_agents::opencode::AUTH_CONTENT_ENV= re-exports G5's
+      =ah_credentials::opencode_login::AUTH_CONTENT_ENV=.
+    - Read paths, checked against the installed CLIs (2026-10-23): OpenCode
+      1.19.0's bundled source, =Auth.all=: =if(process.env.OPENCODE_AUTH_CONTENT)
+      return JSON.parse(...)=, else =readJson(<data>/auth.json)=; =Auth.set=
+      always writes =<data>/auth.json= (mode 0600). Amp 0.0.1792022479:
+      =amp --help= lists =AMP_API_KEY= ("Access token for Amp"), and its
+      login warns "AMP_API_KEY is set and takes precedence over stored
+      credentials"; its data directory is =$XDG_DATA_HOME/amp= on Linux and
+      =~/.local/share/amp= on macOS. =third-party/opencode= is the archived Go
+      OpenCode (now Crush), not the TypeScript CLI the adapter launches, so
+      it was not used.
+    - Spec: specs/Credentials-Management.md §"Stored accounts with the host
+      HOME" (carrier table rows, read paths, refusals, isolated landing
+      paths, storable accounts).
+    - No new flag or subcommand. =OPENCODE_AUTH_CONTENT= and =AMP_API_KEY=
+      are the agents' own variables, not Agent Harbor's.
+    - Package suites (2026-10-23/24, =just test-rust-package <crate>= in the
+      dev shell, on 4a03ca099a plus HL6): ah-domain-types 264/265
+      (=default_model_ids_have_one_source_of_truth= reports model ids in
+      upstream files HL6 does not touch: =ah-account-limits/src/bodies.rs=,
+      =ah-credentials/src/cdp_mint.rs=, =ah-cred-test-server/src/usage.rs=);
+      ah-credentials 433/436 (the three known =config_precedence_integration=
+      tests); llm-api-proxy 894/896 (the known M20 credential-broker test, and
+      =remote_injection_refuses_hosts_without_injection_rule=, which making
+      OpenCode storable changed: =opencode.ai= then has an injection rule;
+      upstream's G5 made the same change with its own test and spec updates,
+      which the rebase took, and the injection tests are re-run on the
+      rebased tree below); ah-agents 1746/1748 (the two known =sandbox_integration=
+      tests); ah-command-trace-e2e-tests 78/78; ah-cli 4597/4767. Of the 170
+      ah-cli failures, 109 are the CLI-parsing =SIGABRT= stack overflows and
+      58 are the families classified under HL8. The other three:
+      =milestone_lint_exclude_list= failed on this milestone's own unfinished
+      HL6 entries (placeholders and test names duplicated from HL5), fixed and
+      passing on re-run; =direct_session_activity
+      acp_model_error_finishes_session_and_publishes_report_and_monitor_event=
+      passes alone (flaky under suite load); and =session_attach_placement_m6
+      test_attach_split_modes_each_backend= failed alone on 4a03ca099a
+      ("zellij list-panes printed unexpected JSON: EOF", in =ah-mux=, which
+      HL6 does not touch) and passed on an unmodified worktree of
+      =origin/agents= 88eb4d8e050, which carries upstream's zellij fixes
+      (d3d2baebe75, ff2662d8c4e).
+      Re-run on the tree rebased onto =c56b25da902= (2026-10-24,
+      =CARGO_BUILD_JOBS=8=, =--test-threads 8=): ah-cli 24/24 (=host_home_=,
+      the HL8 posture and policy tests, =passthrough_=,
+      =test_attach_split_modes_each_backend=, the milestone lint, upstream
+      G5's =import_opencode= and =held_login_remote_launch= tests), the
+      ah-command-trace-e2e-tests =host_home_= tests 5/5, ah-agents 308/308
+      (opencode, amp, native model policy, antigravity, grok), ah-credentials
+      21/21 (validation, opencode), llm-api-proxy 29/29 (injection, G5's
+      =remote_opencode=), ah-domain-types 269/270 (the upstream
+      =default_model_ids_have_one_source_of_truth= above).
+      Clippy (=-D warnings=, all targets) on ah-agents, ah-cli,
+      ah-command-trace-e2e-tests, ah-domain-types, llm-api-proxy and
+      ah-credentials, and rustfmt are clean.
+
+    What HL5 left in place for HL6 (2026-10-21), kept for the record:
     - The host-home projection is =host_home_projection= in
       =crates/ah-cli/src/agent/start_host_home_projection.rs=, a child module
       of =start.rs=. =AgentStartArgs::project_host_home_account= refuses every
@@ -897,13 +1019,15 @@
       typed refusal of the second deliverable.
 
 *** Key Source Files
-    - crates/ah-cli/src/agent/start.rs - =agent_home_credential_relative_path=.
+    - crates/ah-cli/src/agent/start.rs - =agent_home_credential_relative_path=, projection and carriers.
+    - crates/ah-cli/src/agent/start_host_home_projection.rs - Carrier gate and typed refusal.
+    - crates/ah-agents/src/opencode.rs - OpenCode auth content.
+    - crates/ah-agents/src/amp.rs - Amp token.
     - crates/ah-agents/src/antigravity.rs - Adapter.
-    - crates/ah-agents/src/opencode.rs - Adapter.
-    - crates/ah-agents/src/amp.rs - Adapter.
+    - crates/ah-domain-types/src/agent.rs - Credential-capable agents.
 
 *** Outstanding Tasks
-    - [ ] Implement and verify.
+    - None.
 
 ** HL7: Agent TUI stays attached: ESC reaches the agent
    :PROPERTIES:
@@ -933,7 +1057,9 @@
     - specs/ah-agent-record.md - Viewer key interactions.
 
 *** Outstanding Tasks
-    - [ ] Implement and verify.
+    - [ ] DEFERRED (2026-10-23): ESC forwarding matters only to interactive
+      launches; the wrapper's non-interactive =ai --ah-lite <agent> -p …=
+      launches come first (operator priority). Implement and verify later.
 
 ** HL8: Documented permission bypass and native model choices in unsandboxed launches
    :PROPERTIES:
@@ -1191,4 +1317,449 @@
     once HL5 lands, and the =e2e_pulled_account_launches_with_host_home= test.
 
 *** Outstanding Tasks
-    - [ ] Decide whether this blocks the wrapper's launches once HL5 lands.
+    - [X] Decide whether this blocks the wrapper's launches once HL5 lands.
+      Decided 2026-10-23: it does not block the wrapper's non-interactive
+      launches (=ai --ah-lite <agent> -p …=). Without =--account= a host-home
+      launch only auto-selects accounts it can read: encrypted accounts are
+      skipped for the next one or for the host login
+      (=has_launch_readable_credential_file=, HL5), and accounts known only
+      to the daemon's background vault sync are not registry accounts, so
+      they are never candidates. A plaintext account pulled with
+      =ah credentials pull= is an ordinary registry account and launches.
+      What remains blocked is only an explicit =--account= naming an
+      encrypted account, or an account the daemon synced but nobody pulled.
+    - [ ] DEFERRED: launching an explicit =--account= encrypted account, and
+      materializing daemon-synced vault objects into the registry
+      (=e2e_pulled_account_launches_with_host_home=).
+
+** HL11: Fail-fast non-interactive launches and no test credentials in production (from the first fleet matrix)
+   :PROPERTIES:
+   :status: completed
+   :depends_on: HL4 HL5 HL6 HL9
+   :complexity: medium
+   :END:
+
+   The first =ai --ah-lite -p "Reply with exactly the word: hi" <agent> </dev/null=
+   matrix on a fleet host (pin =c56b25da9=, 2026-10-24; tabulated in the
+   dotfiles plan's FC9 "Matrix results") found launcher bugs that HL9's stand-in
+   matrix could not, because it always wrote a host login. Codex was launched
+   with the test mock key and failed at OpenAI (401); agy and amp stopped at a
+   browser login until the 300 s timeout; opencode printed nothing for 300 s.
+   A one-shot launch now fails before or soon after its agent starts, with a
+   message that says how to log in, and no test credential reaches a real
+   provider. No new flag, subcommand or environment variable.
+
+*** Deliverables
+    - [X] Spec first: specs/CLI/direct-launchers.md §"One-shot launches fail
+      fast" (new: what a one-shot launch is, the pre-launch checks, the output
+      watch, stdin) and specs/LLM-Request-Capture.md §"Codex keeps its own
+      authentication" (no placeholder route without a test's scenario key).
+    - [X] Codex under capture is never given the mock key outside a hermetic
+      test. With nothing to keep, capture adds only the proxy environment and
+      the CA (no key, no base URL, no =CODEX_HOME=); the pinned-key route is
+      taken only when a test sets =AH_REQUEST_CAPTURE_CODEX_API_KEY=. Codex's
+      unattended guard and its custom-endpoint placeholder no longer treat
+      =api.openai.com= / =chatgpt.com= as an endpoint of the caller's own.
+      A one-shot Codex launch with no credential is refused before it starts:
+      "codex: no login found (checked OPENAI_API_KEY/CODEX_API_KEY,
+      $CODEX_HOME/auth.json or ~/.codex/auth.json, registry accounts); run
+      `codex login` or `ah credentials add codex`".
+    - [X] One-shot recognition in one place (=ah_agents::one_shot=):
+      =--non-interactive=, or after =--= codex =exec= / =e=, opencode =run=,
+      claude =-p= / =--print=, grok =-p= / =--single=, agy =-p= / =--print=
+      / =--prompt=, amp =-x= / =--execute=. A non-terminal stdin is not a
+      signal. The pre-launch checks run at one choke point
+      (=prepare_agent_command_with_optional_request_capture=, before
+      =agent.prepare_launch=) and only for one-shot launches.
+    - [X] agy: a host-home one-shot launch is refused only when the keyring
+      definitively has no entry (or there is no D-Bus session bus at all) and
+      both token files are missing or invalid; a locked, slow or disabled
+      keyring launches, and a keyring-only login is never refused. The OS
+      keyring's =Unavailable= now carries a typed reason
+      (=KeyringUnavailableKind=: no session bus, disabled, locked, timeout,
+      unsupported, other).
+    - [X] opencode: a non-interactive launch's stdin is closed (=Stdio::null=,
+      not a pipe nobody closes), and the direct-launch stdin was traced end
+      to end (below). A one-shot launch with no provider credential prints a
+      warning that it will use OpenCode Zen free models; it is not refused.
+    - [X] The recorder watches a one-shot launch's output: agy's and amp's
+      login prompts stop the agent and fail the launch with "ah: <agent> has
+      no login on this host; <how to log in>"; 120 s without visible output is
+      reported once (a diagnostic only, since a stop would need a new
+      setting). amp gets no file-based pre-launch check: where a logged-in Amp
+      keeps its login could not be verified on the host this was built on (it
+      has no amp login).
+    - [X] Filed issues/2026-10-24-account-selection-runs-blind-when-the-daemon-database-cannot-be-opened.org
+      for the matrix's other launcher finding (claude given an account at its
+      weekly limit because selection had no limit data); not fixed here.
+
+*** Verification
+    - HL3's =codex_capture_preserves_native_auth_and_codex_home=
+      (crates/ah-cli/src/agent/start_tests.rs), cases updated: with nothing to
+      keep (no credential; a placeholder-only =auth.json= with an exported
+      placeholder key) a one-shot captured launch is refused with the no-login
+      message, and an interactive one gets no key, no base URL and no
+      =CODEX_HOME=; a scenario key keeps the pinned-key route. Its status line
+      is under HL3.
+    - test_name: unattended_launch_never_sends_a_placeholder_to_openai
+      description: An unattended Codex launch with `api.openai.com` (inherited) or `chatgpt.com` (configured) and the mock key is a `ConfigurationError`; an interactive launch with an official origin is given no placeholder; a loopback endpoint is still the caller's own.
+      file: crates/ah-agents/src/codex.rs
+      status: passing 2026-10-24; fails with the guard exempting any base URL again (no `ConfigurationError`), and separately with the custom-endpoint placeholder written for an official origin
+    - test_name: no_launch_hands_a_placeholder_key_to_a_real_provider
+      description: For codex, claude, grok, opencode, amp and agy with an empty HOME and capture on, interactive and one-shot, no value of `KNOWN_PLACEHOLDER_API_KEYS` reaches the built command's environment, the wrapper's child-environment templates or the argv unless every base URL there is loopback or the capture MITM.
+      file: crates/ah-cli/src/agent/start_tests.rs
+      status: passing 2026-10-24; fails with the mock fallback restored in `request_capture_codex_api_key`
+    - test_name: antigravity_login_presence_is_absent_only_when_definitive
+      description: With a fake keyring, NotFound (or no session bus, or no keyring) and no valid token file is Absent with a refusal naming every location; an entry is Present unread; Locked, Timeout and Disabled are Unknown; a valid token file is Present whatever the keyring says.
+      file: crates/ah-agents/src/antigravity.rs
+      status: passing 2026-10-24; fails with any unavailable keyring treated as definitive (Locked becomes Absent)
+    - test_name: no_session_bus_is_reported_only_when_no_bus_exists
+      description: (Linux) With no `DBUS_SESSION_BUS_ADDRESS`, the keyring reports `NoSessionBus` only when `$XDG_RUNTIME_DIR/bus` is missing too; with that socket present it is `Other`; with `AH_DISABLE_KEYCHAIN_FALLBACK` it is `Disabled`.
+      file: crates/ah-agents/src/os_keyring.rs
+      status: passing 2026-10-24; fails with the `$XDG_RUNTIME_DIR/bus` check removed
+    - test_name: non_interactive_run_gets_a_closed_stdin
+      description: A non-interactive `opencode run` command, spawned with every handle kept by the test, sees the end of its stdin at once.
+      file: crates/ah-agents/src/opencode.rs
+      status: passing 2026-10-24; fails with `Stdio::piped()` restored for stdin (the read times out after 10 s)
+    - test_name: provider_credential_is_found_where_opencode_reads_it
+      description: No credential or only a placeholder key is no provider credential; a provider key, `OPENCODE_AUTH_CONTENT`, `--llm-api` or an `auth.json` entry is; an empty `auth.json` is not.
+      file: crates/ah-agents/src/opencode.rs
+      status: passing 2026-10-24; fails with the `auth.json` check disabled
+    - test_name: output_watch_reports_a_login_prompt_once
+      description: agy's two prompt texts and amp's device URL are recognised across reads and through terminal escapes, once, only for their own agent.
+      file: crates/ah-agents/src/one_shot.rs
+      status: passing 2026-10-24; fails with the tail across reads removed (a prompt split over two reads is missed)
+    - test_name: host_home_launch_composition_matrix_without_a_host_login
+      description: The HL9 composition with no stored account and no host login, and no D-Bus session bus. codex and agy exit non-zero within the bound with their no-login messages and the stand-in never runs the prompt; amp's stand-in prints amp's real device-login prompt and waits, and the launch fails within the bound with the amp message; opencode runs, succeeds and prints the OpenCode Zen warning.
+      file: crates/ah-command-trace-e2e-tests/tests/host_home_credential_capture.rs
+      status: passing 2026-10-24; with the mock fallback restored the codex row fails (the stand-in runs the prompt), with the agy pre-launch check removed the agy row fails, with the recorder watch off the amp row is still running at the 60 s bound, and with the opencode warning removed the opencode row fails (the rows are checked together, so one mutated build showed all four)
+    - test_name: one_shot_launch_stopped_at_a_login_prompt_fails_fast
+      description: agy with a valid host login whose stand-in prints the login prompt the fleet matrix saw and waits; the launch fails within the bound with the agy message.
+      file: crates/ah-command-trace-e2e-tests/tests/host_home_credential_capture.rs
+      status: passing 2026-10-24; fails with the recorder watch off (still running at the 60 s bound)
+
+*** Implementation Details
+    Run: =just test-rust-package-focused ah-agents one_shot::= (and the other
+    ah-agents tests above), =just test-rust-package-focused ah-cli codex_capture_preserves_native_auth_and_codex_home=,
+    =just test-rust-package-focused ah-cli no_launch_hands_a_placeholder_key_to_a_real_provider=,
+    and =just test-rust-package ah-command-trace-e2e-tests host_home_launch_composition_matrix=
+    (it also selects the HL9 matrix and the no-login rows) and
+    =one_shot_launch_stopped_at_a_login_prompt_fails_fast=.
+
+    - Codex (finding 1). Capture was on by default (HL4); on a host with no
+      Codex login =codex_capture_auth= chose the placeholder route, which
+      exported =OPENAI_BASE_URL= / =OPENAI_API_BASE= / =CODEX_API_BASE= =
+      =https://api.openai.com/v1= and =OPENAI_API_KEY= / =CODEX_API_KEY= =
+      =ah-mock-api-key= (=request_capture_codex_api_key='s fallback), and the
+      wrapper's child-environment templates repeated them.
+      =CodexAgent::prepare_launch= then took the inherited base URL for a
+      custom endpoint, and =ensure_noninteractive_codex_launch_uses_real_auth=
+      returned early on any base URL, so the key reached OpenAI. HL3's spec
+      text and its "no credential at all" negative control encoded that
+      route, against the same spec's rule that a placeholder is never sent to
+      a real provider.
+      - =crates/ah-cli/src/agent_launchers.rs=: =CodexCaptureAuth::ScenarioKey=
+        replaces =Placeholder=; =request_capture_codex_api_key= returns the
+        scenario key or =None=, with no fallback; the templates are emitted
+        only with a scenario key.
+      - =crates/ah-cli/src/agent/start.rs=: =codex_capture_auth= is =Native=
+        unless the scenario key is set.
+      - =crates/ah-agents/src/codex.rs=: =is_openai_provider_origin=,
+        =launch_targets_openai_provider=, =NO_LOGIN_REFUSAL= and
+        =one_shot_login_refusal= (=launch_has_native_credential= against the
+        real provider). The guard and the custom-endpoint placeholder skip
+        official origins; =test_prepare_launch_disables_websockets_for_custom_openai_base_url=
+        now uses a scenario key (it encoded the mock-key route too).
+    - Pre-launch checks: =AgentStartArgs::one_shot_prelaunch_checks= in
+      =start.rs=, after the remote LLM proxy branch (its credential is the
+      proxy's). codex: =one_shot_login_refusal= unless a test's scenario key
+      is set. agy (host HOME, no =--llm-api=):
+      =AgyCredentialResolver::system().login_presence()=. opencode:
+      =launch_has_provider_credential=, else the warning on stderr.
+    - =crates/ah-agents/src/os_keyring.rs=: =KeyringUnavailable= /
+      =KeyringUnavailableKind=. =NoSessionBus= requires both no
+      =DBUS_SESSION_BUS_ADDRESS= and no =$XDG_RUNTIME_DIR/bus=, because
+      godbus (go-keyring, so agy) falls back to that socket.
+    - =crates/ah-agents/src/antigravity.rs=: =AgyLoginPresence=
+      (=Present= / =Absent= / =Unknown=), =login_presence=,
+      =one_shot_no_login_refusal=.
+    - Output watch: =crates/ah-agents/src/one_shot.rs=
+      (=OneShotOutputWatch=, =no_login_message=, =NO_OUTPUT_DIAGNOSTIC_AFTER=
+      = 120 s); =RecordArgs::one_shot_agent= (=crates/ah-tui/src/record.rs=),
+      set by the direct launcher from =is_one_shot_launch=. The recorder feeds
+      every PTY chunk to the watch; a login prompt arms the existing
+      =SIGTERM= / =SIGKILL= termination, and the recording ends with the
+      message as its error. A 1 s tick reports the silence once, on stderr
+      only when no viewer owns the terminal. A =--no-record= launch is not
+      watched.
+    - Login prompt texts, measured on the build host with an empty HOME and
+      no keyring (=script= to tell stdout from the terminal): agy 1.3.5 prints
+      "Authentication required. Please visit the URL to log in:" and the
+      Google OAuth URL on stderr; amp 0.0.1792022479 prints "No API key found.
+      Starting login flow...", "To log in, visit:",
+      =https://ampcode.com/auth/cli/device?user_code=…= and "Waiting for
+      confirmation in the browser..." on stdout. UNVERIFIED (agent behaviour
+      not reproduced here): the newer agy's "Please visit the following URL to
+      authorize" (as the fleet matrix reported it) and amp's
+      =/user_management/authorize/device= path (from the investigation) are
+      matched as reported.
+    - Stdin, traced end to end with a stand-in opencode that reports its fd 0
+      and reads it to the end (the pre-HL11 =ah= build, 2026-10-24): under the
+      recorder (default, =--non-interactive=, =--no-monitoring=) the agent's
+      stdin is the recorder's pseudo-terminal, a terminal, which
+      =opencode run= does not read; with =--no-record= it is the caller's
+      =/dev/null=, which ends at once. =run_prepared_command_and_exit= sets
+      =Stdio::inherit()= for every host launch, so the adapter's
+      =Stdio::piped()= never reached a direct launch; it now gives library
+      callers a closed stdin too. OpenCode 1.19.0's =run= reads stdin only
+      when it is not a terminal (=process.stdin.isTTY ? void 0 : await
+      Bun.stdin.text()= in its bundled source). The stall the matrix measured
+      is therefore not stdin; it is inferred to be the network turn to OpenCode
+      Zen with nothing printed until a text part ends (UNVERIFIED on the fleet
+      host).
+    - Specs: specs/LLM-Request-Capture.md §"Codex keeps its own
+      authentication"; specs/CLI/direct-launchers.md §"One-shot launches fail
+      fast" (new).
+    - No new flag, subcommand or environment variable.
+    - Package suites (2026-10-24, =just test-rust-package <crate>= in the dev
+      shell, =CARGO_BUILD_JOBS=8=, =--test-threads 8=):
+      ah-command-trace-e2e-tests 80/80; ah-agents 1779/1781 (the two known
+      =sandbox_integration= tests); ah-tui 2116/2129 (the known
+      arena-opponent, default-label, ds030, model viewmodel, PRD mouse and
+      cursor/goose/gutter snapshot-indicator tests); ah-cli 4963/5022 (no
+      CLI-parsing stack overflows in this run). Of the 59 ah-cli failures,
+      the families classified under HL4, HL5 and HL8 account for 50 (SSH
+      remote-agent matrix, live anti-halting, ZFS =branch_exec=,
+      AgentHarborFS interpose, launched sub-session notifications, review
+      detach, single-user executor, VM recipe, milestone-lint docs,
+      =background_proc_cli=, =branch_view_live_ah_state=,
+      =chat_history_backfill_outcomes_e2e=, =cli_doc_flag_parity=,
+      =complete_rest_m18_cli=, =review_recursive_executable=,
+      =server::session_identity=). Re-run alone: =sandbox_keeps_symlink_git_dir_isolated=,
+      the two =w6g_member_*= tests and =r6_sandbox_observation_survives_scrub_without_recorder=
+      pass (flaky under suite load); =every_milestone_file_the_hook_checks_passes_plain_ah_lint=
+      had found a test name this milestone duplicated from HL3, fixed and
+      passing; =direct_launcher_records_terminal_stream_into_the_session_recording_directory=,
+      =a_configured_default_agent_is_the_agent_session_new_runs=,
+      =scenario_task_follow_up_append= and =unsandboxed_native_stop_reaps_agent_tree=
+      still fail, in the session-recording, session-new, task-scenario and
+      unsandboxed-stop families HL4/HL5 found failing on the baseline; the
+      first two fail on "No Claude authentication found for non-interactive
+      run" in the Claude adapter, which HL11 does not touch, and none prints
+      an HL11 message. Clippy (=-D warnings=, all targets) on ah-agents,
+      ah-tui, ah-cli and ah-command-trace-e2e-tests and rustfmt are clean.
+    - Unverified on a real fleet host (agent behaviour): the newer agy's
+      prompt text; amp's =/user_management/authorize/device= text; where a
+      logged-in Amp keeps its login (no file-based check was added for that
+      reason); that opencode's 300 s silence is the network turn; that agy
+      with no session bus reads only its token files. The next FC9 matrix run
+      re-checks these.
+
+*** Key Source Files
+    - crates/ah-agents/src/one_shot.rs - One-shot recognition and the output watch.
+    - crates/ah-agents/src/codex.rs - Official origins, the unattended guard, the no-login refusal.
+    - crates/ah-agents/src/antigravity.rs - =login_presence= and the agy refusal.
+    - crates/ah-agents/src/os_keyring.rs - Typed keyring unavailability.
+    - crates/ah-agents/src/opencode.rs - Closed stdin, provider credential check, warning.
+    - crates/ah-cli/src/agent/start.rs - =one_shot_prelaunch_checks=, =codex_capture_auth=.
+    - crates/ah-cli/src/agent_launchers.rs - =CodexCaptureAuth=, =request_capture_codex_api_key=, =one_shot_agent=.
+    - crates/ah-tui/src/record.rs - The recorder's watch.
+    - specs/CLI/direct-launchers.md - §"One-shot launches fail fast".
+
+*** Outstanding Tasks
+    - None.
+
+** HL12: One-shot launches end after the answer, agy gets stored accounts with the host HOME, a silent opencode fails (from the second fleet matrix)
+   :PROPERTIES:
+   :status: completed
+   :depends_on: HL5 HL6 HL11
+   :complexity: medium
+   :END:
+
+   The second =ai --ah-lite -p '<prompt>' <agent>= matrix on a fleet host
+   (pin =ac7387082=, 2026-10-24) found three remaining launcher items. claude
+   answered "hi" and then ran 77 s of extra turns, because Agent Harbor's event
+   monitor kept it busy ("The event monitor expired with no events, so I
+   re-armed it..."). agy said "no login found" on a host without its own agy
+   login although the registry held an agy account. opencode was still silent
+   at the 300 s timeout, and the 120 s silence watchdog only warned. No new
+   flag, subcommand or environment variable.
+
+*** Deliverables
+    - [X] A one-shot launch (HL11's definition: =--non-interactive=, claude
+      =-p=, codex =exec=, opencode =run=, agy =-p=, amp =-x=, grok =-p=) gets
+      no delivery that can start a turn or add text to its answer: no
+      =ah agent monitor= bootstrap (the source of claude's extra turns:
+      =claude -p= waits for the bootstrapped =Monitor= watch and answers its
+      expiry and events with new turns), no Active Proxy note, no TUI
+      injection. The notification hook stays: it only adds context to a tool
+      call of the running turn. The live Anti-Halting Monitor still runs; its
+      conclusions reach a one-shot launch only through the hook. The gate is
+      =AgentStartArgs::launch_is_one_shot= (=ah_agents::one_shot=) where
+      =ah agent start= resolves the three deliveries. The same gate covers
+      the other one-shot agents: the bootstrap is claude-only, the proxy note
+      reached any proxied one-shot agent, and TUI injection was declined for
+      =--non-interactive= but not for =codex exec= / =opencode run= /
+      ... after =--=.
+    - [X] agy gets a host-home carrier, so the no-account rule (a stored
+      active account chosen by the selection policy without a prompt, else
+      the host login) and an explicit =--account= both work for agy; the
+      HL6 refusal for agy is lifted. Carrier: agy runs with =HOME= (and
+      =GEMINI_DIR=) set to =$AH_HOME/host-home-credentials/agy-<key>/home=,
+      a mirror of the caller's HOME. Every entry of the caller's HOME is a
+      symbolic link to it except =.gemini=, which is a real directory (0700)
+      linking every entry of =~/.gemini= (and of its =cache=,
+      =antigravity-cli= and =antigravity-cli/cache=) except the two token
+      files, which hold the account (0600), and the two keyring-unavailable
+      markers, which are fresh. The caller's agy login (its token files and
+      its keyring entry) is never written. The launcher re-touches the
+      markers every 10 min while it waits for agy. A rotated token is
+      re-imported by the existing freshest-copy rule. At release, what agy
+      created in the mirror's real directories (new entries of HOME,
+      =~/.gemini=, =~/.gemini/antigravity-cli=; not caches) is moved into the
+      caller's HOME, where a host-home agy launch writes it; if a move fails
+      the projection is kept and logged rather than deleted. The one-shot
+      pre-launch agy check now checks the projected HOME's token files (no
+      keyring) when a stored account was projected.
+    - [X] The silence watchdog fails a one-shot launch of an agent whose
+      one-shot mode streams its output (opencode): after 120 s (fixed
+      constant =NO_OUTPUT_DIAGNOSTIC_AFTER=) without visible output the
+      recorder stops the agent (=SIGTERM= / =SIGKILL=) and the launch exits
+      non-zero with "ah: opencode printed nothing for 120 s in a one-shot
+      launch; it was waiting on its model provider's first response
+      (`opencode run` prints each step of the turn as it completes, and none
+      completed). Agent Harbor stopped it. ..." Every other one-shot agent is
+      only reported, as before.
+    - [X] Specs: specs/CLI/direct-launchers.md §"One-shot launches end after
+      the answer" (new), §"One-shot launches fail fast" (silence, agy check);
+      specs/Credentials-Management.md §"Stored accounts with the host HOME"
+      (agy carrier); specs/Agent-Notification-Channel.md §"Proxy
+      first-response monitor bootstrap" (one-shot exclusion).
+
+    Choice for item 3, justified: the failing watchdog is scoped to agents
+    whose one-shot mode streams its output, rather than using LLM traffic
+    seen by the request-capture proxy as liveness. =claude -p=, =codex exec=,
+    =agy -p=, =amp -x= and =grok -p= print the answer only at the end of the
+    turn, so silence says nothing about them and they are never stopped on
+    it. =opencode run= prints every completed part (each tool call, each text
+    part), so two minutes of nothing means no step completed. Capture-traffic
+    liveness was not chosen: capture is not on for every launch (=--no-record=,
+    =AH_REQUEST_CAPTURE=0=, agents it does not wrap), the recorder and the
+    capture wrapper share no liveness channel today, and one long streaming
+    model request is no new traffic either, so it would need a new signal and
+    still mis-fire.
+
+    Investigation for item 2 (agy 1.3.5 from the nix store, run in a scratch
+    HOME with the network pointed at a closed port, a fake login and the
+    session bus pointed at a missing socket): a token file only under
+    =GEMINI_DIR= gives "Authentication required"; =JETSKI_OAUTH_TOKEN= is not
+    honoured; a token at =$HOME/.gemini/antigravity-cli/antigravity-oauth-token=
+    is used ("ChainedAuth: authenticated via keyring (effective: keyring)",
+    from the file fallback after "Failed to load stored token from keyring,
+    falling back to file"). The 1.3.5 binary contains no =GEMINI_DIR= string
+    and created its state under =$HOME/.gemini= although =GEMINI_DIR= pointed
+    elsewhere. Its only other credential surface, =AGY_ADC_AUTH= with
+    Application Default Credentials, is a different login method (a GCP
+    project and ADC user credentials) and cannot carry a stored agy login.
+    So =$HOME= is the only carrier that does not write the caller's agy login
+    location; the remote LLM proxy's agy placeholder home (held logins)
+    already uses the same mirrored-HOME technique.
+
+*** Verification
+    - test_name: test_one_shot_claude_launch_gets_no_follow_up_turn
+      description: A one-shot Claude launch (stand-in claude-code 2.1.272, a verified Monitor version) with a proxy in its path, through `ah agent start --non-interactive` (transparent capture) and through `ah claude ... -- -p` (transparent capture and a managed proxy), hands neither the agent nor the proxy a bootstrap (no `--session-id`, no allow rule, `--monitor-bootstrap`/`monitor_bootstrap` absent) and no proxy note, the first request is not answered by a synthesized turn, nothing is in the ledger, and the launch ends with the stand-in.
+      file: crates/ah-cli/tests/monitor_bootstrap_harness.rs
+      status: passing 2026-10-25; fails with the one-shot gate removed (`turn_delivery = proxied`): the `--non-interactive` launch pins a `--session-id` for the bootstrap
+    - test_name: test_ah_agent_start_wires_the_bootstrap_into_claude_and_the_proxy
+      description: (M9, updated) the wiring cases now launch interactively; a verified version still gets the bootstrap at both ends, an unverified one and an unproxied launch get none.
+      file: crates/ah-cli/tests/monitor_bootstrap_harness.rs
+      status: passing 2026-10-25
+    - HL6's =host_home_account_projection_covers_agy_opencode_amp=
+      (crates/ah-cli/src/agent/start_tests.rs), updated: agy is no longer refused: a host-home `--account` of agy runs agy with HOME and GEMINI_DIR in the projection's `home` mirror; the caller's entries are links, `.gemini` links the caller's agy state but holds the account's two token files (0600) and fresh markers, the projection and its HOME are 0700, and the caller's native paths are unchanged while it is in use; after release a token rotated through the mirror is re-imported into the account, agy's new state is in the caller's HOME, no marker reaches it, the caller's login is byte-identical and the projection is gone. The OpenCode OAuth refusal is unchanged.
+      Passing 2026-10-25; fails with agy removed from =has_host_home_carrier=
+      ("cannot project stored account 'hl6-agy' for AntiGravity CLI").
+    - test_name: agy_host_home_launch_projects_a_stored_account_when_the_host_has_no_login
+      description: Through `ah agy --no-sandbox --working-copy in-place --fs-snapshots disable --home-isolation host [--account] -- --dangerously-skip-permissions -p hi`, stdin not a terminal, no D-Bus session bus, no agy login in HOME: with one and with two stored accounts, implicit and explicit, the launch succeeds, the stand-in agy reads the account from both token files under a projected HOME with both markers, the caller's HOME gains no agy login but gets the conversation state the stand-in wrote, the rotated token is re-imported into the account the launch used, and the projection is gone. With the host's own login and no stored account, agy runs with the caller's HOME and reads the host login.
+      file: crates/ah-command-trace-e2e-tests/tests/host_home_credential_capture.rs
+      status: passing 2026-10-25; fails with agy removed from `has_host_home_carrier` (the implicit one-account launch fails before agy starts, its HOME is not a projection and neither token file holds the account)
+    - test_name: one_shot_silence_stops_only_an_agent_that_streams_its_output
+      description: Side by side, stdin not a terminal: an opencode `run` stand-in that prints nothing is stopped and the launch exits non-zero soon after 120 s with the message naming what it waited on; an opencode `run` stand-in printing a step every 15 s for 150 s succeeds with no silence message; a claude `-p` stand-in silent for 150 s is reported once and succeeds.
+      file: crates/ah-command-trace-e2e-tests/tests/host_home_credential_capture.rs
+      status: passing 2026-10-25; fails with the recorder ignoring the `Stop` verdict (the silent opencode launch is still running at the bound)
+    - test_name: long_silence_stops_only_a_streaming_one_shot_agent
+      description: The watch's verdict after the threshold is `Stop` only for opencode and `Report` for claude, codex, agy, amp and grok; an opencode launch that keeps printing is never acted on.
+      file: crates/ah-agents/src/one_shot.rs
+      status: passing 2026-10-25
+    - HL5/HL6/HL9 e2e tests updated for agy's carrier (=AGENTS= and
+      =MATRIX= in host_home_credential_capture.rs: agy's stored accounts are
+      in agy's =StoredToken= shape, the agy stand-in records the login it
+      finds under its HOME, the matrix runs agy with =--account= too):
+      the =host_home_credential_capture= binary passes 9/9 (2026-10-25).
+
+*** Implementation Details
+    Run: =just test-rust-package-focused ah-agents one_shot::=,
+    =just test-rust-package-focused ah-cli host_home_=,
+    =just test-rust-package ah-cli -E "test(test_one_shot_claude_launch_gets_no_follow_up_turn) | test(test_ah_agent_start_wires_the_bootstrap_into_claude_and_the_proxy)"=
+    and =just test-rust-package ah-command-trace-e2e-tests -E "binary(host_home_credential_capture)"=.
+
+    - =crates/ah-cli/src/agent/start.rs=: =launch_is_one_shot= /
+      =launch_config_is_one_shot=; the one-shot gate on the monitor
+      bootstrap, the proxy note and TUI injection; agy in
+      =project_host_home_account= (=mirror_host_home_for_agy=) and
+      =apply_host_home_config_dirs= (=HOME=, =USERPROFILE=, =GEMINI_DIR=);
+      the agy pre-launch check reads a projected HOME's files.
+    - =crates/ah-cli/src/agent/start_host_home_projection.rs=: agy in
+      =has_host_home_carrier=; =mirror_host_home_for_agy=, the marker refresh
+      task, =return_agy_state_to_host= (run before a projection home is
+      removed; =.agent-harbor/mirrored-home= records the caller's HOME).
+    - =crates/ah-agents/src/antigravity.rs=: the adapter prepares agy's
+      session files under the =HOME= the launch environment sets.
+    - =crates/ah-agents/src/one_shot.rs=: =OneShotSilence= (=Report= /
+      =Stop=), =silence_stops_agent=. =crates/ah-tui/src/record.rs=: =Stop=
+      arms the existing termination and fails the recording with the message.
+    - Package suites (2026-10-25, =just test-rust-package <crate>= in the dev
+      shell, =CARGO_BUILD_JOBS=8=, =--test-threads 8=, on a host at load
+      average ~65): ah-command-trace-e2e-tests 84/85, the failure being
+      =amp_launch_reports_capture_capability_truthfully=, which also fails on
+      the baseline =origin/agents= (5296e9b5701) with this milestone's changes
+      stashed; ah-agents 1784/1786 (the two known =sandbox_integration=
+      tests); ah-tui 2117/2130 (the known arena-opponent, default-label, ds030,
+      model viewmodel, PRD mouse and cursor/goose snapshot-indicator tests,
+      and =isolated_daemon_cleanup_terminates_exact_tree_and_rejects_caller=
+      in the same snapshot-indicator binary, which passes re-run alone); ah-cli 5003/5062.
+      Of the 59 ah-cli failures, 57 are in the families classified under HL4,
+      HL5, HL8 and HL11 (SSH remote-agent matrix incl. =e2e_cursor_consent_round_trip=,
+      live anti-halting, ZFS =branch_exec=, AgentHarborFS interpose, launched
+      sub-session notifications, review detach, single-user executor, VM
+      recipe, milestone-lint docs, =background_proc_cli=,
+      =branch_view_live_ah_state=, =chat_history_backfill_outcomes_e2e=,
+      =complete_rest_m18_cli=, =review_recursive_executable=,
+      =server::session_identity=, session-recording, session-new,
+      task-scenario, unsandboxed-stop, and =r6_sandbox_observation_survives_scrub_without_recorder=,
+      which failed again alone on "the session ended while 1 process it
+      started was still running" in the sandbox, which HL12 does not touch).
+      Re-run alone, =acp_model_error_finishes_session_and_publishes_report_and_monitor_event=,
+      =test_cli_renews_oss_session_with_refresh_token=,
+      =test_attach_split_modes_each_backend= and =e2e_cursor_consent_round_trip=
+      pass (flaky under load). =every_milestone_file_the_hook_checks_passes_plain_ah_lint=
+      had found this section's then-unfilled statuses and a duplicated HL6
+      test name, fixed. Clippy (=-D warnings=, all targets) on ah-agents,
+      ah-tui, ah-cli and ah-command-trace-e2e-tests and rustfmt are clean.
+    - Unverified on a real host: a real agy (1.4.x, the fleet's build) logging
+      in from the mirrored HOME with a real stored account and refreshing its
+      token there; that the keyring markers keep a 1.4.x agy off a working
+      keyring (relied on since the managed home, issue
+      2026-10-20-agy-account-launches-stay-off-the-os-keyring-only-for-an-hour-and-only-locally.org);
+      real =claude -p= exiting promptly without the bootstrap; that the real
+      opencode stall is a provider wait (the stop does not depend on it). The
+      next FC9 matrix run re-checks these.
+
+*** Key Source Files
+    - crates/ah-cli/src/agent/start.rs - One-shot delivery gate, agy carrier wiring, agy pre-launch check.
+    - crates/ah-cli/src/agent/start_host_home_projection.rs - agy mirrored HOME, marker refresh, state return.
+    - crates/ah-agents/src/one_shot.rs - Silence verdicts.
+    - crates/ah-tui/src/record.rs - Stopping a silent streaming one-shot agent.
+    - crates/ah-agents/src/antigravity.rs - Session files under the launch HOME.
+
+*** Outstanding Tasks
+    - None.

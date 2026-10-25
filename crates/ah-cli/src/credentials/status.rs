@@ -54,11 +54,12 @@ use std::time::Duration;
 use ah_core::control_plane_wire::UI_CREDENTIAL_CONNECTION_GUI_TOKEN;
 use ah_credentials::CredentialsConfig;
 use ah_rest_api_contract::{
-    ACCOUNT_LIMITS_CREDENTIALS_UPDATED_EVENT, ACCOUNT_LIMITS_SNAPSHOT_EVENT,
-    ACCOUNT_LIMITS_WINDOW_UPDATED_EVENT, AccountCredentialFactor, AccountCredentialFacts,
-    AccountCredentialSummary, AccountCredentialsUpdated, AccountLimitWindow,
-    AccountLimitWindowUpdated, AccountLimits, AccountLimitsList, AccountLimitsQuery,
-    AccountLimitsSort,
+    ACCOUNT_LIMITS_CREDENTIALS_UPDATED_EVENT, ACCOUNT_LIMITS_REFRESH_FINISHED_EVENT,
+    ACCOUNT_LIMITS_SNAPSHOT_EVENT, ACCOUNT_LIMITS_WINDOW_UPDATED_EVENT, AccountCredentialFactor,
+    AccountCredentialFacts, AccountCredentialSummary, AccountCredentialsUpdated,
+    AccountLimitWindow, AccountLimitWindowUpdated, AccountLimits, AccountLimitsList,
+    AccountLimitsQuery, AccountLimitsRefreshAccepted, AccountLimitsRefreshFinished,
+    AccountLimitsRefreshRefused, AccountLimitsSort,
 };
 use anyhow::{Context as _, Result, anyhow, bail};
 use clap::ValueEnum;
@@ -113,6 +114,11 @@ pub struct StatusOptions {
     pub json: bool,
     /// Keep the view live.
     pub watch: bool,
+    /// Ask the daemon for a manual refresh of the listed accounts first, and
+    /// wait for it (milestone AL11).
+    pub refresh: bool,
+    /// The longest wait for a `refresh`.
+    pub refresh_timeout: Duration,
 }
 
 impl StatusOptions {
@@ -145,6 +151,18 @@ pub async fn run_status(credentials: &CredentialsConfig, options: StatusOptions)
     };
     match connection {
         Ok(connection) => {
+            if options.refresh {
+                let list = select_accounts(connection.list(&query).await?, selection.as_ref())?;
+                let outcomes = tokio::select! {
+                    outcomes = refresh_accounts(&connection, &list, options.refresh_timeout) => outcomes?,
+                    () = interrupt.recv() => return Ok(()),
+                };
+                // On stderr, so that `--json` output stays the list alone.
+                eprint!(
+                    "{}",
+                    render_refresh_report(&list, &outcomes, chrono::Utc::now().timestamp_millis())
+                );
+            }
             if options.watch {
                 watch_daemon(
                     connection,
@@ -165,6 +183,13 @@ pub async fn run_status(credentials: &CredentialsConfig, options: StatusOptions)
             tracing::debug!(error = %format!("{reason:#}"), "account limits: no daemon reachable");
             eprintln!("{OFFLINE_NOTE}");
             let store = OfflineStore::open(credentials).await?;
+            if options.refresh {
+                // A refresh is the daemon's scheduler's: show what is stored,
+                // and fail, so a script does not take it for a refresh.
+                let list = select_accounts(store.list(&query).await?, selection.as_ref())?;
+                print_list(&mut out, &list, &held, options.json, selection.is_some())?;
+                bail!("{NO_REFRESH_OFFLINE}");
+            }
             if options.watch {
                 watch_offline(
                     &store,
@@ -821,6 +846,359 @@ async fn watch_offline(
 }
 
 // ---------------------------------------------------------------------------
+// Manual refresh (milestone AL11)
+// ---------------------------------------------------------------------------
+
+/// The error of `--refresh` when no daemon can be reached.
+pub const NO_REFRESH_OFFLINE: &str =
+    "no refresh was made: a manual refresh runs in the daemon, and no daemon could be reached";
+
+/// How long `--refresh` keeps asking a daemon whose refresh scheduler is not
+/// installed yet (`503`): a daemon the command has just started binds its
+/// REST listener before its scheduler runs. One grace for the whole command,
+/// never longer than `--timeout-seconds`, so a daemon that never installs a
+/// scheduler costs it once, not once per account.
+const SCHEDULER_STARTUP_GRACE: Duration = Duration::from_secs(20);
+
+/// How one account's manual refresh ended, as the command saw it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum RefreshResult {
+    /// The daemon's `refresh_finished` event, or its `409` refusal (the
+    /// reason as `outcome`).
+    Ended {
+        outcome: String,
+        until_ms: Option<i64>,
+        detail: Option<String>,
+        windows: u32,
+        /// The collector that ran, when one did.
+        collector: Option<String>,
+    },
+    /// Accepted, but no `refresh_finished` arrived within the timeout.
+    StillRunning,
+    /// The request failed (an HTTP error other than a refusal).
+    Failed(String),
+}
+
+impl RefreshResult {
+    fn refused(refused: AccountLimitsRefreshRefused) -> Self {
+        RefreshResult::Ended {
+            outcome: refused.reason,
+            until_ms: refused.until_ms,
+            detail: refused.detail,
+            windows: 0,
+            collector: None,
+        }
+    }
+}
+
+/// What a refresh POST answered.
+enum PostAnswer {
+    Accepted(String),
+    Ended(RefreshResult),
+}
+
+impl DaemonConnection {
+    /// `POST /api/v1/account-limits/{account_id}/refresh`, repeated on a
+    /// `503` until `startup_grace_until`.
+    async fn post_refresh(
+        &self,
+        account_id: &str,
+        startup_grace_until: tokio::time::Instant,
+    ) -> Result<PostAnswer> {
+        let mut url = self.url("", &AccountLimitsQuery::default())?;
+        url.path_segments_mut()
+            .map_err(|()| anyhow!("the daemon's REST address cannot take a path"))?
+            .push(account_id)
+            .push("refresh");
+        loop {
+            let response = self
+                .http
+                .post(url.clone())
+                .header(reqwest::header::AUTHORIZATION, self.authorization())
+                .header(reqwest::header::CONTENT_TYPE, "application/json")
+                .body("{}")
+                .timeout(REQUEST_TIMEOUT)
+                .send()
+                .await
+                .context("asking the daemon for a refresh")?;
+            match response.status() {
+                reqwest::StatusCode::ACCEPTED => {
+                    let accepted: AccountLimitsRefreshAccepted =
+                        response.json().await.context("decoding the refresh answer")?;
+                    return Ok(PostAnswer::Accepted(accepted.refresh_id));
+                }
+                reqwest::StatusCode::CONFLICT => {
+                    let refused: AccountLimitsRefreshRefused =
+                        response.json().await.context("decoding the refresh refusal")?;
+                    return Ok(PostAnswer::Ended(RefreshResult::refused(refused)));
+                }
+                reqwest::StatusCode::SERVICE_UNAVAILABLE
+                    if tokio::time::Instant::now() < startup_grace_until =>
+                {
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                }
+                _ => {
+                    let error = ensure_success(response).await.err();
+                    let message = error
+                        .map(|error| format!("{error:#}"))
+                        .unwrap_or_else(|| "unexpected answer".to_string());
+                    return Ok(PostAnswer::Ended(RefreshResult::Failed(message)));
+                }
+            }
+        }
+    }
+}
+
+/// Refresh every account of `list` through the daemon and wait (at most
+/// `timeout`) for each one's `refresh_finished`. The event stream is opened
+/// before the first POST, so no event can be missed. Everything, the POSTs
+/// and their `503` retries included, ends by `timeout`: an account whose POST
+/// could not be made in time is reported as failed.
+async fn refresh_accounts(
+    connection: &DaemonConnection,
+    list: &AccountLimitsList,
+    timeout: Duration,
+) -> Result<Vec<(String, RefreshResult)>> {
+    let started = tokio::time::Instant::now();
+    let deadline = started + timeout;
+    let startup_grace_until = (started + SCHEDULER_STARTUP_GRACE).min(deadline);
+    let mut events =
+        tokio::time::timeout_at(deadline, connection.events(&AccountLimitsQuery::default()))
+            .await
+            .map_err(|_| anyhow!("the daemon's event stream did not open within the timeout"))??;
+    let mut results: Vec<(String, RefreshResult)> = Vec::new();
+    // `(refresh_id, account_id)` still awaiting their `refresh_finished`.
+    let mut waiting: BTreeSet<(String, String)> = BTreeSet::new();
+    for account in &list.accounts {
+        let posted = tokio::time::timeout_at(
+            deadline,
+            connection.post_refresh(&account.account_id, startup_grace_until),
+        )
+        .await;
+        match posted {
+            Ok(answer) => match answer? {
+                PostAnswer::Accepted(refresh_id) => {
+                    waiting.insert((refresh_id, account.account_id.clone()));
+                }
+                PostAnswer::Ended(result) => results.push((account.account_id.clone(), result)),
+            },
+            Err(_elapsed) => results.push((
+                account.account_id.clone(),
+                RefreshResult::Failed(
+                    "the timeout passed before the daemon took the request".to_string(),
+                ),
+            )),
+        }
+    }
+    let mut parser = SseParser::default();
+    while !waiting.is_empty() {
+        let chunk = match tokio::time::timeout_at(deadline, events.chunk()).await {
+            Err(_elapsed) => break,
+            Ok(Ok(Some(chunk))) => chunk,
+            Ok(Ok(None)) => break,
+            Ok(Err(error)) => {
+                tracing::debug!(%error, "account limits: the event stream broke during a refresh");
+                break;
+            }
+        };
+        for frame in parser.push(&chunk) {
+            if frame.event != ACCOUNT_LIMITS_REFRESH_FINISHED_EVENT {
+                continue;
+            }
+            let Ok(finished) = serde_json::from_str::<AccountLimitsRefreshFinished>(&frame.data)
+            else {
+                continue;
+            };
+            let key = (finished.refresh_id.clone(), finished.account_id.clone());
+            if waiting.remove(&key) {
+                results.push((
+                    finished.account_id,
+                    RefreshResult::Ended {
+                        outcome: finished.outcome,
+                        until_ms: finished.until_ms,
+                        detail: finished.detail,
+                        windows: finished.windows,
+                        collector: finished.collector,
+                    },
+                ));
+            }
+        }
+    }
+    results.extend(
+        waiting
+            .into_iter()
+            .map(|(_, account_id)| (account_id, RefreshResult::StillRunning)),
+    );
+    // In the list's order.
+    results.sort_by_key(|(account_id, _)| {
+        list.accounts
+            .iter()
+            .position(|account| &account.account_id == account_id)
+            .unwrap_or(usize::MAX)
+    });
+    Ok(results)
+}
+
+/// One line per account saying how its refresh went, in plain words.
+fn render_refresh_report(
+    list: &AccountLimitsList,
+    results: &[(String, RefreshResult)],
+    now_ms: i64,
+) -> String {
+    let mut text = String::new();
+    for (account_id, result) in results {
+        let account = list.accounts.iter().find(|account| &account.account_id == account_id);
+        text.push_str(&format!(
+            "refresh {account_id}: {}\n",
+            refresh_phrase(account, result, now_ms)
+        ));
+    }
+    text
+}
+
+/// Whether the account's agent credential is a Claude setup token.
+fn is_setup_token(account: Option<&AccountLimits>) -> bool {
+    account.is_some_and(|account| {
+        credential_summary(account).agent_credential.kind.as_deref()
+            == Some(ah_rest_api_contract::agent_credential_kind::SETUP_TOKEN)
+    })
+}
+
+/// Why no collector could refresh `account` (`no_collector`), in plain
+/// words: what the account's credential is and where its limits come from
+/// instead (`specs/Account-Limits-Dashboard.md` § Provider sources; the
+/// collectors' conditions are in `ah_account_limits::api_collectors`).
+fn no_refresh_source(account: Option<&AccountLimits>) -> &'static str {
+    if is_setup_token(account) {
+        return "no refresh source: a Claude setup token cannot read the usage API (Claude Code \
+                itself never calls it with one), and Claude Code's own /usage reads through the \
+                same scope, so the agent-screen collector does not start it either; its limits \
+                appear when the proxy carries the account's traffic";
+    }
+    let Some(account) = account else {
+        return "no refresh source yet for this account";
+    };
+    match (account.limit_provider.as_str(), account.agent.as_str()) {
+        ("anthropic-api" | "openai-api", _) => {
+            "no refresh source: an API key has no usage API; its rate limits appear when the \
+             proxy carries the account's traffic"
+        }
+        ("google-api", _) => "no refresh source: a Gemini API key reports no usage limits",
+        ("anthropic", _) => {
+            "no refresh source: this Claude login may not read the usage API (it lacks the \
+             user:profile scope, or the provider refused it); its limits appear when the proxy \
+             carries the account's traffic"
+        }
+        ("openai-chatgpt", _) => {
+            "no refresh source: the usage API needs the ChatGPT account id, which this stored \
+             login does not name, or the provider refused it the usage API; its limits appear \
+             when the proxy carries the account's traffic"
+        }
+        ("google-code-assist", "gemini") => {
+            "no refresh source: Code Assist names no tier or project for this login (Gemini \
+             CLI sets the account up on its first run), or the provider refused it the quota \
+             API"
+        }
+        ("google-code-assist", _) => {
+            "no refresh source yet: this agent's quota API is not confirmed"
+        }
+        // Milestone AL14: the Copilot and OpenRouter collectors serve every
+        // account of their provider whose stored credential presents a
+        // bearer, so a refusal means it presents none.
+        ("github-copilot", _) => {
+            "no refresh source: this Copilot account's stored credential presents no GitHub \
+             token (the collector uses the stored token only, and never exchanges it for a \
+             Copilot token)"
+        }
+        ("openrouter", _) => {
+            "no refresh source: this account's stored credential presents no OpenRouter key"
+        }
+        _ => "no refresh source yet for this account",
+    }
+}
+
+/// How one account's refresh went.
+fn refresh_phrase(account: Option<&AccountLimits>, result: &RefreshResult, now_ms: i64) -> String {
+    use ah_rest_api_contract::refresh_reason as reason;
+    let (outcome, until_ms, detail, windows, collector) = match result {
+        RefreshResult::StillRunning => {
+            return "still running when the timeout passed; the table shows what is stored so \
+                    far (raise --timeout-seconds to wait longer)"
+                .to_string();
+        }
+        RefreshResult::Failed(message) => return format!("failed: {message}"),
+        RefreshResult::Ended {
+            outcome,
+            until_ms,
+            detail,
+            windows,
+            collector,
+        } => (
+            outcome.as_str(),
+            *until_ms,
+            detail.as_deref(),
+            *windows,
+            collector.as_deref(),
+        ),
+    };
+    let until = || {
+        until_ms.map_or_else(String::new, |at| {
+            format!(" until {}", local_clock(at, now_ms))
+        })
+    };
+    match outcome {
+        // Milestone AL19: the rank-3 fallback read the agent's own screen.
+        reason::OK if collector == Some("agent_screen") => {
+            format!("refreshed from the agent's own usage screen ({windows} windows)")
+        }
+        // Milestone AL13: the rank-4 fallback read the provider's page in the
+        // account's Agent Harbor browser profile.
+        reason::OK if collector == Some("browser_page") => {
+            format!(
+                "refreshed from the provider's usage page in the account's browser profile ({windows} windows)"
+            )
+        }
+        reason::OK => format!("refreshed from the provider API ({windows} windows)"),
+        // A collector would serve the account, but this device's
+        // configuration leaves its class out: the credential is not why.
+        reason::NO_COLLECTOR if detail == Some("collectors_disabled") => "not refreshed: this \
+             device's configuration does not allow the collector that reads this account (add \
+             it to credentials.account-limits.collectors)"
+            .to_string(),
+        reason::NO_COLLECTOR => no_refresh_source(account).to_string(),
+        reason::AWAITING_AGENT_REFRESH => "the access token has expired; it is renewed the next \
+             time the agent runs with this account (a refresh never renews a credential)"
+            .to_string(),
+        reason::CREDENTIAL_UNAVAILABLE => match detail {
+            Some("credential_encrypted") => "the stored credential is encrypted and the daemon \
+                 cannot open it"
+                .to_string(),
+            Some("credential_missing") => "no credential is stored for this account".to_string(),
+            _ => "the stored credential cannot be used for a refresh".to_string(),
+        },
+        reason::BACKOFF => format!("not refreshed: backing off{}", until()),
+        reason::HOST_CAP => format!(
+            "not refreshed: this device made its calls to the provider this minute; retry{}",
+            until()
+        ),
+        reason::THROTTLED => format!("the provider asked to wait{}", until()),
+        reason::SIGNED_OUT => "the provider says the account is signed out; refresh stops until \
+             its credential changes"
+            .to_string(),
+        reason::INVALID => {
+            "the provider refused the credential; refresh stops until it changes".to_string()
+        }
+        reason::DRIFT => {
+            "the provider's answer changed shape; the collector needs an update".to_string()
+        }
+        reason::ERROR => "the call failed (see the daemon log); try again later".to_string(),
+        reason::SETTINGS_INVALID => "the configuration could not be read".to_string(),
+        reason::IN_PROGRESS => "a refresh of it is already running".to_string(),
+        other => format!("not refreshed ({other})"),
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Server-Sent Events
 // ---------------------------------------------------------------------------
 
@@ -996,9 +1374,9 @@ pub const NO_DATA_AVAILABLE: &str = "no data yet";
 
 /// The footer printed under a table that has an account with no observation
 /// yet, so that empty cells do not read as a bug (AL4b; operator note 1).
-/// AL11 rewords it when `--refresh` exists.
+/// It names `--refresh` (AL11), which reads the provider when a collector can.
 pub const NO_DATA_FOOTER: &str = "— no data yet: run a prompt with the account to populate it, \
-                                  or `ah credentials status --refresh` once AL11 lands";
+                                  or `ah credentials status --refresh`";
 
 /// The table, or with `single_account` (an ACCOUNT argument) the
 /// single-account view of every selected account (spec § CLI, AL4b).
@@ -1221,6 +1599,9 @@ fn window_cell(window: &AccountLimitWindow, now_ms: i64) -> String {
     if window.window_kind == "credits" {
         return credits_cell(window);
     }
+    if extra_usage_unavailable(window) {
+        return EXTRA_USAGE_UNAVAILABLE.to_string();
+    }
     let mut cell = match window.used_percent {
         Some(percent) => format!("{percent:.0}%"),
         None if window.status == "limited" => "limited".to_string(),
@@ -1245,8 +1626,8 @@ fn other_cell(account: &AccountLimits, now_ms: i64) -> String {
     match others.as_slice() {
         [] => "-".to_string(),
         [window] => {
-            if window.window_kind == "credits" {
-                credits_cell(window)
+            if window.window_kind == "credits" || extra_usage_unavailable(window) {
+                window_cell(window, now_ms)
             } else {
                 format!("{} {}", window_name(window), window_cell(window, now_ms))
             }
@@ -1277,8 +1658,24 @@ fn is_common_window(window: &AccountLimitWindow) -> bool {
         && (window.window_kind == "rolling_5h" || window.window_kind == "weekly")
 }
 
-/// A window's name: its scope, else the provider's label, else its kind.
+/// What an `overage` window that is `limited` (the provider's `rejected`)
+/// reads as: extra usage is not available. It is never a limit the account
+/// waits for (`ah_account_limits::is_plan_limit`; AL-INVALID-FIX).
+const EXTRA_USAGE_UNAVAILABLE: &str = "extra usage: not available";
+
+/// Whether `window` is an `overage` that says extra usage is not available
+/// (`ah_account_limits::is_extra_usage_unavailable`, read from the served
+/// row). A rolled-over one is served `unknown`, so it reads as rolled over.
+fn extra_usage_unavailable(window: &AccountLimitWindow) -> bool {
+    window.window_kind == "overage" && window.status == "limited"
+}
+
+/// A window's name: its scope, else the provider's label, else its kind; an
+/// account-wide `overage` window is "extra usage", the provider's own words.
 fn window_name(window: &AccountLimitWindow) -> &str {
+    if window.window_kind == "overage" && window.scope.is_empty() {
+        return "extra usage";
+    }
     if !window.scope.is_empty() {
         window.scope.as_str()
     } else {
@@ -1368,8 +1765,12 @@ fn headline_expiry(
 /// `OAuth · refresh not stated`, `session · 9d left`, `API key · no expiry`,
 /// `setup token · expired`; `issued token · >1y left` past the countdown
 /// horizon and `OAuth access · expiry implausible` for an access token
-/// expiring beyond it ([`COUNTDOWN_HORIZON_MS`]); `signed out` and `invalid`
-/// from the signed-in state; `-` with no facts.
+/// expiring beyond it ([`COUNTDOWN_HORIZON_MS`]); `-` with no facts.
+///
+/// The signed-in state never replaces the badge (AL-INVALID-FIX): it is shown
+/// on its own, under AVAILABLE (`signed out`, `invalid`) and on the single
+/// account view's "Signed in" line, so a credential the provider refused
+/// still says what it is and when it expires.
 fn credential_cell(
     summary: &AccountCredentialSummary,
     facts: Option<&AccountCredentialFacts>,
@@ -1400,11 +1801,6 @@ fn credential_cell(
         headline.filter(|expiry| implausible_expiry(expiry.role, expiry.at_ms, now_ms))
     {
         return format!("{} · expiry implausible", named(expiry.role));
-    }
-    match facts.signed_in.as_str() {
-        "signed_out" => return "signed out".to_string(),
-        "invalid" => return "invalid".to_string(),
-        _ => {}
     }
     match (headline, kind) {
         (Some(expiry), _) => format!(
@@ -1736,6 +2132,33 @@ fn render_account_details(
             detail_line(text, 4, &name, &value);
         }
     }
+    // The collectors this device ran for the account, the variant each
+    // last read (milestone AL24: the id, or `unknown`), and what the
+    // agent-screen collector's collection mode refused (milestone AL19).
+    for collector in &account.collectors {
+        let outcome = collector.last_outcome.as_deref().unwrap_or("not run yet");
+        let value = match collector.last_variant.as_deref() {
+            Some(variant) => format!("{outcome} (variant {variant})"),
+            None => outcome.to_string(),
+        };
+        detail_line(
+            text,
+            2,
+            &format!("Collector {}", collector.collector),
+            &value,
+        );
+        if !collector.refused_requests.is_empty() {
+            detail_line(text, 4, "refused requests", "");
+            for refused in &collector.refused_requests {
+                detail_line(
+                    text,
+                    6,
+                    &format!("{}{}", refused.host, refused.path),
+                    &format!("x{}", refused.count),
+                );
+            }
+        }
+    }
     if account.credentials.len() > 1 {
         detail_line(
             text,
@@ -1894,6 +2317,90 @@ mod tests {
         }
     }
 
+    /// Milestone AL12b: an account no collector can refresh is told why in
+    /// terms of its credential: API keys have no usage API, a Gemini key no
+    /// limits at all, a ChatGPT login needs its account id, a Gemini login
+    /// needs a Code Assist setup; only an agent with no collector at all is
+    /// "no refresh source yet".
+    #[test]
+    #[serial_test::parallel(env)]
+    fn no_refresh_source_names_the_reason_for_each_kind_of_account() {
+        let phrase = |agent: &str, provider: &str| {
+            let account = bare(agent, "work-a", provider);
+            no_refresh_source(Some(&account))
+        };
+        assert!(phrase("codex", "openai-api").contains("an API key has no usage API"));
+        assert!(phrase("claude", "anthropic-api").contains("an API key has no usage API"));
+        assert!(
+            phrase("gemini", "google-api").contains("a Gemini API key reports no usage limits")
+        );
+        assert!(phrase("codex", "openai-chatgpt").contains("ChatGPT account id"));
+        assert!(phrase("gemini", "google-code-assist").contains("Code Assist names no tier"));
+        assert!(phrase("agy", "google-code-assist").contains("not confirmed"));
+        assert!(phrase("claude", "anthropic").contains("user:profile"));
+        assert!(phrase("copilot", "github-copilot").contains("presents no GitHub token"));
+        assert!(phrase("opencode", "openrouter").contains("presents no OpenRouter key"));
+        assert_eq!(
+            phrase("cursor", "cursor"),
+            "no refresh source yet for this account"
+        );
+        assert_eq!(
+            no_refresh_source(None),
+            "no refresh source yet for this account"
+        );
+    }
+
+    /// Review of milestone AL12b: a `no_collector` refusal whose detail is
+    /// `collectors_disabled` (a collector would serve the account, but
+    /// `credentials.account-limits.collectors` leaves its class out) names
+    /// the configuration, not the credential; without the detail the
+    /// credential's own reason stays.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn a_refresh_refused_by_configuration_names_the_configuration() {
+        let account = bare("gemini", "work-a", "google-code-assist");
+        let ended = |detail: Option<&str>| RefreshResult::Ended {
+            outcome: "no_collector".into(),
+            until_ms: None,
+            detail: detail.map(str::to_string),
+            windows: 0,
+            collector: None,
+        };
+        let disabled = refresh_phrase(Some(&account), &ended(Some("collectors_disabled")), 0);
+        assert!(
+            disabled.contains("configuration does not allow the collector")
+                && disabled.contains("credentials.account-limits.collectors"),
+            "{disabled}"
+        );
+        assert!(!disabled.contains("Code Assist"), "{disabled}");
+        assert_eq!(
+            refresh_phrase(Some(&account), &ended(None), 0),
+            no_refresh_source(Some(&account))
+        );
+    }
+
+    /// Milestone AL13: a refresh the browser collector made says so.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn a_browser_refresh_names_the_browser_page() {
+        let account = bare("claude", "work-a", "anthropic");
+        let phrase = refresh_phrase(
+            Some(&account),
+            &RefreshResult::Ended {
+                outcome: "ok".into(),
+                until_ms: None,
+                detail: None,
+                windows: 3,
+                collector: Some("browser_page".into()),
+            },
+            0,
+        );
+        assert_eq!(
+            phrase,
+            "refreshed from the provider's usage page in the account's browser profile (3 windows)"
+        );
+    }
+
     fn facts(kind: Option<&str>) -> AccountCredentialFacts {
         AccountCredentialFacts {
             device_id: "dev-invented".into(),
@@ -1929,6 +2436,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn durations_use_their_two_largest_units() {
         assert_eq!(short_duration(0), "<1m");
         assert_eq!(short_duration(59_999), "<1m");
@@ -1942,6 +2450,7 @@ mod tests {
     /// The credential badges round down to their largest unit (operator note
     /// 1: "355d", not "355d15h").
     #[test]
+    #[serial_test::parallel(env)]
     fn credential_durations_round_down_to_one_unit() {
         assert_eq!(one_unit_duration(-5), "<1m");
         assert_eq!(one_unit_duration(0), "<1m");
@@ -1961,6 +2470,7 @@ mod tests {
     /// timestamp in the wrong unit). The single-account view still prints
     /// the stored time, so the odd value can be inspected.
     #[test]
+    #[serial_test::parallel(env)]
     fn expiries_beyond_a_year_are_not_counted_down() {
         assert_eq!(badge_duration(365 * DAY), "365d");
         assert_eq!(badge_duration(365 * DAY + 1), ">1y");
@@ -2004,6 +2514,7 @@ mod tests {
     /// (`claudeAiOauth.expiresAt` in epoch milliseconds, a few hours ahead),
     /// through AL6's real fact derivation: "OAuth access · 6h left".
     #[test]
+    #[serial_test::parallel(env)]
     fn a_realistic_claude_oauth_login_shows_hours_left() {
         use ah_credentials::account_limits::facts::StoredCredentialMetadata;
         let expires_at_ms = NOW + 6 * HOUR + 30 * MINUTE;
@@ -2029,6 +2540,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn a_row_shows_windows_availability_and_age_as_the_spec_draws_them() {
         let mut held = window("weekly", "", "held");
         held.used_percent = Some(100.0);
@@ -2058,6 +2570,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn a_rolled_over_window_says_it_was_not_observed_since() {
         let mut rolled = window("rolling_5h", "", "rolled_over");
         rolled.reset_at_ms = Some(NOW - 10 * MINUTE);
@@ -2069,6 +2582,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn other_windows_credits_and_no_limit_source() {
         let mut opus = window("weekly", "opus", "fresh");
         opus.used_percent = Some(88.0);
@@ -2117,6 +2631,7 @@ mod tests {
     /// The badge names the agent credential's kind and phrases its expiry
     /// plainly (operator notes 1 and 2), for every kind the registry knows.
     #[test]
+    #[serial_test::parallel(env)]
     fn the_credential_badge_names_the_kind_and_its_expiry() {
         // A Claude setup token: the issued token's expiry, one unit.
         let mut setup = facts(Some("long-lived-issued-token"));
@@ -2171,12 +2686,17 @@ mod tests {
         key.issued_token_expires_at_ms = Some(NOW + 80 * DAY);
         assert_eq!(badge("claude", &key), "API key · 80d left");
 
-        // The signed-in state when no expiry has passed.
-        let mut refused = facts(Some("static-key"));
+        // The signed-in state never replaces the badge (AL-INVALID-FIX):
+        // AVAILABLE and the single-account view show it.
+        let mut refused = facts(Some("long-lived-issued-token"));
+        refused.issued_token_expires_at_ms = Some(NOW + 352 * DAY + HOUR);
         refused.signed_in = "invalid".into();
-        assert_eq!(badge("claude", &refused), "invalid");
+        assert_eq!(badge("claude", &refused), "setup token · 352d left");
         refused.signed_in = "signed_out".into();
-        assert_eq!(badge("claude", &refused), "signed out");
+        assert_eq!(badge("claude", &refused), "setup token · 352d left");
+        let mut key_refused = facts(Some("static-key"));
+        key_refused.signed_in = "invalid".into();
+        assert_eq!(badge("claude", &key_refused), "API key · no expiry");
 
         // No kind: the expiry's own name.
         let mut unknown = facts(None);
@@ -2193,6 +2713,7 @@ mod tests {
     /// The SESSION · 2FA badge: the browser session's expiry and the enrolled
     /// factor kinds; nothing when the account has neither.
     #[test]
+    #[serial_test::parallel(env)]
     fn the_soft_hard_badge_summarizes_the_session_and_the_factors() {
         let cell = |facts: &AccountCredentialFacts| {
             soft_hard_cell(
@@ -2228,6 +2749,7 @@ mod tests {
     /// "unknown"/"no limit source" (no readable source), and only the first
     /// gets the footer (operator note 3).
     #[test]
+    #[serial_test::parallel(env)]
     fn no_data_yet_is_distinct_from_no_limit_source() {
         let waiting = bare("claude", "fresh", "anthropic");
         let cells = AccountCells::of(&waiting, NOW);
@@ -2282,6 +2804,7 @@ mod tests {
 
     /// The limit provider is shown only when the agent does not imply it.
     #[test]
+    #[serial_test::parallel(env)]
     fn the_account_cell_names_a_provider_only_when_it_differs_from_the_agents() {
         assert_eq!(
             account_cell(&bare("claude", "work-a", "anthropic")),
@@ -2315,6 +2838,7 @@ mod tests {
     /// only when some account has a session or a factor (operator notes 2
     /// and 4); PROVIDER is never a column (note 1).
     #[test]
+    #[serial_test::parallel(env)]
     fn optional_columns_appear_only_when_some_row_has_a_value() {
         let header = |accounts: Vec<AccountLimits>| {
             let table = render_table(
@@ -2446,6 +2970,7 @@ mod tests {
     /// The whole table, as printed off a terminal: the AL4b columns, badges
     /// and footer, within 120 columns.
     #[test]
+    #[serial_test::parallel(env)]
     fn the_table_matches_its_golden() {
         let table = render_table(&sample_list(), false);
         let expected = "\
@@ -2456,7 +2981,7 @@ claude:ci-key (anthropic-api)  -     —           —          —             
 codex:team-1                   -     12% ↺4h40m  97% ↺18h   -                now          OAuth access · 6h left   -                  28m api
 grok:web                       -     —           —          —                no data yet  session · 9d left        9d · none          —
 amp:main                       -     -           -          no limit source  unknown      -                        -                  -
-— no data yet: run a prompt with the account to populate it, or `ah credentials status --refresh` once AL11 lands
+— no data yet: run a prompt with the account to populate it, or `ah credentials status --refresh`
 ";
         assert_eq!(table, expected, "\n{table}");
     }
@@ -2467,6 +2992,7 @@ amp:main                       -     -           -          no limit source  unk
     /// window, an account with no data yet, no inline provider and no stale
     /// reading. Each of those adds width; a terminal fits the table anyway.
     #[test]
+    #[serial_test::parallel(env)]
     fn a_typical_table_fits_within_120_columns() {
         let mut list = sample_list();
         // Without the API-key account (inline provider) and the plan.
@@ -2492,6 +3018,7 @@ amp:main                       -     -           -          no limit source  unk
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn the_table_prints_every_cell_whole_when_not_on_a_terminal() {
         let list = AccountLimitsList {
             now_ms: NOW,
@@ -2529,10 +3056,49 @@ amp:main                       -     -           -          no limit source  unk
         );
     }
 
+    /// Milestone AL24 (spec § Collector health, "Variant recognition", rule
+    /// 6): the single-account view prints each collector's last variant
+    /// beside its outcome, `unknown` included; a collector that never parsed
+    /// an answer shows its outcome alone.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn the_single_account_view_prints_each_collector_s_variant() {
+        let collector = |name: &str, outcome: Option<&str>, variant: Option<&str>| {
+            ah_rest_api_contract::AccountLimitCollector {
+                collector: name.into(),
+                last_outcome: outcome.map(str::to_string),
+                last_success_at_ms: None,
+                next_due_at_ms: None,
+                backoff_until_ms: None,
+                refused_requests: Vec::new(),
+                last_variant: variant.map(str::to_string),
+            }
+        };
+        let mut one = account(Vec::new());
+        one.collectors = vec![
+            collector("anthropic.oauth_usage", Some("ok"), Some("v1")),
+            collector("browser_page", Some("drift"), Some("unknown")),
+            collector("agent_screen", None, None),
+        ];
+        let list = AccountLimitsList {
+            now_ms: NOW,
+            accounts: vec![one],
+        };
+        let view = render_view(&list, false, &HeldCells::default(), true);
+        for line in [
+            "  Collector anthropic.oauth_usage ok (variant v1)\n",
+            "  Collector browser_page drift (variant unknown)\n",
+            "  Collector agent_screen not run yet\n",
+        ] {
+            assert!(view.contains(line), "{line:?} in:\n{view}");
+        }
+    }
+
     /// The single-account view: the full breakdown of the agent credential,
     /// the soft session, the hard factors, the plan and its source, and the
     /// windows (operator note 2).
     #[test]
+    #[serial_test::parallel(env)]
     fn the_single_account_view_breaks_the_credentials_down() {
         let list = sample_list();
         let one = AccountLimitsList {
@@ -2613,6 +3179,7 @@ claude:work-a
     /// (`specs/Remote-LLM-Proxy-Held-Logins.md` § Failure behaviour of held logins):
     /// `held, access ok …` while it is healthy, its failure state otherwise.
     #[test]
+    #[serial_test::parallel(env)]
     fn held_logins_show_their_custody_state_in_the_credential_column() {
         let list = AccountLimitsList {
             now_ms: NOW,
@@ -2650,6 +3217,7 @@ claude:work-a
     /// table follows it, and an event without one (an older server) makes
     /// the renderer recompute it from the facts rather than keep a stale one.
     #[test]
+    #[serial_test::parallel(env)]
     fn a_credentials_update_replaces_the_summary() {
         let mut list = AccountLimitsList {
             now_ms: NOW,
@@ -2688,6 +3256,7 @@ claude:work-a
     /// and unknown fields are ignored, multi-line data joins with LF, and an
     /// event with no data is not dispatched.
     #[test]
+    #[serial_test::parallel(env)]
     fn the_sse_parser_reassembles_events_split_across_chunks() {
         let stream = ": keep-alive\r\n\r\nevent: snapshot\r\ndata: {\"a\":\r\ndata:\"é\"}\r\nid: 7\r\n\r\nevent: empty\n\nevent: window_updated\rdata: 1\r\r";
         let bytes = stream.as_bytes();
@@ -2713,6 +3282,7 @@ claude:work-a
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn updates_replace_the_window_and_availability_of_a_known_account() {
         let mut list = AccountLimitsList {
             now_ms: NOW,
@@ -2744,5 +3314,85 @@ claude:work-a
             !apply_window_update(&mut list, &unknown),
             "an unknown account is re-read"
         );
+    }
+
+    /// `--refresh` against a daemon whose scheduler never installs (every
+    /// refresh POST answers `503`) ends within `--timeout-seconds`, however
+    /// many accounts it lists: the startup grace is shared and bounded by the
+    /// timeout, not granted again per account.
+    ///
+    /// Mock justification: an axum listener stands in for the daemon because
+    /// the case is a daemon that keeps answering `503`, which a real device
+    /// daemon does only for the seconds before its scheduler starts; the
+    /// client code under test (`refresh_accounts`, `post_refresh`, the SSE
+    /// subscription) is the production code.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn refresh_against_a_daemon_without_a_scheduler_ends_by_the_timeout() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let posts = Arc::new(AtomicUsize::new(0));
+        let counted = posts.clone();
+        let app = axum::Router::new()
+            .route(
+                "/api/v1/account-limits/events",
+                axum::routing::get(|| async {
+                    axum::response::sse::Sse::new(futures::stream::pending::<
+                        Result<axum::response::sse::Event, std::convert::Infallible>,
+                    >())
+                }),
+            )
+            .route(
+                "/api/v1/account-limits/:account_id/refresh",
+                axum::routing::post(move || {
+                    let counted = counted.clone();
+                    async move {
+                        counted.fetch_add(1, Ordering::SeqCst);
+                        axum::http::StatusCode::SERVICE_UNAVAILABLE
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.expect("bind");
+        let address = listener.local_addr().expect("address");
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let (control, _peer) = tokio::io::duplex(64);
+        let connection = DaemonConnection {
+            http: reqwest::Client::new(),
+            base_url: format!("http://{address}"),
+            token: UiToken("invented-ui-token".to_string()),
+            _control: Box::new(control),
+        };
+        let list = AccountLimitsList {
+            accounts: ["work-a", "work-b", "work-c"]
+                .into_iter()
+                .map(|name| bare("claude", name, "anthropic"))
+                .collect(),
+            ..sample_list()
+        };
+
+        let timeout = Duration::from_secs(2);
+        let started = std::time::Instant::now();
+        let results = tokio::time::timeout(
+            Duration::from_secs(15),
+            refresh_accounts(&connection, &list, timeout),
+        )
+        .await
+        .expect("the refresh ends by its timeout, not after a grace per account")
+        .expect("a report");
+        let elapsed = started.elapsed();
+        assert!(elapsed < Duration::from_secs(5), "took {elapsed:?}");
+        assert_eq!(results.len(), 3, "{results:?}");
+        assert!(
+            results.iter().all(|(_, result)| matches!(result, RefreshResult::Failed(_))),
+            "{results:?}"
+        );
+        assert!(
+            posts.load(Ordering::SeqCst) >= 1,
+            "the POST was retried on 503"
+        );
+        server.abort();
     }
 }

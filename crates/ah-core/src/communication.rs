@@ -940,6 +940,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_cli_channel_capabilities() {
         let cli = CliChannel;
         let caps = cli.capabilities();
@@ -952,6 +953,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_channel_router_critical_all_channels() {
         let sent1 = Arc::new(Mutex::new(Vec::new()));
         let sent2 = Arc::new(Mutex::new(Vec::new()));
@@ -978,6 +980,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_channel_router_normal_first_channel() {
         let sent1 = Arc::new(Mutex::new(Vec::new()));
         let sent2 = Arc::new(Mutex::new(Vec::new()));
@@ -1004,6 +1007,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_channel_router_skips_disconnected() {
         let sent1 = Arc::new(Mutex::new(Vec::new()));
         let sent2 = Arc::new(Mutex::new(Vec::new()));
@@ -1033,6 +1037,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_channel_router_no_channels_error() {
         let sent = Arc::new(Mutex::new(Vec::new()));
         let router = ChannelRouter::new(vec![Box::new(MockChannel::new(
@@ -1054,6 +1059,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_channel_router_list_channels() {
         let s1 = Arc::new(Mutex::new(Vec::new()));
         let s2 = Arc::new(Mutex::new(Vec::new()));
@@ -1072,6 +1078,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_urgency_ordering() {
         assert!(Urgency::Low < Urgency::Normal);
         assert!(Urgency::Normal < Urgency::High);
@@ -1079,6 +1086,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_channel_status_display() {
         assert_eq!(ChannelStatus::Connected.to_string(), "connected");
         assert_eq!(ChannelStatus::Disconnected.to_string(), "disconnected");
@@ -1089,6 +1097,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_cli_only_router() {
         let router = ChannelRouter::cli_only();
         let channels = router.list_channels();
@@ -1098,6 +1107,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_message_id_uniqueness() {
         let id1 = MessageId::new();
         let id2 = MessageId::new();
@@ -1106,12 +1116,14 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_message_id_default() {
         let id: MessageId = Default::default();
         assert!(!id.0.is_empty());
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_send_returns_message_id() {
         let sent = Arc::new(Mutex::new(Vec::new()));
         let ch = MockChannel::new("test", ChannelStatus::Connected, Arc::clone(&sent));
@@ -1128,6 +1140,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_channel_error_display() {
         let err = ChannelError::NotConnected("slack".to_string());
         assert_eq!(err.to_string(), "Channel not connected: slack");
@@ -1146,6 +1159,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn only_an_unavailable_channel_is_worth_retrying() {
         assert!(ChannelError::Unavailable("timeout".to_string()).is_transient());
         for permanent in [
@@ -1160,6 +1174,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_agent_status_event_serialization() {
         let event = AgentStatusEvent::Working {
             task_id: "task-1".to_string(),
@@ -1178,6 +1193,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_conversation_context_default() {
         let ctx = ConversationContext::default();
         assert!(ctx.conversation_id.is_empty());
@@ -1187,6 +1203,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_inbound_message_serialization() {
         let msg = InboundMessage {
             content: "hello".to_string(),
@@ -1206,6 +1223,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_subscribe_default_returns_none() {
         let sent = Arc::new(Mutex::new(Vec::new()));
         let ch = MockChannel::new("test", ChannelStatus::Connected, sent);
@@ -1214,6 +1232,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_inbound_message_stream() {
         struct InboundMockChannel {
             tx: std::sync::Mutex<Option<tokio::sync::mpsc::Sender<InboundMessage>>>,
@@ -1265,6 +1284,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_channel_router_merged_inbound() {
         // Channel that stores a pre-created receiver and exposes the sender.
         // subscribe() hands out the receiver; the test sends via the sender.
@@ -1352,6 +1372,7 @@ mod tests {
     // --- ConversationRegistry tests ---
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_conversation_registry_register_and_lookup() {
         let registry = ConversationRegistry::new();
         registry.register("conv-1", "task-A");
@@ -1363,6 +1384,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_conversation_registry_unregister() {
         let registry = ConversationRegistry::new();
         registry.register("conv-1", "task-A");
@@ -1376,6 +1398,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_conversation_registry_list() {
         let registry = ConversationRegistry::new();
         assert!(registry.list().is_empty());
@@ -1395,6 +1418,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_conversation_registry_overwrite() {
         let registry = ConversationRegistry::new();
         registry.register("conv-1", "task-A");
@@ -1406,6 +1430,7 @@ mod tests {
     // --- ChannelRouter conversation routing tests ---
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_router_start_conversation() {
         let sent = Arc::new(Mutex::new(Vec::new()));
         let ch = MockChannel::new("mock", ChannelStatus::Connected, sent);
@@ -1423,6 +1448,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_router_route_inbound_known_conversation() {
         let sent = Arc::new(Mutex::new(Vec::new()));
         let ch = MockChannel::new("mock", ChannelStatus::Connected, sent);
@@ -1455,6 +1481,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_router_route_inbound_unknown_conversation() {
         let sent = Arc::new(Mutex::new(Vec::new()));
         let ch = MockChannel::new("mock", ChannelStatus::Connected, sent);
@@ -1533,6 +1560,7 @@ mod tests {
     /// @tag ah-rest-server
     /// @spec specs/Communication-Channels.md
     #[test]
+    #[serial_test::parallel(env)]
     fn test_channel_capabilities_express_annotation() {
         let needs = annotated_request_needs();
         assert!(
@@ -1608,6 +1636,7 @@ mod tests {
     /// @spec specs/Communication-Channels.md
     /// @spec specs/Slint-Tier1-Launcher-PRD.md
     #[test]
+    #[serial_test::parallel(env)]
     fn test_the_launcher_and_the_tray_are_capability_modelled_channels() {
         let set = builtin_channels();
         let ids: Vec<&str> = set.iter().map(|(id, _)| *id).collect();
@@ -1670,6 +1699,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_router_route_inbound_no_conversation_context() {
         let sent = Arc::new(Mutex::new(Vec::new()));
         let ch = MockChannel::new("mock", ChannelStatus::Connected, sent);
@@ -1700,6 +1730,7 @@ mod integration_tests {
     use std::sync::Arc;
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_full_pipeline_status_to_webui() {
         // Create WebUI channel with broadcast
         let (webui, mut receiver) = WebUiChannel::with_capacity(16);
@@ -1726,6 +1757,7 @@ mod integration_tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_heartbeat_e2e_suppression_with_webui() {
         let (webui, mut receiver) = WebUiChannel::with_capacity(16);
         let router = ChannelRouter::new(vec![Box::new(webui)]);
@@ -1747,6 +1779,7 @@ mod integration_tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    #[serial_test::parallel(env)]
     async fn test_multi_channel_critical_delivery() {
         use std::sync::{Arc, Mutex};
 
@@ -1801,6 +1834,7 @@ mod integration_tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_conversation_routing_e2e() {
         let router = ChannelRouter::cli_only();
 

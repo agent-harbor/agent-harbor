@@ -396,6 +396,7 @@ mod tests {
 
     fn request() -> CreateTaskRequest {
         CreateTaskRequest {
+            priority: None,
             execution_profile: None,
             budget: None,
             org_id: None,
@@ -528,6 +529,7 @@ mod tests {
     /// reset, then resumes it through `Session::deliver` — a continuation
     /// launch — on the same account and ends the wait-out.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn parked_session_is_kept_dormant_then_woken_on_the_same_account_at_reset() {
         let (database, rest_store, session_id) = parked_session().await;
         let tenant = TenantContext::default();
@@ -602,6 +604,7 @@ mod tests {
     /// the continuation is delivered into the still-attached process, on the
     /// same account, ending the wait-out.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn terminal_owned_parked_session_is_woken_in_place_without_a_second_process() {
         let (database, rest_store, session_id) = parked_session().await;
         let tenant = TenantContext::default();

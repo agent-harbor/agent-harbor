@@ -255,6 +255,12 @@ impl AgentStartArgs {
     /// don't need to drag full CLI-arg fixtures across crate boundaries.
     pub fn default_for_vm_provisioning() -> Self {
         Self {
+            // M-S4: the posture default is unchanged (`dynamic`); the
+            // safety-prompt gate's sandbox condition is satisfiable only in
+            // the static one, which a launch has to ask for by name.
+            sandbox_mode: crate::sandbox::SandboxModeArg::Dynamic,
+            // The recorder exports it; a launch assembled here has none.
+            session_state_dir: None,
             agent: AgentSoftware::Claude,
             account: None,
             accounts_strategy: None,
@@ -317,11 +323,16 @@ impl AgentStartArgs {
             without_extras: Vec::new(),
             role_with_extras: Vec::new(),
             role_without_extras: Vec::new(),
+            data_sources: Vec::new(),
+            data_sources_write: Vec::new(),
+            directory_exposure: Default::default(),
             ah_lib: ah_lib_loader::AhLib::default(),
             extra_mcp_servers: vec![],
             monitor_bootstrap: None,
             launch_affinity: Default::default(),
             proxy_note: None,
+            adopted_session_row: None,
+            launch_stop_signals: None,
             remote_llm_proxy: None,
             passthrough_args: Vec::new(),
             no_record: true,
@@ -332,6 +343,7 @@ impl AgentStartArgs {
             sudo_run_as: None,
             no_sudo_daemon: false,
             allow_dynamic_domains: false,
+            priority: None,
         }
     }
 }
@@ -1010,6 +1022,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[serial_test::parallel(env)]
     fn rest_launch_request_serializes_fs_snapshots() {
         let runtime_env = BTreeMap::from([("AH_NIX_DEVSHELL".to_string(), "ci".to_string())]);
         let request = VmSessionLaunchRestRequest {

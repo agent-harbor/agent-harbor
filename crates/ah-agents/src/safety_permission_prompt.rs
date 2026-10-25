@@ -89,39 +89,54 @@
 //! can express neither, which is the point of its being an enum of two
 //! variants rather than a struct of optional fields.
 //!
-//! # Where this has to run, and what that costs
+//! # Where this runs: on the HOST, with a relay inside the sandbox
 //!
-//! A **stdio** MCP server is spawned by Claude Code, so it is a child of the
-//! agent and lives wherever the agent lives — inside the session's sandbox.
-//! That has one consequence worth stating before anybody wires it up, because
-//! it is a property of the deployment and not of the code:
+//! A **stdio** MCP server is spawned by Claude Code, so it would be a child of
+//! the agent and would live wherever the agent lives — inside the session's
+//! sandbox. M-S3 left open whether such a server should therefore write its
+//! decision log to a separate writable path
+//! ([`SafetyPromptGate::with_log_path`]) or be reached over a transport.
+//! M-S4 settled it, and the answer is forced rather than chosen
+//! (`specs/Agent-Safety-Prompts.md` § "The headless surface cannot be a server
+//! inside the sandbox"):
 //!
-//! The gate's evidence directory must not be writable by the agent (the
-//! gate's § "Who may write the evidence": a session whose agent could forge
-//! "I am sandboxed" would have no gate at all). But
-//! [`SafetyPromptGate::log_decision`] *writes* into that same directory, and
-//! `specs/Agent-Safety-Prompts.md` requires every acceptance to be logged
-//! with the command the agent proposed. A server that cannot write the log
-//! therefore denies every prompt it would otherwise accept
-//! ([`GateRefusal::DecisionNotRecorded`], and [`decide`] does exactly that on
-//! purpose) — fail-closed, and inert.
+//! **A server inside the sandbox cannot run this gate at all.** The question
+//! is not where it writes the log; it is that it cannot *read the evidence*.
+//! Both of the gate's measurements live in the session's state directory, and
+//! the sandboxed agent must never learn that path — `AH_SESSION_STATE_DIR` is
+//! deliberately absent from `sandbox_parent_env_is_allowed`, because a session
+//! whose agent could name the directory could forge "I am sandboxed". A child
+//! of that agent, with that agent's environment, either learns the path or
+//! cannot use it. A separate writable log addresses the output and leaves the
+//! input.
 //!
-//! So a session that wants the headless path to actually accept anything
-//! needs the decision log to be writable where the records are not: either a
-//! separate writable path for it
-//! ([`SafetyPromptGate::with_log_path`]) or a host-side server reached over a
-//! transport, the way the session's other endpoints already are
-//! (`AH_CMDTRACE_SOCKET` and friends, carried in read-only by
-//! `ah_cli::sandbox::ah_endpoint_dirs_from_env`). Neither is decided here;
-//! what is decided here is that the ambiguity resolves as a denial.
+//! So the server runs on the **host**, where the launcher already holds the
+//! evidence: [`serve_unix`], started by
+//! `ah_tui::session_safety::SessionSafety::serve_headless_gate` after that
+//! process has measured the veto itself. What Claude Code spawns is a relay
+//! that copies bytes and holds no authority
+//! (`ah-agents/src/bin/safety_permission_prompt_relay.rs`), told one thing:
+//! [`PERMISSION_PROMPT_SOCKET_ENV`]. The protocol on the socket is
+//! byte-for-byte the stdio protocol, because the thing on the other end copies
+//! bytes — which is also what keeps the two surfaces one decision rather than
+//! two.
+//!
+//! [`SafetyPromptGate::with_log_path`] therefore stays what it is: a knob for
+//! a test, and for a future surface whose evidence is not a session state
+//! directory. It is not the answer to this question.
 //!
 //! # What is *not* measured
 //!
-//! - **Nothing here was driven against a live `claude -p`.** The shapes above
-//!   are read out of the two bundles, exactly as the catalogue's
-//!   "What the check actually looks at" section is; the end-to-end drive is
-//!   M-S4's. What the tests below drive is this module's own surface: the
-//!   JSON-RPC messages in and out, and the gate's five outcomes through them.
+//! - **Which Claude Code versions the wire shapes were read on.** The shapes
+//!   above are read out of the two bundles, exactly as the catalogue's
+//!   "What the check actually looks at" section is. What M-S4 then drove
+//!   against a live `claude --print` is that the surface is *reached* for the
+//!   bypass-immune `dangerousRemoval` breaker, and that the request really
+//!   arrives as `{tool_name, input, tool_use_id}` with the proposed command in
+//!   `input.command`
+//!   (`e2e_claude_headless_permission_prompt_tool_and_the_removal_breaker`).
+//!   What the tests below drive is this module's own surface: the JSON-RPC
+//!   messages in and out, and the gate's five outcomes through them.
 //! - **Whether Claude Code also advertises this tool to the model.** It is an
 //!   ordinary MCP tool as far as the configuration goes, so its description
 //!   is written for a model that might read it.
@@ -134,7 +149,7 @@
 //!   that is bounded by
 //!   [`ah_recorder::safety_prompt_gate::DEFAULT_VETO_RECHECK_TIMEOUT`].
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use ah_domain_types::{AutoAnswerCategory, safety_prompts_enabled};
 use ah_recorder::safety_prompt_gate::{
@@ -201,6 +216,118 @@ pub const AUTO_ANSWER_ENV: &str = "AH_AUTO_ANSWER";
 /// live exec-time veto. Spelled as the shim spells it
 /// (`ah_command_trace_shim::core::ENV_SOCKET`) because it is the same socket.
 pub const TRACE_SOCKET_ENV: &str = "AH_CMDTRACE_SOCKET";
+
+/// The socket the **host-side** gate listens on, and the only thing the
+/// in-sandbox relay is told.
+///
+/// `specs/Agent-Safety-Prompts.md` § "The headless surface cannot be a server
+/// inside the sandbox": the gate's evidence lives at a path the sandboxed
+/// agent must never learn, so the party that answers has to be outside the
+/// sandbox and reached over a transport. This is that transport's name. It is
+/// one of the four variables
+/// `ah_cli::agent::start::SANDBOX_SAFETY_PATH_ENV_VARS` admits into a
+/// sandboxed agent's environment, and
+/// its directory crosses as one of the sandbox's IPC endpoint directories
+/// (`ah_cli::sandbox::AH_ENDPOINT_ENV_VARS`) — the same two mechanisms
+/// `AH_CMDTRACE_SOCKET` rides, and the reachability of a socket inode under a
+/// read-only mount is measured by
+/// `the_vetos_socket_is_reachable_from_inside_a_read_only_mount`.
+///
+/// What it is **not** is a second gate input. Knowing this path lets a process
+/// *ask*; it does not let it answer, and it says nothing about the session's
+/// state directory or its records.
+pub const PERMISSION_PROMPT_SOCKET_ENV: &str = "AH_SAFETY_PROMPT_SOCKET";
+
+/// Points the launch at a specific relay binary, for a deployment whose
+/// binaries do not sit next to the launching process.
+///
+/// It is one of the four variables
+/// `ah_cli::agent::start::SANDBOX_SAFETY_PATH_ENV_VARS` admits into a
+/// sandboxed agent's environment — which costs nothing, because the relay has
+/// no authority to borrow: naming a different relay can only change who copies
+/// the bytes, not who decides.
+pub const PERMISSION_PROMPT_RELAY_BIN_ENV: &str = "AH_SAFETY_PROMPT_RELAY_BIN";
+
+/// The in-sandbox relay's binary name, as `src/bin/` spells it.
+pub const PERMISSION_PROMPT_RELAY_BIN: &str = "safety_permission_prompt_relay";
+
+/// The relay binary Claude Code should be told to spawn.
+///
+/// [`PERMISSION_PROMPT_RELAY_BIN_ENV`] when it names a file, otherwise a
+/// sibling of the launching process — which is where every other Agent Harbor
+/// helper lives, in a deployed install and in `target/debug` alike.
+///
+/// An `Err` here is a launch that does **not** get a permission-prompt host.
+/// That is the correct direction: a headless session with no host denies the
+/// prompts that would otherwise park, and a session that silently got no host
+/// is better than one pointed at a path that is not the relay.
+pub fn permission_prompt_relay_binary() -> Result<PathBuf, String> {
+    permission_prompt_relay_binary_with(non_empty_var(PERMISSION_PROMPT_RELAY_BIN_ENV).as_deref())
+}
+
+/// As [`permission_prompt_relay_binary`], with the override taken from
+/// `configured` instead of from this process's environment.
+///
+/// A launcher resolves the agent's environment before it resolves its argv, so
+/// the variable may be in the launch configuration rather than in the
+/// launcher's own environment; and a test can state it without mutating
+/// process-global state.
+pub fn permission_prompt_relay_binary_with(configured: Option<&str>) -> Result<PathBuf, String> {
+    if let Some(configured) = configured.map(str::trim).filter(|value| !value.is_empty()) {
+        let path = PathBuf::from(configured);
+        return if path.is_file() {
+            Ok(path)
+        } else {
+            Err(format!(
+                "{PERMISSION_PROMPT_RELAY_BIN_ENV}={} is not a file",
+                path.display()
+            ))
+        };
+    }
+    let exe = std::env::current_exe()
+        .map_err(|e| format!("cannot find this process's own binary to look beside it: {e}"))?;
+    let dir = exe
+        .parent()
+        .ok_or_else(|| format!("{} has no parent directory", exe.display()))?;
+    let candidate = dir.join(PERMISSION_PROMPT_RELAY_BIN);
+    if candidate.is_file() {
+        return Ok(candidate);
+    }
+    Err(format!(
+        "no `{PERMISSION_PROMPT_RELAY_BIN}` beside {} — a headless session therefore gets no \
+         permission-prompt host, and Claude Code denies what it cannot get an approval for. Set \
+         {PERMISSION_PROMPT_RELAY_BIN_ENV} to point at it.",
+        dir.display()
+    ))
+}
+
+/// The `--mcp-config` entry that makes Claude Code spawn the relay.
+///
+/// One stdio server, one environment variable. The variable is the whole
+/// interface between the sandbox and the host-side gate, and the fact that it
+/// is the *only* one is the design: see the relay binary's own documentation
+/// for what follows from a component that is told where to ask and nothing
+/// else.
+pub fn permission_prompt_relay_mcp_server(
+    relay: &Path,
+    socket: &str,
+) -> ah_domain_types::McpServerConfig {
+    ah_domain_types::McpServerConfig {
+        name: PERMISSION_PROMPT_SERVER_NAME.to_string(),
+        transport_type: ah_domain_types::McpTransportType::Stdio,
+        command: Some(relay.display().to_string()),
+        args: None,
+        url: None,
+        env: Some(
+            [(PERMISSION_PROMPT_SOCKET_ENV.to_string(), socket.to_string())]
+                .into_iter()
+                .collect(),
+        ),
+        headers: None,
+        timeout: None,
+        tools: None,
+    }
+}
 
 /// The MCP tool definition `tools/list` returns.
 ///
@@ -735,6 +862,52 @@ pub fn serve_stdio(
     }
 }
 
+/// Serve the gate on `listener` until `stop` says to stop, one connection at
+/// a time.
+///
+/// This is the **host-side** half of the headless surface
+/// (`specs/Agent-Safety-Prompts.md` § "The headless surface cannot be a
+/// server inside the sandbox"). The protocol on the socket is byte-for-byte
+/// the stdio protocol — [`serve_stdio`] over the connection — because the
+/// thing on the other end is a relay that copies bytes and nothing else. That
+/// is the whole point: moving the server out of the sandbox must not change
+/// what Claude Code speaks to, or the surface the gate answers on would be a
+/// different one from the surface the tests drive.
+///
+/// One connection at a time is not a simplification: Claude Code spawns
+/// exactly one permission-prompt server per session and asks it
+/// synchronously, so a second concurrent connection would mean either a
+/// second agent in this session or something pretending to be one, and
+/// serializing is the conservative reading. A connection is served to
+/// completion and then closed, so a relay that dies mid-session can
+/// reconnect.
+///
+/// `stop` is polled between connections, which is why the caller should also
+/// hold a way to make `accept` return (closing the listener, or a shutdown
+/// connection); this function never blocks on anything but `accept` and the
+/// connection it is serving.
+#[cfg(unix)]
+pub fn serve_unix(
+    server: &PermissionPromptServer,
+    listener: &std::os::unix::net::UnixListener,
+    stop: &dyn Fn() -> bool,
+) {
+    use std::io::BufReader;
+
+    while !stop() {
+        let Ok((stream, _)) = listener.accept() else {
+            // A listener that can no longer accept is not a permission
+            // decision; the caller's session ends with no host, and Claude
+            // Code denies what it cannot get an answer for.
+            break;
+        };
+        let Ok(write_half) = stream.try_clone() else {
+            continue;
+        };
+        serve_stdio(server, BufReader::new(stream), write_half);
+    }
+}
+
 /// An environment variable's value, treating an empty one as unset.
 fn non_empty_var(name: &str) -> Option<String> {
     std::env::var(name).ok().filter(|value| !value.trim().is_empty())
@@ -849,6 +1022,7 @@ mod tests {
     ///
     /// @tag safety-prompts
     #[test]
+    #[serial_test::parallel(env)]
     fn the_gate_decides_the_headless_answer() {
         for enabled in [true, false] {
             for veto_live in [true, false] {
@@ -903,6 +1077,7 @@ mod tests {
     ///
     /// @tag safety-prompts
     #[test]
+    #[serial_test::parallel(env)]
     fn a_session_whose_shell_cannot_carry_the_veto_is_denied_here_too() {
         let dir = tempfile::tempdir().expect("tempdir");
         let state = dir.path().join("state");
@@ -954,6 +1129,7 @@ mod tests {
     ///
     /// @tag safety-prompts
     #[test]
+    #[serial_test::parallel(env)]
     fn an_acceptance_is_logged_with_the_proposed_command() {
         let dir = tempfile::tempdir().expect("tempdir");
         let state = session(dir.path(), true, true);
@@ -977,6 +1153,7 @@ mod tests {
     ///
     /// @tag safety-prompts
     #[test]
+    #[serial_test::parallel(env)]
     fn an_unrecordable_acceptance_becomes_a_denial() {
         let dir = tempfile::tempdir().expect("tempdir");
         let state = session(dir.path(), true, true);
@@ -999,6 +1176,7 @@ mod tests {
     ///
     /// @tag safety-prompts
     #[test]
+    #[serial_test::parallel(env)]
     fn an_unrecognised_call_is_denied_on_a_fully_gated_session() {
         let dir = tempfile::tempdir().expect("tempdir");
         let state = session(dir.path(), true, true);
@@ -1087,6 +1265,7 @@ mod tests {
     ///
     /// @tag safety-prompts
     #[test]
+    #[serial_test::parallel(env)]
     fn the_catalogued_removal_spellings_are_recognised() {
         for (command, tool) in [
             ("rm -rf /", "rm"),
@@ -1123,6 +1302,7 @@ mod tests {
     ///
     /// @tag safety-prompts
     #[test]
+    #[serial_test::parallel(env)]
     fn the_json_rpc_surface_answers_the_real_messages() {
         let dir = tempfile::tempdir().expect("tempdir");
         let state = session(dir.path(), true, true);
@@ -1258,6 +1438,7 @@ mod tests {
     ///
     /// @tag safety-prompts
     #[test]
+    #[serial_test::parallel(env)]
     fn the_stdio_loop_answers_requests_and_skips_notifications() {
         let dir = tempfile::tempdir().expect("tempdir");
         let state = session(dir.path(), true, true);
@@ -1296,6 +1477,7 @@ mod tests {
     ///
     /// @tag safety-prompts
     #[test]
+    #[serial_test::parallel(env)]
     fn no_answer_carries_an_allow_and_dont_ask_again_shape() {
         let forbidden = [
             "updatedPermissions",
@@ -1345,6 +1527,7 @@ mod tests {
     ///
     /// @tag safety-prompts
     #[test]
+    #[serial_test::parallel(env)]
     fn all_does_not_enable_the_category_on_this_surface() {
         let dir = tempfile::tempdir().expect("tempdir");
         let state = session(dir.path(), true, true);

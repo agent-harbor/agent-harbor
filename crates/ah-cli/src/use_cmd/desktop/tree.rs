@@ -915,6 +915,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_simple_xml() {
         let xml = r#"<application name="Test" role="application">
             <frame name="Main" role="frame">
@@ -938,6 +939,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_json_fallback() {
         let json = r#"{
             "path": "/app",
@@ -954,6 +956,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_numeric_atspi_roles_use_element_name() {
         let xml = r#"<desktop_frame name="main" role="14">
             <application name="Chromium" role="75">
@@ -968,6 +971,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_max_depth_limits_children() {
         let xml = r#"<app role="application" name="Deep">
             <frame role="frame" name="F1">
@@ -990,6 +994,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_xml_prolog_skipped() {
         let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
         <app role="application" name="WithProlog">
@@ -1002,6 +1007,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_xml_unescape() {
         assert_eq!(xml_unescape("a &amp; b"), "a & b");
         assert_eq!(xml_unescape("&lt;tag&gt;"), "<tag>");
@@ -1009,6 +1015,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn create_session_payload_uses_only_driver_native_targets() {
         let payload = appium_client::create_session_payload("Root");
         assert_eq!(
@@ -1024,6 +1031,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn running_application_resolution_prefers_exact_and_rejects_unsafe_matches() {
         let mut log =
             TestLog::new("running_application_resolution_prefers_exact_and_rejects_unsafe_matches");

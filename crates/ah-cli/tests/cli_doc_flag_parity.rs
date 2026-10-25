@@ -185,12 +185,20 @@ const COMMANDS: &[DocumentedCommand] = &[
         heading: "ah agent kill",
         argv: &["agent", "kill"],
     },
-    // Account Limits AL4. Pinned so the documented read-only flags are the
-    // ones the binary accepts, and the block's NOT IMPLEMENTED `--refresh`
-    // (AL11) and `--history` (AL18) stay refused until those milestones land.
+    // Account Limits AL4 and AL11. Pinned so the documented flags (AL11 adds
+    // `--refresh` and `--timeout-seconds`) are the ones the binary accepts,
+    // and the block's NOT IMPLEMENTED `--history` (AL18) stays refused until
+    // that milestone lands.
     DocumentedCommand {
         heading: "ah credentials status",
         argv: &["credentials", "status"],
+    },
+    // Account Limits AL11: the `status --refresh` alias. Its hidden
+    // `--fixture-json` test hook is not documented (hidden flags are not
+    // part of the reference).
+    DocumentedCommand {
+        heading: "ah credentials refresh-usage",
+        argv: &["credentials", "refresh-usage"],
     },
 ];
 
@@ -497,10 +505,6 @@ const DOCUMENTED_BUT_UNIMPLEMENTED: &[&str] = &[
     // specs/CLI/chat-history.md and Chat-History-Sync-State.md §6.5 as
     // Planned (milestone HBR7, f1df01b517) and not implemented yet.
     "ah chat-history reattribute",
-    // The privileged proxy-CA repair command, specified in specs/CLI/repo.md
-    // as Planned (RLP-AREQ4 of specs/Remote-LLM-Proxy.md, 6f06c05e32) and
-    // not implemented yet.
-    "ah health fix-proxy-trust",
 ];
 
 /// Every command the CLI specs give a heading to must exist.

@@ -240,7 +240,7 @@ Cursor CLI authentication methods:
 
 **Credential Storage:**
 
-Cursor CLI stores authentication tokens in a SQLite database shared with the Cursor GUI application:
+The Cursor GUI stores its login in a SQLite database, which `ah credentials import cursor` reads (the CLI keeps its own store, below):
 
 **Database location:**
 
@@ -263,6 +263,26 @@ Cursor CLI stores authentication tokens in a SQLite database shared with the Cur
 **Agent Harbor credential handling:**
 
 Agent Harbor automatically extracts the access token from the system Cursor database and passes it via `--api-key` flag, avoiding the need to copy the entire SQLite database.
+
+**How the CLI uses its credentials** (read from the `cursor-agent` 2026.10.14-941492e bundle;
+the full account, with the remote LLM proxy's design, is
+[Remote-LLM-Proxy-Cursor.md § How cursor-agent authenticates](../Remote-LLM-Proxy-Cursor.md#how-cursor-agent-authenticates)):
+
+- Every request to `api2.cursor.sh` carries an access token (a JWT) as `Authorization: Bearer`.
+- An API key is exchanged for that token at `POST https://api2.cursor.sh/auth/exchange_user_api_key`
+  (the key as bearer, body `{}`, answer `{"accessToken", "refreshToken"}`), again whenever the token
+  is within 300 seconds of its `exp`. That is the CLI's only refresh: it never sends a refresh grant
+  and never presents the stored `refreshToken`. A login without an API key uses its token until the
+  server refuses it.
+- The CLI's own store is `AGENT_CLI_CREDENTIAL_STORE`: `file` (`$XDG_CONFIG_HOME/cursor/auth.json`
+  on Linux, `~/.cursor/auth.json` on macOS), `memory`, or by default the macOS Keychain
+  (`cursor-access-token`, `cursor-refresh-token`, `cursor-api-key`) and the file elsewhere. It is not
+  the GUI's `state.vscdb`, which is what `ah credentials import cursor` reads.
+- `HTTPS_PROXY` is honoured by every client (undici `ProxyAgent`; HTTP/2 over `CONNECT`), and TLS
+  trusts `NODE_EXTRA_CA_CERTS` and, with `--use-system-ca`, the system store.
+
+In remote LLM proxy mode `cursor-agent` runs with the placeholder key and the in-memory store; the
+proxy answers its exchange and holds the real key or login (decisions Q45-Q46).
 
 **Subscription-backed headless credential (AH).** `CURSOR_API_KEY` is the recommended CI/headless
 auth and **draws the account's shared subscription usage pool** (same request pools as IDE/Cloud

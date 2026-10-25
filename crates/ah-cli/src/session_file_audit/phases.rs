@@ -354,6 +354,7 @@ mod tests {
     use std::path::{Path, PathBuf};
 
     #[test]
+    #[serial_test::parallel(env)]
     fn record_provenance_takes_the_time_span_and_vcs_flags() {
         let mut provenance = RecordProvenance::default();
         provenance
@@ -379,6 +380,7 @@ mod tests {
     /// legacy JSONL `created` in epoch seconds, which only RFC 3339 strings
     /// were read as.
     #[test]
+    #[serial_test::parallel(env)]
     fn every_formats_recorded_times_are_read() {
         let time = |text: &str| Some(text.parse::<chrono::DateTime<chrono::Utc>>().unwrap());
         for (format, record, first, last) in [
@@ -473,6 +475,7 @@ mod tests {
     /// Goose's message `created_timestamp` span (milliseconds since the
     /// epoch, as `SqliteStoreSession::recorded_times_ms` gives them).
     #[test]
+    #[serial_test::parallel(env)]
     fn store_row_times_are_timestamps() {
         let mut provenance = RecordProvenance::default();
         provenance.observe_epoch_millis(1_770_034_882_126);
@@ -491,6 +494,7 @@ mod tests {
     /// A pre-0.32 Codex rollout records its git state at the top level of
     /// its untyped header line (FSA2m class M1).
     #[test]
+    #[serial_test::parallel(env)]
     fn legacy_codex_header_names_branch_and_repository() {
         let mut provenance = RecordProvenance::default();
         provenance.observe_record(&json!({
@@ -507,6 +511,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn claude_subagent_transcripts_name_their_parent_by_path() {
         let sub = Path::new("/h/.claude/projects/-w/abc/subagents/agent-1.jsonl");
         assert!(has_path_parent(SessionFileAgent::ClaudeCode, sub));
@@ -518,6 +523,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn index_text_covers_messages_tools_and_urls_with_bounded_output() {
         let mut timeline = ObservedEventTimeline::new(
             AgentType::Codex,
@@ -557,6 +563,7 @@ mod tests {
     /// search for the PR URL finds the session even when no message, call
     /// or output names it. A `SessionInfo` without a PR adds no turn.
     #[test]
+    #[serial_test::parallel(env)]
     fn index_text_holds_the_linked_pull_request() {
         use ah_local_db::chat_history::{BlindTokenKind, compute_blind_token, tokenize_words};
         const URL: &str = "https://example.invalid/demo/pull/7";
@@ -603,6 +610,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn store_session_ids_come_from_the_row_or_grok_session_directory() {
         let grok = Path::new(
             "/h/.grok/sessions/%2Fw/0b0e2f8e-5555-4555-8555-000000000005/chat_history.jsonl",
@@ -632,6 +640,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn url_counting_needs_a_scheme_and_a_host() {
         assert_eq!(count_urls("see https://x.y and http://z"), 2);
         assert_eq!(count_urls("https:// nothing, shttp://a, http"), 0);

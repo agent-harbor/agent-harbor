@@ -372,6 +372,7 @@ pub fn seal(
         repositories: fields.repositories.clone(),
         capabilities: fields.capabilities.clone(),
         credential_refs: fields.credential_refs.clone(),
+        data_sources: fields.data_sources.clone(),
         materialization_credentials: materialization,
     };
     let sealed = ExecutionContract {
@@ -532,6 +533,30 @@ pub fn revoked_grants(
             ));
         }
     }
+    // `data-sources` is a closed grant: unset grants nothing, both in the
+    // contract and in the profile now, so every source the contract holds
+    // that the profile no longer grants is revoked
+    // (`specs/Sensitive-Data-Sources.md` § "Session availability").
+    let held: Vec<String> = contract.grants.data_sources.clone().unwrap_or_default();
+    let now: BTreeSet<String> = current
+        .and_then(|body| body.data_sources.clone())
+        .unwrap_or_default()
+        .into_iter()
+        .collect();
+    let revoked: Vec<&str> =
+        held.iter().filter(|item| !now.contains(*item)).map(String::as_str).collect();
+    if !revoked.is_empty() {
+        out.push(FieldDiagnostic::error(
+            "data-sources",
+            DiagnosticCode::GrantRevoked,
+            format!(
+                "{} {} no longer granted; the admitted contract does not revive a revoked grant",
+                revoked.join(", "),
+                if revoked.len() == 1 { "is" } else { "are" }
+            ),
+            Vec::new(),
+        ));
+    }
     out
 }
 
@@ -691,6 +716,7 @@ mod tests {
                 repositories: Some(vec!["app".into(), "lib".into()]),
                 capabilities: Some(vec!["issues.read".into()]),
                 credential_refs: None,
+                data_sources: None,
                 materialization_credentials: Vec::new(),
             },
             launch_slot: None,

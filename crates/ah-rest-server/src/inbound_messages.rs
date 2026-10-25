@@ -291,6 +291,7 @@ mod tests {
     /// Every recorded spelling of the Manager is a Manager delivery, and the
     /// spellings of a human, a peer and the host are not.
     #[test]
+    #[serial_test::parallel(env)]
     fn the_sender_is_read_from_every_recorded_identity_shape() {
         let cases = [
             (
@@ -335,6 +336,7 @@ mod tests {
     /// a class-3 message; a human's prompt, a peer's message, a suggestion and
     /// anything not yet delivered are not.
     #[test]
+    #[serial_test::parallel(env)]
     fn only_delivered_answers_and_manager_corrections_are_messages() {
         let manager = serde_json::json!({"deliverer": "manager", "historyActor": "manager"});
         let human = serde_json::json!({"deliverer": "human", "historyActor": "user"});

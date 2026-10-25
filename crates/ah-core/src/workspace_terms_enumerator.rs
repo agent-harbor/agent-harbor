@@ -608,6 +608,7 @@ mod tests {
 
     /// Verifies term index builds from files and returns correct prefix matches.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn builds_index_and_returns_prefix_matches() {
         let files = vec![
             RepositoryFile {

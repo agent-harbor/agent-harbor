@@ -104,6 +104,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[serial_test::parallel(env)]
     fn known_formats_keep_a_short_suffix_and_passwords_none() {
         let text = "key ghp_A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8 and password: hunter22 ok";
         let (masked, count) = mask_text(text);
@@ -116,6 +117,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn private_keys_and_opaque_tokens_are_masked() {
         let pem = "-----BEGIN PRIVATE KEY-----\nMIIBVQIBADANBg\n-----END PRIVATE KEY-----";
         let (masked, count) = mask_text(&format!("here: {pem} done"));
@@ -127,6 +129,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn text_without_secrets_is_unchanged_and_masking_is_idempotent() {
         let prose = "Refactor the parser so that errors name the line, please.";
         assert_eq!(mask_text(prose), (prose.to_string(), 0));
@@ -135,6 +138,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn json_documents_are_masked_in_every_string() {
         let mut document = serde_json::json!({
             "title": "keys",
@@ -153,6 +157,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn in_place_helpers_count() {
         let mut count = 0;
         let mut text = "AKIAIOSFODNN7EXAMPLE".to_string();

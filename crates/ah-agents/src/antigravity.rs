@@ -5,7 +5,8 @@
 
 use crate::credential_acquisition::CredentialAcquirer;
 use crate::os_keyring::{
-    KeyringEntry, KeyringLookup, KeyringReader, SystemKeyring, decode_go_keyring_value,
+    KeyringEntry, KeyringLookup, KeyringReader, KeyringUnavailableKind, SystemKeyring,
+    decode_go_keyring_value,
 };
 use crate::session::{export_directory, import_directory};
 use crate::traits::{
@@ -249,6 +250,32 @@ impl fmt::Display for AgyCredentialsNotFound {
 
 impl std::error::Error for AgyCredentialsNotFound {}
 
+/// What [`AgyCredentialResolver::login_presence`] could tell.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AgyLoginPresence {
+    /// A login is there (the keyring entry, unread, or a valid token file).
+    Present(AgyCredentialLocation),
+    /// Definitively no login: every location was asked and answered.
+    Absent(AgyCredentialsNotFound),
+    /// No valid token file, and the keyring could not be asked; the reason.
+    Unknown(String),
+}
+
+/// The refusal of a one-shot `agy` launch with no login
+/// (`specs/CLI/direct-launchers.md` § "One-shot launches fail fast").
+pub fn one_shot_no_login_refusal(not_found: &AgyCredentialsNotFound) -> String {
+    let checked = not_found
+        .checked
+        .iter()
+        .map(|(location, reason)| format!("{location}: {reason}"))
+        .collect::<Vec<_>>()
+        .join("; ");
+    format!(
+        "agy: no login found (checked {checked}); run `agy` once on this host and complete its \
+         browser sign-in"
+    )
+}
+
 impl From<AgyCredentialsNotFound> for AgentError {
     fn from(error: AgyCredentialsNotFound) -> Self {
         AgentError::CredentialCopyFailed(error.to_string())
@@ -377,6 +404,50 @@ impl<'a> AgyCredentialResolver<'a> {
                 Err(AgyCredentialsNotFound { checked })
             }
         }
+    }
+
+    /// Whether `agy` has a login, as far as can be known without reading the
+    /// keyring secret.
+    ///
+    /// [`AgyLoginPresence::Absent`] only when the answer is definitive: the
+    /// keyring answered that it has no entry (or there is no session bus, so
+    /// `agy` cannot reach a keyring either, or this resolver has no keyring),
+    /// and neither token file holds a valid login. A keyring that is locked,
+    /// slow, disabled for Agent Harbor or otherwise unavailable may still
+    /// hold the login, so the answer is then [`AgyLoginPresence::Unknown`].
+    /// A one-shot launch is refused only on `Absent`
+    /// (`specs/CLI/direct-launchers.md` § "One-shot launches fail fast").
+    pub async fn login_presence(&self) -> AgyLoginPresence {
+        let mut keyring_unknown: Option<crate::os_keyring::KeyringUnavailable> = None;
+        if let Some(keyring) = self.keyring {
+            match keyring.contains(&AGY_KEYRING_ENTRY).await {
+                KeyringLookup::Found(()) => {
+                    return AgyLoginPresence::Present(AgyCredentialLocation::Keyring);
+                }
+                KeyringLookup::NotFound => {}
+                KeyringLookup::Unavailable(unavailable)
+                    if unavailable.kind == KeyringUnavailableKind::NoSessionBus => {}
+                KeyringLookup::Unavailable(unavailable) => keyring_unknown = Some(unavailable),
+            }
+        }
+        match self.locate_files().await {
+            Ok(location) => AgyLoginPresence::Present(location),
+            Err(not_found) => match keyring_unknown {
+                Some(unavailable) => AgyLoginPresence::Unknown(format!(
+                    "{}: keyring unavailable: {unavailable}",
+                    AgyCredentialLocation::Keyring
+                )),
+                None => AgyLoginPresence::Absent(self.locate().await.err().unwrap_or(not_found)),
+            },
+        }
+    }
+
+    /// The first valid token file, without consulting the keyring.
+    async fn locate_files(&self) -> Result<AgyCredentialLocation, AgyCredentialsNotFound> {
+        AgyCredentialResolver::new(None, self.locations.clone())
+            .resolve()
+            .await
+            .map(|resolved| resolved.location)
     }
 
     /// The file candidates in resolution order, each with the label used when
@@ -519,7 +590,7 @@ fn agy_binary_for_oauth() -> Option<PathBuf> {
 /// an agy login when it is taken into custody on a proxy store, so the
 /// remote proxy can refresh the Google access token without a hard-coded
 /// secret (decision Q32).
-pub fn agy_google_oauth_client() -> Option<ah_credentials::google_login::AgyOauthClient> {
+pub fn agy_google_oauth_client() -> Option<ah_credentials::google_login::GoogleOauthClient> {
     agy_google_oauth_client_from_binary(&agy_binary_for_oauth()?)
 }
 
@@ -527,10 +598,14 @@ pub fn agy_google_oauth_client() -> Option<ah_credentials::google_login::AgyOaut
 /// real-binary extraction under test).
 pub fn agy_google_oauth_client_from_binary(
     path: &Path,
-) -> Option<ah_credentials::google_login::AgyOauthClient> {
+) -> Option<ah_credentials::google_login::GoogleOauthClient> {
     let bytes = std::fs::read(path).ok()?;
     let secrets = extract_google_oauth_secrets(&bytes);
-    ah_credentials::google_login::AgyOauthClient::new(None, &serde_json::Value::from(secrets))
+    ah_credentials::google_login::GoogleOauthClient::new(
+        None,
+        ah_credentials::google_login::AGY_CONSUMER_CLIENT_ID,
+        &serde_json::Value::from(secrets),
+    )
 }
 
 /// Unified executor for AntiGravity CLI (agy).
@@ -564,8 +639,21 @@ impl AntiGravityAgent {
         }
     }
 
+    /// The `HOME` agy runs with: a `HOME` the launch environment sets (a
+    /// stored account projected for a host-home launch runs agy in a home of
+    /// its own that mirrors the caller's), else the launch's home directory.
+    fn launch_home(config: &AgentLaunchConfig) -> PathBuf {
+        config
+            .env_vars
+            .iter()
+            .rev()
+            .find(|(key, value)| key == "HOME" && !value.is_empty())
+            .map(|(_, home)| PathBuf::from(home))
+            .unwrap_or_else(|| config.home_dir.clone())
+    }
+
     fn antigravity_home(config: &AgentLaunchConfig) -> PathBuf {
-        config.home_dir.join(AGY_STATE_SUBDIR)
+        Self::launch_home(config).join(AGY_STATE_SUBDIR)
     }
 
     fn session_log_file(config: &AgentLaunchConfig) -> PathBuf {
@@ -604,7 +692,7 @@ impl AntiGravityAgent {
             ))
         })?;
 
-        let gemini_dir = config.home_dir.join(".gemini");
+        let gemini_dir = Self::launch_home(config).join(".gemini");
         let gemini_cache_dir = gemini_dir.join("antigravity-cli/cache");
         if let Err(e) = tokio::fs::create_dir_all(&gemini_cache_dir).await {
             debug!("Failed to create gemini cache dir: {e}");
@@ -686,20 +774,12 @@ impl AgentExecutor for AntiGravityAgent {
     }
 
     async fn detect_version(&self) -> AgentResult<AgentVersion> {
-        let output = Command::new(&self.binary_path)
-            .arg("--version")
-            .kill_on_drop(true)
-            .output()
-            .await
-            .map_err(|e| {
-                if e.kind() == std::io::ErrorKind::NotFound {
-                    AgentError::AgentNotFound(self.binary_path.clone())
-                } else {
-                    AgentError::VersionDetectionFailed(format!(
-                        "Failed to execute version command: {e}"
-                    ))
-                }
-            })?;
+        // Bounded, with the probe's process group killed on timeout
+        // (`crate::installed_version::detect_version_output`).
+        let mut command = Command::new(&self.binary_path);
+        command.arg("--version");
+        let output =
+            crate::installed_version::detect_version_output(command, &self.binary_path).await?;
 
         let stdout = String::from_utf8_lossy(&output.stdout);
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -936,6 +1016,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_antigravity_agent_name() {
         let agent = AntiGravityAgent::new();
         assert_eq!(agent.name(), "agy");
@@ -945,6 +1026,7 @@ mod tests {
     /// agent registry, or `agent_by_name` resolves an executor that writes
     /// somewhere the watcher never looks.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_antigravity_executor_name() {
         let agent = AntiGravityAgent::new();
         assert_eq!(agent.name(), "agy");
@@ -959,6 +1041,7 @@ mod tests {
 
     /// `agy` shares Gemini's home; it never creates `~/.antigravity`.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_antigravity_config_dir() {
         let agent = AntiGravityAgent::new();
         let home = PathBuf::from("/tmp/session-home");
@@ -973,6 +1056,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_antigravity_parse_version() {
         let version = AntiGravityAgent::parse_version("agy 1.2.3").unwrap();
         assert_eq!(version.version, "1.2.3");
@@ -981,6 +1065,7 @@ mod tests {
     /// Verifies credential discovery targets the OAuth token agy actually
     /// writes, not the `auth.json` an earlier revision assumed.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_agy_credential_paths() {
         let paths = credential_paths();
         assert_eq!(paths.len(), 3);
@@ -999,6 +1084,7 @@ mod tests {
     /// home (never the real one), and a stale marker is made fresh again, so
     /// every launch restarts `agy`'s one-hour file-only window.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn antigravity_keyring_markers_are_created_and_refreshed() {
         let fx = ResolverFixture::new("keyring-markers");
         let home = fx._dir.path();
@@ -1051,6 +1137,7 @@ mod tests {
     /// accepting the older invented string shape would provision a credential
     /// that the real binary rejects at launch time.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_agy_validates_structured_oauth_token() {
         let log_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../target/test-logs/ah-agents/antigravity");
@@ -1245,6 +1332,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn antigravity_resolver_reads_keyring_only_login() {
         let fx = ResolverFixture::new("resolver-keyring-only");
         let resolved = fx
@@ -1262,6 +1350,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn antigravity_resolver_reads_legacy_cli_file_only_login() {
         let fx = ResolverFixture::new("resolver-cli-file-only");
         fx.write_cli(&stored_token("fixture-cli-access"));
@@ -1277,6 +1366,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn antigravity_resolver_reads_jetski_file_only_login() {
         let fx = ResolverFixture::new("resolver-jetski-only");
         fx.write_jetski(&stored_token("fixture-jetski-access"));
@@ -1294,6 +1384,7 @@ mod tests {
     /// agy reads the keyring first, so a stale fallback file must not win
     /// over the live keyring login, and the CLI file precedes the jetski file.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn antigravity_resolver_prefers_keyring_then_cli_file() {
         let fx = ResolverFixture::new("resolver-precedence");
         fx.write_cli(&stored_token("fixture-cli-access"));
@@ -1328,6 +1419,7 @@ mod tests {
     /// With nothing usable, the error names all three locations, in order,
     /// each with its reason, and carries no token content.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn antigravity_resolver_error_lists_every_location() {
         let fx = ResolverFixture::new("resolver-nothing");
         // The CLI file exists but holds no access token; its refresh token is
@@ -1369,6 +1461,7 @@ mod tests {
     /// go-keyring stores a macOS Keychain value base64-encoded (or, in older
     /// releases, hex-encoded) behind a prefix. The resolver must decode both.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn antigravity_resolver_decodes_go_keyring_prefixes() {
         use base64::Engine as _;
         let fx = ResolverFixture::new("resolver-go-keyring-prefixes");
@@ -1395,6 +1488,7 @@ mod tests {
     /// An unusable keyring value must not stop the import while a valid file
     /// exists, and when no file exists the keyring's reason is reported.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn antigravity_resolver_invalid_keyring_value_falls_through() {
         let fx = ResolverFixture::new("resolver-invalid-keyring");
         let invalid =
@@ -1426,9 +1520,104 @@ mod tests {
         assert_eq!(access_token(&resolved), "fixture-jetski-access");
     }
 
+    /// HL11: a one-shot launch is refused only when agy definitively has no
+    /// login. The keyring answering "no entry" (or there being no session bus
+    /// at all) with both token files missing or invalid is `Absent`; an entry
+    /// is `Present` unread (a keyring-only login is never refused); a locked
+    /// or otherwise unavailable keyring is `Unknown`, because it may hold the
+    /// login; a valid file is `Present` whatever the keyring says.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn antigravity_login_presence_is_absent_only_when_definitive() {
+        use crate::os_keyring::KeyringUnavailableKind;
+        let fx = ResolverFixture::new("login-presence");
+        let presence = |keyring: Option<&'static FakeKeyring>| {
+            let locations = fx.locations.clone();
+            async move {
+                AgyCredentialResolver::new(keyring.map(|k| k as &dyn KeyringReader), locations)
+                    .login_presence()
+                    .await
+            }
+        };
+        let leak = |keyring: FakeKeyring| -> &'static FakeKeyring { Box::leak(Box::new(keyring)) };
+        let empty = leak(FakeKeyring::empty());
+        let entry = leak(FakeKeyring::holding("fixture-unread-value"));
+        let locked = leak(FakeKeyring::unavailable_as(
+            KeyringUnavailableKind::Locked,
+            "fixture: locked collection",
+        ));
+        let timeout = leak(FakeKeyring::unavailable_as(
+            KeyringUnavailableKind::Timeout,
+            "fixture: no answer",
+        ));
+        let no_bus = leak(FakeKeyring::unavailable_as(
+            KeyringUnavailableKind::NoSessionBus,
+            "fixture: no session bus",
+        ));
+        let disabled = leak(FakeKeyring::unavailable_as(
+            KeyringUnavailableKind::Disabled,
+            "fixture: disabled",
+        ));
+
+        match presence(Some(empty)).await {
+            AgyLoginPresence::Absent(not_found) => {
+                assert_eq!(not_found.checked.len(), 3, "{not_found}; {}", fx.context());
+                let refusal = one_shot_no_login_refusal(&not_found);
+                assert!(
+                    refusal.starts_with("agy: no login found (checked OS keyring")
+                        && refusal.ends_with(
+                            "run `agy` once on this host and complete its browser sign-in"
+                        ),
+                    "{refusal}"
+                );
+            }
+            other => panic!(
+                "NotFound and no files is Absent, got {other:?}; {}",
+                fx.context()
+            ),
+        }
+        assert!(matches!(
+            presence(Some(no_bus)).await,
+            AgyLoginPresence::Absent(_)
+        ));
+        assert!(matches!(presence(None).await, AgyLoginPresence::Absent(_)));
+        assert_eq!(
+            presence(Some(entry)).await,
+            AgyLoginPresence::Present(AgyCredentialLocation::Keyring),
+            "a keyring-only login is never refused"
+        );
+        for unknown in [locked, timeout, disabled] {
+            match presence(Some(unknown)).await {
+                AgyLoginPresence::Unknown(reason) => {
+                    assert!(reason.contains("keyring unavailable: fixture"), "{reason}")
+                }
+                other => panic!("an unavailable keyring is Unknown, got {other:?}"),
+            }
+        }
+
+        // An invalid file is still no login; a valid one is a login.
+        fx.write_cli(r#"{"access_token":"fixture-not-a-stored-token"}"#);
+        assert!(matches!(
+            presence(Some(empty)).await,
+            AgyLoginPresence::Absent(_)
+        ));
+        fx.write_jetski(&stored_token("fixture-jetski-access"));
+        for keyring in [Some(empty), Some(locked), Some(no_bus), None] {
+            assert!(
+                matches!(
+                    presence(keyring).await,
+                    AgyLoginPresence::Present(AgyCredentialLocation::JetskiTokenFile(_))
+                ),
+                "a valid token file is a login; {}",
+                fx.context()
+            );
+        }
+    }
+
     /// `locate` reports a keyring entry without reading it, and otherwise
     /// falls back to the validated files with the same reasons as `resolve`.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn antigravity_resolver_locate_does_not_need_the_secret() {
         let fx = ResolverFixture::new("resolver-locate");
         // An entry whose value would not validate still counts as present:
@@ -1457,6 +1646,7 @@ mod tests {
 
     /// `extract_credentials` reads an explicit home and never the keyring.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn antigravity_extract_credentials_reads_both_files_under_home() {
         let home = tempfile::tempdir().expect("tempdir");
         let agent = AntiGravityAgent::new();
@@ -1614,6 +1804,7 @@ mod google_oauth_tests {
     use super::*;
 
     #[test]
+    #[serial_test::parallel(env)]
     fn extract_finds_distinct_installed_app_secrets_in_order() {
         // A synthetic buffer: the prefix is built from parts so no
         // secret-shaped literal appears in the source.
@@ -1634,8 +1825,9 @@ mod google_oauth_tests {
         let found = extract_google_oauth_secrets(&buf);
         assert_eq!(found, vec![a, b]);
 
-        let client = ah_credentials::google_login::AgyOauthClient::new(
+        let client = ah_credentials::google_login::GoogleOauthClient::new(
             None,
+            ah_credentials::google_login::AGY_CONSUMER_CLIENT_ID,
             &serde_json::Value::from(found),
         )
         .expect("a client from the candidates");
@@ -1647,8 +1839,9 @@ mod google_oauth_tests {
 
         assert!(extract_google_oauth_secrets(b"nothing here").is_empty());
         assert!(
-            ah_credentials::google_login::AgyOauthClient::new(
+            ah_credentials::google_login::GoogleOauthClient::new(
                 None,
+                ah_credentials::google_login::AGY_CONSUMER_CLIENT_ID,
                 &serde_json::Value::from(Vec::<String>::new())
             )
             .is_none()
@@ -1659,6 +1852,7 @@ mod google_oauth_tests {
     /// is directly followed by a lowercase word and two secrets are adjacent.
     /// Each is cut at its fixed length, never extended into the neighbour.
     #[test]
+    #[serial_test::parallel(env)]
     fn extract_cuts_secrets_out_of_adjacent_go_string_literals() {
         let prefix = AGY_OAUTH_SECRET_PREFIX;
         let a = format!("{prefix}a1Bc2de-fGh3IjKlM4nOpQrS5tU6");

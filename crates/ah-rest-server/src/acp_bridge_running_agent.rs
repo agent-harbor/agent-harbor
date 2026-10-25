@@ -153,6 +153,7 @@ mod tests {
     // requires a live subprocess and IO task, so end-to-end behaviour
     // is covered by the integration tests in the acp_bridge module.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn keystrokes_not_supported() {
         // Build a minimal handle stub. We can't construct AcpAgentHandle
         // without spawning a process; this test asserts the dispatch

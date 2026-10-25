@@ -240,8 +240,10 @@ pub fn agent_harbor_state_roots(
     roots
 }
 
-/// The sensitive entries inside one state root.
-fn entries_of_state_root(root: &Path) -> impl Iterator<Item = PathBuf> + '_ {
+/// The sensitive entries inside one state root (a directory Agent Harbor
+/// keeps a database in): the files of [`SENSITIVE_STATE_FILE_NAMES`] and the
+/// directories of [`SENSITIVE_STATE_DIR_NAMES`].
+pub fn entries_of_state_root(root: &Path) -> impl Iterator<Item = PathBuf> + '_ {
     SENSITIVE_STATE_FILE_NAMES
         .iter()
         .chain(SENSITIVE_STATE_DIR_NAMES)
@@ -313,6 +315,278 @@ pub fn agent_harbor_sensitive_paths_on_host(
 /// environment: what every sandbox launched from this process hides.
 pub fn host_agent_harbor_sensitive_paths() -> Vec<PathBuf> {
     agent_harbor_sensitive_paths_on_host(StatePlatform::current(), &|key| std::env::var_os(key))
+}
+
+/// The file name of the step-up factor store (SDS6), kept beside the daemon
+/// database.
+pub const STEP_UP_FACTORS_FILE_NAME: &str = "step-up-factors.json";
+
+/// An empty, valid step-up factor store: format version 1, nothing enrolled.
+///
+/// A sandbox launch writes it where the daemon it talks to would load its
+/// factor file and none exists yet, so that the hiding of the sensitive set
+/// has a file to cover (a mount can only cover an existing path) and a
+/// sandboxed workload cannot create one of its own there. The daemon loads it
+/// exactly like a missing file; `ah_rest_server::data_access::step_up` has the
+/// test that keeps the two in step.
+pub const EMPTY_STEP_UP_FACTORS: &str = "{\"version\":1}";
+
+/// Agent Harbor's configuration and trust anchors that a sandboxed workload
+/// must not be able to change (SDS7 review).
+///
+/// `specs/Sensitive-Data-Sources.md` § "Configuration": only the user's and
+/// the organization's layers may widen `[data-sources]` and `[step-up]`. A
+/// workload that could write the user's layer could offer itself a source on
+/// a later launch, and one that could write the step-up factor file could
+/// enroll a factor of its own. Repository and workspace layers stay writable
+/// (they are in the workspace) because they only narrow.
+///
+/// A path that does not exist is listed too: the launcher creates it first
+/// ([`AgentHarborProtectedConfig::ensure_exist`]), because a mount can only
+/// protect an existing path and a missing one is exactly what a workload
+/// would create. Every path in the set belongs to the user's own Agent Harbor
+/// configuration or to the daemon the launch talks to, so creating one never
+/// writes into another checkout's or another daemon's directory.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct AgentHarborProtectedConfig {
+    /// Agent Harbor's own user configuration directories
+    /// (`$XDG_CONFIG_HOME/agent-harbor`, default `~/.config/agent-harbor`,
+    /// which `config_core::paths` honours on every OS): read-only in the
+    /// sandbox, with everything in them (the user `config.toml`, the
+    /// credential registry, keys).
+    pub config_dirs: Vec<PathBuf>,
+    /// User configuration files that live in a directory holding other state
+    /// too, so only the file is protected: `$AH_HOME/config.toml`, the
+    /// `AH_USER_CONFIG_LOCATION` target and the macOS and Windows platform
+    /// files. Created empty when missing (an empty file is an empty layer).
+    pub config_files: Vec<PathBuf>,
+    /// The step-up factor file of the daemon this launch talks to, beside its
+    /// database ([`daemon_database_dir`]). It is in the hidden set already;
+    /// created as [`EMPTY_STEP_UP_FACTORS`] when missing.
+    pub daemon_step_up_factors: Option<PathBuf>,
+}
+
+impl AgentHarborProtectedConfig {
+    /// Every protected path, directories first.
+    pub fn all(&self) -> impl Iterator<Item = &PathBuf> {
+        self.config_dirs
+            .iter()
+            .chain(&self.config_files)
+            .chain(&self.daemon_step_up_factors)
+    }
+
+    /// Create each protected path that does not exist: directories (and the
+    /// parents of files) owner-only, configuration files empty, the factor
+    /// file as [`EMPTY_STEP_UP_FACTORS`]. An existing path is left exactly as
+    /// it is, a symbolic link included, and a file is created with `O_EXCL`,
+    /// so nothing is ever overwritten.
+    ///
+    /// # Errors
+    ///
+    /// The first path that could not be created. The caller must not start a
+    /// sandbox then: the workload could create the path itself.
+    pub fn ensure_exist(&self) -> std::io::Result<()> {
+        for dir in &self.config_dirs {
+            create_private_dir_all(dir)?;
+        }
+        for file in &self.config_files {
+            create_file_if_missing(file, b"")?;
+        }
+        if let Some(file) = &self.daemon_step_up_factors {
+            create_file_if_missing(file, EMPTY_STEP_UP_FACTORS.as_bytes())?;
+        }
+        Ok(())
+    }
+}
+
+fn with_path(path: &Path, error: std::io::Error) -> std::io::Error {
+    std::io::Error::new(error.kind(), format!("{}: {error}", path.display()))
+}
+
+fn create_private_dir_all(dir: &Path) -> std::io::Result<()> {
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt as _;
+        builder.mode(0o700);
+    }
+    builder.create(dir).map_err(|e| with_path(dir, e))
+}
+
+fn create_file_if_missing(file: &Path, content: &[u8]) -> std::io::Result<()> {
+    // `symlink_metadata`: a dangling link is an existing path, which the
+    // sandbox protects as it is rather than creating its target.
+    if std::fs::symlink_metadata(file).is_ok() {
+        return Ok(());
+    }
+    if let Some(parent) = file.parent() {
+        create_private_dir_all(parent)?;
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+    match options.open(file) {
+        Ok(mut created) => {
+            use std::io::Write as _;
+            created.write_all(content).map_err(|e| with_path(file, e))
+        }
+        // Created meanwhile (another launch): it exists, which is the point.
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+        Err(e) => Err(with_path(file, e)),
+    }
+}
+
+/// Where a `user-config-location` value (from `AH_USER_CONFIG_LOCATION` or
+/// the system file's key) puts the user configuration file, as
+/// `config_core::paths::resolve_user_config_path` reads it: `platform`,
+/// `xdg`, `~/…` or an absolute path. `None` for a value it rejects (which
+/// falls back to the platform default, protected anyway).
+fn user_config_location(
+    value: &str,
+    platform: StatePlatform,
+    env: EnvLookup<'_>,
+    home: Option<&Path>,
+) -> Option<PathBuf> {
+    match value.trim() {
+        "platform" => platform_user_config_file(platform, env, home),
+        "xdg" => xdg_config_dir(env, home).map(|dir| dir.join("config.toml")),
+        other => {
+            if let Some(rest) = other.strip_prefix("~/").filter(|rest| !rest.is_empty()) {
+                home.map(|home| home.join(rest))
+            } else {
+                let path = PathBuf::from(other);
+                looks_absolute(&path).then_some(path)
+            }
+        }
+    }
+}
+
+/// `$XDG_CONFIG_HOME/agent-harbor`, default `~/.config/agent-harbor`.
+fn xdg_config_dir(env: EnvLookup<'_>, home: Option<&Path>) -> Option<PathBuf> {
+    absolute_var(env, "XDG_CONFIG_HOME")
+        .or_else(|| home.map(|h| h.join(".config")))
+        .map(|config| config.join(APP_DIR_NAME))
+}
+
+/// The per-platform user configuration file
+/// (`config_core::paths::platform_user_config_path`).
+fn platform_user_config_file(
+    platform: StatePlatform,
+    env: EnvLookup<'_>,
+    home: Option<&Path>,
+) -> Option<PathBuf> {
+    match platform {
+        StatePlatform::Linux => xdg_config_dir(env, home).map(|dir| dir.join("config.toml")),
+        StatePlatform::MacOs => home.map(|h| {
+            h.join("Library")
+                .join("Application Support")
+                .join(APP_DIR_NAME)
+                .join("config.toml")
+        }),
+        StatePlatform::Windows => {
+            absolute_var(env, "APPDATA").map(|a| a.join(APP_DIR_NAME).join("config.toml"))
+        }
+    }
+}
+
+/// The user's home directory as each platform's path code reads it.
+fn home_dir(platform: StatePlatform, env: EnvLookup<'_>) -> Option<PathBuf> {
+    match platform {
+        StatePlatform::Windows => {
+            absolute_var(env, "USERPROFILE").or_else(|| absolute_var(env, "HOME"))
+        }
+        StatePlatform::Linux | StatePlatform::MacOs => absolute_var(env, "HOME"),
+    }
+}
+
+/// The directory the daemon keeps its database in, and so its step-up factor
+/// file (`ah_cli::daemon::runtime` puts it beside the database): the mirror of
+/// `ah_local_db::Database::default_daemon_path`, in its order.
+/// `AH_DAEMON_DB_PATH`'s directory, else `AH_HOME`, else the platform data
+/// directory (`$XDG_DATA_HOME/agent-harbor`, default
+/// `~/.local/share/agent-harbor`; `~/Library/Application
+/// Support/agent-harbor`; `%APPDATA%\agent-harbor`) with a development
+/// build's worktree suffix appended when there is one
+/// ([`crate::workspace::get_worktree_suffix`]).
+///
+/// Empty and relative values of the two overrides are skipped, as in
+/// [`agent_harbor_state_roots`]: a relative value names a different file for
+/// every working directory, so there is no one path to protect.
+pub fn daemon_database_dir(
+    platform: StatePlatform,
+    env: EnvLookup<'_>,
+    worktree_suffix: Option<&str>,
+) -> Option<PathBuf> {
+    if let Some(db) = absolute_var(env, "AH_DAEMON_DB_PATH") {
+        return db.parent().map(Path::to_path_buf);
+    }
+    if let Some(ah_home) = absolute_var(env, "AH_HOME") {
+        return Some(ah_home);
+    }
+    let home = home_dir(platform, env);
+    let base = match platform {
+        StatePlatform::Linux => absolute_var(env, "XDG_DATA_HOME")
+            .or_else(|| home.map(|h| h.join(".local").join("share"))),
+        StatePlatform::MacOs => home.map(|h| h.join("Library").join("Application Support")),
+        StatePlatform::Windows => absolute_var(env, "APPDATA"),
+    }?;
+    let app = base.join(APP_DIR_NAME);
+    Some(match worktree_suffix.filter(|suffix| !suffix.is_empty()) {
+        Some(suffix) => app.join(suffix),
+        None => app,
+    })
+}
+
+/// The configuration and trust anchors to protect on `platform`, resolved
+/// through `env`, without touching the filesystem.
+///
+/// `system_user_config_location` is the system file's `user-config-location`
+/// key, which the caller reads (it is the only input that needs I/O), and
+/// `worktree_suffix` is a development build's per-worktree suffix (`None` in
+/// a release build), as the daemon the launch talks to resolves it.
+///
+/// Every location the user layer can come from is included, not only the one
+/// in force: the daemon resolves its own, and a workload must not be able to
+/// write one that a later change of `AH_HOME` or of the key would select.
+/// The step-up factor file is the one of the daemon this environment resolves
+/// ([`daemon_database_dir`]), and only that one: that daemon loads no other,
+/// and creating a placeholder anywhere else would write into another daemon's
+/// (in a development build, another checkout's) directory.
+pub fn agent_harbor_protected_config(
+    platform: StatePlatform,
+    env: EnvLookup<'_>,
+    system_user_config_location: Option<&str>,
+    worktree_suffix: Option<&str>,
+) -> AgentHarborProtectedConfig {
+    let mut out = AgentHarborProtectedConfig::default();
+    let home = home_dir(platform, env);
+    let home = home.as_deref();
+
+    if let Some(dir) = xdg_config_dir(env, home) {
+        push_unique(&mut out.config_dirs, dir);
+    }
+    let mut files = Vec::new();
+    files.extend(platform_user_config_file(platform, env, home));
+    files.extend(absolute_var(env, "AH_HOME").map(|h| h.join("config.toml")));
+    let location = env("AH_USER_CONFIG_LOCATION").map(|v| v.to_string_lossy().into_owned());
+    for value in location.as_deref().into_iter().chain(system_user_config_location) {
+        files.extend(user_config_location(value, platform, env, home));
+    }
+    for file in files {
+        // A file inside a protected directory is protected with it.
+        if !out.config_dirs.iter().any(|dir| file.starts_with(dir)) {
+            push_unique(&mut out.config_files, file);
+        }
+    }
+
+    out.daemon_step_up_factors = daemon_database_dir(platform, env, worktree_suffix)
+        .map(|dir| dir.join(STEP_UP_FACTORS_FILE_NAME));
+    out
 }
 
 #[cfg(test)]
@@ -487,6 +761,265 @@ mod tests {
         assert!(
             !set.iter().any(|p| p.starts_with(root.join("recordings").join("session-1"))),
             "recordings/ is not scanned as a worktree: {set:?}"
+        );
+    }
+
+    fn protected(
+        platform: StatePlatform,
+        pairs: &[(&str, &str)],
+        system_key: Option<&str>,
+        worktree_suffix: Option<&str>,
+    ) -> AgentHarborProtectedConfig {
+        let env = env_of(pairs);
+        agent_harbor_protected_config(
+            platform,
+            &|key| env.get(key).cloned(),
+            system_key,
+            worktree_suffix,
+        )
+    }
+
+    fn factors(path: &str) -> Option<PathBuf> {
+        Some(PathBuf::from(path))
+    }
+
+    /// SDS7 review: on Linux the whole Agent Harbor configuration directory
+    /// is protected (the user `config.toml` is inside it, so it is not listed
+    /// again), and the factor file beside the default daemon database.
+    #[test]
+    fn linux_protects_the_config_directory_and_the_daemon_factor_file() {
+        let set = protected(StatePlatform::Linux, &[("HOME", "/home/u")], None, None);
+        assert_eq!(
+            set.config_dirs,
+            vec![PathBuf::from("/home/u/.config/agent-harbor")]
+        );
+        assert!(set.config_files.is_empty(), "{set:?}");
+        assert_eq!(
+            set.daemon_step_up_factors,
+            factors("/home/u/.local/share/agent-harbor/step-up-factors.json")
+        );
+        let xdg = protected(
+            StatePlatform::Linux,
+            &[
+                ("HOME", "/home/u"),
+                ("XDG_CONFIG_HOME", "/cfg"),
+                ("XDG_DATA_HOME", "/data"),
+            ],
+            None,
+            None,
+        );
+        assert_eq!(xdg.config_dirs, vec![PathBuf::from("/cfg/agent-harbor")]);
+        assert_eq!(
+            xdg.daemon_step_up_factors,
+            factors("/data/agent-harbor/step-up-factors.json")
+        );
+    }
+
+    /// Exactly one factor file is protected: the one of the daemon the same
+    /// environment resolves, in `Database::default_daemon_path`'s order
+    /// (`AH_DAEMON_DB_PATH`, `AH_HOME`, the data directory with a development
+    /// build's worktree suffix). The others belong to other daemons, and a
+    /// launch must not create files in their directories.
+    #[test]
+    fn only_the_factor_file_of_the_launchs_daemon_is_protected() {
+        let all = [
+            ("HOME", "/home/u"),
+            ("AH_HOME", "/ah"),
+            ("AH_DAEMON_DB_PATH", "/db/d.sqlite"),
+        ];
+        let suffix = Some("agent-harbor-1a2b3c4d");
+        assert_eq!(
+            protected(StatePlatform::Linux, &all, None, suffix).daemon_step_up_factors,
+            factors("/db/step-up-factors.json")
+        );
+        assert_eq!(
+            protected(StatePlatform::Linux, &all[..2], None, suffix).daemon_step_up_factors,
+            factors("/ah/step-up-factors.json")
+        );
+        assert_eq!(
+            protected(StatePlatform::Linux, &all[..1], None, suffix).daemon_step_up_factors,
+            factors("/home/u/.local/share/agent-harbor/agent-harbor-1a2b3c4d/step-up-factors.json")
+        );
+        // Empty and relative overrides name no one file and are skipped, as
+        // in the hidden set; an empty suffix is no suffix.
+        let unusable = [
+            ("HOME", "/home/u"),
+            ("AH_HOME", ""),
+            ("AH_DAEMON_DB_PATH", "relative.sqlite"),
+        ];
+        assert_eq!(
+            protected(StatePlatform::Linux, &unusable, None, Some("")).daemon_step_up_factors,
+            factors("/home/u/.local/share/agent-harbor/step-up-factors.json")
+        );
+        // Without a home or a data directory there is nothing to protect.
+        assert_eq!(
+            protected(StatePlatform::Linux, &[], None, None).daemon_step_up_factors,
+            None
+        );
+    }
+
+    /// Every location the user layer can be moved to is protected, whichever
+    /// is in force: `AH_HOME`, `AH_USER_CONFIG_LOCATION` (`~/…`, absolute,
+    /// `xdg`) and the system file's key; a rejected value adds nothing.
+    #[test]
+    fn every_user_config_location_is_protected() {
+        let set = protected(
+            StatePlatform::Linux,
+            &[
+                ("HOME", "/home/u"),
+                ("AH_HOME", "/ah"),
+                ("AH_USER_CONFIG_LOCATION", "~/dotfiles/ah.toml"),
+            ],
+            Some("/srv/ah/user.toml"),
+            None,
+        );
+        for expected in [
+            "/ah/config.toml",
+            "/home/u/dotfiles/ah.toml",
+            "/srv/ah/user.toml",
+        ] {
+            assert!(
+                set.config_files.contains(&PathBuf::from(expected)),
+                "missing {expected}: {set:?}"
+            );
+        }
+        // `xdg` and `platform` name the protected directory's file on Linux.
+        for value in ["xdg", "platform", "relative/path.toml", "~"] {
+            let set = protected(
+                StatePlatform::Linux,
+                &[("HOME", "/home/u"), ("AH_USER_CONFIG_LOCATION", value)],
+                None,
+                None,
+            );
+            assert!(set.config_files.is_empty(), "{value}: {set:?}");
+        }
+    }
+
+    /// macOS and Windows keep the user `config.toml` in a directory that
+    /// also holds state, so only the file is protected there.
+    #[test]
+    fn macos_and_windows_protect_the_platform_config_file() {
+        let mac = protected(StatePlatform::MacOs, &[("HOME", "/Users/u")], None, None);
+        let app = PathBuf::from("/Users/u/Library/Application Support/agent-harbor");
+        assert_eq!(mac.config_files, vec![app.join("config.toml")]);
+        assert_eq!(
+            mac.daemon_step_up_factors,
+            Some(app.join("step-up-factors.json"))
+        );
+        let win = protected(
+            StatePlatform::Windows,
+            &[
+                ("USERPROFILE", r"C:\Users\u"),
+                ("APPDATA", r"C:\Users\u\AppData\Roaming"),
+            ],
+            None,
+            None,
+        );
+        let roaming = PathBuf::from(r"C:\Users\u\AppData\Roaming").join("agent-harbor");
+        assert_eq!(win.config_files, vec![roaming.join("config.toml")]);
+        assert_eq!(
+            win.daemon_step_up_factors,
+            Some(roaming.join("step-up-factors.json"))
+        );
+    }
+
+    /// `ensure_exist` creates what is missing (the factor file as the empty
+    /// store, configuration files empty, directories owner-only) and never
+    /// touches what exists, a dangling link included.
+    #[test]
+    fn ensure_exist_creates_only_what_is_missing() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let link = dir.path().join("link").join("config.toml");
+        std::fs::create_dir_all(link.parent().unwrap()).expect("mkdir");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(dir.path().join("nowhere"), &link).expect("link");
+        let fresh = dir.path().join("fresh").join(STEP_UP_FACTORS_FILE_NAME);
+        let set = AgentHarborProtectedConfig {
+            config_dirs: vec![dir.path().join("cfg").join("agent-harbor")],
+            config_files: vec![dir.path().join("ah-home").join("config.toml"), link.clone()],
+            daemon_step_up_factors: Some(fresh.clone()),
+        };
+        set.ensure_exist().expect("ensure");
+        set.ensure_exist().expect("idempotent");
+        assert!(set.config_dirs[0].is_dir());
+        assert_eq!(std::fs::read(&set.config_files[0]).expect("read"), b"");
+        assert_eq!(
+            std::fs::read_to_string(&fresh).expect("read"),
+            EMPTY_STEP_UP_FACTORS
+        );
+        // An existing factor file (enrolled factors) is never rewritten.
+        let existing = dir.path().join("data").join(STEP_UP_FACTORS_FILE_NAME);
+        std::fs::create_dir_all(existing.parent().unwrap()).expect("mkdir");
+        std::fs::write(&existing, b"{\"version\":1,\"invented\":true}").expect("seed");
+        AgentHarborProtectedConfig {
+            daemon_step_up_factors: Some(existing.clone()),
+            ..AgentHarborProtectedConfig::default()
+        }
+        .ensure_exist()
+        .expect("ensure existing");
+        assert_eq!(
+            std::fs::read(&existing).expect("read"),
+            b"{\"version\":1,\"invented\":true}"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            assert!(std::fs::symlink_metadata(&link).expect("link").file_type().is_symlink());
+            assert!(
+                !dir.path().join("nowhere").exists(),
+                "a link's target is not created"
+            );
+            let mode = |p: &Path| std::fs::metadata(p).expect("meta").permissions().mode() & 0o777;
+            assert_eq!(mode(&set.config_dirs[0]), 0o700);
+            assert_eq!(mode(&fresh), 0o600);
+        }
+    }
+
+    /// A launch writes nothing into another daemon's directory: with a
+    /// development build's per-worktree daemon directories present beside the
+    /// launch's own, `ensure_exist` creates only the launch's daemon's factor
+    /// file and leaves the others' directories exactly as they were.
+    #[test]
+    fn ensure_exist_writes_nothing_into_other_daemon_directories() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let data = dir.path().join("data");
+        let root = data.join(APP_DIR_NAME);
+        let other = root.join("other-checkout-5e6f7a8b");
+        std::fs::create_dir_all(&other).expect("mkdir");
+        std::fs::write(other.join("daemon.sqlite"), b"").expect("seed");
+        let env = env_of(&[
+            ("HOME", &dir.path().join("home").to_string_lossy()),
+            ("XDG_DATA_HOME", &data.to_string_lossy()),
+        ]);
+        let set = agent_harbor_protected_config(
+            StatePlatform::Linux,
+            &|key| env.get(key).cloned(),
+            None,
+            Some("this-checkout-1a2b3c4d"),
+        );
+        set.ensure_exist().expect("ensure");
+        let own = root.join("this-checkout-1a2b3c4d").join(STEP_UP_FACTORS_FILE_NAME);
+        assert_eq!(set.daemon_step_up_factors.as_ref(), Some(&own));
+        assert!(own.is_file());
+        let names = |d: &Path| {
+            let mut names: Vec<_> = std::fs::read_dir(d)
+                .expect("read_dir")
+                .map(|e| e.expect("entry").file_name())
+                .collect();
+            names.sort();
+            names
+        };
+        assert_eq!(
+            names(&other),
+            vec![std::ffi::OsString::from("daemon.sqlite")]
+        );
+        assert_eq!(
+            names(&root),
+            vec![
+                std::ffi::OsString::from("other-checkout-5e6f7a8b"),
+                std::ffi::OsString::from("this-checkout-1a2b3c4d"),
+            ],
+            "nothing is created at the data root either"
         );
     }
 }

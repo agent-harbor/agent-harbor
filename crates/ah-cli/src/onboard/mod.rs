@@ -126,20 +126,28 @@ fn record_autostart_intent(target: &std::path::Path, enabled: bool) -> anyhow::R
 fn record_remote_server_if_unset(target: &std::path::Path, server: &str) -> anyhow::Result<()> {
     const KEY: &str = "remote-server";
 
-    if target.exists() {
-        let existing = std::fs::read_to_string(target)?;
-        if let Ok(document) = existing.parse::<toml::Value>() {
-            let already_set = document.get(KEY).is_some()
-                // The wizard writes its own keys under `[general]`, which the
-                // loader hoists to the root, so a value there counts as set.
-                || document.get("general").and_then(|g| g.get(KEY)).is_some();
-            if already_set {
-                return Ok(());
-            }
+    // The check is part of the patch, so it is re-made on the file as it is at
+    // commit time: a value another writer put there in the meantime is kept
+    // (Self-Hosted-Fleet M9, compare-and-swap commit).
+    let edit = |document: &mut config_core::writer::toml_edit::Document| -> anyhow::Result<()> {
+        let already_set = document.get(KEY).is_some()
+            // The wizard writes its own keys under `[general]`, which the
+            // loader hoists to the root, so a value there counts as set.
+            || document
+                .get("general")
+                .and_then(|general| general.as_table_like())
+                .is_some_and(|general| general.get(KEY).is_some());
+        if !already_set {
+            config_core::writer::set_dotted_item(
+                document,
+                KEY,
+                &toml::Value::String(server.to_owned()),
+            )?;
         }
-    }
-
-    crate::config_commands::write_config_key(target, KEY, toml::Value::String(server.to_owned()))
+        Ok(())
+    };
+    config_core::writer::edit_config_cas(target, &edit, &config_core::writer::CasOptions::default())
+        .map(|_| ())
 }
 
 /// Whether an earlier run recorded that the user skipped signing in.
@@ -376,7 +384,54 @@ fn print_header() {
 #[cfg(test)]
 mod tests {
 
+    /// Self-Hosted-Fleet M9: the onboarding writers commit patches through the
+    /// compare-and-swap writer. A comment and an unrelated key survive, and a
+    /// `remote-server` an editor writes inside the race window wins over the
+    /// wizard's default, because the "is it set?" check is re-made on the file
+    /// as it is at commit time.
     #[test]
+    #[serial_test::parallel(env)]
+    fn test_onboard_writes_keep_comments_and_a_concurrent_remote_server() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, "# mine\nui = \"tui\" # keep\n").expect("seed");
+
+        config_core::writer::test_hooks::with_external_edit_before_publish(
+            |target| {
+                let text = std::fs::read_to_string(target).unwrap();
+                std::fs::write(
+                    target,
+                    format!("remote-server = \"editor.example\"\n{text}"),
+                )
+                .unwrap();
+            },
+            || record_remote_server_if_unset(&path, "agent-harbor.com"),
+        )
+        .expect("write");
+        record_sign_in_skip(&path).expect("record skip");
+        record_autostart_intent(&path, true).expect("record autostart");
+
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            text.contains("# mine") && text.contains("ui = \"tui\" # keep"),
+            "{text}"
+        );
+        let after: toml::Value = text.parse().expect("valid TOML");
+        assert_eq!(
+            after.get("remote-server").and_then(|v| v.as_str()),
+            Some("editor.example"),
+            "the concurrent writer's server is kept and not overwritten:\n{text}"
+        );
+        assert_eq!(
+            after["general"][SIGN_IN_SKIPPED_KEY].as_bool(),
+            Some(true),
+            "{text}"
+        );
+        assert_eq!(after["daemon"]["autostart"].as_bool(), Some(true), "{text}");
+    }
+
+    #[test]
+    #[serial_test::parallel(env)]
     fn test_onboard_does_not_overwrite_existing_remote_server() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("config.toml");
@@ -431,6 +486,7 @@ mod tests {
     /// registration. A string here would break the feature silently — nothing
     /// errors, the machine just quietly stops starting at login.
     #[test]
+    #[serial_test::parallel(env)]
     fn the_autostart_intent_is_written_as_a_boolean_not_a_string() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("config.toml");
@@ -457,6 +513,7 @@ mod tests {
 
     /// Ensure the header function doesn't panic (smoke test).
     #[test]
+    #[serial_test::parallel(env)]
     fn test_print_header_does_not_panic() {
         // Captures stdout in tests; just verifying no crash.
         print_header();

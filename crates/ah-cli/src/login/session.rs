@@ -384,6 +384,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn roundtrip_and_idempotent_upsert() {
         let dir = tempdir().unwrap();
         let path = SessionStore::path_in(dir.path());
@@ -408,6 +409,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    #[serial_test::parallel(env)]
     fn saved_file_is_0600() {
         let dir = tempdir().unwrap();
         let path = SessionStore::path_in(dir.path());
@@ -419,6 +421,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn debug_never_renders_the_tokens() {
         let mut entry = sample("https://a");
         entry.access_token = "secret-access".to_string();
@@ -430,6 +433,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn a_url_finds_its_session_with_or_without_a_trailing_slash() {
         let mut store = SessionStore::default();
         store.upsert(sample("http://127.0.0.1:8080"));
@@ -439,6 +443,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn effective_expiry_falls_back_to_the_jwt_exp_claim() {
         use base64::Engine as _;
         let encode = |value: serde_json::Value| {
@@ -465,6 +470,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn the_lock_is_exclusive_and_released_on_drop() {
         use fs2::FileExt as _;
         let dir = tempdir().unwrap();
@@ -483,6 +489,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn expiry_uses_skew() {
         let e = sample("https://a"); // expires_at = 1000
         assert!(!e.is_access_token_expired(900));

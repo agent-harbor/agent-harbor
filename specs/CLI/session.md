@@ -39,6 +39,67 @@ A `@VERSION` other than `latest` is refused rather than dropped: a local launch
 runs the agent binary that is installed and cannot select a version, so
 silently ignoring the pin would hand the caller an agent it did not ask for.
 
+**Which priority.** `--priority <urgent|high|normal|low>` sets the new session's
+priority ([Inbox-Prioritization.md](../Inbox-Prioritization.md#session-priority)).
+It is precedence-participating: `--priority` > `AH_PRIORITY` > `[inbox]
+default-priority` ([Configuration.md](../Configuration.md#inbox-section)), and
+`normal` when none is set. `ah task`, `ah agent start` and the direct launchers
+take the same flag.
+
+The level is stored on the session's record, and the launch writes that record
+before the agent starts: a `--detach` launch registers the session before it
+spawns its child, and a recorded foreground launch (the default) registers it
+before its recorder starts, so either session can be changed afterwards with
+`ah session priority`. Two launch shapes create **no** session record of their
+own: a launch with `--no-record`, and `ah agent start`. Both validate every layer
+and refuse an invalid level, and both answer one question the same way — does
+something else hold the session record they run inside?
+
+- A recorder reports the session to a task manager (`AH_TASK_MANAGER_SOCKET`,
+  which `ah agent record` exports with the session's `AH_SESSION_ID`; or
+  `ah agent start --task-manager-socket`): this is how a local task manager and
+  the daemon's executor run every agent, as
+  `ah agent record … -- ah <agent> --no-record …`. The socket's owner created
+  the session with its level. When
+  the recorder reports to the local daemon and the daemon has no row for the
+  session yet — a bare `ah agent record --task-manager-socket <daemon socket>` —
+  the launch registers the row with its level before the agent starts. An
+  explicit `--priority` that the record does not carry is reported as not
+  applied; an inherited `AH_PRIORITY` or configured default is not.
+- A Direct API base URL, a detached launch's child, or the `--no-record` child
+  of a recorded launch: the remote server or the launcher created the record
+  with the level.
+- Otherwise — a `--no-record` launch or `ah agent start` run on its own — no
+  session list, inbox or `ah session priority` can see the session, so it cannot
+  store a level; when a layer set one the launch prints, on stderr,
+  `warning: session priority <level> (from <layer>) is not stored: …` and runs.
+
+### ah session priority
+
+```text
+ah session priority <SESSION_ID> <LEVEL> [OPTIONS]
+
+DESCRIPTION: Change a session's priority
+
+OPTIONS:
+  --remote-server <URL>       REST server to address (default: the local daemon)
+  --api-key <KEY>             API key for the REST server
+  --bearer-token <TOKEN>      Bearer token for the REST server
+  --team <TEAM>               Active team for the request
+
+ARGUMENTS:
+  SESSION_ID                  The session to change (an id prefix is accepted)
+  LEVEL                       urgent, high, normal or low
+```
+
+Sends `PATCH /api/v1/sessions/{id}` with `{ "priority": "<LEVEL>" }` and prints
+the new level (the updated session with the global `--json`). A change is
+recorded on the session's timeline as a `priority_changed` event (`from`, `to`,
+`by`) and broadcast over SSE, so every open view re-sorts; setting the level the
+session already has records nothing. An unknown level is refused before any
+request is sent. A fork or a child session took its parent's level when it was
+created and is not affected by later changes to the parent.
+
 ### ah session list
 
 ```text
@@ -145,6 +206,7 @@ ah session attach <SESSION_ID> [--read-only] [--server <NAME|URL>]
                                [--backlog <screen|N|none>] [--token <TOKEN>]
                                [--split <none|horizontal|vertical|auto>]
                                [--title <TITLE>] [--multiplexer <MULTIPLEXER>]
+                               [--connect-timeout <DURATION>]
 ah session attach --running [--executor <ID>] [--server <NAME|URL>]
                             [--split <MODE>] [--multiplexer <MULTIPLEXER>]
                             [--read-only] [--backlog <screen|N|none>]
@@ -179,6 +241,12 @@ OPTIONS
                          server that has none yet. Idempotent. `--split`
                          defaults to `none` here.
   --executor <ID>        With --running: only sessions placed on this executor.
+  --connect-timeout <DURATION>
+                         How long the first connection to the server keeps
+                         being retried while it fails transiently (see FIRST
+                         CONNECTION): `30s`, `2m`, `500ms`, or seconds; `0`
+                         tries once. Default 30s; also read from
+                         AH_ATTACH_CONNECT_TIMEOUT.
 
 DESCRIPTION
   Attach your terminal to a running session's live terminal, wherever that
@@ -226,6 +294,30 @@ BEHAVIOR
     client reconnects by itself, with backoff capped at 30 s, also across a
     restart of the server, and the reattach repaints the screen.
 
+FIRST CONNECTION
+  Reaching a fleet session takes two requests before anything is on the
+  screen: the server is asked whether it has the session, then the terminal
+  WebSocket is opened. While either fails in a way that may pass by itself,
+  it is retried with capped exponential backoff (200 ms doubling to 2 s),
+  under one deadline for both (--connect-timeout, default 30 s); each attempt
+  is bounded at 10 s. Transient means:
+
+  - nothing is listening yet (connection refused), or the connection was
+    reset, aborted or timed out — a server still starting, or a machine so
+    loaded that the first loopback handshake misses;
+  - a `5xx` answer, e.g. `503` from a server or proxy that is starting.
+
+  An answer is final and fails at once with its own message: `401` (naming
+  `ah login` and `api_key_file`, after one renewal of a stored session),
+  `403`, `404` for a session the server does not have, a credential that
+  cannot be produced, a malformed URL or a TLS failure. When the deadline
+  passes the last failure is reported, with the attempt count. This matters
+  most for an attachment placed in a multiplexer pane (PLACEMENT), which
+  runs where nobody may be looking: an attach that gave up on its first
+  attempt left a pane — or, on GNU screen, no window at all — with no
+  attachment in it. Whatever ends an attach with an error is also written
+  to the log (`AH_LOG_FILE`, or the configured log file).
+
 ATTACH IS NOT A LOG VIEWER
   Attach connects to the PTY the agent runs under: the agent's own full-screen
   TUI is repainted in your terminal and your keystrokes drive it.
@@ -247,7 +339,9 @@ PLACEMENT (--split, --running)
   named (or the default this command would have used). It never receives a
   credential, on its command line or in its environment: it authenticates as
   any `ah` you start does (the session `ah login` stored, or the catalog
-  entry's `api_key_file`). For that reason --api-key, --bearer-token and
+  entry's `api_key_file`). It uses the default first-connection deadline
+  (FIRST CONNECTION), or AH_ATTACH_CONNECT_TIMEOUT where the multiplexer
+  passes it on. For that reason --api-key, --bearer-token and
   --token are refused with --split and --running.
 
   A pane already attached to the session is focused instead of duplicated. It

@@ -9,6 +9,7 @@ pub mod analytics;
 pub mod api_key_session;
 pub mod bindings;
 pub mod branches;
+pub mod breakage_reports;
 pub mod capabilities;
 pub mod chat_history;
 mod chat_install_access;
@@ -69,6 +70,7 @@ pub mod recording;
 pub mod recording_rpc;
 pub mod remote_view;
 pub mod repositories;
+pub mod session_import;
 // SC32 — RemoteRunningAgent REST endpoints (input/model/permissions).
 // `/sessions/{id}/stop` already exists; this module only adds the new ones.
 pub mod domain_approvals;

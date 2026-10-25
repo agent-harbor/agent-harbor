@@ -1707,13 +1707,12 @@ command is shown only if it has exactly the `ah credentials enroll --request <id
 > § WebUI dashboard. Implemented by the `AccountLimitsDashboard` component over
 > the framework-free view model
 > [account-limits-vm.ts](../webui/shared/src/viewmodel/account-limits-vm.ts)
-> (Account-Limits-Dashboard AL5). Nav label: **Account limits**.
+> (Account-Limits-Dashboard AL5, AL11b). Nav label: **Account limits**.
 
 One card per account of the credential registry, with every usage-limit window
 the account's provider enforces and the account's credential expiry. It is not
 a tab of the Credentials page, and it is unrelated to `/portal/usage` (Agent
-Harbor's own billing usage). The page is read-only until AL11 adds a
-**Refresh** button.
+Harbor's own billing usage).
 
 - **Order and filters.** Accounts are grouped by limit provider and listed by
   account id. A **Soonest available** toggle lists every account flat in the
@@ -1746,6 +1745,18 @@ Harbor's own billing usage). The page is read-only until AL11 adds a
   yet".
 - **States.** "No limit source" for a provider that exposes no limits (a state,
   not an error); "No limit observed yet" for an account nothing has observed.
+- **Refresh (AL11b).** Each card with a limit source has a **Refresh** button
+  (`POST /api/v1/account-limits/{account_id}/refresh`) and the toolbar a
+  **Refresh all** (`POST /api/v1/account-limits/refresh`); both send
+  `X-AH-Requested-With: webui`, which the daemon requires before it accepts the
+  session cookie on these POSTs. The button reads "Refreshing…" from the
+  request to `refresh_finished` (also for a refresh the CLI or another window
+  started), then a line under it says how it went in plain words ("Refreshed
+  from the provider API (5 windows)", "No refresh source yet for this
+  account"). A `409` gives the reason and, for a backoff or the per-host cap,
+  the time it ends ("Backing off until 14:32"), and the button waits until
+  then. The line is a polite live region and the button is `aria-disabled`, so
+  it keeps keyboard focus.
 - **Live updates.** The page reads `GET /api/v1/account-limits`, then
   subscribes to `GET /api/v1/account-limits/events` and applies
   `window_updated` / `credentials_updated` in place (an event for an account the

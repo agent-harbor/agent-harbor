@@ -407,6 +407,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn an_exact_match_wins_even_when_it_prefixes_others() {
         // `ses_1` is a prefix of `ses_12`, and is also shorter than the
         // minimum: the exact match must still win.
@@ -423,6 +424,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn a_unique_prefix_resolves_to_the_full_id() {
         // The eight characters the WebUI task feed shows.
         assert_eq!(
@@ -437,6 +439,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn an_ambiguous_prefix_lists_the_candidates() {
         let error = resolve("a7342e").expect_err("ambiguous");
         assert_eq!(
@@ -455,6 +458,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn an_ambiguity_error_is_bounded() {
         let many: Vec<String> = (0..25).map(|n| format!("abcd{n:04}")).collect();
         let error =
@@ -471,6 +475,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn no_match_leaves_the_argument_to_the_callers_not_found_path() {
         assert_eq!(resolve("ffffffff").expect("none"), None);
         assert_eq!(resolve("a7342e21.no-such-reviewer").expect("none"), None);
@@ -482,6 +487,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn a_child_id_resolves_from_a_short_parent_and_its_suffix() {
         let corner = format!("{PARENT}.corner-cases");
         assert_eq!(
@@ -514,6 +520,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn a_prefix_below_the_minimum_length_is_refused_by_policy() {
         // Unique today, refused anyway.
         let error = resolve("229").expect_err("too short");
@@ -538,6 +545,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn duplicate_candidates_from_two_sources_count_once() {
         let ids = [OTHER, OTHER];
         assert_eq!(
@@ -547,6 +555,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn only_a_canonical_uuid_skips_resolution() {
         assert!(is_full_session_id(PARENT));
         assert!(is_full_session_id(&format!("{PARENT}.corner-cases")));
@@ -566,6 +575,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn an_id_that_resolves_as_given_is_never_rewritten() {
         // `ses_1` names a session the server can `get` but does not list (or
         // the listing failed and a longer stored id remains): kept, and the
@@ -601,6 +611,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn a_hex_prefix_matches_case_insensitively_and_other_ids_do_not() {
         assert_eq!(
             resolve("A7342E21").expect("unique"),
@@ -621,6 +632,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn the_report_store_probe_distinguishes_present_absent_and_refused() {
         let dir = tempfile::tempdir().expect("tempdir");
         std::fs::write(dir.path().join("ses_1.json"), "{}").expect("write");
@@ -639,6 +651,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn the_report_store_yields_its_subject_ids() {
         let dir = tempfile::tempdir().expect("tempdir");
         std::fs::write(dir.path().join(format!("{OTHER}.json")), "{}").expect("write");
@@ -649,6 +662,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn the_short_form_counts_characters_and_never_splits_one() {
         assert_eq!(short_session_id("22996810-4865-47c2"), "22996810");
         assert_eq!(short_session_id("abc"), "abc");

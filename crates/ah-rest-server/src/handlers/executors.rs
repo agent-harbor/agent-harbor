@@ -710,6 +710,7 @@ mod tests {
 
     /// Verifies that hosts are correctly aggregated by OS.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_aggregate_availability_by_os() {
         let hosts = vec![
             AvailableHost::new("linux-01", OperatingSystem::Linux),
@@ -744,6 +745,7 @@ mod tests {
 
     /// Verifies OS filter works correctly.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_aggregate_availability_os_filter() {
         let hosts = vec![
             AvailableHost::new("linux-01", OperatingSystem::Linux),
@@ -766,6 +768,7 @@ mod tests {
 
     /// Verifies status filter works correctly.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_aggregate_availability_status_filter() {
         let mut unavailable = AvailableHost::new("linux-02", OperatingSystem::Linux);
         unavailable.available = false;
@@ -788,6 +791,7 @@ mod tests {
 
     /// Verifies empty host list returns empty response.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_aggregate_availability_empty() {
         let hosts: Vec<AvailableHost> = vec![];
         let query = FleetAvailabilityQuery::default();
@@ -800,6 +804,7 @@ mod tests {
 
     /// Verifies case-insensitive OS filter.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_aggregate_availability_os_filter_case_insensitive() {
         let hosts = vec![AvailableHost::new("macos-01", OperatingSystem::Macos)];
 
@@ -824,6 +829,7 @@ mod tests {
 
     /// Verifies satisfaction check passes for valid configuration.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_shape_satisfaction_success() {
         let registry = MockHostRegistry::standard_multi_os();
         let config = FleetConfig::multi_os(
@@ -841,6 +847,7 @@ mod tests {
 
     /// Verifies satisfaction check fails for unsatisfiable configuration.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_shape_satisfaction_failure() {
         let registry = MockHostRegistry::standard_multi_os();
         let config = FleetConfig::multi_os(
@@ -857,6 +864,7 @@ mod tests {
 
     /// Verifies proposed assignment includes correct leader.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_shape_satisfaction_proposed_assignment() {
         let registry = MockHostRegistry::standard_multi_os();
         let config = FleetConfig::multi_os(
@@ -880,6 +888,7 @@ mod tests {
 
     /// Verifies that aggregate_availability works with DynamicHostRegistry hosts.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_aggregate_availability_dynamic_registry() {
         use crate::fleet_assignment::DynamicHostRegistry;
 
@@ -898,6 +907,7 @@ mod tests {
 
     /// Verifies that fleet check works against DynamicHostRegistry.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_fleet_check_dynamic_registry() {
         use crate::fleet_assignment::DynamicHostRegistry;
 
@@ -913,6 +923,7 @@ mod tests {
 
     /// Verifies fleet check fails when DynamicHostRegistry is empty.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_fleet_check_empty_dynamic_registry() {
         use crate::fleet_assignment::DynamicHostRegistry;
 
@@ -926,6 +937,7 @@ mod tests {
 
     /// Verifies that unregistering a host from DynamicHostRegistry affects availability.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_fleet_availability_after_unregister() {
         use crate::fleet_assignment::DynamicHostRegistry;
 
@@ -981,6 +993,7 @@ mod tests {
 
     /// Verifies summary returns correct per-OS counts with mixed availability.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_executor_summary_counts() {
         use crate::fleet_assignment::DynamicHostRegistry;
 
@@ -1015,6 +1028,7 @@ mod tests {
 
     /// Verifies summary with empty registry returns zero counts.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_executor_summary_empty_registry() {
         use crate::fleet_assignment::DynamicHostRegistry;
 
@@ -1063,6 +1077,7 @@ mod tests {
     /// Fails if capabilities come back as text an agent must parse, which makes
     /// automated target selection guesswork.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_the_executor_capability_projection_is_machine_matchable() {
         // An executor that advertises everything: each field is a value or a
         // list of values, and the wire form carries no sentence.
@@ -1197,6 +1212,7 @@ mod tests {
     /// empty list at the source, in which case no CLI wording can tell them
     /// apart.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_an_empty_fleet_and_an_unentitled_caller_are_different_responses() {
         // An entitled caller with an empty fleet.
         let entitled = fleet_entitlement(DeploymentMode::MultiTenant, Some("viewer"));
@@ -1385,6 +1401,7 @@ mod tests {
     /// ignored and the mutation is observationally identical. Switching the
     /// deployment mode in-process is what makes the reader observable at all.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_the_list_handler_applies_the_requests_own_entitlement() {
         use crate::fleet_assignment::DynamicHostRegistry;
         use crate::handlers::capabilities::list_executors_legacy;
@@ -1487,6 +1504,7 @@ mod tests {
 
     /// Verifies pagination on executor list (unit-level logic test).
     #[test]
+    #[serial_test::parallel(env)]
     fn test_executor_list_pagination_logic() {
         // Test the pagination math directly
         let all: Vec<u32> = (1..=10).collect();

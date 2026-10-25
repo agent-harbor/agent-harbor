@@ -389,11 +389,21 @@ const SESSION_SUPERVISION_LEDGER_TABLES: [&str; 4] =
 ///   INSERT, UPDATE and DELETE. Its text key has no sequence. The two
 ///   tenant-less login tables it keys (`inbound_login_addresses`,
 ///   `inbound_login_requests`) carry no `org_id` and are not tenant relations.
+/// * `imported_sessions`: the imported sessions' provenance and native-file
+///   check values (Fleet-Session-Archive.md §3; migration
+///   `20261024000500_imported_sessions`). `ImportedSessions` registers a
+///   session (INSERT), reads it by key or session id (SELECT), stores its
+///   new native-file values and raises its recording generation (UPDATE),
+///   and the recording routes read it to admit an executor's
+///   `session_import` token and check its generation, each in the owning
+///   org's signed tenant transaction. Nothing deletes a row but the cascade
+///   of its session's deletion, so the request role gets no DELETE. Its text
+///   key has no sequence.
 ///
 /// No worker principal has a consumer, so neither receives authority.
 /// Maintenance keeps its gated SELECT. The real-hosted boot posture check in
 /// `crates/ah-rest-server/src/dependencies.rs` asserts the same privileges.
-const REQUEST_SIGNED_TENANT_TABLES: [(&str, &str); 15] = [
+const REQUEST_SIGNED_TENANT_TABLES: [(&str, &str); 16] = [
     ("binding_budgets", "SELECT, INSERT, UPDATE, DELETE"),
     ("cloud_image_intents", "SELECT"),
     ("conversation_dispatches", "SELECT, INSERT, UPDATE"),
@@ -405,6 +415,7 @@ const REQUEST_SIGNED_TENANT_TABLES: [(&str, &str); 15] = [
     ("execution_profile_revisions", "SELECT, INSERT"),
     ("fs_snapshots", "SELECT, INSERT, DELETE"),
     ("image_gc_reconciliation_runs", "SELECT"),
+    ("imported_sessions", "SELECT, INSERT, UPDATE"),
     (
         "inbound_login_mailbox_owners",
         "SELECT, INSERT, UPDATE, DELETE",
@@ -553,6 +564,13 @@ const TASK_WAIT_EVENTS_REQUEST_PRIVILEGES: &str = "SELECT, INSERT, UPDATE, DELET
 /// * `account_limit_collector_state`, `account_limit_sync_cursors`,
 ///   `account_limit_sync_devices`: refresh and synchronization bookkeeping.
 ///
+/// Learned prompt-cache lifetime samples (Inbox-Prioritization.md "Sources, in
+/// order of precedence"; migration `20261024000600_cache_gap_samples`), which
+/// the cache-warmth tracker persists in the local daemon and on the open
+/// server only:
+///
+/// * `cache_gap_samples`: (idle gap, hit) pairs per surface and model.
+///
 /// The feed log itself, `workspace_feed_events`, has hosted writers and is
 /// converged separately (see [`WORKSPACE_FEED_EVENTS_REQUEST_PRIVILEGES`]),
 /// as are the commit sweep's own tables (see
@@ -560,7 +578,7 @@ const TASK_WAIT_EVENTS_REQUEST_PRIVILEGES: &str = "SELECT, INSERT, UPDATE, DELET
 ///
 /// The real-hosted boot posture check in
 /// `crates/ah-rest-server/src/dependencies.rs` asserts the same posture.
-const UNSERVED_TENANT_TABLES: [&str; 17] = [
+const UNSERVED_TENANT_TABLES: [&str; 18] = [
     "agents",
     "runtimes",
     "operations",
@@ -578,6 +596,7 @@ const UNSERVED_TENANT_TABLES: [&str; 17] = [
     "account_limit_collector_state",
     "account_limit_sync_cursors",
     "account_limit_sync_devices",
+    "cache_gap_samples",
 ];
 
 /// The workspace feed's commit sweep (Coordinator-Agent.md "What it is fed";

@@ -501,14 +501,14 @@ async fn transition_added_clears_disabled(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serial_test::serial;
 
     /// The `servers` subsystem reload re-reads the `[servers.<name>]` catalog
     /// from the config file (pointed at via `AH_SERVERS_CONFIG`) and reports the
     /// enabled entries — no restart, no `400 unknown subsystem`.
     #[test]
-    #[serial]
+    #[serial_test::serial(env)]
     fn test_servers_subsystem_reload_reads_catalog() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.toml");
         std::fs::write(
@@ -543,8 +543,9 @@ enabled = false
 
     /// A missing catalog file is a clean empty reload, not an error.
     #[test]
-    #[serial]
+    #[serial_test::serial(env)]
     fn test_servers_subsystem_reload_missing_file_is_empty() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("does-not-exist.toml");
         std::env::set_var("AH_SERVERS_CONFIG", &path);

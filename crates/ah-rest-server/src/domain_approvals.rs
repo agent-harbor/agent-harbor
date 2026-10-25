@@ -170,6 +170,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn unarmed_session_lists_none_and_resolve_errs() {
         let bridge = DomainApprovalBridge::new();
         assert!(!bridge.is_armed("sess"));
@@ -181,6 +182,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn decision_and_scope_mapping_is_total() {
         assert_eq!(
             contract_decision_to_broker(&DomainDecision::Allow),
@@ -220,6 +222,7 @@ mod tests {
     /// bridge and unblocked when the bridge resolves it — proving the bridge
     /// drives the real EG0 seam end-to-end.
     #[test]
+    #[serial_test::parallel(env)]
     fn bridge_lists_and_resolves_through_real_registry() {
         let bridge = DomainApprovalBridge::new();
         let registry: PendingRegistry<DomainApprovalRequest> = PendingRegistry::new();

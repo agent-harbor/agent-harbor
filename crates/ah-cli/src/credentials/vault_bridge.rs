@@ -1656,6 +1656,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn sealed_registry_entry_materializes_on_a_second_device() {
         let log = TestLog::new("vault_bridge_round_trip");
         let (a, b) = two_devices();
@@ -1724,6 +1725,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn encrypted_at_rest_preference_round_trips() {
         let _log = TestLog::new("vault_bridge_encrypted");
         let (a, b) = two_devices();
@@ -1783,6 +1785,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn a_newer_local_entry_is_not_clobbered_by_an_older_pull() {
         let log = TestLog::new("vault_bridge_conflict");
         let (a, b) = two_devices();
@@ -1848,6 +1851,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn an_untouched_local_entry_takes_the_pulled_copy() {
         let _log = TestLog::new("vault_bridge_untouched_local");
         let (a, b) = two_devices();
@@ -1902,6 +1906,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn reconcile_only_fans_out_rotating_credentials_after_opt_in() {
         let log = TestLog::new("vault_bridge_rotating_opt_in");
         let (a, _b) = two_devices();
@@ -1940,6 +1945,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn legacy_and_misdirected_objects_are_never_materialized() {
         let _log = TestLog::new("vault_bridge_legacy");
         let (a, b) = two_devices();
@@ -1975,6 +1981,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn sealed_browser_profile_materializes_on_a_second_device() {
         use browser_credentials_migration::CookieWriter;
 

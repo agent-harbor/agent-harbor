@@ -13,11 +13,22 @@
  *
  * It renders only the render model, a whitelist projection of the wire
  * objects (`account-limits-vm.ts`), so no token, cookie or seed can reach the
- * DOM. Read-only: the Refresh button arrives with AL11.
+ * DOM.
+ *
+ * Manual refresh (AL11b): each card with a limit source has a Refresh button,
+ * and the toolbar a "Refresh all". The route sends the requests and tracks
+ * their outcome; this component draws the view model's `RefreshButtonModel`
+ * and `RefreshAllModel`. A button that cannot be used now is
+ * `aria-disabled`, not `disabled`: a disabled button drops keyboard focus in
+ * some browsers, and a refresh disables the very button the user just
+ * pressed, so it would lose focus on every press.
  *
  * Accessibility: each meter is a `role="meter"` with its value and label, the
  * status is always spelled out beside the color, and the controls are native
- * buttons and selects with labels.
+ * buttons and selects with labels. Each Refresh button is named after its
+ * account and described by its outcome line, a polite live region
+ * (`role="status"`) that stays in the DOM so a screen reader announces each
+ * change of it.
  */
 
 import { createMemo, For, Show, type JSX } from 'solid-js';
@@ -30,6 +41,9 @@ import type {
   CredentialDeviceModel,
   DashboardModel,
   LimitTone,
+  RefreshAllModel,
+  RefreshButtonModel,
+  RefreshTone,
   WindowFreshness,
   WindowMeterModel,
 } from '../../viewmodel/account-limits-vm';
@@ -54,7 +68,26 @@ export interface AccountLimitsDashboardProps {
    * Credentials page): its card is marked and the route scrolls to it.
    */
   focusAccountId?: string | null;
+  /** Ask for a manual refresh of one account (AL11b); no buttons without it. */
+  onRefresh?: (accountId: string) => void;
+  /** Ask for a manual refresh of every account; no "Refresh all" without it. */
+  onRefreshAll?: () => void;
+  /** The "Refresh all" button's state. */
+  refreshAll?: RefreshAllModel;
 }
+
+const REFRESH_TONE_TEXT: Record<RefreshTone, string> = {
+  progress: 'text-secondary',
+  ok: 'text-status-success',
+  info: 'text-secondary',
+  warning: 'text-status-warning',
+  error: 'text-status-error',
+};
+
+const REFRESH_BUTTON_CLASS =
+  'shrink-0 rounded-md border border-bdr px-2.5 py-1 text-xs font-medium text-primary ' +
+  'transition-colors hover:bg-surface-hover aria-disabled:cursor-not-allowed ' +
+  'aria-disabled:opacity-60 aria-disabled:hover:bg-transparent';
 
 // =============================================================================
 // Design-token mappings (view layer only)
@@ -264,7 +297,53 @@ function CredentialFacts(props: { device: CredentialDeviceModel; accountTestId: 
   );
 }
 
-function AccountCard(props: { card: AccountCardModel; focused: boolean }) {
+/**
+ * A card's Refresh button and its outcome line. The line is always rendered
+ * (empty when there is nothing to say), so that the live region exists
+ * before its first announcement.
+ */
+function RefreshControl(props: {
+  refresh: RefreshButtonModel;
+  accountTestId: string;
+  onRefresh: () => void;
+}) {
+  const statusId = () => `account-limits-refresh-status-${props.accountTestId}`;
+  return (
+    <div class="flex items-start gap-3">
+      <button
+        type="button"
+        class={REFRESH_BUTTON_CLASS}
+        data-testid={`account-limits-refresh-${props.accountTestId}`}
+        aria-label={props.refresh.ariaLabel}
+        aria-describedby={statusId()}
+        aria-disabled={props.refresh.disabled ? 'true' : undefined}
+        aria-busy={props.refresh.busy ? 'true' : undefined}
+        onClick={() => {
+          if (!props.refresh.disabled) props.onRefresh();
+        }}
+      >
+        {props.refresh.label}
+      </button>
+      <p
+        id={statusId()}
+        role="status"
+        class={`min-w-0 pt-1 text-[11px] ${
+          props.refresh.tone ? REFRESH_TONE_TEXT[props.refresh.tone] : 'text-muted'
+        }`}
+        data-testid={`account-limits-refresh-status-${props.accountTestId}`}
+        data-tone={props.refresh.tone ?? undefined}
+      >
+        {props.refresh.status ?? ''}
+      </p>
+    </div>
+  );
+}
+
+function AccountCard(props: {
+  card: AccountCardModel;
+  focused: boolean;
+  onRefresh?: ((accountId: string) => void) | undefined;
+}) {
   const testId = () => testIdOf(props.card.accountId);
   return (
     <article
@@ -347,6 +426,16 @@ function AccountCard(props: { card: AccountCardModel; focused: boolean }) {
             </span>
             <span class="font-mono">{provenance().deviceId}</span>
           </p>
+        )}
+      </Show>
+
+      <Show when={props.onRefresh !== undefined && props.card.refresh}>
+        {refresh => (
+          <RefreshControl
+            refresh={refresh()}
+            accountTestId={testId()}
+            onRefresh={() => props.onRefresh?.(props.card.accountId)}
+          />
         )}
       </Show>
 
@@ -482,6 +571,33 @@ export const AccountLimitsDashboard = (props: AccountLimitsDashboardProps) => {
             </For>
           </select>
         </label>
+        <Show when={props.onRefreshAll !== undefined && props.refreshAll}>
+          {refreshAll => (
+            <div class="flex items-center gap-2">
+              <button
+                type="button"
+                class={REFRESH_BUTTON_CLASS}
+                data-testid="account-limits-refresh-all"
+                aria-describedby="account-limits-refresh-all-status"
+                aria-disabled={refreshAll().disabled ? 'true' : undefined}
+                aria-busy={refreshAll().busy ? 'true' : undefined}
+                onClick={() => {
+                  if (!refreshAll().disabled) props.onRefreshAll?.();
+                }}
+              >
+                {refreshAll().label}
+              </button>
+              <span
+                id="account-limits-refresh-all-status"
+                role="status"
+                class="text-xs text-secondary"
+                data-testid="account-limits-refresh-all-status"
+              >
+                {refreshAll().status ?? ''}
+              </span>
+            </div>
+          )}
+        </Show>
         <span
           class="ml-auto flex items-center gap-1.5 text-xs text-muted"
           data-testid="account-limits-live"
@@ -541,6 +657,7 @@ export const AccountLimitsDashboard = (props: AccountLimitsDashboardProps) => {
                       <AccountCard
                         card={card()}
                         focused={props.focusAccountId === card().accountId}
+                        onRefresh={props.onRefresh}
                       />
                     )}
                   </KeyedFor>

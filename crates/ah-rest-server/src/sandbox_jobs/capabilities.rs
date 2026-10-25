@@ -159,6 +159,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[serial_test::parallel(env)]
     fn generated_key_is_owner_only_and_reloads_identically() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("state").join("sandbox-capability.key");
@@ -176,6 +177,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    #[serial_test::parallel(env)]
     fn an_existing_world_readable_key_is_tightened_on_load() {
         use std::os::unix::fs::PermissionsExt as _;
         let dir = tempfile::tempdir().expect("tempdir");

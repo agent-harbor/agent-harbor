@@ -642,6 +642,7 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    #[serial_test::parallel(env)]
     fn identifiers_pass_and_free_text_and_tokens_are_redacted() {
         for kept in [
             "assistant",
@@ -674,6 +675,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn versions_are_kept_only_when_version_shaped() {
         assert_eq!(version("2.1.272").as_deref(), Some("2.1.272"));
         assert_eq!(
@@ -694,6 +696,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn only_known_extensions_are_named() {
         assert_eq!(file_extension("JSONL"), "jsonl");
         assert_eq!(file_extension("db-wal"), "db-wal");
@@ -702,6 +705,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn signature_lists_discriminants_to_depth_three_only() {
         let record = json!({
             "type": "assistant",
@@ -722,6 +726,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn signature_redacts_free_text_under_a_discriminant_key() {
         let record = json!({"type": "a secret sentence"});
         assert_eq!(record_signature(&record), "type=<redacted>");
@@ -730,6 +735,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn field_paths_stop_at_depth_two_and_redact_dynamic_keys() {
         let record = json!({
             "type": "file-history-snapshot",
@@ -751,6 +757,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn agent_versions_come_from_each_formats_field() {
         let codex = json!({"type": "session_meta", "payload": {"cli_version": "0.153.3"}});
         assert_eq!(
@@ -766,6 +773,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn scan_classifies_lines_and_marks_an_unterminated_tail() {
         let input = b"{\"type\":\"user\",\"version\":\"2.1.1\",\"cwd\":\"/tmp/x\"}\n\n  not json\n[1,2]\n{\"type\":\"assist";
         let structure = scan_jsonl(SessionFileAgent::ClaudeCode, &input[..]).expect("scan");
@@ -796,6 +804,7 @@ mod tests {
     /// 5.1 writes one) has its first record read without it, at offset 0 and
     /// with the converter's hash; a BOM later in the file is malformed.
     #[test]
+    #[serial_test::parallel(env)]
     fn a_leading_bom_is_not_part_of_the_first_record() {
         let first = r#"{"type":"user","version":"2.1.1"}"#;
         let input = format!("\u{feff}{first}\n\u{feff}{first}\n{first}\n");
@@ -817,6 +826,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn signatures_overflow_into_one_bucket() {
         // Distinct by letters: a type with many digits would be redacted
         // into one signature.

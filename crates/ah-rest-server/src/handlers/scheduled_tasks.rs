@@ -1161,6 +1161,7 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    #[serial_test::parallel(env)]
     fn patch_request_distinguishes_omit_from_null_for_optional_optional() {
         // Absent fields → Option::None.
         let p: PatchScheduledTaskRequest = serde_json::from_value(json!({})).unwrap();
@@ -1180,6 +1181,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn create_request_defaults_for_omitted_fields() {
         // Minimal create body — no status, no concurrency_policy, no
         // misfire_policy, no history_retention.  Defaults kick in.
@@ -1199,6 +1201,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn create_request_rejects_unknown_enum_variant() {
         // Wrong trigger.kind tag → serde error.
         let body = json!({
@@ -1215,6 +1218,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn duplicate_name_detector_matches_known_messages() {
         // Three forms the underlying drivers surface as a unique
         // violation.  The detector folds them all into 409.

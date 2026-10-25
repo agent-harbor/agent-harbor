@@ -37,6 +37,16 @@
 //! agy's keyring-unavailable markers, which are fresh, so agy reads neither
 //! the managed home's login nor the OS keyring.
 //!
+//! Gemini CLI's Google login (decision Q48) is served the same way. Gemini
+//! CLI reads its login from `oauth_creds.json` and its auth type from
+//! `settings.json`, both in `.gemini` of `GEMINI_CLI_HOME` (else `HOME`), so
+//! its session-scoped directory is a whole `HOME` too
+//! ([`write_gemini_placeholder_home`]): every entry of the prepared home is
+//! linked except `.gemini`, which links every entry except the login, the
+//! cached account and the settings; the login is the placeholder, the
+//! settings a copy of the prepared ones selecting the Google login, and the
+//! cached account absent (it belongs to the device's own login).
+//!
 //! The placeholder carries no secret: its refresh token is
 //! `ah-proxy-managed`, which the proxy answers itself on the intercepted
 //! token endpoint hosts, and its tokens are unsigned JWT-shaped placeholders a
@@ -95,29 +105,94 @@ fn config_dir_of(agent: AgentSoftware) -> Option<(&'static str, &'static str)> {
     match agent {
         AgentSoftware::Codex => Some(("CODEX_HOME", ".codex")),
         AgentSoftware::Grok => Some(("GROK_HOME", ".grok")),
+        // Claude Code reads its login from `.credentials.json` of its
+        // secure-storage directory, which `CLAUDE_SECURESTORAGE_CONFIG_DIR`
+        // moves without moving the rest of its configuration (`~/.claude`,
+        // `.claude.json`, its session transcripts); Claude Code 2.1.146 and
+        // later honour it. On macOS the variable also names the Keychain item
+        // Claude Code tries first (`Claude Code-credentials-<hash of the
+        // directory>`), which no other login uses, so it falls back to the
+        // file (decision Q40). The directory is per placeholder shape, not
+        // per session, so that item is one item (decision Q43).
+        AgentSoftware::Claude => Some((CLAUDE_SECURE_STORAGE_DIR_ENV, ".claude")),
         _ => None,
     }
 }
+
+// Claude Code's secure-storage directory variable.
+use ah_agents::claude::CLAUDE_SECURE_STORAGE_DIR_ENV;
+
+/// The variables a Claude Code held-login launch removes besides the
+/// credential variables: each would take Claude Code's login or its refresh
+/// elsewhere than the placeholder and `platform.claude.com` (another OAuth
+/// server, client, scope set, a refresh token or a token handed over on a
+/// file descriptor; Claude Code 2.1.300).
+const CLAUDE_HELD_LOGIN_REMOVALS: &[&str] = &[
+    "CLAUDE_CODE_CUSTOM_OAUTH_URL",
+    "CLAUDE_CODE_OAUTH_CLIENT_ID",
+    "CLAUDE_CODE_OAUTH_SCOPES",
+    "CLAUDE_CODE_OAUTH_REFRESH_TOKEN",
+    "CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR",
+    "CLAUDE_CODE_API_KEY_FILE_DESCRIPTOR",
+];
 
 /// agy's login stack token file, relative to `HOME` (older releases read it;
 /// `specs/3rd-Party-Agents/AntiGravity.md` § Where `agy` keeps its login).
 const AGY_JETSKI_TOKEN_FILE: &str = "jetski-standalone-oauth-token";
 
+/// The environment of a device's OpenCode running with `descriptor`, at
+/// `now`: `OPENCODE_AUTH_CONTENT` holding the placeholder in OpenCode's
+/// `auth.json` layout
+/// ([`PlaceholderDescriptor::opencode_auth_content_expiring`];
+/// `specs/Remote-LLM-Proxy-Coverage.md` G5). OpenCode reads its logins from
+/// that variable instead of `auth.json`, so nothing is written to the
+/// agent's home, and the device's own OpenCode logins there are not read.
+/// Fails when the descriptor does not serve OpenCode.
+pub(crate) fn opencode_placeholder_env(
+    descriptor: &PlaceholderDescriptor,
+    now: chrono::DateTime<chrono::Utc>,
+) -> anyhow::Result<Vec<(&'static str, String)>> {
+    descriptor.validate_for(AgentSoftware::Opencode).context(
+        "the remote LLM proxy described a login OpenCode cannot use; the launch is refused",
+    )?;
+    let lifetime = placeholder_lifetime_override()
+        .unwrap_or(ah_credentials::held_placeholder::PLACEHOLDER_LIFETIME);
+    let content = descriptor.opencode_auth_content_expiring(now, lifetime).ok_or_else(|| {
+        anyhow::anyhow!(
+            "the remote LLM proxy described a {} login, which OpenCode cannot use",
+            descriptor.shape()
+        )
+    })?;
+    Ok(vec![(
+        ah_credentials::opencode_login::AUTH_CONTENT_ENV,
+        content.to_string(),
+    )])
+}
+
 /// The adapter configuration for a held login: no API key of any kind (not
-/// the remote-mode placeholder key either) and no credential copying, so the
-/// agent starts from the placeholder login alone.
+/// the remote-mode placeholder key either), no credential copying, and no
+/// settings-level credential helper (Claude Code's `apiKeyHelper` outranks
+/// its stored login; decision Q44), so the agent starts from the placeholder
+/// login alone.
 pub(crate) fn held_login_config(mut config: AgentLaunchConfig) -> AgentLaunchConfig {
     config.api_key = None;
     config.api_key_is_placeholder = false;
-    config.copy_credentials(false)
+    config.copy_credentials(false).credential_helpers_disabled(true)
 }
 
-/// The variables a held-login launch removes from the agent's environment:
-/// every provider credential the operator may have exported, so nothing
-/// outranks the placeholder login (Codex reads `CODEX_API_KEY` before
-/// `auth.json`).
-pub(crate) fn held_login_environment_removals() -> &'static [&'static str] {
-    AGENT_CREDENTIAL_ENV_VARS
+/// The variables a held-login launch of `agent` removes from the agent's
+/// environment: every provider credential the operator may have exported, so
+/// nothing outranks the placeholder login (Codex reads `CODEX_API_KEY`
+/// before `auth.json`; Claude Code prefers `ANTHROPIC_API_KEY`,
+/// `ANTHROPIC_AUTH_TOKEN` and `CLAUDE_CODE_OAUTH_TOKEN` to its login), and
+/// for Claude Code the variables that would move its login or its refresh
+/// ([`CLAUDE_HELD_LOGIN_REMOVALS`]).
+pub(crate) fn held_login_environment_removals(agent: AgentSoftware) -> Vec<&'static str> {
+    let mut removals = AGENT_CREDENTIAL_ENV_VARS.to_vec();
+    if agent == AgentSoftware::Claude {
+        removals.extend(CLAUDE_HELD_LOGIN_REMOVALS);
+    }
+    removals
 }
 
 /// The value of `name` in `command`'s environment as it will be spawned:
@@ -166,6 +241,14 @@ fn prepared_config_dir(prepared: &std::process::Command, agent: AgentSoftware) -
 /// [`STALE_SESSION_DIR_AGE`]. A launch that runs the agent in the caller's
 /// own home uses `out_dir` (the launch's relay directory) instead, so the
 /// operator's home gains nothing.
+///
+/// Claude Code's secure-storage directory is the exception (decision Q43):
+/// it is not per session but per placeholder shape
+/// ([`claude_secure_storage_dir_name`]), holds nothing but the placeholder
+/// `.credentials.json` (nothing is linked into it), and is reused, the
+/// placeholder replaced atomically, by every later session with the same
+/// descriptor, so that on macOS the Keychain item Claude Code names after it
+/// is one item, not one per session.
 pub(crate) fn write_placeholder_home(
     prepared: &std::process::Command,
     agent: AgentSoftware,
@@ -185,13 +268,26 @@ pub(crate) fn write_placeholder_home(
     if agent == AgentSoftware::AntiGravity {
         return write_agy_placeholder_home(prepared, descriptor, &bytes, out_dir);
     }
+    if agent == AgentSoftware::Gemini {
+        return write_gemini_placeholder_home(prepared, descriptor, &bytes, out_dir);
+    }
     let (var, _) = config_dir_of(agent)
         .ok_or_else(|| anyhow::anyhow!("no login can be held for `{}`", agent.cli_arg()))?;
     let login_file = descriptor.native_login_file();
     let root = session_root(prepared, out_dir);
+    if agent == AgentSoftware::Claude {
+        let dir = root.join(claude_secure_storage_dir_name(descriptor)?);
+        ensure_private_dir(&dir)?;
+        replace_private_file(&dir.join(login_file), &bytes)?;
+        return Ok(PlaceholderHome {
+            vars: vec![(var, dir.clone())],
+            dir,
+        });
+    }
     let dir = root.join(format!("held-login-{}", uuid::Uuid::new_v4().simple()));
     create_private_dir(&dir)?;
 
+    // Codex's and grok's configuration directories hold their settings too.
     #[cfg(unix)]
     if let Some(source) = prepared_config_dir(prepared, agent) {
         link_entries(&source, &dir, |name| name.starts_with(login_file))?;
@@ -271,6 +367,100 @@ fn write_agy_placeholder_home(
             ("HOME", dir.clone()),
             ("USERPROFILE", dir.clone()),
             ("GEMINI_DIR", dir.join(".gemini")),
+        ],
+        dir,
+    })
+}
+
+/// Gemini CLI's cached Google account (`google_accounts.json`): the
+/// device's own login's e-mail, which a session on the proxy's login must
+/// not inherit.
+const GEMINI_ACCOUNTS_FILE: &str = "google_accounts.json";
+
+/// Gemini CLI's settings file in `.gemini`.
+const GEMINI_SETTINGS_FILE: &str = "settings.json";
+
+/// The prepared Gemini `settings.json` at `source` (an empty object when it
+/// is missing or not a JSON object) with `security.auth.selectedType` set to
+/// the Google login: Gemini CLI takes the auth type from its settings before
+/// its environment, so a session the adapter prepared for an API key (or
+/// none) would not read the placeholder login otherwise.
+fn gemini_session_settings(source: Option<&Path>) -> anyhow::Result<Vec<u8>> {
+    let mut settings = source
+        .and_then(|path| std::fs::read(path).ok())
+        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+        .filter(serde_json::Value::is_object)
+        .unwrap_or_else(|| serde_json::json!({}));
+    let security = settings
+        .as_object_mut()
+        .map(|root| root.entry("security").or_insert_with(|| serde_json::json!({})))
+        .filter(|security| security.is_object());
+    let Some(security) = security else {
+        anyhow::bail!("the prepared Gemini settings' `security` is not an object");
+    };
+    let auth = security
+        .as_object_mut()
+        .map(|security| security.entry("auth").or_insert_with(|| serde_json::json!({})));
+    match auth.and_then(serde_json::Value::as_object_mut) {
+        Some(auth) => {
+            auth.insert(
+                "selectedType".to_string(),
+                serde_json::Value::String(
+                    ah_agents::gemini::LOGIN_WITH_GOOGLE_AUTH_TYPE.to_string(),
+                ),
+            );
+        }
+        None => anyhow::bail!("the prepared Gemini settings' `security.auth` is not an object"),
+    }
+    serde_json::to_vec_pretty(&settings).context("serialise the session's Gemini settings")
+}
+
+/// [`write_placeholder_home`] for Gemini CLI: a session-scoped `HOME`
+/// mirroring the prepared one (module documentation). `.gemini` is a real
+/// directory linking every entry of its counterpart except
+/// `oauth_creds.json`, `google_accounts.json` and `settings.json`; `login`
+/// (the placeholder `oauth_creds.json`) and the session's settings
+/// ([`gemini_session_settings`]) are written there. `HOME`, `USERPROFILE`
+/// and `GEMINI_CLI_HOME` point at the directory.
+fn write_gemini_placeholder_home(
+    prepared: &std::process::Command,
+    descriptor: &PlaceholderDescriptor,
+    login: &[u8],
+    out_dir: &Path,
+) -> anyhow::Result<PlaceholderHome> {
+    let source_home =
+        command_env(prepared, "HOME").filter(|home| !home.is_empty()).map(PathBuf::from);
+    let root = session_root(prepared, out_dir);
+    let dir = root.join(format!("held-login-{}", uuid::Uuid::new_v4().simple()));
+    create_private_dir(&dir)?;
+    let gemini_dir = dir.join(".gemini");
+    create_private_dir(&gemini_dir)?;
+    let login_file = descriptor.native_login_file();
+    #[cfg(unix)]
+    if let Some(source) = &source_home {
+        link_entries(source, &dir, |name| {
+            name == ".gemini" || name == ".agent-harbor"
+        })?;
+        let skipped = [login_file, GEMINI_ACCOUNTS_FILE, GEMINI_SETTINGS_FILE];
+        link_entries(&source.join(".gemini"), &gemini_dir, |name| {
+            skipped
+                .iter()
+                .any(|skip| name == *skip || name.starts_with(&format!("{skip}.")))
+        })?;
+    }
+    let settings = gemini_session_settings(
+        source_home
+            .as_ref()
+            .map(|home| home.join(".gemini").join(GEMINI_SETTINGS_FILE))
+            .as_deref(),
+    )?;
+    write_private_file(&gemini_dir.join(GEMINI_SETTINGS_FILE), &settings)?;
+    write_private_file(&gemini_dir.join(login_file), login)?;
+    Ok(PlaceholderHome {
+        vars: vec![
+            ("HOME", dir.clone()),
+            ("USERPROFILE", dir.clone()),
+            ("GEMINI_CLI_HOME", dir.clone()),
         ],
         dir,
     })
@@ -369,6 +559,93 @@ fn write_private_file(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
         .with_context(|| format!("write the placeholder login {}", path.display()))
 }
 
+/// Prefix of Claude Code's placeholder secure-storage directories
+/// ([`claude_secure_storage_dir_name`]). Unlike the `held-login-*` session
+/// directories, they are never removed as stale: they are reused by every
+/// later session with the same placeholder.
+pub(crate) const CLAUDE_SECURE_STORAGE_DIR_PREFIX: &str = "claude-login-";
+
+/// The name of the secure-storage directory a device's Claude Code runs with
+/// for `descriptor`: [`CLAUDE_SECURE_STORAGE_DIR_PREFIX`] and the first 16
+/// hex digits of the SHA-256 of the descriptor's JSON.
+///
+/// The name is **stable** (decision Q43): on macOS Claude Code names the
+/// Keychain item it stores a refreshed login in after this directory
+/// (`Claude Code-credentials-<hash of the directory>`), so a directory per
+/// session would leave one Keychain item behind per session whose Claude
+/// Code ever refreshed its placeholder. One directory per descriptor keeps
+/// it to one item per placeholder shape. Sessions with the same descriptor
+/// share the directory, which is safe: the descriptor (scopes, plan, rate
+/// tier) is the whole content of the placeholder apart from its timestamps,
+/// it carries no secret and no account name, and every write of the file is
+/// an atomic replacement ([`replace_private_file`]).
+pub(crate) fn claude_secure_storage_dir_name(
+    descriptor: &PlaceholderDescriptor,
+) -> anyhow::Result<String> {
+    use sha2::Digest as _;
+    let canonical =
+        serde_json::to_vec(descriptor).context("serialise the placeholder descriptor")?;
+    let digest = sha2::Sha256::digest(&canonical);
+    Ok(format!(
+        "{CLAUDE_SECURE_STORAGE_DIR_PREFIX}{}",
+        &hex::encode(digest)[..16]
+    ))
+}
+
+/// Create `dir` owner-only unless it exists, and check that it is a real
+/// directory (not a symbolic link) that only its owner can reach. A
+/// directory another launch created concurrently is accepted.
+fn ensure_private_dir(dir: &Path) -> anyhow::Result<()> {
+    if std::fs::symlink_metadata(dir).is_err() {
+        if let Err(error) = create_private_dir(dir) {
+            // Another launch may have created it in between.
+            if std::fs::symlink_metadata(dir).is_err() {
+                return Err(error);
+            }
+        }
+    }
+    let metadata =
+        std::fs::symlink_metadata(dir).with_context(|| format!("inspect {}", dir.display()))?;
+    anyhow::ensure!(
+        metadata.is_dir() && !metadata.file_type().is_symlink(),
+        "{} is not a directory; the placeholder login is not written through it",
+        dir.display()
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+        anyhow::ensure!(
+            metadata.uid() == nix::unistd::geteuid().as_raw(),
+            "{} belongs to another user; the placeholder login is not written there",
+            dir.display()
+        );
+        if metadata.permissions().mode() & 0o077 != 0 {
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+                .with_context(|| format!("restrict {}", dir.display()))?;
+        }
+    }
+    Ok(())
+}
+
+/// Replace the file at `path` with `bytes`, owner-only and atomically: the
+/// bytes go to a new temporary file next to it, which is then renamed over
+/// `path`, so a concurrent reader (another session's agent sharing the
+/// directory) sees the old file or the new one, never a partial one.
+fn replace_private_file(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
+    let name = path
+        .file_name()
+        .ok_or_else(|| anyhow::anyhow!("{} names no file", path.display()))?
+        .to_string_lossy()
+        .into_owned();
+    let temporary = path.with_file_name(format!(".{name}.{}.tmp", uuid::Uuid::new_v4().simple()));
+    write_private_file(&temporary, bytes)?;
+    std::fs::rename(&temporary, path).map_err(|error| {
+        let _ = std::fs::remove_file(&temporary);
+        anyhow::Error::new(error)
+            .context(format!("replace the placeholder login {}", path.display()))
+    })
+}
+
 /// Link every entry of `source` into `target`, except those `skip` names
 /// (the login file and files named after it: its lock, a retired copy). A
 /// missing `source` links nothing.
@@ -410,6 +687,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn codex_placeholder_home_links_the_prepared_home_but_never_its_login() {
         let temp = tempfile::tempdir().expect("tempdir");
         let managed = temp.path().join("managed/.codex");
@@ -460,7 +738,120 @@ mod tests {
         assert_ne!(second.dir, home.dir);
     }
 
+    /// Decision Q48: Gemini CLI's session home links the prepared home and
+    /// its `.gemini` (history, extensions) but never the device's own login
+    /// or cached account; its login is the placeholder, its settings the
+    /// prepared ones with the Google login selected, and `HOME`,
+    /// `USERPROFILE` and `GEMINI_CLI_HOME` point at it.
     #[test]
+    #[serial_test::parallel(env)]
+    fn gemini_placeholder_home_selects_the_google_login_and_never_links_the_own_login() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let home_dir = temp.path().join("home");
+        let gemini = home_dir.join(".gemini");
+        std::fs::create_dir_all(gemini.join("tmp")).expect("gemini tmp");
+        std::fs::create_dir_all(home_dir.join(".config")).expect("config");
+        std::fs::write(
+            gemini.join("settings.json"),
+            r#"{"security":{"auth":{"selectedType":"gemini-api-key"}},"general":{"disableAutoUpdate":true}}"#,
+        )
+        .expect("settings");
+        std::fs::write(
+            gemini.join("oauth_creds.json"),
+            r#"{"refresh_token":"own"}"#,
+        )
+        .expect("own login");
+        std::fs::write(gemini.join("google_accounts.json"), r#"{"active":"own"}"#)
+            .expect("own account");
+        let mut prepared = std::process::Command::new("gemini");
+        prepared.env("HOME", &home_dir);
+        let home = write_placeholder_home(
+            &prepared,
+            AgentSoftware::Gemini,
+            &PlaceholderDescriptor::gemini_google(),
+            temp.path(),
+            now(),
+        )
+        .expect("placeholder home");
+        assert_eq!(
+            home.vars,
+            vec![
+                ("HOME", home.dir.clone()),
+                ("USERPROFILE", home.dir.clone()),
+                ("GEMINI_CLI_HOME", home.dir.clone()),
+            ]
+        );
+        assert!(home.dir.starts_with(home_dir.join(".agent-harbor/held-login")));
+        let session_gemini = home.dir.join(".gemini");
+        assert!(!std::fs::symlink_metadata(&session_gemini).expect(".gemini").is_symlink());
+        let login: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(session_gemini.join("oauth_creds.json")).expect("login"),
+        )
+        .expect("json");
+        assert!(is_placeholder_login(AgentSoftware::Gemini, &login));
+        assert_eq!(
+            std::fs::metadata(session_gemini.join("oauth_creds.json"))
+                .expect("login")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+        let settings: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(session_gemini.join("settings.json")).expect("settings"),
+        )
+        .expect("json");
+        assert_eq!(
+            settings["security"]["auth"]["selectedType"],
+            "oauth-personal"
+        );
+        assert_eq!(settings["general"]["disableAutoUpdate"], true);
+        assert!(
+            std::fs::symlink_metadata(session_gemini.join("google_accounts.json")).is_err(),
+            "the device's cached account is not inherited"
+        );
+        assert_eq!(
+            std::fs::read_link(session_gemini.join("tmp")).expect("tmp link"),
+            gemini.join("tmp")
+        );
+        assert_eq!(
+            std::fs::read_link(home.dir.join(".config")).expect("config link"),
+            home_dir.join(".config")
+        );
+        // The managed home's own files are untouched.
+        assert!(
+            std::fs::read_to_string(gemini.join("oauth_creds.json"))
+                .expect("own")
+                .contains("own")
+        );
+        assert!(
+            std::fs::read_to_string(gemini.join("settings.json"))
+                .expect("own settings")
+                .contains("gemini-api-key")
+        );
+
+        // No prepared settings: the session's select the Google login alone.
+        let bare = gemini_session_settings(None).expect("settings");
+        let bare: serde_json::Value = serde_json::from_slice(&bare).expect("json");
+        assert_eq!(
+            bare,
+            serde_json::json!({ "security": { "auth": { "selectedType": "oauth-personal" } } })
+        );
+        // A descriptor for another agent is refused.
+        assert!(
+            write_placeholder_home(
+                &prepared,
+                AgentSoftware::Gemini,
+                &PlaceholderDescriptor::agy_google(),
+                temp.path(),
+                now(),
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    #[serial_test::parallel(env)]
     fn grok_placeholder_home_defaults_to_home_and_skips_the_lock() {
         let temp = tempfile::tempdir().expect("tempdir");
         let home_dir = temp.path().join("home");
@@ -500,6 +891,7 @@ mod tests {
     /// links, holds the placeholder in both token files and fresh keyring
     /// markers, and never writes or links the managed home's own login.
     #[test]
+    #[serial_test::parallel(env)]
     fn agy_placeholder_home_mirrors_the_managed_home_but_never_its_login() {
         let temp = tempfile::tempdir().expect("tempdir");
         let managed = temp.path().join("managed");
@@ -577,6 +969,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn stale_session_directories_are_removed_without_following_their_links() {
         let temp = tempfile::tempdir().expect("tempdir");
         let home_dir = temp.path().join("home");
@@ -618,7 +1011,148 @@ mod tests {
         );
     }
 
+    fn claude_descriptor(subscription_type: &str) -> PlaceholderDescriptor {
+        PlaceholderDescriptor::ClaudeAiOauth {
+            scopes: vec!["user:inference".into(), "user:profile".into()],
+            subscription_type: Some(subscription_type.into()),
+            rate_limit_tier: None,
+        }
+    }
+
+    /// Decision Q43: Claude Code's secure-storage directory (which names its
+    /// macOS Keychain item) is one per placeholder shape, reused by every
+    /// session: a second launch with the same descriptor gets the same
+    /// directory with the placeholder replaced in place, nothing else
+    /// accumulates there, the stale sweep leaves it alone, and another shape
+    /// gets a directory of its own.
     #[test]
+    #[serial_test::parallel(env)]
+    fn claude_secure_storage_directory_is_stable_per_placeholder_shape() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let home_dir = temp.path().join("home");
+        std::fs::create_dir_all(&home_dir).expect("home");
+        let mut prepared = std::process::Command::new("claude");
+        prepared.env("HOME", &home_dir);
+        let out = temp.path().join("out");
+        let descriptor = claude_descriptor("max");
+        let first = write_placeholder_home(
+            &prepared,
+            AgentSoftware::Claude,
+            &descriptor,
+            &out,
+            now() - chrono::Duration::days(1),
+        )
+        .expect("first launch");
+        let root = home_dir.join(".agent-harbor/held-login");
+        assert_eq!(
+            first.dir,
+            root.join(claude_secure_storage_dir_name(&descriptor).expect("name"))
+        );
+        assert_eq!(
+            first.vars,
+            vec![(CLAUDE_SECURE_STORAGE_DIR_ENV, first.dir.clone())]
+        );
+        let name = first.dir.file_name().expect("name").to_string_lossy().into_owned();
+        assert!(name.starts_with(CLAUDE_SECURE_STORAGE_DIR_PREFIX), "{name}");
+        assert_eq!(name.len(), CLAUDE_SECURE_STORAGE_DIR_PREFIX.len() + 16);
+        let login_path = first.dir.join(".credentials.json");
+        let first_login = std::fs::read(&login_path).expect("first login");
+
+        // Age the directory past the stale-session sweep: it is not a
+        // session directory and is kept.
+        std::fs::File::open(&first.dir)
+            .expect("open")
+            .set_modified(std::time::SystemTime::now() - STALE_SESSION_DIR_AGE * 2)
+            .expect("age the directory");
+        let second =
+            write_placeholder_home(&prepared, AgentSoftware::Claude, &descriptor, &out, now())
+                .expect("second launch");
+        assert_eq!(second.dir, first.dir, "the same shape reuses the directory");
+        let entries: Vec<String> = std::fs::read_dir(&second.dir)
+            .expect("dir")
+            .map(|entry| entry.expect("entry").file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, vec![".credentials.json".to_string()]);
+        let second_login = std::fs::read(&login_path).expect("second login");
+        assert_ne!(first_login, second_login, "the placeholder was rewritten");
+        let login: serde_json::Value = serde_json::from_slice(&second_login).expect("json");
+        assert!(
+            is_placeholder_login(AgentSoftware::Claude, &login),
+            "{login}"
+        );
+        assert_eq!(login["claudeAiOauth"]["subscriptionType"], "max");
+        assert_eq!(
+            std::fs::metadata(&login_path).expect("login").permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(
+            std::fs::metadata(&second.dir).expect("dir").permissions().mode() & 0o777,
+            0o700
+        );
+        assert!(!out.exists(), "nothing is written to the launch directory");
+
+        let other = write_placeholder_home(
+            &prepared,
+            AgentSoftware::Claude,
+            &claude_descriptor("pro"),
+            &out,
+            now(),
+        )
+        .expect("another shape");
+        assert_ne!(other.dir, first.dir);
+        assert_eq!(std::fs::read_dir(&root).expect("root").count(), 2);
+    }
+
+    /// The shared directory is never written through a symbolic link, and a
+    /// directory another user could reach is narrowed to its owner.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn claude_secure_storage_directory_refuses_a_link_and_narrows_its_mode() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let home_dir = temp.path().join("home");
+        let root = home_dir.join(".agent-harbor/held-login");
+        std::fs::create_dir_all(&root).expect("root");
+        let mut prepared = std::process::Command::new("claude");
+        prepared.env("HOME", &home_dir);
+        let descriptor = claude_descriptor("max");
+        let name = claude_secure_storage_dir_name(&descriptor).expect("name");
+        let elsewhere = temp.path().join("elsewhere");
+        std::fs::create_dir_all(&elsewhere).expect("elsewhere");
+        std::os::unix::fs::symlink(&elsewhere, root.join(&name)).expect("link");
+        let error = write_placeholder_home(
+            &prepared,
+            AgentSoftware::Claude,
+            &descriptor,
+            temp.path(),
+            now(),
+        )
+        .expect_err("a link is refused");
+        assert!(
+            format!("{error:#}").contains("not a directory"),
+            "{error:#}"
+        );
+        assert_eq!(std::fs::read_dir(&elsewhere).expect("elsewhere").count(), 0);
+
+        std::fs::remove_file(root.join(&name)).expect("unlink");
+        std::fs::create_dir(root.join(&name)).expect("dir");
+        std::fs::set_permissions(root.join(&name), std::fs::Permissions::from_mode(0o755))
+            .expect("chmod");
+        let home = write_placeholder_home(
+            &prepared,
+            AgentSoftware::Claude,
+            &descriptor,
+            temp.path(),
+            now(),
+        )
+        .expect("an existing directory is reused");
+        assert_eq!(
+            std::fs::metadata(&home.dir).expect("dir").permissions().mode() & 0o777,
+            0o700
+        );
+    }
+
+    #[test]
+    #[serial_test::parallel(env)]
     fn a_descriptor_for_another_agent_is_refused_before_anything_is_written() {
         let temp = tempfile::tempdir().expect("tempdir");
         let prepared = std::process::Command::new("grok");
@@ -638,6 +1172,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn the_test_lifetime_override_can_only_shorten_the_placeholder() {
         assert_eq!(
             parse_placeholder_lifetime_override(" 120 "),
@@ -661,6 +1196,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn held_login_config_drops_every_api_key() {
         let config = AgentLaunchConfig::new(std::path::Path::new("/nonexistent-home"))
             .placeholder_api_key("ah-proxy-managed");
@@ -668,13 +1204,46 @@ mod tests {
         assert!(config.api_key.is_none());
         assert!(!config.api_key_is_placeholder);
         assert!(!config.copy_credentials);
+        assert!(config.credential_helpers_disabled);
         for name in [
             "CODEX_API_KEY",
             "OPENAI_API_KEY",
             "XAI_API_KEY",
             "GROK_CODE_XAI_API_KEY",
         ] {
-            assert!(held_login_environment_removals().contains(&name), "{name}");
+            assert!(
+                held_login_environment_removals(AgentSoftware::Codex).contains(&name),
+                "{name}"
+            );
         }
+    }
+
+    /// G5: OpenCode receives its placeholder in `OPENCODE_AUTH_CONTENT`, in
+    /// its own `auth.json` layout; an agy descriptor is refused for it.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn opencode_placeholder_is_delivered_in_opencode_auth_content() {
+        let descriptor = PlaceholderDescriptor::CodexChatgpt {
+            account_id: Some("workspace-1".into()),
+            plan_type: None,
+        };
+        let env = opencode_placeholder_env(&descriptor, now()).expect("env");
+        assert_eq!(env.len(), 1);
+        assert_eq!(env[0].0, "OPENCODE_AUTH_CONTENT");
+        let content: serde_json::Value = serde_json::from_str(&env[0].1).expect("json");
+        assert_eq!(content["openai"]["refresh"], PLACEHOLDER_REFRESH_TOKEN);
+        assert_eq!(content["openai"]["accountId"], "workspace-1");
+        assert!(
+            content["openai"]["expires"].as_i64().expect("expires")
+                > (now() + chrono::Duration::days(300)).timestamp_millis()
+        );
+        assert!(is_placeholder_login(AgentSoftware::Opencode, &content));
+        let zen = PlaceholderDescriptor::OpencodeKey {
+            provider: "opencode".into(),
+        };
+        let env = opencode_placeholder_env(&zen, now()).expect("zen");
+        let content: serde_json::Value = serde_json::from_str(&env[0].1).expect("json");
+        assert_eq!(content["opencode"]["key"], PLACEHOLDER_REFRESH_TOKEN);
+        assert!(opencode_placeholder_env(&PlaceholderDescriptor::agy_google(), now()).is_err());
     }
 }

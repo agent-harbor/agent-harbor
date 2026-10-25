@@ -79,7 +79,9 @@ mod tests {
     use super::*;
 
     #[test]
+    #[serial_test::serial(env)]
     fn unset_socket_denies_nonzero() {
+        let _env = crate::test_env::EnvSnapshot::take();
         // With no request broker socket, request_domain must fail closed (the ONE
         // socket is `AH_SUDO_SOCKET` since EG2a).
         let socket_env = ah_egress_broker::SOCKET_ENV;

@@ -2276,6 +2276,7 @@ fn timeline_task_request(org_id: &str, workspace: &std::path::Path) -> CreateTas
         requires: Vec::new(),
         origin: None,
         sub_session_launch: None,
+        priority: None,
     }
 }
 
@@ -3520,6 +3521,407 @@ async fn hosted_request_store_mirrors_session_lifecycle_into_workspace_feed() {
     );
 
     drop(store);
+    drop(request_db);
+    fixture.release().await;
+}
+
+/// One `POST /api/v1/sessions/import` through the production handler, as the
+/// executor `executor` of `org` holding a `session_import` token for
+/// `owner`.
+async fn hosted_session_import(
+    state: &AppState,
+    org: &str,
+    executor: &str,
+    owner: &str,
+    body: serde_json::Value,
+) -> (StatusCode, serde_json::Value) {
+    use ah_rest_server::handlers::session_import::import_session;
+    use ah_rest_server::recording_upload_auth::RecordingUploadAuthorization;
+    use axum::response::IntoResponse;
+    let request: ah_rest_api_contract::SessionImportRequest =
+        serde_json::from_value(body).expect("a well-formed registration");
+    let response = match import_session(
+        Extension(TenantContext::new(
+            TenantId::new(org.to_string()).expect("valid org id"),
+        )),
+        Extension(AuthenticatedTenantPrincipal {
+            user_id: Some(owner.to_string()),
+            role: Some("owner".to_string()),
+        }),
+        State(state.clone()),
+        Some(Extension(RecordingUploadAuthorization(
+            session_import_claims(org, executor, owner),
+        ))),
+        Json(request),
+    )
+    .await
+    {
+        Ok(json) => json.into_response(),
+        Err(response) => response,
+    };
+    let status = response.status();
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .expect("read import response body");
+    (
+        status,
+        serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null),
+    )
+}
+
+/// The validated claims of a `session_import` token, minted by the hub's own
+/// signer (the gateway's issuing path is proven in `recording_upload_auth`).
+fn session_import_claims(
+    org: &str,
+    executor: &str,
+    owner: &str,
+) -> ah_rest_server::recording_upload_auth::RecordingUploadClaims {
+    use ah_rest_server::recording_upload_auth::{
+        RECORDING_UPLOAD_TOKEN_TTL, RecordingUploadTokens, SessionImportGrant,
+    };
+    let tokens = RecordingUploadTokens::from_session_secret("hosted-session-import");
+    let token = tokens
+        .mint_session_import(
+            SessionImportGrant {
+                executor_id: executor,
+                org_id: org,
+                owner_user_id: Some(owner),
+            },
+            RECORDING_UPLOAD_TOKEN_TTL,
+        )
+        .expect("mint a session_import token");
+    tokens.validate(&token).expect("the token validates")
+}
+
+/// The registration body of a synthetic native session whose covered bytes
+/// hash to `sha` (`native_len` bytes), optionally with a prefix check.
+fn import_body(
+    native_session_id: &str,
+    converter_version: u32,
+    native_len: u64,
+    sha: &str,
+    prefix: Option<(u64, &str)>,
+) -> serde_json::Value {
+    let mut body = serde_json::json!({
+        "agent": "codex",
+        "native_session_id": native_session_id,
+        "origin_host": "hosted-test-host",
+        "cwd": "/home/u/project",
+        "vcs": {"repo_url": null, "branch": "main", "commit": null},
+        "converter_version": converter_version,
+        "native_len": native_len,
+        "native_sha256": sha,
+    });
+    if let Some((len, sha256)) = prefix {
+        body["native_prefix"] = serde_json::json!({"len": len, "sha256": sha256});
+    }
+    body
+}
+
+/// Fleet-Session-Archive FSA4 on the hosted request login: the import
+/// registration route writes and reads `imported_sessions`, `sessions`,
+/// `task_launch_params` and `recordings_index` through the actual non-owner
+/// request login, in the organization's signed tenant transaction, under
+/// forced row-level security.
+///
+/// * Create, verify, append (reopening a finalized recording), re-import on a
+///   converter bump (claim, truncate, store in one signed transaction) and
+///   the older converter's `409` all succeed with the request role's grants
+///   (`SELECT, INSERT, UPDATE` on `imported_sessions`; the append and the
+///   re-import also raise the recording generation, under the session's
+///   events lock), and a sub-agent links
+///   to its parent (an UPDATE of the parent's `sessions` row in the tenant).
+/// * The key is unique within a tenant only: org B's executor with the same
+///   key creates org B's own session.
+/// * The recording routes' check admits the token only for its executor's
+///   import in its own tenant.
+/// * The table is ENABLE+FORCE RLS: an unsigned request transaction sees,
+///   changes and inserts nothing, and the request role cannot DELETE even
+///   when signed (only the session's deletion cascades).
+///
+/// No mocks on the path under test: the real request login, the real
+/// migrated catalog and the production handler. `MockServerDependencies`
+/// only supplies the unrelated `AppState` services, whose database is
+/// replaced by the request login.
+#[tokio::test]
+async fn hosted_session_import_uses_signed_request_role_transactions() {
+    let mut log = FailureLog::new(
+        "draft-store-request-role-pg",
+        "hosted-session-import-request-role",
+    );
+    let fixture = executor_policy_fixture("session_import").await;
+    let (org_a, org_b) = (fixture.org_a.clone(), fixture.org_b.clone());
+    let recordings = tempfile::tempdir().expect("recordings directory");
+    let config = ServerConfig {
+        deployment_mode: DeploymentMode::MultiTenant,
+        recordings_dir: Some(recordings.path().to_path_buf()),
+        ..ServerConfig::default()
+    };
+    let mut state = MockServerDependencies::new(config)
+        .await
+        .expect("mock dependencies")
+        .into_state();
+    let request_db = Arc::new(fixture.request_db.clone());
+    state.db = Arc::clone(&request_db);
+    let (sha_v1, sha_v2) = ("a".repeat(64), "b".repeat(64));
+
+    // Created in org A, with its session and launch-parameter rows.
+    let (status, created) = hosted_session_import(
+        &state,
+        &org_a,
+        "exec-a",
+        "alice",
+        import_body("parent", 1, 10, &sha_v1, None),
+    )
+    .await;
+    log.record(format_args!("created: {status} {created}"));
+    assert_eq!(status, StatusCode::OK, "{created}");
+    assert_eq!(created["action"], "created");
+    assert_eq!(created["recording_generation"], 1);
+    let parent = created["session_id"].as_str().expect("session id").to_string();
+    let (row_org, owner_user, session_org, session_status, branch): (
+        String,
+        Option<String>,
+        String,
+        String,
+        Option<String>,
+    ) = sqlx::query_as(
+        "SELECT i.org_id, i.owner_user_id, s.org_id::text, s.status, p.branch \
+         FROM imported_sessions i JOIN sessions s ON s.id = i.session_id \
+         JOIN task_launch_params p ON p.session_id = i.session_id WHERE i.session_id = $1",
+    )
+    .bind(&parent)
+    .fetch_one(&fixture.owner)
+    .await
+    .expect("the registration's three rows, through the migration identity");
+    assert_eq!(
+        (
+            row_org.as_str(),
+            owner_user.as_deref(),
+            session_org.as_str(),
+            session_status.as_str(),
+            branch.as_deref()
+        ),
+        (
+            org_a.as_str(),
+            Some("alice"),
+            org_a.as_str(),
+            "completed",
+            Some("main")
+        )
+    );
+
+    // A sub-agent registered second links to its parent.
+    let mut child_body = import_body("child", 1, 10, &sha_v1, None);
+    child_body["parent_native_session_id"] = serde_json::json!("parent");
+    child_body["parent_relation"] = serde_json::json!("sub_agent");
+    let (status, child) =
+        hosted_session_import(&state, &org_a, "exec-a", "alice", child_body).await;
+    assert_eq!(status, StatusCode::OK, "{child}");
+    let parents: Option<String> =
+        sqlx::query_scalar("SELECT parent_session_ids FROM sessions WHERE id = $1")
+            .bind(child["session_id"].as_str().expect("child id"))
+            .fetch_one(&fixture.owner)
+            .await
+            .expect("the child's parentage");
+    assert_eq!(
+        ah_local_db::SpawnParentage::decode(parents.as_deref()).ids(),
+        std::slice::from_ref(&parent)
+    );
+
+    // The parent's recording, uploaded and finalized through the request
+    // login, then the native file grew: append reopens it.
+    let index = ah_local_db::RecordingsIndexStore::new(request_db.pool());
+    index.ensure_row(&parent, "events.ahr").await.expect("index row");
+    index.bump_acknowledged_seq(&parent, 5).await.expect("ack");
+    index
+        .mark_finalized(&parent, 5, "2026-10-24T00:00:00Z")
+        .await
+        .expect("finalize");
+    let (status, verify) = hosted_session_import(
+        &state,
+        &org_a,
+        "exec-a",
+        "alice",
+        import_body("parent", 1, 10, &sha_v1, None),
+    )
+    .await;
+    assert_eq!(
+        (
+            status,
+            verify["action"].clone(),
+            verify["acknowledged_seq"].clone()
+        ),
+        (
+            StatusCode::OK,
+            serde_json::json!("verify"),
+            serde_json::json!(5)
+        )
+    );
+    let (status, grown) = hosted_session_import(
+        &state,
+        &org_a,
+        "exec-a",
+        "alice",
+        import_body("parent", 1, 20, &sha_v2, Some((10, &sha_v1))),
+    )
+    .await;
+    log.record(format_args!("grown: {status} {grown}"));
+    assert_eq!(
+        (
+            status,
+            grown["action"].clone(),
+            grown["native_len"].clone(),
+            grown["recording_generation"].clone()
+        ),
+        (
+            StatusCode::OK,
+            serde_json::json!("append"),
+            serde_json::json!(20),
+            serde_json::json!(2)
+        )
+    );
+    let row = index.get(&parent).await.expect("index").expect("row");
+    assert!(
+        !row.finalized && row.acknowledged_seq == 5,
+        "reopened, keeping its ack"
+    );
+
+    // A converter bump re-imports: the recording is truncated.
+    let (status, bumped) = hosted_session_import(
+        &state,
+        &org_a,
+        "exec-a",
+        "alice",
+        import_body("parent", 2, 20, &sha_v2, Some((20, &sha_v2))),
+    )
+    .await;
+    log.record(format_args!("bumped: {status} {bumped}"));
+    assert_eq!(status, StatusCode::OK, "{bumped}");
+    assert_eq!(
+        (
+            bumped["action"].clone(),
+            bumped["acknowledged_seq"].clone(),
+            bumped["converter_version"].clone(),
+            bumped["native_sha256"].clone(),
+            bumped["recording_generation"].clone()
+        ),
+        (
+            serde_json::json!("reimport"),
+            serde_json::json!(0),
+            serde_json::json!(2),
+            serde_json::json!(sha_v2),
+            serde_json::json!(3)
+        )
+    );
+    assert_eq!(
+        index.get(&parent).await.expect("index").expect("row").acknowledged_seq,
+        0
+    );
+    let (status, refused) = hosted_session_import(
+        &state,
+        &org_a,
+        "exec-a",
+        "alice",
+        import_body("parent", 1, 20, &sha_v2, Some((20, &sha_v2))),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+
+    // Org B: the same executor id and key are org B's own session.
+    let (status, foreign) = hosted_session_import(
+        &state,
+        &org_b,
+        "exec-a",
+        "bob",
+        import_body("parent", 1, 10, &sha_v1, None),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{foreign}");
+    assert_eq!(foreign["action"], "created");
+    assert_ne!(foreign["session_id"], parent.as_str());
+
+    // The recording routes admit the token for its executor's import in its
+    // tenant only.
+    use ah_rest_server::recording_upload_auth::{
+        RecordingUploadAuthorization, authorize_recording_upload,
+    };
+    let tenant = |org: &str| TenantContext::new(TenantId::new(org.to_string()).expect("org"));
+    let own = RecordingUploadAuthorization(session_import_claims(&org_a, "exec-a", "alice"));
+    authorize_recording_upload(&request_db, &tenant(&org_a), Some(&own), &parent)
+        .await
+        .expect("its own import");
+    let other_executor =
+        RecordingUploadAuthorization(session_import_claims(&org_a, "exec-b", "alice"));
+    for (org, auth) in [(&org_a, &other_executor), (&org_b, &own)] {
+        assert!(
+            authorize_recording_upload(&request_db, &tenant(org), Some(auth), &parent)
+                .await
+                .is_err(),
+            "{} in {org} must not reach org A's import",
+            auth.0.executor_id
+        );
+    }
+
+    // Forced RLS, and no DELETE for the request role.
+    let (rls_enabled, rls_forced): (bool, bool) = sqlx::query_as(
+        "SELECT relrowsecurity, relforcerowsecurity FROM pg_catalog.pg_class \
+         WHERE oid = 'public.imported_sessions'::regclass",
+    )
+    .fetch_one(&fixture.owner)
+    .await
+    .expect("inspect imported_sessions RLS posture");
+    assert!(
+        rls_enabled && rls_forced,
+        "imported_sessions must be ENABLE+FORCE RLS"
+    );
+    let unsigned_visible: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM imported_sessions")
+        .fetch_one(request_db.pool())
+        .await
+        .expect("unsigned count");
+    let unsigned_updated = sqlx::query("UPDATE imported_sessions SET model = 'unsigned-probe'")
+        .execute(request_db.pool())
+        .await
+        .expect("unsigned update")
+        .rows_affected();
+    let unsigned_insert = sqlx::query(
+        "INSERT INTO imported_sessions (session_id, org_id, origin_node, agent, \
+         native_session_id, converter_version, native_len, native_sha256, imported_at, \
+         updated_at) VALUES ($1, $2, 'exec-x', 'codex', 'probe', 1, 0, $3, 'now', 'now')",
+    )
+    .bind(&parent)
+    .bind(&org_a)
+    .bind(&sha_v1)
+    .execute(request_db.pool())
+    .await;
+    log.record(format_args!(
+        "unsigned: visible={unsigned_visible} updated={unsigned_updated} \
+         insert={unsigned_insert:?}"
+    ));
+    assert_eq!((unsigned_visible, unsigned_updated), (0, 0));
+    let insert_error = unsigned_insert.expect_err("an unsigned insert is refused").to_string();
+    assert!(
+        insert_error.contains("row-level security"),
+        "refused by the tenant policy: {insert_error}"
+    );
+    let mut signed = request_db.begin_tenant_tx(&org_a).await.expect("sign org A");
+    let delete = sqlx::query("DELETE FROM imported_sessions WHERE session_id = $1")
+        .bind(&parent)
+        .execute(signed.as_mut())
+        .await;
+    drop(signed);
+    let delete_error = delete.expect_err("the request role has no DELETE").to_string();
+    assert!(
+        delete_error.contains("permission denied"),
+        "refused by the grants: {delete_error}"
+    );
+    let stored: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM imported_sessions")
+        .fetch_one(&fixture.owner)
+        .await
+        .expect("count through the migration identity");
+    assert_eq!(stored, 3, "parent and child in org A, parent in org B");
+
+    drop(state);
     drop(request_db);
     fixture.release().await;
 }

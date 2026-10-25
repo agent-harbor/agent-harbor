@@ -32,7 +32,7 @@ A legacy `<workspace>/.ah/config.toml` is **not** a configuration location: it i
 
 Paths are illustrative; the CLI prints the exact search order in `ah config --explain` and logs them at debug level.
 
-The `AH_HOME` environment variable can override the default user configuration and data directory locations. When set, it changes the user configuration file to `$AH_HOME/config.toml` and the local SQLite database to `$AH_HOME/state.db` (see [State-Persistence.md](State-Persistence.md)).
+The `AH_HOME` environment variable can override the default user configuration and data directory locations. When set, it changes the user configuration file to `$AH_HOME/config.toml` and the local SQLite database to `$AH_HOME/state.e2.db` (see [State-Persistence.md](State-Persistence.md)). Without `AH_HOME`, the data directories depend on the build's compile-time channel: integration, development, test and CI builds never default to a release build's state ([Local-State-Isolation.md](Local-State-Isolation.md#state-roots)). The user configuration file is the same for every channel.
 
 #### Choosing the user configuration location (`user-config-location`)
 
@@ -220,6 +220,18 @@ publish the result if the file changed after the base was read — otherwise an
 edit made in an editor, a `git pull` in the linked repository, or another AH
 process would be silently lost.
 
+The edit operates on the file's format-preserving document model
+(`toml_edit`): comments, blank lines, key order and the formatting of every key
+it does not touch are kept, and a key it replaces keeps its own comment lines
+and trailing comment. A patch that leaves the file byte-for-byte unchanged
+publishes nothing. This applies to every writer of a configuration layer and
+the workspace file, at every scope: `ah config set` and `ah config --delete`,
+`ah servers add/remove`, onboarding, the TUI Settings dialog, `ah server
+remote-tasks`, the always-on voice toggle, `ah extensions enable/disable`, the
+Extras store (`ah extras add/remove/install`) and `ah workspace
+import-legacy-config`. (The `.ah-workspace` marker is a declaration written
+whole by `ah workspace create/enroll`, not a configuration layer.)
+
 No mainstream filesystem offers a content-conditional rename, so AH builds
 compare-and-swap from an **atomic swap** where the platform provides one:
 
@@ -368,6 +380,11 @@ Configuration keys are therefore split into two classes:
     account, the superuser, or a group is refused outright and unconditionally,
     at every identity source and with no configuration switch that could turn
     the refusal off.
+  - `[breakage-reports] enabled`, `dry-run`, `endpoint` and `subsystems` — a
+    repository may turn reporting off (or into a dry run) and remove
+    subsystems, never turn it on, and its `endpoint`, which would receive the
+    installation token, is ignored (see
+    [`[breakage-reports]`](#breakage-reports-section)).
 
 **Monotonic evaluation.** For a security-critical key, the effective value is the
 **most restrictive** value across the scopes that are permitted to set it, and then
@@ -840,6 +857,7 @@ own sections below: [`[task]`](#task-section), [Logging keys](#logging-keys),
 [`[fleetctl]` / `[[fleet-followers]]`](#fleetctl-section-and-fleet-followers),
 [`[remote]`](#remote-section), [`[ah-lib]`](#ah-lib-section),
 [`[rendezvous]`](#rendezvous-section), [`[experimental]`](#experimental-section),
+[`[breakage-reports]`](#breakage-reports-section),
 [`[sharing]`](#sharing-section), [`[general]` / `[keymap]`](#general--tui-keys-and-keymap),
 and [`[session-viewer]`](#session-viewer-section).
 
@@ -1179,6 +1197,46 @@ The `manager.auto-answer` knob is the **hard capability gate**; the Manager's au
 (the timing bias in [Manager-Agent.md](Manager-Agent.md#autonomy-bias)) is an orthogonal
 refinement that may still defer an enabled category early.
 
+### `[inbox]` Section
+
+How the inbox orders the items waiting for the user. The key defined today is
+`default-priority`, the level of a session created without one. The behavior is
+specified in [Inbox-Prioritization.md](Inbox-Prioritization.md#session-priority);
+the inbox ordering keys listed there arrive with the next-item selector.
+
+```toml
+[inbox]
+default-priority = "normal"   # urgent | high | normal | low
+```
+
+- `inbox.default-priority`: one of `urgent`, `high`, `normal`, `low`. A session
+  started without an explicit level gets this one; a fork or a child session
+  inherits its parent's level instead.
+
+Flag / ENV / REST mapping:
+
+- **Flag**: `--priority <urgent|high|normal|low>` on `ah task`, `ah agent start`,
+  `ah session new` and the direct launchers (`ah claude`, `ah codex`, …). It is a
+  precedence-participating option, declared as `Option<SessionPriority>` with **no
+  clap `default_value`**. A launch that creates no listable session record
+  (`--no-record`, or `ah agent start` on its own) validates the level and warns
+  that it is not stored ([CLI/session.md](CLI/session.md#ah-session-new)).
+- **ENV**: `AH_PRIORITY` (e.g. `AH_PRIORITY=high`).
+- **REST**: `priority` on `CreateTaskRequest`. The CLI always sends the level it
+  resolved; a request without one starts at its parent session's level, or at
+  `normal`. A session's level is changed afterwards with
+  `PATCH /api/v1/sessions/{id}` (`ah session priority <session-id> <level>`).
+
+**Precedence**: the standard chain — CLI flag > `AH_PRIORITY` env > repo-user >
+repo > user > system. The default, `normal`, is applied after the layers merge.
+
+**Validation**: the schema types the key as a string, so a misspelled level does
+not make its file fail to load (which would silently drop every other key in it).
+Instead the CLI validates every layer that sets the key, including layers a higher
+one overrides, and refuses to create the session with an error that names the
+layer (for example, `invalid [inbox] default-priority in the repo configuration
+layer: unknown session priority 'critical'`).
+
 ### `[notifications]` Section
 
 The soft threshold after which a running command reports itself as `session.slow`
@@ -1400,6 +1458,11 @@ allowed-accounts  = ["personal"]
 # reset time is more than N minutes away, switch to an alternate account allowed by
 # the session's governed repository set.
 wait-out-session-limit-up-to = "15m"
+
+[credentials.selection]
+# Hard cap on the live sessions one account serves under SelectionStrategy::Auto.
+# The remote LLM proxy host applies it across every device's capture sessions.
+max-concurrent-per-account = 2
 ```
 
 - **Types.** `ah_config_types::repo::RepoLlmPolicyConfig` (`[repo.llm-policy]`, also the
@@ -1413,11 +1476,20 @@ RoutingRuleMatch, DefaultUnmatchedPolicy}` (`[credentials.routing]`, carried by
   `manager_agent` field of `config_core::SchemaRoot`; the rest of `[manager_agent]` stays
   untyped for the Manager loop driver); `CredentialSwitchingConfig` /
   `WaitOutThreshold` (`[credentials.switching]`, carried by
-  `CredentialsConfig::switching`). `[repo.llm-policy]` is in the checked-in
+  `CredentialsConfig::switching`); `CredentialSelectionConfig`
+  (`[credentials.selection]`, carried by `CredentialsConfig::selection`).
+  `[repo.llm-policy]` is in the checked-in
   `specs/config.schema.expected.json`. Every table rejects unknown keys. Provider,
   account, classification and tag values are plain strings rather than closed enums:
   an unknown spelling matches nothing and so narrows to nothing, whereas a closed enum
   would make the whole layer fail to load and contribute no narrowing at all.
+- **`max-concurrent-per-account`** (`[credentials.selection]`, a positive integer,
+  default 2) is the hard per-account cap of `SelectionStrategy::Auto`
+  (`PolicyWeights::max_concurrent_per_account`). The remote LLM proxy reads it from
+  the configuration file given to `serve-remote --credentials-config`, together with
+  that file's `[credentials.switching]` threshold, and applies both to every device's
+  capture sessions
+  ([Remote-LLM-Proxy-Account-Selection.md](Remote-LLM-Proxy-Account-Selection.md)).
 - **`wait-out-session-limit-up-to`** accepts integer minutes (`15`) or a duration string
   of `h`/`m`/`s` groups in that order (`"15m"`, `"1h30m"`, `"90s"`, `"0m"`); negative
   values and malformed strings are schema/deserialization errors. Its default is
@@ -1501,8 +1573,9 @@ refresh-enabled = false        # unattended refresh by this device's daemon
 base-interval = "30m"          # the adaptive interval starts here
 min-interval = "2m"            # and is clamped to [min-interval, max-interval]
 max-interval = "4h"
-collectors = ["provider_api", "browser_page"]   # collector classes this device may run
+collectors = ["provider_api", "agent_screen", "browser_page"]   # collector classes this device may run
 browser-enabled = false        # the browser collector also needs this
+agent-screen-enabled = false   # the agent-screen collector also needs this
 sync-server = ""               # a [servers.<name>] to sync with (empty = none)
 ```
 
@@ -1530,6 +1603,17 @@ sync-server = ""               # a [servers.<name>] to sync with (empty = none)
   and the 6-hour drift backoff are not configurable.
 - **Manual refresh** (milestone AL11) works with `refresh-enabled = false`; it
   is still subject to backoff, the signed-out stop and the per-host cap.
+- **The agent-screen collector** (milestone AL19) reads an account's limits
+  from the agent's own usage screen (Claude Code `/usage`, Codex's rate-limit
+  read, Gemini CLI's quota rows) by starting the agent headless, behind the
+  capture proxy in collection mode, which refuses every request but the
+  agent's usage call. Because it starts agent processes on this device, it
+  runs only when `agent_screen` is in `collectors` **and**
+  `agent-screen-enabled` is true; the default is off (Account-Limits-Dashboard.md,
+  Open Question 10). A manual refresh is bound by the same two keys. It is a
+  fallback: it runs for an account only when the provider API collector cannot
+  serve it, at most one run at a time per device, and at most once every 15
+  minutes per account.
 - **Types.** `ah_config_types::account_limits::{AccountLimitsConfig,
 UsageRefreshAliasConfig}` (carried by `credential_storage::CredentialsConfig`),
   resolved by `AccountLimitsSettings::resolve`; the scheduler reads them through
@@ -1839,6 +1923,33 @@ allow-plain-http = true   # the hub is reached over an encrypted overlay only
 `experimental.plugins` (boolean, off) — master gate for the Plugin Framework
 (`ExperimentalConfig`, `crates/ah-config-types/src/experimental.rs`;
 `deny_unknown_fields`).
+
+### `[breakage-reports]` Section
+
+Opt-in breakage reports to the Agent Harbor maintainers
+(`BreakageReportsConfig`, `crates/ah-config-types/src/breakage_reports.rs`;
+`deny_unknown_fields`). The behaviour is
+[Breakage-Ingestion-API.md § Configuration keys](Breakage-Ingestion-API.md#configuration-keys).
+
+| Key                           | Type            | Purpose                                                              | Default                        |
+| ----------------------------- | --------------- | -------------------------------------------------------------------- | ------------------------------ |
+| `breakage-reports.enabled`    | boolean         | Send reports; `true` without a consent receipt sends nothing         | `false`                        |
+| `breakage-reports.dry-run`    | boolean         | Build, aggregate and log reports, never send them                    | `false`                        |
+| `breakage-reports.endpoint`   | string (URL)    | The ingest report route; `https://`, or `http://` to a loopback host | none (hosted origin undecided) |
+| `breakage-reports.subsystems` | array of string | Subsystems allowed to report                                         | every registered subsystem     |
+
+All four are **security-critical** keys
+([monotonic policy floor](#security-critical-keys-and-the-monotonic-policy-floor)):
+`enabled` is `BoolSafe(false)` with the safe value as the default, `dry-run`
+`BoolSafe(true)`, `endpoint` `TrustedScopesOnly` and `subsystems`
+`GrowIsRelaxing`. The generic loader does not apply the floor; the client's
+consent gate (`ah_breakage_report::client::ConsentGate`) resolves them through
+`apply_policy_floor` and is their only reader. An administrator forces
+reporting off with `enabled = false` and
+`enforced = ["breakage-reports.enabled"]` in the system file; there is no
+force-on. `AH_DISABLE_BREAKAGE_REPORTS` (any value) and `DO_NOT_TRACK=1`
+disable reporting in a process; both are read by hand, since the `AH_*`
+mapping does not map nested keys.
 
 ### `[sharing]` Section
 
