@@ -370,6 +370,13 @@ DESCRIPTION
   over the owner-scoped `/api/v1/login-mailboxes` routes, plus revocation of the account's login
   mailbox by `ah credentials remove`
   ([Email-Login-Link-Forwarding.md § Production Login-Mailbox Entry Point](../Email-Login-Link-Forwarding.md#production-login-mailbox-entry-point)).
+- ☐ **Codex OAuth refresh and device-code fallback (`refresh` / `reauth --method codex-device`):**
+  `ah credentials refresh <codex-account>` renews a stored Codex account through the OAuth
+  `refresh_token` grant, with a single authorised refresher, write-ahead commit and entitlement
+  update; `ah credentials reauth <codex-account> --method codex-device` runs the operator-approved
+  device-code login when the refresh token is rejected. Factor sealing (`2fa add-totp`, stdin input)
+  and the out-of-band unattended re-login driver interface are specified alongside.
+  ([Codex-OAuth-Refresh.md](../Codex-OAuth-Refresh.md)).
 - ☐ **Standalone transfer bundle `export` and `.ahc` `import` (H4):**
   `ah credentials export --account <ID> [--all] --out <FILE.ahc> [--include-session] [--include-factors] [--include-rotating]`
   and `ah credentials import <FILE.ahc> [--overwrite]`

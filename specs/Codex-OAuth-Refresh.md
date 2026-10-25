@@ -1,0 +1,482 @@
+# Codex OAuth Refresh, Entitlement Sync and Unattended Re-Login Interface
+
+**Status:** Draft, awaiting operator approval. No milestone or code is authorised by this
+document until the operator approves it.
+
+## Summary
+
+Stored Codex (ChatGPT-login) accounts hold an OAuth token set. The access token expires
+within hours; the refresh token rotates on every use. This document specifies:
+
+1. A **native OAuth refresh** for a stored Codex account using the `refresh_token` grant, with
+   the rotated refresh token and the id_token claims written back to the sealed custody record.
+2. **Proactive scheduling** of that refresh through the existing per-executor refresh
+   orchestrator, so tokens are refreshed before expiry.
+3. A **device-code re-login fallback**, used only when the refresh token is rejected. The
+   operator reads a code and approves it in a browser. Nothing is typed by AH.
+4. **Sealing** of operator-provided second-factor material (TOTP seed; passkey import deferred)
+   into the vault tier `SecretTier::TwoFactor`. AH does not enrol factors at OpenAI.
+5. A **custody contract and out-of-process plug-in interface** for an unattended re-login
+   driver. The driver is out of band (operator or a non-Claude tool). This document specifies
+   the interface only.
+6. An **entitlement link**: the id_token `chatgpt_plan_type` on every successful refresh updates
+   the stored plan, so account selection sees downgrades and upgrades.
+
+Deliverable 6 (the user-machine runbook) is written in the build phase, after approval.
+
+## Scope and AUP Boundary
+
+### In scope (BUILD)
+
+- OAuth refresh grant, custody write-back, idempotency, single-writer discipline.
+- Scheduling and backoff, using the existing refresh orchestrator.
+- Device-code fallback, operator-approved.
+- Sealing of operator-provided TOTP seeds via `ah credentials 2fa`.
+- The plug-in protocol (§ Unattended Re-Login Driver Interface), its conformance tests, and a
+  fake driver used only as a protocol test double.
+
+### DEFERRED-OUT-OF-BAND (specified here as interface only; not built, not driven)
+
+The following are excluded from this build and must not be implemented in this campaign:
+
+- **Automated submission of authentication factors** to any login form or auth endpoint.
+  This covers typing a password or TOTP code, a programmatic WebAuthn assertion, and any
+  headless credential POST. It is the job of the out-of-band driver, which consumes the
+  interface in § Unattended Re-Login Driver Interface.
+- **Browser credential-store extraction.**
+- **Driving OpenAI's security-settings UI** to create, register or remove a factor. The
+  operator creates factors at OpenAI by hand and provides the resulting material to AH.
+
+Existing code that matches the excluded class is recorded in § Existing Code in Conflict with
+the Boundary. It is not changed by this document.
+
+## Mechanism (grounded in `third-party/codex/codex-rs/login`)
+
+| Item | Value | Source |
+| --- | --- | --- |
+| Refresh endpoint | `https://auth.openai.com/oauth/token` | `auth/manager.rs:213` (`REFRESH_TOKEN_URL`) |
+| Refresh endpoint override | env `CODEX_REFRESH_TOKEN_URL_OVERRIDE` | `auth/manager.rs:215` |
+| Client id | `app_EMoamEEZ73f0CkXaXp7hrann` (public client, `client_auth=none`) | `auth/manager.rs:1721` (`CLIENT_ID`) |
+| Client id override | env `CODEX_APP_SERVER_LOGIN_CLIENT_ID` | `auth/manager.rs:217` |
+| Refresh body | JSON: `grant_type=refresh_token`, `client_id`, `refresh_token`, optional `refresh_reason` | `oauth/client.rs:95-110`, `auth/manager.rs:1640` (`TokenEncoding::Json`) |
+| Refresh response | `access_token`, optional `id_token`, optional rotated `refresh_token`, `expires_in` | `auth/manager.rs:1714` (`RefreshResponse`) |
+| Proactive trigger A | access token `exp` within 5 min | `auth/manager.rs:205`, `:3030-3047` |
+| Proactive trigger B | `last_refresh` older than 8 days | `auth/manager.rs:204`, `:3046` |
+| Persist | `id_token` parsed to claims when present; `refresh_token` replaced when present; `last_refresh` set to now | `auth/manager.rs:1601-1625` |
+| Rejection classes | `refresh_token_expired` → Expired, `refresh_token_reused` → Exhausted, `refresh_token_invalidated` → Revoked, `invalid_grant` 400 or HTTP 401 → permanent; other → transient | `auth/manager.rs:1660-1710` |
+| Claims | `chatgpt_plan_type`, `chatgpt_account_id`, `exp`, `email` from the id_token | `token_data.rs:31-40`, `:86-120` |
+| Device code | `POST {issuer}/api/accounts/deviceauth/usercode`; verification URL `{issuer}/codex/device`; poll `POST {issuer}/api/accounts/deviceauth/token` (15-minute cap) | `device_code_auth.rs:68`, `:103-110`, `:166-206` |
+| Device code exchange | `{issuer}/oauth/token`, `authorization_code` with PKCE and `redirect_uri={issuer}/deviceauth/callback` | `device_code_auth.rs:221-229`, `server.rs:711-719` |
+
+The rotated refresh token is the security-critical part. Using an old refresh token after
+rotation is treated as reuse, and reuse revokes the token family (CRED-AREQ6). Every design
+choice below follows from that.
+
+## Requirements
+
+### CXR-AREQ1: Refresh a stored Codex account without browser or form automation
+
+`ah credentials refresh <codex-account>` renews the access token with the `refresh_token`
+grant and no browser, no password and no factor. It writes the result back to the custody
+record. Observable: against the hermetic mock token server (set via
+`CODEX_REFRESH_TOKEN_URL_OVERRIDE`), the command rewrites the record with a new access token,
+a rotated refresh token, and new `last_refresh`, and exits 0.
+
+### CXR-AREQ2: Idempotent and single-writer
+
+Running refresh twice in a row performs at most one network refresh. A refresh that finds the
+access token fresh and `last_refresh` recent is a no-op. Only one executor may hold the refresh
+authority for an account at a time (§ Single Refresher). Observable: concurrent refresh
+invocations produce one upstream request and one generation bump.
+
+### CXR-AREQ3: No loss of a rotated refresh token
+
+If the process dies after the upstream returns a rotated refresh token and before the custody
+write commits, the new token is still recoverable. Observable: fault-injected crash between
+response and commit leaves a pending record that the next refresh applies, and the old token is
+never used again.
+
+### CXR-AREQ4: Scheduled, proactive refresh with backoff
+
+The daemon refresh orchestrator refreshes a Codex account before its access token expires and
+at the 8-day floor, with the account's jittered backoff on transient failure. Observable: the
+account's urgency moves to `Expiring` ahead of `exp`, a refresh runs, and urgency returns to
+`Healthy`.
+
+### CXR-AREQ5: Entitlement follows the id_token
+
+Each refresh that returns an id_token updates the stored `plan` from `chatgpt_plan_type` and
+records `entitlement_checked_at`. A plan change emits an entitlement-changed event. Account
+selection reads the updated plan at its next decision (cross-reference § Entitlement Linkage).
+
+### CXR-AREQ6: Device-code fallback, operator-approved
+
+When the refresh token is rejected permanently, the account moves to `NeedsReauth`. The
+operator may run `ah credentials reauth <codex-account> --method codex-device`. AH prints the
+verification URL and user code, polls, and on approval exchanges the code. The operator
+performs all human steps. AH never submits a credential.
+
+### CXR-AREQ7: Factor sealing, operator-provided only
+
+`ah credentials 2fa add-totp` seals an operator-provided TOTP seed as `SecretTier::TwoFactor`.
+The seed is read from stdin or a prompt, never from argv. Passkey import is specified but
+deferred (§ Factors). Observable: the seed never appears in argv, logs, list output or
+`--json` output.
+
+### CXR-AREQ8: Plug-in interface for an out-of-band driver
+
+AH defines a versioned protocol by which an external driver can obtain fresh Codex tokens for
+an account and hand them back to AH for a validated, generation-checked commit. AH ships no
+driver. Observable: a conformance suite runs a fake driver and exercises every exit code and
+every validation rule.
+
+## Custody Record
+
+The Codex account is one sealed record in the custody store, which is the local credential
+registry and the vault object synced to the high-mem-server LLM-proxy store. The logical shape
+is:
+
+```text
+codex-account/v1
+  account            agent-harbor account name, e.g. "codex-work"
+  account_id         chatgpt_account_id; the refresh MUST NOT change it
+  plan               chatgpt_plan_type (raw); updated per CXR-AREQ5
+  entitlement_checked_at  RFC 3339, last id_token-backed check
+  generation         u64; compare-and-swap counter, incremented on every commit
+  last_refresh       RFC 3339, same meaning as auth.json last_refresh
+  access_expires_at  RFC 3339, from access_token exp
+  tokens             { id_token, access_token, refresh_token }   (sealed)
+  state              Healthy | Expiring | NeedsReauth | Suspect
+  refresh_family     opaque id, assigned at first login, carried across rotations
+```
+
+The layout is compatible with Codex's own `auth.json` (`tokens` plus `last_refresh`) so the
+same record can materialise into an AH-managed Codex home.
+
+Factors are **separate** records, one per `(account, label)`, stored under
+`SecretTier::TwoFactor` and never inlined in the account record:
+
+```text
+codex-factor/v1
+  account   codex-account name
+  label     operator-chosen, e.g. "totp-phone"
+  kind      totp | passkey
+  secret    sealed (TOTP seed or passkey private key)
+  created   RFC 3339
+```
+
+Rule: no field of either record is ever rendered, logged or transmitted in plaintext. This
+extends the existing never-render-secret invariant (CRED-AREQ1).
+
+## Single Refresher
+
+The `refresh_token` rotates, so two executors refreshing the same family revoke each other.
+Therefore:
+
+- Each Codex account has exactly one **authorised refresher**, a host recorded on the account.
+  It is the only place that calls the token endpoint for that account.
+- Other copies of the account (replicas on other executors) are read-only. They receive
+  refreshed tokens through sync. A replica that needs a fresh token asks the refresher, or it
+  reports `NeedsAttention`.
+- The existing `ah credentials share --refresher` provenance is the mechanism. Rotating tokens
+  remain opt-in to sync (CRED-AREQ6, `--include-rotating`), and a replica never refreshes
+  on its own.
+- **No automatic lease takeover.** If the refresher is unreachable, the operator reassigns it
+  explicitly (`ah credentials share --refresher <host>`). A stale lease must not be taken over
+  by a second live host, because that re-creates the reuse race.
+
+**Open question O1** (§ Open Questions) asks which host is the refresher. The recommendation
+is the always-on high-mem server.
+
+## Refresh Algorithm
+
+`refresh(account, force)`:
+
+1. Load the record at `generation = G`. If the host is not the authorised refresher, stop and
+   report `ReplicaReadOnly`.
+2. Check for a pending record (§ Write-Ahead). If one exists, apply it first (CXR-AREQ3)
+   and return.
+3. Decide need. Refresh if `force`, or if `access_expires_at` is within the lead window
+   (default 30 min, see O4), or if `last_refresh` is older than 8 days. Otherwise return
+   `Fresh` (CXR-AREQ2).
+4. POST `{refresh_endpoint}` with JSON `{grant_type: "refresh_token", client_id,
+   refresh_token}`. Do not send `refresh_reason` unless the refresh is forced by the operator.
+   Use a bounded timeout. Never retry a request that the server might have processed.
+5. On HTTP success, validate: `access_token` non-empty; if `token_type` is present it must be
+   `bearer`; if `id_token` is present it must parse, and its `chatgpt_account_id` must equal
+   the record's `account_id`. A mismatch is a hard error. Refuse account switching.
+6. Build the new record. Keep the old `refresh_token` only if the response omits a rotated one,
+   and mark the record `Suspect`, because a non-rotating response is unexpected under rotation.
+   If `id_token` is absent, keep `plan` and do not update `entitlement_checked_at`.
+7. Write-ahead commit (§ Write-Ahead). Only after that does the in-memory record change.
+8. Emit a `codex.refresh` audit event with the outcome, the generation and the
+   `refresh_family` id. Never include a token value.
+
+### Error Handling
+
+| Upstream outcome | Action | State |
+| --- | --- | --- |
+| HTTP 200 | Commit (step 5 to 7) | `Healthy` |
+| `refresh_token_expired`, `refresh_token_invalidated`, `invalid_grant` (400) or HTTP 401 | Stop. Do not retry. | `NeedsReauth`, durable notification |
+| `refresh_token_reused` | Stop. Do not retry. Mark the family suspect. A replica may have spent the token. | `Suspect`, durable notification |
+| Transport error or HTTP 5xx | Retry with backoff, bounded. The token is unchanged. | `Expiring` |
+| Unparseable 200 or invalid claims | Stop. Do not commit. | `Suspect` |
+
+A rejected refresh token is never replayed. Replay can revoke the whole family on reuse
+detection.
+
+### Write-Ahead
+
+Before the in-memory record changes, the new record is written as `pending` at generation
+`G+1`, sealed, with the old generation recorded. The commit is then a compare-and-swap:
+the store moves from `G` to `G+1` only if its current generation is still `G`, after which the
+pending record is removed. On startup and on every refresh, a pending record whose
+`expected_generation` matches the current generation is applied. A pending record that does not
+match is discarded and logged.
+
+## Scheduling
+
+The refresh orchestrator (`crates/ah-credentials/src/refresh.rs`, `compute_refresh_urgency`,
+`RefreshOrchestrator`) already computes per-`(agent, account, executor)` urgency and runs a
+caller-supplied recovery action. The Codex path adds:
+
+- an urgency input from `access_expires_at` and the 8-day floor (CXR-AREQ4), with the lead
+  window from configuration;
+- a recovery action that calls the § Refresh Algorithm, not the browser login flow;
+- for `NeedsReauth`, the existing durable notification route, which names the
+  device-code command;
+- observers (non-authorised hosts) never call the token endpoint, which keeps the
+  single-refresher rule.
+
+Backoff is per account and capped. After a fixed number of consecutive transient failures the
+account moves to `NeedsAttention`, and no further automatic attempts are made until the
+operator acts.
+
+## Device-Code Fallback
+
+Used only for `NeedsReauth` (CXR-AREQ6). The sequence follows the Codex source:
+
+1. Request a user code: `POST {issuer}/api/accounts/deviceauth/usercode`, with the client id.
+2. Print the verification URL `{issuer}/codex/device` and the user code. The operator opens
+   the page and signs in as usual. This is a human action.
+3. Poll `POST {issuer}/api/accounts/deviceauth/token` at the server-given interval, with a
+   15-minute cap. The poll body carries the device auth id and the user code. It is not a
+   credential.
+4. On approval, the response carries an authorization code and PKCE verifier. Exchange them at
+   `{issuer}/oauth/token` with `redirect_uri={issuer}/deviceauth/callback`.
+5. Validate exactly as § Refresh Algorithm step 5. The account id must match the record.
+   The forced workspace id, if configured, must match.
+6. Commit through the same write-ahead path. The `refresh_family` is re-minted and recorded,
+   because this is a new login.
+
+## Entitlement Linkage
+
+The stored `plan` drives account selection. The selection policy is in
+[Credentials-Management.md § Multi-Account Selection Policy](Credentials-Management.md#multi-account-selection-policy)
+and in `crates/ah-credentials/src/selection.rs`. This document does not restate it.
+
+Rules:
+
+- The plan is updated from `chatgpt_plan_type` on every refresh that carries an id_token.
+- A downgrade (for example `pro` to `plus`) emits an entitlement-changed event and
+  invalidates any cached selection decision for that account.
+- Plan values are not hard-coded. Unknown values are stored raw, as `PlanType::Unknown` does
+  in `token_data.rs`.
+- A refresh without an id_token leaves the plan alone and reports
+  `entitlement_checked_at` as stale. Selection may down-weight a stale plan. It must not treat
+  an unknown plan as unlimited.
+
+## Factors
+
+### TOTP (BUILD)
+
+- `ah credentials 2fa add-totp <account> [--label]` reads the base32 seed from stdin, or from
+  a no-echo prompt. The existing `--secret <BASE32>` flag is retained for backwards
+  compatibility only and emits a deprecation warning. It is removed in a later milestone
+  (O5), because a seed on argv leaks through shell history and process listings.
+- Validation is structural: base32 decodes, length is in the accepted range, and the label is
+  unique for the account. The validator never prints a code.
+- Sealing uses `SecretTier::TwoFactor`. Each decryption writes an audit row through the
+  existing audit path, which carries no secret material.
+- Enrolling the seed at OpenAI is the operator's manual step. AH only captures the result.
+
+### Passkey (DEFERRED)
+
+Sealing an AH-generated passkey for Codex is **not** approved by this document. Two blockers:
+
+- Creating a passkey at OpenAI, and asserting one, are automated WebAuthn interactions with
+  the provider's security surface. Those are excluded (§ Scope).
+- Whether OpenAI accepts a non-attested software passkey as a login factor is unverified.
+
+Until the operator resolves O3, `ah credentials 2fa add-passkey` for Codex is rejected with a
+message that names this section.
+
+## Unattended Re-Login Driver Interface
+
+This is the contract an out-of-band driver implements. It is the only point where unattended
+re-login plugs in. AH does not contain a driver, and no driver is built in this campaign.
+
+### Process model
+
+- AH runs the configured driver as a child process,
+  `credentials.codex.relogin-driver = "<absolute path>"`. The path is recorded in config and
+  never taken from a request.
+- AH writes one JSON request to the driver's stdin and reads one JSON result from its stdout.
+  Diagnostics go to stderr, and AH never logs them verbatim (they are redacted first).
+- The child receives a scrubbed environment. It gets no vault passphrase, no AH tokens and no
+  inherited credential variables. Its network is limited to the issuer host.
+- Deadline: AH kills the child after the request's `deadline`.
+
+### Request (AH to driver), `ah.codex-relogin.v1`
+
+```json
+{
+  "protocol": "ah.codex-relogin.v1",
+  "account": "codex-work",
+  "expected_account_id": "<chatgpt_account_id>",
+  "expected_generation": 7,
+  "issuer": "https://auth.openai.com",
+  "client_id": "app_EMoamEEZ73f0CkXaXp7hrann",
+  "redirect_uri": "<issuer-registered redirect>",
+  "scopes": "<as the Codex login uses>",
+  "state": "<random, single-use, generated by AH>",
+  "deadline": "<RFC 3339>",
+  "factors": [
+    { "label": "totp-phone", "kind": "totp", "handle": "<single-use capability>" }
+  ]
+}
+```
+
+- The driver generates the PKCE verifier and challenge itself. The verifier never leaves the
+  driver. AH supplies `state` and checks it on return.
+- `factors[].handle` is a single-use, short-lived capability. Redeeming it is the only way to
+  read the factor. Each redemption is audited, and the driver never receives the sealed blob
+  or the passphrase. Submission of the factor to the provider is the driver's own act, outside
+  this specification.
+
+### Result (driver to AH)
+
+```json
+{
+  "protocol": "ah.codex-relogin.v1",
+  "status": "ok",
+  "state": "<echo of request state>",
+  "tokens": {
+    "id_token": "<jwt>",
+    "access_token": "<jwt>",
+    "refresh_token": "<opaque>",
+    "account_id": "<chatgpt_account_id>"
+  }
+}
+```
+
+| Exit code | Meaning | AH action |
+| --- | --- | --- |
+| 0 with `status: ok` | Tokens returned | Validate, then write-ahead commit |
+| 10 | Human step needed (for example, a factor the driver does not hold) | Raise a `LoginRequest`; account to `NeedsReauth` |
+| 11 | Factor rejected by the provider | Account to `NeedsReauth`; no retry; notify |
+| 12 | Transient | Back off as § Scheduling |
+| 13 | Unsupported request or protocol version | Error; no retry |
+| other, or timeout | Failure | Treat as 12; kill on deadline |
+
+### AH validation before commit
+
+AH rejects the result, and commits nothing, unless all of these hold:
+
+- `protocol` matches, `state` matches the request, and `status` is `ok`.
+- `tokens.account_id` equals `expected_account_id`, and the id_token's `chatgpt_account_id`
+  equals it too.
+- The id_token parses and `access_token` is a non-empty JWT.
+- `expected_generation` equals the current generation. Otherwise the result is stale and is
+  discarded. This is the fence against a late driver overwriting a newer refresh.
+- The output contains no fields beyond the schema.
+
+The commit then follows § Write-Ahead. A `refresh_family` is re-minted, because the result
+came from a new login.
+
+### Conformance
+
+A conformance suite exercises every exit code, every validation rule, deadline kill, stale
+generation rejection and state mismatch. It runs a **fake driver** (a scripted child process).
+The fake is a justified test double: it sits on the process boundary, and the real driver is
+out of band. The test file's header states this justification, per the mock policy.
+
+## Existing Code in Conflict with the Boundary
+
+These paths exist in the current tree. This document does not change them. They are recorded
+in `issues/` (see the accompanying issue) for an operator decision.
+
+- `crates/ah-cli/src/credentials/refresh_adapter.rs`: `CodexAdapter` (and `ClaudeAdapter`,
+  `CursorAdapter`, `GeminiAdapter`) drive the provider login page through AMPA primitives. The
+  adapter `type_with_cadence`s the username and password into the form and clicks submit. That
+  is the excluded class.
+- `crates/ah-credentials/src/login_driver.rs`: `ClaudeSetupTokenAdapter` and `login_and_store`
+  / `relogin_recover` submit identity credentials through `submit_form`, and answer
+  challenges.
+- `crates/ah-credentials/src/two_factor.rs`: `VaultFactorAuthenticator` generates codes and
+  supplies them into challenges automatically.
+
+Proposed handling, pending O2: the Codex refresh path must not route through `CodexAdapter`
+or `web_reauth`. Those paths are disabled for Codex by configuration. Removal is a separate
+decision.
+
+## Open Questions
+
+- **O1. Single refresher.** Which host is the authorised refresher for each Codex account?
+  Recommendation: the high-mem server, which is always on. The local store then becomes a
+  replica.
+- **O2. Existing form-submission paths.** Approve disabling `CodexAdapter`, `web_reauth` and
+  the automatic challenge answering for Codex, and scheduling removal? Recommendation: yes,
+  disable for Codex now; decide on removal and on `ClaudeSetupTokenAdapter` separately.
+- **O3. Passkey.** Defer passkey sealing for Codex entirely until OpenAI's acceptance is
+  verified by the operator? Recommendation: yes.
+- **O4. Lead window.** Default proactive refresh lead of 30 minutes, against the Codex source's
+  5-minute floor. Accept 30 minutes?
+- **O5. Argv secrets.** Approve removing `--secret <BASE32>` from `2fa add-totp` in a later
+  milestone, after a deprecation release?
+- **O6. Requirement IDs.** The brief cites `CRED-SEL` and `MAS-AREQ6`. Neither ID exists in
+  this tree. The closest source is
+  [Credentials-Management.md § Multi-Account Selection Policy](Credentials-Management.md#multi-account-selection-policy),
+  and `RAR-AREQ6` is a different requirement (session-to-account association). Confirm the
+  intended cross-reference.
+- **O7. Landing.** This spec is pushed to `codex-refresh`. Land it on `agents` after approval,
+  or keep it on the feature branch until the milestones start?
+
+## Proposed Milestones (after approval only)
+
+| Milestone | Scope | Requirements |
+| --- | --- | --- |
+| M1 | `codex-account/v1` record, generation CAS, write-ahead pending record, authorised-refresher check. No network. | CXR-AREQ2, CXR-AREQ3 |
+| M2 | Refresh grant (JSON), error taxonomy, validation, `ah credentials refresh` for Codex, hermetic tests against the mock token server. | CXR-AREQ1, CXR-AREQ2 |
+| M3 | Entitlement propagation, plan-changed event, selection invalidation. | CXR-AREQ5 |
+| M4 | Scheduler urgency input, backoff, `NeedsAttention`, durable notification. | CXR-AREQ4 |
+| M5 | Device-code fallback, `reauth --method codex-device`, operator-approved. | CXR-AREQ6 |
+| M6 | TOTP sealing: stdin input, deprecation of `--secret`, audit checks. Passkey stays deferred. | CXR-AREQ7 |
+| M7 | Driver protocol `ah.codex-relogin.v1`, validation, fence, conformance suite with a fake driver. No driver shipped. | CXR-AREQ8 |
+| M8 | Runbook for a user machine (`ah credentials refresh <codex-account>`, factor sealing, device-code fallback). Live check on the operator's machine. | Deliverable 6 |
+
+M0, the O2 disablement for Codex, is a precondition for M2. It needs approval first.
+
+## Test Strategy
+
+- Hermetic: mock token server via `CODEX_REFRESH_TOKEN_URL_OVERRIDE` for the refresh grant,
+  with recorded fixtures for 200, rotated and non-rotated responses, and each rejection class.
+  The mock is justified in the test header as the external provider boundary.
+- Real filesystem and real vault for the custody record, lease and write-ahead paths. No mock
+  storage.
+- Crash-injection test between response and commit (CXR-AREQ3).
+- Concurrency test: two refresh invocations, one upstream request (CXR-AREQ2).
+- Fake driver for the plug-in protocol (CXR-AREQ8), as described above.
+- Never-render-secret tests over CLI output, logs and `--json` for every new command.
+
+## Related Specifications
+
+- [Credential-Automation.md](Credential-Automation.md): the soft/hard model, refresh urgency,
+  the factor authenticator.
+- [Credential-Minting-and-Sync.md](Credential-Minting-and-Sync.md): minting and sync.
+- [Hard-Credential-Enrollment-and-Transfer.md](Hard-Credential-Enrollment-and-Transfer.md):
+  factor enrolment and transfer.
+- [CLI/credentials.md](CLI/credentials.md): `refresh`, `reauth`, `2fa`, `share`.
+- [Credentials-Management.md](Credentials-Management.md): selection policy.
+- Codex source: `third-party/codex/codex-rs/login/src/` (`auth/manager.rs`,
+  `oauth/client.rs`, `device_code_auth.rs`, `token_data.rs`, `server.rs`).
