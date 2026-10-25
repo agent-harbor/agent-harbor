@@ -2443,6 +2443,12 @@ fn e2e_sandboxed_agent_reaches_granted_source_only_through_daemon() {
                     extra_metadata,
                 },
                 source: None,
+                // A backfill provider's chat carries its account
+                // (`specs/Chat-History-Sync-State.md` §4.4 invariant 1).
+                account: Some(ah_local_db::ChatSessionAccount {
+                    account_key: "id:user-SDS8fixtureAccount000002".to_string(),
+                    label: Some("fixture.user@example.invalid".to_string()),
+                }),
             })
             .await
             .unwrap();

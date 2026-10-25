@@ -379,6 +379,7 @@ mod tests {
             updated_at_ms: at,
             refused_requests: Vec::new(),
             last_variant: None,
+            exercise: Default::default(),
         }
     }
 

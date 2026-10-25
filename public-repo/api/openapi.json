@@ -286,6 +286,28 @@
             "type": "string",
             "description": "The collector's name."
           },
+          "disagrees_with": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The primary collector this fallback disagreed with in its last three\nor more exercises in a row; absent otherwise. The dashboard shows\n\"disagrees with <primary collector>\" on the fallback."
+          },
+          "last_exercise_at_ms": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "When this collector was last exercised (Unix milliseconds); absent\nuntil it was."
+          },
+          "last_exercise_outcome": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The outcome of the last fallback exercise of this collector, `agree`\nor `disagree`; absent until an exercise read an answer (spec\n§ Collector health, \"Fallback exercise\"; milestone AL23)."
+          },
           "last_outcome": {
             "type": [
               "string",
@@ -723,6 +745,17 @@
             ],
             "description": "The provider plan, from the newest credential facts that state one."
           },
+          "refreshing": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/AccountRefreshing",
+                "description": "A refresh of the account in flight now (milestone AL25;\n`specs/Account-Limits-Dashboard.md` § \"In-flight refreshes\"): omitted\nwhen none runs, and always by a server with no refresh scheduler."
+              }
+            ]
+          },
           "signed_in": {
             "type": "string",
             "description": "`signed_in`, `signed_out`, `invalid` or `unknown`, from the newest\ncredential facts of any device."
@@ -867,6 +900,13 @@
             "type": "string",
             "description": "The refresh ([`AccountLimitsRefreshAccepted::refresh_id`])."
           },
+          "trigger": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "What started an unattended refresh ([`refresh_trigger`]; milestone\nAL25); omitted on a manual refresh's events."
+          },
           "until_ms": {
             "type": [
               "integer",
@@ -987,7 +1027,14 @@
           },
           "refresh_id": {
             "type": "string",
-            "description": "The refresh ([`AccountLimitsRefreshAccepted::refresh_id`])."
+            "description": "The refresh ([`AccountLimitsRefreshAccepted::refresh_id`]); for an\nunattended refresh an id no POST answered."
+          },
+          "trigger": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "What started an unattended refresh ([`refresh_trigger`]; milestone\nAL25); omitted on a manual refresh's events."
           }
         }
       },
@@ -1009,6 +1056,32 @@
           "target_executor_lineage",
           "host_bound"
         ]
+      },
+      "AccountRefreshing": {
+        "type": "object",
+        "description": "A refresh of an account in flight (milestone AL25): the stored reading\nis served at once, and this says that a newer one is being read.",
+        "required": [
+          "started_at_ms",
+          "trigger"
+        ],
+        "properties": {
+          "collector": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The collector it runs, once it runs one (a manual refresh waiting\nfor its turn names none)."
+          },
+          "started_at_ms": {
+            "type": "integer",
+            "format": "int64",
+            "description": "When it started (Unix milliseconds)."
+          },
+          "trigger": {
+            "type": "string",
+            "description": "What started it ([`refresh_trigger`])."
+          }
+        }
       },
       "AcpLaunchCommand": {
         "type": "object",
@@ -16981,6 +17054,13 @@
               "null"
             ],
             "format": "double"
+          },
+          "format": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`ahr` answers with the session's `events.ahr` exactly as the server\nstores it ([`SESSION_RECORDING_AHR_CONTENT_TYPE`]), the input an AHR\nimport resumes from (Fleet-Session-Archive.md §5). Absent: the JSON\nplayback document. `startTime` and `endTime` do not apply to `ahr`."
           },
           "startTime": {
             "type": [

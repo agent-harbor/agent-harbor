@@ -498,6 +498,7 @@ async fn exercise_round_trip(log: &mut TestLog, db: &Database) {
         updated_at_ms: NOW,
         refused_requests: Vec::new(),
         last_variant: None,
+        exercise: Default::default(),
     };
     store.upsert_collector_state(&org, &state).await.expect("collector state");
     assert_eq!(
@@ -591,6 +592,29 @@ async fn exercise_round_trip(log: &mut TestLog, db: &Database) {
         Some("claude_dom_meters_v1"),
         "a refused write changes nothing"
     );
+
+    // Milestone AL23: the fallback exercise's columns round-trip.
+    let mut exercised = recovered.clone();
+    exercised.collector = "browser_page".into();
+    exercised.exercise = ah_local_db::CollectorExerciseState {
+        last_outcome: Some(ah_account_limits::exercise::ExerciseOutcome::Disagree),
+        last_at_ms: Some(NOW + MINUTE_MS),
+        consecutive_disagreements: 3,
+        last_primary: Some("anthropic.oauth_usage".into()),
+    };
+    store.upsert_collector_state(&org, &exercised).await.expect("exercised state");
+    let stored = store
+        .collector_state(&org, account, "browser_page")
+        .await
+        .expect("read state")
+        .expect("a row");
+    assert_eq!(stored.exercise, exercised.exercise);
+    assert_eq!(
+        stored.exercise.disagrees_with(),
+        Some("anthropic.oauth_usage")
+    );
+    exercised.exercise.consecutive_disagreements = 2;
+    assert_eq!(exercised.exercise.disagrees_with(), None);
 }
 
 #[tokio::test]

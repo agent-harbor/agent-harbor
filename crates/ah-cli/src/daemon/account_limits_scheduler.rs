@@ -50,7 +50,7 @@ use ah_rest_server::account_limits::scheduler::{
     DatabaseSessionActivity, RandomJitter, RegistryAccountSource, SchedulerDeps, SystemClock,
     spawn_account_limits_scheduler,
 };
-use ah_rest_server::account_limits::settings::settings_from_resolved_json;
+use ah_rest_server::account_limits::settings::settings_from_resolved_layers;
 use anyhow::{Context as _, Result};
 use tracing::warn;
 
@@ -108,7 +108,7 @@ async fn build(database_path: &Path) -> Result<AccountLimitsScheduler> {
             let config = crate::config::load_config(None, None, None)
                 // The loader's error can quote a configuration line.
                 .map_err(|_| "the configuration could not be loaded".to_string())?;
-            settings_from_resolved_json(&config.resolved_json)
+            settings_from_config(&config)
         }),
         accounts: Arc::new(account_source(&registry)),
         sessions: Arc::new(DatabaseSessionActivity::new(database, org_id)),
@@ -116,6 +116,58 @@ async fn build(database_path: &Path) -> Result<AccountLimitsScheduler> {
         clock: Arc::new(SystemClock),
         jitter: Arc::new(RandomJitter),
     }))
+}
+
+/// The scheduler settings of a resolved configuration: every layer's
+/// `[credentials.account-limits.fallback-exercise]` table (lowest precedence
+/// first, each with its trust tier) goes through the policy floor, so a
+/// repository's `.agents/config.toml` cannot raise the exercise ratio or
+/// make this a development device (milestone AL23). Built like the
+/// breakage-reports consent gate (`breakage_reports_cmd::gate_from_config`).
+pub(crate) fn settings_from_config(
+    config: &crate::config::ConfigResult,
+) -> Result<ah_config_types::account_limits::AccountLimitsSettings, String> {
+    let layers = config
+        .effective
+        .layers()
+        .iter()
+        .filter_map(|view| {
+            ah_config_types::account_limits::FallbackExerciseLayer::from_layer_document(
+                view.scope.clone(),
+                &view.document,
+            )
+            .transpose()
+        })
+        .collect::<Result<Vec<_>, _>>()
+        // A serde error can quote a value.
+        .map_err(|_| {
+            "credentials.account-limits.fallback-exercise: not a valid table".to_string()
+        })?;
+    // The setup-token probe's keys (milestone AL25) go through the floor the
+    // same way, so a repository cannot turn probes on or loosen their bounds;
+    // their defaults follow the floored device class.
+    let probe_layers = config
+        .effective
+        .layers()
+        .iter()
+        .filter_map(|view| {
+            ah_config_types::account_limits::ProbeLayer::from_layer_document(
+                view.scope.clone(),
+                &view.document,
+            )
+            .transpose()
+        })
+        .collect::<Result<Vec<_>, _>>()
+        // A serde error can quote a value.
+        .map_err(|_| "credentials.account-limits.probe: not a valid table".to_string())?;
+    let settings =
+        settings_from_resolved_layers(&config.resolved_json, &layers, &config.provenance.enforced)?;
+    let probe = ah_config_types::account_limits::resolve_probe(
+        &probe_layers,
+        &config.provenance.enforced,
+        settings.fallback_exercise.device_class,
+    );
+    Ok(settings.with_probe(probe))
 }
 
 /// The daemon's account source: the accounts of `registry`, with each
@@ -151,6 +203,9 @@ fn collectors(
         Arc::new(ah_account_limits::GoogleCodeAssistQuotaCollector::for_daemon()),
         Arc::new(ah_account_limits::GithubCopilotUserCollector::for_daemon()),
         Arc::new(ah_account_limits::OpenRouterKeyCollector::for_daemon()),
+        // The setup-token probe (milestone AL25): its own rank, run only
+        // within `[credentials.account-limits.probe]`'s bounds.
+        Arc::new(ah_account_limits::AnthropicUnifiedProbeCollector::for_daemon()),
     ];
     #[cfg(unix)]
     collectors.push(Arc::new(
@@ -169,6 +224,151 @@ fn collectors(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Review of milestone AL23: the device daemon's settings source reads
+    /// the fallback exercise keys of every configuration layer the real
+    /// loader resolves through the policy floor. The user's configuration
+    /// makes this a development device; a repository's `.agents/config.toml`
+    /// asking for ratio 1 is ignored and reported, so the class default 0.2
+    /// applies. Control: the merged document alone would read the
+    /// repository's 1.
+    #[test]
+    #[serial_test::serial(env)]
+    fn the_daemon_settings_ignore_a_repository_exercise_ratio() {
+        use ah_config_types::account_limits::DeviceClass;
+        let _env = crate::test_env::EnvSnapshot::take();
+        let root = tempfile::tempdir().expect("tempdir");
+        let ah_home = root.path().join("ah-home");
+        let repo = root.path().join("repo");
+        std::fs::create_dir_all(&ah_home).expect("mkdir ah-home");
+        std::fs::create_dir_all(repo.join(".agents")).expect("mkdir .agents");
+        std::fs::write(
+            ah_home.join("config.toml"),
+            "[credentials.account-limits.fallback-exercise]\ndevice-class = \"development\"\n",
+        )
+        .expect("write the user configuration");
+        std::fs::write(
+            repo.join(".agents").join("config.toml"),
+            "[credentials.account-limits.fallback-exercise]\nratio = 1\nmax-per-day = 5\n",
+        )
+        .expect("write the repository configuration");
+        // `config-core` resolves the user scope from `$AH_HOME/config.toml`;
+        // `EnvSnapshot` restores the variable.
+        unsafe { std::env::set_var("AH_HOME", &ah_home) };
+
+        let config = crate::config::load_config(Some(&repo.to_string_lossy()), None, None)
+            .expect("load the configuration");
+        let settings = settings_from_config(&config).expect("settings");
+        let exercise = &settings.fallback_exercise;
+        assert_eq!(exercise.device_class, DeviceClass::Development);
+        assert_eq!(exercise.ratio, 0.2, "{:?}", exercise.problems);
+        // `max-per-day` is an ordinary key: the repository's value stands.
+        assert_eq!(exercise.max_per_day, 5);
+        assert!(
+            exercise.problems.iter().any(|problem| {
+                problem.starts_with("credentials.account-limits.fallback-exercise.ratio:")
+                    && problem.contains("may not set it")
+            }),
+            "{:?}",
+            exercise.problems
+        );
+        let merged = ah_rest_server::account_limits::settings::settings_from_resolved_json(
+            &config.resolved_json,
+        )
+        .expect("merged settings");
+        assert_eq!(
+            merged.fallback_exercise.ratio, 1.0,
+            "the control reads the repository"
+        );
+    }
+
+    /// AL25 review: the `ah` the test recipes build for every other package's
+    /// tests (`just build-rust-test-binaries`, a plain `cargo build` that
+    /// does not see this package's dev-dependencies) is built with
+    /// `ah-account-limits/test-support`, as `cargo test -p ah-cli` builds it.
+    /// Without it its daemon's collectors use the real provider origins, and
+    /// the flag-free staleness trigger would send a test registry's invented
+    /// credentials there. The release and Nix package builds never name the
+    /// feature.
+    #[test]
+    fn the_test_recipes_build_ah_with_the_account_limits_test_support() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let manifest: toml::Value = toml::from_str(
+            &std::fs::read_to_string(root.join("crates/ah-cli/Cargo.toml")).expect("manifest"),
+        )
+        .expect("the manifest parses");
+        assert_eq!(
+            manifest["features"]["account-limits-test-support"],
+            toml::Value::Array(vec![toml::Value::String(
+                "ah-account-limits/test-support".to_string()
+            )]),
+        );
+        let justfile = std::fs::read_to_string(root.join("Justfile")).expect("Justfile");
+        let line = justfile
+            .lines()
+            .find(|line| line.starts_with("CARGO_BUILD_AH_CLI :="))
+            .expect("CARGO_BUILD_AH_CLI");
+        assert!(
+            line.contains("-p ah-cli")
+                && line.contains("--features ah-cli/account-limits-test-support"),
+            "{line}"
+        );
+        for shipped in ["nix/packages.nix", ".github/workflows/release.yml"] {
+            let text = std::fs::read_to_string(root.join(shipped)).expect(shipped);
+            assert!(
+                !text.contains("account-limits-test-support"),
+                "{shipped} must build the real collectors"
+            );
+        }
+    }
+
+    /// Milestone AL25: through the real configuration loader, a repository's
+    /// `.agents/config.toml` cannot turn the setup-token probe on or loosen
+    /// its bounds on a production device; the user's own exclusion holds and
+    /// the repository may add one. Control: the merged document alone would
+    /// read the repository's values.
+    #[test]
+    #[serial_test::serial(env)]
+    fn the_daemon_settings_ignore_a_repository_probe_raise() {
+        use std::time::Duration;
+        let _env = crate::test_env::EnvSnapshot::take();
+        let root = tempfile::tempdir().expect("tempdir");
+        let ah_home = root.path().join("ah-home");
+        let repo = root.path().join("repo");
+        std::fs::create_dir_all(&ah_home).expect("mkdir ah-home");
+        std::fs::create_dir_all(repo.join(".agents")).expect("mkdir .agents");
+        std::fs::write(
+            ah_home.join("config.toml"),
+            "[credentials.account-limits.probe]\nexclude-accounts = [\"claude:ci\"]\n",
+        )
+        .expect("write the user configuration");
+        std::fs::write(
+            repo.join(".agents").join("config.toml"),
+            "[credentials.account-limits.probe]\nenabled = true\nmin-interval = \"1m\"\n\
+             stale-after = \"1m\"\nmax-per-day = 999\n\
+             exclude-accounts = [\"claude:ci\", \"claude:shared\"]\n",
+        )
+        .expect("write the repository configuration");
+        // `EnvSnapshot` restores the variable.
+        unsafe { std::env::set_var("AH_HOME", &ah_home) };
+
+        let config = crate::config::load_config(Some(&repo.to_string_lossy()), None, None)
+            .expect("load the configuration");
+        let settings = settings_from_config(&config).expect("settings");
+        let probe = &settings.probe;
+        assert!(!probe.enabled, "{:?}", probe.problems);
+        assert_eq!(probe.min_interval, Duration::from_secs(3600));
+        assert_eq!(probe.stale_after, Duration::from_secs(6 * 3600));
+        assert_eq!(probe.max_per_day, 4);
+        assert!(probe.excludes("claude:ci") && probe.excludes("claude:shared"));
+        assert_eq!(probe.problems.len(), 4, "{:?}", probe.problems);
+        let merged = ah_rest_server::account_limits::settings::settings_from_resolved_json(
+            &config.resolved_json,
+        )
+        .expect("merged settings");
+        assert!(merged.probe.enabled, "the control reads the repository");
+        assert_eq!(merged.probe.max_per_day, 999);
+    }
 
     /// Milestone AL12b: the daemon registers the rank-2 collectors (AL14 adds
     /// Copilot and OpenRouter);
@@ -197,6 +397,7 @@ mod tests {
             "google_code_assist.retrieve_user_quota",
             "github_copilot.copilot_internal_user",
             "openrouter.key",
+            "anthropic.unified_probe",
         ];
         if cfg!(unix) {
             expected.push("agent_screen");

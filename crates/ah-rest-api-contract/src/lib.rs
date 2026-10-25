@@ -610,6 +610,7 @@ pub fn openapi_schema() -> utoipa::openapi::OpenApi {
             account_limits::AccountLimitRefusedRequest,
             account_limits::AccountLimits,
             account_limits::AccountCredentialSummary,
+            account_limits::AccountRefreshing,
             account_limits::AgentCredentialSummary,
             account_limits::SoftCredentialSummary,
             account_limits::HardCredentialSummary,

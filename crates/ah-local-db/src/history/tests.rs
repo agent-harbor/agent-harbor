@@ -54,6 +54,36 @@ impl Fixture {
     }
 }
 
+/// The account a backfill provider's chat must carry
+/// (`specs/Chat-History-Sync-State.md` §4.1, §4.4 invariant 1): an invented
+/// provider account id of the provider's shape, derived from `label` so
+/// two labels are two accounts; `None` for any other provider.
+fn fixture_account(provider: &str, label: &str) -> Option<crate::ChatSessionAccount> {
+    let hex: String = label
+        .bytes()
+        .chain(std::iter::repeat(0))
+        .take(16)
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let id = match provider {
+        "chatgpt" => format!("user-{}", &hex[..24]),
+        "claude" | "grok" => format!(
+            "{}-{}-{}-{}-{}",
+            &hex[..8],
+            &hex[8..12],
+            &hex[12..16],
+            &hex[16..20],
+            &hex[20..32]
+        ),
+        "gemini" => hex.bytes().take(16).map(|b| char::from(b'0' + b % 10)).collect(),
+        _ => return None,
+    };
+    Some(crate::ChatSessionAccount {
+        account_key: format!("id:{id}"),
+        label: Some(label.to_string()),
+    })
+}
+
 fn chat(
     id: &str,
     provider: &str,
@@ -94,6 +124,7 @@ fn chat(
             extra_metadata,
         },
         source: None,
+        account: fixture_account(provider, account),
     }
 }
 
@@ -706,6 +737,33 @@ async fn a_foreign_page_is_refused() {
         .await
         .expect_err("partition mismatch");
     assert!(matches!(error, HistoryError::InvalidPage(_)), "{error}");
+    assert!(store.conversations(&both(), 10).await.expect("list").is_empty());
+
+    // A backfill provider's chat must be keyed by its provider account id
+    // (`specs/Chat-History-Sync-State.md` §4.4 invariant 1), which a page
+    // does not carry: the store refuses it rather than guess, and the
+    // cursor does not advance.
+    let mut chatgpt = adapter_conversation(2);
+    chatgpt.conversation.platform = "chatgpt".to_string();
+    chatgpt.conversation.partition = Some(format!("chatgpt:{ACCOUNT}"));
+    let error = store
+        .write_sync_page(SyncPage {
+            source: LLM_CHAT_HISTORY_SOURCE.to_string(),
+            partition: Some(format!("chatgpt:{ACCOUNT}")),
+            conversations: vec![chatgpt],
+            position: Some("after-page-1".to_string()),
+            complete: false,
+        })
+        .await
+        .expect_err("a backfill provider's chat without its account key");
+    assert!(matches!(error, HistoryError::Store(_)), "{error}");
+    assert!(
+        store
+            .sync_cursor(LLM_CHAT_HISTORY_SOURCE, Some(&format!("chatgpt:{ACCOUNT}")))
+            .await
+            .expect("cursor")
+            .is_none()
+    );
     assert!(store.conversations(&both(), 10).await.expect("list").is_empty());
 }
 

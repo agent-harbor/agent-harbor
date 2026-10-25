@@ -230,12 +230,20 @@ impl AppState {
         self.with_inference(|inference| {
             inference.script = script;
             inference.calls.clear();
+            inference.messages_requests.clear();
         });
     }
 
     /// How many inference requests each scripted account made.
     pub fn inference_calls(&self) -> std::collections::BTreeMap<String, u64> {
         self.with_inference(|inference| inference.calls.clone())
+    }
+
+    /// The shape of every `POST /v1/messages` request since the script was
+    /// last set, in arrival order (Account Limits Dashboard AL25): never a
+    /// message's content or a credential.
+    pub fn messages_requests(&self) -> Vec<crate::inference::MessagesRequestShape> {
+        self.with_inference(|inference| inference.messages_requests.clone())
     }
 
     /// Run a closure with mutable access to the browser usage-page state.

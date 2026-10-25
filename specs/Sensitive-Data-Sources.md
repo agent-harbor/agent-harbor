@@ -1726,6 +1726,11 @@ as before.
   exist and are tested with a deterministic adapter; SDS9's adapters and
   SDS11's background backfill are their first writers. The existing
   `chat_backfill_cursors` of the web LLM backfill stay where they are.
+  A page carries a partition label, not the provider account id a backfill
+  provider's chat must be keyed by
+  ([Chat-History-Sync-State.md](Chat-History-Sync-State.md) §4.4 invariant 1),
+  so the store refuses a page of `chatgpt`, `claude`, `gemini` or `grok`
+  until those adapters carry the key.
 - **The WebUI and the GUI** still read `/api/v1/chat-history`.
 - **Filters see unmasked fields.** The `participant` and `partition` filters
   are matched against the stored conversation before it is masked, so a

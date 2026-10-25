@@ -291,6 +291,13 @@ async fn start_server(policy: DataAccessPolicy) -> RunningServer {
                 extra_metadata,
             },
             source: None,
+            // A backfill provider's chat carries its account
+            // (`specs/Chat-History-Sync-State.md` §4.4 invariant 1); the id is
+            // invented, the label is the partition's account.
+            account: Some(ah_local_db::ChatSessionAccount {
+                account_key: "id:user-SDS8fixtureAccount000001".to_string(),
+                label: Some(ACCOUNT.to_string()),
+            }),
         })
         .await
         .expect("seed the chat");

@@ -439,6 +439,26 @@ function AccountCard(props: {
         )}
       </Show>
 
+      {/* AL25: a refresh in flight, and how a setup token is kept current. */}
+      <Show when={props.card.refreshing}>
+        {refreshing => (
+          <p
+            class="text-[11px] text-muted"
+            aria-live="polite"
+            data-testid={`account-limits-refreshing-${testId()}`}
+          >
+            {refreshing()}
+          </p>
+        )}
+      </Show>
+      <Show when={props.card.refreshNote}>
+        {note => (
+          <p class="text-[11px] text-muted" data-testid={`account-limits-refresh-note-${testId()}`}>
+            {note()}
+          </p>
+        )}
+      </Show>
+
       <For each={props.card.collectorNotes}>
         {note => (
           <p

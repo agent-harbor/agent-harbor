@@ -188,8 +188,8 @@ pub use account_limit_changes::{AccountLimitChange, AccountLimitChanges, ChangeO
 /// credential facts and collector bookkeeping
 /// (specs/Account-Limits-Dashboard.md).
 pub use account_limits::{
-    AccountLimitStore, CollectorStateRow, DeviceIngestProgress, ImportReport, LatestChange,
-    LatestWindowRow, LimitObservationRow, RecordOutcome, WindowKey,
+    AccountLimitStore, CollectorExerciseState, CollectorStateRow, DeviceIngestProgress,
+    ImportReport, LatestChange, LatestWindowRow, LimitObservationRow, RecordOutcome, WindowKey,
 };
 /// Learned prompt-cache lifetime samples: the idle gap before a session-tied
 /// request on a `learned` cache surface and whether it read the cache, from
@@ -711,8 +711,8 @@ pub use chat_history::{
     AHRC_MAGIC, AHRE_MAGIC, BackfillCursor, BackfillSweepPlan, BackfillSyncPlanner, BlindTokenKind,
     ChatAeadCipher, ChatCitation, ChatConversationPayload, ChatHistoryError,
     ChatHistoryKeyHierarchy, ChatHistoryResult, ChatOrigin, ChatOriginFilter, ChatRole,
-    ChatSearchHit, ChatSearchQuery, ChatSessionSummary, ChatSourceCapture, ChatStorageTotals,
-    ChatSurface, ChatTurn, CodingSessionIndexInput, DecryptedChatSession,
+    ChatSearchHit, ChatSearchQuery, ChatSessionAccount, ChatSessionSummary, ChatSourceCapture,
+    ChatStorageTotals, ChatSurface, ChatTurn, CodingSessionIndexInput, DecryptedChatSession,
     EncryptedChatHistoryStore, EncryptedFtsDocEntry, EncryptedFtsSnapshotPayload, INFO_AHR_ARCHIVE,
     INFO_AHR_DEK, ProviderThreadSummary, SessionKind, SessionKindFilter, UpsertChatSessionRequest,
     compress_and_encrypt_bytes, compute_blind_token, decrypt_ahr_archive_or_passthrough,

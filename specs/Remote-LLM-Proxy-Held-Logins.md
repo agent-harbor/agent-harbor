@@ -377,6 +377,12 @@ login` OIDC account serves both `grok` and OpenCode's SuperGrok login: the
   load and limits per account across both agents, which is what the
   provider meters.
 
+  _Amended (Q57, 2026-10-25):_ Goose's `chatgpt_codex` and `xai_oauth`
+  providers sign in with the same two clients, so the families serve `goose`
+  sessions too; `ah credentials import goose` on the proxy's store takes
+  Goose's login into custody and retires its `tokens.json`
+  ([Remote-LLM-Proxy-Goose-Qwen-Copilot.md § Goose's ChatGPT and SuperGrok logins](Remote-LLM-Proxy-Goose-Qwen-Copilot.md#gooses-chatgpt-and-supergrok-logins-decision-q57)).
+
 - **Claude Code's claude.ai login** (`specs/Remote-LLM-Proxy-Coverage.md`
   G2). Claude Code's interactive subscription login (`claudeAiOauth` in
   `~/.claude/.credentials.json`; on macOS the login Keychain item

@@ -274,16 +274,18 @@ impl Proxy {
         work: &Path,
         log: &mut TestLog,
     ) -> Self {
-        Self::start_with(server, sim, None, work, log).await
+        Self::start_with(server, sim, None, None, work, log).await
     }
 
     /// [`Proxy::start`], with Cursor's API host routed to `cursor` and its
     /// accounts ([`CURSOR_KEY_ACCOUNT`], [`CURSOR_LOGIN_ACCOUNT`] with
-    /// `cursor.1` as its access token) in the registry, when given.
+    /// `cursor.1` as its access token) in the registry, when given, and the
+    /// hosts and accounts of `keyed` (G9), when given.
     async fn start_with(
         server: &Server,
         sim: &RotatingProviderSim,
         cursor: Option<(&CursorSim, &str)>,
+        keyed: Option<&KeyedProvider>,
         work: &Path,
         log: &mut TestLog,
     ) -> Self {
@@ -420,7 +422,7 @@ impl Proxy {
         // credentials add cursor` stores it, and a login as `ah credentials
         // import cursor` stores the GUI's, recorded as rotating.
         let mut upstream_ca = sim.ca_path.clone();
-        if let Some((cursor, login_token)) = cursor {
+        if let Some((_, login_token)) = cursor {
             // A fresh registry: the one above predates the holder records.
             let registry = ah_credentials::AccountRegistry::new(config.clone());
             registry.load().await.expect("load registry");
@@ -452,17 +454,37 @@ impl Proxy {
                 .await
                 .expect("write account credentials");
             }
-            // One upstream CA file for both simulators.
+        }
+        // G9: the keyed provider's accounts, as `ah credentials add
+        // goose|qwen|copilot` stores them.
+        if let Some(keyed) = keyed {
+            let registry = ah_credentials::AccountRegistry::new(config.clone());
+            registry.load().await.expect("load registry");
+            for (agent, name, payload) in &keyed.accounts {
+                let account = ah_credentials::Account::new(name.clone(), *agent);
+                registry.add_account(account.clone()).await.expect("add account");
+                registry.save().await.expect("save registry");
+                ah_credentials::storage::write_account_credentials(
+                    &config, &account, payload, None, None,
+                )
+                .await
+                .expect("write account credentials");
+            }
+        }
+        // One upstream CA file for every simulator.
+        let extra_cas: Vec<&Path> = cursor
+            .map(|(cursor, _)| cursor.ca_path.as_path())
+            .into_iter()
+            .chain(keyed.map(|keyed| keyed.sim.ca_path.as_path()))
+            .collect();
+        if !extra_cas.is_empty() {
             upstream_ca = work.join("upstream-cas.pem");
-            std::fs::write(
-                &upstream_ca,
-                format!(
-                    "{}\n{}",
-                    std::fs::read_to_string(&sim.ca_path).expect("provider CA"),
-                    std::fs::read_to_string(&cursor.ca_path).expect("cursor CA")
-                ),
-            )
-            .expect("upstream CA bundle");
+            let mut bundle = std::fs::read_to_string(&sim.ca_path).expect("provider CA");
+            for ca in extra_cas {
+                bundle.push('\n');
+                bundle.push_str(&std::fs::read_to_string(ca).expect("simulator CA"));
+            }
+            std::fs::write(&upstream_ca, bundle).expect("upstream CA bundle");
         }
 
         let service_file = work.join("service-token");
@@ -510,6 +532,7 @@ impl Proxy {
             .chain(sim.claude_route_args())
             .chain([openai])
             .chain(cursor.map(|(cursor, _)| cursor.route_args()).unwrap_or_default())
+            .chain(keyed.map(KeyedProvider::route_args).unwrap_or_default())
         {
             command.args(["--route", &route]);
         }
@@ -739,6 +762,13 @@ async fn launch(
             "AGENT_CLI_",
             "GEMINI_",
             "GOOGLE_",
+            "GOOSE_",
+            "QWEN_",
+            "COPILOT_",
+            "GH_",
+            "GITHUB_",
+            "DASHSCOPE_",
+            "OPENROUTER_",
         ]
         .iter()
         .any(|prefix| name.starts_with(prefix))
@@ -756,6 +786,9 @@ async fn launch(
         "amp" => "AH_AMP_BINARY",
         "claude" => "AH_CLAUDE_BINARY",
         "cursor-cli" => "AH_CURSOR_BINARY",
+        "goose" => "AH_GOOSE_BINARY",
+        "qwen" => "AH_QWEN_BINARY",
+        "copilot" => "AH_COPILOT_BINARY",
         _ => "AH_GROK_BINARY",
     };
     command
@@ -781,6 +814,8 @@ async fn launch(
             // key an `opencode/` one (the gateway's Responses endpoint).
             ("opencode", HELD_CODEX) => &["--model", "openai/gpt-5.5"][..],
             ("opencode", _) => &["--model", "opencode/gpt-5.5"][..],
+            // Copilot CLI picks its model from the simulated `/models` (G9).
+            ("copilot", _) => &["--model", KEYED_MODEL][..],
             _ => &[][..],
         })
         .args([
@@ -3579,6 +3614,7 @@ async fn run_real_cursor(account: &str, run: &str) {
         &server,
         &sim,
         Some((&cursor, &login_token)),
+        None,
         work.path(),
         &mut log,
     )
@@ -3701,4 +3737,588 @@ async fn e2e_real_cursor_agent_runs_on_a_proxy_api_key_account() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn e2e_real_cursor_agent_runs_on_a_proxy_login_account() {
     run_real_cursor(CURSOR_LOGIN_ACCOUNT, "cursor-login").await;
+}
+
+// ---------------------------------------------------------------------------
+// Goose, Qwen Code and GitHub Copilot CLI (`specs/Remote-LLM-Proxy-Coverage.md`
+// G9, decisions Q53-Q55)
+// ---------------------------------------------------------------------------
+
+/// The model the keyed provider lists and answers as.
+const KEYED_MODEL: &str = "sim-model";
+/// The answer the keyed provider gives every model request.
+const KEYED_ANSWER_TEXT: &str = "simulated keyed-provider answer through the remote proxy";
+/// The Goose OpenAI key account (static; decision Q53).
+const GOOSE_OPENAI_ACCOUNT: &str = "goose-openai";
+const GOOSE_OPENAI_KEY: &str = "sk-fake-proxy-host-goose-openai-key";
+/// The Goose Anthropic key account.
+const GOOSE_ANTHROPIC_ACCOUNT: &str = "goose-anthropic";
+const GOOSE_ANTHROPIC_KEY: &str = "sk-ant-api03-fake-proxy-host-goose-key";
+/// The Qwen Code key account on DashScope's default endpoint (decision Q54).
+const QWEN_ACCOUNT: &str = "qwen-dashscope";
+const QWEN_KEY: &str = "sk-fake-proxy-host-dashscope-key";
+/// The Copilot account (decision Q55).
+const COPILOT_ACCOUNT: &str = "copilot-main";
+
+/// The fake `gho_` token of the Copilot account, assembled at run time so no
+/// token-shaped literal is committed.
+fn copilot_token() -> String {
+    format!("{}{}", "gho_", "FakeProxyHostCopilotToken0123")
+}
+
+/// Every intercepted host of the G9 agents' accounts, routed to the keyed
+/// provider.
+const KEYED_HOSTS: &[&str] = &[
+    "api.openai.com",
+    "api.anthropic.com",
+    "dashscope.aliyuncs.com",
+    "api.githubcopilot.com",
+];
+
+/// One request the keyed provider received: its host, method, path, the
+/// credential header it carried and that header's value.
+#[derive(Debug, Clone)]
+struct KeyedRecord {
+    host: String,
+    method: String,
+    path: String,
+    header: Option<String>,
+    credential: String,
+}
+
+/// A simulated OpenAI-compatible, Anthropic and Copilot provider for the G9
+/// agents (`support::ProviderSim` with its own answers): a request whose
+/// credential header (`authorization: Bearer`, `x-api-key`) carries an
+/// accepted key is answered (chat completions, streamed or not; Anthropic
+/// messages; a one-model list), anything else `401`. Justification: a test
+/// must never present a key to a real provider.
+struct KeyedProvider {
+    sim: support::ProviderSim,
+    accounts: Vec<(ah_credentials::AgentSoftware, String, Value)>,
+}
+
+impl KeyedProvider {
+    async fn start(work: &Path) -> Self {
+        let keys: std::collections::HashSet<String> = [
+            GOOSE_OPENAI_KEY.to_string(),
+            GOOSE_ANTHROPIC_KEY.to_string(),
+            QWEN_KEY.to_string(),
+            copilot_token(),
+        ]
+        .into_iter()
+        .collect();
+        let dir = work.join("keyed-provider");
+        std::fs::create_dir_all(&dir).expect("keyed provider dir");
+        let sim = support::ProviderSim::start_with(
+            &dir,
+            Arc::new(move |request: &support::ObservedRequest| keyed_answer(&keys, request)),
+        )
+        .await;
+        let accounts = vec![
+            (
+                ah_credentials::AgentSoftware::Goose,
+                GOOSE_OPENAI_ACCOUNT.to_string(),
+                json!({
+                    "GOOSE_PROVIDER": "openai",
+                    "OPENAI_API_KEY": GOOSE_OPENAI_KEY,
+                    "GOOSE_MODEL": KEYED_MODEL,
+                }),
+            ),
+            (
+                ah_credentials::AgentSoftware::Goose,
+                GOOSE_ANTHROPIC_ACCOUNT.to_string(),
+                json!({
+                    "GOOSE_PROVIDER": "anthropic",
+                    "ANTHROPIC_API_KEY": GOOSE_ANTHROPIC_KEY,
+                    "GOOSE_MODEL": KEYED_MODEL,
+                }),
+            ),
+            (
+                ah_credentials::AgentSoftware::Qwen,
+                QWEN_ACCOUNT.to_string(),
+                json!({
+                    "OPENAI_API_KEY": QWEN_KEY,
+                    "OPENAI_BASE_URL": "https://dashscope.aliyuncs.com/compatible-mode/v1",
+                    "OPENAI_MODEL": KEYED_MODEL,
+                }),
+            ),
+            (
+                ah_credentials::AgentSoftware::Copilot,
+                COPILOT_ACCOUNT.to_string(),
+                ah_credentials::copilot_login::token_payload(&copilot_token()),
+            ),
+        ];
+        Self { sim, accounts }
+    }
+
+    fn route_args(&self) -> Vec<String> {
+        KEYED_HOSTS.iter().map(|host| self.sim.route_arg_for(host)).collect()
+    }
+
+    /// Every request received so far.
+    fn records(&mut self) -> Vec<KeyedRecord> {
+        self.sim.drain().iter().map(keyed_record).collect()
+    }
+}
+
+/// The record of `request`.
+fn keyed_record(request: &support::ObservedRequest) -> KeyedRecord {
+    let mut line = request.request_line().split_whitespace();
+    let method = line.next().unwrap_or_default().to_string();
+    let path = line
+        .next()
+        .unwrap_or_default()
+        .split('?')
+        .next()
+        .unwrap_or_default()
+        .to_string();
+    let (header, credential) = ["authorization", "x-api-key", "x-goog-api-key"]
+        .into_iter()
+        .find_map(|name| {
+            request.header_values(name).into_iter().next().map(|value| {
+                (
+                    Some(name.to_string()),
+                    value.strip_prefix("Bearer ").unwrap_or(&value).to_string(),
+                )
+            })
+        })
+        .unwrap_or((None, String::new()));
+    KeyedRecord {
+        host: request.header_values("host").into_iter().next().unwrap_or_default(),
+        method,
+        path,
+        header,
+        credential,
+    }
+}
+
+/// The keyed provider's answer to `request` (see [`KeyedProvider`]).
+fn keyed_answer(
+    keys: &std::collections::HashSet<String>,
+    request: &support::ObservedRequest,
+) -> support::SimResponse {
+    let record = keyed_record(request);
+    let json_answer = |status: u16, body: Value| support::SimResponse {
+        status,
+        headers: vec![("content-type".into(), "application/json".into())],
+        body: body.to_string(),
+    };
+    if !keys.contains(&record.credential) {
+        return json_answer(401, json!({ "error": { "message": "invalid key" } }));
+    }
+    let body: Value = serde_json::from_slice(&request.body).unwrap_or(Value::Null);
+    let stream = body["stream"].as_bool().unwrap_or(false);
+    let model = body["model"].as_str().unwrap_or(KEYED_MODEL).to_string();
+    let event_stream = |events: Vec<String>| support::SimResponse {
+        status: 200,
+        headers: vec![("content-type".into(), "text/event-stream".into())],
+        body: events.concat(),
+    };
+    if record.method == "POST" && record.path.ends_with("/chat/completions") {
+        let usage = json!({ "prompt_tokens": 5, "completion_tokens": 5, "total_tokens": 10 });
+        if stream {
+            let chunk = |delta: Value, finish: Value, usage: Option<&Value>| {
+                let mut chunk = json!({
+                    "id": "chatcmpl-sim", "object": "chat.completion.chunk", "created": 1,
+                    "model": model, "choices": [{ "index": 0, "delta": delta, "finish_reason": finish }],
+                });
+                if let Some(usage) = usage {
+                    chunk["usage"] = usage.clone();
+                }
+                format!("data: {chunk}\n\n")
+            };
+            return event_stream(vec![
+                chunk(
+                    json!({ "role": "assistant", "content": KEYED_ANSWER_TEXT }),
+                    Value::Null,
+                    None,
+                ),
+                chunk(json!({}), json!("stop"), Some(&usage)),
+                "data: [DONE]\n\n".to_string(),
+            ]);
+        }
+        return json_answer(
+            200,
+            json!({
+                "id": "chatcmpl-sim", "object": "chat.completion", "created": 1, "model": model,
+                "choices": [{ "index": 0, "message": { "role": "assistant", "content": KEYED_ANSWER_TEXT },
+                              "finish_reason": "stop" }],
+                "usage": usage,
+            }),
+        );
+    }
+    if record.method == "POST" && record.path == "/v1/messages" {
+        let message = json!({
+            "id": "msg_sim", "type": "message", "role": "assistant", "model": model,
+            "content": [{ "type": "text", "text": KEYED_ANSWER_TEXT }],
+            "stop_reason": "end_turn", "stop_sequence": null,
+            "usage": { "input_tokens": 5, "output_tokens": 5 },
+        });
+        if stream {
+            let event = |name: &str, data: Value| format!("event: {name}\ndata: {data}\n\n");
+            let mut start = message.clone();
+            start["content"] = json!([]);
+            start["stop_reason"] = Value::Null;
+            return event_stream(vec![
+                event(
+                    "message_start",
+                    json!({ "type": "message_start", "message": start }),
+                ),
+                event(
+                    "content_block_start",
+                    json!({ "type": "content_block_start", "index": 0,
+                            "content_block": { "type": "text", "text": "" } }),
+                ),
+                event(
+                    "content_block_delta",
+                    json!({ "type": "content_block_delta", "index": 0,
+                            "delta": { "type": "text_delta", "text": KEYED_ANSWER_TEXT } }),
+                ),
+                event(
+                    "content_block_stop",
+                    json!({ "type": "content_block_stop", "index": 0 }),
+                ),
+                event(
+                    "message_delta",
+                    json!({ "type": "message_delta",
+                            "delta": { "stop_reason": "end_turn", "stop_sequence": null },
+                            "usage": { "output_tokens": 5 } }),
+                ),
+                event("message_stop", json!({ "type": "message_stop" })),
+            ]);
+        }
+        return json_answer(200, message);
+    }
+    if record.method == "GET" && record.path.ends_with("/models") {
+        return json_answer(
+            200,
+            json!({
+                "object": "list",
+                "data": [{
+                    "id": KEYED_MODEL, "object": "model", "owned_by": "simulator",
+                    "type": "model", "display_name": "Simulated model", "created_at": "2026-01-01T00:00:00Z",
+                    "name": "Simulated model", "version": "1", "vendor": "simulator",
+                    "model_picker_enabled": true, "policy": { "state": "enabled" },
+                    "supported_endpoints": ["/chat/completions"],
+                    "capabilities": {
+                        "family": "gpt-4.1", "type": "chat", "object": "model_capabilities",
+                        "tokenizer": "o200k_base",
+                        "limits": { "max_context_window_tokens": 128000, "max_output_tokens": 16000,
+                                    "max_prompt_tokens": 100000 },
+                        "supports": { "streaming": true, "tool_calls": true, "parallel_tool_calls": true },
+                    },
+                }],
+                "has_more": false,
+            }),
+        );
+    }
+    json_answer(404, json!({ "error": { "message": "not simulated" } }))
+}
+
+/// The relay refuses every host the proxy does not intercept (telemetry,
+/// update checks) instead of tunnelling it, and still logs it; Qwen Code
+/// sends no usage statistics.
+const KEYED_HERMETIC_ENV: &[(&str, &str)] = &[
+    ("_AH_TEST_RELAY_REFUSE_LOCAL_TUNNELS", "1"),
+    ("QWEN_USAGE_STATISTICS_ENABLED", "0"),
+    ("GOOSE_TELEMETRY_OFF", "1"),
+];
+
+/// Run the real `agent` (`binary_var`, else `name` on `PATH`) through `ah
+/// agent start` on `account`, against the keyed provider, and check that
+/// the turn completed on the proxy host's `secret` presented in `header` on
+/// `host`, that the placeholder never reached the provider, that nothing
+/// carrying the account was tunnelled around the proxy, and that `secret`
+/// is nowhere on the device.
+async fn run_real_keyed_agent(
+    agent: &str,
+    binary_var: &str,
+    name: &str,
+    account: &str,
+    host: &str,
+    header: &str,
+    secret: &str,
+) {
+    let (binary, version) = match real_agent(binary_var, name) {
+        Ok(found) => found,
+        Err(reason) => {
+            missing_agent(&format!("the real {name} is unavailable: {reason}"));
+            return;
+        }
+    };
+    let mut log = TestLog::new(&format!("e2e_real_{agent}_{account}"));
+    log.line(format!("{name}: {} ({version})", binary.display()));
+    let work = tempfile::tempdir().expect("work");
+    let server = Server::start().await;
+    let sim = RotatingProviderSim::start(work.path(), Duration::from_secs(600)).await;
+    let mut keyed = KeyedProvider::start(work.path()).await;
+    let proxy = Proxy::start_with(&server, &sim, None, Some(&keyed), work.path(), &mut log).await;
+    let device = Device::new(&server, &proxy);
+    let launched = launch(
+        &device,
+        agent,
+        account,
+        &binary,
+        account,
+        KEYED_HERMETIC_ENV,
+        &mut log,
+    )
+    .await;
+    let records = keyed.records();
+    log.line(format!(
+        "keyed provider: {:?}",
+        records
+            .iter()
+            .map(|record| format!(
+                "{} {} {} {:?}",
+                record.host, record.method, record.path, record.header
+            ))
+            .collect::<Vec<_>>()
+    ));
+    log_records(&mut log, &sim, &proxy);
+    log.check(
+        launched.status.success() && launched.stdout.contains(KEYED_ANSWER_TEXT),
+        format!(
+            "the real {name} completed its turn on the proxy host's account ({})",
+            launched.status
+        ),
+    );
+    log.check(
+        !records.is_empty()
+            && records.iter().all(|record| {
+                record.header.as_deref() == Some(header) && record.credential == secret
+            }),
+        format!("every request upstream carried the proxy host's credential in {header}"),
+    );
+    log.check(
+        !records.iter().any(|record| {
+            record.credential == PLACEHOLDER
+                || record.credential == ah_credentials::copilot_login::PLACEHOLDER_TOKEN
+        }),
+        "the placeholder never reached the provider",
+    );
+    let capture: Vec<String> = proxy
+        .capture_log()
+        .iter()
+        .filter_map(|line| line["host"].as_str().map(str::to_string))
+        .collect();
+    log.line(format!("capture-session hosts: {capture:?}"));
+    log.check(
+        capture.iter().all(|logged| logged == host),
+        format!("every proxied request went to {host}: {capture:?}"),
+    );
+    let tunnelled = locally_tunnelled_hosts(&launched);
+    log.line(format!("refused local tunnels: {tunnelled:?}"));
+    log.check(
+        !tunnelled
+            .iter()
+            .any(|tunnelled| tunnelled == host || KEYED_HOSTS.contains(&tunnelled.as_str())),
+        "no host that carries the account was tunnelled around the proxy",
+    );
+    assert_absent_on_device(
+        &mut log,
+        "the proxy host's credential",
+        secret,
+        &[
+            &device.relay_out,
+            &device.home,
+            &device.ah_home,
+            &device.state,
+        ],
+        &format!("{}\n{}", launched.stdout, launched.stderr),
+    );
+}
+
+/// G9 (decision Q53): the real Goose, launched in remote mode on a Goose
+/// OpenAI key account of the proxy host, runs the account's provider and
+/// model with the placeholder key and completes its turn on the simulated
+/// `api.openai.com`, every request carrying the proxy host's key.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_real_goose_runs_on_a_proxy_openai_key_account() {
+    run_real_keyed_agent(
+        "goose",
+        "AH_GOOSE_BINARY",
+        "goose",
+        GOOSE_OPENAI_ACCOUNT,
+        "api.openai.com",
+        "authorization",
+        GOOSE_OPENAI_KEY,
+    )
+    .await;
+}
+
+/// G9 (decision Q53): the real Goose on a Goose Anthropic key account: the
+/// descriptor switches it to the Anthropic provider, and the key is
+/// presented as `x-api-key` on the simulated `api.anthropic.com`.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_real_goose_runs_on_a_proxy_anthropic_key_account() {
+    run_real_keyed_agent(
+        "goose",
+        "AH_GOOSE_BINARY",
+        "goose",
+        GOOSE_ANTHROPIC_ACCOUNT,
+        "api.anthropic.com",
+        "x-api-key",
+        GOOSE_ANTHROPIC_KEY,
+    )
+    .await;
+}
+
+/// G9 (decision Q54): the real Qwen Code, launched in remote mode on a Qwen
+/// key account of DashScope's default endpoint, runs in its `openai` auth
+/// type against that endpoint with the placeholder key and completes its
+/// turn; the proxy presents the key on `dashscope.aliyuncs.com` only.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_real_qwen_code_runs_on_a_proxy_dashscope_key_account() {
+    run_real_keyed_agent(
+        "qwen",
+        "AH_QWEN_BINARY",
+        "qwen",
+        QWEN_ACCOUNT,
+        "dashscope.aliyuncs.com",
+        "authorization",
+        QWEN_KEY,
+    )
+    .await;
+}
+
+/// G9 (decision Q55): the real GitHub Copilot CLI, launched in remote mode on
+/// a Copilot account of the proxy host, runs on the `openshell:resolve:env:`
+/// placeholder (so it never contacts `api.github.com`) with its built-in MCP
+/// servers off, and completes its turn on the simulated
+/// `api.githubcopilot.com` with the proxy host's GitHub token.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_real_copilot_cli_runs_on_a_proxy_github_token_account() {
+    run_real_keyed_agent(
+        "copilot",
+        "AH_COPILOT_BINARY",
+        "copilot",
+        COPILOT_ACCOUNT,
+        "api.githubcopilot.com",
+        "authorization",
+        &copilot_token(),
+    )
+    .await;
+}
+
+/// Decision Q57: the real Goose, launched in remote mode on a held ChatGPT
+/// login (a Codex account the proxy host holds), runs its `chatgpt_codex`
+/// provider from a placeholder `tokens.json` in a session-scoped
+/// `GOOSE_PATH_ROOT` and completes its turn on the simulated ChatGPT backend
+/// with the proxy-held access token and account id. Its placeholder expires
+/// at once, so Goose's own refresh (60 seconds before `expires_at`) runs:
+/// the proxy answers it, the simulated token endpoint never sees the
+/// placeholder, and no token the provider issued reaches the device.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_real_goose_runs_on_a_held_chatgpt_login_and_its_refresh_never_reaches_the_provider() {
+    let (goose, version) = match real_agent("AH_GOOSE_BINARY", "goose") {
+        Ok(found) => found,
+        Err(reason) => {
+            missing_agent(&format!("the real goose is unavailable: {reason}"));
+            return;
+        }
+    };
+    let mut log = TestLog::new("e2e_real_goose_runs_on_a_held_chatgpt_login");
+    log.line(format!("goose: {} ({version})", goose.display()));
+    let work = tempfile::tempdir().expect("work");
+    let server = Server::start().await;
+    let sim = RotatingProviderSim::start(work.path(), Duration::from_secs(600)).await;
+    let proxy = Proxy::start(&server, &sim, work.path(), &mut log).await;
+    let device = Device::new(&server, &proxy);
+    let mut env = KEYED_HERMETIC_ENV.to_vec();
+    // The placeholder's `expires_at` is a second ahead: Goose refreshes it
+    // before its first model request.
+    env.push(("_AH_TEST_HELD_PLACEHOLDER_LIFETIME_SECS", "1"));
+    let launched = launch(
+        &device,
+        "goose",
+        HELD_CODEX,
+        &goose,
+        "goose-chatgpt",
+        &env,
+        &mut log,
+    )
+    .await;
+    log_records(&mut log, &sim, &proxy);
+    log.check(
+        launched.status.success() && launched.stdout.contains(SIM_ANSWER_TEXT),
+        format!(
+            "the real goose completed its turn on the held ChatGPT login ({})",
+            launched.status
+        ),
+    );
+    let served: Vec<_> = sim
+        .inferences()
+        .into_iter()
+        .filter(|record| record.method == "POST" && record.path == "/backend-api/codex/responses")
+        .collect();
+    log.check(
+        !served.is_empty()
+            && served.iter().all(|record| {
+                record.status == 200
+                    && record.chatgpt_account_id.as_deref()
+                        == Some(rotating_provider::CHATGPT_ACCOUNT_ID)
+                    && record.generation.is_some_and(|(used, newest)| used == newest)
+            }),
+        format!(
+            "goose's model requests reached chatgpt.com/backend-api/codex with the proxy's \
+             current access token and the held login's account id: {:?}",
+            served
+                .iter()
+                .map(|record| (record.status, record.generation))
+                .collect::<Vec<_>>()
+        ),
+    );
+    log.check(
+        !sim.inferences().iter().any(|record| record.authorization.contains(PLACEHOLDER)),
+        "the placeholder never reached the provider",
+    );
+    let refreshes = auth_host_requests(&proxy, "auth.openai.com", chrono::DateTime::UNIX_EPOCH);
+    log.check(
+        !refreshes.is_empty()
+            && refreshes.iter().all(|(method, path, status)| {
+                method == "POST" && path == "/oauth/token" && *status == 200
+            }),
+        format!("goose refreshed its expired placeholder through the proxy: {refreshes:?}"),
+    );
+    log.check(
+        sim.grants().iter().all(|grant| grant.presented != PLACEHOLDER),
+        "no grant at the simulated provider carried the placeholder",
+    );
+    let tunnelled = locally_tunnelled_hosts(&launched);
+    log.line(format!("refused local tunnels: {tunnelled:?}"));
+    log.check(
+        !tunnelled.iter().any(|host| {
+            ["chatgpt.com", "auth.openai.com", "api.openai.com"].contains(&host.as_str())
+        }),
+        "no host that carries the login was tunnelled around the proxy",
+    );
+    let stored = proxy.stored_login(HELD_CODEX).await;
+    log.check(
+        stored["tokens"]["refresh_token"].as_str() != Some(PLACEHOLDER),
+        "the proxy host's held login was never replaced by the placeholder",
+    );
+    // Goose kept its placeholder in the session-scoped root, never in the
+    // device's own Goose configuration.
+    let roots = placeholder_dirs(&device, &["held-login-"]);
+    log.check(
+        roots.iter().any(|root| root.join("config/chatgpt_codex/tokens.json").is_file()),
+        format!("the placeholder tokens.json is in a session-scoped Goose root: {roots:?}"),
+    );
+    assert_no_issued_token_on_device(
+        &mut log,
+        &sim,
+        &[
+            &device.relay_out,
+            &device.home,
+            &device.ah_home,
+            &device.state,
+        ],
+        &format!("{}\n{}", launched.stdout, launched.stderr),
+    );
 }

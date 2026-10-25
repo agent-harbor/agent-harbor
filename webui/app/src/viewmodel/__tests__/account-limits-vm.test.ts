@@ -818,6 +818,24 @@ describe('account-limits view model groups, sorts by availability and presumes r
         collectorNote({ ...base, last_outcome: 'ok', backoff_until_ms: NOW - MINUTE }, NOW),
       ).toBeNull();
     });
+
+    it('names the primary collector a fallback keeps disagreeing with (AL23)', () => {
+      const fallback = {
+        collector: 'agent_screen',
+        last_outcome: 'ok',
+        last_success_at_ms: NOW - HOUR,
+        next_due_at_ms: null,
+        backoff_until_ms: null,
+        last_exercise_outcome: 'disagree',
+        last_exercise_at_ms: NOW - MINUTE,
+      };
+      // Fewer than three disagreements in a row: the server omits the field.
+      expect(collectorNote(fallback, NOW)).toBeNull();
+      expect(collectorNote({ ...fallback, disagrees_with: 'anthropic.oauth_usage' }, NOW)).toBe(
+        'agent_screen: disagrees with anthropic.oauth_usage',
+      );
+      expect(collectorNote({ ...fallback, disagrees_with: null }, NOW)).toBeNull();
+    });
   });
 });
 
@@ -1275,8 +1293,9 @@ describe('account-limits view model tracks a manual refresh (AL11b)', () => {
     });
     const setupToken = account(WORK_A, { credential_summary: summary() });
     expect(button(refused, NOW, setupToken).status).toBe(
-      "No refresh source: a Claude setup token can't read the usage API. Its limits appear " +
-        "when the proxy carries the account's traffic.",
+      "No refresh source: a Claude setup token can't read the usage API, and this daemon " +
+        "runs no setup-token probe. Its limits appear when the proxy carries the account's " +
+        'traffic.',
     );
     // A usage endpoint's 403 ends as `unsupported`: no verdict on the credential.
     const noScope = applyRefreshFinished({}, finished({ outcome: 'unsupported', windows: 0 }));
@@ -1462,5 +1481,103 @@ describe('account-limits view model tracks a manual refresh (AL11b)', () => {
       NOW,
     );
     expect(JSON.stringify(button(states))).not.toContain('sk-ant');
+  });
+});
+
+describe('account-limits view model marks refreshes in flight and the setup-token probe (AL25)', () => {
+  const WORK_A = 'claude:work-a';
+  const setupToken = (overrides: Partial<AccountLimits> = {}) =>
+    account(WORK_A, { credential_summary: summary(), ...overrides });
+  const button = (states: RefreshStates, target = account(WORK_A), at = NOW) =>
+    toRefreshButtonModel(target, states[target.account_id], at, UTC.clock);
+
+  it('notes a refresh in flight with its age, and nothing without one', () => {
+    const idle = toAccountCardModel(account(WORK_A), NOW, UTC);
+    expect(idle.refreshing).toBeNull();
+    const running = toAccountCardModel(
+      account(WORK_A, {
+        refreshing: {
+          started_at_ms: NOW - 12 * SECOND,
+          collector: 'anthropic.oauth_usage',
+          trigger: 'stale',
+        },
+      }),
+      NOW,
+      UTC,
+    );
+    expect(running.refreshing).toBe('Refreshing… (started 12s ago)');
+  });
+
+  it('says a setup token is kept current by the bounded probe, and an OAuth login for free', () => {
+    expect(toAccountCardModel(setupToken(), NOW, UTC).refreshNote).toBe(
+      'Kept current by a bounded one-token probe; a Claude Code /login (OAuth) credential is ' +
+        'refreshed for free',
+    );
+    expect(toAccountCardModel(account(WORK_A), NOW, UTC).refreshNote).toBeNull();
+  });
+
+  it('names a probe refresh and its refusals as the CLI does', () => {
+    const ok = applyRefreshFinished(
+      {},
+      { refresh_id: 'r-1', account_id: WORK_A, outcome: 'ok', windows: 2, now_ms: NOW },
+    );
+    expect(button(ok, setupToken()).status).toBe(
+      'Refreshed by a one-token probe of the Messages API (2 windows)',
+    );
+    const excluded = refreshRefused(
+      {},
+      WORK_A,
+      { reason: 'no_collector', until_ms: null, detail: 'probe_excluded' },
+      NOW,
+    );
+    expect(button(excluded, setupToken()).status).toBe(
+      'Not refreshed: probes are turned off for this account ' +
+        '(credentials.account-limits.probe.exclude-accounts)',
+    );
+    const throttled = refreshRefused(
+      {},
+      WORK_A,
+      { reason: 'backoff', until_ms: NOW + 30 * MINUTE, detail: 'probe_min_interval' },
+      NOW,
+    );
+    expect(button(throttled, setupToken())).toMatchObject({
+      disabled: true,
+      status: 'Probed recently; next probe allowed at 12:30',
+    });
+    const unhealthy = refreshRefused(
+      {},
+      WORK_A,
+      { reason: 'credential_unavailable', until_ms: null, detail: 'credential_unhealthy' },
+      NOW,
+    );
+    expect(button(unhealthy, setupToken()).status).toContain('ah credentials verify');
+  });
+
+  it('shows an unattended refresh as running and leaves no outcome behind it', () => {
+    let states = applyRefreshStarted(
+      {},
+      { refresh_id: 'unattended-7', account_id: WORK_A, now_ms: NOW, trigger: 'stale' },
+    );
+    expect(button(states)).toMatchObject({ busy: true, label: 'Refreshing…' });
+    states = applyRefreshFinished(states, {
+      refresh_id: 'unattended-7',
+      account_id: WORK_A,
+      outcome: 'error',
+      windows: 0,
+      now_ms: NOW + SECOND,
+      trigger: 'stale',
+    });
+    expect(states[WORK_A]).toBeUndefined();
+    expect(button(states)).toMatchObject({ busy: false, status: null });
+    // It never takes over the operator's own refresh.
+    const requested = refreshRequested({}, WORK_A, NOW);
+    expect(
+      applyRefreshStarted(requested, {
+        refresh_id: 'unattended-8',
+        account_id: WORK_A,
+        now_ms: NOW,
+        trigger: 'stale',
+      }),
+    ).toBe(requested);
   });
 });

@@ -42,7 +42,9 @@
 //! stores that client with its login, and Agent Harbor never hard-codes a
 //! secret (it would be a committed credential): the client is **recorded
 //! alongside the login** in the account payload (`google_oauth_client`,
-//! written by `ah credentials add` / `import` of the login on a proxy store,
+//! written by `ah credentials add` / `import` of the login on any store, so it
+//! travels with the login when `push` seals it, and by `pull` on the proxy
+//! store for a pulled login that has none (decision Q51),
 //! extracting it from the installed agent —
 //! `ah_agents::antigravity::agy_google_oauth_client`,
 //! `ah_agents::gemini::gemini_google_oauth_client`), and this module reads it
@@ -117,7 +119,8 @@ pub const GEMINI_OAUTH_SCOPES: &str = concat!(
 /// The account-payload key under which a Google login records its OAuth
 /// client (`{"client_id": "...", "client_secret": "..."}`, the secret a
 /// string or an array of candidates). Written by `ah credentials add` /
-/// `import` of an agy or Gemini CLI login on a proxy store; read by
+/// `import` of an agy or Gemini CLI login on any store (and by `pull` on the
+/// proxy store when a pulled login has none); read by
 /// [`GoogleOauthClient::of_payload`].
 pub const OAUTH_CLIENT_KEY: &str = "google_oauth_client";
 
@@ -218,7 +221,9 @@ impl GoogleOauthClient {
 
 /// Error code: Google rejected the refresh (the login was revoked, expired
 /// unused or belongs to another client); the operator signs in again and
-/// re-imports it on the proxy host.
+/// re-imports it on the proxy host. With the reason
+/// [`OAUTH_CLIENT_UNAVAILABLE`] no refresh was attempted at all: the login
+/// records no OAuth client ([`GoogleFailure::message`] says so).
 pub const NEEDS_LOGIN: &str = "remote_proxy_google_login_needs_login";
 
 /// Error code: the refresh could not complete now (the endpoint is
@@ -432,6 +437,15 @@ impl GoogleFailure {
     pub fn message(&self, agent: AgentSoftware, account: &str) -> String {
         let name = agent.cli_arg();
         match self {
+            // No refresh was attempted: nothing says the login is bad
+            // (decision Q51).
+            Self::NeedsLogin { reason } if reason == OAUTH_CLIENT_UNAVAILABLE => format!(
+                "the proxy host's {name} account {account:?} has no Google OAuth client recorded \
+                 with it ({reason}), so the proxy cannot refresh it; no refresh was attempted. \
+                 Install {name} on the proxy host and run `ah credentials pull` there to record \
+                 its client, or push the login again from a device whose `ah credentials import \
+                 {name}` recorded it"
+            ),
             Self::NeedsLogin { reason } => format!(
                 "Google rejected the refresh of the proxy host's {name} account {account:?} \
                  ({reason}): the login was revoked, expired unused or belongs to another \
@@ -632,13 +646,14 @@ impl GoogleLogins {
             }
         }
         // The login must record its OAuth client (its secret); the secret is
-        // never hard-coded (module documentation).
+        // never hard-coded (module documentation). This is not remembered as
+        // a rejection: nothing was asked of Google, and recording the client
+        // (`ah credentials pull` on the proxy host) leaves the refresh token,
+        // and so this slot, unchanged (decision Q51).
         let Some(client) = &login.client else {
-            let failure = GoogleFailure::NeedsLogin {
+            return Err(GoogleFailure::NeedsLogin {
                 reason: OAUTH_CLIENT_UNAVAILABLE.to_string(),
-            };
-            slot.state().permanent = Some(failure.clone());
-            return Err(failure);
+            });
         };
         // Try the secret that worked last, then the rest, so a wrong
         // candidate is presented at most once per account.
@@ -1018,5 +1033,60 @@ mod tests {
             failure_of(ExchangeError::Reuse, Duration::from_secs(1)).code(),
             NEEDS_LOGIN
         );
+    }
+
+    /// Decision Q51, regression: a login with no recorded OAuth client (an
+    /// agy login pushed from a device that did not record it) answered
+    /// "Google rejected the refresh … the login was revoked", although no
+    /// refresh was attempted. The code stays `NEEDS_LOGIN` with the reason
+    /// `oauth_client_unavailable`, and the message says what is missing.
+    #[tokio::test]
+    async fn a_login_without_an_oauth_client_is_not_reported_as_a_google_rejection() {
+        let expired = (Utc::now() - chrono::Duration::minutes(1)).to_rfc3339();
+        let mut payload = agy_login("consumer", &expired);
+        payload.as_object_mut().expect("object").remove(OAUTH_CLIENT_KEY);
+        let login = GoogleLogin::of(AgentSoftware::AntiGravity, &payload)
+            .expect("login")
+            .expect("served");
+        assert!(!login.has_client());
+        // No endpoint is ever reached: the failure comes before any grant.
+        let logins = GoogleLogins::new(RefreshEndpoints::new(None).expect("endpoints"));
+        let failure = logins.current("agy-work", &login).await.expect_err("no client");
+        assert_eq!(failure.code(), NEEDS_LOGIN);
+        assert_eq!(
+            failure,
+            GoogleFailure::NeedsLogin {
+                reason: OAUTH_CLIENT_UNAVAILABLE.to_string()
+            }
+        );
+        let message = failure.message(AgentSoftware::AntiGravity, "agy-work");
+        assert!(
+            message.contains("has no Google OAuth client recorded")
+                && message.contains("no refresh was attempted")
+                && message.contains(OAUTH_CLIENT_UNAVAILABLE),
+            "{message}"
+        );
+        assert!(
+            !message.contains("Google rejected") && !message.contains("revoked"),
+            "{message}"
+        );
+        assert!(!message.contains("fake-refresh"), "no token in a message");
+        // Not remembered as a rejection: once the client is recorded (same
+        // refresh token, so the same slot) the login is refreshed.
+        assert!(
+            logins.slot("agy-work", &login).state().permanent.is_none(),
+            "a missing client is not a remembered rejection"
+        );
+
+        // A real rejection keeps its own message.
+        let rejected = GoogleFailure::NeedsLogin {
+            reason: "invalid_grant".into(),
+        }
+        .message(AgentSoftware::AntiGravity, "agy-work");
+        assert!(
+            rejected.contains("Google rejected the refresh"),
+            "{rejected}"
+        );
+        assert!(!rejected.contains("no refresh was attempted"), "{rejected}");
     }
 }

@@ -1006,6 +1006,13 @@ fn request_of(transcript: &ConversationTranscript) -> HistoryResult<UpsertChatSe
             extra_metadata,
         },
         source: None,
+        // A conversation-model page names its account only as a partition
+        // label, not as the provider account id a backfill provider's chat
+        // must be keyed by (`specs/Chat-History-Sync-State.md` §4.1, §4.4
+        // invariant 1), so the store refuses such a page rather than guess
+        // the key; the adapters that write those providers (SDS9, SDS11)
+        // carry it.
+        account: None,
     })
 }
 

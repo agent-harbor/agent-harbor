@@ -221,6 +221,20 @@ pub struct AccountLimitCollector {
     /// recognition", rule 6; milestone AL24). Never text of an answer.
     #[serde(default)]
     pub last_variant: Option<String>,
+    /// The outcome of the last fallback exercise of this collector, `agree`
+    /// or `disagree`; absent until an exercise read an answer (spec
+    /// § Collector health, "Fallback exercise"; milestone AL23).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_exercise_outcome: Option<String>,
+    /// When this collector was last exercised (Unix milliseconds); absent
+    /// until it was.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_exercise_at_ms: Option<i64>,
+    /// The primary collector this fallback disagreed with in its last three
+    /// or more exercises in a row; absent otherwise. The dashboard shows
+    /// "disagrees with <primary collector>" on the fallback.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disagrees_with: Option<String>,
 }
 
 /// One request a collection refused locally (spec § Collectors, "Rank 3,
@@ -270,6 +284,37 @@ pub struct AccountLimits {
     /// that predates it omits the field, and a client then reads `credentials`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub credential_summary: Option<AccountCredentialSummary>,
+    /// A refresh of the account in flight now (milestone AL25;
+    /// `specs/Account-Limits-Dashboard.md` § "In-flight refreshes"): omitted
+    /// when none runs, and always by a server with no refresh scheduler.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refreshing: Option<AccountRefreshing>,
+}
+
+/// A refresh of an account in flight (milestone AL25): the stored reading
+/// is served at once, and this says that a newer one is being read.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct AccountRefreshing {
+    /// When it started (Unix milliseconds).
+    pub started_at_ms: i64,
+    /// The collector it runs, once it runs one (a manual refresh waiting
+    /// for its turn names none).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub collector: Option<String>,
+    /// What started it ([`refresh_trigger`]).
+    pub trigger: String,
+}
+
+/// The `trigger` of [`AccountRefreshing`] and of the refresh events
+/// (milestone AL25).
+pub mod refresh_trigger {
+    /// A due collection of the adaptive schedule (`refresh-enabled`).
+    pub const SCHEDULED: &str = "scheduled";
+    /// A stale reading (`auto-refresh`).
+    pub const STALE: &str = "stale";
+    /// An operator's refresh.
+    pub const MANUAL: &str = "manual";
 }
 
 /// One account's credentials at a glance (milestone AL4b;
@@ -632,12 +677,17 @@ pub struct AccountLimitsRefreshRefused {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct AccountLimitsRefreshStarted {
-    /// The refresh ([`AccountLimitsRefreshAccepted::refresh_id`]).
+    /// The refresh ([`AccountLimitsRefreshAccepted::refresh_id`]); for an
+    /// unattended refresh an id no POST answered.
     pub refresh_id: String,
     /// The account.
     pub account_id: String,
     /// The server time of the event (Unix milliseconds).
     pub now_ms: i64,
+    /// What started an unattended refresh ([`refresh_trigger`]; milestone
+    /// AL25); omitted on a manual refresh's events.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trigger: Option<String>,
 }
 
 /// SSE `refresh_finished`: a manual refresh of `account_id` has ended. Its
@@ -664,6 +714,10 @@ pub struct AccountLimitsRefreshFinished {
     pub detail: Option<String>,
     /// The server time of the event (Unix milliseconds).
     pub now_ms: i64,
+    /// What started an unattended refresh ([`refresh_trigger`]; milestone
+    /// AL25); omitted on a manual refresh's events.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trigger: Option<String>,
 }
 
 #[cfg(test)]

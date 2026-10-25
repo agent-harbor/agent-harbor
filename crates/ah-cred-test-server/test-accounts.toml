@@ -57,7 +57,9 @@ id = "codex"
 provider = "openai"
 login_class = "password"
 # The consumer lineage rotates its refresh token: Tier 2a syncs it only with
-# AH_LIVE_SOFT_CRED_INCLUDE_ROTATING=1 (the `push --include-rotating` opt-in).
+# AH_LIVE_SOFT_CRED_INCLUDE_ROTATING=1, which seals it with `ah credentials mint`
+# on the source (the mint opt-in; `push --include-rotating` alone refuses a
+# rotating login without an LLM proxy host to hand it to, decision Q50).
 soft_secret_refs = ["codex-consumer-lineage", "chatgpt-browser-session"]
 hard_secret_refs = ["codex-password", "codex-totp-seed"]
 

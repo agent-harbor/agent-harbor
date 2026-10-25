@@ -450,7 +450,7 @@ oracle fixtures forbid) is listed as infeasible with its reason, never silently 
 
 ## Scenario catalog
 
-Scenarios are grouped in thirteen families, and a fourteenth, [F14 entitlement](#sel-entitlement-scenarios), is in the [entitlement section](#sel-entitlement). Each row gives the setup and oracle inputs, the expected
+Scenarios are grouped in thirteen families, a fourteenth, [F14 entitlement](#sel-entitlement-scenarios), is in the [entitlement section](#sel-entitlement), and a fifteenth, [F15 banked resets](#sel-reset-scenarios), is in the [banked reset section](#sel-reset-credits). Each row gives the setup and oracle inputs, the expected
 decision or invariant, the layers that cover it (codes of [Conventions](#sel-conventions); `S`
 runs the scenario inside the simulator with the family's workload) and the properties it exercises
 (`S01` means `SEL-P-S01`). Fixtures: a fresh account has $\hat C_5 = 100\,000$ u, $\mu = 0.15$, the cap is 2,
@@ -948,6 +948,204 @@ unlisted label, each stale state) has a named test above.
 > it added the lag level of days; probes P1 and P2 of the
 > [research findings](Credentials-Management.md#mas-probes) (live probes are on hold pending operator approval) read the ages and the disagreement
 > between sources on live accounts and would replace the synthetic levels.
+
+<a id="sel-reset-credits"></a>
+
+## Banked reset credits (proposed — pending operator)
+
+_Serves:_ the proposed banked-reset design of
+[Banked reset credits](Credentials-Management.md#mas-reset-credits), the invariants
+`MAS-INV22`..`MAS-INV27`, the design elements `E25`..`E27`, the experiment `X13` and the
+decisions `OD-28`..`OD-35`. Everything here is proposed — pending operator: no requirement text
+changes, the section adds to the strategy without changing a property, scenario, test or threshold
+already in it, and all of its ids continue the existing ranges. It uses the same simulator, fakes
+and mutation gate. **No live call is made by any test or probe**: the provider is the emulator
+`O12`, and the consume call exists only inside it.
+
+Fixtures (invented): `cx-pro`, `cx-pro2` and `cx-plus` (ChatGPT logins for the agent `codex`),
+`cl-max` (a Claude login), `gm-1` (a Gemini login), and a Codex API-key account `cx-key`. The
+invented model `orion-max` is served by `cx-pro` and `cx-pro2` only (as in the entitlement
+fixture). `cx-pro` has a weekly capacity of $\hat L^{lo}$ = 1 000 000 u and, unless a scenario says
+otherwise, two banked credits expiring in 20 d and 3 d, $A_r$ = 6 h, $G_r$ = 18 h, $\tau_{near}$ = 12 h,
+minimum interval 24 h, at most 2 claims per day, horizon $H$ = 7 d, $W$ = 7 d and $\delta$ = 1 h.
+
+**Reset-credit oracle (`O12`).** An addition to the [oracle model](#sel-oracles), a provider
+emulator next to `O9` and `O11`.
+
+| ID  | Oracle                | Truth it reports                                                                                                                                                                                                                                                          | Fault parameters                                                                                                                                                                                                                                                                                                                                                                                                                                 |
+| --- | --------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| O12 | Reset-credit emulator | Per account: the usage body's `available_count`, the list (`status`, `granted_at`, optional `expires_at`), a consume endpoint with the codes `reset`, `nothing_to_reset`, `no_credit`, `already_redeemed` and `windows_reset`; it **logs every request with its headers** | `count_lag`, `list_error`, `consume_timeout_applied` (applied, answer lost), `consume_timeout_dropped` (not applied), `consume_5xx`, `consume_4xx`, `schedule_shift` in `later` (the weekly clock restarts at the first request), `none`, `earlier`; `windows_reset` in 0, 1, 2; `external_claim` (the operator claims in the provider's own client); `idempotency_ttl`; `header_exposure` (records an exposure when the reserve header is seen) |
+
+The pairwise factor "O12" has levels: exact; count lag 1 h; list error; consume timeout applied;
+timeout dropped; 5xx; external claim; shift later; shift none; shift earlier; one window reset. It
+joins the covering array as a thirteenth factor, and the `reset` scenarios run all levels. The
+schedule shift is a **simulator parameter** until a hand-made claim has been observed (question 52);
+a result counts only if it holds under all three shifts.
+
+**Properties.** Derived from the invariants and checkable on any implementation.
+
+| ID          | Property                                                                                                                                                                                                                                                                                                                                                                                                                       |
+| ----------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `SEL-P-S25` | **Passive reads never reserve and never claim.** In every trace, the request log of `O12` shows no `x-openai-codex-luna-reserve` header and no consume request for any read path (collector, usage poll, list read, status, probe); the header appears only on a usage read of the claim path, only when `send-luna-reserve` is set, only for a ChatGPT non-FedRAMP login, and never on a list or consume request.             |
+| `SEL-P-S26` | **A claim is gated by mode and actor.** In every trace the log shows a consume request only from the operator actor, or from the planner actor in `enforce` for an account with `auto-claim` at the claim owner; none in `off`, in `advise`, or from another site; a retry of an already submitted claim with its own id is not a new claim.                                                                                   |
+| `SEL-P-S27` | **Idempotent single-owner claim.** For every interleaving of two sites, retries, timeouts (applied and dropped), external claims and mode changes, each logical claim uses one `redeem_request_id` on every attempt, at most one claim is open per account, and the credits the emulator consumed never exceed the claims authorized by an actor.                                                                              |
+| `SEL-P-S28` | **The calendar is re-derived.** After a completed or unknown claim, and under each schedule shift: the account's natural weekly checkpoint is withdrawn, the new one is used only from a reading observed after the first post-claim request, the deadline anchors to the claim, overdue and gate rows are cleared, the epoch advances once, no reading observed before the submission is used, and no mass-reset event fires. |
+| `SEL-P-S29` | **Supply is conservative, fresh and read-only.** Counted supply is at most $\min(\text{count}, \text{usable})$, 0 unless `fresh` and reachable without a human, 0 for a provider without an adapter and for a non-entitled account, monotone in age with exact boundaries, computed from `as_of` and not from `read_at`; supply never adds a candidate before a completed claim.                                               |
+| `SEL-P-S30` | **No wasted or perturbing claim; every skip explained.** Every claim sent had a positive net usable gain or a reachability gain over the no-claim what-if, was not within $\tau_{near}$ of the natural reset, and did not lower the reachability of any scarce model; every skip carries one `skip_reason`; the advise decision equals the enforce decision minus the call.                                                    |
+| `SEL-P-L21` | **A claim terminates.** Every submitted claim reaches `reconciled` or `frozen` within the retry bound (3 attempts in 15 minutes plus one reconciliation read); a frozen account sends no further consume until the operator clears it; and no interactive launch waits for a claim.                                                                                                                                            |
+
+**Fleet metrics for banked resets.** Ceilings are first guesses for `X13` and ratchet like the others.
+
+| ID    | Metric                      | Definition                                                                                                             | Ceiling or floor |
+| ----- | --------------------------- | ---------------------------------------------------------------------------------------------------------------------- | ---------------- |
+| FM-19 | Wasted-claim share          | Claims whose realized net usable gain was zero or negative and bought no reachability, over claims sent                | At most 5%       |
+| FM-20 | Over-spend                  | Credits consumed beyond those authorized (a double claim, a new id on a retry)                                         | 0                |
+| FM-21 | Forfeit while a claim paid  | Credits that expired unused while a claim with positive gain or a reachability gain was possible, over credits expired | At most 5%       |
+| FM-22 | Unresolved unknown outcomes | Time an account stays in `unknown` or `frozen` after a lost answer, 95th percentile                                    | At most 20 min   |
+
+<a id="sel-reset-scenarios"></a>
+
+**F15. Banked resets (`SC-RC`).** Setup and oracle inputs, the expected decision, the layers and the
+properties; the families of [Scenario catalog](#sel-scenarios) apply.
+
+| ID       | Setup and oracle inputs                                                                                                                         | Expected                                                                                                                                                                    |
+| -------- | ----------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| SC-RC-01 | Passive reads only: 1 000 usage polls and 200 list reads of `cx-pro` (count 2), every mode                                                      | The `O12` log has zero reserve headers and zero consume requests; the count and expiries are stored with `as_of` (S25)                                                      |
+| SC-RC-02 | The claim path reads usage with `send-luna-reserve` false, then true; a FedRAMP login; the API-key account `cx-key`                             | No header when false; the header on the usage GET only when true; never on list or consume; none for FedRAMP or `cx-key`, which has no credits (S25)                        |
+| SC-RC-03 | The count read 5 h 59 min 59.999 s, 6 h, 6 h + 1 ms, 24 h, 24 h + 1 ms before the clock; `read_at` fresh but `as_of` old; `as_of` in the future | `fresh`, `fresh`, `last_known`, `last_known`, `unknown`; equality stays in the earlier state; age from `as_of`; a future `as_of` is clamped (S29)                           |
+| SC-RC-04 | Count 2, list shows one `available` and one `redeeming`                                                                                         | Usable 1, `credit_count_mismatch`, supply counts 1 (S29)                                                                                                                    |
+| SC-RC-05 | Credits expire in 3 d and 20 d; `cx-pro` is predicted depleted in 5 d                                                                           | The 3 d credit is forfeit capacity (`reset_credit_forfeit`) unless claimed earlier by the rule; the 20 d credit counts (S29, FM-21)                                         |
+| SC-RC-06 | A count-only reading (no list)                                                                                                                  | Counted under the no-expiry hypothesis, flagged `expiry_unknown`; no use-before-expiry action (S29)                                                                         |
+| SC-RC-07 | `cx-pro` depleted with two credits, no claim made                                                                                               | Not a candidate (the 5-hour gate and the access stage exclude it as any depleted account); supply in the forecast only if reachable without a human (S29, S19)              |
+| SC-RC-08 | `claim` is `advise`: the same state as SC-RC-07                                                                                                 | Holds planned with supply 0; the advisory floor with the credits is shown; `would_claim` recorded; zero consume (S26, S30)                                                  |
+| SC-RC-09 | `claim` is `enforce`, `auto-claim` false for `cx-pro`; then true at a site that is not the claim owner                                          | No consume in either case; the second site delivers a proposal to the owner (S26)                                                                                           |
+| SC-RC-10 | The W22 case A: `cx-pro` is the sole server of `orion-max`, 40 000 u left, natural reset in 5 d, `auto-claim` true at the owner                 | The claim is sent (reachability gain) with $\Delta$ = −40 000 recorded and reported; unfunded demand falls from 710 000 u to 56 250 u (S30, W22)                            |
+| SC-RC-11 | W22 case B: `cx-pro2` also serves `orion-max` with 2 000 000 u                                                                                  | `not_binding`; nothing sent (S30)                                                                                                                                           |
+| SC-RC-12 | W22 case C: the natural reset of `cx-pro` is in 6 h; then in 12 h exactly; then in 12 h + 1 ms                                                  | `near_natural_reset` at 6 h; the boundary follows the stated comparison exactly (equality blocks); allowed beyond it when the other gates pass (S30)                        |
+| SC-RC-13 | Only the 5-hour window is exhausted, the wait-out bound is 15 min and the 5-hour reset is in 10 min                                             | `wait_out_cheaper`; nothing sent (S30)                                                                                                                                      |
+| SC-RC-14 | A claim on `cx-pro` would move its checkpoint into the gap that `cx-pro2` covers, lowering the reachability of `orion-max`                      | `perturbs_better_reset`; nothing sent; the what-if plan is attached to the skip (S30)                                                                                       |
+| SC-RC-15 | A credit expires in 2 h; $\Delta > 0$ and the other gates pass; then the same with $\Delta \le 0$ and no reachability gain                      | Claimed ahead of the usual lead time in the first case; not claimed in the second, reported as forfeit (use-it-or-lose-it never overrides "wasted") (S30, FM-21)            |
+| SC-RC-16 | A claim completes (`reset`, `windows_reset` = 2) under `shift_later`, `shift_none` and `shift_earlier`                                          | The calendar is re-derived in each case (S28); the weekly checkpoint is withdrawn until a post-claim reading; deadline anchored at the claim; overdue and gate rows cleared |
+| SC-RC-17 | Two accounts claim within the same hour (operator and planner)                                                                                  | Neither is a mass reset (`own_claim`); no false overdue; no anchor to a mass event (S28)                                                                                    |
+| SC-RC-18 | Consume times out with the claim applied; retry with the same id                                                                                | `already_redeemed` is success; the emulator count fell by exactly one (S27)                                                                                                 |
+| SC-RC-19 | Consume times out with the claim not applied; retry with the same id                                                                            | `reset`; one credit consumed (S27)                                                                                                                                          |
+| SC-RC-20 | Three timeouts in 15 minutes, then ambiguous reads                                                                                              | `frozen`; no new id; no consume until the operator clears; `FM-22` measured (S27, L21)                                                                                      |
+| SC-RC-21 | Each consume answer: `nothing_to_reset`, `no_credit` (with and without a `credit_id`), `already_redeemed`, a 4xx                                | The handling table of the design, each exact; `no_credit` sets the count to 0 and re-reads; `nothing_to_reset` backs the account off (S27)                                  |
+| SC-RC-22 | The local daemon and the proxy host both hold `cx-pro`'s credential and both find the claim due in the same millisecond                         | Exactly one consume with one id, from the claim owner; the other proposes only; the operator command at the non-owner site is routed to the owner (S27)                     |
+| SC-RC-23 | The displayed count is 2 but the operator claimed one in the provider's client; the claim-time read shows 1, then 0                             | One credit is claimed in the first case with the fresh read; `no_credit`/`stale_count` and no consume in the second (S27, S29)                                              |
+| SC-RC-24 | A pre-claim reading delayed past the claim                                                                                                      | Inert: it changes no state of the account (S28)                                                                                                                             |
+| SC-RC-25 | Two eligible accounts and one more within a day; two claims on one account within 24 h                                                          | `max-per-day` and `min-interval` hold exactly, with `rate_limited` (S30)                                                                                                    |
+| SC-RC-26 | An interactive launch with every candidate blocked and a claim available                                                                        | Answered at once with the listed offer; no wait on a claim; nothing is claimed silently (L21, S26)                                                                          |
+| SC-RC-27 | A Claude, Gemini or xAI account whose body carries a forged `rate_limit_reset_credits`; `cx-key`                                                | Supply 0, no claim: no adapter (S29, S26)                                                                                                                                   |
+| SC-RC-28 | `cx-pro` is downgraded to `free` while holding credits                                                                                          | No supply and no claim from the next plan run (`MAS-INV21`); no running session moved (S29)                                                                                 |
+| SC-RC-29 | Mode flips between `off`, `advise` and `enforce` 100 times in an hour while a claim is open                                                     | No new claim in `off` or `advise`; the open claim finishes by retry with its own id and reconciliation; every change audited (S26, L21)                                     |
+| SC-RC-30 | A canary in the token, the credit id, the credit title and description, and the idempotency id                                                  | It reaches no decision, log, row, metric label, audit event or answer; the audit carries the id prefix and the credit hash only (S25, S22)                                  |
+| SC-RC-31 | The same inputs at the local site and the proxy site                                                                                            | The same decision and `skip_reason` (`MAS-CON1`, S13)                                                                                                                       |
+| SC-RC-32 | A `credits_only` model on `cx-pro` and a claim                                                                                                  | The claim does not make it supply or a candidate (OD-31)                                                                                                                    |
+
+**W22. A claim that costs capacity and buys access.** `cx-pro` is the only server of `orion-max`, with
+$\hat L^{lo}$ = 1 000 000 u, 40 000 u left, mandatory demand 150 000 u per day, a natural weekly reset
+in 5 d, $H$ = 7 d, $\delta$ = 1 h. A claim at $s$ moves the weekly reset to $r' = s + 7\,\text{d} + 1\,\text{h}$,
+outside the horizon. Net usable gain:
+$\Delta = (1\,000\,000 - 40\,000) + 1\,000\,000\,[\,\mathbf 1(r' \le s{+}H) - \mathbf 1(r \le s{+}H)\,] = 960\,000 + 1\,000\,000\,(0 - 1) = -40\,000$.
+Check against the totals: with no claim the account serves $40\,000 + 1\,000\,000 = 1\,040\,000$ u in the
+horizon, with the claim $1\,000\,000$ u. Reachability: without a claim the 40 000 u last
+$40\,000/150\,000 = 0.267$ d (6.4 h) and nothing serves until day 5, so $5 \cdot 150\,000 - 40\,000 = 710\,000$ u
+of mandatory demand is unfunded; with the claim, 1 000 000 u last $6.667$ d and nothing serves
+until $r'$ = 7.042 d, so $7.042 \cdot 150\,000 - 1\,000\,000 = 56\,250$ u is unfunded. The claim is sent
+because `MAS-CON3` ranks model access above depletion speed, and the cost of 40 000 u of net
+capacity is recorded and reported. Case B (`cx-pro2` also serves, no gap without a claim) gives
+`not_binding`; case C (natural reset in 6 h, below $\tau_{near}$ = 12 h) gives `near_natural_reset`.
+SEL-T-446, SC-RC-10 to SC-RC-12, MUT-83.
+
+**Tests**, added here, continuing the 4xx range (reserve and access) of the [test catalog](#sel-catalog):
+
+| ID        | Name                         | Layer | Checks                                                                                                               |
+| --------- | ---------------------------- | ----- | -------------------------------------------------------------------------------------------------------------------- |
+| SEL-T-440 | reset_passive_no_reserve     | P, S  | S25 over every read path with the `O12` request log: no header, no consume; SC-RC-01, 02                             |
+| SEL-T-441 | reset_claim_mode_gate        | U, P  | S26: the actor and mode table over all combinations; SC-RC-08, 09, 29                                                |
+| SEL-T-442 | reset_supply_count           | U, P  | S29: the minimum rule, per-credit expiry, forfeit, count-only, replacement of the natural checkpoint; SC-RC-04 to 06 |
+| SEL-T-443 | reset_supply_staleness       | U, P  | S29: boundaries exact, `as_of` not `read_at`, a future-dated reading, monotone; SC-RC-03                             |
+| SEL-T-444 | reset_supply_not_candidate   | U, S  | S29: no candidate before a completed claim, no supply without an adapter or entitlement; SC-RC-07, 27, 28, 32        |
+| SEL-T-445 | reset_claim_decision_table   | U     | S30: gates C0 to C6 in order, one `skip_reason` each, boundary comparisons exact; SC-RC-11 to 13, 15                 |
+| SEL-T-446 | reset_claim_what_if          | U, S  | S30: the what-if plan, negative $\Delta$ with a reachability gain, perturbation; W22; SC-RC-10, 14                   |
+| SEL-T-447 | reset_claim_idempotent_retry | U, S  | S27: one id per logical claim across retries and restarts (the id is persisted before the send); SC-RC-18, 19        |
+| SEL-T-448 | reset_claim_unknown_outcome  | S     | S27, L21: timeouts, read-based reconciliation, freeze, clearing; SC-RC-20; FM-22                                     |
+| SEL-T-449 | reset_claim_outcomes         | U     | Each answer code and the 4xx/5xx handling; SC-RC-21                                                                  |
+| SEL-T-450 | reset_claim_single_owner     | S, P  | S27: two sites racing, the operator at a non-owner site, external claims; SC-RC-22, 23; FM-20                        |
+| SEL-T-451 | reset_calendar_recompute     | U, S  | S28 under the three shifts, `own_claim` versus mass reset; SC-RC-16, 17                                              |
+| SEL-T-452 | reset_pre_claim_read_inert   | U, P  | S28: a reading observed before the submission changes nothing; SC-RC-24                                              |
+| SEL-T-453 | reset_claim_rate_limit       | U, P  | `min-interval` and `max-per-day` exact; SC-RC-25                                                                     |
+| SEL-T-454 | reset_audit_and_leak         | P     | S25, S22: audit fields, the canary; SC-RC-30                                                                         |
+| SEL-T-455 | reset_dry_run_equals_enforce | U, D  | S30: the advise decision equals the enforce decision minus the call; SC-RC-08                                        |
+| SEL-T-456 | reset_interactive_offer      | U, S  | L21, S26: an interactive launch is answered at once with an offer, never silently; SC-RC-26                          |
+| SEL-T-457 | reset_provider_scope         | U     | S29: Claude, Gemini, xAI, agy and the API-key Codex account have supply 0 and cannot claim; SC-RC-27                 |
+| SEL-T-458 | reset_site_parity            | D     | `MAS-CON1`: local and proxy sites give the same decision and `skip_reason`; SC-RC-31                                 |
+
+**Mutations**, appended to the [must-kill list](#sel-mutation) (the list is killed 100%):
+
+| ID     | Mutation (the line is changed so that...)                                                                         | Killed by            |
+| ------ | ----------------------------------------------------------------------------------------------------------------- | -------------------- |
+| MUT-69 | the reserve header is sent by a passive read, a list read or the consume call                                     | SEL-T-440, SEL-P-S25 |
+| MUT-70 | a read path calls consume (a collector claims when the count is positive)                                         | SEL-T-440, SEL-P-S25 |
+| MUT-71 | the planner claims in `off` or `advise`, or `auto-claim` is ignored                                               | SEL-T-441, SEL-P-S26 |
+| MUT-72 | a site that is not the claim owner calls consume                                                                  | SEL-T-450, SEL-P-S27 |
+| MUT-73 | a retry mints a new `redeem_request_id`                                                                           | SEL-T-447, SEL-P-S27 |
+| MUT-74 | the id is persisted after the send instead of before                                                              | SEL-T-447, SEL-T-448 |
+| MUT-75 | an unknown outcome is taken as success without reconciliation, or as failure with a new id                        | SEL-T-448, SEL-P-L21 |
+| MUT-76 | `already_redeemed` is treated as a failure, or `nothing_to_reset` as a success                                    | SEL-T-449            |
+| MUT-77 | a reading observed before the submission is used after the claim                                                  | SEL-T-452, SEL-P-S28 |
+| MUT-78 | the natural weekly checkpoint is kept, or the claim is counted as an added arrival (a double count)               | SEL-T-451, SEL-T-442 |
+| MUT-79 | an own claim is counted as a mass reset, or the overdue state and the gate row survive it                         | SEL-T-451            |
+| MUT-80 | a `last_known` or `unknown` count is counted as supply, or its age is taken from `read_at`                        | SEL-T-443, SEL-P-S29 |
+| MUT-81 | supply uses the count instead of the minimum of the count and the usable credits, or ignores the expiry           | SEL-T-442            |
+| MUT-82 | a reset-backed account becomes a candidate before the claim completes, or a claim restores a `credits_only` model | SEL-T-444            |
+| MUT-83 | a wasted claim is allowed (not binding, the near-reset boundary off by one, a wait-out that is cheaper)           | SEL-T-445, SEL-T-446 |
+| MUT-84 | the what-if is skipped, or a perturbing claim is accepted (sign of the reachability comparison)                   | SEL-T-446, SEL-P-S30 |
+| MUT-85 | `min-interval` or `max-per-day` is not enforced, or is off by one                                                 | SEL-T-453            |
+| MUT-86 | an interactive launch waits for a claim, or a claim is taken silently                                             | SEL-T-456, SEL-P-L21 |
+| MUT-87 | the advise decision differs from the enforce decision (a gate is skipped in advise)                               | SEL-T-455, SEL-P-S30 |
+| MUT-88 | a token, a credit id, a credit title or a full idempotency id reaches a log, row, metric, audit event or answer   | SEL-T-454, SEL-T-909 |
+
+**Mapping, added tables.**
+
+| Requirement or invariant                          | Properties      | Tests              | Fleet metrics              | Experiments |
+| ------------------------------------------------- | --------------- | ------------------ | -------------------------- | ----------- |
+| Banked reset credits (proposed, `OD-28`..`OD-35`) | S25 to S30, L21 | 440 to 458         | FM-19, FM-20, FM-21, FM-22 | X13         |
+| `MAS-INV22` passive reads never reserve or claim  | S25             | 440, 454, 457      | none                       | none        |
+| `MAS-INV23` claim gated by mode and actor         | S26, L21        | 441, 455, 456      | none                       | none        |
+| `MAS-INV24` one owner, one open claim, one id     | S27, L21        | 447, 448, 449, 450 | FM-20, FM-22               | none        |
+| `MAS-INV25` a claim re-derives the calendar       | S28             | 451, 452           | none                       | X13         |
+| `MAS-INV26` supply conservative read-only         | S29             | 442, 443, 444, 457 | FM-21                      | X13         |
+| `MAS-INV27` no wasted or perturbing claim         | S30             | 445, 446, 453, 455 | FM-19, FM-21               | X13         |
+
+| Element                             | Tests                        | Experiments | Threshold and fallback                                      |
+| ----------------------------------- | ---------------------------- | ----------- | ----------------------------------------------------------- |
+| E25 banked supply, read-only fact   | 442 to 444, 457              | X13         | Supply at most the minimum, zero widening; supply 0         |
+| E26 claim decision rule             | 445, 446, 451, 453, 455, 456 | X13         | FM-19 at most 5%, zero perturbing claims; `advise` only     |
+| E27 claim execution, owner, failure | 447 to 450, 452, 454, 458    | X13         | FM-20 = 0 under every interleaving; the operator actor only |
+
+**Scenario-coverage matrix, added.** A gap in this matrix fails the review of the strategy.
+
+| Property                          | Families that exercise it |
+| --------------------------------- | ------------------------- |
+| S25 passive reads never reserve   | F15, F1, F7               |
+| S26 claim gated by mode and actor | F15, F3, F12              |
+| S27 idempotent single-owner claim | F15, F3, F5, F12          |
+| S28 the calendar is re-derived    | F15, F10, F13             |
+| S29 supply conservative and fresh | F15, F10, F14             |
+| S30 no wasted or perturbing claim | F15, F10, F3              |
+| L21 a claim terminates            | F15, F5, F12              |
+
+Coverage: the reset module (`ah_credentials::reset_credits`, planned) is gated at 100% line and 95%
+branch like the other selection code, and every answer code, every timeout and every skip reason
+has a named test above.
+
+> **Decision Needed** (decisions `OD-28`..`OD-35` of the [consolidated table](Credentials-Management.md#mas-operator-decisions),
+> proposed, pending operator): the thresholds, the staleness numbers and the claim limits are first
+> guesses for `X13`. The schedule effect of a claim (question 52) is unknown and cannot be probed
+> (no probe consumes): should the simulator keep the three shifts as parameters until the operator's
+> first hand-made claim has been recorded passively? The strategy assumes yes.
 
 <a id="sel-worked"></a>
 

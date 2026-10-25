@@ -617,6 +617,17 @@ export interface AccountCardModel {
   /** Collector problems: `Backoff until 14:20 (provider throttled)`. */
   collectorNotes: string[];
   /**
+   * A refresh in flight (AL25): `Refreshing… (started 12s ago)`; `null` when
+   * none runs. The stored reading stays on the card meanwhile.
+   */
+  refreshing: string | null;
+  /**
+   * How a setup-token account is kept current (AL25): by a bounded one-token
+   * probe, where an OAuth login would be refreshed for free; `null` for any
+   * other credential.
+   */
+  refreshNote: string | null;
+  /**
    * The Refresh button and its outcome (AL11b); `null` for an account with no
    * limit source, which no refresh can read.
    */
@@ -989,6 +1000,11 @@ export function collectorNote(
   }
   if (outcome === 'drift') return 'Collector needs update (drift)';
   if (outcome && outcome !== 'ok') return `Collector: ${reason}`;
+  // AL23: a fallback whose last three or more exercises in a row disagreed
+  // with the primary collector's reading.
+  if (collector.disagrees_with) {
+    return `${collector.collector}: disagrees with ${collector.disagrees_with}`;
+  }
   return null;
 }
 
@@ -1046,6 +1062,11 @@ export function toAccountCardModel(
     credential: devices[0] ?? null,
     otherDevices: devices.slice(1),
     collectorNotes,
+    refreshing:
+      account.refreshing === undefined
+        ? null
+        : `Refreshing… (started ${formatAge(Math.max(0, nowMs - account.refreshing.started_at_ms))})`,
+    refreshNote: isSetupToken(account) ? SETUP_TOKEN_REFRESH_NOTE : null,
     refresh: account.no_limit_source
       ? null
       : toRefreshButtonModel(
@@ -1263,6 +1284,15 @@ export function applyRefreshStarted(
   states: RefreshStates,
   event: AccountLimitsRefreshStarted,
 ): RefreshStates {
+  // An unattended refresh (AL25) never takes over an operator's refresh
+  // that is being requested or running.
+  const current = states[event.account_id];
+  if (
+    event.trigger !== undefined &&
+    (current?.phase === 'requesting' || current?.phase === 'running')
+  ) {
+    return states;
+  }
   return runningUnlessFinished(states, event.account_id, event.refresh_id, event.now_ms);
 }
 
@@ -1271,6 +1301,16 @@ export function applyRefreshFinished(
   states: RefreshStates,
   event: AccountLimitsRefreshFinished,
 ): RefreshStates {
+  // An unattended refresh (AL25: `trigger` set) shows as running while it
+  // runs, and leaves no outcome behind: nobody pressed the button.
+  if (event.trigger !== undefined) {
+    const current = states[event.account_id];
+    if (current?.phase === 'running' && current.refreshId === event.refresh_id) {
+      const { [event.account_id]: _ended, ...rest } = states;
+      return rest;
+    }
+    return states;
+  }
   return withState(states, event.account_id, {
     phase: 'finished',
     refreshId: event.refresh_id,
@@ -1306,6 +1346,14 @@ export interface RefreshButtonModel {
   tone: RefreshTone | null;
 }
 
+/**
+ * The card note of a setup-token account (AL25; spec § "Staleness-triggered
+ * refresh and the setup-token probe").
+ */
+export const SETUP_TOKEN_REFRESH_NOTE =
+  'Kept current by a bounded one-token probe; a Claude Code /login (OAuth) credential is ' +
+  'refreshed for free';
+
 /** Whether the account's agent credential is a Claude setup token. */
 function isSetupToken(account: AccountLimits): boolean {
   return account.credential_summary?.agent_credential.kind === 'setup_token';
@@ -1329,16 +1377,32 @@ export function refreshPhrase(
   const until = untilMs === null ? '' : ` until ${formatClockTime(untilMs, nowMs, clock)}`;
   switch (code) {
     case 'ok':
+      // A setup token's only active path is the probe (AL25).
+      if (isSetupToken(account)) {
+        return {
+          text: `Refreshed by a one-token probe of the Messages API (${windows} ${windows === 1 ? 'window' : 'windows'})`,
+          tone: 'ok',
+        };
+      }
       return {
         text: `Refreshed from the provider API (${windows} ${windows === 1 ? 'window' : 'windows'})`,
         tone: 'ok',
       };
     case 'no_collector':
+      if (detail === 'probe_excluded') {
+        return {
+          text:
+            'Not refreshed: probes are turned off for this account ' +
+            '(credentials.account-limits.probe.exclude-accounts)',
+          tone: 'info',
+        };
+      }
       return isSetupToken(account)
         ? {
             text:
-              "No refresh source: a Claude setup token can't read the usage API. Its limits " +
-              "appear when the proxy carries the account's traffic.",
+              "No refresh source: a Claude setup token can't read the usage API, and this " +
+              'daemon runs no setup-token probe. Its limits appear when the proxy carries the ' +
+              "account's traffic.",
             tone: 'info',
           }
         : { text: 'No refresh source yet for this account', tone: 'info' };
@@ -1363,10 +1427,18 @@ export function refreshPhrase(
             ? "The stored credential is encrypted and the daemon can't open it"
             : detail === 'credential_missing'
               ? 'No credential is stored for this account'
-              : "The stored credential can't be used for a refresh",
+              : detail === 'credential_unhealthy'
+                ? 'Not probed: the registry reports this credential unhealthy; run ah credentials verify'
+                : "The stored credential can't be used for a refresh",
         tone: 'info',
       };
     case 'backoff':
+      if (detail === 'probe_min_interval') {
+        return {
+          text: `Probed recently; next probe allowed${untilMs === null ? ' later' : ` at ${formatClockTime(untilMs, nowMs, clock)}`}`,
+          tone: 'warning',
+        };
+      }
       return { text: `Backing off${until}`, tone: 'warning' };
     case 'host_cap':
       return {

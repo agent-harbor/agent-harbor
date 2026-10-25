@@ -8105,6 +8105,18 @@ export interface AccountLimitCollector {
    * (milestone AL24). Optional for servers that predate it.
    */
   last_variant?: string | null;
+  /**
+   * The outcome of the collector's last fallback exercise, `agree` or
+   * `disagree`; absent until an exercise read an answer (milestone AL23).
+   */
+  last_exercise_outcome?: string | null;
+  /** When the collector was last exercised (Unix milliseconds). */
+  last_exercise_at_ms?: number | null;
+  /**
+   * The primary collector this fallback disagreed with in its last three or
+   * more exercises in a row; absent otherwise (milestone AL23).
+   */
+  disagrees_with?: string | null;
 }
 
 /** One request a collection refused locally instead of sending it upstream. */
@@ -8132,6 +8144,21 @@ export interface AccountLimits {
   no_limit_source: boolean;
   /** AL4b; absent from servers that predate it. */
   credential_summary?: AccountCredentialSummary;
+  /**
+   * A refresh of the account in flight (AL25): the stored reading is served
+   * at once and this says a newer one is being read. Absent when none runs.
+   */
+  refreshing?: AccountRefreshing;
+}
+
+/** A refresh in flight (AL25; spec § "In-flight refreshes"). */
+export interface AccountRefreshing {
+  /** When it started (Unix ms). */
+  started_at_ms: number;
+  /** The collector it runs; absent while a manual refresh waits its turn. */
+  collector?: string;
+  /** `scheduled`, `stale` or `manual`. */
+  trigger: 'scheduled' | 'stale' | 'manual' | (string & {});
 }
 
 /**
@@ -8231,6 +8258,8 @@ export interface AccountLimitsRefreshStarted {
   refresh_id: string;
   account_id: string;
   now_ms: number;
+  /** Set on an unattended refresh's events (AL25): `scheduled` or `stale`. */
+  trigger?: string;
 }
 
 /** SSE `refresh_finished` (AL11). */
@@ -8244,6 +8273,8 @@ export interface AccountLimitsRefreshFinished {
   until_ms?: number;
   detail?: string;
   now_ms: number;
+  /** Set on an unattended refresh's events (AL25): `scheduled` or `stale`. */
+  trigger?: string;
 }
 
 /** One event of `GET /api/v1/account-limits/events`. */

@@ -20,8 +20,10 @@
 //! Only the provider, in the manual-refresh tests (AL11): `ah-cred-test-server`
 //! replaces `api.anthropic.com` (no real accounts in CI, external determinism,
 //! blast radius on the operator's accounts), and the production refresh
-//! scheduler and Anthropic usage collector call it. Nothing else is mocked.
-//! UI credentials are minted from the server's own `UiAuth` store (the
+//! scheduler and Anthropic usage collector call it. The fallback exercise
+//! test (AL23) also runs a scripted agent-screen fallback,
+//! `common/exercise_fixtures.rs`'s `ScriptedFallback`, justified there.
+//! Nothing else is mocked. UI credentials are minted from the server's own `UiAuth` store (the
 //! store the control socket mints into; the control socket's peer checks are
 //! tested against a real daemon in `crates/ah-cli/tests/daemon_rest.rs`), and
 //! session capability tokens from the server's own issuer, for a session
@@ -29,6 +31,8 @@
 //! and credential here is an invented fixture; the "secrets" are marker
 //! strings that exist only to be searched for.
 
+#[path = "common/exercise_fixtures.rs"]
+mod exercise_fixtures;
 #[path = "common/failure_log.rs"]
 mod failure_log;
 
@@ -301,6 +305,7 @@ async fn seed_removed_account_facts_and_collector(db: &Database, now: i64) {
                 updated_at_ms: now,
                 refused_requests: Vec::new(),
                 last_variant: None,
+                exercise: Default::default(),
             },
         )
         .await
@@ -435,6 +440,7 @@ async fn seed_store(db: &Database, now: i64) {
                 updated_at_ms: now,
                 refused_requests: Vec::new(),
                 last_variant: Some("v1".into()),
+                exercise: Default::default(),
             },
         )
         .await
@@ -997,6 +1003,7 @@ async fn e2e_account_limits_rest_lists_last_variant() {
                 updated_at_ms: server.seeded_at_ms,
                 refused_requests: Vec::new(),
                 last_variant: Some("unknown".into()),
+                exercise: Default::default(),
             },
         )
         .await
@@ -2734,4 +2741,169 @@ async fn e2e_account_limits_refresh_post_cookie_rule() {
         matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN),
         "the ingest refuses the cookie: {status} {body}"
     );
+}
+
+/// Milestone AL23 (spec § Collector health, "Fallback exercise"): two
+/// disagreements of an exercised fallback leave its state plain; the third
+/// makes `collectors[]` carry `disagrees_with` and the CLI single-account
+/// view name the primary collector; an agreement clears it.
+///
+/// The server's registry account `claude:work-a` is refreshed by the
+/// production scheduler and Anthropic usage collector against
+/// `ah-cred-test-server`, writing the server's own database; its fallback is
+/// the scripted agent-screen collector of `common/exercise_fixtures.rs`
+/// (justified there: the real collector starts the AL19 fixture agent behind
+/// the capture proxy, which this crate does not build).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e2e_three_consecutive_disagreements_surface_on_the_dashboard() {
+    use ah_rest_server::account_limits::scheduler::{ManualClock, SeededExerciseDraw};
+    use exercise_fixtures::{FallbackScreen, ScriptedFallback, UsageProvider};
+
+    // The account whose login may read the usage endpoint (`user:profile`).
+    const ACCOUNT: &str = "claude:work-a";
+    let server = start_server(None).await;
+    let mut log = FailureLog::new("account_limits_api", "three_consecutive_disagreements");
+    let http = client();
+    let auth = format!("AhUiToken {}", server.gui_token());
+
+    // A day ahead of the seeded proxy readings, so that they are not fresh
+    // and the primary is called (rule 5).
+    let base = (now_ms() / MINUTE_MS) * MINUTE_MS + DAY_MS;
+    let session_reset = base + 3 * HOUR_MS + 17 * MINUTE_MS;
+    let week_reset = base + 4 * DAY_MS;
+    let provider = UsageProvider::start().await;
+    provider.answer(62.0, 55.0, session_reset, week_reset);
+    let screen = |session: f64| FallbackScreen::Usage {
+        session,
+        week: 55.0,
+        session_reset_ms: session_reset,
+        week_reset_ms: week_reset,
+    };
+    let fallback = Arc::new(ScriptedFallback::new(
+        "agent_screen",
+        ah_account_limits::CollectorRank::AgentScreen,
+        ACCOUNT,
+        screen(80.0),
+    ));
+    let mut settings = AccountLimitsSettings {
+        refresh_enabled: true,
+        agent_screen_enabled: true,
+        ..AccountLimitsSettings::default()
+    };
+    settings.fallback_exercise.ratio = 1.0;
+    let clock = Arc::new(ManualClock::new(base));
+    let scheduler = AccountLimitsScheduler::new(SchedulerDeps {
+        database: Arc::clone(&server.server_db),
+        org_id: DEFAULT_TENANT_ID.to_string(),
+        device_id: REFRESH_DEVICE.to_string(),
+        settings: Arc::new(move || Ok(settings.clone())),
+        accounts: Arc::new(RegistryAccountSource::new(server.credentials.clone())),
+        sessions: Arc::new(DatabaseSessionActivity::new(
+            Arc::clone(&server.server_db),
+            DEFAULT_TENANT_ID,
+        )),
+        collectors: vec![
+            Arc::new(AnthropicOauthUsageCollector::with_base_url(&provider.url)),
+            fallback.clone(),
+        ],
+        clock: clock.clone(),
+        jitter: Arc::new(FixedJitter(0.0)),
+    })
+    .with_exercise_draw(Arc::new(SeededExerciseDraw::new(23)));
+    let store = AccountLimitStore::for_database(&server.server_db);
+    // One scheduled refresh of the account: the clock moved to the primary's
+    // due time, then a tick.
+    let refresh = || async {
+        if let Some(due) = store
+            .collector_state(DEFAULT_TENANT_ID, ACCOUNT, "anthropic.oauth_usage")
+            .await
+            .expect("read the primary's state")
+            .and_then(|row| row.next_due_at_ms)
+        {
+            clock.set(due.max(clock.now_ms()));
+        }
+        let report = scheduler.tick().await;
+        let states = store.collector_states(DEFAULT_TENANT_ID).await.expect("states");
+        assert_eq!(report.exercises, 1, "{report:?} {states:#?}");
+    };
+    use ah_rest_server::account_limits::scheduler::SchedulerClock as _;
+    // The fallback's row of `collectors[]` over REST, and the CLI's
+    // single-account view of the same list.
+    let observe = || async {
+        let list = get_json(&http, &server.url(""), &auth).await;
+        let account = find(&list, ACCOUNT).clone();
+        let row = account["collectors"]
+            .as_array()
+            .expect("collectors")
+            .iter()
+            .find(|row| row["collector"] == "agent_screen")
+            .cloned()
+            .expect("the fallback's row");
+        let mut typed: ah_rest_api_contract::AccountLimitsList =
+            serde_json::from_value(list).expect("the list's contract type");
+        typed.accounts.retain(|candidate| candidate.account_id == ACCOUNT);
+        let view = ah_cli::credentials::status::render_view(
+            &typed,
+            false,
+            &ah_cli::credentials::status::HeldCells::default(),
+            true,
+        );
+        (row, view)
+    };
+    let names_primary = |view: &str| {
+        view.lines().any(|line| {
+            let line = line.trim();
+            line.starts_with("disagrees with") && line.ends_with("anthropic.oauth_usage")
+        })
+    };
+
+    for exercise in 1..=2 {
+        refresh().await;
+        let (row, view) = observe().await;
+        log.record(format_args!("exercise {exercise}: {row:#}\n{view}"));
+        assert_eq!(row["last_outcome"], "ok", "{row}");
+        assert_eq!(row["last_exercise_outcome"], "disagree", "{row}");
+        assert!(row["last_exercise_at_ms"].is_i64(), "{row}");
+        assert!(
+            row.get("disagrees_with").is_none(),
+            "plain after {exercise}: {row}"
+        );
+        assert!(!names_primary(&view), "{view}");
+        assert!(view.contains("last exercise"), "{view}");
+    }
+    refresh().await;
+    let (row, view) = observe().await;
+    log.record(format_args!("exercise 3: {row:#}\n{view}"));
+    assert_eq!(row["disagrees_with"], "anthropic.oauth_usage", "{row}");
+    assert!(names_primary(&view), "the CLI names the primary:\n{view}");
+
+    // An agreement clears it.
+    fallback.show(screen(62.0));
+    refresh().await;
+    let (row, view) = observe().await;
+    log.record(format_args!("agreement: {row:#}\n{view}"));
+    assert_eq!(row["last_exercise_outcome"], "agree", "{row}");
+    assert!(
+        row.get("disagrees_with").is_none(),
+        "an agreement clears it: {row}"
+    );
+    assert!(!names_primary(&view), "{view}");
+    assert_eq!(fallback.launches(), 4);
+
+    // The TypeScript client declares the fields.
+    let types = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../js-libs/rest-client/src/types.ts"),
+    )
+    .expect("read the TypeScript client's types");
+    for field in [
+        "last_exercise_outcome?: string | null;",
+        "last_exercise_at_ms?: number | null;",
+        "disagrees_with?: string | null;",
+    ] {
+        assert!(
+            types.contains(field),
+            "the TypeScript type declares {field}"
+        );
+    }
 }
