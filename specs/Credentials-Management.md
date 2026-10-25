@@ -1121,7 +1121,7 @@ policy must balance four competing objectives:
    closed because one signal is missing. A daemon database that is unavailable is not a
    missing signal: a launch that would choose among several accounts then fails with an
    error naming the database and its repair command
-   ([Local-State-Isolation.md § Unavailable stores](Local-State-Isolation.md#unavailable-stores),
+   ([Local-State-Classes.md § Unavailable stores](Local-State-Classes.md#unavailable-stores),
    DBISO-AREQ7, proposed).
 
 These goals interact and sometimes conflict. A naive "highest remaining quota" would over-use
