@@ -2935,6 +2935,7 @@ impl AgentLaunch {
             session_id: Some(session_id.clone()),
             agent_software: Some(agent.cli_arg().to_string()),
             agent_model,
+            follow_native_session: None,
             process_timeouts_mode: None,
             rows: None,
             headless,
