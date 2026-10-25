@@ -1,4 +1,4 @@
-<!-- cspell:ignore claudeai gpgsign signingkey Theil winsorize winsorized lognormal backtest backtested newsvendor deadband deadbanded achievability Achievability backtests Winsorize Winsorized mathrm mathbf textstyle infty unigrams bigrams multiset statelessly quantiles unregisters -->
+<!-- cspell:ignore promax claudeai gpgsign signingkey Theil winsorize winsorized lognormal backtest backtested newsvendor deadband deadbanded achievability Achievability backtests Winsorize Winsorized mathrm mathbf textstyle infty unigrams bigrams multiset statelessly quantiles unregisters -->
 
 # Credentials Management
 
@@ -1272,10 +1272,10 @@ number in this section is an invented fixture (`orion-max` is not a real model).
 _How this section is organized._ Two kinds of statement live here and they are kept apart
 ([Spec-Driven-Development.md](../ah-lib/guides/Spec-Driven-Development.md#authoritative-requirements-vs-design)):
 
-1. **Authoritative requirements** (`MAS-AREQ1`..`MAS-AREQ5`), the outcomes the operator gets, each
-   with a measure, and the **constraints** and **priority order** that bind every design. No
-   mechanism appears in them. They are `[status:proposed]`: only the developer confirms or
-   changes them.
+1. **Authoritative requirements** (`MAS-AREQ1`..`MAS-AREQ5`, and `MAS-AREQ6`, added later and
+   approved separately), the outcomes the operator gets, each with a measure, and the
+   **constraints** and **priority order** that bind every design. No mechanism appears in them.
+   They are `[status:proposed]`: only the developer confirms or changes them.
 2. **Proposed design**: the **design invariants** (structural rules that must hold in any
    implementation and that tests check directly), and the **mechanisms** (models, formulas,
    numbers), which are **hypotheses**. Each mechanism has a record in the
@@ -1398,6 +1398,60 @@ traces exist, on recorded metadata.
     which one is short.
   - _Observation_: the capacity-balance report in `ah credentials status` and the WebUI.
 
+<a id="mas-areq6"></a>
+
+#### Added requirement: entitlement gating (`MAS-AREQ6`) `[status:proposed]`
+
+`MAS-AREQ6` was added by the operator after `MAS-AREQ1`..`MAS-AREQ5` and changes none of them: it
+is reported and approved separately, and each of the five keeps its text, measure and status. A
+grep of `specs/`, `milestones/` and `docs/` found no earlier `MAS-AREQ6`, `MAS-INV16`..`MAS-INV21`
+or `E21`..`E24` of this family. The requirement is an outcome with a measure; the mechanism that
+meets it is [Entitlement gating](#mas-entitlement), which is design and replaceable.
+
+- **`MAS-AREQ6` — An account that is not entitled is never selected, and the operator can see
+  why**:
+  - _Outcome_: An account whose **current** plan or entitlement does not grant access to the agent,
+    or to the model the session needs, is never selected for that need, at the local launcher and
+    at the proxy host that selects for a device (gap G1 of
+    [Remote-LLM-Proxy-Account-Selection.md](Remote-LLM-Proxy-Account-Selection.md)), for every
+    provider. A downgrade or an upgrade is detected and selection adapts with no manual directive:
+    nobody has to write "never select this account" for a reason the account's own plan already
+    states. When the entitlement cannot be read, is stale, or names a plan the fleet does not
+    know, selection errs toward not selecting the account for a need that requires a known
+    entitlement, and it never strands an interactive launch: the operator is told why, offered
+    the choice, and nothing is picked silently. The operator can see, in `ah credentials status`
+    and in the WebUI, which accounts are excluded and why (the plan label, the need it fails, the
+    age of the reading). Entitlement is the prerequisite of model access: an account without it
+    does not reach the model, so it is not supply in the model-access map or the reserve plan of
+    `MAS-AREQ1` for that need, and an upgrade or downgrade changes that supply with no manual step.
+  - _Measure_: over simulated and replayed traces, (1) the number of Agent Harbor-placed
+    selections of an account whose entitlement, as the signal reports it, did not grant the need
+    for longer than the detection bound $D$ (default 6 hours, the operator may set it) is zero;
+    selections inside $D$ after a plan change are counted and reported apart as
+    `entitlement_lag`; (2) an upgrade or downgrade that a signal reflects changes the account's
+    eligibility within $D$ of the signal reflecting it, and at once on a token refresh or on a
+    provider answer that denies the agent or model for the plan; (3) every exclusion carries one
+    reason of the [vocabulary](#mas-entitlement-reasons) in `ah credentials status` and the WebUI,
+    and the local and proxy sites give the same reason kind on the same fixture (`MAS-CON1`); (4)
+    zero automated launches on an account whose entitlement is unknown for a need that requires
+    a known one, and zero interactive launches that are silent about it; (5) zero interactive
+    launches without an answer (`MAS-AREQ4`); (6) no raw token, claim object or cookie in any
+    log, row, audit event or answer: only the plan label.
+  - _Rationale_: A selector that sends work to an account the plan cannot serve wastes the launch,
+    the wait and the operator's attention, and a fleet that depends on hand-written exceptions for
+    each downgrade drifts from the truth the moment a plan changes. The motivating case, an
+    invented fixture: four ChatGPT logins for Codex are onboarded to a proxy host's custody store,
+    `codex-lab-3` holds the plan label `free`, and as an interim step a fleet controller was told
+    by hand never to select it. The plan label was in the login all along, so selection should
+    work this out itself, and the hand-written directive stops being needed (and is retired
+    here; an operator preference such as `disabled` or `exclude-models` stays available for
+    reasons that are not a plan).
+  - _Observation_: `ah credentials status` and the WebUI list, per account, the entitlement state,
+    the plan label, the age of the reading and, for an exclusion, its reason; per need, the
+    candidates excluded; metrics for exclusions by reason, `entitlement_lag` events, stale and
+    unknown states and plan changes detected; an audit event per exclusion-set change, per
+    escalation offered and per operator override.
+
 <a id="mas-constraints"></a>
 
 **Constraints on every design** (stated by the operator; they bind with the authority of the
@@ -1453,6 +1507,10 @@ constraints force, stated so that they can be tested directly on any implementat
 | `MAS-INV14` | **Plan lineage is monotone.** A plan carries `(owner, term, epoch)`; a site applies a plan only if its `(term, epoch)` is greater than the one it applied from the same owner or its term is greater, never combines the holds of two owners, and ignores a plan from a superseded term.                                                                                     | AREQ1, CON1        |
 | `MAS-INV15` | **Bounded state, bounded influence of removal.** The selector's state is O(accounts + live sessions + models + queued requests) with a configured queue depth; a removed, disabled or expired account leaves no hold, gate row, plan row or queue reservation after the next event.                                                                                          | AREQ4              |
 
+`MAS-INV4` (fail open on missing information) is refined, for entitlement only, by `MAS-INV17`
+([Entitlement gating](#mas-entitlement)): an unknown entitlement for a need that requires a known
+one is not a neutral input, and the escalation keeps `MAS-INV6` intact for interactive launches.
+
 <a id="mas-design"></a>
 
 #### Proposed design (hypotheses to be validated)
@@ -1496,6 +1554,8 @@ Sources, strongest first (the first that applies decides `access`):
    `plan_type`, Gemini `paidTier.id`, the Claude tier) looked up in a versioned plan-to-model
    catalog shipped with Agent Harbor. A catalog entry is a hint (`unknown` when the plan is not
    listed), never a denial.
+   _(Refined by [Entitlement gating](#mas-entitlement): for a fresh label the catalog `denied` is a
+   denial for the `MAS-AREQ6` gate and for supply, while an unlisted plan stays `unknown`.)_
 
 The map is maintained by the daemon next to the limit collectors: it is updated when an
 observation, a plan tier or a served request changes it, and discovery never spends model quota
@@ -1517,11 +1577,347 @@ when the planner's floor $F_M(\text{now}) > 0$. The first test is a cheap pre-fi
 which models get a forecast; the second is the definition that matters. A model whose floor is
 zero imposes nothing.
 
-**Partial information never fails closed.** `unknown` is never an exclusion and never counted as
+**Partial information never fails closed for access.** `unknown` is never an exclusion and never counted as
 supply: it keeps today's behavior for the account, and the reserve is computed on `granted`
 accounts only (conservative for the model, neutral for the others). A model with no `granted`
 account, no calibrated capacity ([Capacity units](#mas-forecast)) or no usable forecast has no
 plan, and selection is exactly the current `Auto`, with the `model_access_unknown` audit note.
+
+<a id="mas-entitlement"></a>
+
+#### Entitlement gating (design for `MAS-AREQ6`)
+
+Serves: MAS-AREQ6, MAS-AREQ1, MAS-AREQ4, MAS-CON1, MAS-CON2, MAS-CON5.
+
+Everything here is proposed design for [`MAS-AREQ6`](#mas-areq6): the contract, the catalog, the
+fail-closed rule, the numbers and the names are hypotheses to be validated by the tests of the
+[test strategy](Account-Selection-Test-Strategy.md#sel-entitlement) and the experiments `X11` and
+`X12`, with records `E21`..`E24` in the [register](#mas-register). The account-limits campaign
+implements the capture, storage, refresh and display
+(its non-goal AL-AREQ8 stands: that campaign supplies the data and shows the reason, and this
+spec owns what selection does with them). Plan labels such as `free`, `plus`, `pro` and `promax` are the labels the operator named for
+ChatGPT; every account name, model name and catalog value below is an invented fixture, and the
+values marked unverified must be confirmed against the providers before they ship.
+
+**Entitlement is the prerequisite of model access.** The [access map](#mas-access-map) answers
+"which `(account, model)` pairs can be served"; entitlement answers the question before it,
+"does this account's plan include this agent, and this model, at all". An account that is not
+entitled to a need does not reach the model, so for that need it is neither a candidate nor
+supply. The two compose: entitlement is a hard eligibility stage in front of every access, 5-hour
+and reserve stage (rule 0 of [Integration into selection](#mas-integration)).
+
+**The entitlement fact**
+
+One logical record per `(org_id, account_id, device_id)`, stored by account-limits next to the
+existing `plan_tier` of `account_credential_facts` (whether as columns or a sibling table is
+[question 37](#data-contract-questions-for-account-limits)):
+
+| Field            | Meaning                                                                                                                                                                                          |
+| ---------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `plan_label`     | The provider's plan name as one short token (`^[a-z][a-z0-9_-]{0,31}$`; anything else is stored as nothing and read as `unreadable`). The only field of a claim, credential or body that is kept |
+| `source`         | `id_token_claim`, `oauth_credential`, `usage_body`, `tier_endpoint`, `model_listing`, `observed_denial`, `operator`                                                                              |
+| `as_of_ms`       | When the signal says the label was true: the id token's `iat`, the poll time of a body, the write time of a credential; never the time we read it                                                |
+| `read_at_ms`     | When Agent Harbor read it. Freshness is computed from `as_of_ms`, because re-reading an old file does not make its label newer                                                                   |
+| `previous_label` | The label before the last change, with `plan_changed_at_ms`, for the status line "plus to free, 3 h ago"                                                                                         |
+
+Privacy ([`MAS-CON2`](#mas-constraints), AL-AREQ6): the claim object of a ChatGPT id token also
+carries account and organization identifiers, and a Claude credential holds the tokens themselves;
+the reader keeps the label and the two times and discards the rest in the same function. A JWT is
+decoded without signature verification, as AL6 does, only to read these fields; the label is
+therefore a hint about the local store, and the provider's own answer to a request (an
+entitlement-class denial) outranks it. No log line, audit event, metric label, answer or status
+output contains a token, a cookie, a claim body or an identifier read from a claim.
+
+**Signal contract per provider**
+
+| Provider (agent)     | Signal                                                                                                                                                                                        | Read from                                                                                                     | As-of                             | Refreshed                                                                                             | Status                                                                                                  |
+| -------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------- | --------------------------------- | ----------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------- |
+| ChatGPT (Codex)      | id token claim `https://api.openai.com/auth`, field `chatgpt_plan_type` (`free`, `plus`, `pro`, `promax`, `team`, ...)                                                                        | The stored Codex login (`auth.json` `tokens.id_token`) or the proxy host's custody copy; AL6 already reads it | `iat` of the id token             | With every token refresh (the refresh answer carries a new id token); also on `ah credentials verify` | Claim named by the operator and read by AL6; label set and change latency unverified (questions 33, 39) |
+| ChatGPT (Codex)      | `plan_type` of the usage poll (`openai_chatgpt.wham_usage`, AL12b) and the `x-codex-*` limit headers already recorded                                                                         | The collector's facts row                                                                                     | The poll or response time         | Every poll (about 10 min while a session runs, otherwise the AL12b cadence)                           | Corroboration and a fresher label; the headers can only contradict, never grant                         |
+| Claude (Claude Code) | `subscriptionType` in the OAuth credential (`claudeAiOauth`)                                                                                                                                  | The stored credential (file, keychain or custody copy)                                                        | Write time of the credential      | At login, and on refresh only if Claude Code rewrites it (unverified, question 34)                    | Read today by AL6; the usage body names no plan                                                         |
+| Claude (setup token) | none: a setup token carries no `subscriptionType`                                                                                                                                             | The credential kind                                                                                           | Mint time                         | Never                                                                                                 | The catalog row for the kind states the grant; unverified (question 44)                                 |
+| xAI (Grok)           | Proposed: (a) a subscription label in the Grok login file or the account endpoint, if one exists; (b) for an API key, the model listing of the key (`models` endpoint), which spends no quota | `$GROK_HOME/auth.json`; the listing request                                                                   | File write time; the listing time | Every poll of the listing                                                                             | **Unverified proposal**: whether either exists is question 35                                           |
+| Google (Gemini CLI)  | Proposed: Code Assist tier from `loadCodeAssist`, `paidTier.id` when present, else `currentTier.id`; for an AI Studio key, the model list                                                     | The collector's facts row (AL12b stores the tier as `plan_tier`)                                              | The call time                     | Every poll                                                                                            | Tier read exists in AL12b; its use as an entitlement and the label set are **unverified** (question 36) |
+| Google (agy), others | none known                                                                                                                                                                                    | not applicable                                                                                                | not applicable                    | not applicable                                                                                        | `not_gated` until a signal is defined (question 44)                                                     |
+
+Providers with no plan signal, and credential kinds for which a plan is not the gate (an API key
+is billed per use), carry `requires_known = false` in the catalog: their state is `not_gated`, which
+selection treats exactly as today, and `ah credentials status` says so instead of implying a
+check. Gating is therefore exact where a signal exists and honestly absent where it does not, for
+every provider in the registry.
+
+**The plan catalog (data, not code)**
+
+A versioned table shipped inside Agent Harbor, with an optional operator overlay file
+(`catalog-overlay`). It maps `(provider, credential_kind, plan_label)` to the agents and models the
+plan grants. Updating it is a data release; selection code does not change when a plan is added.
+An invalid overlay is ignored with an alert and the embedded table decides (a broken overlay never
+strands anything). Values below are an unverified fixture:
+
+```toml
+# entitlements.toml (fixture; every value is unverified until confirmed per provider)
+[catalog]
+version = 1
+
+[[plan]]
+provider = "openai-chatgpt"
+kind = "rotating-token"
+label = "free"
+agents = { codex = "denied" }          # the agent itself is not granted
+verified = false
+
+[[plan]]
+provider = "openai-chatgpt"
+kind = "rotating-token"
+label = "plus"
+agents = { codex = "granted" }
+models = ["orion-mini"]                # granted
+models_denied = ["orion-max"]          # not granted; unlisted models are "unknown"
+verified = false
+
+[[plan]]
+provider = "openai-chatgpt"
+kind = "rotating-token"
+label = "pro"
+agents = { codex = "granted" }
+models = ["orion-mini", "orion-max"]
+verified = false
+
+[[plan]]
+provider = "anthropic"
+kind = "rotating-token"
+label = "pro"
+agents = { claude = "granted" }
+verified = false
+
+[[plan]]
+provider = "anthropic"
+kind = "long-lived-issued-token"
+label = "setup-token"                  # pseudo label: the kind states the grant
+agents = { claude = "granted" }        # only a subscription can mint one (unverified)
+verified = false
+
+[[plan]]
+provider = "openai-chatgpt"
+kind = "static-key"
+label = "*"
+requires_known = false                 # an API key is not gated by a plan
+```
+
+Lookup `Grant(label, need)` returns `granted`, `denied` or `unknown`, in this order: an exact
+`(provider, kind, label)` row, then the `*` row of the kind, else `unknown` (a label the catalog
+does not list is `unknown`, never `granted`). Within a row: `agents[agent]` decides the agent
+(`denied` makes every model `denied`); for a model need, `models_denied` then `models` (glob on the
+canonical `model_id` of the [alias table](#mas-access-map)) decide, and a model in neither list is
+`unknown`.
+
+**Need and state**
+
+A **need** is `(agent, model?)`: the agent always, and the model when one is `requested`
+(`--model`, a repository or agent default, the session's current model). A model that is not named
+is the agent's configured default, and when the session is `substitutable` an entitlement failure
+at model level degrades the need to the agent alone and ranks the account by the model-need term
+instead of excluding it. Whether a need **requires a known entitlement** is a property of the catalog
+row (`requires_known`, default true where a row exists).
+
+The **state** of an account for a need is a pure function of the fact, the catalog, the need, the
+clock and two bounds, `max-age` $A$ (default 24 hours) and `grace` $G$ (default 48 hours), with
+$\text{age} = \max(0, t - \text{as\_of})$ (an `as_of` more than one hour ahead of the clock is
+dropped, as a future-dated reading is):
+
+| Condition (first that applies)                                                   | State                                                                              |
+| -------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------- |
+| `requires_known = false`, or no row and no signal exists for the provider        | `not_gated`                                                                        |
+| An entitlement-class denial through the account for the need, newer than `as_of` | `not_entitled` (source `observed_denial`) until a reading with a later `as_of`     |
+| A request for the need served `2xx` through the account, newer than `as_of`      | `entitled` (observed; contradicts a `denied` label, audit `catalog_contradiction`) |
+| No fact, or `plan_label` unreadable                                              | `unknown` (`no_signal` or `unreadable`)                                            |
+| Label not in the catalog, or `Grant` is `unknown` for the need                   | `unknown` (`plan_unlisted` or `model_unlisted`)                                    |
+| age at most $A$, `Grant` is `granted` or `denied`                                | `entitled` or `not_entitled`                                                       |
+| age in $(A, A+G]$                                                                | `entitled_last_known` or `not_entitled_last_known`                                 |
+| age above $A+G$                                                                  | `unknown` (`stale`)                                                                |
+
+Two sources that disagree on the label are resolved by the newer `as_of`; within 5 minutes of
+each other the more restrictive grant wins and the state carries `contradiction`. Facts from
+several devices of one account (lineages are per executor) are merged by the same rule, because
+the plan is a property of the account, not of the device.
+
+**Fail-closed rule and the escalation that prevents a stranded launch**
+
+The rule is **fail closed for a need that requires a known entitlement, with an explicit way
+through for the operator** (this refines `MAS-INV4` for entitlement only; every other input still
+fails open). By state and launch class:
+
+| State                                     | Automated or scheduled launch                                                                                                                                                             | Interactive launch                                                                         | Named account (`--account`)                                       |
+| ----------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------ | ----------------------------------------------------------------- |
+| `entitled`                                | Candidate                                                                                                                                                                                 | Candidate                                                                                  | Proceeds                                                          |
+| `entitled_last_known`                     | Candidate, ranked after every fresh `entitled` candidate; a re-read is requested                                                                                                          | The same                                                                                   | Proceeds                                                          |
+| `not_gated`                               | Candidate (as today)                                                                                                                                                                      | Candidate (as today)                                                                       | Proceeds                                                          |
+| `unknown` (any cause)                     | Excluded. The launch is `Deferred` with the cause and an expected end (the next re-read), and is reported if it outlives `max-total-deferral`; it is never launched on an unknown account | Never picked while an entitled candidate exists. Otherwise offered (below)                 | Proceeds with a warning, counted as a forced launch               |
+| `not_entitled`, `not_entitled_last_known` | Excluded                                                                                                                                                                                  | Excluded. Never picked and never offered as a default; reachable only by naming it (below) | Proceeds with a warning `entitlement_override`, counted as forced |
+
+**Bounded staleness.** Freshness is only ever lost by age and regained only by a reading with a later
+`as_of`, so a stale label cannot silently become authoritative: an `entitled` label older than
+$A+G$ (72 hours by default) is `unknown`, and so is a `not_entitled` one (the account is then
+offered to an interactive operator with the label and its age shown, never auto-selected). Before
+a stale or last-known state is used, selection requests a re-read of the stored credential, which
+is local and spends no model quota; if the access token is near expiry the existing refresh path
+runs (never a login, never a prompt, AL-AREQ7). One bound serves both directions: a late downgrade and a late upgrade are both limited by the
+re-read interval, and a downgrade that slips through costs one failed launch, which the provider's
+denial turns into `not_entitled` at once.
+
+**Escalation for an interactive launch** (explain, offer, never silently pick), in order:
+
+1. Re-read each excluded `unknown` or last-known account now. If one becomes `entitled`, proceed.
+2. If any candidate is `entitled` or `entitled_last_known`, the normal stages decide among them.
+3. Otherwise the answer is the non-account result `EntitlementUnsatisfied`, which lists every
+   account with its reason ([vocabulary](#mas-entitlement-reasons)), `unknown` accounts first (best
+   last-known first), then `not_entitled`, and offers: (a) **confirm** one `unknown` account
+   (reason `EntitlementUnknownConfirmed`, audit event); (b) **name** any account with `--account`
+   (the operator's own choice, reason `EntitlementOverride`, counted as forced); (c) a
+   **substitute** model or agent when the session is `substitutable`; (d) **wait** for the next
+   re-read, bounded; (e) abort.
+4. An interactive launch (an operator started it) that has no terminal to ask on uses an `unknown`
+   account (best last-known first) with a warning on standard error and an audit event, so it is
+   never stranded by an unreadable label. This is the only automatic use of an `unknown` account;
+   it is audited and counted as forced, and an automated or scheduled launch never takes it (table
+   above). When only `not_entitled` accounts remain, the launch ends with the distinct
+   exit status `no_entitled_account` and the same listing, and `--account NAME` is the way
+   through.
+
+An interactive operator can therefore always start a session, and the one thing that cannot happen
+is the silent choice of an account the plan is known not to serve.
+
+<a id="mas-entitlement-reasons"></a>
+
+**Exclusion reasons shown to the operator**
+
+Fixed vocabulary, payload-free kinds with the payload fields in brackets. `ah credentials status`
+and the WebUI show the kind, the plan label, the need and the age; the same kind is produced at
+both sites.
+
+| Reason                               | State             | Meaning                                                                            |
+| ------------------------------------ | ----------------- | ---------------------------------------------------------------------------------- |
+| `entitlement_plan_lacks_agent`       | `not_entitled`    | The plan [label] does not grant the [agent]                                        |
+| `entitlement_plan_lacks_model`       | `not_entitled`    | The plan grants the agent but not the [model]                                      |
+| `entitlement_denied_observed`        | `not_entitled`    | The provider denied the agent or model through this account [since]                |
+| `entitlement_unknown_no_signal`      | `unknown`         | No label has been read for an account whose provider has a signal                  |
+| `entitlement_unknown_unreadable`     | `unknown`         | The credential or body could not be read, or the label failed the label check      |
+| `entitlement_unknown_stale`          | `unknown`         | The last label is older than $A+G$ [age, last label]                               |
+| `entitlement_unknown_plan_unlisted`  | `unknown`         | The label is not in the catalog [label]                                            |
+| `entitlement_unknown_model_unlisted` | `unknown`         | The plan is listed but says nothing about the [model]                              |
+| `entitlement_contradiction`          | state with a flag | Two sources disagreed within 5 minutes and the more restrictive was used [sources] |
+
+Non-exclusions are shown too: `entitled`, `entitled_last_known [age]`, `entitled_observed` and
+`not_gated [no plan signal]`. `SelectionReason` gains the additive variants
+`EntitlementUnknownConfirmed`, `EntitlementOverride { reason }` and the non-account answer
+`EntitlementUnsatisfied`; the proxy's `Copy` enum gains `entitlement_unknown_confirmed` and
+`entitlement_override`, and the exclusions travel in an optional `selection_excluded` list of
+`{account, reason}` in the capture-session answer. The two enums stay distinct and the parity
+test compares the reason kind.
+
+**Detecting and handling a plan change**
+
+A change is detected by the first of: a token refresh (a new id token or credential), the scheduled
+re-read (`reread-interval`, default 6 hours, which is also the detection bound $D$ of the
+measure, and which runs for every account including an excluded one, because an account that is
+never selected would otherwise never be re-read), a usage poll that names a plan, `ah credentials
+verify`, or a provider denial of the agent or model. Detection is data, not a directive: the
+fact changes, the state function gives a new state, and the next selection sees it.
+
+| Event                                                        | Effect                                                                                                                                                                                                                                                                                                                                                                              |
+| ------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Downgrade** (the new label lacks a need)                   | The account leaves the candidate set of that need at the next selection. Running sessions are not moved (`MAS-CON5`); `ah credentials status` shows how many still run on it. If the provider denies a running session's next request, it is re-bound by the runtime-switch path (RAR-AREQ4) among entitled alternates and the denial is recorded as `entitlement_denied_observed`. |
+| **Upgrade** (the new label grants a need)                    | The account becomes a candidate at the next selection, with no directive. Its `granted` access rows are written (source `plan_entitlement`) and it counts as supply from the next plan run.                                                                                                                                                                                         |
+| **Affinity or `associated_account` on a downgraded account** | The binding cannot serve, so it is not honored as a preference: the session is re-bound by the runtime-switch path with the reason shown (interactive: with confirmation). The prompt cache of an account that cannot serve is already lost.                                                                                                                                        |
+| **Plan flaps** (free, plus, free inside an hour)             | Each reading is applied; hold churn is bounded by the plan's applied-change threshold (`MAS-INV11`), and an upgrade needs a label the catalog lists.                                                                                                                                                                                                                                |
+
+**Composition with the forecast and reserve logic.** The pool $\text{Pool}(M)$ of the
+[access map](#mas-access-map) and every supply figure of [Reserve planning](#mas-reserve) count only accounts
+that are `entitled` (or `entitled_last_known`) for the model. An account that loses a model by a
+downgrade drops out of $\text{Pool}(M)$ at the next plan run and, at once, loses any hold it
+carried for $M$ (`MAS-INV15`); the capacity it contributed to the scarce model is removed, the
+floor is re-placed on the remaining pool, and if the remaining supply cannot meet it the planner
+raises `reserve_infeasible` with the cause `supply_lost_entitlement` (so `MAS-AREQ1`'s promise is
+reported, not assumed). An account that gains a model adds supply from the next plan run, after
+one fresh reading (conservative: lost supply counts at once, gained supply after confirmation).
+The demand history of the model is untouched: a downgrade changes supply, never the observed
+demand. An `unknown` account is not counted as supply for a need that requires a known
+entitlement (`unknown` access in the map keeps its own rule below).
+
+**The access map.** The phrases above refine two statements of the map without changing the map's
+data model. Source 5 (`plan_entitlement`) stays the weakest source of `access`, but a catalog
+`denied` for a **fresh** label is a denial for the entitlement gate and for supply, while the map's
+`unknown` remains neither an exclusion nor supply; and the rule "partial information never fails
+closed" governs `access`, whereas the entitlement state of a need that requires a known entitlement
+follows the fail-closed rule of this section.
+
+**Two selection sites**
+
+Entitlement is evaluated by the same library at both sites (`MAS-INV7`): the local launcher reads
+the facts of its own registry and the account-limits store; the proxy host reads them from its
+custody store and limit book, never from a device's claim (a device's observation can only narrow:
+`entitled` from a device cannot add an account to a set the hard exclusions or the policy removed,
+`MAS-INV10`). The proxy host applies the rule in step 4 of
+[Which account a session gets](Remote-LLM-Proxy-Account-Selection.md#which-account-a-session-gets),
+before the 5-hour admission and the reserve tier, using the `model` hint of the capture-session
+request. Consistent with the capability advertisement of
+[question 27](#data-contract-questions-for-account-limits), the host advertises the capability
+`entitlement` and a device sends `entitlement_aware: true` only to a host that advertises it.
+Answers: the exclusions in `selection_excluded`; for an automated opening that only unknown accounts
+could serve, the existing `409 remote_proxy_admission_deferred` with `cause = entitlement_unknown`
+and the next re-read as `retry_after_ms`; for an opening that nothing entitled can serve, `409
+remote_proxy_entitlement_unsatisfied` with `{kind: no_entitled_account | confirm_unknown,
+candidates: [{account, reason}], retry_after_ms}`, sent only to an `entitlement_aware` device. The
+device runs the escalation above and, on the operator's confirmation, reopens with the account
+named (step 1, never switched, answered with `selection_warning`). A host that does not advertise
+the capability does not gate; `ah credentials status` says "entitlement gating not available on
+this proxy host", and a device that is not `entitlement_aware` is never stranded by an unreadable label: an
+interactive opening with only `unknown` candidates binds the best last-known one with a `selection_warning`, and
+it receives the existing `remote_proxy_no_account` with the
+explanation in its message only when a gating host has nothing but `not_entitled` accounts (`--account` is the way through). Named, affinity and hint
+bindings (steps 1 to 3) are not gated by this stage but are explained as above.
+
+**Review-bench hook**
+
+The optional review-bench inputs ([Extension point](#mas-extension)) must not conflict with
+entitlement: (1) entitlement is evaluated before any `ModelValueWeight` or `ExogenousDemand` is
+read, so no value weight, score or campaign can make a `not_entitled` or `unknown` account
+eligible (`MAS-INV16`); (2) the supply that a bench demand forecast is held against counts
+entitled accounts only, and a campaign whose model has no entitled account is reported
+`unfunded_entitlement`, not as a reserve shortfall; (3) review-bench scores and entitlement
+share the canonical `model_id` of the alias table and nothing else, and a score about a model
+never writes an entitlement fact.
+
+**Invariants of the entitlement design**
+
+| ID          | Invariant                                                                                                                                                                                                                                                                                                                                                                                   | Serves            |
+| ----------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------- |
+| `MAS-INV16` | **Entitlement narrows, never widens.** It acts in stage 1 and only removes candidates; no score, hold, boost, bench weight or device observation makes a `not_entitled` or `unknown` (required) account a candidate. The only ways to such an account are the operator's explicit confirmation or naming.                                                                                   | AREQ6, CON3       |
+| `MAS-INV17` | **Fail closed with a way through.** For a need that requires a known entitlement, an `unknown` account is never taken by an automated or scheduled launch and never picked silently (an interactive launch with no terminal may use one, with a warning and an audit event); an interactive launch is always answered (candidate, offer, or the listed exit), and `--account` always works. | AREQ6, AREQ4      |
+| `MAS-INV18` | **Staleness is monotone.** The state is a pure function of fact, catalog, need and clock; age can only move `entitled` to `entitled_last_known` to `unknown`, and only a reading with a later `as_of` or an observation newer than `as_of` moves it back.                                                                                                                                   | AREQ6             |
+| `MAS-INV19` | **Every exclusion is explained and minimal.** Each exclusion carries one reason of the vocabulary and the same kind at both sites; the only text-derived datum is the plan label, and no token, claim body or identifier appears anywhere.                                                                                                                                                  | AREQ6, CON1, CON2 |
+| `MAS-INV20` | **Entitlement change moves no running session.** A change, by itself, binds new sessions only; a bound session is re-bound only by a provider denial, an operator action or the affinity rule above.                                                                                                                                                                                        | AREQ6, CON5       |
+| `MAS-INV21` | **Supply counts entitled accounts only.** Pools, floors and holds count `entitled` (and last-known) accounts; a lost model removes supply and holds at once, a gained one adds supply after a fresh reading.                                                                                                                                                                                | AREQ6, AREQ1      |
+
+**Operator controls**
+
+```toml
+[credentials.selection.entitlement]
+mode = "enforce"            # off | advise | enforce. advise shows what would be excluded and changes nothing
+max-age = "24h"             # A
+grace = "48h"               # G
+reread-interval = "6h"      # also the detection bound D; every account, selected or not
+unknown-automated = "defer" # defer | allow (an operator may accept unknown for an agent)
+catalog-overlay = "entitlements.toml"
+
+# Escape hatch for a signal that is wrong; the assertion is itself reported as a contradiction when the
+# signal disagrees. This is a plan assertion, not a never-select directive.
+[credentials.accounts.codex-lab-3]
+plan-override = "plus"
+```
+
+`mode` can be set per provider (`[credentials.selection.entitlement.providers.<id>]`), so a
+provider whose signal is still unverified can stay in `advise` while the others `enforce`.
 
 <a id="mas-forecast"></a>
 
@@ -2208,7 +2604,8 @@ Serves: MAS-AREQ1, MAS-AREQ2, MAS-AREQ3, MAS-AREQ4, RAR-AREQ4, RAR-AREQ6, RAR-AR
 previous one left:
 
 1. _Eligibility_: the hard exclusions of `Auto`, the named account, session affinity, the
-   repository policy, tenant scope and rule 1 below. Nothing after this stage adds a candidate.
+   repository policy, tenant scope, the entitlement exclusion of `MAS-AREQ6` (rule 0 below) and
+   rule 1 below. Nothing after this stage adds a candidate.
 2. _Five-hour admission_ ([Five-hour admission](#mas-admission)): keeps the candidates that fit
    their account's remaining 5-hour capacity. If none does, the fail-open path of that section
    applies (interactive: least-harm account with a warning; scheduled: bounded wait; at the proxy
@@ -2240,6 +2637,14 @@ outbid (`MAS-INV2`). Stage 2 binds new sessions only (`MAS-INV3`).
 
 **Rules**, added to `Auto` and evaluated in this order:
 
+0. _Entitlement exclusion_ (`MAS-AREQ6`, [Entitlement gating](#mas-entitlement)): an account whose
+   entitlement state for the session's need is `not_entitled`, `not_entitled_last_known`, or
+   `unknown` where the need requires a known entitlement, is removed from the candidates before
+   any other rule, for every launch class; the way through is the explicit confirmation or naming
+   of the escalation, never a score. Unlike rule 1 this exclusion does not relax when it would
+   leave no candidate, because its staleness is already bounded by the state function and an
+   interactive launch is answered by the escalation instead. A named account is not removed: it proceeds
+   with a warning.
 1. _Access exclusion_ (narrow): an account the operator excludes for the `requested` model
    (`exclude-models`) is a hard exclusion. An account whose map says `denied` from an observation
    is excluded only while another candidate remains; otherwise the exclusion is ignored (audit
@@ -2592,7 +2997,7 @@ stage = "off"                 # off | signals | recommend
 
 Every mechanism is a hypothesis. Each record names the requirement it serves, why it should work,
 the validation (`SEL-T-*` tests of the [test strategy](Account-Selection-Test-Strategy.md) and the
-[experiments](#mas-experiments) `X1`..`X10`), the acceptance threshold or decision rule, and the
+[experiments](#mas-experiments) `X1`..`X12`), the acceptance threshold or decision rule, and the
 fallback if it fails. A fallback is always the neutral behavior of `MAS-INV4`: the mechanism
 contributes nothing and the current `Auto` decides.
 
@@ -2706,6 +3111,36 @@ contributes nothing and the current `Auto` decides.
   at least a third against no ceiling and is no worse than the cap alone (`MAS-AREQ2`).
   _Fallback_: a lower ceiling, down to the cap.
 
+- **E21 — Entitlement fact, per-provider signal contract and plan catalog**
+  ([entitlement](#mas-entitlement)). _Serves_ AREQ6, CON2. _Hypothesis_: the plan label alone,
+  read from each provider's existing credential or usage surface and looked up in a versioned
+  data catalog, classifies an account's grant of an agent and a model correctly for listed plans,
+  and a label the catalog does not list is `unknown`, never `entitled`. _Validation_: SEL-T-420,
+  SEL-T-421, SEL-T-422, SEL-T-716, experiment X12. _Threshold_: lookup table exact; zero `entitled`
+  from an unlisted label; zero claim-body, token or identifier in any log, row or answer. _Fallback_:
+  a provider whose signal is unverified stays in `advise`; its accounts are `not_gated`.
+- **E22 — Fail-closed state function with bounded staleness ($A$ = 24 h, $G$ = 48 h, re-read 6 h)**
+  ([state](#mas-entitlement)). _Serves_ AREQ6, AREQ4. _Hypothesis_: tiered freshness (fresh,
+  last-known, unknown) with a re-read before use keeps wrong inclusions after a plan change within
+  the detection bound at a small cost in unnecessary exclusions. _Validation_: SEL-T-420, SEL-T-425,
+  SEL-T-430, SEL-T-434, experiment X11. _Threshold_: zero selections of a not-entitled account
+  beyond $D$ after the signal reflects the change; unnecessary exclusions at most 1% of
+  entitled-eligible selections (FM-16). _Fallback_: `advise` mode; the observed-denial path alone.
+- **E23 — Interactive escalation: explain, offer, never silent** ([escalation](#mas-entitlement)).
+  _Serves_ AREQ6, AREQ4. _Hypothesis_: re-read, then candidate, then a listed offer (confirm,
+  name, substitute, wait), with `--account` always available, strands no interactive launch and
+  picks nothing silently. _Validation_: SEL-T-426, SEL-T-631, SEL-T-630. _Threshold_: zero silent
+  picks of an `unknown` or `not_entitled` account; zero unanswered interactive launches; parity
+  of reason kinds at both sites. _Fallback_: the named-account path.
+- **E24 — Transition handling and composition with the reserve plan**
+  ([transitions](#mas-entitlement)). _Serves_ AREQ6, AREQ1, CON5. _Hypothesis_: removing a
+  downgraded account's supply and holds at once, and adding an upgraded account's supply after one
+  fresh reading, keeps the reserve honest without moving a running session. _Validation_:
+  SEL-T-427, SEL-T-428, SEL-T-429, SEL-T-435. _Threshold_: no hold or pool entry on an account that
+  lost the model after the next plan run; `reserve_infeasible` with `supply_lost_entitlement` when
+  supply falls below the floor; zero sessions moved by the change alone. _Fallback_: supply from
+  `observed_denial` only.
+
 <a id="mas-experiments"></a>
 
 #### Experiments
@@ -2728,6 +3163,13 @@ rule keeps the fallback of the element and files an issue ([Recording failures](
 | X9  | Cold start of the estimator                                      | ladder as specified; shorter or longer rung-1 threshold                                                                                       | Sessions until the 0.9-head coverage enters $[0.85, 0.95]$ at most 50 on stationary workloads, with breach rate during the warm-up no worse than the cap                                 |
 | X10 | Mass resets                                                      | anchored vs unanchored deadline; announced-reset token rule                                                                                   | Zero false overdue accounts and no wasted token over simulated mass-reset days                                                                                                           |
 
+**Entitlement experiments** (`MAS-AREQ6`; same rules as above):
+
+| ID  | Question                                                      | Alternatives                                                                                                                                              | Metric and go/no-go                                                                                                                           |
+| --- | ------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------- |
+| X11 | Freshness bounds and re-read cadence of the entitlement state | $A \in \{6, 24, 72\}$ h; $G \in \{24, 48, 96\}$ h; re-read $\in \{1, 6, 24\}$ h; plan-change process (one per account per 60 days) with each signal's lag | Wrong inclusions beyond $D$ must be zero; the widest bounds with unnecessary exclusions at most 1% (FM-16) and the fewest re-reads            |
+| X12 | Does the catalog resolve the labels the fleet really has?     | embedded catalog alone; with overlay; labels replayed from recorded facts                                                                                 | Share of observed `(provider, label)` pairs resolved at least 0.95, else that provider stays in `advise` and the unlisted labels are reported |
+
 **Calibrating defaults.** The defaults in this section (the quantile, the margin, the horizon, the
 hysteresis widths and the weights) stand until an experiment's go/no-go result changes them. On
 synthetic traces the result fixes the shipped default; when recorded traces exist the same
@@ -2741,7 +3183,8 @@ identifier are recorded in the spec.
 
 The verification strategy is the separate document
 [Account-Selection-Test-Strategy.md](Account-Selection-Test-Strategy.md) (🚧 proposed, test-first,
-no milestones yet). It derives its safety and liveness properties from `MAS-AREQ1`..`MAS-AREQ5`,
+no milestones yet). It derives its safety and liveness properties from `MAS-AREQ1`..`MAS-AREQ5`
+and, in its [entitlement section](Account-Selection-Test-Strategy.md#sel-entitlement), from `MAS-AREQ6`,
 specifies the deterministic simulator, the oracle fixtures, the scenario catalog and the mutation
 gate, and maps every requirement, invariant and design element to the tests that prove it
 (`SEL-T-*`). The earlier names of this section (`test_mas_sim_*`, `test_mas_forecast_*`,
@@ -2837,6 +3280,62 @@ Open, to be answered by the account-limits campaign; this design assumes no answ
     saving change), and how does an observation say so?
 32. Which accounts have a `daily` or `per_minute` window that binds below the 5-hour window (so
     that the 5-hour admission alone would let a launch exhaust it), and do those bind per model?
+33. ChatGPT entitlement capture: through which path does the daemon see the new id token of every
+    refresh (the AH-managed home refresh, Codex's own refresh, the proxy host's custody refresh),
+    does `chatgpt_plan_type` appear in every refresh answer, is the label updated in a token issued
+    after a real plan change (and how soon), and is the id token's `iat` kept so that `as_of_ms` is
+    the signal's time and not the read time?
+34. Claude entitlement: is `subscriptionType` rewritten when Claude Code refreshes the OAuth
+    credential or only at login; what values exist (`free`, `pro`, `max`, `team`, `enterprise`);
+    is there a quota-free source of the current plan (a profile or account endpoint) for an
+    account whose stored credential predates a change; and does any setup token expose a plan?
+35. xAI signal: does the Grok login file or an xAI account endpoint name a subscription tier, and
+    does the model listing of an API key return only the models that key can use, without
+    spending quota? What are its labels, and how does a team or key restriction appear?
+36. Google signal: are `paidTier.id` and `currentTier.id` of `loadCodeAssist` stable labels that
+    change on an upgrade or downgrade, is `paidTier` reliably present after an upgrade, how do
+    Workspace and enterprise Code Assist tiers appear, and does the AI Studio model list reflect
+    the key's access? Does an agy login expose any plan?
+37. Storage: does the entitlement fact (`plan_label`, `source`, `as_of_ms`, `read_at_ms`,
+    `previous_label`, `plan_changed_at_ms`) extend `account_credential_facts` or live in a sibling
+    table; is it per device with a merge to the account (newest `as_of`, restrictive within 5
+    minutes), and how does AL17 sync carry it under skew?
+38. Refresh and re-read: is the label re-read on every token refresh, on `ah credentials verify`
+    and on `refresh-usage`, and by a scheduled re-read (default 6 hours) that also covers accounts
+    that selection excludes or never uses? Can a selection read the stored credential locally
+    (no network) when its label is older than `max-age`, and what does the re-read cost on a
+    proxy host with a large custody store?
+39. Detection latency: for each provider and signal, how long after a real plan change does the
+    signal reflect it (until the next token refresh for an id token; at the next poll for a usage
+    body), and how can the store measure it, so that `max-age`, `grace` and the re-read interval
+    (experiment X11) rest on data?
+40. Exposure: do `GET /account-limits`, its WebSocket events and `ah credentials status --json`
+    carry, per account and per need, `{state, plan_label, reason, as_of_ms, source,
+previous_label}` and the number of running sessions on an account that has lost a need, as
+    additive fields, so that the exclusion reason is shown in the CLI and the WebUI?
+41. Entitlement-class denials: how does each provider's error body distinguish "the plan does not
+    include this agent or model" from "model not available" (question 5) and from a rate limit,
+    can it be recorded as an observation with the plan label at that time, and is it free of
+    content?
+42. Staleness timestamps: does the store keep `as_of_ms` and `read_at_ms` separately, and `iat` or
+    a credential write time when no `iat` exists, with future-dated values clamped as other
+    readings are, so that freshness is computed from the signal's time?
+43. Organization and team variants: do team, business, enterprise and education plans (ChatGPT
+    `team`, Claude Team and Enterprise, Code Assist enterprise) carry a seat or workspace role
+    that an administrator can change to disable an agent for a seat, does the signal expose it,
+    and how should the catalog key a plan with variants?
+44. Credentials with no plan by design: how does the store represent "no plan signal by design"
+    (an API key, a setup token, an agy login, a browser session) apart from "signal missing", so
+    that status shows `not_gated` for the first and `entitlement_unknown_no_signal` for the second?
+45. Several sources for one label: when the id-token claim and the usage-body `plan_type` (or the
+    `x-codex-*` window set) disagree, is each source stored with its own `as_of_ms`, so that the
+    contradiction rule can be applied and shown?
+46. Privacy audit: does every collector keep only a label that passes the label check, and drop
+    the rest of the claim object (which carries account and organization identifiers) before
+    storage, logging and sync, and is there a canary test for it in the collectors' suites?
+47. Account on several devices or in several organizations: the plan is a property of the account
+    while expiries are per device; is one merged value acceptable for selection at the proxy host,
+    and does each organization read the label from its own copy of the credential only?
 
 <a id="mas-challenges"></a>
 
@@ -2870,12 +3369,29 @@ Open, to be answered by the account-limits campaign; this design assumes no answ
 - Subtracting $(n_{\text{sel}}-1)\,\hat E_{0.9}$ (visible sites), or splitting the budget into
   $1/n_{\text{sel}}$ shares (invisible sites), against a single admission owner that serializes
   them.
+- Entitlement gating (`MAS-AREQ6`): an automated launch whose only candidates are `unknown` is
+  deferred and reported rather than launched with a flag after the bound (`MAS-INV6` launches after
+  the bound), against launching on the best last-known account after the bound.
+- A named account that is known `not_entitled` proceeds with a warning and is counted as forced,
+  against refusing it with the listing.
+- A session-affinity binding to a downgraded account is re-bound with an explanation, against
+  honoring the affinity (`MAS-INV5`) and letting the provider deny.
+- `mode = "enforce"` as the default once approved, against shipping `advise` for one release.
+- Total staleness of 72 hours (24 h fresh plus 48 h last-known) and a 6-hour re-read, which also
+  fix the detection bound $D$; both rest on experiment X11 and question 39.
+- Whether the interactive measure "zero refusals" of `MAS-AREQ4` also covers a need that no
+  account can serve (answered with the listing and the exit status `no_entitled_account`, with
+  `--account` always available), against a rule that such a launch must proceed on some account.
+- The operator's hand-written never-select directives stay available for reasons that are not a
+  plan; an operator who relied on one for a plan reason can delete it once the account is gated.
 
 <a id="known-gaps"></a>
 
 ### Known Gaps (work in progress)
 
 - **Model access, 5-hour safety and depletion planning (🚧 proposed, awaiting operator approval, `MAS-AREQ1`..`MAS-AREQ5`)**: the selector does not know which accounts reach which model, can deplete the last account for a scarce model, can hit an account's 5-hour limit by admitting too many fast sessions (which invalidates every concurrent session's cache), and drains accounts without a target time or a report of whether it is attainable. The outcomes and constraints are [Authoritative Requirements](#mas-areqs); the proposed design, with its hypotheses, experiments and fallbacks, is [Model Access and Reserve Planning](#model-access-and-reserve-planning), and its verification is [Account-Selection-Test-Strategy.md](Account-Selection-Test-Strategy.md).
+
+- **Entitlement gating (🚧 proposed, awaiting operator approval, `MAS-AREQ6`)**: the selector does not read whether an account's current plan grants the agent or the model, so a downgraded or free-plan account can be chosen and a hand-written "never select" directive is the only guard. The outcome is [`MAS-AREQ6`](#mas-areq6); the signal contract, plan catalog, fail-closed rule, escalation and transition handling are [Entitlement gating](#mas-entitlement); capture, storage, refresh and display of the signal belong to account-limits ([data contract questions 33 to 47](#data-contract-questions-for-account-limits)); its verification is the [entitlement section](Account-Selection-Test-Strategy.md#sel-entitlement) of the test strategy.
 
 - **Explicit window-length telemetry (shipped in AH-Browser M6)**: `RateLimitInfo` carries
   `window_seconds` and `observed_at`, and `SelectionStrategy::Auto` consumes the explicit window

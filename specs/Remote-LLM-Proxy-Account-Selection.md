@@ -48,6 +48,14 @@ opening that nothing admits is answered `409 remote_proxy_admission_deferred` wi
 `retry_after_ms` and `cause`. The whole design is in
 [Credentials-Management.md § Placement](Credentials-Management.md#mas-placement).
 
+🚧 Proposed, with the entitlement gate of `MAS-AREQ6`: the request may also carry `entitlement_aware`
+(a boolean), and the host advertises the capability `entitlement` next to the fields above. The answer
+may add `selection_excluded` (a list of `{account, reason}`, reasons from the fixed vocabulary of
+[Credentials-Management.md § Entitlement gating](Credentials-Management.md#mas-entitlement)); an
+opening that no entitled account can serve is answered `409 remote_proxy_entitlement_unsatisfied`
+only to an `entitlement_aware` device. An older device is never stranded by an unreadable label (an interactive opening with only unknown candidates binds the best last-known one with a `selection_warning`) and receives `remote_proxy_no_account` with
+the explanation only when nothing but known-not-entitled accounts remain. A host that does not advertise the capability does not gate.
+
 ## Which account a session gets
 
 Serves: RLP-AREQ1, RAR-AREQ4, RAR-AREQ6.
@@ -86,6 +94,13 @@ In order; the first that applies wins:
      [Credentials-Management.md § Model Access and Reserve Planning](Credentials-Management.md#model-access-and-reserve-planning)
      (`MAS-AREQ1`) here, through the same planner library; it changes new bindings only, and the
      opening request may carry a `model` hint for it. Step 5 ignores holds.
+   - 🚧 Proposed: before every stage below, an entitlement gate (`MAS-AREQ6`) removes the candidates whose
+     current plan does not grant the agent or the requested `model`, or whose entitlement is unknown
+     for a need that requires a known one, reading the proxy host's own custody store and limit book
+     (never a device's claim). Named, affinity and hint bindings (steps 1 to 3) are explained, not
+     gated. An interactive opening is never stranded: the device runs the confirm-or-name escalation
+     of [Credentials-Management.md § Entitlement gating](Credentials-Management.md#mas-entitlement),
+     and a named account then binds at step 1 with a `selection_warning`.
    - 🚧 Proposed: before the score, a 5-hour admission stage keeps the candidates that fit their
      account's remaining 5-hour capacity (`MAS-AREQ2`,
      [Credentials-Management.md § Five-hour admission](Credentials-Management.md#mas-admission)).
