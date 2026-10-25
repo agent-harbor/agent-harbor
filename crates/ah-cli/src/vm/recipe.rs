@@ -9601,8 +9601,19 @@ in
 }}
 "#
             );
+            // The expression reads the flake (`builtins.getFlake`) through
+            // `nix eval`: enable both features here rather than depend on the
+            // host's `nix.conf` having them on.
             let nix_output = std::process::Command::new("nix")
-                .args(["eval", "--json", "--impure", "--expr", &nix_expression])
+                .args([
+                    "--extra-experimental-features",
+                    "nix-command flakes",
+                    "eval",
+                    "--json",
+                    "--impure",
+                    "--expr",
+                    &nix_expression,
+                ])
                 .current_dir(&root)
                 .output()
                 .context("evaluate production Layer-2 budget")?;
