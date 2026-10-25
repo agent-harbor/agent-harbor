@@ -152,8 +152,8 @@ STORED OBJECTS (vault objects; kinds follow the credential taxonomy)
   gemini   long-lived-issued-token, shared (oauth_creds.json shape) and browser-session,
            executor-scoped (the vendor's cookies only; a device-bound cookie is recorded)
   copilot  long-lived-issued-token, shared; the token holds only the Copilot Requests permission.
-           Vault-object only: the credential registry does not support Copilot accounts, so
-           `list` and `agent start --account` cannot select it and the command says so.
+           Vault-object only: `login copilot` writes no registry account, so `list` and `agent
+           start --account` cannot select it and the command says so; `add copilot` stores one.
   cursor   api-key flow: long-lived-issued-token, shared; native flow: rotating-token, executor-scoped
 
 SECOND FACTORS AND THE OPERATOR
@@ -342,8 +342,8 @@ EXIT STATUS
 ### ah credentials add / import
 
 ```text
-ah credentials add <codex|claude|cursor|gemini|grok|agy|amp> [NAME] [--encrypted] [--passphrase <P>]
-ah credentials import <codex|claude|cursor|gemini|grok|agy|opencode|amp> [NAME] [--encrypted] [--passphrase <P>]
+ah credentials add <codex|claude|cursor|gemini|grok|agy|amp|goose|qwen|copilot> [NAME] [--encrypted] [--passphrase <P>]
+ah credentials import <codex|claude|cursor|gemini|grok|agy|opencode|amp|goose|qwen|copilot> [NAME] [--encrypted] [--passphrase <P>]
 
 DESCRIPTION
   `add` launches agent-specific acquisition in an isolated temp HOME, extracts credentials,
@@ -481,6 +481,43 @@ DESCRIPTION
   nothing, with a pointer to `add amp`. Amp's ChatGPT, SuperGrok, Claude and Cursor
   subscriptions are linked to the Amp account on Amp's servers, so they need no import
   ([3rd-Party-Agents/Amp.md § Credentials](../3rd-Party-Agents/Amp.md#credentials)).
+
+  `add goose` stores one key of one of Goose's API-key providers, read from the environment:
+  `GOOSE_PROVIDER` names the provider (`openai`, `anthropic`, `google`, `xai`, `openrouter`),
+  else exactly one of `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GOOGLE_API_KEY`, `XAI_API_KEY`,
+  `OPENROUTER_API_KEY` must be set; `GOOSE_MODEL` is recorded when set. The payload is
+  `{"GOOSE_PROVIDER", "<PROVIDER>_API_KEY", "GOOSE_MODEL"?}`. `import goose` reads Goose's own
+  configuration: the provider and model of `config.yaml` (`$GOOSE_PATH_ROOT/config`, else
+  `$XDG_CONFIG_HOME/goose`) or the environment, and the key from the environment, then
+  `secrets.yaml`, then Goose's OS keyring entry (service `goose`, user `secrets`; not read when
+  `GOOSE_DISABLE_KEYRING` or `AH_DISABLE_KEYCHAIN_FALLBACK` is set). Goose's `chatgpt_codex` and
+  `xai_oauth` logins (its `tokens.json`) rotate: like OpenCode's ChatGPT and SuperGrok logins
+  they are imported only on the remote LLM proxy's credential store, as a held `codex` or `grok`
+  login that serves Goose sessions too, and custody retires Goose's `tokens.json` after the
+  per-file confirmation; elsewhere they are refused, changing nothing (decision Q57). Another
+  provider (`gemini_oauth`, `github_copilot`, Databricks, Vertex AI, a self-hosted endpoint) is
+  refused, naming it. A Goose account named like a held `codex` or `grok` login is refused: both
+  would serve Goose sessions.
+
+  `add qwen` stores `OPENAI_API_KEY` with its endpoint `OPENAI_BASE_URL` (default
+  `https://dashscope.aliyuncs.com/compatible-mode/v1`) and, when set, `OPENAI_MODEL`. The
+  endpoint must be one the remote LLM proxy serves: DashScope's `dashscope`, `dashscope-intl`
+  and `dashscope-us` hosts at `/compatible-mode/v1`, the Coding Plan's
+  `coding[-intl].dashscope.aliyuncs.com/v1`, or `https://api.openai.com/v1`. `import qwen` reads
+  `security.auth.apiKey` / `.baseUrl` and `model.name` of `$QWEN_HOME/settings.json` (default
+  `~/.qwen`). A Qwen OAuth login (`oauth_creds.json`) is refused: Qwen discontinued it on
+  2026-04-15.
+
+  `add copilot` stores the GitHub token of `COPILOT_GITHUB_TOKEN`, `GH_TOKEN` or `GITHUB_TOKEN`
+  (`{"COPILOT_GITHUB_TOKEN", "token_kind": "issued-token"}`); `import copilot` reads the
+  `github.com` login of Copilot CLI's plaintext `$COPILOT_HOME/config.json` (default
+  `~/.copilot`). Only `gho_` and fine-grained `github_pat_` tokens are stored: a classic `ghp_`
+  token (which Copilot refuses), an expiring `ghu_` token and the remote proxy's placeholder
+  are refused, and a login in the OS keychain is stored with `add`. Goose, Qwen Code and
+  Copilot accounts are static and sealed for sync like any static key; the remote LLM proxy
+  presents each on its provider's or endpoint's host only
+  ([Remote-LLM-Proxy-Goose-Qwen-Copilot.md](../Remote-LLM-Proxy-Goose-Qwen-Copilot.md),
+  decisions Q53-Q55).
 
 OPTIONS
   --encrypted                   Store the new account encrypted at rest.

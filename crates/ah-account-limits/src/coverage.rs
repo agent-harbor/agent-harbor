@@ -236,11 +236,10 @@ pub enum NoSourceReason {
     /// this agent and credential (Antigravity, Qwen).
     NoSourceForThisAccount,
     /// The registry cannot hold the agent's accounts
-    /// (`AgentSoftware::supports_credentials` is false: the Copilot CLI,
-    /// whose PAT is a vault object only, Goose, Qwen, Amp, ACP, the
-    /// Antigravity launcher and the cloud agents), so no account of it is
-    /// listed or collected. Its provider's sources serve the agents the
-    /// registry does hold (OpenCode's Copilot login and OpenRouter key).
+    /// (`AgentSoftware::supports_credentials` is false: ACP, the Antigravity
+    /// launcher and the cloud agents), so no account of it is listed or
+    /// collected. Copilot CLI, Goose and Qwen Code accounts are registry
+    /// accounts since G9 (`specs/Remote-LLM-Proxy-Goose-Qwen-Copilot.md`).
     NotARegistryAccount,
 }
 
@@ -845,21 +844,37 @@ mod tests {
             "anthropic.oauth_usage",
             BUILT
         )));
-        // The registry holds no Copilot CLI or Goose account (their
-        // credentials are not registry credentials), whatever the shape.
+        // Copilot CLI, Goose and Qwen Code accounts are registry accounts
+        // since G9 (`specs/Remote-LLM-Proxy-Goose-Qwen-Copilot.md`): a
+        // Copilot account's GitHub token has Copilot's sources, a Goose
+        // OpenRouter key OpenRouter's.
         let reason = |agent, shape, kind| decide(agent, shape, kind).expect("decided").decision;
-        for (agent, shape) in [
-            (AgentSoftware::Copilot, None),
-            (AgentSoftware::Goose, openrouter),
-            (AgentSoftware::Qwen, None),
-            (AgentSoftware::CloudCopilot, None),
-        ] {
-            assert_eq!(
-                reason(agent, shape, None),
-                LimitSourceDecision::NoLimitSource(NoSourceReason::NotARegistryAccount),
-                "{agent:?}"
-            );
-        }
+        assert!(sources(AgentSoftware::Copilot, None, None).contains(&(
+            ProviderApi,
+            "github_copilot.copilot_internal_user",
+            BUILT
+        )));
+        assert!(sources(AgentSoftware::Goose, openrouter, None).contains(&(
+            ProviderApi,
+            "openrouter.key",
+            BUILT
+        )));
+        // An unrecognized Goose credential has no known provider; a Qwen Code
+        // key's provider reports its quota only as a 429, which no source
+        // records.
+        assert_eq!(
+            reason(AgentSoftware::Goose, None, None),
+            LimitSourceDecision::NoLimitSource(NoSourceReason::ProviderReportsNone),
+        );
+        assert_eq!(
+            reason(AgentSoftware::Qwen, None, None),
+            LimitSourceDecision::NoLimitSource(NoSourceReason::NoSourceForThisAccount),
+        );
+        // The registry holds no cloud Copilot account, whatever the shape.
+        assert_eq!(
+            reason(AgentSoftware::CloudCopilot, None, None),
+            LimitSourceDecision::NoLimitSource(NoSourceReason::NotARegistryAccount),
+        );
         assert_eq!(
             reason(
                 AgentSoftware::Gemini,

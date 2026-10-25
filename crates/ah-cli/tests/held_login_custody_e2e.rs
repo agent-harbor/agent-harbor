@@ -116,6 +116,9 @@ impl Host {
             .env_remove("CLAUDE_CONFIG_DIR")
             .env_remove("CLAUDE_SECURESTORAGE_CONFIG_DIR")
             .env_remove("NODE_EXTRA_CA_CERTS")
+            .env_remove("GOOSE_PROVIDER")
+            .env_remove("GOOSE_MODEL")
+            .env_remove("GOOSE_PATH_ROOT")
             .stdin(std::process::Stdio::null());
         for (name, value) in env {
             command.env(name, value);
@@ -1043,6 +1046,9 @@ fn run_ah_on_pty(host: &Host, log: &mut TestLog, args: &[&str], env: &[(&str, &s
         .env_remove("CLAUDE_CONFIG_DIR")
         .env_remove("CLAUDE_SECURESTORAGE_CONFIG_DIR")
         .env_remove("NODE_EXTRA_CA_CERTS")
+        .env_remove("GOOSE_PROVIDER")
+        .env_remove("GOOSE_MODEL")
+        .env_remove("GOOSE_PATH_ROOT")
         .stdin(Stdio::from(slave.try_clone().expect("dup")))
         .stderr(Stdio::from(slave.try_clone().expect("dup")))
         .stdout(Stdio::piped());
@@ -1907,4 +1913,165 @@ async fn an_agy_login_pushed_from_a_device_is_served_by_the_proxy_host() {
         ),
     );
     drop(proxy);
+}
+
+/// Write a Goose configured for its `chatgpt_codex` provider into `host`'s
+/// home (`config.yaml` and the provider's `tokens.json`, as Goose 1.50.1
+/// writes them); the `tokens.json` path.
+fn write_goose_chatgpt_login(host: &Host, refresh: &str) -> PathBuf {
+    let config = host.home.join(".config/goose");
+    std::fs::create_dir_all(config.join("chatgpt_codex")).expect("goose dir");
+    std::fs::write(
+        config.join("config.yaml"),
+        "GOOSE_PROVIDER: chatgpt_codex\nGOOSE_MODEL: gpt-5.5\n",
+    )
+    .expect("config.yaml");
+    let tokens = config.join("chatgpt_codex/tokens.json");
+    std::fs::write(
+        &tokens,
+        json!({
+            "access_token": "fake-goose-access-token",
+            "refresh_token": refresh,
+            "id_token": null,
+            "expires_at": "2026-10-25T10:00:00Z",
+            "account_id": "fake-goose-account",
+        })
+        .to_string(),
+    )
+    .expect("tokens.json");
+    tokens
+}
+
+/// Decision Q57: Goose's `chatgpt_codex` login rotates, so `import goose`
+/// stores it only on the proxy's store, as a held Codex login, retiring
+/// Goose's `tokens.json` after the confirmation (the original kept under the
+/// retired name); elsewhere it is refused, changing nothing. A Goose key
+/// account of the held login's name is refused: both would serve Goose
+/// sessions.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn import_goose_takes_custody_of_its_chatgpt_login_and_retires_tokens_json() {
+    let mut log = TestLog::new("import_goose_takes_custody_of_its_chatgpt_login");
+    let refresh = "fake-goose-chatgpt-refresh-0001";
+
+    // A device: refused, nothing changed.
+    let device = Host::new();
+    let tokens = write_goose_chatgpt_login(&device, refresh);
+    let original = std::fs::read(&tokens).expect("read");
+    let (ok, _, stderr) = device.ah(
+        &mut log,
+        &["credentials", "import", "goose", "work-goose"],
+        &UNREACHABLE_TOKEN_ENDPOINTS,
+    );
+    log.check(
+        !ok && stderr.contains("only on the remote LLM proxy host"),
+        "a device refuses Goose's rotating login, naming why",
+    );
+    log.check(
+        std::fs::read(&tokens).expect("read") == original
+            && device.entry("work-goose", AgentSoftware::Codex).await.is_none()
+            && device.entry("work-goose", AgentSoftware::Goose).await.is_none(),
+        "nothing was stored or retired",
+    );
+
+    // The proxy's store: custody, confirmed on a terminal.
+    let fleet = Fleet::new().await;
+    let proxy = &fleet.proxy;
+    let tokens = write_goose_chatgpt_login(proxy, refresh);
+    let original = std::fs::read(&tokens).expect("read");
+    let run = run_ah_on_pty(
+        proxy,
+        &mut log,
+        &["credentials", "import", "goose", "work-goose"],
+        &UNREACHABLE_TOKEN_ENDPOINTS,
+    );
+    log.check(run.success, "the confirmed import succeeds");
+    log.check(
+        run.prompts == 1,
+        "one confirmation, for Goose's tokens.json",
+    );
+    let held = proxy.entry("work-goose", AgentSoftware::Codex).await;
+    log.check(
+        held.as_ref().is_some_and(|account| account.holder.is_some()),
+        "Goose's ChatGPT login is a held Codex login",
+    );
+    let stored: Value = serde_json::from_slice(
+        &std::fs::read(proxy.key_file("work-goose", "codex")).expect("key file"),
+    )
+    .expect("json");
+    log.check(
+        stored["auth_mode"] == "chatgpt" && stored["tokens"]["account_id"] == "fake-goose-account",
+        "the held login is a Codex ChatGPT login with Goose's account id",
+    );
+    log.check(!tokens.exists(), "Goose's tokens.json is retired");
+    let retired: Vec<PathBuf> = std::fs::read_dir(tokens.parent().expect("dir"))
+        .expect("dir")
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.file_name().is_some_and(|name| {
+                name.to_string_lossy().starts_with("tokens.json.retired-by-agent-harbor-")
+            })
+        })
+        .collect();
+    log.check(
+        retired.len() == 1 && std::fs::read(&retired[0]).expect("read") == original,
+        "the retired copy is the original file",
+    );
+    log.check(
+        !run.terminal.contains(refresh) && !run.stdout.contains(refresh),
+        "no token is printed",
+    );
+
+    // A Goose key of the held login's name would shadow it for Goose sessions.
+    let (ok, _, stderr) = proxy.ah(
+        &mut log,
+        &["credentials", "add", "goose", "work-goose"],
+        &[
+            ("GOOSE_PROVIDER", "openai"),
+            ("OPENAI_API_KEY", "sk-fake-goose-key"),
+        ],
+    );
+    log.check(
+        !ok && stderr.contains("both would serve"),
+        "add goose refuses the name of the held login",
+    );
+    log.check(
+        proxy.entry("work-goose", AgentSoftware::Goose).await.is_none(),
+        "no Goose account was stored",
+    );
+    // Under another name the key is a plain Goose account.
+    let (ok, _, _) = proxy.ah(
+        &mut log,
+        &["credentials", "add", "goose", "goose-key"],
+        &[
+            ("GOOSE_PROVIDER", "openai"),
+            ("OPENAI_API_KEY", "sk-fake-goose-key"),
+        ],
+    );
+    let key = proxy.entry("goose-key", AgentSoftware::Goose).await;
+    log.check(
+        ok && key.as_ref().is_some_and(|account| account.holder.is_none()),
+        "add goose stores the key as a Goose account",
+    );
+
+    // A second Goose login imported under the held Codex login's name is
+    // refused before custody asks anything or retires Goose's file: the
+    // account it becomes (a Codex login) already exists.
+    let tokens = write_goose_chatgpt_login(proxy, "fake-goose-chatgpt-refresh-0002");
+    let original = std::fs::read(&tokens).expect("read");
+    let run = run_ah_on_pty(
+        proxy,
+        &mut log,
+        &["credentials", "import", "goose", "work-goose"],
+        &UNREACHABLE_TOKEN_ENDPOINTS,
+    );
+    log.check(
+        !run.success && run.prompts == 0 && run.terminal.contains("already exists for codex"),
+        "an import under a taken Codex name is refused before any confirmation",
+    );
+    log.check(
+        std::fs::read(&tokens).expect("read") == original,
+        "Goose's second tokens.json is untouched",
+    );
 }

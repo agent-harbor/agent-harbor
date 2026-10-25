@@ -260,6 +260,16 @@ fn unsupported_agent_reason(agent: AgentSoftware) -> Option<&'static str> {
              trust and login are not the launch's to route (use `cursor-cli`, or list \
              `cursor-gui` in `llm-proxy.direct-agents`)",
         ),
+        // Decision Q56: the Antigravity GUI launcher attaches to the running
+        // Antigravity application (`open -a` only when none runs) and hands
+        // back a poller of that application's language server, so the relay
+        // would wrap the poller while the application's own language server
+        // (its login, network and trust) serves the window.
+        AgentSoftware::Antigravity => Some(
+            "the Antigravity GUI attaches to the running Antigravity application, whose language \
+             server holds its own login, network and trust, not the launch's to route (use \
+             `agy`, or list `antigravity` in `llm-proxy.direct-agents`)",
+        ),
         _ => None,
     }
 }
@@ -837,11 +847,12 @@ pub async fn prepare_agent_command(
     let login_placeholder = relay
         .placeholder
         .as_ref()
-        .filter(|descriptor| !matches!(descriptor, PlaceholderDescriptor::Amp { .. }));
-    let mut config = match login_placeholder {
+        .filter(|descriptor| writes_login_placeholder(descriptor));
+    let config = match login_placeholder {
         Some(_) => held_placeholder::held_login_config(config),
         None => config,
     };
+    let mut config = descriptor_config(agent_software, config, relay.placeholder.as_ref());
     let out_dir = crate::agent_launchers::request_capture_out_dir(agent_software, &session_id);
     // Claude Code's placeholder lives in a directory of its own (its
     // secure-storage directory), which needs nothing from the prepared
@@ -920,6 +931,76 @@ pub async fn prepare_agent_command(
             agent_env: &agent_env,
         },
     )
+}
+
+/// Whether the agent of a session with `descriptor` runs with a placeholder
+/// **login** (a file or `OPENCODE_AUTH_CONTENT` written from it). Amp, and
+/// the endpoint-bound keys of Goose, Qwen Code and Copilot (G9), run with
+/// the remote-mode placeholder key in the environment instead; their
+/// descriptor names the provider, endpoint or session-scoped host only.
+fn writes_login_placeholder(descriptor: &PlaceholderDescriptor) -> bool {
+    !matches!(
+        descriptor,
+        PlaceholderDescriptor::Amp { .. }
+            | PlaceholderDescriptor::GooseKey { .. }
+            | PlaceholderDescriptor::QwenKey { .. }
+            | PlaceholderDescriptor::Copilot {}
+    )
+}
+
+/// G9 (decisions Q53, Q54 and Q57): point the adapter at the account's
+/// provider or endpoint before the agent is prepared, so its own arguments
+/// (`--provider`, `--model`, `--openai-base-url`) follow the account rather
+/// than the device's configuration.
+///
+/// - **Goose on a key:** `GOOSE_PROVIDER` is the account's provider; without
+///   a `--model` the account's recorded model, else Agent Harbor's default
+///   for that provider (the device's own `GOOSE_MODEL` may belong to another
+///   provider).
+/// - **Goose on a held ChatGPT or SuperGrok login:** Goose's `chatgpt_codex`
+///   or `xai_oauth` provider; without a `--model` Agent Harbor's default for
+///   OpenAI or xAI.
+/// - **Qwen Code:** the account's base URL (the adapter then runs Qwen Code in
+///   its `openai` auth type against it); without a `--model` the account's
+///   recorded model.
+fn descriptor_config(
+    agent: AgentSoftware,
+    config: AgentLaunchConfig,
+    descriptor: Option<&PlaceholderDescriptor>,
+) -> AgentLaunchConfig {
+    let chosen = config.model.clone().filter(|model| !model.trim().is_empty());
+    let goose = |config: AgentLaunchConfig, provider: &str, model: String| {
+        config
+            .env("GOOSE_PROVIDER", provider.to_string())
+            .model(chosen.clone().unwrap_or(model))
+    };
+    match (agent, descriptor) {
+        (AgentSoftware::Goose, Some(PlaceholderDescriptor::GooseKey { provider, model })) => {
+            let model = model
+                .clone()
+                .unwrap_or_else(|| ah_domain_types::model_defaults::provider_model(provider));
+            goose(config, provider, model)
+        }
+        (AgentSoftware::Goose, Some(PlaceholderDescriptor::CodexChatgpt { .. })) => goose(
+            config,
+            ah_credentials::goose_login::CHATGPT_PROVIDER,
+            ah_domain_types::model_defaults::provider_model("openai"),
+        ),
+        (AgentSoftware::Goose, Some(PlaceholderDescriptor::GrokOidc { .. })) => goose(
+            config,
+            ah_credentials::goose_login::XAI_PROVIDER,
+            ah_domain_types::model_defaults::provider_model("xai"),
+        ),
+        (AgentSoftware::Qwen, Some(PlaceholderDescriptor::QwenKey { base_url, model })) => {
+            let mut config = config;
+            config.api_server = Some(base_url.clone());
+            match (chosen, model) {
+                (None, Some(model)) => config.model(model.clone()),
+                _ => config,
+            }
+        }
+        _ => config,
+    }
 }
 
 /// How the agent of a session with a placeholder login is given it: a
@@ -1055,6 +1136,65 @@ const GEMINI_REMOTE_ROUTING_REMOVALS: &[&str] = &[
     "GEMINI_FORCE_ENCRYPTED_FILE_STORAGE",
     "GEMINI_CLI_HOME",
 ];
+
+/// The variables every remote-mode Goose launch removes besides the
+/// credential variables (decision Q53, read from Goose 1.50.1): OpenAI's
+/// alternative base URL and path, which outrank `OPENAI_HOST` in the
+/// adapter, and the root that relocates Goose's configuration (the adapter
+/// removes it too).
+const GOOSE_REMOTE_ROUTING_REMOVALS: &[&str] = &[
+    "OPENAI_BASE_URL",
+    "OPENAI_API_BASE",
+    "OPENAI_BASE_PATH",
+    "GOOSE_PATH_ROOT",
+];
+
+/// Goose's switch that keeps its secrets in `secrets.yaml` rather than the OS
+/// keyring (Goose 1.50.1 `config/base.rs`).
+const GOOSE_DISABLE_KEYRING_ENV: &str = "GOOSE_DISABLE_KEYRING";
+
+/// Goose's extra root CA variable (`GOOSE_CA_CERT_PATH`, Goose 1.50.1
+/// `config/tls.rs`): added to its provider client's roots on every platform,
+/// so Goose trusts the proxy's CA per process on macOS too, where its
+/// platform verifier ignores `SSL_CERT_FILE`.
+pub(crate) const GOOSE_CA_CERT_PATH_ENV: &str = "GOOSE_CA_CERT_PATH";
+
+/// The variables every remote-mode Qwen Code launch removes (decision Q54,
+/// read from Qwen Code 0.23.4): `QWEN_OAUTH` selects the discontinued Qwen
+/// OAuth and `DASHSCOPE_PROXY_BASE_URL` names another DashScope endpoint.
+const QWEN_REMOTE_ROUTING_REMOVALS: &[&str] = &["QWEN_OAUTH", "DASHSCOPE_PROXY_BASE_URL"];
+
+/// The variables every remote-mode Copilot CLI launch removes (decision
+/// Q55, read from Copilot CLI 1.0.40): its other GitHub token sources (an
+/// askpass helper, HMAC and Copilot API tokens), its GitHub and API host
+/// overrides, the GitHub MCP server override, and its bring-your-own-key
+/// provider (which would take the session to another endpoint and is not
+/// served).
+const COPILOT_REMOTE_ROUTING_REMOVALS: &[&str] = &[
+    "GH_TOKEN",
+    "GITHUB_TOKEN",
+    "GITHUB_COPILOT_TOKEN",
+    "GITHUB_ASKPASS",
+    "CAPI_HMAC_KEY",
+    "COPILOT_HMAC_KEY",
+    "GITHUB_COPILOT_API_TOKEN",
+    "COPILOT_API_URL",
+    "COPILOT_GH_HOST",
+    "GH_HOST",
+    "COPILOT_DEBUG_GITHUB_API_URL",
+    "GITHUB_MCP_URL_OVERRIDE",
+    "COPILOT_OFFLINE",
+    "COPILOT_PROVIDER_BASE_URL",
+    "COPILOT_PROVIDER_TYPE",
+    "COPILOT_PROVIDER_API_KEY",
+    "COPILOT_PROVIDER_BEARER_TOKEN",
+];
+
+/// The Copilot CLI flag a remote-mode launch adds: Copilot's built-in GitHub
+/// MCP server presents the account's token to `api.githubcopilot.com/mcp`,
+/// which acts on the account's repositories; the proxy refuses that path
+/// (decision Q42), and the flag keeps Copilot from trying.
+const COPILOT_DISABLE_BUILTIN_MCPS: &str = "--disable-builtin-mcps";
 
 /// cursor-agent's credential-store selector (`AGENT_CLI_CREDENTIAL_STORE`:
 /// `file`, `memory`, else the platform default, the macOS Keychain or
@@ -1270,6 +1410,9 @@ fn wrap_in_relay(
     args.push("--".into());
     args.push(std_prepared.get_program().to_os_string());
     args.extend(std_prepared.get_args().map(std::ffi::OsStr::to_os_string));
+    if agent == AgentSoftware::Copilot {
+        args.push(COPILOT_DISABLE_BUILTIN_MCPS.into());
+    }
 
     let mut relay_command = tokio::process::Command::new(proxy_bin);
     relay_command.args(args);
@@ -1295,6 +1438,12 @@ fn wrap_in_relay(
     // set to the CA, so a bundle the operator exported cannot take its place.
     if agent == AgentSoftware::Grok {
         relay_command.env(GROK_EXTRA_CA_BUNDLE_ENV, &ca_copy);
+    }
+    // Goose (decision Q53) adds `GOOSE_CA_CERT_PATH` to its provider
+    // client's roots on every platform; its platform verifier ignores
+    // `SSL_CERT_FILE` on macOS.
+    if agent == AgentSoftware::Goose {
+        relay_command.env(GOOSE_CA_CERT_PATH_ENV, &ca_copy);
     }
     // A held login: no credential variable at all (Codex would prefer an
     // API key over the placeholder login), and the agent reads its
@@ -1363,6 +1512,41 @@ fn agent_environment_overrides(agent: AgentSoftware) -> Vec<(&'static str, Optio
         for var in role.vars {
             overrides.push((var, Some(PROXY_PLACEHOLDER_API_KEY)));
         }
+    }
+    match agent {
+        // Goose (decision Q53): every served provider's key variable holds
+        // the placeholder (the account's provider, `GOOSE_PROVIDER`, picks
+        // one), every provider host variable its default, so a host or key
+        // of the device's Goose configuration cannot take the session
+        // around the proxy, and Goose keeps its secrets out of the OS
+        // keyring, which holds the device's own keys.
+        AgentSoftware::Goose => {
+            for provider in ah_credentials::endpoint_keys::GooseProvider::ALL {
+                overrides.push((provider.key_env(), Some(PROXY_PLACEHOLDER_API_KEY)));
+                let (host_env, default) = provider.host_env();
+                overrides.push((host_env, Some(default)));
+            }
+            overrides.extend(GOOSE_REMOTE_ROUTING_REMOVALS.iter().map(|name| (*name, None)));
+            overrides.push((GOOSE_DISABLE_KEYRING_ENV, Some("1")));
+        }
+        // Qwen Code (decision Q54): its OAuth switch and DashScope proxy
+        // variable would take the session off the account's endpoint.
+        AgentSoftware::Qwen => {
+            overrides.extend(QWEN_REMOTE_ROUTING_REMOVALS.iter().map(|name| (*name, None)));
+        }
+        // Copilot CLI (decision Q55): only the placeholder token, which
+        // Copilot sends to `api.githubcopilot.com` without contacting
+        // `api.github.com`; its other token, host and provider variables
+        // are removed (they come after the role placeholders above, so they
+        // win).
+        AgentSoftware::Copilot => {
+            overrides.extend(COPILOT_REMOTE_ROUTING_REMOVALS.iter().map(|name| (*name, None)));
+            overrides.push((
+                ah_credentials::copilot_login::TOKEN_ENV,
+                Some(ah_credentials::copilot_login::PLACEHOLDER_TOKEN),
+            ));
+        }
+        _ => {}
     }
     overrides.push((RECORD_LLM_PROXY_ENV, None));
     overrides.push(("AH_REQUEST_CAPTURE_ACTIVE", Some("1")));
@@ -1443,6 +1627,17 @@ mod tests {
             resolve_with(Some(&config), None, AgentSoftware::CursorCli).expect("cursor-cli"),
             Resolution::Remote(_)
         ));
+        // Decision Q56: the Antigravity GUI is refused alike, naming why and
+        // what to use instead; agy (the CLI) is served.
+        let gui = resolve_with(Some(&config), None, AgentSoftware::Antigravity)
+            .expect_err("the Antigravity GUI is refused")
+            .to_string();
+        assert!(
+            gui.contains("running Antigravity application")
+                && gui.contains("`agy`")
+                && gui.contains("direct-agents"),
+            "{gui}"
+        );
     }
 
     /// Decision Q31: a listed agent is not routed, so even the agents remote
@@ -1733,6 +1928,166 @@ mod tests {
             !codex.iter().any(|(name, _)| *name == "AGENT_CLI_CREDENTIAL_STORE"),
             "only cursor-agent's launch selects its credential store"
         );
+    }
+
+    /// G9 (decisions Q53-Q55): a remote Goose launch carries the placeholder
+    /// in every served provider's key variable and the default host in
+    /// every host variable, keeps Goose off the OS keyring; a Qwen Code
+    /// launch drops its OAuth and DashScope overrides; a Copilot launch runs
+    /// on the `openshell:resolve:env:` placeholder only, every other token
+    /// and host variable removed after the role placeholders.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn g9_environment_overrides_point_each_agent_at_the_proxy() {
+        let last = |overrides: &[(&'static str, Option<&'static str>)], name: &str| {
+            overrides.iter().rev().find(|(n, _)| *n == name).map(|(_, v)| *v)
+        };
+        let goose = agent_environment_overrides(AgentSoftware::Goose);
+        for provider in ah_credentials::endpoint_keys::GooseProvider::ALL {
+            assert_eq!(
+                last(&goose, provider.key_env()),
+                Some(Some(PROXY_PLACEHOLDER_API_KEY)),
+                "{provider:?}"
+            );
+            let (host_env, default) = provider.host_env();
+            assert_eq!(last(&goose, host_env), Some(Some(default)), "{host_env}");
+        }
+        for name in ["OPENAI_BASE_URL", "OPENAI_API_BASE", "OPENAI_BASE_PATH"] {
+            assert_eq!(last(&goose, name), Some(None), "{name}");
+        }
+        assert_eq!(last(&goose, "GOOSE_DISABLE_KEYRING"), Some(Some("1")));
+        // Every other agent's credential is still removed.
+        assert_eq!(last(&goose, "GH_TOKEN"), Some(None));
+
+        let qwen = agent_environment_overrides(AgentSoftware::Qwen);
+        assert_eq!(last(&qwen, "QWEN_OAUTH"), Some(None));
+        assert_eq!(last(&qwen, "DASHSCOPE_PROXY_BASE_URL"), Some(None));
+        assert_eq!(
+            last(&qwen, "OPENAI_API_KEY"),
+            Some(Some(PROXY_PLACEHOLDER_API_KEY))
+        );
+
+        let copilot = agent_environment_overrides(AgentSoftware::Copilot);
+        assert_eq!(
+            last(&copilot, "COPILOT_GITHUB_TOKEN"),
+            Some(Some(ah_credentials::copilot_login::PLACEHOLDER_TOKEN))
+        );
+        for name in [
+            "GH_TOKEN",
+            "GITHUB_TOKEN",
+            "COPILOT_PROVIDER_API_KEY",
+            "COPILOT_PROVIDER_BASE_URL",
+            "COPILOT_API_URL",
+            "GH_HOST",
+            "COPILOT_GH_HOST",
+            "GITHUB_ASKPASS",
+            "GITHUB_MCP_URL_OVERRIDE",
+        ] {
+            assert_eq!(
+                last(&copilot, name),
+                Some(None),
+                "{name} is removed for Copilot"
+            );
+        }
+        // Only the agent's own launch carries its overrides.
+        assert!(
+            last(
+                &agent_environment_overrides(AgentSoftware::Codex),
+                "GOOSE_DISABLE_KEYRING"
+            )
+            .is_none()
+        );
+    }
+
+    /// G9 (decisions Q53, Q54): the descriptor points the adapter at the
+    /// account's provider or endpoint; an explicit `--model` wins over the
+    /// account's, which wins over Agent Harbor's default for the provider.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn endpoint_key_descriptors_configure_the_adapter() {
+        let base = || AgentLaunchConfig::new(std::env::temp_dir());
+        let goose = PlaceholderDescriptor::GooseKey {
+            provider: "anthropic".into(),
+            model: Some("claude-sonnet-4-5".into()),
+        };
+        let config = descriptor_config(AgentSoftware::Goose, base(), Some(&goose));
+        assert_eq!(config.model.as_deref(), Some("claude-sonnet-4-5"));
+        assert!(
+            config
+                .env_vars
+                .iter()
+                .any(|(name, value)| name == "GOOSE_PROVIDER" && value == "anthropic")
+        );
+        let chosen = descriptor_config(
+            AgentSoftware::Goose,
+            base().model("claude-opus-4-1"),
+            Some(&goose),
+        );
+        assert_eq!(chosen.model.as_deref(), Some("claude-opus-4-1"));
+        let bare = PlaceholderDescriptor::GooseKey {
+            provider: "xai".into(),
+            model: None,
+        };
+        assert_eq!(
+            descriptor_config(AgentSoftware::Goose, base(), Some(&bare)).model,
+            Some(ah_domain_types::model_defaults::provider_model("xai"))
+        );
+
+        let qwen = PlaceholderDescriptor::QwenKey {
+            base_url: "https://dashscope-intl.aliyuncs.com/compatible-mode/v1".into(),
+            model: Some("qwen3-coder-plus".into()),
+        };
+        let config = descriptor_config(AgentSoftware::Qwen, base(), Some(&qwen));
+        assert_eq!(
+            config.api_server.as_deref(),
+            Some("https://dashscope-intl.aliyuncs.com/compatible-mode/v1")
+        );
+        assert_eq!(config.model.as_deref(), Some("qwen3-coder-plus"));
+        // No descriptor, or a login's: unchanged.
+        let untouched = descriptor_config(
+            AgentSoftware::Copilot,
+            base(),
+            Some(&PlaceholderDescriptor::Copilot {}),
+        );
+        assert!(untouched.api_server.is_none() && untouched.model.is_none());
+        for descriptor in [&goose, &qwen, &PlaceholderDescriptor::Copilot {}] {
+            assert!(!writes_login_placeholder(descriptor));
+        }
+        assert!(writes_login_placeholder(
+            &PlaceholderDescriptor::gemini_google()
+        ));
+
+        // Decision Q57: a Goose session on a held ChatGPT or SuperGrok login
+        // runs Goose's `chatgpt_codex` or `xai_oauth` provider; the same
+        // descriptor leaves another agent's configuration alone.
+        let chatgpt = PlaceholderDescriptor::CodexChatgpt {
+            account_id: None,
+            plan_type: None,
+        };
+        let config = descriptor_config(AgentSoftware::Goose, base(), Some(&chatgpt));
+        assert!(
+            config
+                .env_vars
+                .iter()
+                .any(|(name, value)| name == "GOOSE_PROVIDER" && value == "chatgpt_codex")
+        );
+        assert_eq!(
+            config.model,
+            Some(ah_domain_types::model_defaults::provider_model("openai"))
+        );
+        let grok = PlaceholderDescriptor::GrokOidc {
+            issuer: "https://auth.x.ai".into(),
+            client_id: "client".into(),
+        };
+        assert!(
+            descriptor_config(AgentSoftware::Goose, base(), Some(&grok))
+                .env_vars
+                .iter()
+                .any(|(name, value)| name == "GOOSE_PROVIDER" && value == "xai_oauth")
+        );
+        let codex = descriptor_config(AgentSoftware::Codex, base(), Some(&chatgpt));
+        assert!(codex.env_vars.is_empty() && codex.model.is_none());
+        assert!(writes_login_placeholder(&chatgpt));
     }
 
     /// Decision Q45: cursor-agent's session configuration directory forces

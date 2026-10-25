@@ -758,6 +758,19 @@ push` syncs it by default
    Q45-Q47). The Cursor GUI is not routed: remote mode refuses a `cursor-gui`
    launch.
 
+   ✓ **Goose, Qwen Code and Copilot CLI accounts** (G9, decisions Q53-Q55 and Q57,
+   [Remote-LLM-Proxy-Goose-Qwen-Copilot.md](Remote-LLM-Proxy-Goose-Qwen-Copilot.md)).
+   A Goose account is one key of an API-key provider (`openai`, `anthropic`,
+   `google`, `xai`, `openrouter`) and a Qwen Code account a key and its
+   endpoint (DashScope, the Coding Plan or OpenAI); the proxy presents each on
+   that provider's or endpoint's host only, and the device's agent runs that
+   provider or endpoint with the placeholder key; Goose's ChatGPT and SuperGrok
+   logins are held logins of the Codex and grok families (Q57). A Copilot account is a
+   `gho_` or `github_pat_` GitHub token, presented on `api.githubcopilot.com`
+   only in place of the device's `openshell:resolve:env:` placeholder. The
+   Antigravity GUI is not routed: remote mode refuses an `antigravity` launch
+   (Q56).
+
    ✓ **Held logins.** A Codex ChatGPT, `grok login` OIDC, Amp OAuth
    (WorkOS) or Claude Code claude.ai (`claudeAiOauth`, decision Q40) login
    that the proxy host has taken into custody (`ah credentials add` or `import`

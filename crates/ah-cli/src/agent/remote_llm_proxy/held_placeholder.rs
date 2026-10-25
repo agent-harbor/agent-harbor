@@ -260,6 +260,9 @@ pub(crate) fn write_placeholder_home(
         "the remote LLM proxy described a held login this agent cannot use; the launch is \
          refused",
     )?;
+    if agent == AgentSoftware::Goose {
+        return write_goose_placeholder_home(prepared, descriptor, out_dir, now);
+    }
     let login = match placeholder_lifetime_override() {
         Some(lifetime) => descriptor.native_login_expiring(now, lifetime),
         None => descriptor.native_login(now),
@@ -298,6 +301,83 @@ pub(crate) fn write_placeholder_home(
     write_private_file(&dir.join(login_file), &bytes)?;
     Ok(PlaceholderHome {
         vars: vec![(var, dir.clone())],
+        dir,
+    })
+}
+
+/// Goose's variable relocating its configuration, data and state directories
+/// to `<root>/config`, `<root>/data` and `<root>/state` (Goose 1.50.1
+/// `config/paths.rs`).
+pub(crate) const GOOSE_PATH_ROOT_ENV: &str = "GOOSE_PATH_ROOT";
+
+/// [`write_placeholder_home`] for Goose on a held ChatGPT or SuperGrok login
+/// (decision Q57): a session-scoped `GOOSE_PATH_ROOT` whose `config`
+/// directory links every entry of the configuration directory the adapter
+/// prepared except the logins of Goose's `chatgpt_codex` and `xai_oauth`
+/// providers, and holds the placeholder `tokens.json` of the login's
+/// provider; `data` and `state` link the prepared data and state
+/// directories, so Goose's sessions and logs stay where they were.
+fn write_goose_placeholder_home(
+    prepared: &std::process::Command,
+    descriptor: &PlaceholderDescriptor,
+    out_dir: &Path,
+    now: chrono::DateTime<chrono::Utc>,
+) -> anyhow::Result<PlaceholderHome> {
+    let lifetime = placeholder_lifetime_override()
+        .unwrap_or(ah_credentials::held_placeholder::PLACEHOLDER_LIFETIME);
+    let (provider, tokens) = descriptor.goose_tokens_expiring(now, lifetime).ok_or_else(|| {
+        anyhow::anyhow!(
+            "the remote LLM proxy described a {} login, which Goose cannot use",
+            descriptor.shape()
+        )
+    })?;
+    let bytes = serde_json::to_vec_pretty(&tokens).context("serialise the placeholder login")?;
+    let home = command_env(prepared, "HOME").filter(|home| !home.is_empty()).map(PathBuf::from);
+    let xdg = |name: &str, default: &str| {
+        command_env(prepared, name)
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+            .filter(|dir| dir.is_absolute())
+            .or_else(|| home.as_ref().map(|home| home.join(default)))
+            .map(|dir| dir.join("goose"))
+    };
+    let root = session_root(prepared, out_dir);
+    let dir = root.join(format!("held-login-{}", uuid::Uuid::new_v4().simple()));
+    create_private_dir(&dir)?;
+    let config = dir.join("config");
+    create_private_dir(&config)?;
+    #[cfg(unix)]
+    {
+        if let Some(source) = xdg("XDG_CONFIG_HOME", ".config") {
+            link_entries(&source, &config, |name| {
+                [
+                    ah_credentials::goose_login::CHATGPT_PROVIDER,
+                    ah_credentials::goose_login::XAI_PROVIDER,
+                ]
+                .contains(&name)
+            })?;
+        }
+        for (name, variable, default) in [
+            ("data", "XDG_DATA_HOME", ".local/share"),
+            ("state", "XDG_STATE_HOME", ".local/state"),
+        ] {
+            if let Some(source) = xdg(variable, default) {
+                std::fs::create_dir_all(&source)
+                    .with_context(|| format!("create {}", source.display()))?;
+                std::os::unix::fs::symlink(&source, dir.join(name)).with_context(|| {
+                    format!("link {} into the session Goose root", source.display())
+                })?;
+            }
+        }
+    }
+    let provider_dir = config.join(provider);
+    create_private_dir(&provider_dir)?;
+    write_private_file(
+        &provider_dir.join(ah_credentials::goose_login::TOKENS_FILE),
+        &bytes,
+    )?;
+    Ok(PlaceholderHome {
+        vars: vec![(GOOSE_PATH_ROOT_ENV, dir.clone())],
         dir,
     })
 }
@@ -736,6 +816,89 @@ mod tests {
             write_placeholder_home(&prepared, AgentSoftware::Codex, &descriptor, &out, now())
                 .expect("second");
         assert_ne!(second.dir, home.dir);
+    }
+
+    /// Decision Q57: a Goose session on a held ChatGPT login gets a
+    /// session-scoped `GOOSE_PATH_ROOT` whose `config` links the prepared
+    /// Goose configuration but never Goose's own `chatgpt_codex` or
+    /// `xai_oauth` logins, holds the placeholder `tokens.json` (mode `0600`),
+    /// and whose `data` and `state` are the prepared directories.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn goose_placeholder_root_holds_the_placeholder_and_never_the_own_logins() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let home_dir = temp.path().join("home");
+        let config = home_dir.join(".config/goose");
+        std::fs::create_dir_all(config.join("chatgpt_codex")).expect("own login dir");
+        std::fs::write(config.join("config.yaml"), "GOOSE_MODE: auto\n").expect("config");
+        std::fs::write(
+            config.join("chatgpt_codex/tokens.json"),
+            "{\"refresh_token\":\"own\"}",
+        )
+        .expect("own login");
+        let mut prepared = std::process::Command::new("goose");
+        prepared
+            .env("HOME", &home_dir)
+            .env("XDG_CONFIG_HOME", home_dir.join(".config"))
+            .env("XDG_DATA_HOME", home_dir.join(".local/share"))
+            .env("XDG_STATE_HOME", home_dir.join(".local/state"));
+        let descriptor = PlaceholderDescriptor::CodexChatgpt {
+            account_id: Some("workspace-1".into()),
+            plan_type: None,
+        };
+        let out = temp.path().join("out");
+        let root =
+            write_placeholder_home(&prepared, AgentSoftware::Goose, &descriptor, &out, now())
+                .expect("goose root");
+        assert_eq!(root.vars, vec![(GOOSE_PATH_ROOT_ENV, root.dir.clone())]);
+        let tokens_path = root.dir.join("config/chatgpt_codex/tokens.json");
+        assert!(!std::fs::symlink_metadata(&tokens_path).expect("tokens").is_symlink());
+        assert_eq!(
+            std::fs::metadata(&tokens_path).expect("tokens").permissions().mode() & 0o777,
+            0o600
+        );
+        let tokens: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&tokens_path).expect("read")).expect("json");
+        assert_eq!(tokens["refresh_token"], PLACEHOLDER_REFRESH_TOKEN);
+        assert_eq!(tokens["account_id"], "workspace-1");
+        assert!(is_placeholder_login(AgentSoftware::Goose, &tokens));
+        assert_eq!(
+            std::fs::read_link(root.dir.join("config/config.yaml")).expect("link"),
+            config.join("config.yaml")
+        );
+        for (name, target) in [
+            ("data", home_dir.join(".local/share/goose")),
+            ("state", home_dir.join(".local/state/goose")),
+        ] {
+            assert_eq!(
+                std::fs::read_link(root.dir.join(name)).expect("link"),
+                target
+            );
+            assert!(target.is_dir());
+        }
+        // The device's own login is untouched and never linked.
+        assert_eq!(
+            std::fs::read_to_string(config.join("chatgpt_codex/tokens.json")).expect("own"),
+            "{\"refresh_token\":\"own\"}"
+        );
+        // An xAI login gets its own provider's file; another login none.
+        let grok = PlaceholderDescriptor::GrokOidc {
+            issuer: "https://auth.x.ai".into(),
+            client_id: "client".into(),
+        };
+        let root = write_placeholder_home(&prepared, AgentSoftware::Goose, &grok, &out, now())
+            .expect("xai root");
+        assert!(root.dir.join("config/xai_oauth/tokens.json").is_file());
+        assert!(
+            write_placeholder_home(
+                &prepared,
+                AgentSoftware::Goose,
+                &PlaceholderDescriptor::agy_google(),
+                &out,
+                now()
+            )
+            .is_err()
+        );
     }
 
     /// Decision Q48: Gemini CLI's session home links the prepared home and

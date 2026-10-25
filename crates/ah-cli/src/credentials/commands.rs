@@ -923,6 +923,18 @@ pub enum AgentKind {
     /// on a terminal); `import` reads Amp's `secrets.json` (an OAuth login
     /// only on the remote LLM proxy host, which takes it into custody).
     Amp,
+    /// Goose: `add` stores one API-key provider's key from the environment
+    /// (`GOOSE_PROVIDER`, `<PROVIDER>_API_KEY`, `GOOSE_MODEL`); `import` reads
+    /// Goose's configured provider and its key (environment, `secrets.yaml`,
+    /// OS keyring).
+    Goose,
+    /// Qwen Code: `add` stores `OPENAI_API_KEY` for `OPENAI_BASE_URL`
+    /// (default DashScope's); `import` reads `settings.json` `security.auth`.
+    Qwen,
+    /// GitHub Copilot CLI: `add` stores the GitHub token of
+    /// `COPILOT_GITHUB_TOKEN` / `GH_TOKEN` / `GITHUB_TOKEN`; `import` reads
+    /// Copilot's plaintext `config.json` login.
+    Copilot,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -2661,6 +2673,7 @@ async fn add_account(
     if registry.is_alias_taken(&account_name).await {
         anyhow::bail!("'{}' is already used as an alias", account_name);
     }
+    refuse_family_name_conflict(&registry, &account_name, agent_software).await?;
 
     // On the remote LLM proxy's credential store a Codex ChatGPT or Grok
     // OIDC login is taken into custody (`specs/Remote-LLM-Proxy-Held-Login-Custody.md` § How a
@@ -2682,6 +2695,26 @@ async fn add_account(
             "`ah credentials add opencode` is not supported: sign in with `opencode auth login` \
              (or `/connect` in OpenCode), then run `ah credentials import opencode`"
         ),
+        // G9 (decisions Q53-Q55): a Goose or Qwen Code API key with its
+        // endpoint, or Copilot's GitHub token, supplied by the operator in the
+        // environment; no login flow runs.
+        AgentKind::Goose | AgentKind::Qwen | AgentKind::Copilot => {
+            use crate::credentials::endpoint_accounts as endpoint;
+            let payload = match agent {
+                AgentKind::Goose => endpoint::goose_add_payload(&endpoint::process_env)?,
+                AgentKind::Qwen => endpoint::qwen_add_payload(&endpoint::process_env)?,
+                _ => endpoint::copilot_add_payload(&endpoint::process_env)?,
+            };
+            crate::credentials::AcquisitionService::new(config.clone())
+                .store_supplied(
+                    &account_name,
+                    agent_software,
+                    payload,
+                    encrypted,
+                    passphrase,
+                )
+                .await?
+        }
         // An Amp API key, supplied by the operator (G6): no login flow runs.
         AgentKind::Amp => {
             let payload = crate::credentials::amp::api_key_payload_for_add()?;
@@ -2898,6 +2931,37 @@ fn cursor_api_key_from_env() -> anyhow::Result<Option<String>> {
     Ok(key)
 }
 
+/// Refuse a new `agent` account named `name` that a held login of a family
+/// would shadow, or be shadowed by, for the sessions it serves: a Goose
+/// account and a held Codex or grok login of one name both serve Goose
+/// sessions, which name their account by name only (decisions Q39 and Q57,
+/// [`ah_credentials::held::family_name_conflict`]). Nothing is stored before
+/// this check.
+async fn refuse_family_name_conflict(
+    registry: &AccountRegistry,
+    name: &str,
+    agent: ah_credentials::AgentSoftware,
+) -> Result<()> {
+    if !ah_credentials::held::serves_held_families(agent) {
+        return Ok(());
+    }
+    if let Some(other) = ah_credentials::held::family_name_conflict(
+        &registry.all_accounts().await,
+        name,
+        agent,
+        false,
+    ) {
+        anyhow::bail!(
+            "Account '{}' already exists for {} agent, and both would serve {} sessions, which \
+             name their account by name only; pass another NAME (nothing was stored)",
+            name,
+            other.agent.cli_arg(),
+            agent.cli_arg()
+        );
+    }
+    Ok(())
+}
+
 /// Convert CLI AgentKind to AgentSoftware
 fn agent_kind_to_software(agent: &AgentKind) -> ah_credentials::AgentSoftware {
     match agent {
@@ -2910,6 +2974,9 @@ fn agent_kind_to_software(agent: &AgentKind) -> ah_credentials::AgentSoftware {
         AgentKind::Antigravity => ah_credentials::AgentSoftware::Antigravity,
         AgentKind::Opencode => ah_credentials::AgentSoftware::Opencode,
         AgentKind::Amp => ah_credentials::AgentSoftware::Amp,
+        AgentKind::Goose => ah_credentials::AgentSoftware::Goose,
+        AgentKind::Qwen => ah_credentials::AgentSoftware::Qwen,
+        AgentKind::Copilot => ah_credentials::AgentSoftware::Copilot,
     }
 }
 
@@ -2964,6 +3031,7 @@ async fn import_account(
     if registry.is_alias_taken(&account_name).await {
         anyhow::bail!("'{}' is already used as an alias", account_name);
     }
+    refuse_family_name_conflict(&registry, &account_name, agent_software).await?;
 
     // Read credentials from the system using agent-specific logic
     let proxy_device = proxy_store_device_for(config, agent_software);
@@ -3041,12 +3109,51 @@ async fn import_account(
         }
         // Imported above, one account per login (`import_opencode`).
         AgentKind::Opencode => anyhow::bail!("OpenCode logins are imported per login"),
+        // G9 (decisions Q53-Q55): the key or token the agent itself holds.
+        // Goose's ChatGPT and SuperGrok logins become held Codex and grok
+        // logins on the proxy's store (decision Q57).
+        AgentKind::Goose => {
+            crate::credentials::endpoint_accounts::goose_import_payload_here(
+                ah_credentials::proxy_store::proxy_store_device(config).is_some(),
+            )
+            .await?
+        }
+        AgentKind::Qwen => (
+            crate::credentials::endpoint_accounts::qwen_import_payload_here()?,
+            ah_credentials::AgentSoftware::Qwen,
+        ),
+        AgentKind::Copilot => (
+            crate::credentials::endpoint_accounts::copilot_import_payload_here()?,
+            ah_credentials::AgentSoftware::Copilot,
+        ),
         // Amp's login for its server; an OAuth login only on the proxy's
         // store, which takes it into custody below (G6).
         AgentKind::Amp => (
             crate::credentials::amp::import_payload(proxy_device.is_some()).await?,
             ah_credentials::AgentSoftware::Amp,
         ),
+    };
+
+    // `import goose` of Goose's ChatGPT or SuperGrok login stores a Codex or
+    // grok login (decision Q57): the proxy store's custody applies to the
+    // agent the account becomes.
+    let proxy_device = if agent_software == agent_kind_to_software(&agent) {
+        proxy_device
+    } else {
+        // The name was checked for the agent asked for; the account becomes
+        // another agent's, so it is checked again before custody retires
+        // anything.
+        if !registry.is_name_available_for_agent(&account_name, &agent_software).await {
+            anyhow::bail!(
+                "Account '{}' already exists for {} agent; pass another NAME (nothing was \
+                 imported)",
+                account_name,
+                agent_software.cli_arg()
+            );
+        }
+        let device = proxy_store_device_for(config, agent_software);
+        refuse_encrypted_on_proxy_store(device.as_deref(), encrypted, agent_software)?;
+        device
     };
 
     // A remote-proxy placeholder login carries no credential: the proxy host
@@ -4825,7 +4932,12 @@ async fn finish_with_custody(
              name their account by name only; pass another NAME (nothing was {action})",
             account.name,
             other.agent.cli_arg(),
-            ah_credentials::AgentSoftware::Opencode.cli_arg(),
+            match other.agent {
+                ah_credentials::AgentSoftware::Goose | ah_credentials::AgentSoftware::Opencode => {
+                    other.agent.cli_arg()
+                }
+                _ => "OpenCode and Goose",
+            },
         );
     }
     let sha = ah_credentials::custody::refresh_token_sha256(account.agent, &payload)

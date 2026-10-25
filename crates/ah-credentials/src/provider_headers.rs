@@ -621,9 +621,13 @@ pub fn cursor_credential_info(credentials: &serde_json::Value) -> Option<Credent
         .map(CredentialInfo::api_key)
 }
 
-/// A GitHub Copilot account: an OAuth / GitHub token (bearer).
+/// A GitHub Copilot account: an OAuth / GitHub token (bearer): the
+/// `COPILOT_GITHUB_TOKEN` that `ah credentials add copilot` / `import
+/// copilot` and the Copilot token minting store (G9, decision Q55), else the
+/// older spellings and a Copilot CLI `config.json`.
 pub fn copilot_credential_info(credentials: &serde_json::Value) -> Option<CredentialInfo> {
-    json_string_at(credentials, &["oauth_token"])
+    json_string_at(credentials, &[crate::copilot_login::TOKEN_ENV])
+        .or_else(|| json_string_at(credentials, &["oauth_token"]))
         .or_else(|| json_string_at(credentials, &["access_token"]))
         .or_else(|| json_string_at(credentials, &["github_token"]))
         .or_else(|| json_string_at(credentials, &["GITHUB_TOKEN"]))
@@ -634,6 +638,11 @@ pub fn copilot_credential_info(credentials: &serde_json::Value) -> Option<Creden
 /// The token of the logged-in user in a Copilot CLI config payload
 /// (`copilot_tokens` keyed by `<host>:<login>`).
 fn copilot_token_from_config(credentials: &serde_json::Value) -> Option<String> {
+    // Copilot CLI 1.0.40's `copilotTokens` / `lastLoggedInUser` (and
+    // 1.0.21's spelling), `github.com` logins only.
+    if let Some(token) = crate::copilot_login::config_token(credentials) {
+        return Some(token);
+    }
     let tokens = credentials.get("copilot_tokens")?.as_object()?;
 
     if let Some(login) = credentials.get("last_logged_in_user").and_then(|value| value.as_str()) {
