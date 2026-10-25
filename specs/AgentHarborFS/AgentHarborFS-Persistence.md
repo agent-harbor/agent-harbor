@@ -287,7 +287,11 @@ mocks:
 
 Opening a store:
 
-1. Take `store.lock` exclusively; fail if another process holds it.
+1. Take `store.lock` exclusively; fail if another process holds it. Closing
+   a store unlocks `store.lock` explicitly rather than only closing it: the
+   lock belongs to the open file, which a child the process forks shares
+   until its `exec` closes it, so a store closed by closing the file alone
+   could briefly still read as owned.
 2. Check the format version and the configuration fingerprint.
 3. Load the metadata; the identifier high-water marks resume above every
    identifier ever issued.
