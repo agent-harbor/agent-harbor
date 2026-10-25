@@ -2350,12 +2350,14 @@ const SDS8_SENTINEL: &str = "SDS8 sandbox sentinel the indigo bittern calls twic
 /// both postures, a session granted `llm-chat-history` finds a sentinel
 /// conversation through `ah history search` and through the `ah mcp
 /// history` tool `history_search`, while the history database and its key
-/// file read as empty inside the sandbox (they are hidden). A session
-/// without the grant gets `403` on both surfaces and none of the content.
+/// file read as empty inside the sandbox (they are hidden), and the daemon's
+/// main (GUI) listener cannot be reached: naming the session listener's port
+/// opens no other. A session without the grant gets `403` on both surfaces
+/// and none of the content.
 ///
-/// Negative control: on the host the database has its SQLite header and the
-/// key file is not empty, so `db-hidden` and `key-hidden` are the sandbox's
-/// doing.
+/// Negative controls: on the host the database has its SQLite header, the
+/// key file is not empty and the GUI listener answers the granted token, so
+/// `db-hidden`, `key-hidden` and `gui-unreachable` are the sandbox's doing.
 ///
 /// Falsifying mutation (applied 2026-10-25, reverted): not naming the
 /// session listener's port among the sandbox's host loopback exceptions
@@ -2389,7 +2391,7 @@ fn e2e_sandboxed_agent_reaches_granted_source_only_through_daemon() {
             .with_store(ah_local_db::KeyStoreSource::Absent)
             .with_key_file(Some(key_path.clone())),
     );
-    let (session_url, granted_token, ungranted_token) = runtime.block_on(async {
+    let (session_url, gui_addr, granted_token, ungranted_token) = runtime.block_on(async {
         let config = ah_rest_server::ServerConfig {
             bind_addr: "127.0.0.1:0".parse().unwrap(),
             database_path: db_path.to_string_lossy().to_string(),
@@ -2475,6 +2477,7 @@ fn e2e_sandboxed_agent_reaches_granted_source_only_through_daemon() {
             state.sdk_tokens.mint_session_capability_token(&sessions[1], &[]).unwrap();
         let server = ah_rest_server::Server::with_state(config, state).await.unwrap();
         let bound = server.bind().await.unwrap();
+        let gui_addr = bound.local_addr();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let session_url = format!("http://{}", listener.local_addr().unwrap());
         let bound = bound.with_session_listener(listener);
@@ -2482,7 +2485,7 @@ fn e2e_sandboxed_agent_reaches_granted_source_only_through_daemon() {
             let _ = bound.serve().await;
         });
         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-        (session_url, granted_token, ungranted_token)
+        (session_url, gui_addr, granted_token, ungranted_token)
     });
     let db_header = fs::read(&db_path).unwrap();
     assert!(
@@ -2492,6 +2495,22 @@ fn e2e_sandboxed_agent_reaches_granted_source_only_through_daemon() {
     assert!(
         fs::metadata(&key_path).unwrap().len() > 0,
         "the host key file is real"
+    );
+    // Negative control of the GUI-listener probe below: from the host, the
+    // daemon's main (GUI) listener answers the granted token on the history
+    // tree, so a failure to reach it from inside is the sandbox's doing.
+    let host_answer = http_get_status(gui_addr, "/api/v1/history/sources", &granted_token);
+    assert_eq!(
+        host_answer,
+        Some(200),
+        "the GUI listener serves the token on the host"
+    );
+    // Inside, the same listener is addressed the way the session listener is
+    // (the slirp host address), but its port is not the one named.
+    let gui_url = format!(
+        "http://{}:{}/",
+        sandbox_core::SLIRP_HOST_ADDR,
+        gui_addr.port()
     );
 
     let ah = env!("CARGO_BIN_EXE_ah");
@@ -2511,13 +2530,21 @@ fn e2e_sandboxed_agent_reaches_granted_source_only_through_daemon() {
          if '{ah}' mcp history < mcp-input.jsonl > mcp.jsonl 2> mcp.err; then echo mcp-ok; else echo mcp-failed; fi; \
          if head -c 16 '{db}' 2>/dev/null | grep -q 'SQLite format 3'; then echo db-readable; else echo db-hidden; fi; \
          if [ -s '{key}' ]; then echo key-readable; else echo key-hidden; fi; \
-         if grep -rl 'indigo bittern' '{data}' >/dev/null 2>&1; then echo content-on-disk; else echo no-content-on-disk; fi",
+         if grep -rl 'indigo bittern' '{data}' >/dev/null 2>&1; then echo content-on-disk; else echo no-content-on-disk; fi; \
+         if AH_DAEMON_SESSION_URL='{gui_url}' '{ah}' history sources --json > gui.json 2> gui.err; then echo gui-reachable; else echo gui-unreachable; fi",
         db = db_path.display(),
         key = key_path.display(),
         data = data_home.display(),
     );
     let mut run = |token: &str, static_mode: bool| -> (Vec<String>, String, String, String) {
-        for file in ["search.json", "search.err", "mcp.jsonl", "mcp.err"] {
+        for file in [
+            "search.json",
+            "search.err",
+            "mcp.jsonl",
+            "mcp.err",
+            "gui.json",
+            "gui.err",
+        ] {
             let _ = fs::remove_file(ws.join(file));
         }
         let output = run_sandboxed(
@@ -2598,6 +2625,18 @@ fn e2e_sandboxed_agent_reaches_granted_source_only_through_daemon() {
             "static={static_mode}: the key file is readable: {lines:?}"
         );
         assert!(has("no-content-on-disk"), "static={static_mode}: {lines:?}");
+        // Only the session listener's port is opened: the GUI listener, which
+        // serves the same token on the host, cannot be reached at all.
+        let gui_err = fs::read_to_string(ws.join("gui.err")).unwrap_or_default();
+        assert!(
+            has("gui-unreachable"),
+            "static={static_mode}: the GUI listener is reachable: {lines:?} {}",
+            fs::read_to_string(ws.join("gui.json")).unwrap_or_default()
+        );
+        assert!(
+            gui_err.contains("calling the daemon's session listener"),
+            "static={static_mode}: a transport failure, not a refusal: {gui_err}"
+        );
     }
 
     // Without the grant: 403 on both surfaces, and no content.
@@ -2633,4 +2672,25 @@ fn e2e_sandboxed_agent_reaches_granted_source_only_through_daemon() {
         );
     }
     drop(runtime);
+}
+
+/// The HTTP status of `GET path` on `addr` with a session capability token,
+/// over a plain TCP connection (`None` when the connection or the response
+/// fails). One request, `Connection: close`, HTTP/1.1
+/// ([RFC 9112](https://www.rfc-editor.org/rfc/rfc9112)).
+fn http_get_status(addr: std::net::SocketAddr, path: &str, token: &str) -> Option<u16> {
+    use std::io::{Read as _, Write as _};
+    let mut stream =
+        std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_secs(10)).ok()?;
+    stream.set_read_timeout(Some(std::time::Duration::from_secs(30))).ok()?;
+    write!(
+        stream,
+        "GET {path} HTTP/1.1\r\nHost: {addr}\r\nAuthorization: AhSessionToken {token}\r\n\
+         Connection: close\r\n\r\n"
+    )
+    .ok()?;
+    let mut response = Vec::new();
+    stream.read_to_end(&mut response).ok()?;
+    let status_line = response.split(|b| *b == b'\n').next()?;
+    std::str::from_utf8(status_line).ok()?.split_whitespace().nth(1)?.parse().ok()
 }
