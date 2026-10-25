@@ -233,10 +233,24 @@ impl DaemonOutboxReporter {
             dropped: AtomicU64::new(0),
         });
         runtime.spawn(async move {
-            let mut recheck = tokio::time::interval(GATE_RECHECK);
+            // The gate first, before anything is taken off the queue: an
+            // event the recorder queued before this task first ran is never
+            // posted past a gate that is already off. (An interval's first
+            // tick is not ready on its first poll, so a `select!` against
+            // the queue would post a queued event before asking.)
+            if let Some(on) = client.reporting_on().await {
+                enabled.store(on, Ordering::Relaxed);
+            }
+            let mut recheck =
+                tokio::time::interval_at(tokio::time::Instant::now() + GATE_RECHECK, GATE_RECHECK);
             recheck.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
                 tokio::select! {
+                    _ = recheck.tick() => {
+                        if let Some(on) = client.reporting_on().await {
+                            enabled.store(on, Ordering::Relaxed);
+                        }
+                    }
                     event = events.recv() => {
                         let Some(event) = event else { break };
                         if !enabled.load(Ordering::Relaxed) {
@@ -255,11 +269,6 @@ impl DaemonOutboxReporter {
                                 break;
                             }
                             OutboxAnswer::Failed => {}
-                        }
-                    }
-                    _ = recheck.tick() => {
-                        if let Some(on) = client.reporting_on().await {
-                            enabled.store(on, Ordering::Relaxed);
                         }
                     }
                 }
@@ -390,6 +399,27 @@ mod tests {
         assert!(!reporter.enabled(), "a refused token stops it");
         assert!(!reporter.submit(&event(ErrorClass::Http410), 0));
         assert_eq!(script.posts.lock().expect("posts").len(), 1);
+    }
+
+    /// An event the recorder queues before the poster first runs is not
+    /// posted past a gate that is already off: the poster asks the gate
+    /// first. Repeated, because a poster that raced the queue against its
+    /// first gate check would post some of them.
+    #[tokio::test]
+    async fn an_event_queued_before_the_first_gate_check_is_not_posted_when_off() {
+        for _ in 0..32 {
+            let script = Arc::new(Script::default());
+            *script.on.lock().expect("on") = Some(false);
+            let reporter = DaemonOutboxReporter::spawn(script.clone()).expect("runtime");
+            // The poster has not run yet: reporting still reads as on.
+            assert!(reporter.submit(&event(ErrorClass::Http404), 0));
+            settle().await;
+            assert!(!reporter.enabled(), "the daemon said reporting is off");
+            assert!(
+                script.posts.lock().expect("posts").is_empty(),
+                "nothing is posted past an off gate"
+            );
+        }
     }
 
     #[test]
