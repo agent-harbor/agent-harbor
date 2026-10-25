@@ -4426,6 +4426,39 @@ impl LocalServices for InVmLocalServices {
         .await
     }
 
+    /// Fleet-Session-Archive FSA7: resume an archived session here
+    /// ([`crate::server::archived_resume_executor`]). The working directory is
+    /// checked against the roots this executor serves and the session's OS
+    /// account is decided exactly as for an `ExecuteAgent`.
+    async fn resume_agent(
+        &self,
+        request: ah_executor_control_proto::ResumeAgentRequest,
+    ) -> Result<ah_executor_control_proto::ResumeAgentPayload, PullRpcError> {
+        let executor = self.vm_id.clone().unwrap_or_else(|| "(this executor)".to_string());
+        let workspace = Arc::clone(&self.workspace);
+        let check_cwd = move |cwd: &str| workspace.check_agent_cwd(cwd);
+        let origin = self.request_origin.clone();
+        let secrets = self.workspace.daemon_secrets();
+        let runs_as_daemon = move |cwd: &Path| {
+            let run_as = session_run_as(Some(cwd), &origin, &secrets)
+                .map_err(|err| PullRpcError::session_identity_refused(err.to_string()))?;
+            Ok(run_as.drop_target.is_none()
+                && (cfg!(unix)
+                    || matches!(
+                        run_as.spawn_identity,
+                        ah_core::session_identity::SpawnIdentity::InheritCallerToken
+                    )))
+        };
+        let context = crate::server::archived_resume_executor::ExecutorResumeContext {
+            executor: &executor,
+            server_url: self.server_url.as_deref(),
+            credentials: self.recording_credentials.as_ref(),
+            check_cwd: &check_cwd,
+            runs_as_daemon: &runs_as_daemon,
+        };
+        crate::server::archived_resume_executor::resume_agent_here(&context, request).await
+    }
+
     async fn execute_operation(
         &self,
         request: ah_executor_control_proto::OperationExecutionRequest,

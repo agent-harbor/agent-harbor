@@ -709,16 +709,20 @@ DESCRIPTION
   next turn.
 
   With --agent: resume the session's archived recording, imported or
-  recorded, on this machine (Fleet-Session-Archive.md §5). The command:
-  downloads the session's events.ahr
+  recorded, on this machine, or with --executor on one of the enrolled
+  executors of the server (Fleet-Session-Archive.md §5). On this machine the
+  command downloads the session's events.ahr
   (GET /api/v1/sessions/{id}/recording?format=ahr); installs a native session
   for the agent in its own store under a fresh ID, never replacing one
   ($CLAUDE_CONFIG_DIR/projects/<slug>/<id>.jsonl, or
   $CODEX_HOME/sessions/YYYY/MM/DD/rollout-<ts>-<thread>.jsonl); runs the
   agent's resume (claude --resume <id>, codex resume <thread>; with
   --non-interactive claude -p and codex exec resume) in the session's
-  working directory under `ah agent record --headless`; and then registers
-  the run on the server as a new session whose continuesFrom is SESSION_ID
+  working directory under `ah agent record --headless`, which follows the
+  installed transcript from its length at launch, so the continuation's new
+  turns are recorded as conversation events and its history is not
+  recorded again; and then registers the run on the server as a new session
+  whose continuesFrom is SESSION_ID
   (POST /api/v1/sessions/{id}/continuations) and uploads its recording. It
   prints the installed path, the read's coverage (events, covered sequence,
   what was not imported, lossless or not), the resume command and the
@@ -727,9 +731,30 @@ DESCRIPTION
   directory that does not exist here fail before anything is installed. A
   failed agent still registers its continuation (status failed), and the
   command then fails. When registering or uploading fails, the local
-  recording is kept and its path printed. Not yet built: the uploaded
-  recording holds the terminal output and session metadata of the run, but
-  not the continuation's turns as conversation events.
+  recording is kept and its path printed. The continuation belongs to
+  SESSION_ID's team (none for an organization-level session).
+
+  With --executor <EXECUTOR> other than `local`: the server places the
+  continuation on that enrolled executor
+  (POST /api/v1/sessions/{id}/continuations/launch), which runs the same
+  steps there over the enrollment control channel: it downloads the AHR
+  with its own credential for the continuation, installs the native session
+  in its own store, runs one non-interactive turn of the agent's resume
+  under `ah agent record` in a working directory it serves, and uploads the
+  continuation's recording. The command follows the continuation until it
+  ends and prints its session ID, status, the native session ID, the frames
+  uploaded and the executor's exit code. The run is unattended, so
+  --non-interactive and --message are required; --no-launch,
+  --target-version, --allow-missing-cwd and agent arguments are refused.
+  An executor that is not one of the caller's connected executors, or that
+  does not advertise sessions.resume (one built before it), is
+  refused naming it (with the connected ones listed) and nothing is
+  created; a refusal on the executor (resume_agent_unavailable: the agent
+  is not on its PATH; resume_source_refused; resume_source_unusable;
+  resume_unsupported; path_refused; session_identity_refused) ends the
+  continuation failed, and the command fails naming the executor and the
+  code. Only a single-user server with enrolled (BYO) executors places a
+  continuation; another answers 503.
 
 ARGS
   SESSION_ID   The session on the server
@@ -743,12 +768,10 @@ OPTIONS
   --message <TEXT>             The next turn; with --agent, the first turn
                                the resumed agent takes
   --agent <claude-code|codex>  Resume the archived recording in this agent
-                               on this machine
-  --executor <EXECUTOR>        The executor that resumes the session. Only
-                               `local` (this machine, the default) is
-                               accepted so far: asking another executor over
-                               the enrollment control channel is not built
-                               yet, so run the command on that executor
+  --executor <EXECUTOR>        The executor that resumes the session:
+                               `local` (this machine, the default) or an
+                               enrolled executor's id, which the server asks
+                               over the enrollment control channel
   --cwd <DIR>                  Working directory to resume in (default: the
                                recording's)
   --allow-missing-cwd          Accept a working directory that does not exist

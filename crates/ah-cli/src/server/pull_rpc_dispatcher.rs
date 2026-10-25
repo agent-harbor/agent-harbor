@@ -705,6 +705,21 @@ pub trait LocalServices: Send + Sync {
             "cancel_operation not implemented in this LocalServices",
         ))
     }
+
+    /// Resume a session on this executor under `ah agent record`
+    /// ([`PullRpcRequest::ResumeAgent`], Fleet-Session-Archive.md §5).
+    /// Production wires [`crate::server::archived_resume_executor`]; the
+    /// default is `not_implemented`, so an executor without it answers a
+    /// defined error and runs nothing.
+    async fn resume_agent(
+        &self,
+        request: ah_executor_control_proto::ResumeAgentRequest,
+    ) -> Result<ah_executor_control_proto::ResumeAgentPayload, PullRpcError> {
+        let _ = request;
+        Err(PullRpcError::not_implemented(
+            "resume_agent not implemented in this LocalServices",
+        ))
+    }
 }
 
 /// LR3: borrowed view of the [`PullRpcRequest::ExecuteAgent`] payload
@@ -1091,6 +1106,10 @@ pub async fn dispatch(services: &dyn LocalServices, request: PullRpcRequest) -> 
                 Err(e) => PullRpcResponse::Error(e),
             }
         }
+        PullRpcRequest::ResumeAgent(request) => match services.resume_agent(request).await {
+            Ok(p) => PullRpcResponse::AgentResumed(p),
+            Err(e) => PullRpcResponse::Error(e),
+        },
     }
 }
 

@@ -541,6 +541,24 @@ pub fn operation_program_requirement(workflow_pin: Option<&str>) -> RequiredFeat
         .expect("the operations.program requirement is a well-formed RequiredFeature")
 }
 
+/// The placement requirement of a continuation that resumes a session on an
+/// executor (`ResumeAgent`, Fleet-Session-Archive.md §5): an executor that
+/// advertises `sessions.resume`, major version one, listing `source_kind`
+/// (`ResumeSource::kind`) in its `sources`. An executor built before the
+/// request does not advertise it, so it is refused before anything is
+/// placed instead of being sent a request it cannot decode.
+pub fn session_resume_requirement(source_kind: &str) -> RequiredFeature {
+    serde_json::from_value(serde_json::json!({
+        "feature": ah_executor_control_proto::SESSION_RESUME_FEATURE,
+        "versionReq": "^1",
+        "attributeConstraints": [{"contains": {
+            "key": ah_executor_control_proto::SESSION_RESUME_SOURCES_ATTRIBUTE,
+            "value": source_kind,
+        }}],
+    }))
+    .expect("the sessions.resume requirement is a well-formed RequiredFeature")
+}
+
 /// The organization's connected executors of `query`'s fleet (its team, the
 /// principal's admitted executors) that advertise `operations.program`, with
 /// what each advertises, the preferred executor first.
@@ -1177,6 +1195,10 @@ async fn execute_job(
         )),
     };
 
+    if matches!(job.request, PullRpcRequest::ResumeAgent(_)) {
+        return Some(record_resume_outcome(state, &job.session_id, result).await);
+    }
+
     let succeeded = match result {
         Ok(PullRpcResponse::AgentExited(exit)) => {
             append_log(state, &job.session_id, SessionLogLevel::Info, exit.stdout).await;
@@ -1233,6 +1255,116 @@ async fn execute_job(
         tracing::error!(session_id = %job.session_id, error = %err, "failed to persist hosted session outcome");
     }
     Some(succeeded)
+}
+
+/// Record how a launched continuation's resume ended
+/// (`POST /api/v1/sessions/{id}/continuations/launch`, Fleet-Session-Archive.md
+/// §5): its terminal status, and the labels `ah session resume --executor`
+/// reads back (`agentHarbor.continuation.*`): the run's exit code, native
+/// session and uploaded frames, or the refusal's stable code and detail. What
+/// the agent printed is log data, recorded as such. Returns whether the run
+/// succeeded.
+async fn record_resume_outcome(
+    state: &AppState,
+    session_id: &str,
+    result: Result<PullRpcResponse, crate::executor_routing::PullClientError>,
+) -> bool {
+    use ah_rest_api_contract::{
+        CONTINUATION_ERROR_CODE_LABEL, CONTINUATION_ERROR_MESSAGE_LABEL,
+        CONTINUATION_EXIT_CODE_LABEL, CONTINUATION_NATIVE_SESSION_LABEL,
+        CONTINUATION_UPLOADED_FRAMES_LABEL,
+    };
+    let refused = |code: &str, message: String| {
+        (
+            false,
+            vec![
+                (CONTINUATION_ERROR_CODE_LABEL, code.to_string()),
+                (CONTINUATION_ERROR_MESSAGE_LABEL, message),
+            ],
+        )
+    };
+    let (succeeded, labels) = match result {
+        Ok(PullRpcResponse::AgentResumed(resumed)) => {
+            append_log(
+                state,
+                session_id,
+                SessionLogLevel::Info,
+                resumed.output_tail.clone(),
+            )
+            .await;
+            (
+                resumed.exit_code == 0,
+                vec![
+                    (CONTINUATION_EXIT_CODE_LABEL, resumed.exit_code.to_string()),
+                    (
+                        CONTINUATION_NATIVE_SESSION_LABEL,
+                        resumed.native_session_id.clone(),
+                    ),
+                    (
+                        CONTINUATION_UPLOADED_FRAMES_LABEL,
+                        resumed.uploaded_frames.to_string(),
+                    ),
+                ],
+            )
+        }
+        Ok(PullRpcResponse::Error(err)) => refused(&err.code, err.message),
+        Ok(PullRpcResponse::OutcomeUnknown { message, .. }) => refused(
+            "outcome_unknown",
+            format!(
+                "the executor cannot tell whether the resumed agent ran to completion{}",
+                message.map(|message| format!(": {message}")).unwrap_or_default()
+            ),
+        ),
+        Ok(_) => refused(
+            "unexpected_response",
+            "the executor answered resume_agent with an unexpected response".to_string(),
+        ),
+        // A command that ended without a success result: the gateway keeps the
+        // executor's refusal as `{"error": <code>, "message": <detail>}`.
+        Err(crate::executor_routing::PullClientError::Responder { code, message }) => {
+            match serde_json::from_str::<serde_json::Value>(&message).ok().and_then(|envelope| {
+                let code = envelope.get("error")?.as_str()?.to_string();
+                let detail = envelope
+                    .get("message")
+                    .and_then(|message| message.as_str())
+                    .unwrap_or_default()
+                    .to_string();
+                Some((code, detail))
+            }) {
+                Some((code, detail)) => refused(&code, detail),
+                None => refused(&code, message),
+            }
+        }
+        Err(err) => refused("executor_unreachable", err.to_string()),
+    };
+    if let Some((_, code)) = labels.iter().find(|(name, _)| *name == CONTINUATION_ERROR_CODE_LABEL)
+    {
+        let message = labels
+            .iter()
+            .find(|(name, _)| *name == CONTINUATION_ERROR_MESSAGE_LABEL)
+            .map(|(_, message)| message.as_str())
+            .unwrap_or_default();
+        append_log(
+            state,
+            session_id,
+            SessionLogLevel::Error,
+            format!("Executor returned {code}: {message}"),
+        )
+        .await;
+    }
+    let status = if succeeded {
+        SessionStatus::Completed
+    } else {
+        SessionStatus::Failed
+    };
+    if let Err(err) =
+        crate::handlers::tasks::update_background_session_status(state, session_id, status.clone())
+            .await
+    {
+        tracing::error!(session_id, error = %err, "failed to persist a continuation's outcome");
+    }
+    finish_placed_session(state, session_id, status, &labels).await;
+    succeeded
 }
 
 /// Set a placed session's status (unless it already ended), and the result

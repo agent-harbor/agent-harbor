@@ -519,7 +519,7 @@ Native sessions discovered on either the local workstation or remote executors s
   - The agent process is wrapped by Agent Harbor's supervisor (`ah agent record`) so that all _subsequent_ turns are captured into Agent Harbor AHR and streamed to the fleet.
 - **Command form**: `ah session resume <id>` already resumes Agent Harbor sessions through the server (`POST /api/v1/sessions/{id}/resume`), so a native session is named with `--native <agent>:<native-id>`, plus `--executor <e>` when it is remote ([Fleet-Session-Archive.md](Fleet-Session-Archive.md) §5). A session that has been imported can also be resumed from its archived AHR on any executor (the same section).
 
-**Implementation Status:** ☐ Planned. FSA7b of [the Fleet Session Archive plan](../milestones/2026-10-21-Fleet-Session-Archive.milestones.org) builds remote resume in place: the server asks the executor over the enrollment control channel, and the executor refuses a session that a live process owns.
+**Implementation Status:** ☐ Planned. FSA7b of [the Fleet Session Archive plan](../milestones/2026-10-21-Fleet-Session-Archive.milestones.org) builds remote resume in place: the server asks the executor over the enrollment control channel, and the executor refuses a session that a live process owns. The channel request it uses exists: FSA7 built `PullRpcRequest::ResumeAgent`, with its placement, durable dispatch and outcome, for resuming an archived recording on an enrolled executor ([Fleet-Session-Archive.md §5](Fleet-Session-Archive.md#5-resume)); FSA7b adds its `native` source.
 
 ### 7.2 Forking (`ah session fork <id>` / `ah session branch <id>`)
 

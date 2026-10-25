@@ -44,16 +44,18 @@
 //!    uploaded through the standard `recording/append` and
 //!    `recording/finalize` routes.
 //!
-//! The executor is this machine. `--executor` names it (`local`); another
-//! executor is refused for now, because asking an enrolled executor to do
-//! this over the enrollment control channel needs a server-to-executor
-//! request that is not built yet (Fleet-Session-Archive.md §5, "Executor
+//! `--executor local` (the default) runs the steps on this machine. Any other
+//! value names an enrolled executor: the server places the continuation there
+//! (`POST /api/v1/sessions/{id}/continuations/launch`) and asks it over the
+//! enrollment control channel, and the executor runs these same steps
+//! ([`crate::server::archived_resume_executor`]); this command then follows
+//! the continuation until it ends (Fleet-Session-Archive.md §5, "Executor
 //! targeting").
 //!
-//! The continuation's recording holds the terminal output and the session
-//! metadata of `ah agent record`, but not yet its new turns as conversation
-//! events: the recorder does not follow a native transcript that existed
-//! before the agent started, and a resumed one always does (§5, "The
+//! The launch names the installed transcript to the recorder
+//! (`--follow-native-session`), which follows that one file from its length
+//! at launch: the continuation's recording holds its new turns as
+//! conversation events, and not the history it was installed with (§5, "The
 //! continuation's recording").
 
 use std::path::{Path, PathBuf};
@@ -260,7 +262,7 @@ impl ResumeAhrArgs {
                 Some(path) => path.clone(),
                 None => default_continuation_recording(&self.ahr_file, &resumed),
             };
-            Some(run_under_record(&resumed, &recording, json).await?)
+            Some(run_under_record(&resumed, &recording, terminal_output(json)).await?)
         } else {
             None
         };
@@ -451,6 +453,36 @@ pub async fn write_resumable_session(
     })
 }
 
+/// The working directory a resume of `ahr` in `agent` runs in:
+/// `overrides.cwd`, else the one the recording names (`None` when neither
+/// names one). Whether it exists is not checked here: an executor checks it
+/// against the roots it serves first, and [`write_resumable_session`] checks
+/// that it exists.
+pub fn resume_cwd(
+    ahr: &Path,
+    agent: SessionFileAgent,
+    overrides: &IdentityOverrides,
+) -> Result<Option<PathBuf>> {
+    let events = read_ahr_events(ahr)?;
+    let (_, source_identity, _) =
+        ahr_events_to_timeline_with_coverage(ahr, agent.to_agent_type(), &events)?;
+    let overrides = IdentityOverrides {
+        // The resumed session always gets a fresh native id; one is named so
+        // that the source's own id format is not judged here.
+        session_id: Some(uuid::Uuid::new_v4().to_string()),
+        cwd: overrides.cwd.clone(),
+        allow_missing_cwd: true,
+    };
+    match resolve_target_identity(&source_identity, &overrides, agent) {
+        Ok(identity) => Ok(identity.cwd),
+        Err(error) if source_identity.metadata_cwds.is_empty() && overrides.cwd.is_none() => {
+            tracing::debug!(error = %format!("{error:#}"), "the recording names no cwd");
+            Ok(None)
+        }
+        Err(error) => Err(error),
+    }
+}
+
 /// The resolved cwd. Claude Code keys its store by it and both agents resume
 /// in it, so identity resolution has refused a session without one; this
 /// guards that invariant.
@@ -471,18 +503,34 @@ fn default_continuation_recording(ahr: &Path, resumed: &AhrResumeResult) -> Path
     ))
 }
 
+/// Where the output of the agent run by [`run_under_record`] goes.
+#[derive(Debug, Clone)]
+pub enum RecordOutput {
+    /// The caller's terminal: standard input, output and error inherited.
+    Terminal,
+    /// The caller's terminal, with the agent's standard output sent to
+    /// standard error, so the command's own standard output carries its JSON
+    /// result alone (`--json`).
+    TerminalToStderr,
+    /// No terminal (an executor's daemon): standard input is empty, and the
+    /// agent's standard output and error are written to this file.
+    File(PathBuf),
+}
+
 /// Run the resumed agent under `ah agent record` (step 3): this executable's
 /// `agent record --headless`, which records the agent's terminal into
 /// `recording`, in the session's working directory. The agent's own store
 /// variable (`CLAUDE_CONFIG_DIR`, `CODEX_HOME`) is named to the recorder too
-/// (`--env`), so its session-file watcher looks where the agent writes.
-///
-/// The terminal is the caller's. With `json` the agent's output goes to
-/// stderr instead of stdout, which carries the JSON result alone.
+/// (`--env`), so its session-file watcher looks where the agent writes, and so
+/// is the native transcript that was installed (`--follow-native-session`):
+/// the recorder follows that one file from its length now, so the turns the
+/// resumed agent appends become the continuation's conversation events and
+/// the history it was installed with is not recorded again
+/// (`specs/AHR-Event-Fusion.md`, "Native Session Ownership Invariant").
 pub async fn run_under_record(
     resumed: &AhrResumeResult,
     recording: &Path,
-    json: bool,
+    output: RecordOutput,
 ) -> Result<RecordedRun> {
     let argv = resumed.agent_argv.as_ref().context("only a native session is launched")?;
     let cwd = required_cwd(&resumed.identity)?;
@@ -512,9 +560,28 @@ pub async fn run_under_record(
     if let Some(value) = std::env::var_os(store_env).filter(|value| !value.is_empty()) {
         command.arg("--env").arg(format!("{store_env}={}", value.to_string_lossy()));
     }
-    command.arg("--").args(argv).current_dir(cwd).stdin(Stdio::inherit());
-    if json {
-        command.stdout(Stdio::from(std::io::stderr()));
+    if resumed.installed {
+        command.arg("--follow-native-session").arg(&resumed.path);
+    }
+    command.arg("--").args(argv).current_dir(cwd);
+    match &output {
+        RecordOutput::Terminal => {
+            command.stdin(Stdio::inherit());
+        }
+        RecordOutput::TerminalToStderr => {
+            command.stdin(Stdio::inherit()).stdout(Stdio::from(std::io::stderr()));
+        }
+        RecordOutput::File(path) => {
+            let log = std::fs::File::create(path)
+                .with_context(|| format!("creating the agent's output log {}", path.display()))?;
+            let log_err = log
+                .try_clone()
+                .with_context(|| format!("opening the agent's output log {}", path.display()))?;
+            command
+                .stdin(Stdio::null())
+                .stdout(Stdio::from(log))
+                .stderr(Stdio::from(log_err));
+        }
     }
     let started_at = Utc::now();
     let status = command
@@ -549,14 +616,36 @@ pub struct ArchivedResumeRequest {
     pub no_launch: bool,
 }
 
-/// Resume the server session `request.session_id` on this executor (the
-/// four steps of the module documentation).
+/// Where `--executor` says the session resumes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExecutorTarget {
+    /// This machine (`--executor local`, the default).
+    Local,
+    /// The enrolled executor with this id, which the server asks over the
+    /// enrollment control channel.
+    Enrolled(String),
+}
+
+impl ExecutorTarget {
+    /// The target `--executor` names.
+    pub fn from_flag(executor: Option<&str>) -> Result<Self> {
+        match executor.map(str::trim) {
+            None | Some(LOCAL_EXECUTOR) => Ok(Self::Local),
+            Some("") => bail!("--executor needs an executor id, or `{LOCAL_EXECUTOR}`"),
+            Some(other) => Ok(Self::Enrolled(other.to_string())),
+        }
+    }
+}
+
+/// Resume the server session `request.session_id` (the four steps of the
+/// module documentation): on this machine, or on the enrolled executor
+/// `--executor` names.
 pub async fn resume_archived_session(
     target: &RestTarget,
     request: ArchivedResumeRequest,
     json: bool,
 ) -> Result<()> {
-    let executor = check_executor(request.executor.as_deref())?;
+    let executor = ExecutorTarget::from_flag(request.executor.as_deref())?;
     if capability_of(request.agent)?.mode != AhrImportMode::Native {
         bail!(
             "`ah session resume --agent` resumes in {}; {} takes the session through \
@@ -566,6 +655,9 @@ pub async fn resume_archived_session(
             request.agent.as_str(),
             request.agent.as_str()
         );
+    }
+    if let ExecutorTarget::Enrolled(executor_id) = &executor {
+        return launch_on_executor(target, &request, executor_id, json).await;
     }
     check_launch_options(&request.launch, !request.no_launch)?;
     let workdir = tempfile::Builder::new()
@@ -586,7 +678,7 @@ pub async fn resume_archived_session(
     if request.no_launch {
         let result = ArchivedResumeResult {
             source_session_id: Some(request.session_id.clone()),
-            executor,
+            executor: LOCAL_EXECUTOR.to_string(),
             resumed,
             run: None,
             continuation: None,
@@ -594,7 +686,7 @@ pub async fn resume_archived_session(
         return report(&result, json);
     }
     let recording = workdir.path().join("continuation.ahr");
-    let run = run_under_record(&resumed, &recording, json).await?;
+    let run = run_under_record(&resumed, &recording, terminal_output(json)).await?;
     let continuation = match register_and_upload(target, &request.session_id, &resumed, &run).await
     {
         Ok(continuation) => continuation,
@@ -609,7 +701,7 @@ pub async fn resume_archived_session(
     };
     let result = ArchivedResumeResult {
         source_session_id: Some(request.session_id.clone()),
-        executor,
+        executor: LOCAL_EXECUTOR.to_string(),
         resumed,
         run: Some(run),
         continuation: Some(continuation),
@@ -618,53 +710,376 @@ pub async fn resume_archived_session(
     fail_on_agent_failure(&result)
 }
 
-/// `--executor`: this machine, or a refusal that says why another is not
-/// reachable from here.
-fn check_executor(executor: Option<&str>) -> Result<String> {
-    match executor {
-        None | Some(LOCAL_EXECUTOR) => Ok(LOCAL_EXECUTOR.to_string()),
-        Some(other) => bail!(
-            "--executor {other}: an archived session resumes on the executor that runs this \
-             command (--executor {LOCAL_EXECUTOR}). Asking another executor to resume it over \
-             the enrollment control channel is not implemented yet; run `ah session resume \
-             <id> --agent <agent>` on {other}"
-        ),
+/// The terminal mode of a launch from this command.
+fn terminal_output(json: bool) -> RecordOutput {
+    if json {
+        RecordOutput::TerminalToStderr
+    } else {
+        RecordOutput::Terminal
+    }
+}
+
+/// Why a recording download failed.
+#[derive(Debug)]
+pub enum DownloadFailure {
+    /// The server answered that the caller may not read the session, or that
+    /// it is not there for the caller (`403`, `404`): from an executor's
+    /// credential that is the same refusal.
+    Refused(anyhow::Error),
+    /// Anything else: no answer, another status, not an AHR file, a local
+    /// write.
+    Failed(anyhow::Error),
+}
+
+impl DownloadFailure {
+    fn into_error(self) -> anyhow::Error {
+        match self {
+            Self::Refused(error) | Self::Failed(error) => error,
+        }
     }
 }
 
 /// Download the session's `events.ahr` into `path`.
-async fn download_recording(target: &RestTarget, session_id: &str, path: &Path) -> Result<()> {
+pub async fn download_recording(target: &RestTarget, session_id: &str, path: &Path) -> Result<()> {
+    download_recording_classified(target, session_id, path)
+        .await
+        .map_err(DownloadFailure::into_error)
+}
+
+/// [`download_recording`], telling a refusal apart from a failure.
+pub async fn download_recording_classified(
+    target: &RestTarget,
+    session_id: &str,
+    path: &Path,
+) -> std::result::Result<(), DownloadFailure> {
     let server = target.base_url().as_str().trim_end_matches('/').to_string();
     let route = format!(
         "/api/v1/sessions/{}/recording?format={SESSION_RECORDING_FORMAT_AHR}",
         crate::rest_cli::encode_path_segment_path(session_id)
     );
     let document = target.get_raw_with_status(&route).await.map_err(|error| {
-        anyhow!("cannot reach the server {server} to download session {session_id}: {error:#}")
+        DownloadFailure::Failed(anyhow!(
+            "cannot reach the server {server} to download session {session_id}: {error:#}"
+        ))
     })?;
     let body = String::from_utf8_lossy(&document.bytes);
     match document.status.as_u16() {
         200 => {}
         404 if body.contains("has no recording") => {
-            bail!(
+            return Err(DownloadFailure::Failed(anyhow!(
                 "session {session_id} has no recording on {server}, so there is nothing to resume"
-            )
+            )));
         }
-        404 => bail!("session {session_id} was not found on {server}"),
-        status => bail!(
-            "downloading the recording of session {session_id} from {server} failed with HTTP \
-             {status}: {body}"
-        ),
+        404 => {
+            return Err(DownloadFailure::Refused(anyhow!(
+                "session {session_id} was not found on {server}"
+            )));
+        }
+        401 | 403 => {
+            return Err(DownloadFailure::Refused(anyhow!(
+                "{server} refused the download of session {session_id} (HTTP {}): {body}",
+                document.status.as_u16()
+            )));
+        }
+        status => {
+            return Err(DownloadFailure::Failed(anyhow!(
+                "downloading the recording of session {session_id} from {server} failed with \
+                 HTTP {status}: {body}"
+            )));
+        }
     }
     if document.content_type.as_deref() != Some(SESSION_RECORDING_AHR_CONTENT_TYPE) {
-        bail!(
+        return Err(DownloadFailure::Failed(anyhow!(
             "{server} answered the recording download of session {session_id} with {}, not an \
              AHR file ({SESSION_RECORDING_AHR_CONTENT_TYPE}); the server predates `?format=ahr`",
             document.content_type.as_deref().unwrap_or("no content type")
-        );
+        )));
     }
     std::fs::write(path, &document.bytes)
         .with_context(|| format!("writing the downloaded recording to {}", path.display()))
+        .map_err(DownloadFailure::Failed)
+}
+
+// ---------------------------------------------------------------------------
+// Resuming on another executor
+// ---------------------------------------------------------------------------
+
+/// How often the continuation's status is read while its executor runs it.
+const CONTINUATION_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// The longest a launched continuation is waited for: the server's own bound
+/// on an executor's agent run (`EXECUTE_AGENT_TIMEOUT`, 24 hours).
+const CONTINUATION_WAIT_LIMIT: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
+
+/// The result of `ah session resume <id> --agent <a> --executor <e>` when
+/// `<e>` is an enrolled executor.
+#[derive(Debug, Clone, Serialize)]
+pub struct RemoteResumeResult {
+    /// The server session resumed.
+    pub source_session_id: String,
+    /// The executor the agent ran on.
+    pub executor: String,
+    pub agent: SessionFileAgent,
+    /// The continuation the server placed on the executor.
+    pub continuation: RemoteContinuation,
+}
+
+/// The continuation of a remote resume, as the server reports it.
+#[derive(Debug, Clone, Serialize)]
+pub struct RemoteContinuation {
+    pub session_id: String,
+    pub continues_from: String,
+    /// Its terminal status (`completed`, `failed`, …).
+    pub status: String,
+    /// `ah agent record`'s exit code on the executor.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+    /// The agent-native session the executor resumed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub native_session_id: Option<String>,
+    /// Recording frames the executor uploaded.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub uploaded_frames: Option<u64>,
+    /// The executor's (or the server's) refusal code when it did not run.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error_code: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error_message: Option<String>,
+}
+
+/// The flags a resume on another executor cannot honour, each with why.
+fn check_remote_options(request: &ArchivedResumeRequest, executor_id: &str) -> Result<()> {
+    let refuse = |flag: &str, why: &str| -> Result<()> {
+        bail!("{flag} cannot be used with --executor {executor_id}: {why}")
+    };
+    if request.no_launch {
+        refuse(
+            "--no-launch",
+            "an enrolled executor installs the session in order to resume it; run `ah session \
+             resume <id> --agent <agent> --no-launch` on that machine to install it only",
+        )?;
+    }
+    if !request.launch.non_interactive || request.launch.prompt.is_none() {
+        bail!(
+            "--executor {executor_id} runs the resumed agent for one non-interactive turn, since \
+             no terminal is attached to an executor's agent; pass --non-interactive and the turn \
+             it takes with --message"
+        );
+    }
+    if !request.launch.agent_args.is_empty() {
+        refuse(
+            "-- <agent args>",
+            "the executor runs the agent's own resume command only",
+        )?;
+    }
+    if request.target_version.is_some() {
+        refuse(
+            "--target-version",
+            "the executor stamps the version of the agent it has installed",
+        )?;
+    }
+    if request.identity.allow_missing_cwd {
+        refuse(
+            "--allow-missing-cwd",
+            "the executor resumes only in a working directory that exists there",
+        )?;
+    }
+    if request.identity.session_id.is_some() {
+        refuse("a native session id", "the executor chooses a fresh one")?;
+    }
+    Ok(())
+}
+
+/// Ask the server to resume the session on the enrolled executor
+/// `executor_id` (`POST /api/v1/sessions/{id}/continuations/launch`) and
+/// follow the continuation it places there until it ends.
+///
+/// The request names a continuation id chosen here, so a retry after an
+/// answer that was lost reaches the same continuation instead of starting a
+/// second run.
+async fn launch_on_executor(
+    target: &RestTarget,
+    request: &ArchivedResumeRequest,
+    executor_id: &str,
+    json: bool,
+) -> Result<()> {
+    check_remote_options(request, executor_id)?;
+    let server = target.base_url().as_str().trim_end_matches('/').to_string();
+    let body = ah_rest_api_contract::SessionContinuationLaunchRequest {
+        executor: executor_id.to_string(),
+        agent: request.agent.as_str().to_string(),
+        prompt: request.launch.prompt.clone().unwrap_or_default(),
+        cwd: request.identity.cwd.as_ref().map(|cwd| cwd.to_string_lossy().into_owned()),
+        continuation_id: Some(uuid::Uuid::new_v4().to_string()),
+    };
+    let route = format!(
+        "/api/v1/sessions/{}/continuations/launch",
+        crate::rest_cli::encode_path_segment_path(&request.session_id)
+    );
+    let mut attempt = 0;
+    let (status, text) = loop {
+        attempt += 1;
+        match target.send_json_status(reqwest::Method::POST, &route, Some(&body)).await {
+            Ok(answer) => break answer,
+            // No answer: the same continuation id makes asking again safe.
+            Err(error) if attempt < 3 => {
+                tracing::warn!(error = %format!("{error:#}"), "asking the server again");
+                tokio::time::sleep(std::time::Duration::from_millis(500 * attempt)).await;
+            }
+            Err(error) => {
+                return Err(error.context(format!(
+                    "cannot reach the server {server} to resume session {} on executor \
+                     {executor_id}",
+                    request.session_id
+                )));
+            }
+        }
+    };
+    if !status.is_success() {
+        bail!(
+            "{server} refused to resume session {} on executor {executor_id} (HTTP {}): {}",
+            request.session_id,
+            status.as_u16(),
+            problem_detail(&text)
+        );
+    }
+    let launched: ah_rest_api_contract::SessionContinuationLaunchResponse =
+        serde_json::from_str(&text).with_context(|| {
+            format!("decoding the server's answer to the resume on executor {executor_id}: {text}")
+        })?;
+    let continuation = follow_continuation(target, &launched).await?;
+    let result = RemoteResumeResult {
+        source_session_id: request.session_id.clone(),
+        executor: launched.executor.clone(),
+        agent: request.agent,
+        continuation,
+    };
+    if json {
+        print_json(&result)?;
+    } else {
+        write_stdout(format_remote_result(&result))?;
+    }
+    if result.continuation.status != "completed" {
+        let continuation = &result.continuation;
+        bail!(
+            "the resume on executor {} did not complete: continuation {} ended {}{}",
+            result.executor,
+            continuation.session_id,
+            continuation.status,
+            match (&continuation.error_code, &continuation.error_message) {
+                (Some(code), Some(message)) => format!(" ({code}: {message})"),
+                (Some(code), None) => format!(" ({code})"),
+                _ => continuation
+                    .exit_code
+                    .map(|code| format!(" (`ah agent record` exit code {code})"))
+                    .unwrap_or_default(),
+            }
+        );
+    }
+    Ok(())
+}
+
+/// The `detail` of a problem document, else the body itself.
+fn problem_detail(text: &str) -> String {
+    serde_json::from_str::<serde_json::Value>(text)
+        .ok()
+        .and_then(|value| {
+            value
+                .get("detail")
+                .or_else(|| value.get("message"))
+                .and_then(|detail| detail.as_str())
+                .map(str::to_string)
+        })
+        .unwrap_or_else(|| text.to_string())
+}
+
+/// Read the continuation until its status is terminal, and its outcome from
+/// the labels the server records on it.
+async fn follow_continuation(
+    target: &RestTarget,
+    launched: &ah_rest_api_contract::SessionContinuationLaunchResponse,
+) -> Result<RemoteContinuation> {
+    let route = format!(
+        "/api/v1/sessions/{}",
+        crate::rest_cli::encode_path_segment_path(&launched.session_id)
+    );
+    let deadline = tokio::time::Instant::now() + CONTINUATION_WAIT_LIMIT;
+    let session = loop {
+        let session: serde_json::Value = target.get_json(&route).await.with_context(|| {
+            format!(
+                "reading the continuation {} on executor {}",
+                launched.session_id, launched.executor
+            )
+        })?;
+        let status = session["status"].as_str().unwrap_or_default().to_string();
+        if is_terminal_status(&status) {
+            break session;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            bail!(
+                "the continuation {} on executor {} did not end within {} hours",
+                launched.session_id,
+                launched.executor,
+                CONTINUATION_WAIT_LIMIT.as_secs() / 3600
+            );
+        }
+        tokio::time::sleep(CONTINUATION_POLL_INTERVAL).await;
+    };
+    let label = |name: &str| session["task"]["labels"][name].as_str().map(str::to_string);
+    Ok(RemoteContinuation {
+        session_id: launched.session_id.clone(),
+        continues_from: session["continuesFrom"]
+            .as_str()
+            .unwrap_or(&launched.continues_from)
+            .to_string(),
+        status: session["status"].as_str().unwrap_or_default().to_string(),
+        exit_code: label(ah_rest_api_contract::CONTINUATION_EXIT_CODE_LABEL)
+            .and_then(|code| code.parse().ok()),
+        native_session_id: label(ah_rest_api_contract::CONTINUATION_NATIVE_SESSION_LABEL),
+        uploaded_frames: label(ah_rest_api_contract::CONTINUATION_UPLOADED_FRAMES_LABEL)
+            .and_then(|frames| frames.parse().ok()),
+        error_code: label(ah_rest_api_contract::CONTINUATION_ERROR_CODE_LABEL),
+        error_message: label(ah_rest_api_contract::CONTINUATION_ERROR_MESSAGE_LABEL),
+    })
+}
+
+/// Whether a session status (as the API spells it) is one it ends in.
+fn is_terminal_status(status: &str) -> bool {
+    matches!(
+        status,
+        "completed" | "failed" | "cancelled" | "stopped" | "merged"
+    )
+}
+
+/// The text result of a remote resume.
+pub fn format_remote_result(result: &RemoteResumeResult) -> String {
+    let continuation = &result.continuation;
+    let mut out = format!(
+        "Resumed session {} on executor {} ({})\n",
+        result.source_session_id,
+        result.executor,
+        result.agent.as_str()
+    );
+    out.push_str(&format!(
+        "  Continuation: session {} (continues {}), {}\n",
+        continuation.session_id, continuation.continues_from, continuation.status
+    ));
+    if let Some(native) = &continuation.native_session_id {
+        out.push_str(&format!("  Session ID:   {native}\n"));
+    }
+    if let Some(frames) = continuation.uploaded_frames {
+        out.push_str(&format!("  Recorded:     {frames} frames uploaded\n"));
+    }
+    if let Some(code) = continuation.exit_code {
+        out.push_str(&format!("  Exit code:    {code}\n"));
+    }
+    if let Some(code) = &continuation.error_code {
+        out.push_str(&format!(
+            "  Refused:      {code}: {}\n",
+            continuation.error_message.as_deref().unwrap_or("")
+        ));
+    }
+    out
 }
 
 /// Step 4: register the continuation and upload its recording.
@@ -903,12 +1318,105 @@ mod tests {
 
     #[test]
     #[serial_test::parallel(env)]
-    fn only_this_executor_is_accepted() {
-        assert_eq!(check_executor(None).unwrap(), LOCAL_EXECUTOR);
-        assert_eq!(check_executor(Some("local")).unwrap(), LOCAL_EXECUTOR);
-        let error = check_executor(Some("gpu-server-002")).unwrap_err().to_string();
-        assert!(error.contains("--executor gpu-server-002"), "{error}");
-        assert!(error.contains("not implemented yet"), "{error}");
+    fn local_is_this_machine_and_any_other_id_an_enrolled_executor() {
+        assert_eq!(
+            ExecutorTarget::from_flag(None).unwrap(),
+            ExecutorTarget::Local
+        );
+        assert_eq!(
+            ExecutorTarget::from_flag(Some("local")).unwrap(),
+            ExecutorTarget::Local
+        );
+        assert_eq!(
+            ExecutorTarget::from_flag(Some("gpu-server-002")).unwrap(),
+            ExecutorTarget::Enrolled("gpu-server-002".to_string())
+        );
+        assert!(ExecutorTarget::from_flag(Some(" ")).is_err());
+    }
+
+    fn remote_request() -> ArchivedResumeRequest {
+        ArchivedResumeRequest {
+            session_id: "s".to_string(),
+            agent: SessionFileAgent::ClaudeCode,
+            executor: Some("e1".to_string()),
+            identity: IdentityOverrides::default(),
+            target_version: None,
+            launch: LaunchOptions {
+                prompt: Some("go".to_string()),
+                non_interactive: true,
+                agent_args: Vec::new(),
+            },
+            no_launch: false,
+        }
+    }
+
+    /// A resume on another executor is one non-interactive turn, and every
+    /// flag it cannot honour is refused naming the flag and the executor.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn a_remote_resume_refuses_what_an_executor_cannot_honour() {
+        assert!(check_remote_options(&remote_request(), "e1").is_ok());
+        let interactive = ArchivedResumeRequest {
+            launch: LaunchOptions {
+                non_interactive: false,
+                ..remote_request().launch
+            },
+            ..remote_request()
+        };
+        let no_prompt = ArchivedResumeRequest {
+            launch: LaunchOptions {
+                prompt: None,
+                ..remote_request().launch
+            },
+            ..remote_request()
+        };
+        for request in [interactive, no_prompt] {
+            let error = check_remote_options(&request, "e1").unwrap_err().to_string();
+            assert!(error.contains("--non-interactive"), "{error}");
+            assert!(error.contains("--executor e1"), "{error}");
+        }
+        for (request, flag) in [
+            (
+                ArchivedResumeRequest {
+                    no_launch: true,
+                    ..remote_request()
+                },
+                "--no-launch",
+            ),
+            (
+                ArchivedResumeRequest {
+                    target_version: Some("1".to_string()),
+                    ..remote_request()
+                },
+                "--target-version",
+            ),
+            (
+                ArchivedResumeRequest {
+                    launch: LaunchOptions {
+                        agent_args: vec!["--x".to_string()],
+                        ..remote_request().launch
+                    },
+                    ..remote_request()
+                },
+                "-- <agent args>",
+            ),
+            (
+                ArchivedResumeRequest {
+                    identity: IdentityOverrides {
+                        allow_missing_cwd: true,
+                        ..IdentityOverrides::default()
+                    },
+                    ..remote_request()
+                },
+                "--allow-missing-cwd",
+            ),
+        ] {
+            let error = check_remote_options(&request, "e1").unwrap_err().to_string();
+            assert!(
+                error.contains(flag) && error.contains("--executor e1"),
+                "{error}"
+            );
+        }
     }
 
     #[test]

@@ -304,6 +304,25 @@ impl RestTarget {
         Self::from_client(client)
     }
 
+    /// A target at `base_url` authenticated with an enrolled executor's
+    /// recording-upload token (`Authorization: AhRecordingToken`), renewed
+    /// through `renewal` when the hub refuses it
+    /// (Self-Hosted-Fleet.md §3.5, "The executor's recording credential").
+    pub(crate) fn with_recording_credential(
+        base_url: &str,
+        token: ah_rest_client::AuthMethod,
+        renewal: std::sync::Arc<dyn ah_rest_client::CredentialRenewal>,
+    ) -> Result<Self> {
+        let auth = AuthConfig {
+            method: token,
+            ..AuthConfig::default()
+        };
+        let client = RestClient::from_url(base_url, auth)
+            .with_context(|| format!("invalid REST base URL: {base_url}"))?
+            .with_credential_renewal(renewal);
+        Self::from_client(client)
+    }
+
     fn from_client(client: RestClient) -> Result<Self> {
         let base_url = client.base_url().clone();
         let http = reqwest::Client::builder()
