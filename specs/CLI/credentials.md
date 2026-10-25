@@ -879,6 +879,14 @@ DESCRIPTION
   (`device list` shows it; at least 16 hex digits); a grant from another vault is refused
   before anything is written.
 
+  The posted request and its keypair (the private half sealed under the passphrase) are
+  saved on the host, so the approval may come after `enroll` stopped waiting: when
+  `--wait` runs out the request stays on the server, and running `enroll` again (same
+  server, same passphrase) resumes it: it joins at once if the request was approved,
+  waits again if it is still pending, and deletes the saved request with a message if
+  the server no longer has it (requests expire after one hour, or were removed)
+  (Self-Hosted-Fleet.md § 3.6.1).
+
   `pending` lists the requests waiting for approval with their fingerprints.
   `approve` runs on an enrolled device: it unlocks the vault and wraps its key to the
   pending request whose fingerprint (at least the first 16 hex digits, as the joining

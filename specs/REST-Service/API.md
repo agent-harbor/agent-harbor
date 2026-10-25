@@ -1971,6 +1971,27 @@ them identically:
 
   `action` is `created`, `verify`, `unchanged`, `append` or `reimport`. `recording_generation` is the value the upload's `X-AH-Recording-Generation` header names; it starts at 1 and rises with every `append` and `reimport`, each of which supersedes the earlier upload. Response `409 Conflict` for an older `converter_version` than the stored one, or when a concurrent registration of the same session won; `400` for a malformed registration; `403` for a credential that may not register (a user's credential on a multi-tenant server, which accepts only the executor's `session_import` token); `501` without a recordings directory.
 
+- `POST /api/v1/sessions/{id}/continuations`
+
+  Register the continuation of session `{id}`: a run of an agent that resumed `{id}`'s archived recording on an executor (`ah session resume {id} --agent …`, [Fleet-Session-Archive.md §5](../Fleet-Session-Archive.md#5-resume)). The continuation is a new session whose `continuesFrom` is `{id}`, with the run's terminal status and no placement (no executor claims it); its recording then uploads through `recording/append` and `recording/finalize` above. Registered after the run; the caller's ordinary credentials, in both deployment modes, within the request's tenant.
+
+  Request:
+
+  ```json
+  {
+    "agent": "claude-code",
+    "agent_version": "2.1.300",
+    "cwd": "/home/u/project",
+    "native_session_id": "4a0c…",
+    "origin_host": "nixos-ci-bare-002",
+    "started_at": "2026-10-25T10:00:00Z",
+    "ended_at": "2026-10-25T10:20:00Z",
+    "outcome": "completed"
+  }
+  ```
+
+  `outcome` is `completed` (the default) or `failed`, and becomes the status. Response `200 OK`: `{ "session_id": "…", "continues_from": "{id}" }`. Response `404` naming `{id}` when it is not a session of the tenant; `400` for a malformed registration (an agent name outside `[A-Za-z0-9._-]{1,64}`, an empty or over-long id, `ended_at` before `started_at`).
+
 #### Paginated Event History
 
 Fast endpoint for the Task Details page — loads the most recent events first and supports lazy scroll-up loading.
@@ -4030,6 +4051,7 @@ attachment; filename="session-{id}-recording.json"`,
   Query parameters:
   - `startTime`: Start time in seconds (default: 0)
   - `endTime`: End time in seconds (default: session duration)
+  - `format`: `ahr` answers with the session's `events.ahr` byte for byte instead (`Content-Type: application/vnd.ah.ahr`, `X-AH-Recording-Format: ahr`, `Content-Disposition: attachment; filename="session-{id}.ahr"`), read after flushing the session's AHR writer so it ends at a block boundary; `startTime` and `endTime` do not apply. It is what `ah session resume {id} --agent …` resumes from ([Fleet-Session-Archive.md §5](../Fleet-Session-Archive.md#5-resume)). `404` names the session when it is not the tenant's, and says so when it has no recording; any other value is `400`.
 
 The canonical file-content path is
 `GET /api/v1/sessions/{id}/files/content/{filePath}` as documented in
@@ -5272,8 +5294,9 @@ SHA-256 of a token; its value appears once, in the issue response.
   the real client to whatever the client sent). Forwarding headers are consulted only from a loopback
   peer, and only to refuse. The server has no TLS listener
   of its own, so a TLS deployment terminates TLS in a front end on the same
-  host. The server TOML key `llm-proxy.allow-plain-http = true` lifts the
-  refusal for a network the operator trusts
+  host. The server configuration key `llm-proxy.allow-plain-http = true`
+  (`ah-rest-server --config`, or the configuration `ah server start` loads)
+  lifts the refusal for a network the operator trusts
   ([Remote-LLM-Proxy-Trust.md § Device authentication](../Remote-LLM-Proxy-Trust.md#device-authentication),
   decision Q29).
 - `GET /api/v1/llm-proxy/tokens[?kind=device|service][&device_id=...]` (user
@@ -5582,6 +5605,7 @@ claims that an endpoint exists.
 | implemented | GET /api/v1/sessions/{id}/branches                           | ah session branches <SESSION_ID>                                            | -                                                                                          |
 | implemented | POST /api/v1/sessions/{id}/summarize                         | ah session summarize <SESSION_ID>                                           | -                                                                                          |
 | implemented | GET /api/v1/sessions/{id}/recording                          | ah session recording <SESSION_ID>                                           | -                                                                                          |
+| implemented | POST /api/v1/sessions/{id}/continuations                     | ah session resume <SESSION_ID> --agent <AGENT>                              | -                                                                                          |
 | implemented | GET /api/v1/snapshots                                        | ah snapshot list                                                            | -                                                                                          |
 | implemented | POST /api/v1/snapshots                                       | ah snapshot create                                                          | -                                                                                          |
 | implemented | GET /api/v1/snapshots/{id}                                   | ah snapshot show <SNAPSHOT_ID>                                              | -                                                                                          |

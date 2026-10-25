@@ -1,0 +1,40 @@
+#+TITLE: The plan label check rejects uppercase and the id token age is not kept
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-25
+  :observed_in: agent-harbor @ 57e007a8561, by reading the code; no live account was used
+  :area: crates/ah-credentials/src/account_limits/facts.rs (plausible_plan_name, plan_tier_of), crates/ah-account-limits/src/api_collectors.rs (plan_tier_name)
+  :END:
+
+* Observed
+
+  Both label checks accept only =a-z0-9_-= and reject an uppercase letter
+  without normalizing it; the unit test
+  =plan_tier_names_are_short_lowercase_identifiers= asserts that =Pro= is
+  dropped. Codex itself lowercases the raw =chatgpt_plan_type=
+  (=PlanType::from_raw_value=), so a mixed-case claim would be dropped silently
+  and the account would read as having no plan.
+
+  The id token's =iat= and the auth file's =last_refresh= are not read, so
+  =observed_at_ms= of a facts row is the time Agent Harbor read the credential,
+  not the time the plan was true.
+
+* Expected
+
+  =specs/Credentials-Management.md= § Entitlement gating: the signal's
+  =as_of_ms= is "the id token's =iat=, the poll time of a body, the write time
+  of a credential; never the time we read it", and labels are lowercased and
+  trimmed before the label check (research update to the signal contract,
+  2026-10-25). Both are in a proposed design awaiting approval, so this
+  issue is a gap against a proposal, not a regression.
+
+* Why it was not fixed
+
+  Found during the 2026-10-25 desk research; documentation only.
+
+* Workaround
+
+  None needed until entitlement gating ships; the plan label is display-only
+  today.

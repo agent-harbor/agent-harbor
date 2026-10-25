@@ -185,11 +185,84 @@ async fn daemon_starting_points(probe_dir: PathBuf) -> JobStartingPoints {
     }
 }
 
+/// The daemon-identity variables a job's launcher takes from the daemon,
+/// never from the request: where the daemon keeps its state and how it is
+/// reached. Each is the daemon's own value, or removed when the daemon has
+/// none, so the launcher resolves it exactly as the daemon does.
+pub const DAEMON_IDENTITY_ENV: &[&str] = &[
+    "AH_HOME",
+    "AH_DAEMON_CONTROL_SOCK",
+    "AH_DAEMON_PID_FILE",
+    // Dev mode adds the worktree suffix to every default state path.
+    "AH_DEV_MODE",
+];
+
+/// The daemon database variable, always pinned to the daemon's resolved path.
+pub const DAEMON_DB_ENV: &str = "AH_DAEMON_DB_PATH";
+
+/// The snapshot-daemon socket variable, always pinned to the socket this
+/// daemon resolves.
+pub const SNAPSHOTS_SOCKET_ENV: &str = "AH_FS_SNAPSHOTS_DAEMON_SOCKET";
+
+/// The environment a job's launcher must share with the daemon that runs it
+/// ([`SandboxJobConfig::pinned_env`]).
+///
+/// A job's launcher is another `ah` process with a cleared environment (the
+/// server allowlist plus the request's variables). Without these it resolves
+/// the daemon database and the snapshot daemon from defaults: the user's real
+/// `~/.local/share/agent-harbor/daemon.sqlite` and, on a host with a system
+/// service, the machine-wide `/run/agentharborfsd` socket, which would then
+/// snapshot whatever dataset holds the job's working directory. So the
+/// launcher gets the daemon's own database path and the socket the daemon
+/// itself would use, set explicitly and over anything the request carries.
+///
+/// # Errors
+///
+/// When the daemon database path cannot be resolved or is not absolute: the
+/// manager then refuses to open rather than let jobs fall back to a default.
+pub fn daemon_pinned_env(
+    lookup: impl Fn(&str) -> Option<String>,
+    daemon_db: Result<PathBuf>,
+    snapshots_socket: String,
+) -> Result<BTreeMap<String, Option<String>>> {
+    let daemon_db = daemon_db.context("resolving the daemon database for sandbox jobs")?;
+    if !daemon_db.is_absolute() {
+        anyhow::bail!(
+            "the daemon database path {} is not absolute, so sandbox jobs could not be pointed \
+             at it",
+            daemon_db.display()
+        );
+    }
+    if snapshots_socket.is_empty() {
+        anyhow::bail!("the snapshot daemon socket could not be resolved for sandbox jobs");
+    }
+    let mut pinned: BTreeMap<String, Option<String>> = DAEMON_IDENTITY_ENV
+        .iter()
+        .map(|key| {
+            (
+                key.to_string(),
+                lookup(key).filter(|value| !value.is_empty()),
+            )
+        })
+        .collect();
+    pinned.insert(
+        DAEMON_DB_ENV.to_string(),
+        Some(daemon_db.to_string_lossy().into_owned()),
+    );
+    pinned.insert(SNAPSHOTS_SOCKET_ENV.to_string(), Some(snapshots_socket));
+    Ok(pinned)
+}
+
 /// Open the manager the per-user daemon serves (startup reconcile included).
 pub async fn open_daemon_manager() -> Result<Arc<SandboxJobManager>> {
     let dir = daemon_sandbox_state_dir();
     let signer = CapabilitySigner::load_or_generate(&dir.join("sandbox-capability.key"))?;
     let mut config = SandboxJobConfig::new(daemon_sandbox_ledger_dir());
+    config.pinned_env = daemon_pinned_env(
+        |key| std::env::var(key).ok(),
+        ah_local_db::Database::default_daemon_path().map_err(anyhow::Error::from),
+        ah_fs_snapshots_daemon::client::DaemonClient::new().socket_path().to_string(),
+    )?;
     if let Ok(extra) = std::env::var("AH_SANDBOX_JOB_EXTRA_LABELS") {
         config.extra_labels = extra
             .split(',')
@@ -520,6 +593,58 @@ mod tests {
     // not on Windows, so the fixtures are spelled absolute on every platform.
     use ah_test_paths::platform_absolute as abs;
     use clap::Parser as _;
+
+    /// A job's launcher takes the daemon's identity, not the request's: the
+    /// daemon's database and snapshot socket win over a request that names
+    /// others, a variable the daemon does not set is removed from the
+    /// request, and an unresolvable or relative database refuses to open the
+    /// manager instead of falling back to a default.
+    #[test]
+    fn a_job_launcher_inherits_the_daemons_identity_and_never_the_request_s() {
+        let daemon_env = |key: &str| match key {
+            "AH_HOME" => Some(abs("/fixture/daemon/ah-home")),
+            "AH_DEV_MODE" => Some("1".to_string()),
+            _ => None,
+        };
+        let db = PathBuf::from(abs("/fixture/daemon/state/daemon.sqlite"));
+        let pinned = daemon_pinned_env(
+            daemon_env,
+            Ok(db.clone()),
+            "/fixture/daemon/snapshots.sock".to_string(),
+        )
+        .unwrap();
+        let mut env: BTreeMap<String, String> = [
+            ("PATH", "/usr/bin"),
+            (DAEMON_DB_ENV, "/fixture/elsewhere/daemon.sqlite"),
+            (
+                SNAPSHOTS_SOCKET_ENV,
+                "/run/agentharborfsd/ah-fs-snapshots-daemon",
+            ),
+            ("AH_DAEMON_CONTROL_SOCK", "/fixture/elsewhere/d.sock"),
+            ("AH_HOME", "/fixture/elsewhere"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+        ah_rest_server::sandbox_jobs::apply_pinned_env(&mut env, &pinned);
+        assert_eq!(env[DAEMON_DB_ENV], db.to_string_lossy());
+        assert_eq!(env[SNAPSHOTS_SOCKET_ENV], "/fixture/daemon/snapshots.sock");
+        assert_eq!(env["AH_HOME"], abs("/fixture/daemon/ah-home"));
+        assert_eq!(env["AH_DEV_MODE"], "1");
+        assert!(
+            !env.contains_key("AH_DAEMON_CONTROL_SOCK"),
+            "the request's control socket survived: {env:?}"
+        );
+        assert_eq!(env["PATH"], "/usr/bin", "other variables are untouched");
+
+        assert!(
+            daemon_pinned_env(daemon_env, Ok(PathBuf::from("daemon.sqlite")), "s".into()).is_err()
+        );
+        assert!(
+            daemon_pinned_env(daemon_env, Err(anyhow::anyhow!("no home")), "s".into()).is_err()
+        );
+        assert!(daemon_pinned_env(daemon_env, Ok(db), String::new()).is_err());
+    }
 
     #[derive(clap::Parser)]
     struct Wrapper {

@@ -24,8 +24,8 @@ use std::time::Duration;
 use ah_account_limits::{
     AccountHeaders, AccountLimitCollector, AccountRef, AnthropicOauthUsageCollector,
     ChatgptWhamUsageCollector, CollectContext, CollectError, GithubCopilotUserCollector,
-    GoogleCodeAssistQuotaCollector, LimitProvider, LimitSource, OpenRouterKeyCollector,
-    SignedInState, WindowKind, WindowStatus,
+    GoogleCodeAssistQuotaCollector, HttpStatusClass, LimitProvider, LimitSource,
+    OpenRouterKeyCollector, SignedInState, WindowKind, WindowStatus,
     api_collectors::{
         ANTHROPIC_OAUTH_BETA, ANTHROPIC_OAUTH_USAGE_CLIENT_HEADERS,
         CHATGPT_WHAM_USAGE_CLIENT_HEADERS, CODE_ASSIST_CLIENT_HEADERS,
@@ -224,7 +224,12 @@ async fn test_api_collectors_map_401_429_and_drift() {
     let oauth = account(CredentialKindFact::RotatingToken, Some(NOW_MS + 3_600_000));
 
     let scripted = [
-        (UsageReply::unauthorized(), CollectError::Invalid),
+        (
+            UsageReply::unauthorized(),
+            CollectError::Invalid {
+                status: Some(HttpStatusClass::Unauthorized),
+            },
+        ),
         (
             UsageReply::throttled(120),
             CollectError::Throttled {
@@ -322,7 +327,7 @@ async fn test_anthropic_oauth_usage_collector_honours_the_usage_scope() {
     );
     let error = collector.collect(&unknown, &ctx()).await.expect_err("a 403");
     assert_eq!(error, CollectError::NoUsageScope);
-    assert_ne!(error.code(), CollectError::Invalid.code());
+    assert_ne!(error.code(), CollectError::INVALID.code());
     let text = format!("{error} {error:?}");
     assert!(!text.contains(TOKEN), "no credential in an error");
     assert!(
@@ -697,7 +702,12 @@ async fn e2e_gemini_retrieve_user_quota_collector_produces_bucket_windows() {
 /// map to.
 fn scripted_failures(surface: &'static str) -> Vec<(UsageReply, CollectError)> {
     vec![
-        (UsageReply::unauthorized(), CollectError::Invalid),
+        (
+            UsageReply::unauthorized(),
+            CollectError::Invalid {
+                status: Some(HttpStatusClass::Unauthorized),
+            },
+        ),
         (UsageReply::forbidden(), CollectError::NoUsageScope),
         (
             UsageReply::throttled(120),

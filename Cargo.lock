@@ -759,6 +759,7 @@ dependencies = [
 name = "ah-account-limits"
 version = "0.6.16"
 dependencies = [
+ "ah-breakage-report",
  "ah-cred-test-server",
  "ah-domain-types",
  "async-trait",
@@ -1277,6 +1278,7 @@ dependencies = [
  "ah-device-id",
  "ah-domain-types",
  "ah-egress-broker",
+ "ah-endpoint-broker",
  "ah-enroll-config",
  "ah-execution-profiles",
  "ah-executor-control-proto",
@@ -2068,6 +2070,40 @@ version = "0.6.16"
 dependencies = [
  "ah-sudo-broker",
  "sandbox-proto",
+]
+
+[[package]]
+name = "ah-endpoint-broker"
+version = "0.6.16"
+dependencies = [
+ "ah-config-types",
+ "ah-endpoint-broker",
+ "async-trait",
+ "base64 0.22.1",
+ "bytes",
+ "getrandom 0.3.4",
+ "hex",
+ "hmac",
+ "http 1.4.2",
+ "http-body 1.0.1",
+ "http-body-util",
+ "hyper 1.10.1",
+ "hyper-util",
+ "md-5",
+ "rcgen",
+ "rustls 0.23.40",
+ "rustls-native-certs 0.8.4",
+ "rustls-pemfile 2.2.0",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "sqlx",
+ "tempfile",
+ "thiserror 1.0.69",
+ "tokio",
+ "tokio-rustls 0.26.4",
+ "tracing",
+ "zeroize",
 ]
 
 [[package]]
@@ -3435,6 +3471,7 @@ dependencies = [
  "ah-device-id",
  "ah-domain-types",
  "ah-egress-broker",
+ "ah-endpoint-broker",
  "ah-enroll-config",
  "ah-execution-profiles",
  "ah-executor-control-proto",
@@ -3472,6 +3509,7 @@ dependencies = [
  "ah-sudo-broker",
  "ah-test-paths",
  "ah-user-presence",
+ "ah-vault",
  "ah-vm",
  "ah-voice",
  "ah-workspace-delta",
@@ -12009,6 +12047,7 @@ version = "0.6.16"
 dependencies = [
  "ah-account-limits",
  "ah-agents",
+ "ah-breakage-report",
  "ah-cmdtrace-allowlist",
  "ah-command-trace-proto",
  "ah-command-trace-server",

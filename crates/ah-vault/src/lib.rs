@@ -55,8 +55,8 @@ pub mod vault;
 pub use device::{
     DeviceKeypair, DeviceRecord, DeviceRoster, ENROLLMENT_GRANT_FORMAT, EnrollmentGrant,
     EnrollmentRequest, EnrollmentUpload, Fingerprint, GeneratedDevice, PassphraseBackend,
-    ThisDevice, UnlockBackend, generate_device, new_enrollment_request, sign_device_invite,
-    verify_device_invite,
+    PendingDeviceEnrollment, ThisDevice, UnlockBackend, generate_device, new_enrollment_request,
+    sign_device_invite, verify_device_invite,
 };
 pub use error::{Result, VaultError};
 pub use object::{

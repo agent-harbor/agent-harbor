@@ -81,6 +81,7 @@
 //! ([`LOAD_CODE_ASSIST_VARIANT`], [`read_load_code_assist`]). Every id is
 //! registered for its surface in `ah_breakage_report::registry`.
 
+use ah_breakage_report::{ChangedField, Expected, FieldPath, Observed};
 use serde_json::{Map, Value};
 
 use crate::ObservedAccount;
@@ -92,7 +93,7 @@ use crate::model::{
     FIVE_HOURS_SECONDS, LimitProvider, LimitSource, ObservationId, ResetBasis, SEVEN_DAYS_SECONDS,
     WindowKind, WindowObservation, WindowStatus, WindowValues,
 };
-use crate::variants::{FieldClass, Variant, VariantError, read_variant};
+use crate::variants::{FieldClass, ParseFailure, Variant, VariantError, read_variant};
 
 /// The largest used percentage a usage body may state (150 %). A limit can be
 /// exceeded, so values above 100 occur; anything beyond this is taken as a
@@ -323,6 +324,13 @@ impl UsageBodyError {
     pub fn error_class(&self) -> &'static str {
         self.variant_error().error_class()
     }
+
+    /// The drift as a breakage report describes it (milestone AL22): the
+    /// report's error class, the variant and the expected member that
+    /// failed, built by the parser where it failed.
+    pub fn detail(&self) -> crate::breakage::DriftDetail {
+        crate::breakage::DriftDetail::of_body(self.variant_error())
+    }
 }
 
 /// One window read from a usage body: everything an observation holds except
@@ -419,7 +427,7 @@ impl UsageBody {
 }
 
 /// One known shape of a usage body.
-pub type BodyVariant = Variant<UsageBody, Vec<BodyWindow>>;
+pub type BodyVariant = Variant<UsageBody, Vec<BodyWindow>, ParseFailure>;
 
 /// A variant id with its recogniser ([`UsageEndpoint::recognisers`]).
 pub type BodyRecogniser = (&'static str, fn(&UsageBody) -> bool);
@@ -476,23 +484,88 @@ pub(crate) fn read_usage_value(
 // Typed reads of a JSON object. A missing member and `null` read as `None`; a
 // member of another type is a type mismatch. A recogniser never calls these:
 // they read values, and only a parse function may.
+//
+// Every failure names the member that failed (milestone AL22, the drift
+// detail of a breakage report): a [`FieldPath`] built from the parser's own
+// member names (`&'static str` keys, so a member name the provider chose can
+// never be one), with `*` for a position whose key the document chooses (a
+// `seven_day_<x>` window) and `[]` for any element of an array, what the
+// parser expected there, and the JSON type it found. Never a value.
 // ---------------------------------------------------------------------------
 
-/// A strict parse step: a value, or the class of the field that failed.
-type Field<T> = Result<T, FieldClass>;
+/// A strict parse step: a value, or the failure (its class and member).
+type Field<T> = Result<T, ParseFailure>;
 
-/// A JSON object of a body.
-#[derive(Clone, Copy)]
+/// The JSON type of `value` as a report observes it; `Missing` when absent.
+fn observed_of(value: Option<&Value>) -> Observed {
+    match value {
+        None => Observed::Missing,
+        Some(Value::Null) => Observed::Null,
+        Some(Value::Bool(_)) => Observed::Bool,
+        Some(Value::Number(_)) => Observed::Number,
+        Some(Value::String(_)) => Observed::String,
+        Some(Value::Array(_)) => Observed::Array,
+        Some(Value::Object(_)) => Observed::Object,
+    }
+}
+
+/// A failure of class `class` at `path`, where the parser expected
+/// `expected` and found `observed`. The document root names no member, so a
+/// failure there carries the class alone.
+fn failure(
+    class: FieldClass,
+    path: FieldPath,
+    expected: Expected,
+    observed: Observed,
+) -> ParseFailure {
+    let field =
+        (!path.is_root()).then(|| ChangedField::expected(path, expected).observed(observed));
+    ParseFailure { class, field }
+}
+
+/// A JSON object of a body, with the path the parser reached it by.
+#[derive(Clone)]
 struct Object<'a> {
     members: &'a Map<String, Value>,
+    path: FieldPath,
+}
+
+/// The elements of a JSON array of a body, with the path of any element
+/// (`<array>[]`).
+struct Elements<'a> {
+    items: &'a [Value],
+    path: FieldPath,
+}
+
+impl<'a> Elements<'a> {
+    /// The elements in order.
+    fn iter(&self) -> std::slice::Iter<'a, Value> {
+        self.items.iter()
+    }
+
+    /// An element that must be an object.
+    fn object(&self, item: &'a Value) -> Field<Object<'a>> {
+        Object::of(item, self.path.clone())
+    }
 }
 
 impl<'a> Object<'a> {
-    fn of(value: &'a Value) -> Field<Self> {
+    /// `value` as an object reached by `path`; another type is a mismatch.
+    fn of(value: &'a Value, path: FieldPath) -> Field<Self> {
         match value {
-            Value::Object(members) => Ok(Object { members }),
-            _ => Err(FieldClass::TypeMismatch),
+            Value::Object(members) => Ok(Object { members, path }),
+            other => Err(failure(
+                FieldClass::TypeMismatch,
+                path,
+                Expected::Object,
+                observed_of(Some(other)),
+            )),
         }
+    }
+
+    /// The path of the member `key`.
+    fn at(&self, key: &'static str) -> FieldPath {
+        self.path.clone().push_key(key)
     }
 
     fn has(&self, key: &str) -> bool {
@@ -503,81 +576,132 @@ impl<'a> Object<'a> {
         self.members.get(key).filter(|value| !value.is_null())
     }
 
-    fn object(&self, key: &str) -> Field<Option<Object<'a>>> {
-        self.value(key).map(Object::of).transpose()
+    /// A type mismatch at `key`, where `expected` was wanted.
+    fn mismatch(&self, key: &'static str, expected: Expected) -> ParseFailure {
+        failure(
+            FieldClass::TypeMismatch,
+            self.at(key),
+            expected,
+            observed_of(self.members.get(key)),
+        )
     }
 
-    fn array(&self, key: &str) -> Field<Option<&'a Vec<Value>>> {
+    /// A value at `key` of the expected type that cannot be read as it
+    /// (an unparseable date, an empty identifier).
+    fn unparseable(&self, key: &'static str, expected: Expected) -> ParseFailure {
+        failure(
+            FieldClass::TypeMismatch,
+            self.at(key),
+            expected,
+            Observed::Unparseable,
+        )
+    }
+
+    /// A number at `key` outside the range the variant allows.
+    fn out_of_range(&self, key: &'static str) -> ParseFailure {
+        failure(
+            FieldClass::OutOfRange,
+            self.at(key),
+            Expected::Number,
+            Observed::OutOfRange,
+        )
+    }
+
+    /// The member `key` the variant requires is absent (or `null`).
+    fn missing(&self, key: &'static str, expected: Expected) -> ParseFailure {
+        failure(
+            FieldClass::MissingField,
+            self.at(key),
+            expected,
+            observed_of(self.members.get(key)),
+        )
+    }
+
+    /// A member the variant requires: absent (or `null`) is a missing field.
+    fn required<T>(&self, key: &'static str, expected: Expected, value: Option<T>) -> Field<T> {
+        value.ok_or_else(|| self.missing(key, expected))
+    }
+
+    fn object(&self, key: &'static str) -> Field<Option<Object<'a>>> {
+        self.value(key).map(|value| Object::of(value, self.at(key))).transpose()
+    }
+
+    /// The object at a key the document chooses (`seven_day_<x>`): its path
+    /// segment is `*`, never the key itself.
+    fn object_dynamic(&self, key: &str) -> Field<Option<Object<'a>>> {
+        let path = self.path.clone().push_dynamic();
+        self.value(key).map(|value| Object::of(value, path)).transpose()
+    }
+
+    fn array(&self, key: &'static str) -> Field<Option<Elements<'a>>> {
         match self.value(key) {
             None => Ok(None),
-            Some(Value::Array(items)) => Ok(Some(items)),
-            Some(_) => Err(FieldClass::TypeMismatch),
+            Some(Value::Array(items)) => Ok(Some(Elements {
+                items,
+                path: self.at(key).push_array(),
+            })),
+            Some(_) => Err(self.mismatch(key, Expected::Array)),
         }
     }
 
-    fn number(&self, key: &str) -> Field<Option<f64>> {
+    fn number(&self, key: &'static str) -> Field<Option<f64>> {
         match self.value(key) {
             None => Ok(None),
             Some(value) => value
                 .as_f64()
                 .filter(|number| number.is_finite())
                 .map(Some)
-                .ok_or(FieldClass::TypeMismatch),
+                .ok_or_else(|| self.mismatch(key, Expected::Number)),
         }
     }
 
-    fn string(&self, key: &str) -> Field<Option<&'a str>> {
+    fn string(&self, key: &'static str) -> Field<Option<&'a str>> {
         match self.value(key) {
             None => Ok(None),
             Some(Value::String(text)) => Ok(Some(text.as_str())),
-            Some(_) => Err(FieldClass::TypeMismatch),
+            Some(_) => Err(self.mismatch(key, Expected::String)),
         }
     }
 
-    fn bool(&self, key: &str) -> Field<Option<bool>> {
+    fn bool(&self, key: &'static str) -> Field<Option<bool>> {
         match self.value(key) {
             None => Ok(None),
             Some(Value::Bool(flag)) => Ok(Some(*flag)),
-            Some(_) => Err(FieldClass::TypeMismatch),
+            Some(_) => Err(self.mismatch(key, Expected::Bool)),
         }
     }
 
     /// A reset time given as an ISO 8601 / RFC 3339 string or as Unix
     /// seconds or milliseconds ([`parse_reset_time_ms`]). An unreadable one
     /// is a type mismatch (an unparseable form).
-    fn reset_time(&self, key: &str) -> Field<Option<i64>> {
+    fn reset_time(&self, key: &'static str) -> Field<Option<i64>> {
         match self.value(key) {
             None => Ok(None),
-            Some(Value::String(text)) => {
-                parse_reset_time_ms(text).map(Some).ok_or(FieldClass::TypeMismatch)
-            }
+            Some(Value::String(text)) => parse_reset_time_ms(text)
+                .map(Some)
+                .ok_or_else(|| self.unparseable(key, Expected::String)),
             Some(Value::Number(number)) => number
                 .as_f64()
                 .and_then(|seconds| parse_reset_time_ms(&seconds.to_string()))
                 .map(Some)
-                .ok_or(FieldClass::TypeMismatch),
-            Some(_) => Err(FieldClass::TypeMismatch),
+                .ok_or_else(|| self.unparseable(key, Expected::Number)),
+            Some(_) => Err(self.mismatch(key, Expected::String)),
         }
     }
 
     /// A used percentage within `[0, BODY_USED_PERCENT_MAX]`.
-    fn used_percent(&self, key: &str) -> Field<Option<f64>> {
+    fn used_percent(&self, key: &'static str) -> Field<Option<f64>> {
         let value = self.number(key)?;
         if value.is_some_and(|used| !(0.0..=BODY_USED_PERCENT_MAX).contains(&used)) {
-            return Err(FieldClass::OutOfRange);
+            return Err(self.out_of_range(key));
         }
         Ok(value)
     }
 }
 
-/// A member the variant requires: absent (or `null`) is a missing field.
-fn required<T>(value: Option<T>) -> Field<T> {
-    value.ok_or(FieldClass::MissingField)
-}
-
 /// The top-level object of a body a recogniser accepted.
 fn root(body: &UsageBody) -> Field<Object<'_>> {
-    Object::of(&body.value)
+    Object::of(&body.value, FieldPath::root())
 }
 
 // ---------------------------------------------------------------------------
@@ -671,12 +795,16 @@ fn anthropic_v1_parse(body: &UsageBody) -> Field<Vec<BodyWindow>> {
     const ENDPOINT: UsageEndpoint = UsageEndpoint::AnthropicOauthUsage;
     let root = root(body)?;
     let mut windows = Vec::new();
-    let utilization_window = |key: &str,
+    // `window` is the member `label` names, already read as an object (its
+    // path names the parser's key, or `*` for a `seven_day_<x>` the document
+    // chose).
+    let utilization_window = |label: &str,
+                              window: Option<Object<'_>>,
                               kind: WindowKind,
                               scope: &str,
                               window_seconds: Option<i64>|
      -> Field<Option<BodyWindow>> {
-        let Some(window) = root.object(key)? else {
+        let Some(window) = window else {
             return Ok(None);
         };
         let used_percent = window.used_percent("utilization")?;
@@ -688,7 +816,7 @@ fn anthropic_v1_parse(body: &UsageBody) -> Field<Vec<BodyWindow>> {
             endpoint: ENDPOINT,
             window_kind: kind,
             scope: scope.to_string(),
-            label: Some(key.to_string()),
+            label: Some(label.to_string()),
             used_percent,
             used: None,
             limit_value: None,
@@ -701,11 +829,18 @@ fn anthropic_v1_parse(body: &UsageBody) -> Field<Vec<BodyWindow>> {
     };
 
     for (key, kind, scope, window_seconds) in ANTHROPIC_WINDOWS {
-        windows.extend(utilization_window(key, *kind, scope, *window_seconds)?);
+        windows.extend(utilization_window(
+            key,
+            root.object(key)?,
+            *kind,
+            scope,
+            *window_seconds,
+        )?);
     }
     // Other weekly windows (`seven_day_oauth_apps`, `seven_day_overage_included`,
     // …), in key order. `seven_day_overage_included` is scoped as the
-    // `7d_oi` header window is, so header and body observations merge.
+    // `7d_oi` header window is, so header and body observations merge. The
+    // provider chooses these names, so a failure inside one names it `*`.
     let mut other_weekly: Vec<&String> = root
         .members
         .keys()
@@ -719,6 +854,7 @@ fn anthropic_v1_parse(body: &UsageBody) -> Field<Vec<BodyWindow>> {
         let scope = &key["seven_day_".len()..];
         windows.extend(utilization_window(
             key,
+            root.object_dynamic(key)?,
             WindowKind::Weekly,
             scope,
             Some(SEVEN_DAYS_SECONDS),
@@ -730,8 +866,8 @@ fn anthropic_v1_parse(body: &UsageBody) -> Field<Vec<BodyWindow>> {
     // name). A model a `seven_day_<x>` member already gave is not repeated.
     // Other kinds are not known and are ignored.
     if let Some(limits) = root.array("limits")? {
-        for entry in limits {
-            let entry = Object::of(entry)?;
+        for entry in limits.iter() {
+            let entry = limits.object(entry)?;
             if entry.string("kind")? != Some("weekly_scoped") {
                 continue;
             }
@@ -752,7 +888,8 @@ fn anthropic_v1_parse(body: &UsageBody) -> Field<Vec<BodyWindow>> {
             {
                 continue;
             }
-            let used_percent = required(entry.used_percent("percent")?)?;
+            let used_percent =
+                entry.required("percent", Expected::Number, entry.used_percent("percent")?)?;
             windows.push(BodyWindow {
                 endpoint: ENDPOINT,
                 window_kind: WindowKind::Weekly,
@@ -773,13 +910,16 @@ fn anthropic_v1_parse(body: &UsageBody) -> Field<Vec<BodyWindow>> {
     // `extra_usage`: the paid usage beyond the plan, a balance (`credits`).
     // Disabled extra usage is no balance and records nothing.
     if let Some(extra) = root.object("extra_usage")? {
-        let enabled = required(extra.bool("is_enabled")?)?;
+        let enabled = extra.required("is_enabled", Expected::Bool, extra.bool("is_enabled")?)?;
         if enabled {
             let currency = extra.string("currency")?.unwrap_or("USD").to_ascii_lowercase();
             let used_minor = extra.number("used_credits")?;
             let limit_minor = extra.number("monthly_limit")?;
-            if used_minor.is_some_and(|used| used < 0.0) || limit_minor.is_some_and(|l| l < 0.0) {
-                return Err(FieldClass::OutOfRange);
+            if used_minor.is_some_and(|used| used < 0.0) {
+                return Err(extra.out_of_range("used_credits"));
+            }
+            if limit_minor.is_some_and(|limit| limit < 0.0) {
+                return Err(extra.out_of_range("monthly_limit"));
             }
             // No monthly limit is an unlimited balance, as Claude Code reads it.
             let (limit_value, label) = match limit_minor {
@@ -826,11 +966,18 @@ fn chatgpt_rate_limit(
     now_ms: i64,
     windows: &mut Vec<BodyWindow>,
 ) -> Field<()> {
-    for slot in ["primary", "secondary"] {
-        let Some(window) = details.object(&format!("{slot}_window"))? else {
+    for (slot, member) in [
+        ("primary", "primary_window"),
+        ("secondary", "secondary_window"),
+    ] {
+        let Some(window) = details.object(member)? else {
             continue;
         };
-        let used_percent = required(window.used_percent("used_percent")?)?;
+        let used_percent = window.required(
+            "used_percent",
+            Expected::Number,
+            window.used_percent("used_percent")?,
+        )?;
         let window_seconds = window
             .number("limit_window_seconds")?
             .map(|seconds| seconds as i64)
@@ -906,7 +1053,7 @@ fn chatgpt_v1_parse(body: &UsageBody) -> Field<Vec<BodyWindow>> {
     const ENDPOINT: UsageEndpoint = UsageEndpoint::ChatgptWhamUsage;
     let now_ms = body.now_ms;
     let root = root(body)?;
-    required(root.string("plan_type")?)?;
+    root.required("plan_type", Expected::String, root.string("plan_type")?)?;
     let mut windows = Vec::new();
     if let Some(details) = root.object("rate_limit")? {
         chatgpt_rate_limit(details, CODEX_DEFAULT_LIMIT_ID, None, now_ms, &mut windows)?;
@@ -915,13 +1062,18 @@ fn chatgpt_v1_parse(body: &UsageBody) -> Field<Vec<BodyWindow>> {
     // `metered_feature` as the snapshot's `limit_id` (the `x-<limit_id>-*`
     // header family) and `limit_name` as its display name.
     if let Some(additional) = root.array("additional_rate_limits")? {
-        for entry in additional {
-            let entry = Object::of(entry)?;
-            let feature = required(entry.string("metered_feature")?)?;
-            let limit_name = required(entry.string("limit_name")?)?;
+        for entry in additional.iter() {
+            let entry = additional.object(entry)?;
+            let feature = entry.required(
+                "metered_feature",
+                Expected::String,
+                entry.string("metered_feature")?,
+            )?;
+            let limit_name =
+                entry.required("limit_name", Expected::String, entry.string("limit_name")?)?;
             let id = codex_limit_id(feature);
             if id.is_empty() {
-                return Err(FieldClass::TypeMismatch);
+                return Err(entry.unparseable("metered_feature", Expected::String));
             }
             if let Some(details) = entry.object("rate_limit")? {
                 chatgpt_rate_limit(details, &id, Some(limit_name), now_ms, &mut windows)?;
@@ -929,8 +1081,10 @@ fn chatgpt_v1_parse(body: &UsageBody) -> Field<Vec<BodyWindow>> {
         }
     }
     if let Some(credits) = root.object("credits")? {
-        let has_credits = required(credits.bool("has_credits")?)?;
-        let unlimited = required(credits.bool("unlimited")?)?;
+        let has_credits =
+            credits.required("has_credits", Expected::Bool, credits.bool("has_credits")?)?;
+        let unlimited =
+            credits.required("unlimited", Expected::Bool, credits.bool("unlimited")?)?;
         // The balance is a decimal string (`CreditStatusDetails.balance`).
         let balance = credits
             .string("balance")?
@@ -939,7 +1093,7 @@ fn chatgpt_v1_parse(body: &UsageBody) -> Field<Vec<BodyWindow>> {
                     .parse::<f64>()
                     .ok()
                     .filter(|v| v.is_finite())
-                    .ok_or(FieldClass::TypeMismatch)
+                    .ok_or_else(|| credits.unparseable("balance", Expected::String))
             })
             .transpose()?;
         let (limit_value, label) = codex_credits_balance(has_credits, unlimited, balance);
@@ -1013,27 +1167,37 @@ fn gemini_v1_parse(body: &UsageBody) -> Field<Vec<BodyWindow>> {
     const ENDPOINT: UsageEndpoint = UsageEndpoint::GeminiRetrieveUserQuota;
     let root = root(body)?;
     let buckets = match root.array("buckets")? {
-        Some(buckets) => buckets.as_slice(),
-        None if root.members.is_empty() => &[],
+        Some(buckets) => buckets,
+        None if root.members.is_empty() => Elements {
+            items: &[],
+            path: root.at("buckets").push_array(),
+        },
         // `buckets: null` beside other members.
-        None => return Err(FieldClass::MissingField),
+        None => return Err(root.missing("buckets", Expected::Array)),
     };
     let mut windows: Vec<BodyWindow> = Vec::new();
-    for bucket in buckets {
-        let bucket = Object::of(bucket)?;
+    for bucket in buckets.iter() {
+        let bucket = buckets.object(bucket)?;
         let model_id = bucket.string("modelId")?.map(str::trim).filter(|id| !id.is_empty());
         let fraction = bucket.number("remainingFraction")?;
         let token_type = bucket.string("tokenType")?.map(str::trim).filter(|t| !t.is_empty());
         let reset_at_ms = bucket.reset_time("resetTime")?;
         let remaining = bucket
             .string("remainingAmount")?
-            .map(|text| text.trim().parse::<i64>().map_err(|_| FieldClass::TypeMismatch))
+            .map(|text| {
+                text.trim()
+                    .parse::<i64>()
+                    .map_err(|_| bucket.unparseable("remainingAmount", Expected::String))
+            })
             .transpose()?;
         let (Some(model_id), Some(fraction)) = (model_id, fraction) else {
             continue;
         };
-        if !(0.0..=1.0).contains(&fraction) || remaining.is_some_and(|amount| amount < 0) {
-            return Err(FieldClass::OutOfRange);
+        if !(0.0..=1.0).contains(&fraction) {
+            return Err(bucket.out_of_range("remainingFraction"));
+        }
+        if remaining.is_some_and(|amount| amount < 0) {
+            return Err(bucket.out_of_range("remainingAmount"));
         }
         let used_percent = (1.0 - fraction) * 100.0;
         let (used, limit_value) = match remaining {
@@ -1098,11 +1262,12 @@ const LOAD_CODE_ASSIST_MEMBERS: &[&str] = &[
 ];
 
 /// The `loadCodeAssist` answer's variants.
-const LOAD_CODE_ASSIST_VARIANTS: &[Variant<UsageBody, CodeAssistSetup>] = &[Variant {
-    id: LOAD_CODE_ASSIST_VARIANT,
-    recognise: load_code_assist_v1_recognise,
-    parse: load_code_assist_v1_parse,
-}];
+const LOAD_CODE_ASSIST_VARIANTS: &[Variant<UsageBody, CodeAssistSetup, ParseFailure>] =
+    &[Variant {
+        id: LOAD_CODE_ASSIST_VARIANT,
+        recognise: load_code_assist_v1_recognise,
+        parse: load_code_assist_v1_parse,
+    }];
 
 /// `load_code_assist_v1`: an object with at least one of the response's
 /// members. A body with none of them is not this response: an account that
@@ -1138,7 +1303,7 @@ pub fn read_load_code_assist(
 fn load_code_assist_v1_parse(body: &UsageBody) -> Field<CodeAssistSetup> {
     let root = root(body)?;
     /// `None` when the tier is absent; `Some(id)` (itself optional) when not.
-    fn tier(root: &Object<'_>, name: &str) -> Field<Option<Option<String>>> {
+    fn tier(root: &Object<'_>, name: &'static str) -> Field<Option<Option<String>>> {
         match root.object(name)? {
             None => Ok(None),
             Some(tier) => Ok(Some(tier.string("id")?.map(|id| id.trim().to_string()))),
@@ -1272,13 +1437,17 @@ pub fn parse_copilot_internal_user(body: &[u8]) -> Result<Vec<BodyWindow>, Usage
 fn copilot_v1_parse(body: &UsageBody) -> Field<Vec<BodyWindow>> {
     const ENDPOINT: UsageEndpoint = UsageEndpoint::CopilotInternalUser;
     let root = root(body)?;
-    let snapshots = required(root.object("quota_snapshots")?)?;
+    let snapshots = root.required(
+        "quota_snapshots",
+        Expected::Object,
+        root.object("quota_snapshots")?,
+    )?;
     let reset_at_ms = match root.string("quota_reset_date")?.map(str::trim) {
         None => None,
         Some(text) => Some(
             utc_midnight_of_date(text)
                 .or_else(|| crate::headers::parse_rfc3339_ms(text))
-                .ok_or(FieldClass::TypeMismatch)?,
+                .ok_or_else(|| root.unparseable("quota_reset_date", Expected::String))?,
         ),
     };
     let mut windows = Vec::new();
@@ -1289,7 +1458,7 @@ fn copilot_v1_parse(body: &UsageBody) -> Field<Vec<BodyWindow>> {
         let entitlement = snapshot.number("entitlement")?;
         let remaining = snapshot.number("remaining")?;
         if entitlement.is_some_and(|entitlement| entitlement < 0.0) {
-            return Err(FieldClass::OutOfRange);
+            return Err(snapshot.out_of_range("entitlement"));
         }
         let window = if snapshot.bool("unlimited")?.unwrap_or(false) {
             BodyWindow {
@@ -1307,10 +1476,14 @@ fn copilot_v1_parse(body: &UsageBody) -> Field<Vec<BodyWindow>> {
                 window_seconds: None,
             }
         } else {
-            let percent_remaining = required(snapshot.number("percent_remaining")?)?;
+            let percent_remaining = snapshot.required(
+                "percent_remaining",
+                Expected::Number,
+                snapshot.number("percent_remaining")?,
+            )?;
             let used_percent = 100.0 - percent_remaining;
             if !(0.0..=BODY_USED_PERCENT_MAX).contains(&used_percent) {
-                return Err(FieldClass::OutOfRange);
+                return Err(snapshot.out_of_range("percent_remaining"));
             }
             let used = match (entitlement, remaining) {
                 (Some(entitlement), Some(remaining)) => Some((entitlement - remaining).max(0.0)),
@@ -1359,10 +1532,10 @@ const OPENROUTER_USAGE_WINDOWS: &[(&str, WindowKind)] = &[
 ];
 
 /// A non-negative number at `key`; a negative one is out of range.
-fn non_negative(object: &Object<'_>, key: &str) -> Field<Option<f64>> {
+fn non_negative(object: &Object<'_>, key: &'static str) -> Field<Option<f64>> {
     let value = object.number(key)?;
     if value.is_some_and(|number| number < 0.0) {
-        return Err(FieldClass::OutOfRange);
+        return Err(object.out_of_range(key));
     }
     Ok(value)
 }
@@ -1413,20 +1586,23 @@ fn openrouter_v1_parse(body: &UsageBody) -> Field<Vec<BodyWindow>> {
     const ENDPOINT: UsageEndpoint = UsageEndpoint::OpenRouterKey;
     let now_ms = body.now_ms;
     let root = root(body)?;
-    let data = required(root.object("data")?)?;
+    let data = root.required("data", Expected::Object, root.object("data")?)?;
     // The all-time spend is an anchor of the shape; it makes no window (the
     // periodic counters below do), but a value of another type is drift.
     non_negative(&data, "usage")?;
-    let share = |used: f64, limit: f64| -> Field<Option<f64>> {
-        if limit <= 0.0 {
-            return Ok(None);
-        }
-        let percent = used / limit * 100.0;
-        if percent > BODY_USED_PERCENT_MAX {
-            return Err(FieldClass::OutOfRange);
-        }
-        Ok(Some(percent))
-    };
+    // The used share of `limit`; one above the bound blames the member
+    // `blame` of `object` the used amount came from.
+    let share =
+        |object: &Object<'_>, blame: &'static str, used: f64, limit: f64| -> Field<Option<f64>> {
+            if limit <= 0.0 {
+                return Ok(None);
+            }
+            let percent = used / limit * 100.0;
+            if percent > BODY_USED_PERCENT_MAX {
+                return Err(object.out_of_range(blame));
+            }
+            Ok(Some(percent))
+        };
     let mut windows = Vec::new();
 
     let limit = non_negative(&data, "limit")?;
@@ -1448,7 +1624,7 @@ fn openrouter_v1_parse(body: &UsageBody) -> Field<Vec<BodyWindow>> {
             Some((
                 Some(remaining),
                 Some(used),
-                share(used, limit)?,
+                share(&data, "limit_remaining", used, limit)?,
                 Some(label),
                 reset_at_ms,
             ))
@@ -1500,13 +1676,13 @@ fn openrouter_v1_parse(body: &UsageBody) -> Field<Vec<BodyWindow>> {
         let limit = non_negative(&free, "limit")?;
         let used = non_negative(&free, "used")?;
         let remaining = non_negative(&free, "remaining")?;
-        let limit = required(limit)?;
-        let used = match (used, remaining) {
-            (Some(used), _) => used,
-            (None, Some(remaining)) => (limit - remaining).max(0.0),
-            (None, None) => return Err(FieldClass::MissingField),
+        let limit = free.required("limit", Expected::Number, limit)?;
+        let (used, blame) = match (used, remaining) {
+            (Some(used), _) => (used, "used"),
+            (None, Some(remaining)) => ((limit - remaining).max(0.0), "remaining"),
+            (None, None) => return Err(free.missing("used", Expected::Number)),
         };
-        let used_percent = share(used, limit)?;
+        let used_percent = share(&free, blame, used, limit)?;
         windows.push(BodyWindow {
             endpoint: ENDPOINT,
             window_kind: WindowKind::Daily,
@@ -1739,6 +1915,13 @@ mod tests {
                 VariantError::Parse {
                     variant: "v1",
                     class: FieldClass::TypeMismatch,
+                    field: Some(
+                        ChangedField::expected(
+                            FieldPath::root().push_key("five_hour").push_key("utilization"),
+                            Expected::Number,
+                        )
+                        .observed(Observed::String),
+                    ),
                 },
             ),
             (
@@ -1747,6 +1930,16 @@ mod tests {
                 VariantError::Parse {
                     variant: "v1",
                     class: FieldClass::MissingField,
+                    field: Some(
+                        ChangedField::expected(
+                            FieldPath::root()
+                                .push_key("rate_limit")
+                                .push_key("primary_window")
+                                .push_key("used_percent"),
+                            Expected::Number,
+                        )
+                        .observed(Observed::Missing),
+                    ),
                 },
             ),
             (

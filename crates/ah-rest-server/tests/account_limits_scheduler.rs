@@ -2722,7 +2722,7 @@ impl AccountLimitCollector for PageArmsCollector {
             PageArm::Dom(meters) => PageReading::Dom(meters),
         };
         let (variant, windows) = read_page(BrowserService::Claude, reading)
-            .map_err(|drift| CollectError::drift(drift.surface, &drift.error))?;
+            .map_err(|drift| CollectError::drift(drift.surface, drift.detail()))?;
         let observed = account.observed_account();
         Ok(CollectedLimits {
             windows: windows

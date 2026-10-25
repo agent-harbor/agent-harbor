@@ -5,21 +5,27 @@ managed by `ah-local-db` (SQLite for local single-user installations,
 PostgreSQL for hosted deployments) and by `ah-notification-routing` (SQLite,
 same file as the daemon database). It is enforced by
 `crates/ah-local-db/tests/migration_policy.rs`, the
-`migrations-append-only` pre-commit hook, and the same script's range check
-and the fixture tests in the required gate of every pull request into `dev`;
-read them when changing anything under a migration directory.
+`migrations-append-only` hook (commit and push), and the same script's range
+check and the fixture tests in the required gate of every pull request into
+`dev`; read them when changing anything under a migration directory.
 
 The product requirements these rules exist for are in
 [Local-State-Isolation.md](../specs/Local-State-Isolation.md): a released
 build must always open its own state, whatever other build ran on the machine
-(DBISO-AREQ1). Release builds are built only from commits on `dev` and
-`stable`, so the rules below that protect release databases bind from the
-moment a migration reaches `dev` (DBISO-AREQ9). On `agents` and on branches a
-migration may still be rewritten. The gates themselves are specified in
+(DBISO-AREQ1). Release builds are built only from commits on the
+[release refs](../specs/Local-State-Channels.md#release-refs), so the rules
+below that protect release databases bind from the moment a migration enters
+the **freeze set**, the migrations at `dev`'s tip (DBISO-AREQ9). Outside the
+freeze set a migration may still be rewritten. While releases are also cut
+from `agents` (during this campaign), a rewrite there that affects a released
+`agents` build must ship with a flatten (rule 6). The one sanctioned rewrite of a frozen
+migration is a [flatten](#flattening). The
+gates are specified in
 [Database-Promotion-Gates.md](../specs/Database-Promotion-Gates.md). What a
-build does when it meets a database it does not recognize (a loud refusal, an
-explicit `ah state repair`, import) is defined in Local-State-Isolation.md,
-not here.
+build does when it meets a database of a retired lineage (an automatic, loud
+reset with import) or one it does not recognize (a loud refusal, an explicit
+`ah db repair`) is defined in Local-State-Isolation.md and
+Local-State-Recovery.md, not here.
 
 ## The shared runner: `ah-db-migrations`
 
@@ -79,22 +85,24 @@ schema, generated from the incremental chain that preceded it (2026-02-08 ..
 2026-09-19) and proven equivalent to it before that chain was deleted. The
 proof is kept: `tests/fixtures/schema/chain-*.snapshot` are the normalized
 catalogs the chain produced, and `migration_policy.rs` re-derives the genesis
-catalog on every run and compares it line by line.
+catalog on every run and compares it line by line. The planned
+[flatten](#flattening) repeats this procedure with a new genesis.
 
 ## Rules
 
-1. **The meat of a migration is immutable once it is on `dev`; its comments
-   are not.** The runner records the checksum of a migration's _normalized_ SQL
+1. **The meat of a migration is immutable once it is in the freeze set; its
+   comments are not.** The runner records the checksum of a migration's _normalized_ SQL
    when it applies it and refuses to open a database whose file no longer
    normalizes to the same text (`was previously applied but has been
 modified`). Changing a statement, keyword, literal or identifier of a
    migration therefore breaks every database that already applied it;
    rewording, adding or removing `--`/`/* */` comments, or reformatting
    whitespace between tokens, does not and is always allowed. Once a migration
-   is on `dev`, never rename, renumber, delete or edit it beyond comments
-   (rule 6). Before that, the only databases that can have applied it are
-   integration- and dev-channel ones, which refuse the changed history and are
-   repaired with `ah state repair`.
+   is in the freeze set, never rename, renumber, delete or edit it beyond
+   comments (rule 6). Before that, the databases that can have applied it
+   are dev-channel ones, which refuse the changed history and are repaired
+   with `ah db repair`, and those of released `agents` builds, which rule 6
+   protects with a flatten.
 2. **Forward-only.** A schema change is a new migration appended after every
    existing one. The runner refuses to apply a migration whose version is below
    an already-applied version (`is back-dated`), and the pin test refuses such
@@ -102,8 +110,8 @@ modified`). Changing a statement, keyword, literal or identifier of a
    newer than the one it was written for on every installation that already
    moved past it. There is no exception list.
 3. **No back-dating.** The version of a new migration must exceed the maximum
-   existing version in its directory, and, by the time it is promoted, the
-   maximum on `dev`'s tip (rule 7). Use today's date; if two migrations land
+   existing version in its directory, and the maximum in the
+   freeze set (rule 7). Use today's date; if two migrations land
    on the same day, increment the sequence.
 4. **Both backends move together.** A schema change that affects the shared
    stores gets a SQLite and a PostgreSQL migration with the same version and
@@ -114,63 +122,74 @@ modified`). Changing a statement, keyword, literal or identifier of a
    directory's entries in version order) and updates
    `MIGRATION_CHECKSUM_MANIFEST_SHA384` in `migration_policy.rs` to the
    manifest's new SHA-384. Any other change to the manifest is a visible,
-   reviewed act. The two chain snapshots are pinned in the same manifest (by
-   raw bytes; they are not SQL) and are never regenerated.
-6. **Frozen from `dev` on (DBISO-AREQ9).** A migration present on `dev`'s
-   tip (and therefore on `stable` and in release tags) is never renumbered,
-   renamed, deleted or edited beyond comments, by anyone, for any reason. On
-   `agents` and on branches, rewrite migrations freely, recomputing their
-   manifest lines (rule 5): renumber, squash, fix a statement or delete one
-   that has not reached `dev`. The databases that applied the old form are
-   integration- and dev-channel ones; they refuse the changed history loudly
-   and are repaired with `ah state repair`
+   reviewed act. The chain and lineage snapshots are pinned in the same
+   manifest (by raw bytes; they are not SQL) and are never regenerated.
+6. **Frozen in the freeze set (DBISO-AREQ9).** A migration in
+   the [freeze set](../specs/Database-Promotion-Gates.md#the-freeze-set) is
+   never renumbered, renamed, deleted or edited beyond comments, by anyone,
+   except by a registered [flatten](#flattening). Outside it (on branches
+   and on `agents`), rewrite migrations freely, recomputing their manifest
+   lines (rule 5). The databases that applied the old form are dev-channel
+   ones; they refuse the changed history loudly and are repaired with
+   `ah db repair`
    ([Local-State-Recovery.md § Repair](../specs/Local-State-Recovery.md#repair)).
-7. **Promotion order is version order (DBISO-AREQ10).** Every migration a
-   promotion adds must be above the maximum version on `dev`'s tip. Renumber
-   on `agents` or on the promotion branch when it is not; the
-   [range check](#the-range-check) in the `dev` gate refuses it otherwise.
-   One such migration is on `agents` today, and when it may be renumbered is
-   in [Database-Promotion-Gates.md § The first promotion](../specs/Database-Promotion-Gates.md#the-first-promotion).
-8. **Backward compatible within a schema epoch (DBISO-AREQ8).** Older
-   releases keep writing a database that a newer release migrated, so a
-   migration that reaches `dev` may only add tables, add nullable or defaulted columns, add
-   indexes on new tables or non-unique indexes, add views and triggers that
-   reject nothing the previous schema accepted, and insert seed rows. Anything
-   else (drop, rename, type or constraint change, data rewrite) starts a new
-   [schema epoch](../specs/Local-State-Isolation.md#schema-epochs): a new
-   migration directory with its own genesis and new database file names. The
-   `dev` gate's [fixture tests](../specs/Database-Promotion-Gates.md#fixture-tests)
-   prove it: earlier releases must open and use what your migration produced,
-   and every earlier release's data must still be readable.
+   **While `agents` is a release ref, a rewrite that affects a released
+   build ships with a flatten.** If your change renumbers, edits beyond
+   comments or deletes a migration that a release tag (`v*`) or a fleet pin
+   on `agents` contains, or adds one below such a build's newest version,
+   make the same push a registered [flatten](#flattening), so the fleet's
+   databases are reset loudly and imported instead of refused
+   ([Database-Promotion-Gates.md § Release refs outside the `dev` gates](../specs/Database-Promotion-Gates.md#release-refs-outside-the-dev-gates)).
+   The push hook's release-tag check warns when you forget; it cannot see
+   untagged fleet pins, so check those yourself. Until the lineage reset is
+   on `agents` (the DBISO-M10 push), no flatten can ship, so such a rewrite
+   waits for or joins that push.
+7. **Landing order is version order (DBISO-AREQ10).** Every migration you
+   bring to `dev` or `stable` must be above the maximum version in the
+   freeze set. Renumber on your branch when it is not; the `dev` gate's
+   [range check](#the-range-check) refuses it otherwise.
+8. **Backward compatible within a lineage (DBISO-AREQ8).** Older releases
+   keep writing a database that a newer release migrated, so a migration that
+   enters the freeze set may only add tables, add nullable or defaulted
+   columns, add indexes on new tables or non-unique indexes, add views and
+   triggers that reject nothing the previous schema accepted, and insert seed
+   rows. Anything else (drop, rename, type or constraint change, data rewrite)
+   needs a [flatten](#flattening). The `dev` gate's
+   [fixture tests](../specs/Database-Promotion-Gates.md#fixture-tests) prove
+   it: earlier releases must open and use what your migration produced, and
+   every earlier release's data must still be readable.
 9. **The build embeds what the tree has (DBISO-AREQ11).** `build.rs` of each
    crate that embeds migrations tracks its migration roots, so adding a file
    rebuilds the crate. `ah health` prints the embedded head and set digest;
    compare it with the tree when a database refuses a build you just made.
 
-The pre-commit hook `migrations-append-only`
+The hook `migrations-append-only`
 (`scripts/hooks/check-migrations-append-only.py`) is the only gate on
-`agents`, which has no CI. It makes static checks only and needs no network:
-file naming and up/down pairing, no duplicate version in the tree, both
-backends paired, and no change beyond comments to a file that the locally
-known `origin/dev` already has (it normalizes both contents and requires them
-to be identical). It warns when an added version is not above `origin/dev`'s
-maximum. `SKIP` works for it, as for every local hook. It does not affect the
-`dev` gate, and there is no supported way to reset or renumber a migration
-that is on `dev`: a schema reset is a new epoch.
+`agents`, which has no CI. On commit it makes static checks only and needs no
+network: file naming and up/down pairing, no duplicate version in the tree,
+both backends paired, and no change beyond comments to a file that the
+locally known freeze set has (it normalizes both contents and requires them
+to be identical) unless the change is a registered flatten. It warns when an
+added version is not above the freeze set's maximum. On push to a release ref
+it runs the release-tag check (`--release-tags`) against the remote's tags
+and warns, without blocking, about each rewrite of a migration contained in a
+release tag that the push does not ship with a flatten (rule 6). `SKIP` works
+for it, as for every local hook. It does not affect the `dev` gate, and there
+is no way to reset or renumber a frozen migration other than a flatten.
 
 ### The range check
 
 The same script, run as
 `check-migrations-append-only.py --range <base>..<head> --target <ref>`,
-compares trees instead of a staged diff: files present at the target tip must
-be unchanged in normalized SQL at `<head>`, and so must their lines in the
-checksum manifest (recomputing the manifest in the same change does not get
-past it); files the target tip does not have must be above its maximum
-version, unique across roots that share a store, and within the epoch's
-statement allow-list. It runs in the required CI gate of every pull request
-into `dev` (target `dev`, beside the fixture upgrade and rollback tests) and
-into `stable` (target `stable`, plus a check that every migration file is
-already on `dev`'s tip: a hotfix that needs a migration lands on `dev` first).
+compares trees instead of a staged diff: files in the target's freeze set
+must be unchanged in normalized SQL at `<head>`, and so must their lines in
+the checksum manifest (recomputing the manifest in the same change does not
+get past it); files outside it must be above its maximum version, unique
+across roots that share a store, and within the statement allow-list. It
+runs in the required CI gate of every pull request into `dev` (target `dev`, beside the fixture upgrade and
+rollback tests) and into `stable` (target `stable`, plus a check that every
+migration file is already on `dev`'s tip: a hotfix that needs a migration
+lands on `dev` first).
 CI invokes the script directly, not
 through `prek`, so `SKIP` cannot disable it. The authoritative description is
 [Database-Promotion-Gates.md § The range check](../specs/Database-Promotion-Gates.md#the-range-check).
@@ -179,9 +198,9 @@ through `prek`, so `SKIP` cannot disable it. The authoritative description is
 
 A development build never touches the installed release's databases: it
 uses `agent-harbor-dev/<checkout>/` beside the release state root (see
-[Local-State-Isolation.md § State roots](../specs/Local-State-Isolation.md#state-roots)).
+[Local-State-Channels.md § State roots](../specs/Local-State-Channels.md#state-roots)).
 When you rewrite a migration your dev database already applied, every `ah`
-command says the database is not recognized; run `ah state repair` to rebuild
+command says the database is not recognized; run `ah db repair` to rebuild
 it with its data. To try a build against your real state, set
 `AH_SHARE_RELEASE_STATE=1`; the build then does not open any release database
 it would have to migrate.
@@ -244,6 +263,11 @@ In the shared runner this is data, not code: `ah-local-db` passes a
 raw_checksums_hex: &GENESIS_RAW_BYTE_CHECKSUMS_2026_09_21 }` in its
 `MIGRATION_CONFIG`. Other consumers pass `TransitionPolicy::NONE`.
 
+The planned [flatten](#flattening) retires this transition with the lineage it
+serves: the two raw-byte checksums become recognized checksums of the retired
+genesis `20260921000001`, and a database that carries them is reset like any
+other database of that lineage.
+
 ## Adding a migration
 
 ```sh
@@ -268,6 +292,33 @@ scripts/with-ephemeral-postgres.sh -- cargo nextest run -p ah-local-db --test mi
 Write PostgreSQL migrations against `current_schema()` (unqualified names); the
 hosted test fixtures relocate the product schema.
 
+## Flattening
+
+☐ Planned (DBISO-M10, decided by the operator on 2026-10-25). A flatten
+replaces every migration of `crates/ah-local-db/migrations` and
+`crates/ah-local-db/migrations/postgres` with one new genesis, proven
+equivalent to the chain it replaces, and records the old genesis as retired
+in `crates/ah-local-db/tests/fixtures/retired_geneses.toml`. Every database
+created under a retired genesis is then reset automatically on its next open:
+the original and its siblings are moved into `quarantine/` and its rows are
+imported into a fresh database at the same path
+([Local-State-Recovery.md § The lineage reset](../specs/Local-State-Recovery.md#the-lineage-reset)).
+It is the only way to rewrite a frozen migration and the only way
+to ship a change that is not backward compatible, and each flatten needs an
+operator decision (one that ships with a rewrite on `agents` while it is a
+release ref cites the operator's standing decision of 2026-10-25 instead and
+names the released builds it rewrites). The commit's required contents, the registration the hooks
+check, and what is and is not flattened (`ah-notification-routing` and the
+platform crates are not) are in
+[Database-Promotion-Gates.md § The flatten](../specs/Database-Promotion-Gates.md#the-flatten).
+
+Two invariants keep builds that predate a flatten safe: the tracking table
+stays `ah_schema_migrations`, and no post-flatten database has a
+`_sqlx_migrations` table. A pre-flatten build therefore sees a post-flatten
+database as one of its own generation and refuses it ("previously applied but
+is missing") instead of deleting it as legacy. Rollback across a flatten is
+not supported (DBISO-AREQ20).
+
 ## Legacy databases
 
 Databases migrated by the retired incremental chain still carry SQLx's
@@ -283,18 +334,18 @@ _when_ to call them):
   what it deleted and why at `warn` level. The `.migrate.lock` sibling is kept
   because it is the lock serializing that very operation. This is behaviour
   of builds that predate
-  [Local-State-Isolation.md](../specs/Local-State-Isolation.md#database-files)
-  (planned): builds that implement it never delete or recreate a database by
-  themselves. To them a pre-genesis database is an `unstamped` file: refused
-  at a store's location until `ah state repair`, and readable as an import
-  source.
+  [Local-State-Isolation.md](../specs/Local-State-Isolation.md#lineages-and-flattens)
+  (planned): builds that implement it never delete a database. To them a
+  chain-era database is `retired`, like one of a retired genesis, and is
+  reset with quarantine and import instead.
 - **PostgreSQL:** the open paths and `ah-migrate run --phase full-current`
   connect to the maintenance database, terminate the other sessions of the
   target, `DROP DATABASE .. WITH (FORCE)` and `CREATE DATABASE` it with the
   same owner, encoding and locale, then apply genesis. When the migration role
   may not do that, the error prints the exact statements a superuser must run.
   `connect_existing_postgres` (the runtime role) refuses a legacy database
-  instead of serving from it.
+  instead of serving from it. Under the planned lineage reset the migrator
+  renames a retired database instead of dropping it.
 
 Detection is conservative: a database is legacy if it has a configured legacy
 tracking table (`_sqlx_migrations`), or all of the consumer's product marker

@@ -29,16 +29,18 @@
 //! Cursor and Grok. Each is one variant, so a shape the live step finds
 //! different is one added variant, never a guessed reading.
 
+use ah_breakage_report::{ChangedField, Expected, FieldPath, Observed};
 use serde::Deserialize;
 use serde_json::Value;
 
 use crate::bodies::{BodyWindow, UsageEndpoint, read_usage_value};
+use crate::breakage::{ClassMapping, DriftDetail};
 use crate::headers::{ObservedAccount, parse_reset_time_ms, status_from_used_percent};
 use crate::model::{
     FIVE_HOURS_SECONDS, LimitProvider, LimitSource, ObservationId, ResetBasis, SEVEN_DAYS_SECONDS,
     WindowKind, WindowObservation, WindowStatus, WindowValues,
 };
-use crate::variants::{FieldClass, Variant, VariantError, read_variant};
+use crate::variants::{FieldClass, ParseFailure, Variant, VariantError, read_variant};
 
 /// The largest used percentage a page may state (as for the usage bodies).
 const PAGE_USED_PERCENT_MAX: f64 = crate::bodies::BODY_USED_PERCENT_MAX;
@@ -206,7 +208,7 @@ impl BrowserService {
 }
 
 /// One variant of a page surface.
-pub type PageVariant<'a> = Variant<PageReading<'a>, Vec<PageWindow>>;
+pub type PageVariant<'a> = Variant<PageReading<'a>, Vec<PageWindow>, ParseFailure>;
 
 /// How a page was read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -399,6 +401,23 @@ pub struct PageDrift {
     pub surface: &'static str,
     /// The variant error (`unknown_variant`, or a field class and the id).
     pub error: VariantError,
+    /// How the page was read: the in-page JSON or the DOM fallback.
+    pub route: PageRoute,
+}
+
+impl PageDrift {
+    /// The drift as a breakage report describes it (milestone AL22): a DOM
+    /// failure is `dom_element_missing` or `dom_value_unparseable` and names
+    /// the meter member (`usage_meter.used`); a JSON failure is a field
+    /// class naming the expected member; a failure that names no member
+    /// names the route's logical field (`usage_meter`, `usage_json`).
+    pub fn detail(&self) -> DriftDetail {
+        let (mapping, anchor) = match self.route {
+            PageRoute::Dom => (ClassMapping::Dom, DOM_METER_FIELD),
+            PageRoute::Json => (ClassMapping::Document, PAGE_JSON_FIELD),
+        };
+        DriftDetail::of_anchored(&self.error, mapping, FieldPath::root().push_key(anchor))
+    }
 }
 
 /// Read `reading` of `service`'s page through its variants (module docs):
@@ -408,9 +427,14 @@ pub fn read_page(
     service: BrowserService,
     reading: PageReading<'_>,
 ) -> Result<(&'static str, Vec<PageWindow>), PageDrift> {
+    let route = match reading {
+        PageReading::Json { .. } => PageRoute::Json,
+        PageReading::Dom(_) => PageRoute::Dom,
+    };
     read_variant(&service.variants(), &reading).map_err(|error| PageDrift {
         surface: service.surface(),
         error,
+        route,
     })
 }
 
@@ -480,43 +504,115 @@ fn dom_meters_recognise(reading: &PageReading<'_>) -> bool {
 
 // --- Parsers: strict, every window or none. ---
 
+/// A page parse failure: its class, and the collector's own logical field
+/// that failed (milestone AL22; spec § Field paths: for `browser_page` a path
+/// names the collector's logical field, never a selector or page text).
+type PageField<T> = Result<T, ParseFailure>;
+
+/// A failure at the logical field `path`, where `expected` was wanted and
+/// `observed` found.
+fn page_failure(
+    class: FieldClass,
+    path: FieldPath,
+    expected: Expected,
+    observed: Observed,
+) -> ParseFailure {
+    ParseFailure {
+        class,
+        field: Some(ChangedField::expected(path, expected).observed(observed)),
+    }
+}
+
+/// The JSON type of a page member, as a report observes it.
+fn observed_json(value: Option<&Value>) -> Observed {
+    match value {
+        None => Observed::Missing,
+        Some(Value::Null) => Observed::Null,
+        Some(Value::Bool(_)) => Observed::Bool,
+        Some(Value::Number(_)) => Observed::Number,
+        Some(Value::String(_)) => Observed::String,
+        Some(Value::Array(_)) => Observed::Array,
+        Some(Value::Object(_)) => Observed::Object,
+    }
+}
+
+/// The logical field of a DOM meter's member: `usage_meter.<member>`.
+fn meter_field(member: &'static str) -> FieldPath {
+    FieldPath::root().push_key(DOM_METER_FIELD).push_key(member)
+}
+
+/// The logical field a page's DOM fallback reads (spec § Field paths, the
+/// example `usage_meter.used`).
+pub const DOM_METER_FIELD: &str = "usage_meter";
+
+/// The logical field of a page's in-page JSON as a whole, named when a
+/// failure there names no member.
+pub const PAGE_JSON_FIELD: &str = "usage_json";
+
 /// Read the in-page JSON through `endpoint`'s body variants: the page's
 /// usage JSON has that endpoint's layout. A field class of the body's parse
-/// is the page's; a body the endpoint's variants do not recognise (this
-/// page variant's anchors matched, the body's did not) is a type mismatch.
+/// is the page's, and so is the member it names; a body the endpoint's
+/// variants do not recognise (this page variant's anchors matched, the
+/// body's did not) is a type mismatch of the page's JSON.
 fn json_body_parse(
     endpoint: UsageEndpoint,
     reading: &PageReading<'_>,
-) -> Result<Vec<PageWindow>, FieldClass> {
+) -> PageField<Vec<PageWindow>> {
     let PageReading::Json { body, now_ms } = reading else {
-        return Err(FieldClass::MissingField);
+        return Err(FieldClass::MissingField.into());
     };
     let (_, windows) = read_usage_value(endpoint, body, *now_ms).map_err(|error| match error {
-        VariantError::Parse { class, .. } => class,
-        VariantError::UnknownVariant { .. } => FieldClass::TypeMismatch,
+        VariantError::Parse { class, field, .. } => ParseFailure { class, field },
+        VariantError::UnknownVariant { .. } => FieldClass::TypeMismatch.into(),
     })?;
-    non_empty(windows.into_iter().map(PageWindow::from_body).collect())
+    Ok(non_empty(
+        windows.into_iter().map(PageWindow::from_body).collect(),
+    )?)
 }
 
-fn claude_json_parse(reading: &PageReading<'_>) -> Result<Vec<PageWindow>, FieldClass> {
+fn claude_json_parse(reading: &PageReading<'_>) -> PageField<Vec<PageWindow>> {
     json_body_parse(UsageEndpoint::AnthropicOauthUsage, reading)
 }
 
-fn chatgpt_json_parse(reading: &PageReading<'_>) -> Result<Vec<PageWindow>, FieldClass> {
+fn chatgpt_json_parse(reading: &PageReading<'_>) -> PageField<Vec<PageWindow>> {
     // A reset is absolute (`reset_at`) or relative to the response
     // (`reset_after_seconds`, used only when `reset_at` is absent, as Codex
     // does), anchored to the clock the page was read at.
     json_body_parse(UsageEndpoint::ChatgptWhamUsage, reading)
 }
 
-fn cursor_json_parse(reading: &PageReading<'_>) -> Result<Vec<PageWindow>, FieldClass> {
+fn cursor_json_parse(reading: &PageReading<'_>) -> PageField<Vec<PageWindow>> {
     let members = json_object(reading).ok_or(FieldClass::TypeMismatch)?;
-    let start = members
-        .get("startOfMonth")
-        .ok_or(FieldClass::MissingField)?
-        .as_str()
-        .ok_or(FieldClass::TypeMismatch)?;
-    let reset_at_ms = one_month_after(start).ok_or(FieldClass::TypeMismatch)?;
+    let at = |key: &'static str| FieldPath::root().push_key(key);
+    // A model member's key is the provider's (a model name): `*`.
+    let model_at = |key: &'static str| FieldPath::root().push_dynamic().push_key(key);
+    let start = match members.get("startOfMonth") {
+        None => {
+            return Err(page_failure(
+                FieldClass::MissingField,
+                at("startOfMonth"),
+                Expected::String,
+                Observed::Missing,
+            ));
+        }
+        Some(Value::String(start)) => start.as_str(),
+        Some(other) => {
+            return Err(page_failure(
+                FieldClass::TypeMismatch,
+                at("startOfMonth"),
+                Expected::String,
+                observed_json(Some(other)),
+            ));
+        }
+    };
+    let reset_at_ms = one_month_after(start).ok_or_else(|| {
+        page_failure(
+            FieldClass::TypeMismatch,
+            at("startOfMonth"),
+            Expected::String,
+            Observed::Unparseable,
+        )
+    })?;
     let mut models: Vec<(&String, &serde_json::Map<String, Value>)> = members
         .iter()
         .filter_map(|(name, member)| member.as_object().map(|model| (name, model)))
@@ -525,19 +621,50 @@ fn cursor_json_parse(reading: &PageReading<'_>) -> Result<Vec<PageWindow>, Field
     models.sort_by(|a, b| a.0.cmp(b.0));
     let mut windows = Vec::with_capacity(models.len());
     for (name, model) in models {
-        let used = finite_number(model.get("numRequests")).ok_or(FieldClass::TypeMismatch)?;
+        let used = finite_number(model.get("numRequests")).ok_or_else(|| {
+            page_failure(
+                FieldClass::TypeMismatch,
+                model_at("numRequests"),
+                Expected::Number,
+                observed_json(model.get("numRequests")),
+            )
+        })?;
         // `maxRequestUsage` is null for a model without a request cap.
         let limit = match model.get("maxRequestUsage") {
             None | Some(Value::Null) => None,
-            Some(value) => Some(finite_number(Some(value)).ok_or(FieldClass::TypeMismatch)?),
+            Some(value) => Some(finite_number(Some(value)).ok_or_else(|| {
+                page_failure(
+                    FieldClass::TypeMismatch,
+                    model_at("maxRequestUsage"),
+                    Expected::Number,
+                    observed_json(Some(value)),
+                )
+            })?),
         };
-        if used < 0.0 || limit.is_some_and(|limit| limit < 0.0) {
-            return Err(FieldClass::OutOfRange);
+        let out_of_range = |key| {
+            page_failure(
+                FieldClass::OutOfRange,
+                model_at(key),
+                Expected::Number,
+                Observed::OutOfRange,
+            )
+        };
+        if used < 0.0 {
+            return Err(out_of_range("numRequests"));
+        }
+        if limit.is_some_and(|limit| limit < 0.0) {
+            return Err(out_of_range("maxRequestUsage"));
         }
         let used_percent = limit.filter(|limit| *limit > 0.0).map(|limit| used / limit * 100.0);
         let scope = crate::bodies::scope_from_display_name(name);
         if scope.is_empty() {
-            return Err(FieldClass::TypeMismatch);
+            // The model's key is no name: the page names the member `*`.
+            return Err(page_failure(
+                FieldClass::TypeMismatch,
+                FieldPath::root().push_dynamic(),
+                Expected::Object,
+                Observed::Unparseable,
+            ));
         }
         windows.push(PageWindow {
             route: PageRoute::Json,
@@ -554,26 +681,64 @@ fn cursor_json_parse(reading: &PageReading<'_>) -> Result<Vec<PageWindow>, Field
             window_seconds: None,
         });
     }
-    non_empty(windows)
+    Ok(non_empty(windows)?)
 }
 
-fn grok_json_parse(reading: &PageReading<'_>) -> Result<Vec<PageWindow>, FieldClass> {
+fn grok_json_parse(reading: &PageReading<'_>) -> PageField<Vec<PageWindow>> {
     let members = json_object(reading).ok_or(FieldClass::TypeMismatch)?;
-    let seconds =
-        finite_number(members.get("windowSizeSeconds")).ok_or(FieldClass::TypeMismatch)?;
+    let at = |key: &'static str| FieldPath::root().push_key(key);
+    let mismatch = |key: &'static str| {
+        page_failure(
+            FieldClass::TypeMismatch,
+            at(key),
+            Expected::Number,
+            observed_json(members.get(key)),
+        )
+    };
+    let out_of_range = |key: &'static str| {
+        page_failure(
+            FieldClass::OutOfRange,
+            at(key),
+            Expected::Number,
+            Observed::OutOfRange,
+        )
+    };
+    let seconds = finite_number(members.get("windowSizeSeconds"))
+        .ok_or_else(|| mismatch("windowSizeSeconds"))?;
     if seconds <= 0.0 || seconds.fract() != 0.0 {
-        return Err(FieldClass::OutOfRange);
+        return Err(out_of_range("windowSizeSeconds"));
     }
     let seconds = seconds as i64;
-    let total = optional_number(members.get("totalQueries"))?;
-    let remaining = optional_number(members.get("remainingQueries"))?;
+    let total =
+        optional_number(members.get("totalQueries")).map_err(|_| mismatch("totalQueries"))?;
+    let remaining = optional_number(members.get("remainingQueries"))
+        .map_err(|_| mismatch("remainingQueries"))?;
     // One extension reports that grok.com stopped returning remaining
     // counts: a window without both is no reading, not a guess.
-    let (Some(total), Some(remaining)) = (total, remaining) else {
-        return Err(FieldClass::MissingField);
+    let (total, remaining) = match (total, remaining) {
+        (Some(total), Some(remaining)) => (total, remaining),
+        (None, _) => {
+            return Err(page_failure(
+                FieldClass::MissingField,
+                at("totalQueries"),
+                Expected::Number,
+                observed_json(members.get("totalQueries")),
+            ));
+        }
+        (_, None) => {
+            return Err(page_failure(
+                FieldClass::MissingField,
+                at("remainingQueries"),
+                Expected::Number,
+                observed_json(members.get("remainingQueries")),
+            ));
+        }
     };
-    if total < 0.0 || remaining < 0.0 || remaining > total {
-        return Err(FieldClass::OutOfRange);
+    if total < 0.0 {
+        return Err(out_of_range("totalQueries"));
+    }
+    if remaining < 0.0 || remaining > total {
+        return Err(out_of_range("remainingQueries"));
     }
     let used = total - remaining;
     let used_percent = (total > 0.0).then(|| used / total * 100.0);
@@ -597,17 +762,17 @@ fn grok_json_parse(reading: &PageReading<'_>) -> Result<Vec<PageWindow>, FieldCl
     }])
 }
 
-fn claude_dom_parse(reading: &PageReading<'_>) -> Result<Vec<PageWindow>, FieldClass> {
+fn claude_dom_parse(reading: &PageReading<'_>) -> PageField<Vec<PageWindow>> {
     dom_parse(reading, claude_meter_scope)
 }
 
-fn plain_dom_parse(reading: &PageReading<'_>) -> Result<Vec<PageWindow>, FieldClass> {
+fn plain_dom_parse(reading: &PageReading<'_>) -> PageField<Vec<PageWindow>> {
     dom_parse(reading, |_| String::new())
 }
 
 /// A Cursor meter is one model's monthly requests: the model is its scope,
 /// spelled as the JSON route's is (`gpt-4` is `gpt_4`).
-fn cursor_dom_parse(reading: &PageReading<'_>) -> Result<Vec<PageWindow>, FieldClass> {
+fn cursor_dom_parse(reading: &PageReading<'_>) -> PageField<Vec<PageWindow>> {
     dom_parse(reading, crate::bodies::scope_from_display_name)
 }
 
@@ -626,41 +791,78 @@ fn claude_meter_scope(label: &str) -> String {
 }
 
 /// Every meter is its own window, never summed with another (spec § Window
-/// kinds and scopes; milestone AL9).
+/// kinds and scopes; milestone AL9). A failure names the meter member that
+/// failed (`usage_meter.used`, …), never its text.
 fn dom_parse(
     reading: &PageReading<'_>,
     scope_of: fn(&str) -> String,
-) -> Result<Vec<PageWindow>, FieldClass> {
+) -> PageField<Vec<PageWindow>> {
     let PageReading::Dom(meters) = reading else {
-        return Err(FieldClass::MissingField);
+        return Err(FieldClass::MissingField.into());
+    };
+    let unreadable = |member| {
+        page_failure(
+            FieldClass::TypeMismatch,
+            meter_field(member),
+            Expected::Number,
+            Observed::Unparseable,
+        )
+    };
+    let out_of_range = |member| {
+        page_failure(
+            FieldClass::OutOfRange,
+            meter_field(member),
+            Expected::Number,
+            Observed::OutOfRange,
+        )
     };
     let mut windows: Vec<PageWindow> = Vec::with_capacity(meters.len());
     for meter in meters.iter() {
-        let used = loose_number(meter.used.as_ref()).ok_or(FieldClass::TypeMismatch)?;
+        let used = loose_number(meter.used.as_ref()).ok_or_else(|| unreadable("used"))?;
         let limit = match meter.limit.as_ref() {
             None | Some(Value::Null) => None,
-            value => Some(loose_number(value).ok_or(FieldClass::TypeMismatch)?),
+            value => Some(loose_number(value).ok_or_else(|| unreadable("limit"))?),
         };
         let seconds = match meter.window_seconds.as_ref() {
             None | Some(Value::Null) => None,
-            value => Some(loose_number(value).ok_or(FieldClass::TypeMismatch)?),
+            value => Some(loose_number(value).ok_or_else(|| unreadable("window_seconds"))?),
         }
         .map(|seconds| seconds as i64)
         .or_else(|| window_seconds_from_text(meter.label.as_deref()))
         .or_else(|| window_seconds_from_text(meter.text.as_deref()))
-        .ok_or(FieldClass::MissingField)?;
-        if used < 0.0 || seconds <= 0 || limit.is_some_and(|limit| limit <= 0.0) {
-            return Err(FieldClass::OutOfRange);
+        .ok_or_else(|| {
+            page_failure(
+                FieldClass::MissingField,
+                meter_field("window_seconds"),
+                Expected::Number,
+                Observed::Missing,
+            )
+        })?;
+        if used < 0.0 {
+            return Err(out_of_range("used"));
+        }
+        if seconds <= 0 {
+            return Err(out_of_range("window_seconds"));
+        }
+        if limit.is_some_and(|limit| limit <= 0.0) {
+            return Err(out_of_range("limit"));
         }
         // Without a limit a meter states no share; a meter whose limit is
         // 100 states a percentage directly.
         let used_percent = limit.map(|limit| used / limit * 100.0);
         if used_percent.is_some_and(|percent| percent > PAGE_USED_PERCENT_MAX) {
-            return Err(FieldClass::OutOfRange);
+            return Err(out_of_range("used"));
         }
         let reset_at_ms = match meter.reset_at.as_deref() {
             None => None,
-            Some(raw) => Some(parse_reset_time_ms(raw).ok_or(FieldClass::TypeMismatch)?),
+            Some(raw) => Some(parse_reset_time_ms(raw).ok_or_else(|| {
+                page_failure(
+                    FieldClass::TypeMismatch,
+                    meter_field("reset_at"),
+                    Expected::String,
+                    Observed::Unparseable,
+                )
+            })?),
         };
         let label = meter.label.clone();
         let scope = label.as_deref().map(scope_of).unwrap_or_default();
@@ -668,7 +870,12 @@ fn dom_parse(
         if windows.iter().any(|window| window.window_kind == kind && window.scope == scope) {
             // Two meters naming one window: which one is the window is a
             // guess, so the page does not read.
-            return Err(FieldClass::TypeMismatch);
+            return Err(page_failure(
+                FieldClass::TypeMismatch,
+                meter_field("label"),
+                Expected::String,
+                Observed::UnknownValue,
+            ));
         }
         windows.push(PageWindow {
             route: PageRoute::Dom,
@@ -685,7 +892,7 @@ fn dom_parse(
             window_seconds: Some(seconds),
         });
     }
-    non_empty(windows)
+    Ok(non_empty(windows)?)
 }
 
 fn non_empty(windows: Vec<PageWindow>) -> Result<Vec<PageWindow>, FieldClass> {

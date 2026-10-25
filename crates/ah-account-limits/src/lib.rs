@@ -40,7 +40,9 @@
 //! * [`screens`]: the agents' own usage screens, their pure parsers and the
 //!   collection-mode allow-lists the capture proxy enforces (AL19);
 //! * [`browser_pages`]: the browser collector's page surfaces, the captures
-//!   the usage runtime answers and their variants (AL13).
+//!   the usage runtime answers and their variants (AL13);
+//! * [`breakage`]: the drift detail a parser builds where it fails, the
+//!   reportable occurrences and the breakage events made of them (AL22).
 //!
 //! The storage is `ah_local_db::AccountLimitStore`, which depends on this
 //! crate. This crate depends on neither `ah-local-db` nor `ah-credentials`:
@@ -50,6 +52,7 @@
 
 pub mod api_collectors;
 pub mod bodies;
+pub mod breakage;
 pub mod browser_pages;
 pub mod collector;
 pub mod coverage;
@@ -67,9 +70,10 @@ pub use api_collectors::{
     GithubCopilotUserCollector, GoogleCodeAssistQuotaCollector, OPENAI_CHATGPT_WHAM_USAGE,
     OPENROUTER_KEY, OpenRouterKeyCollector,
 };
+pub use breakage::{Breakage, DriftDetail};
 pub use collector::{
     AccountHeaders, AccountLimitCollector, AccountRef, CollectContext, CollectError,
-    CollectedLimits, CollectorId, CollectorRank, RefusedRequest,
+    CollectedLimits, CollectorId, CollectorRank, HttpStatusClass, RefusedRequest,
 };
 pub use schedule::{
     IntervalBounds, IntervalReason, NextCollection, exponential_backoff_ms, next_collection,
@@ -88,7 +92,10 @@ pub use freshness::{
     latest_held_window, peak_used_percent, signed_in_given_evidence, sort_by_availability,
     view_window,
 };
-pub use headers::{HeaderFamily, HeaderWindow, ObservedAccount, parse_limit_headers};
+pub use headers::{
+    HeaderDrift, HeaderFamily, HeaderReading, HeaderWindow, ObservedAccount, parse_limit_headers,
+    read_limit_headers,
+};
 pub use merge::{
     FUTURE_SKEW_TOLERANCE_MS, FactsKey, MergeKey, facts_key, facts_replace, is_future_skewed,
     is_live_limited, latest, merge_key, replaces,

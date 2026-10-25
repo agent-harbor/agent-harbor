@@ -927,6 +927,34 @@ security_critical_keys! {
         // absent floor: a directory is read-only by default.
         AbsentFloor::SafeValueIsTheDefault,
         GrantFloor::LatticeOnly;
+    /// `[data-sources."endpoint:<name>"] read-only` (SDS10, `SDS-AREQ11`):
+    /// whether the endpoint's broker refuses every operation that may write.
+    DataSourceReadOnly => "data-sources.*.read-only",
+        Monotonicity::BoolSafe(true),
+        // absent floor: an endpoint is read-only by default.
+        AbsentFloor::SafeValueIsTheDefault,
+        GrantFloor::LatticeOnly;
+    /// `[data-sources."endpoint:<name>"] allow-dynamic` (SDS10): whether the
+    /// agent may ask a human to approve an operation outside the allowlist.
+    DataSourceAllowDynamic => "data-sources.*.allow-dynamic",
+        Monotonicity::BoolSafe(false),
+        // absent floor: no dynamic requests by default.
+        AbsentFloor::SafeValueIsTheDefault,
+        GrantFloor::LatticeOnly;
+    /// `[data-sources."endpoint:<name>"] allowed-operations` (SDS10): adding
+    /// an operation relaxes, so a narrow-only layer may only remove entries.
+    DataSourceAllowedOperations => "data-sources.*.allowed-operations",
+        Monotonicity::GrowIsRelaxing,
+        // absent floor: absent admits nothing (`crate::data_sources` starts
+        // every fold from the empty list), which is also the strictest value.
+        AbsentFloor::SafeValueIsTheDefault,
+        GrantFloor::LatticeOnly;
+    /// `[data-sources."endpoint:<name>"] read-budget.rows-per-hour` (SDS10).
+    DataSourceReadBudgetRows => "data-sources.*.read-budget.rows-per-hour",
+        Monotonicity::AtMost,
+        // absent floor: as for sessions-per-hour.
+        AbsentFloor::LowerScopeStands,
+        GrantFloor::LatticeOnly;
     /// `[step-up] methods` (SDS6): adding a method relaxes.
     StepUpMethods => "step-up.methods",
         Monotonicity::GrowIsRelaxing,
@@ -998,6 +1026,19 @@ const DATA_SOURCE_FIELD_KEYS: &[(&str, SecurityCriticalKey)] = &[
         ".read-budget.bytes-per-hour",
         SecurityCriticalKey::DataSourceReadBudgetBytes,
     ),
+    (
+        ".read-budget.rows-per-hour",
+        SecurityCriticalKey::DataSourceReadBudgetRows,
+    ),
+    (
+        ".allowed-operations",
+        SecurityCriticalKey::DataSourceAllowedOperations,
+    ),
+    (
+        ".allow-dynamic",
+        SecurityCriticalKey::DataSourceAllowDynamic,
+    ),
+    (".read-only", SecurityCriticalKey::DataSourceReadOnly),
     (
         ".allowed-providers",
         SecurityCriticalKey::DataSourceAllowedProviders,
@@ -2319,11 +2360,13 @@ mod tests {
         // allowed-accounts, classification, organization, tags — RAR2), 9
         // data-source keys (agent-access, allowed-providers, allowed-accounts,
         // human-access, masking, three read-budget dimensions, writable — SDS7)
-        // and 2 step-up keys (methods, lifetime — SDS6, registered by SDS7),
-        // and 4 breakage-report keys (enabled, dry-run, endpoint, subsystems —
-        // Breakage Ingestion API BI5).
-        assert_eq!(10 + 3 + 3 + 1 + 2 + 3 + 1 + 3 + 1 + 5 + 9 + 2 + 4, 47);
-        assert_eq!(SecurityCriticalKey::ALL.len(), 47);
+        // and 4 endpoint keys (read-only, allow-dynamic, allowed-operations,
+        // read-budget.rows-per-hour — SDS10), 2 step-up keys (methods,
+        // lifetime — SDS6, registered by SDS7), and 4 breakage-report keys
+        // (enabled, dry-run, endpoint, subsystems — Breakage Ingestion API
+        // BI5).
+        assert_eq!(10 + 3 + 3 + 1 + 2 + 3 + 1 + 3 + 1 + 5 + 9 + 4 + 2 + 4, 51);
+        assert_eq!(SecurityCriticalKey::ALL.len(), 51);
 
         let mut seen: Vec<&str> = Vec::new();
         for key in SecurityCriticalKey::ALL {
@@ -2800,6 +2843,19 @@ mod tests {
             ),
             (K::DataSourceReadBudgetBytes, AbsentFloor::LowerScopeStands),
             (K::DataSourceWritable, AbsentFloor::SafeValueIsTheDefault),
+            // SDS10: an endpoint is read-only, without dynamic requests and
+            // with an empty allowlist by default, each its safe value; the row
+            // budget is a number the lattice does not know.
+            (K::DataSourceReadOnly, AbsentFloor::SafeValueIsTheDefault),
+            (
+                K::DataSourceAllowDynamic,
+                AbsentFloor::SafeValueIsTheDefault,
+            ),
+            (
+                K::DataSourceAllowedOperations,
+                AbsentFloor::SafeValueIsTheDefault,
+            ),
+            (K::DataSourceReadBudgetRows, AbsentFloor::LowerScopeStands),
             (K::StepUpMethods, AbsentFloor::LowerScopeStands),
             (K::StepUpLifetime, AbsentFloor::LowerScopeStands),
             // BI5: reporting is off by default (its safe value); dry-run
@@ -2851,6 +2907,9 @@ mod tests {
                 "data-sources.*.agent-access",
                 "data-sources.*.masking",
                 "data-sources.*.writable",
+                "data-sources.*.read-only",
+                "data-sources.*.allow-dynamic",
+                "data-sources.*.allowed-operations",
                 "breakage-reports.enabled",
             ]
         );

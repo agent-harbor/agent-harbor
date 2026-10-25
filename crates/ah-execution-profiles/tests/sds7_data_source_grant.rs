@@ -109,10 +109,11 @@ fn test_data_sources_grant_intersects_across_layers() {
     });
     assert_eq!(contract.body().data_sources, None);
 
-    // An unknown source is refused, naming it.
+    // An unknown source is refused, naming it (since SDS10 `endpoint:<name>` is
+    // a source; an invalid endpoint name is not).
     let profile = triage(&[layer(
         Scope::DbTeam,
-        json!({ "triage": { "data-sources": ["llm-chat-history", "endpoint:analytics"] } }),
+        json!({ "triage": { "data-sources": ["llm-chat-history", "endpoint:Analytics", "endpoint:analytics-db"] } }),
     )]);
     let refused: Vec<_> = profile
         .diagnostics
@@ -120,7 +121,7 @@ fn test_data_sources_grant_intersects_across_layers() {
         .filter(|d| d.field == "data-sources" && d.code == DiagnosticCode::InvalidValue)
         .collect();
     assert_eq!(refused.len(), 1, "{:?}", profile.diagnostics);
-    assert!(refused[0].message.contains("endpoint:analytics"));
+    assert!(refused[0].message.contains("endpoint:Analytics"));
     let contract = resolve_contract(&LaunchSettings {
         profile: Some(profile),
         ..LaunchSettings::default()

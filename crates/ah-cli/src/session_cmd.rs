@@ -217,9 +217,14 @@ pub enum SessionCommands {
     Migrate(crate::session_migrate_cmd::SessionMigrateArgs),
     /// Import a native agent session file into AHR format.
     Import(ImportArgs),
-    /// Local AHR resume placeholder retained under an explicit name.
+    /// Resume a local AHR recording in an agent: write the session through
+    /// the agent's session writer (claude-code and codex: a native session
+    /// installed in the agent's own store; goose, opencode, gemini, qwen and
+    /// grok: their session file, written to --output) and, for a native
+    /// session, launch the agent's resume under `ah agent record`. Design:
+    /// specs/Fleet-Session-Archive.md §5.
     #[command(name = "resume-ahr")]
-    ResumeAhr(ResumeAhrArgs),
+    ResumeAhr(crate::session_resume_archived::ResumeAhrArgs),
     /// Drive the session's agent into Plan mode (capability-model resolved).
     Plan(SessionFeatureArgs),
     /// Set a persistent objective for the session's agent (AH loop driver).
@@ -369,8 +374,44 @@ pub struct SessionResumeArgs {
     pub session_id: String,
     /// Optional message to send after resuming. Planned server-side behavior:
     /// the current endpoint only resumes; use `ah session prompt` for a message.
+    /// With --agent, the first turn the resumed agent takes.
     #[arg(long)]
     pub message: Option<String>,
+    /// Resume the session's archived recording (imported or recorded) in this
+    /// agent, on this machine: download its AHR from the server, install a
+    /// native session in the agent's own store, run the agent's resume under
+    /// `ah agent record`, and register the run on the server as a new session
+    /// that continues this one (`continues_from`). Without --agent the server
+    /// resumes the session itself.
+    #[arg(long, value_parser = crate::session_resume_archived::ARCHIVED_RESUME_AGENTS)]
+    pub agent: Option<String>,
+    /// The executor that resumes the session. Only `local` (this machine, the
+    /// default) is implemented so far; asking another enrolled executor to
+    /// resume it is not built yet, so run the command on that executor.
+    #[arg(long, value_name = "EXECUTOR", requires = "agent")]
+    pub executor: Option<String>,
+    /// Working directory to resume in. Defaults to the one the recording
+    /// names, which must exist on this machine.
+    #[arg(long, value_name = "DIR", requires = "agent")]
+    pub cwd: Option<PathBuf>,
+    /// Accept a working directory that does not exist.
+    #[arg(long = "allow-missing-cwd", requires = "agent")]
+    pub allow_missing_cwd: bool,
+    /// Agent version to stamp in the native session. Defaults to the
+    /// installed agent's (`claude --version`, `codex --version`).
+    #[arg(long = "target-version", value_name = "VERSION", requires = "agent")]
+    pub target_version: Option<String>,
+    /// Install the native session and print its resume command without
+    /// launching the agent or registering a continuation.
+    #[arg(long = "no-launch", requires = "agent")]
+    pub no_launch: bool,
+    /// Run the resumed agent for one non-interactive turn (`claude -p`,
+    /// `codex exec resume`); needs --message.
+    #[arg(long = "non-interactive", requires = "agent")]
+    pub non_interactive: bool,
+    /// Arguments passed to the agent after its resume subcommand (after `--`).
+    #[arg(last = true, requires = "agent")]
+    pub agent_args: Vec<String>,
 }
 
 #[derive(Args, Clone)]
@@ -949,18 +990,6 @@ pub struct ImportArgs {
     pub output: Option<PathBuf>,
 }
 
-#[derive(Args)]
-pub struct ResumeAhrArgs {
-    /// Path to the AHR file containing the session to resume.
-    pub ahr_file: PathBuf,
-    /// Agent to resume in (may differ from original).
-    #[arg(long, value_parser = ["claude-code", "codex", "opencode", "goose"])]
-    pub agent: String,
-    /// Prompt to send after resuming.
-    #[arg(long)]
-    pub prompt: Option<String>,
-}
-
 pub async fn handle_session_command(
     cmd: SessionCommands,
     config: &Config,
@@ -1173,6 +1202,35 @@ pub async fn handle_session_command(
                     args.session_id, session.session.priority
                 ))
             }
+        }
+        SessionCommands::Resume(args) if args.agent.is_some() => {
+            // Fleet-Session-Archive FSA7: resume the archived recording on
+            // this executor instead of asking the server to resume it.
+            let target = args.rest.client_or_observe_local_daemon(config).await?;
+            let agent =
+                SessionFileAgent::from_export_format(args.agent.as_deref().unwrap_or_default())?;
+            crate::session_resume_archived::resume_archived_session(
+                &target,
+                crate::session_resume_archived::ArchivedResumeRequest {
+                    session_id: args.session_id,
+                    agent,
+                    executor: args.executor,
+                    identity: ah_agents::session_identity::IdentityOverrides {
+                        session_id: None,
+                        cwd: args.cwd,
+                        allow_missing_cwd: args.allow_missing_cwd,
+                    },
+                    target_version: args.target_version,
+                    launch: crate::session_resume_archived::LaunchOptions {
+                        prompt: args.message,
+                        non_interactive: args.non_interactive,
+                        agent_args: args.agent_args,
+                    },
+                    no_launch: args.no_launch,
+                },
+                json,
+            )
+            .await
         }
         SessionCommands::Resume(args) => {
             // Session-Lifecycle M2: `/resume` now runs the production resume
@@ -1459,6 +1517,7 @@ pub async fn handle_session_command(
                     Some(&SessionRecordingQuery {
                         start_time: args.start_time,
                         end_time: args.end_time,
+                        format: None,
                     }),
                 )
                 .await?;
@@ -1531,20 +1590,7 @@ pub async fn handle_session_command(
                 write_stdout(format_import_result(&result))
             }
         }
-        SessionCommands::ResumeAhr(args) => {
-            tracing::info!(
-                "Resuming {} in {} agent",
-                args.ahr_file.display(),
-                args.agent
-            );
-            if let Some(prompt) = &args.prompt {
-                tracing::info!("Continuation prompt: {}", prompt);
-            }
-            bail!(
-                "local AHR resume is not implemented yet. Use `ah session-file inspect-ahr {}` to inspect the recording before resuming through a native agent workflow.",
-                args.ahr_file.display()
-            );
-        }
+        SessionCommands::ResumeAhr(args) => args.run(json).await,
         SessionCommands::Plan(args) => {
             run_session_feature(config, json, &args.rest, &args.session_id, "plan", "").await
         }

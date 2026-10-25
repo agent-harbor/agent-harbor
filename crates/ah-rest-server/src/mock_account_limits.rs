@@ -268,12 +268,12 @@ impl AccountLimitCollector for ScriptedUsageCollector {
                 });
             }
             ScriptedAnswer::SignedOut => return Err(CollectError::SignedOut),
-            ScriptedAnswer::Invalid => return Err(CollectError::Invalid),
+            ScriptedAnswer::Invalid => return Err(CollectError::INVALID),
             ScriptedAnswer::NoUsageScope => return Err(CollectError::NoUsageScope),
             ScriptedAnswer::Drift => {
                 return Err(CollectError::unknown_variant(SCRIPTED_COLLECTOR_ID));
             }
-            ScriptedAnswer::Error => return Err(CollectError::Transport { code: "connect" }),
+            ScriptedAnswer::Error => return Err(CollectError::transport("connect")),
         };
         let observed = account.observed_account();
         let windows = windows

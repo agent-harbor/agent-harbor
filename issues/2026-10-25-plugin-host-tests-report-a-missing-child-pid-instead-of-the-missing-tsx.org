@@ -1,0 +1,45 @@
+#+TITLE: The plugin-host tests report "supervisor never reported a child pid" instead of the missing =tsx=
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-25
+  :observed_in: agent-harbor agents @ 399e9ec91, Linux x86_64 (nixos-ci-bare-002), =just test-rust-package-focused ah-rest-server= in the dev shell, in a checkout whose JavaScript dependencies are not installed (no =node_modules/=)
+  :area: crates/ah-rest-server/tests (=plugin_activity_autofeed=, =plugin_host_supervisor_autofeed=, =plugin_install_activation=, =plugin_install_endpoint=, =plugin_tenancy_isolation=); =PluginHostConfig.tsx_bin=
+  :END:
+
+* Observed
+
+  In a checkout without =node_modules/= (the repository's =.yarnrc.yml= sets
+  =nodeLinker: node-modules=, and =yarn install= had not been run), all eight
+  tests of these five files fail after 20 s each with only
+
+  #+begin_example
+  supervisor never reported a child pid
+  #+end_example
+
+  (=wait_for_pid=, e.g. =plugin_host_supervisor_autofeed.rs:178=). Their
+  =PluginHostConfig= points =tsx_bin= at =<repo>/node_modules/.bin/tsx=, which
+  does not exist, so the supervisor never starts a host. Nothing in the
+  failure names the missing file or the remedy.
+
+  The other tests of the same crate that need the JavaScript dependencies say
+  so: =hosted_boot_pg='s manager harness panics with "install the JavaScript
+  dependencies (`yarn install`)", and the TypeScript SDK drivers of
+  =complete_rest_m19_sdk= and =gw_operations= / =gw_script_action_wait= log
+  Yarn's "Couldn't find the node_modules state file - running an install
+  might help".
+
+* Expected
+
+  Not specified. Proposed: like =hosted_boot_pg=, each plugin-host test checks
+  that =tsx_bin= exists before starting the supervisor and fails naming the
+  path and =yarn install=, so a missing prerequisite is not read as a
+  supervisor defect (=AGENTS.md=, "Test writing guidelines": a failure must
+  point at what to open).
+
+* Notes
+
+  Found in the FSA7 review (Fleet Session Archive), where all eight failed
+  identically on a clean origin/agents worktree. The tests themselves are
+  right once the dependencies are installed; this is about the diagnostic.

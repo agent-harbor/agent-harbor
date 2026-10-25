@@ -48,6 +48,14 @@ opening that nothing admits is answered `409 remote_proxy_admission_deferred` wi
 `retry_after_ms` and `cause`. The whole design is in
 [Credentials-Management.md § Placement](Credentials-Management.md#mas-placement).
 
+🚧 Proposed, with the entitlement gate of `MAS-AREQ6`: the request may also carry `entitlement_aware`
+(a boolean), and the host advertises the capability `entitlement` next to the fields above. The answer
+may add `selection_excluded` (a list of `{account, reason}`, reasons from the fixed vocabulary of
+[Credentials-Management.md § Entitlement gating](Credentials-Management.md#mas-entitlement)); an
+opening that no entitled account can serve is answered `409 remote_proxy_entitlement_unsatisfied`
+only to an `entitlement_aware` device. An older device is never stranded by an unreadable label (an interactive opening with only unknown candidates binds the best last-known one with a `selection_warning`) and receives `remote_proxy_no_account` with
+the explanation only when nothing but known-not-entitled accounts remain. A host that does not advertise the capability does not gate.
+
 ## Which account a session gets
 
 Serves: RLP-AREQ1, RAR-AREQ4, RAR-AREQ6.
@@ -86,6 +94,13 @@ In order; the first that applies wins:
      [Credentials-Management.md § Model Access and Reserve Planning](Credentials-Management.md#model-access-and-reserve-planning)
      (`MAS-AREQ1`) here, through the same planner library; it changes new bindings only, and the
      opening request may carry a `model` hint for it. Step 5 ignores holds.
+   - 🚧 Proposed: before every stage below, an entitlement gate (`MAS-AREQ6`) removes the candidates whose
+     current plan does not grant the agent or the requested `model`, or whose entitlement is unknown
+     for a need that requires a known one, reading the proxy host's own custody store and limit book
+     (never a device's claim). Named, affinity and hint bindings (steps 1 to 3) are explained, not
+     gated. An interactive opening is never stranded: the device runs the confirm-or-name escalation
+     of [Credentials-Management.md § Entitlement gating](Credentials-Management.md#mas-entitlement),
+     and a named account then binds at step 1 with a `selection_warning`.
    - 🚧 Proposed: before the score, a 5-hour admission stage keeps the candidates that fit their
      account's remaining 5-hour capacity (`MAS-AREQ2`,
      [Credentials-Management.md § Five-hour admission](Credentials-Management.md#mas-admission)).
@@ -102,6 +117,15 @@ In order; the first that applies wins:
    off or limited, the least-loaded permitted active account is bound
    (ties: preference tier, then name), reason `load_fallback`. Load never
    refuses a session, as locally (`PolicyFallbackMostRecentlyUsed`).
+
+🚧 Proposed, pending operator: banked reset credits (Codex) add no step to this order. A reset-backed
+depleted account is supply for the planner and a candidate only after a claim completed
+([Credentials-Management.md § Banked reset credits](Credentials-Management.md#mas-reset-credits)). A claim
+is never traffic of a capture session (the capture allow-list refuses the reset-credit endpoints,
+[LLM-Request-Capture.md](LLM-Request-Capture.md)); it is a call of the account's **claim owner** (the
+planner owner), so a proxy host that holds the credential of an account whose claim owner is elsewhere
+only proposes a claim and never calls the consume endpoint (`MAS-INV24`, gap G1 double-claim race). The
+host's usage reads are passive: they never send the reserve header (`MAS-INV22`).
 
 An account chosen by steps 2-5 whose credential cannot be presented
 (a rotating login this host does not hold, an unsupported payload) is set

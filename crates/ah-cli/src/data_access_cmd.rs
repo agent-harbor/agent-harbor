@@ -313,6 +313,24 @@ pub fn render_audit(body: &Value) -> String {
         if let Some(method) = detail.get("method").and_then(Value::as_str) {
             line.push_str(&format!("  method={method}"));
         }
+        // SDS10: an endpoint record names its kind, the operation's shape
+        // (literals masked), the approval and the rows and bytes returned.
+        if field("verb") == "data-source.endpoint" {
+            if let Some(kind) = detail.get("kind").and_then(Value::as_str) {
+                line.push_str(&format!("  {kind}"));
+            }
+            if let Some(shape) = detail.get("shape").and_then(Value::as_str) {
+                line.push_str(&format!("  {shape:?}"));
+            }
+            if let Some(approval) = detail.get("approval").and_then(Value::as_str) {
+                line.push_str(&format!("  approval={approval}"));
+            }
+            for name in ["rows", "bytes"] {
+                if let Some(count) = detail.get(name).and_then(Value::as_u64) {
+                    line.push_str(&format!("  {name}={count}"));
+                }
+            }
+        }
         text.push_str(&line);
         text.push('\n');
     }
@@ -682,6 +700,33 @@ mod tests {
         assert_eq!(
             render_audit(&json!({"records": []})),
             "No data-source audit records.\n"
+        );
+    }
+
+    /// SDS10: an endpoint record shows its kind, the operation's shape, the
+    /// approval and the counts.
+    #[test]
+    fn the_audit_listing_renders_endpoint_records() {
+        let body = json!({
+            "records": [{
+                "seq": 9, "decidedAt": "2026-10-24T10:00:00+00:00", "verb": "data-source.endpoint",
+                "decision": "deny", "reason": "approval-timed-out",
+                "resource": "endpoint:analytics-db",
+                "detail": {"principal": {"kind": "agent-session", "sessionId": "s-9"},
+                           "kind": "operation", "shape": "SELECT * FROM t WHERE id = ?",
+                           "approval": "timed-out", "rows": 3, "bytes": 120}
+            }],
+            "chain": {"verified": true}
+        });
+        let text = render_audit(&body);
+        assert!(text.contains("agent-session:s-9"), "{text}");
+        assert!(
+            text.contains("endpoint:analytics-db  operation  \"SELECT * FROM t WHERE id = ?\""),
+            "{text}"
+        );
+        assert!(
+            text.contains("approval=timed-out  rows=3  bytes=120"),
+            "{text}"
         );
     }
 

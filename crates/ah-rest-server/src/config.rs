@@ -506,6 +506,18 @@ pub struct ServerConfig {
     /// memory only (`crate::data_access::step_up::StepUpFactorStore`).
     pub step_up_factors_path: Option<PathBuf>,
 
+    /// SDS10: where the endpoint brokers resolve an endpoint's credential
+    /// reference (`vault:<name>`). `None` uses the vault beside
+    /// [`ServerConfig::credential_registry`], unlocked with
+    /// `AH_VAULT_PASSPHRASE` or the OS keystore
+    /// (`crate::endpoint_brokers::VaultEndpointCredentials`); without either,
+    /// a launch granted an endpoint fails.
+    pub endpoint_credentials: Option<crate::endpoint_brokers::SharedEndpointCredentials>,
+
+    /// SDS10: how long an endpoint's dynamic operation waits for a human on
+    /// the Approval Bus before it is refused.
+    pub endpoint_approval_timeout: std::time::Duration,
+
     /// Event storage policy controlling how session events are persisted.
     ///
     /// - `AhrOnly`: Events in AHR files only (minimal storage)
@@ -1140,6 +1152,8 @@ impl Default for ServerConfig {
             sharing: SharingConfig::default(),
             chat_history_key_storage: ah_local_db::ChatHistoryKeyStorage::default(),
             data_access_policy: Default::default(),
+            endpoint_credentials: None,
+            endpoint_approval_timeout: crate::endpoint_brokers::DEFAULT_APPROVAL_TIMEOUT,
             step_up_factors_path: None,
             event_storage_policy: EventStoragePolicy::default(),
             recordings_dir: None,
@@ -1813,6 +1827,21 @@ pub struct TomlLlmProxyConfig {
     pub allow_plain_http: Option<bool>,
 }
 
+impl TomlLlmProxyConfig {
+    /// The server section `ah server start` applies: the `[llm-proxy]` keys of
+    /// the server's own `ah` configuration that the server side also defines.
+    /// `None` (no section, or a section that came only from a layer the server
+    /// does not take it from) applies nothing.
+    ///
+    /// Every field is named (no `..Default::default()`), so a key added to the
+    /// server section does not compile until it is mapped here too.
+    pub fn from_ah_config(section: Option<&ah_config_types::llm_proxy::LlmProxyConfig>) -> Self {
+        Self {
+            allow_plain_http: section.map(|section| section.allow_plain_http),
+        }
+    }
+}
+
 /// `[workspace-feed]` section of the TOML config.
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -2059,6 +2088,18 @@ pub struct TomlRendezvousConfig {
 }
 
 impl ServerConfig {
+    /// Apply a server `[llm-proxy]` section (`specs/Configuration.md`
+    /// § "`[llm-proxy]` Section (server)"). The one place the section reaches
+    /// a [`ServerConfig`]: `ah-rest-server --config` applies its TOML file's
+    /// section here, and `ah server start` applies the section of its own
+    /// configuration ([`TomlLlmProxyConfig::from_ah_config`]), so the two
+    /// servers cannot read the section differently.
+    pub fn apply_llm_proxy_section(&mut self, section: &TomlLlmProxyConfig) {
+        if let Some(allow) = section.allow_plain_http {
+            self.llm_proxy_allow_plain_http = allow;
+        }
+    }
+
     /// Fill authentication secrets from environment-derived values only when
     /// no explicit configuration has already populated them.
     pub fn with_auth_env_fallbacks(
@@ -2228,9 +2269,7 @@ impl ServerConfig {
             config.enable_cors = cors;
         }
 
-        if let Some(allow) = toml.llm_proxy.allow_plain_http {
-            config.llm_proxy_allow_plain_http = allow;
-        }
+        config.apply_llm_proxy_section(&toml.llm_proxy);
 
         // Merge deployment mode (explicit config overrides auto-detection)
         if let Some(mode) = &toml.server.deployment_mode {
