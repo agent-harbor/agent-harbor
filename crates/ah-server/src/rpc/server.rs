@@ -11,13 +11,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use ah_core::control_plane_wire::{
     CleanupArenaWorkspaceResponse, CleanupWorkspaceResponse, ClearTaskResponse, ControlRequest,
-    ControlResponse, GetInitialTasksResponse, LaunchCommandsResponse, LaunchTaskResponse,
-    MintSessionCapabilityRequest, MintSessionCapabilityResponse, MintUiCredentialRequest,
-    MintUiCredentialResponse, OpenSessionSocketTunnelResponse, PrepareSessionResponse,
-    PrepareWorkspaceResponse, ReconcileFleetResponse, RegisterExternalSessionResponse,
-    SaveDraftResponse, SendPromptResponse, SetMcpConfigPathResponse, StopTaskResponse,
-    SubscribeAckResponse, TaskEventPush, UI_CREDENTIAL_CONNECTION_GUI_TOKEN,
-    UI_CREDENTIAL_GUI_TOKEN, UI_CREDENTIAL_LOGIN_CODE,
+    ControlResponse, GetInitialTasksResponse, GetServerConnectionsResponse, LaunchCommandsResponse,
+    LaunchTaskResponse, MintSessionCapabilityRequest, MintSessionCapabilityResponse,
+    MintUiCredentialRequest, MintUiCredentialResponse, OpenSessionSocketTunnelResponse,
+    PrepareSessionResponse, PrepareWorkspaceResponse, ReconcileFleetResponse,
+    RegisterExternalSessionResponse, SaveDraftResponse, SendPromptResponse,
+    SetMcpConfigPathResponse, StopTaskResponse, SubscribeAckResponse, TaskEventPush,
+    UI_CREDENTIAL_CONNECTION_GUI_TOKEN, UI_CREDENTIAL_GUI_TOKEN, UI_CREDENTIAL_LOGIN_CODE,
 };
 use ah_core::task_manager::{
     PreparedSession, SaveDraftResult, TaskLaunchParams, TaskLaunchResult, TaskManager,
@@ -30,6 +30,8 @@ use ah_core::workspace_prep::{
 use ah_domain_types::AgentChoice;
 use ah_ipc::{BoxedIpcStream, IpcStream};
 use ah_rest_client::{RestClient, auth::AuthConfig};
+
+use crate::server_pool::{ServerConnectionPool, ServerConnectionStatus};
 use anyhow::Result;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::Mutex;
@@ -123,6 +125,12 @@ pub type FleetReconciler = Arc<
 /// tell "this daemon reconciled and there was nothing to do" from "this daemon
 /// does not do fleet reconciliation at all".
 pub const FLEET_RECONCILER_UNCONFIGURED: &str = "fleet reconciler not configured in this daemon";
+
+/// What a daemon with no upstream connection pool answers to
+/// `GetServerConnections` (an error, not an empty list, for the same reason as
+/// [`FLEET_RECONCILER_UNCONFIGURED`]).
+pub const SERVER_POOL_UNCONFIGURED: &str =
+    "upstream server connection pool not configured in this daemon";
 
 const REMOTE_WORKSPACE_PREPARE_PATH: &str = "/api/v1/workspaces/prepare";
 const REMOTE_WORKSPACE_CLEANUP_PATH: &str = "/api/v1/workspaces/cleanup";
@@ -231,6 +239,7 @@ pub async fn serve_control_socket<TM: TaskManager + ?Sized + 'static>(
         None,
         None,
         ControlPeer::anonymous(),
+        None,
     )
     .await
 }
@@ -247,6 +256,7 @@ pub async fn serve_control_socket_with_remote<TM: TaskManager + ?Sized + 'static
         remote_workspace,
         None,
         ControlPeer::anonymous(),
+        None,
     )
     .await
 }
@@ -277,6 +287,7 @@ pub async fn serve_control_socket_with_tunnel<TM: TaskManager + ?Sized + 'static
         None,
         None,
         ControlPeer::anonymous(),
+        None,
     )
     .await
 }
@@ -297,6 +308,7 @@ pub async fn serve_control_socket_with_tunnel_resolver<TM: TaskManager + ?Sized 
         None,
         None,
         ControlPeer::anonymous(),
+        None,
     )
     .await
 }
@@ -319,6 +331,7 @@ pub async fn serve_control_socket_with_remote_and_tunnel<TM: TaskManager + ?Size
         remote_workspace,
         None,
         ControlPeer::anonymous(),
+        None,
     )
     .await
 }
@@ -341,6 +354,7 @@ pub async fn serve_control_socket_with_remote_and_tunnel_resolver<
         remote_workspace,
         None,
         ControlPeer::anonymous(),
+        None,
     )
     .await
 }
@@ -364,6 +378,7 @@ pub async fn serve_control_socket_with_remote_tunnel_and_fleet<
         remote_workspace,
         fleet_reconciler,
         ControlPeer::anonymous(),
+        None,
     )
     .await
 }
@@ -756,7 +771,8 @@ fn mint_ui_credential(
 
 /// The production daemon's control-socket surface: everything
 /// [`serve_control_socket_with_remote_tunnel_and_fleet`] serves, plus SDS5's
-/// `MintUiCredential` for the attested `control_peer`.
+/// `MintUiCredential` for the attested `control_peer`, plus
+/// Federated-Remote-Daemon M1's `GetServerConnections` from `server_pool`.
 pub async fn serve_daemon_control_socket<TM: TaskManager + ?Sized + 'static>(
     task_manager: Arc<TM>,
     stream: impl IpcStream + 'static,
@@ -764,6 +780,7 @@ pub async fn serve_daemon_control_socket<TM: TaskManager + ?Sized + 'static>(
     resolver: Option<SessionSocketResolver>,
     fleet_reconciler: Option<FleetReconciler>,
     control_peer: ControlPeer,
+    server_pool: Option<ServerConnectionPool>,
 ) -> Result<()> {
     serve_control_socket_inner(
         task_manager,
@@ -772,6 +789,7 @@ pub async fn serve_daemon_control_socket<TM: TaskManager + ?Sized + 'static>(
         remote_workspace,
         fleet_reconciler,
         control_peer,
+        server_pool,
     )
     .await
 }
@@ -783,6 +801,7 @@ async fn serve_control_socket_inner<TM: TaskManager + ?Sized + 'static>(
     remote_workspace: Option<RemoteWorkspaceProxy>,
     fleet_reconciler: Option<FleetReconciler>,
     control_peer: ControlPeer,
+    server_pool: Option<ServerConnectionPool>,
 ) -> Result<()> {
     let (mut reader, writer) = tokio::io::split(stream);
     let writer = Arc::new(Mutex::new(writer));
@@ -929,6 +948,7 @@ async fn serve_control_socket_inner<TM: TaskManager + ?Sized + 'static>(
             next_subscription_id.clone(),
             remote_workspace.clone(),
             fleet_reconciler.clone(),
+            server_pool.as_ref(),
         )
         .await;
     }
@@ -948,6 +968,7 @@ async fn dispatch<TM: TaskManager + ?Sized + 'static>(
     next_subscription_id: Arc<AtomicU64>,
     remote_workspace: Option<RemoteWorkspaceProxy>,
     fleet_reconciler: Option<FleetReconciler>,
+    server_pool: Option<&ServerConnectionPool>,
 ) {
     match req {
         ControlRequest::Ping(id) => {
@@ -1502,6 +1523,37 @@ async fn dispatch<TM: TaskManager + ?Sized + 'static>(
             )
             .await;
         }
+        ControlRequest::GetServerConnections(r) => {
+            // Federated-Remote-Daemon M1: the pool's rows carry no credential
+            // (`ServerConnectionStatus`), so any local peer may read them.
+            let id = r.request_id;
+            let result: Result<Vec<ServerConnectionStatus>, String> = match server_pool {
+                Some(pool) => Ok(pool.status()),
+                None => Err(SERVER_POOL_UNCONFIGURED.to_string()),
+            };
+            match serde_json::to_vec(&result) {
+                Ok(result_json) => {
+                    send(
+                        &writer,
+                        ControlResponse::GetServerConnections(GetServerConnectionsResponse {
+                            request_id: id,
+                            result_json,
+                        }),
+                    )
+                    .await;
+                }
+                Err(e) => {
+                    send(
+                        &writer,
+                        ControlResponse::internal(
+                            id,
+                            &format!("encode GetServerConnections result: {e}"),
+                        ),
+                    )
+                    .await;
+                }
+            }
+        }
     }
 }
 
@@ -1693,6 +1745,7 @@ mod ui_credential_tests {
             None,
             None,
             control_peer,
+            None,
         ));
         ServedConnection {
             client: Box::new(client),
@@ -1982,6 +2035,7 @@ mod session_capability_tests {
             None,
             None,
             control_peer,
+            None,
         ));
         let mut client: BoxedIpcStream = Box::new(client);
         let accounts = ["claude:work-fixture".to_string()];

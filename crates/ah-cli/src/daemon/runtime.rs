@@ -987,6 +987,17 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
         }
     }
 
+    // Federated-Remote-Daemon M1: one persistent, authenticated upstream
+    // connection per enabled `[servers.<name>]` entry (`specs/Remote-Mode.md`
+    // §3.1). Built here so the REST stack can attach the tray aggregator to it
+    // and the control socket can report it; it starts connecting below, once
+    // its observers are attached.
+    let servers_catalog_path = ah_rest_server::connected_servers::servers_config_path();
+    let server_pool = crate::daemon::server_pool::build(
+        crate::server_access::ServerAccessContext::discover(),
+        &servers_catalog_path,
+    );
+
     // Bind the REST listener once and retain it through server construction.
     // In particular, port 0 must remain an atomic OS allocation: reading the
     // assigned port and dropping the listener before `Server` re-binds would
@@ -1231,42 +1242,23 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
         state.tray_metrics = Some(tray_metrics.clone());
 
         // Remote-Mode M4: the resident daemon is the desktop tray's aggregator.
-        // Construct the multi-server subscriber, subscribe to every enabled
-        // `[servers.<name>]` entry's metrics stream, and share it through
-        // AppState so the loopback `GET /api/v1/metrics/tokens?scope=fleet`
-        // endpoint merges local + remote activity, and the `servers`
-        // config-reload subsystem can re-reconcile it after `ah servers
-        // add|remove` without a restart.
+        // Its loopback `GET /api/v1/metrics/tokens?scope=fleet` merges local
+        // activity with every enabled `[servers.<name>]` entry's frames.
+        //
+        // Federated-Remote-Daemon M1: those frames arrive on the upstream
+        // connection pool's one stream per server, so the subscriber is only
+        // the store here and never opens a subscription of its own; the pool
+        // keeps it configured and marks a dropped server offline. The pool is
+        // also what the `servers` config-reload subsystem reconciles after
+        // `ah servers add|remove`.
         {
             let subscriber =
                 std::sync::Arc::new(ah_rest_server::tray_metrics::MultiServerSubscriber::new(
                     ah_rest_server::tray_metrics::LOCAL_DEVICE_NAME,
                 ));
-            let servers_path = std::env::var_os("AH_SERVERS_CONFIG")
-                .map(std::path::PathBuf::from)
-                .unwrap_or_else(|| config_core::paths::discover_paths(None).user);
-            if servers_path.exists() {
-                match std::fs::read_to_string(&servers_path) {
-                    Ok(body) => match ah_config_types::server::parse_servers_catalog(&body) {
-                        Ok(catalog) => subscriber.reconcile(&catalog),
-                        Err(err) => {
-                            tracing::warn!(
-                                error = %err,
-                                path = %servers_path.display(),
-                                "skipping multi-server tray aggregation: unparseable servers catalog"
-                            );
-                        }
-                    },
-                    Err(err) => {
-                        tracing::warn!(
-                            error = %err,
-                            path = %servers_path.display(),
-                            "skipping multi-server tray aggregation: unreadable servers catalog"
-                        );
-                    }
-                }
-            }
+            server_pool.add_observer(std::sync::Arc::new(subscriber.aggregator().clone()));
             state.multi_server_tray = Some(subscriber);
+            state.servers_catalog_observer = Some(std::sync::Arc::new(server_pool.clone()));
         }
 
         // Fleet-Connect M6: the onboarding endpoints answer from the shared
@@ -2352,6 +2344,9 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
         .set_idle_policy(crate::server::enrollment_pool::IdlePolicy::disabled())
         .await;
 
+    // Federated-Remote-Daemon M1: every observer is attached; connect.
+    crate::daemon::server_pool::start(&server_pool, servers_catalog_path.clone());
+
     let control_pre = pre_iter.next().expect("control_sock pre-bound listener must be present");
     let task_manager_for_loop = task_manager.clone();
     let remote_workspace_for_loop = remote_workspace_proxy.clone();
@@ -2401,6 +2396,8 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
     // cross-machine leg (executor CONNECT over QUIC, M13e2) stays the documented
     // stub in `control_plane_wire`; this resolver only serves local sessions.
     let session_socket_resolver = build_session_socket_resolver();
+    // The handler closure below is `move`; keep `server_pool` for shutdown.
+    let server_pool_for_control = server_pool.clone();
     // SDS5: the handler is given the kernel's account of each peer, so the
     // control socket can mint UI credentials for attested peers only.
     handlers.push(
@@ -2411,6 +2408,7 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
                 let remote_workspace = remote_workspace_for_loop.clone();
                 let resolver = session_socket_resolver.clone();
                 let fleet = fleet_reconciler.clone();
+                let pool = server_pool_for_control.clone();
                 let (ui_credential_minter, session_capability_minter) =
                     credential_minters.clone().unzip();
                 let control_peer =
@@ -2424,6 +2422,7 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
                         Some(resolver),
                         fleet,
                         control_peer,
+                        Some(pool),
                     )
                     .await
                     {
@@ -2804,6 +2803,12 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
         }
         fleet_pool.shutdown().await;
     }
+
+    // Federated-Remote-Daemon M1: close every upstream server connection and
+    // stop the catalog watch now, rather than whenever the last clone of the
+    // pool happens to drop (AppState and in-flight control-socket sessions
+    // hold clones and may outlive this function in an embedding process).
+    server_pool.shutdown();
 
     // M14: stop the background credential-sync driver cleanly so its in-flight
     // pass finishes (or is cancelled at the next tick boundary) before the

@@ -81,6 +81,10 @@ pub enum ServersCommand {
     },
     /// List every configured server as a table (name, URL, auth mode, enabled).
     List,
+    /// Show the running daemon's connection to each enabled server (state,
+    /// protocol, failures, last error), read over its control socket. Never
+    /// starts a daemon.
+    Status,
     /// Remove `[servers.<name>]` from the catalog.
     Remove {
         /// Short name of the server to drop.
@@ -138,6 +142,18 @@ impl ServersArgs {
                 }
                 Ok(())
             }
+            ServersCommand::Status => {
+                let Some(rows) = running_daemon_server_connections().await? else {
+                    println!("no daemon running: no upstream server connections");
+                    return Ok(());
+                };
+                if json {
+                    crate::rest_cli::print_json(&rows)?;
+                } else {
+                    print!("{}", format_server_connections_table(&rows));
+                }
+                Ok(())
+            }
             ServersCommand::Remove { name } => {
                 let reload = daemon_reload_base_url(config);
                 run_remove(&config_path, &name, reload.as_deref()).await?;
@@ -147,6 +163,84 @@ impl ServersArgs {
             ServersCommand::Proxy(args) => args.run(config, json).await,
         }
     }
+}
+
+/// The running daemon's upstream connections (Federated-Remote-Daemon M1),
+/// read over its control socket; `None` when no daemon is running. Never
+/// spawns one: a status query must not bring up the thing it reports on.
+async fn running_daemon_server_connections()
+-> Result<Option<Vec<ah_server::server_pool::ServerConnectionStatus>>> {
+    let pid_file_path = crate::daemon::resolve_active_pid_file_path();
+    let control_sock = match crate::daemon::read_pid_file_opt(&pid_file_path) {
+        Ok(Some(pid)) if crate::daemon::is_pid_alive(pid.pid) => pid.control_sock,
+        _ => return Ok(None),
+    };
+    let mut stream: ah_ipc::BoxedIpcStream = match ah_ipc::connect(&control_sock).await {
+        Ok(stream) => Box::new(stream),
+        Err(_) => return Ok(None),
+    };
+    let rows = ah_server::rpc::client::server_connections_on_stream(&mut stream)
+        .await
+        .map_err(|err| anyhow::anyhow!("{err}"))
+        .context("ask the daemon for its upstream server connections")?;
+    Ok(Some(rows))
+}
+
+/// Render [`ServersCommand::Status`] rows as an aligned table.
+pub fn format_server_connections_table(
+    rows: &[ah_server::server_pool::ServerConnectionStatus],
+) -> String {
+    use ah_server::server_pool::ConnectionState;
+    if rows.is_empty() {
+        return "no enabled servers\n".to_string();
+    }
+    let cells: Vec<[String; 6]> = rows
+        .iter()
+        .map(|row| {
+            [
+                row.name.clone(),
+                row.url.clone(),
+                match row.state {
+                    ConnectionState::Connecting => "connecting",
+                    ConnectionState::Online => "online",
+                    ConnectionState::Offline => "offline",
+                }
+                .to_string(),
+                row.protocol.clone().unwrap_or_else(|| "-".to_string()),
+                row.consecutive_failures.to_string(),
+                row.last_error.clone().unwrap_or_else(|| "-".to_string()),
+            ]
+        })
+        .collect();
+    let header = ["NAME", "URL", "STATE", "PROTOCOL", "FAILURES", "LAST ERROR"];
+    let mut widths = header.map(str::len);
+    for row in &cells {
+        for (width, cell) in widths.iter_mut().zip(row.iter()) {
+            *width = (*width).max(cell.len());
+        }
+    }
+    let mut out = String::new();
+    let mut line = |cols: [&str; 6]| {
+        let rendered: Vec<String> = cols
+            .iter()
+            .zip(widths.iter())
+            .enumerate()
+            .map(|(i, (col, width))| {
+                if i + 1 == cols.len() {
+                    col.to_string()
+                } else {
+                    format!("{col:<width$}")
+                }
+            })
+            .collect();
+        out.push_str(rendered.join("  ").trim_end());
+        out.push('\n');
+    };
+    line(header);
+    for row in &cells {
+        line([&row[0], &row[1], &row[2], &row[3], &row[4], &row[5]]);
+    }
+    out
 }
 
 /// The user-scope config file the catalog is written to.
@@ -529,6 +623,59 @@ fn write_catalog_document(
 mod tests {
     use super::*;
     use std::sync::{Arc, Mutex};
+
+    /// Federated-Remote-Daemon M1: `ah servers status` renders one aligned
+    /// row per pooled server, with `-` for what is not known yet.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn server_connections_table_renders_state_protocol_and_failures() {
+        use ah_server::server_pool::{ConnectionState, ServerConnectionStatus};
+        assert_eq!(format_server_connections_table(&[]), "no enabled servers\n");
+        let row = |name: &str, state, protocol: Option<&str>, failures, error: Option<&str>| {
+            ServerConnectionStatus {
+                name: name.to_string(),
+                url: format!("http://127.0.0.1:1/{name}"),
+                state,
+                protocol: protocol.map(str::to_string),
+                stream: protocol.is_some(),
+                online_since: None,
+                last_seen: None,
+                probe_rtt_ms: None,
+                consecutive_failures: failures,
+                next_retry_ms: None,
+                connects: 0,
+                last_failure: None,
+                last_error: error.map(str::to_string),
+            }
+        };
+        let table = format_server_connections_table(&[
+            row("hub", ConnectionState::Online, Some("HTTP/2"), 0, None),
+            row(
+                "lab",
+                ConnectionState::Offline,
+                None,
+                3,
+                Some("connection failed"),
+            ),
+        ]);
+        let lines: Vec<&str> = table.lines().collect();
+        assert_eq!(lines.len(), 3, "{table}");
+        assert!(lines[0].starts_with("NAME"), "{table}");
+        assert!(
+            lines[1].contains("online") && lines[1].contains("HTTP/2"),
+            "{table}"
+        );
+        assert!(
+            lines[2].contains("offline") && lines[2].ends_with("connection failed"),
+            "{table}"
+        );
+        // Columns line up.
+        assert_eq!(
+            lines[1].find("http://"),
+            lines[2].find("http://"),
+            "{table}"
+        );
+    }
 
     #[test]
     #[serial_test::parallel(env)]

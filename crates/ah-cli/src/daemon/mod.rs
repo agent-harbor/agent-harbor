@@ -44,6 +44,7 @@ pub mod footprint;
 pub mod modes;
 pub mod runtime;
 pub mod serve;
+pub mod server_pool;
 pub mod status;
 pub mod upgrade;
 pub mod vault_sync_startup;

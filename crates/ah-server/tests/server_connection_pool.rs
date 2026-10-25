@@ -1,0 +1,871 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Federated-Remote-Daemon M1: the local daemon's persistent upstream
+//! connection pool (`ah_server::server_pool`) against a real HTTP server on
+//! loopback.
+//!
+//! The upstream stand-in is an axum router served connection by connection
+//! through hyper-util, so the test counts every TCP connection the server
+//! *accepts*: "no new TCP connection" is measured where it happens, not
+//! inferred from the client. It serves the three routes the pool uses — the
+//! health probe, the tray-metrics event stream (authenticated, a frame every
+//! 100 ms) — and an authenticated echo route standing in for any request a
+//! local caller sends through the pool.
+//!
+//! Each test writes its full tracing output to its own log file and prints the
+//! path and size only on failure.
+
+use std::collections::BTreeMap;
+use std::convert::Infallible;
+use std::io::Write as _;
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use ah_config_types::server::{ServerAuthMode, ServerEntry};
+use ah_rest_server::tray_metrics::MultiServerAggregator;
+use ah_server::server_pool::{
+    BackoffPolicy, CatalogOnlyResolver, ConnectionState, FailureKind, PoolEvent,
+    ServerConnectionPool, ServerPoolConfig,
+};
+use axum::Router;
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::IntoResponse;
+use axum::response::sse::{Event, KeepAlive, Sse};
+use axum::routing::{get, post};
+use tokio::sync::broadcast;
+use tokio::task::JoinSet;
+use tokio::time::Instant;
+
+const API_KEY: &str = "pool-fixture-key-7c1d";
+
+// ---------------------------------------------------------------------------
+// Per-test log
+// ---------------------------------------------------------------------------
+
+/// A per-test log file receiving the test's tracing output (the pool's own
+/// logs included: the tests run on a current-thread runtime, so every task
+/// logs through this thread's default subscriber). Prints its path and size
+/// when the test panics.
+struct TestLog {
+    path: PathBuf,
+    _guard: tracing::subscriber::DefaultGuard,
+}
+
+impl TestLog {
+    fn new(name: &str) -> Self {
+        let path = std::env::temp_dir().join(format!(
+            "ah-server-pool-{name}-{}-{}.log",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default()
+        ));
+        let file = std::fs::File::create(&path).expect("create the test log");
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(Mutex::new(file))
+            .with_ansi(false)
+            .with_max_level(tracing::Level::DEBUG)
+            .finish();
+        let guard = tracing::subscriber::set_default(subscriber);
+        Self {
+            path,
+            _guard: guard,
+        }
+    }
+
+    fn note(&self, message: impl AsRef<str>) {
+        tracing::info!(target: "test", "{}", message.as_ref());
+    }
+
+    fn contents(&self) -> String {
+        std::fs::read_to_string(&self.path).unwrap_or_default()
+    }
+}
+
+impl Drop for TestLog {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            let size = std::fs::metadata(&self.path).map(|m| m.len()).unwrap_or(0);
+            let _ = writeln!(
+                std::io::stderr().lock(),
+                "test log: {} ({size} bytes)",
+                self.path.display()
+            );
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Upstream stand-in
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Protocols {
+    /// HTTP/1.1 and HTTP/2 with prior knowledge, like every `ah server`.
+    Auto,
+    /// HTTP/1.1 only.
+    Http1Only,
+}
+
+#[derive(Default)]
+struct Counters {
+    accepted: AtomicUsize,
+    /// Connections accepted and not yet closed by either side.
+    open: AtomicUsize,
+    streams: AtomicUsize,
+    echoes: AtomicUsize,
+    probes: AtomicUsize,
+}
+
+struct Upstream {
+    addr: SocketAddr,
+    counters: Arc<Counters>,
+    accept: tokio::task::JoinHandle<()>,
+    connections: Arc<Mutex<JoinSet<()>>>,
+}
+
+fn authorized(headers: &HeaderMap) -> bool {
+    headers
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value == format!("ApiKey {API_KEY}"))
+}
+
+fn router(counters: Arc<Counters>) -> Router {
+    let probes = counters.clone();
+    let streams = counters.clone();
+    let echoes = counters;
+    Router::new()
+        .route(
+            "/api/v1/healthz",
+            get(move || {
+                probes.probes.fetch_add(1, Ordering::SeqCst);
+                async { axum::Json(serde_json::json!({"status": "ok"})) }
+            }),
+        )
+        .route(
+            "/api/v1/metrics/tokens",
+            get(move |headers: HeaderMap| {
+                let streams = streams.clone();
+                async move {
+                    if !authorized(&headers) {
+                        return StatusCode::UNAUTHORIZED.into_response();
+                    }
+                    streams.streams.fetch_add(1, Ordering::SeqCst);
+                    let frames = futures_util::stream::unfold(0u32, |n| async move {
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                        let frame = serde_json::json!({
+                            "activeAgents": 3,
+                            "tokensPerSec": 12.5,
+                            "targetTokensPerSec": 100.0,
+                            "scope": "fleet",
+                        });
+                        Some((
+                            Ok::<_, Infallible>(Event::default().data(frame.to_string())),
+                            n + 1,
+                        ))
+                    });
+                    Sse::new(frames)
+                        .keep_alive(KeepAlive::new().interval(Duration::from_millis(500)))
+                        .into_response()
+                }
+            }),
+        )
+        .route(
+            "/api/v1/echo",
+            post(
+                move |headers: HeaderMap, body: axum::Json<serde_json::Value>| {
+                    let echoes = echoes.clone();
+                    async move {
+                        if !authorized(&headers) {
+                            return StatusCode::UNAUTHORIZED.into_response();
+                        }
+                        let n = echoes.echoes.fetch_add(1, Ordering::SeqCst);
+                        axum::Json(serde_json::json!({"n": n, "echo": body.0})).into_response()
+                    }
+                },
+            ),
+        )
+}
+
+impl Upstream {
+    /// Serve on `addr` (port 0 for a fresh one), counting accepted connections.
+    async fn start(addr: SocketAddr, protocols: Protocols) -> Self {
+        let socket = tokio::net::TcpSocket::new_v4().expect("socket");
+        // Rebinding the port of a stopped upstream must not fail on the
+        // TIME_WAIT connections it closed.
+        socket.set_reuseaddr(true).expect("SO_REUSEADDR");
+        socket.bind(addr).expect("bind the upstream");
+        let listener = socket.listen(64).expect("listen");
+        let addr = listener.local_addr().expect("local addr");
+        let counters = Arc::new(Counters::default());
+        let connections = Arc::new(Mutex::new(JoinSet::new()));
+        let app = router(counters.clone());
+        let accept = {
+            let counters = counters.clone();
+            let connections = connections.clone();
+            tokio::spawn(async move {
+                loop {
+                    let Ok((stream, _)) = listener.accept().await else {
+                        return;
+                    };
+                    counters.accepted.fetch_add(1, Ordering::SeqCst);
+                    counters.open.fetch_add(1, Ordering::SeqCst);
+                    let service = hyper_util::service::TowerToHyperService::new(app.clone());
+                    let open = counters.clone();
+                    connections.lock().unwrap().spawn(async move {
+                        let mut builder = hyper_util::server::conn::auto::Builder::new(
+                            hyper_util::rt::TokioExecutor::new(),
+                        );
+                        if protocols == Protocols::Http1Only {
+                            builder = builder.http1_only();
+                        }
+                        let _ = builder
+                            .serve_connection(hyper_util::rt::TokioIo::new(stream), service)
+                            .await;
+                        // The client closed the connection (or it broke).
+                        open.open.fetch_sub(1, Ordering::SeqCst);
+                    });
+                }
+            })
+        };
+        Self {
+            addr,
+            counters,
+            accept,
+            connections,
+        }
+    }
+
+    fn url(&self) -> String {
+        format!("http://{}", self.addr)
+    }
+
+    fn accepted(&self) -> usize {
+        self.counters.accepted.load(Ordering::SeqCst)
+    }
+
+    fn open(&self) -> usize {
+        self.counters.open.load(Ordering::SeqCst)
+    }
+
+    fn probes(&self) -> usize {
+        self.counters.probes.load(Ordering::SeqCst)
+    }
+
+    /// Wait until the client has closed every connection it opened; panics
+    /// after `timeout` with the number still open.
+    async fn wait_until_closed(&self, timeout: Duration, what: &str) {
+        let deadline = Instant::now() + timeout;
+        while self.open() > 0 {
+            assert!(
+                Instant::now() < deadline,
+                "{what}: {} connection(s) still open after {timeout:?}",
+                self.open()
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    /// Stop listening and drop every open connection, as a crashed or
+    /// restarting server does.
+    async fn stop(self) {
+        self.accept.abort();
+        let _ = self.accept.await;
+        let mut connections = std::mem::take(&mut *self.connections.lock().unwrap());
+        connections.shutdown().await;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+fn entry(url: &str, key: &str) -> ServerEntry {
+    ServerEntry {
+        url: url.to_string(),
+        auth_mode: ServerAuthMode::ApiKey,
+        api_key: Some(key.to_string()),
+        api_key_file: None,
+        user_id: None,
+        enabled: true,
+    }
+}
+
+fn catalog(name: &str, entry: ServerEntry) -> BTreeMap<String, ServerEntry> {
+    BTreeMap::from([(name.to_string(), entry)])
+}
+
+fn test_config(backoff: BackoffPolicy) -> ServerPoolConfig {
+    ServerPoolConfig {
+        backoff,
+        probe_interval: Duration::from_millis(200),
+        probe_timeout: Duration::from_secs(2),
+        stream_idle_timeout: Duration::from_secs(2),
+        catalog_poll_interval: Duration::from_millis(100),
+        ..ServerPoolConfig::default()
+    }
+}
+
+/// Wait for the first event `matches` accepts; panics after `timeout`.
+async fn wait_for(
+    events: &mut broadcast::Receiver<PoolEvent>,
+    timeout: Duration,
+    what: &str,
+    matches: impl Fn(&PoolEvent) -> bool,
+) -> PoolEvent {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        match tokio::time::timeout(remaining, events.recv()).await {
+            Ok(Ok(event)) if matches(&event) => return event,
+            Ok(Ok(_)) => {}
+            Ok(Err(broadcast::error::RecvError::Lagged(_))) => {}
+            Ok(Err(broadcast::error::RecvError::Closed)) => panic!("pool events closed: {what}"),
+            Err(_) => panic!("timed out after {timeout:?} waiting for {what}"),
+        }
+    }
+}
+
+fn presence(server: &'static str, online: bool) -> impl Fn(&PoolEvent) -> bool {
+    move |event| matches!(event, PoolEvent::Presence { server: s, online: o } if s == server && *o == online)
+}
+
+async fn echo(pool: &ServerConnectionPool, n: usize) -> serde_json::Value {
+    let client = pool.client("hub").expect("the server is online");
+    client
+        .post_json::<serde_json::Value, _>("/api/v1/echo", &serde_json::json!({ "request": n }))
+        .await
+        .expect("the echo request succeeds")
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+/// Many local requests — sequential and concurrent — plus the long-lived
+/// stream and the periodic health probes all ride ONE accepted TCP connection,
+/// authenticated with the catalog's key, and the stream's frames reach the
+/// tray aggregator. The credential never reaches the log.
+#[tokio::test(flavor = "current_thread")]
+async fn test_server_connection_pool_maintains_single_persistent_connection() {
+    let log = TestLog::new("single-connection");
+    let upstream = Upstream::start("127.0.0.1:0".parse().unwrap(), Protocols::Auto).await;
+    log.note(format!("upstream at {}", upstream.url()));
+
+    let pool = ServerConnectionPool::new(
+        test_config(BackoffPolicy::default()),
+        Arc::new(CatalogOnlyResolver),
+    );
+    let tray = MultiServerAggregator::new();
+    pool.add_observer(Arc::new(tray.clone()));
+    let mut events = pool.subscribe();
+    pool.reconcile(&catalog("hub", entry(&upstream.url(), API_KEY)));
+    wait_for(
+        &mut events,
+        Duration::from_secs(10),
+        "hub online",
+        presence("hub", true),
+    )
+    .await;
+
+    let status = pool.status_of("hub").expect("hub is pooled");
+    assert_eq!(status.state, ConnectionState::Online);
+    assert_eq!(status.protocol.as_deref(), Some("HTTP/2"), "{status:?}");
+    assert!(status.stream, "{status:?}");
+    assert_eq!(status.connects, 1);
+    assert_eq!(
+        upstream.accepted(),
+        1,
+        "the stream opened exactly one connection"
+    );
+
+    // Sequential requests from independent callers, each taking the pool's
+    // client afresh, as a broker would per operation.
+    for n in 0..20 {
+        echo(&pool, n).await;
+    }
+    // Concurrent requests: HTTP/2 multiplexes them onto the same connection.
+    let mut concurrent = JoinSet::new();
+    for n in 20..40 {
+        let pool = pool.clone();
+        concurrent.spawn(async move { echo(&pool, n).await });
+    }
+    while let Some(result) = concurrent.join_next().await {
+        result.expect("concurrent echo task");
+    }
+    // Let several probe intervals and stream frames pass on the same link.
+    tokio::time::sleep(Duration::from_millis(900)).await;
+
+    assert_eq!(
+        upstream.accepted(),
+        1,
+        "40 requests, the stream and the probes reused the pooled connection"
+    );
+    assert_eq!(upstream.counters.echoes.load(Ordering::SeqCst), 40);
+    assert!(
+        upstream.counters.probes.load(Ordering::SeqCst) >= 2,
+        "health probes ran"
+    );
+    assert_eq!(
+        upstream.counters.streams.load(Ordering::SeqCst),
+        1,
+        "one long-lived stream"
+    );
+    let status = pool.status_of("hub").expect("hub is pooled");
+    assert_eq!(status.state, ConnectionState::Online);
+    assert_eq!(status.connects, 1, "no reconnect happened");
+    assert!(status.probe_rtt_ms.is_some(), "{status:?}");
+
+    // The stream feeds the desktop tray's per-server roll-up.
+    let merged = tray.merge(
+        "local",
+        ah_rest_server::tray_metrics::TokenRateAggregator::new(100.0).snapshot(),
+    );
+    let hub = merged
+        .executors
+        .as_ref()
+        .and_then(|executors| executors.iter().find(|e| e.device_name.starts_with("hub")))
+        .expect("the tray lists the hub");
+    assert!(hub.online);
+    assert_eq!(hub.active_agents, 3);
+
+    pool.shutdown();
+    upstream.stop().await;
+    assert!(
+        !log.contents().contains(API_KEY),
+        "the credential must never be logged"
+    );
+}
+
+/// When the upstream goes away the pool reports the server offline, retries
+/// on an exponential, jittered, capped schedule (each retry's measured gap
+/// within the policy's bounds), and recovers on its own as soon as the server
+/// is back on the same port — with the backoff reset.
+#[tokio::test(flavor = "current_thread")]
+async fn test_server_connection_pool_reconnects_with_backoff() {
+    let log = TestLog::new("reconnect-backoff");
+    let upstream = Upstream::start("127.0.0.1:0".parse().unwrap(), Protocols::Auto).await;
+    let addr = upstream.addr;
+    let policy = BackoffPolicy {
+        initial: Duration::from_millis(150),
+        max: Duration::from_millis(1200),
+        jitter: 0.2,
+    };
+    let pool =
+        ServerConnectionPool::new(test_config(policy.clone()), Arc::new(CatalogOnlyResolver));
+    let mut events = pool.subscribe();
+    pool.reconcile(&catalog("hub", entry(&upstream.url(), API_KEY)));
+    wait_for(
+        &mut events,
+        Duration::from_secs(10),
+        "hub online",
+        presence("hub", true),
+    )
+    .await;
+
+    let stopped_at = Instant::now();
+    upstream.stop().await;
+    log.note("upstream stopped");
+    wait_for(
+        &mut events,
+        Duration::from_secs(3),
+        "hub offline",
+        presence("hub", false),
+    )
+    .await;
+    let detected = stopped_at.elapsed();
+    log.note(format!("offline detected after {detected:?}"));
+    assert!(
+        detected < Duration::from_secs(3),
+        "drop detected in {detected:?}"
+    );
+
+    // Record the retry schedule while the server is down: each
+    // `RetryScheduled` is followed by the `Attempt` it scheduled.
+    let outage = Duration::from_millis(4500);
+    let deadline = Instant::now() + outage;
+    let mut scheduled: Vec<(u32, Duration, Instant)> = Vec::new();
+    let mut gaps: Vec<(u32, Duration, Duration)> = Vec::new();
+    while let Ok(Ok(event)) = tokio::time::timeout(
+        deadline.saturating_duration_since(Instant::now()),
+        events.recv(),
+    )
+    .await
+    {
+        let now = Instant::now();
+        match event {
+            PoolEvent::RetryScheduled { attempt, delay, .. } => {
+                scheduled.push((attempt, delay, now))
+            }
+            PoolEvent::Attempt { attempt, .. } => {
+                if let Some((scheduled_attempt, delay, at)) = scheduled.last().copied() {
+                    if attempt == scheduled_attempt + 1 {
+                        gaps.push((scheduled_attempt, delay, now - at));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    log.note(format!("retry schedule: {scheduled:?}"));
+    log.note(format!("measured gaps: {gaps:?}"));
+
+    assert!(
+        scheduled.len() >= 4,
+        "at least four retries in {outage:?}: {scheduled:?}"
+    );
+    // The attempts count up from one: the first retry after a drop waits the
+    // initial delay, not a delay inherited from before the connection.
+    for (index, (attempt, delay, _)) in scheduled.iter().enumerate() {
+        assert_eq!(*attempt, index as u32 + 1, "{scheduled:?}");
+        let (low, high) = policy.bounds(*attempt);
+        assert!(
+            *delay >= low && *delay <= high,
+            "retry {attempt}: {delay:?} outside {low:?}..={high:?}"
+        );
+        assert!(*delay <= policy.max, "capped: {delay:?}");
+    }
+    // The schedule grows: the last delay is well above the first.
+    let first = scheduled.first().unwrap().1;
+    let last = scheduled.last().unwrap().1;
+    assert!(
+        last >= first * 3,
+        "exponential growth: {first:?} .. {last:?}"
+    );
+    // And the pool really waited: every measured gap is at least the scheduled
+    // delay, and at most the delay plus scheduling slack on a loaded host.
+    let slack = Duration::from_millis(750);
+    assert!(gaps.len() >= 3, "{gaps:?}");
+    for (attempt, delay, gap) in &gaps {
+        assert!(
+            *gap + Duration::from_millis(5) >= *delay,
+            "retry {attempt} ran after {gap:?}, before its {delay:?} delay"
+        );
+        assert!(
+            *gap <= *delay + slack,
+            "retry {attempt} ran after {gap:?} (delay {delay:?})"
+        );
+    }
+
+    let offline = pool.status_of("hub").expect("hub is pooled");
+    assert_eq!(offline.state, ConnectionState::Offline);
+    assert!(offline.consecutive_failures >= 4, "{offline:?}");
+    assert!(offline.next_retry_ms.is_some(), "{offline:?}");
+    assert!(matches!(
+        offline.last_failure,
+        Some(FailureKind::Unreachable | FailureKind::Protocol)
+    ));
+    assert!(
+        pool.client("hub").is_none(),
+        "no client is handed out while offline"
+    );
+
+    // Restart on the same port; the pool recovers by itself within one
+    // capped retry.
+    let restarted = Upstream::start(addr, Protocols::Auto).await;
+    assert_eq!(restarted.addr, addr);
+    log.note("upstream restarted");
+    let restarted_at = Instant::now();
+    wait_for(
+        &mut events,
+        policy.max.mul_f64(1.0 + policy.jitter) + Duration::from_secs(3),
+        "hub online again",
+        presence("hub", true),
+    )
+    .await;
+    log.note(format!("recovered after {:?}", restarted_at.elapsed()));
+
+    let online = pool.status_of("hub").expect("hub is pooled");
+    assert_eq!(online.state, ConnectionState::Online);
+    assert_eq!(online.connects, 2);
+    assert_eq!(
+        online.consecutive_failures, 0,
+        "a connection resets the backoff"
+    );
+    assert_eq!(online.next_retry_ms, None);
+    echo(&pool, 1).await;
+    echo(&pool, 2).await;
+    assert_eq!(
+        restarted.accepted(),
+        1,
+        "the recovered connection is pooled again"
+    );
+
+    pool.shutdown();
+    restarted.stop().await;
+    assert!(!log.contents().contains(API_KEY));
+}
+
+/// A server that speaks only HTTP/1.1 refuses HTTP/2 with prior knowledge; the
+/// pool falls back to HTTP/1.1 keep-alive for it. The stream then holds one
+/// connection and every request reuses one more: request traffic opens no
+/// further connection.
+#[tokio::test(flavor = "current_thread")]
+async fn server_connection_pool_falls_back_to_http1_keep_alive() {
+    let log = TestLog::new("http1-fallback");
+    let upstream = Upstream::start("127.0.0.1:0".parse().unwrap(), Protocols::Http1Only).await;
+    let pool = ServerConnectionPool::new(
+        test_config(BackoffPolicy::default()),
+        Arc::new(CatalogOnlyResolver),
+    );
+    let mut events = pool.subscribe();
+    pool.reconcile(&catalog("hub", entry(&upstream.url(), API_KEY)));
+    wait_for(
+        &mut events,
+        Duration::from_secs(10),
+        "hub online",
+        presence("hub", true),
+    )
+    .await;
+    let status = pool.status_of("hub").unwrap();
+    assert_eq!(status.protocol.as_deref(), Some("HTTP/1.1"), "{status:?}");
+    assert_eq!(status.connects, 1);
+    // The refused HTTP/2 attempt, then the stream's connection.
+    assert_eq!(upstream.accepted(), 2);
+
+    for n in 0..10 {
+        echo(&pool, n).await;
+    }
+    let after_first_batch = upstream.accepted();
+    assert_eq!(
+        after_first_batch, 3,
+        "requests share one keep-alive connection"
+    );
+    for n in 10..30 {
+        echo(&pool, n).await;
+    }
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(
+        upstream.accepted(),
+        after_first_batch,
+        "no further connection"
+    );
+    assert_eq!(pool.status_of("hub").unwrap().connects, 1);
+    log.note(format!("accepted {}", upstream.accepted()));
+
+    pool.shutdown();
+    upstream.stop().await;
+}
+
+/// The pool follows the catalog file: disabling an entry disconnects it,
+/// enabling it reconnects, a changed URL moves the connection, and removing
+/// the entry drops it — without anyone calling `reconcile` by hand.
+#[tokio::test(flavor = "current_thread")]
+async fn server_connection_pool_follows_catalog_changes() {
+    let log = TestLog::new("catalog-changes");
+    let first = Upstream::start("127.0.0.1:0".parse().unwrap(), Protocols::Auto).await;
+    let second = Upstream::start("127.0.0.1:0".parse().unwrap(), Protocols::Auto).await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    let write = |url: &str, enabled: bool| {
+        let body = format!(
+            "[servers.hub]\nurl = \"{url}\"\nauth_mode = \"api_key\"\napi_key = \"{API_KEY}\"\nenabled = {enabled}\n"
+        );
+        std::fs::write(&path, body).unwrap();
+    };
+    write(&first.url(), true);
+
+    let pool = ServerConnectionPool::new(
+        test_config(BackoffPolicy::default()),
+        Arc::new(CatalogOnlyResolver),
+    );
+    let tray = MultiServerAggregator::new();
+    pool.add_observer(Arc::new(tray.clone()));
+    let mut events = pool.subscribe();
+    pool.watch_catalog_file(path.clone());
+    wait_for(
+        &mut events,
+        Duration::from_secs(10),
+        "hub online",
+        presence("hub", true),
+    )
+    .await;
+    assert!(tray.has_servers());
+
+    write(&first.url(), false);
+    wait_for(
+        &mut events,
+        Duration::from_secs(5),
+        "hub removed",
+        |e| matches!(e, PoolEvent::Removed { server } if server == "hub"),
+    )
+    .await;
+    assert!(pool.status().is_empty());
+    assert!(!tray.has_servers(), "a disabled server leaves the tray");
+
+    write(&first.url(), true);
+    wait_for(
+        &mut events,
+        Duration::from_secs(10),
+        "hub online again",
+        presence("hub", true),
+    )
+    .await;
+    assert_eq!(first.accepted(), 2);
+
+    write(&second.url(), true);
+    wait_for(
+        &mut events,
+        Duration::from_secs(5),
+        "old connection removed",
+        |e| matches!(e, PoolEvent::Removed { server } if server == "hub"),
+    )
+    .await;
+    wait_for(
+        &mut events,
+        Duration::from_secs(10),
+        "hub online at its new URL",
+        presence("hub", true),
+    )
+    .await;
+    assert_eq!(pool.status_of("hub").unwrap().url, second.url());
+    assert_eq!(second.accepted(), 1);
+
+    std::fs::remove_file(&path).unwrap();
+    wait_for(
+        &mut events,
+        Duration::from_secs(5),
+        "hub removed with the file",
+        |e| matches!(e, PoolEvent::Removed { server } if server == "hub"),
+    )
+    .await;
+    assert!(pool.status().is_empty());
+    log.note("catalog followed");
+
+    pool.shutdown();
+    first.stop().await;
+    second.stop().await;
+}
+
+/// A refused credential leaves the server offline as `rejected`, keeps
+/// retrying on the capped schedule, and never puts the key in the status or
+/// the log.
+#[tokio::test(flavor = "current_thread")]
+async fn server_connection_pool_reports_a_rejected_credential_without_revealing_it() {
+    let log = TestLog::new("rejected-credential");
+    let upstream = Upstream::start("127.0.0.1:0".parse().unwrap(), Protocols::Auto).await;
+    let wrong_key = "wrong-fixture-key-91ab";
+    let pool = ServerConnectionPool::new(
+        test_config(BackoffPolicy {
+            initial: Duration::from_millis(100),
+            max: Duration::from_millis(400),
+            jitter: 0.2,
+        }),
+        Arc::new(CatalogOnlyResolver),
+    );
+    let mut events = pool.subscribe();
+    pool.reconcile(&catalog("hub", entry(&upstream.url(), wrong_key)));
+    wait_for(
+        &mut events,
+        Duration::from_secs(10),
+        "hub offline",
+        presence("hub", false),
+    )
+    .await;
+    wait_for(
+        &mut events,
+        Duration::from_secs(5),
+        "a second retry",
+        |e| matches!(e, PoolEvent::RetryScheduled { attempt, .. } if *attempt >= 2),
+    )
+    .await;
+
+    let status = pool.status_of("hub").unwrap();
+    assert_eq!(status.state, ConnectionState::Offline);
+    assert_eq!(
+        status.last_failure,
+        Some(FailureKind::Rejected),
+        "{status:?}"
+    );
+    let rendered = serde_json::to_string(&status).unwrap();
+    assert!(!rendered.contains(wrong_key), "{rendered}");
+    assert!(!log.contents().contains(wrong_key));
+    assert_eq!(upstream.counters.streams.load(Ordering::SeqCst), 0);
+
+    pool.shutdown();
+    upstream.stop().await;
+}
+
+/// Asserts that no probe reaches `upstream` over several probe intervals and
+/// that no connection is reopened meanwhile.
+async fn assert_no_more_probes(upstream: &Upstream, probe_interval: Duration, what: &str) {
+    let before = upstream.probes();
+    tokio::time::sleep(probe_interval * 4).await;
+    assert_eq!(upstream.probes(), before, "{what}: probes kept running");
+    assert_eq!(upstream.open(), 0, "{what}: a connection was reopened");
+}
+
+/// A server leaving the pool takes its connection with it: removing it from
+/// the catalog, shutting the pool down and dropping the last pool handle each
+/// close the upstream connection and stop the health probes, so no task keeps
+/// talking to a server the daemon no longer serves.
+#[tokio::test(flavor = "current_thread")]
+async fn server_connection_pool_closes_the_connection_when_a_server_leaves() {
+    let log = TestLog::new("cleanup");
+    let upstream = Upstream::start("127.0.0.1:0".parse().unwrap(), Protocols::Auto).await;
+    let config = test_config(BackoffPolicy::default());
+    let probe_interval = config.probe_interval;
+    let pool = ServerConnectionPool::new(config, Arc::new(CatalogOnlyResolver));
+    let mut events = pool.subscribe();
+
+    // 1. Removed from the catalog (what disabling an entry amounts to).
+    pool.reconcile(&catalog("hub", entry(&upstream.url(), API_KEY)));
+    wait_for(
+        &mut events,
+        Duration::from_secs(10),
+        "hub online",
+        presence("hub", true),
+    )
+    .await;
+    assert_eq!(upstream.open(), 1);
+    pool.reconcile(&BTreeMap::new());
+    upstream.wait_until_closed(Duration::from_secs(3), "after removal").await;
+    assert_no_more_probes(&upstream, probe_interval, "after removal").await;
+
+    // 2. The pool shut down (the daemon stopping).
+    pool.reconcile(&catalog("hub", entry(&upstream.url(), API_KEY)));
+    wait_for(
+        &mut events,
+        Duration::from_secs(10),
+        "hub online again",
+        presence("hub", true),
+    )
+    .await;
+    assert_eq!(upstream.open(), 1);
+    pool.shutdown();
+    assert!(pool.status().is_empty());
+    upstream.wait_until_closed(Duration::from_secs(3), "after shutdown").await;
+    assert_no_more_probes(&upstream, probe_interval, "after shutdown").await;
+
+    // 3. The last handle dropped, with the catalog watch running.
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    std::fs::write(
+        &path,
+        format!(
+            "[servers.hub]\nurl = \"{}\"\nauth_mode = \"api_key\"\napi_key = \"{API_KEY}\"\n",
+            upstream.url()
+        ),
+    )
+    .unwrap();
+    pool.watch_catalog_file(path);
+    wait_for(
+        &mut events,
+        Duration::from_secs(10),
+        "hub online via the file",
+        presence("hub", true),
+    )
+    .await;
+    assert_eq!(upstream.open(), 1);
+    drop(pool);
+    upstream.wait_until_closed(Duration::from_secs(3), "after drop").await;
+    assert_no_more_probes(&upstream, probe_interval, "after drop").await;
+
+    assert_eq!(upstream.accepted(), 3, "one connection per online period");
+    log.note("every exit path closed the connection");
+    upstream.stop().await;
+    assert!(!log.contents().contains(API_KEY));
+}
