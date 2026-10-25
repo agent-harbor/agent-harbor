@@ -965,7 +965,16 @@ fn request_of(transcript: &ConversationTranscript) -> HistoryResult<UpsertChatSe
     })
 }
 
-/// `transcript` with every content field passed through `content`.
+/// `transcript` with every text field passed through `content`.
+///
+/// Every field an adapter fills from the platform is filtered, identifiers
+/// included (a message's ids, its author's, its reply parent and thread,
+/// reaction labels, attachment kinds): the legacy chat-history detail masks
+/// the whole metadata these come from, and a field left out here would
+/// carry a secret past the masking. Ids are filtered the same way wherever
+/// they occur, so a thread still finds its anchor in a filtered transcript.
+/// Only the fixed vocabulary (source, unit, role) and times are left as
+/// they are.
 pub fn filter_transcript(
     mut transcript: ConversationTranscript,
     content: &dyn ContentFilter,
@@ -978,16 +987,40 @@ pub fn filter_transcript(
     };
     filter_conversation_with(&mut transcript.conversation, &mut apply);
     for message in &mut transcript.messages {
-        apply(&mut message.message.body);
-        if let Some(author) = &mut message.message.author_display {
-            apply(author);
+        let inbound = &mut message.message;
+        for text in [
+            &mut inbound.body,
+            &mut inbound.channel_type,
+            &mut inbound.platform_message_id,
+            &mut inbound.platform_chat_id,
+            &mut inbound.platform_user_id,
+        ] {
+            apply(text);
+        }
+        for text in [
+            &mut inbound.author_display,
+            &mut inbound.thread_ref,
+            &mut message.reply_to,
+            &mut message.model,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            apply(text);
+        }
+        for reaction in &mut message.reactions {
+            apply(&mut reaction.label);
         }
         for attachment in &mut message.attachments {
             apply(&mut attachment.name);
-            if let Some(url) = &mut attachment.url {
-                apply(url);
-            }
-            if let Some(text) = &mut attachment.extracted_text {
+            for text in [
+                &mut attachment.media_type,
+                &mut attachment.url,
+                &mut attachment.extracted_text,
+            ]
+            .into_iter()
+            .flatten()
+            {
                 apply(text);
             }
         }
@@ -995,8 +1028,8 @@ pub fn filter_transcript(
     transcript
 }
 
-/// `conversation` with its content fields (title, participants, URL)
-/// passed through `content`.
+/// `conversation` with its text fields (title, participants, URL, partition,
+/// platform and the platform's conversation id) passed through `content`.
 pub fn filter_conversation(
     conversation: &mut Conversation,
     content: &dyn ContentFilter,
@@ -1010,12 +1043,24 @@ pub fn filter_conversation(
 }
 
 fn filter_conversation_with(conversation: &mut Conversation, apply: &mut dyn FnMut(&mut String)) {
+    // The id is left as it is: it is the handle `show` and `thread` take and
+    // the audit records. The store mints it from fields filtered here
+    // (`<platform>:<account>:<id>` for a chat), so a secret-shaped account
+    // name would show in it: a residual of the store's id scheme.
     apply(&mut conversation.title);
+    apply(&mut conversation.platform);
     for participant in &mut conversation.participants {
         apply(participant);
     }
-    if let Some(url) = &mut conversation.url {
-        apply(url);
+    for text in [
+        &mut conversation.partition,
+        &mut conversation.platform_conversation_id,
+        &mut conversation.url,
+    ]
+    .into_iter()
+    .flatten()
+    {
+        apply(text);
     }
 }
 

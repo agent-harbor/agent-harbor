@@ -797,3 +797,132 @@ async fn stored_sessions_map_onto_the_model() {
     assert_eq!(coding.conversation.platform, "claude-code");
     assert_eq!(coding.messages[0].message.platform_user_id, "self");
 }
+
+/// Masking covers every text field of the model, not only bodies and
+/// titles: a secret an adapter puts in a reaction label, a reply parent, a
+/// thread reference, a message or author id, an attachment's kind, the
+/// partition or the platform's conversation id is filtered like a body, so
+/// no field carries it past the masking. Every string the JSON of a
+/// transcript holds gets the secret appended, except the conversation's id
+/// (the handle a reader passes back, minted by the store), the fixed
+/// vocabulary (source) and the times; after filtering the secret appears
+/// nowhere else, and a thread still finds its (filtered) anchor.
+#[test]
+fn every_text_field_of_a_transcript_is_filtered() {
+    struct MaskFixtureSecret;
+    impl ContentFilter for MaskFixtureSecret {
+        fn apply(&self, text: &str) -> (String, usize) {
+            let count = text.matches(SECRET).count();
+            (text.replace(SECRET, "[masked: secret]"), count)
+        }
+    }
+    /// Keys whose values are not free text.
+    const LEFT_AS_IS: &[&str] = &[
+        "id",
+        "source",
+        "unit",
+        "role",
+        "platformTime",
+        "editedAt",
+        "firstActivity",
+        "lastActivity",
+    ];
+    fn plant(value: &mut serde_json::Value, key: Option<&str>, planted: &mut usize) {
+        match value {
+            serde_json::Value::String(text) if !key.is_some_and(|k| LEFT_AS_IS.contains(&k)) => {
+                text.push_str(&format!(" {SECRET}"));
+                *planted += 1;
+            }
+            serde_json::Value::Array(items) => {
+                for item in items {
+                    plant(item, key, planted);
+                }
+            }
+            serde_json::Value::Object(map) => {
+                for (key, item) in map.iter_mut() {
+                    plant(item, Some(key.as_str()), planted);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let mut transcript = adapter_conversation(3);
+    transcript.messages[1].message.thread_ref = Some("m0".to_string());
+    transcript.messages[1].model = Some("fixture-model".to_string());
+    transcript.messages[0].attachments[0].url = Some("https://files.example.invalid/n".into());
+    transcript.conversation.url = Some("https://chat.example.invalid/c/3".to_string());
+    let mut json = serde_json::to_value(&transcript).expect("serialize");
+    let mut planted = 0usize;
+    plant(&mut json, None, &mut planted);
+    let planted_transcript: ConversationTranscript =
+        serde_json::from_value(json).expect("deserialize the planted transcript");
+    // The fields this test is about are filled and planted: it would not
+    // notice an unfiltered field it never filled.
+    let planted_in = |text: Option<&str>| text.is_some_and(|text| text.contains(SECRET));
+    let (first, second) = (
+        &planted_transcript.messages[0],
+        &planted_transcript.messages[1],
+    );
+    for (field, value) in [
+        (
+            "reaction",
+            second.reactions.first().map(|r| r.label.as_str()),
+        ),
+        ("reply parent", second.reply_to.as_deref()),
+        ("thread", second.message.thread_ref.as_deref()),
+        (
+            "message id",
+            Some(first.message.platform_message_id.as_str()),
+        ),
+        ("author id", Some(second.message.platform_user_id.as_str())),
+        ("author", second.message.author_display.as_deref()),
+        ("model", second.model.as_deref()),
+        (
+            "attachment kind",
+            first.attachments.first().and_then(|a| a.media_type.as_deref()),
+        ),
+        (
+            "attachment name",
+            first.attachments.first().map(|a| a.name.as_str()),
+        ),
+        (
+            "partition",
+            planted_transcript.conversation.partition.as_deref(),
+        ),
+        (
+            "platform id",
+            planted_transcript.conversation.platform_conversation_id.as_deref(),
+        ),
+    ] {
+        assert!(planted_in(value), "{field} was not planted: {value:?}");
+    }
+
+    let mut masked = 0usize;
+    let filtered = filter_transcript(planted_transcript, &MaskFixtureSecret, &mut masked);
+    assert_eq!(masked, planted, "every planted secret is counted");
+    let text = serde_json::to_string(&filtered).expect("serialize");
+    assert!(!text.contains(SECRET), "a field kept the secret: {text}");
+
+    // Ids are filtered alike wherever they occur, so a thread anchored on a
+    // filtered id finds it and its reply.
+    let anchor = filtered.messages[0].id().to_string();
+    assert!(anchor.contains("[masked: secret]"), "{anchor}");
+    let thread = HistoryThread::around(filtered, &anchor, ThreadBounds::clamped(Some(0), Some(0)))
+        .expect("the filtered anchor is found");
+    assert_eq!(thread.messages.len(), 2, "the anchor and its reply");
+
+    // A conversation summary is filtered the same way.
+    let mut conversation = adapter_conversation(4).conversation;
+    let mut json = serde_json::to_value(&conversation).expect("serialize");
+    plant(&mut json, None, &mut 0);
+    conversation = serde_json::from_value(json).expect("deserialize");
+    let mut masked = 0usize;
+    filter_conversation(&mut conversation, &MaskFixtureSecret, &mut masked);
+    let text = serde_json::to_string(&conversation).expect("serialize");
+    assert!(
+        !text.contains(SECRET),
+        "a conversation field kept the secret: {text}"
+    );
+    assert!(masked >= 5, "{masked}");
+}
