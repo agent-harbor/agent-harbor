@@ -204,9 +204,23 @@ impl Hub {
         log: &mut TestLog,
         phase: &str,
     ) -> Result<ChildGuard> {
+        self.start_with_global_args(&[], identity_args, log, phase).await
+    }
+
+    /// [`Self::start`] with `ah` global options (`--repo`, `--config`) before
+    /// `server start`.
+    pub async fn start_with_global_args(
+        &self,
+        global_args: &[String],
+        identity_args: &[String],
+        log: &mut TestLog,
+        phase: &str,
+    ) -> Result<ChildGuard> {
         let pid_file = self.ah_home.join("daemon.pid");
         let _ = std::fs::remove_file(&pid_file);
-        log.record(format!("=== {phase}: ah server start {identity_args:?}"));
+        log.record(format!(
+            "=== {phase}: ah {global_args:?} server start {identity_args:?}"
+        ));
         let mut command = Command::new(ah_bin());
         command
             .env(
@@ -217,6 +231,7 @@ impl Hub {
                 )),
             )
             .env("RUST_LOG", "info")
+            .args(global_args)
             .args(["server", "start", "--rest-port"])
             .arg(self.rest_port.to_string())
             .arg("--fleet-listen")

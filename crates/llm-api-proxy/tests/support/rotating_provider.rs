@@ -27,6 +27,15 @@
 //!   valid token is forwarded to the Cloud Code backend when one is set
 //!   ([`RotatingProviderSim::set_cloud_code_backend`], the
 //!   `llm-api-proxy test-server` for a real agy), else answered `{"ok":true}`.
+//!   Gemini CLI's Google login (decision Q48) is the same style with Gemini
+//!   CLI's client: the token endpoint accepts every client the test
+//!   registered ([`RotatingProviderSim::set_google_client`]).
+//! - **Gemini API** (`generativelanguage.googleapis.com`, a Gemini CLI API
+//!   key; `/v1beta/...`): a request whose `x-goog-api-key` carries a key the
+//!   test accepted ([`RotatingProviderSim::add_gemini_key`]) is served
+//!   (forwarded to the Gemini API backend when one is set,
+//!   [`RotatingProviderSim::set_gemini_api_backend`], else a one-candidate
+//!   answer); the key is recorded ([`RotatingProviderSim::gemini_api_requests`]).
 //! - **OpenCode gateway** (`opencode.ai/zen/...`): a request whose credential
 //!   header carries a static key the test accepted
 //!   ([`RotatingProviderSim::add_gateway_key`]) is served like a model
@@ -229,6 +238,21 @@ impl IssuedLogin {
         })
     }
 
+    /// The Gemini CLI `oauth_creds.json` of this login, as `ah credentials
+    /// import gemini` stores it (under the file's name).
+    pub fn gemini_stored_login(&self) -> serde_json::Value {
+        let expires = chrono::Utc::now() + chrono::Duration::seconds(self.expires_in);
+        serde_json::json!({
+            "oauth_creds.json": {
+                "access_token": self.access_token,
+                "refresh_token": self.refresh_token,
+                "scope": "https://www.googleapis.com/auth/cloud-platform https://www.googleapis.com/auth/userinfo.email https://www.googleapis.com/auth/userinfo.profile",
+                "token_type": "Bearer",
+                "expiry_date": expires.timestamp_millis(),
+            }
+        })
+    }
+
     /// The token answer of this login, as a refresh would return it.
     pub fn token_answer(&self, style: Style) -> serde_json::Value {
         match style {
@@ -330,11 +354,17 @@ struct State {
     serial: usize,
     /// Where Google-style Cloud Code requests with a valid token go.
     cloud_code_backend: Option<String>,
-    /// The Google OAuth client (id, accepted secrets) the token endpoint
-    /// accepts; the secret is a fake test value, or the candidates a test
-    /// extracted from the agy binary under test. Any other client is
+    /// The Google OAuth clients (id -> accepted secrets) the token endpoint
+    /// accepts; the secrets are fake test values, or the candidates a test
+    /// extracted from the agent under test. Any other client is
     /// `invalid_client` (so the proxy's candidate-trying is exercised).
-    google_client: Option<(String, HashSet<String>)>,
+    google_clients: HashMap<String, HashSet<String>>,
+    /// The static keys the Gemini API (`/v1beta/...`) accepts.
+    gemini_keys: HashSet<String>,
+    /// Every Gemini API request received so far.
+    gemini_api_requests: Vec<GatewayRecord>,
+    /// Where Gemini API requests with an accepted key go.
+    gemini_api_backend: Option<String>,
     /// The static keys OpenCode's gateway (`/zen/...`) accepts.
     gateway_keys: HashSet<String>,
     /// Every gateway request received so far.
@@ -682,8 +712,83 @@ impl RotatingProviderSim {
     /// values or candidates extracted from the agy binary; no secret is
     /// hard-coded in the tests.
     pub fn set_google_client(&self, client_id: &str, secrets: &[String]) {
-        State::lock(&self.state).google_client =
-            Some((client_id.to_string(), secrets.iter().cloned().collect()));
+        State::lock(&self.state)
+            .google_clients
+            .insert(client_id.to_string(), secrets.iter().cloned().collect());
+    }
+
+    /// The `--route` argument sending the Gemini API here.
+    pub fn gemini_route_args(&self) -> Vec<String> {
+        vec![format!(
+            "generativelanguage.googleapis.com=https://localhost:{}",
+            self.addr.port()
+        )]
+    }
+
+    /// Accept `key` on the Gemini API (`x-goog-api-key`).
+    pub fn add_gemini_key(&self, key: &str) {
+        State::lock(&self.state).gemini_keys.insert(key.to_string());
+    }
+
+    /// Forward Gemini API requests with an accepted key to `base_url` (an
+    /// `http://` origin; the real Gemini CLI test's `llm-api-proxy
+    /// test-server`).
+    pub fn set_gemini_api_backend(&self, base_url: &str) {
+        State::lock(&self.state).gemini_api_backend = Some(base_url.trim_end_matches('/').into());
+    }
+
+    /// Every Gemini API request received so far.
+    pub fn gemini_api_requests(&self) -> Vec<GatewayRecord> {
+        State::lock(&self.state).gemini_api_requests.clone()
+    }
+
+    /// The Gemini API: a request whose `x-goog-api-key` carries an accepted
+    /// key is served (a one-candidate `generateContent` answer, or a small
+    /// JSON object), anything else is `400` as Google answers a bad key.
+    fn gemini_api(
+        state: &Arc<Mutex<State>>,
+        request: &ObservedRequest,
+        path: &str,
+    ) -> (u16, &'static str, String) {
+        let method = request.request_line().split_whitespace().next().unwrap_or("").to_string();
+        let key = request.header_values("x-goog-api-key").into_iter().next();
+        let mut state = State::lock(state);
+        let status = if key.as_ref().is_some_and(|key| state.gemini_keys.contains(key)) {
+            200
+        } else {
+            400
+        };
+        state.gemini_api_requests.push(GatewayRecord {
+            method,
+            path: path.to_string(),
+            header: key.as_ref().map(|_| "x-goog-api-key".to_string()),
+            key: key.unwrap_or_default(),
+            status,
+        });
+        if status != 200 {
+            return (
+                400,
+                "application/json",
+                serde_json::json!({ "error": {
+                    "code": 400,
+                    "message": "API key not valid. Please pass a valid API key.",
+                    "status": "INVALID_ARGUMENT",
+                }})
+                .to_string(),
+            );
+        }
+        (
+            200,
+            "application/json",
+            serde_json::json!({
+                "candidates": [{
+                    "content": { "role": "model", "parts": [{ "text": SIM_ANSWER_TEXT }] },
+                    "finishReason": "STOP",
+                    "index": 0,
+                }],
+            })
+            .to_string(),
+        )
     }
 
     /// A new login family of `style` (what `codex login` / `grok login` on
@@ -942,11 +1047,14 @@ impl RotatingProviderSim {
             }
             ("POST", "/token") => {
                 let form: HashMap<String, String> = url_form(&body);
-                let client = State::lock(state).google_client.clone();
-                let client_ok = client.is_some_and(|(id, secrets)| {
-                    form.get("client_id").map(String::as_str) == Some(id.as_str())
-                        && form.get("client_secret").is_some_and(|secret| secrets.contains(secret))
-                });
+                let client_ok = {
+                    let state = State::lock(state);
+                    form.get("client_id").and_then(|id| state.google_clients.get(id)).is_some_and(
+                        |secrets| {
+                            form.get("client_secret").is_some_and(|secret| secrets.contains(secret))
+                        },
+                    )
+                };
                 if form.get("grant_type").map(String::as_str) != Some("refresh_token") || !client_ok
                 {
                     (401, serde_json::json!({ "error": "invalid_client" }))
@@ -1023,6 +1131,8 @@ impl RotatingProviderSim {
                 let (status, content_type, body) = Self::inference(state, &observed, &path);
                 let backend = if path.starts_with("/v1internal:") {
                     State::lock(state).cloud_code_backend.clone()
+                } else if path.starts_with("/v1beta/") {
+                    State::lock(state).gemini_api_backend.clone()
                 } else if method == "POST" && path.starts_with("/v1/messages") {
                     State::lock(state).anthropic_backend.clone()
                 } else {
@@ -1145,6 +1255,9 @@ impl RotatingProviderSim {
     ) -> (u16, &'static str, String) {
         if path.starts_with("/zen/") {
             return Self::gateway(state, request, path);
+        }
+        if path.starts_with("/v1beta/") {
+            return Self::gemini_api(state, request, path);
         }
         let anthropic = path.starts_with("/v1/messages")
             || path.starts_with("/api/oauth/")

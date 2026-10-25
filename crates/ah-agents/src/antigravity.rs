@@ -590,7 +590,7 @@ fn agy_binary_for_oauth() -> Option<PathBuf> {
 /// an agy login when it is taken into custody on a proxy store, so the
 /// remote proxy can refresh the Google access token without a hard-coded
 /// secret (decision Q32).
-pub fn agy_google_oauth_client() -> Option<ah_credentials::google_login::AgyOauthClient> {
+pub fn agy_google_oauth_client() -> Option<ah_credentials::google_login::GoogleOauthClient> {
     agy_google_oauth_client_from_binary(&agy_binary_for_oauth()?)
 }
 
@@ -598,10 +598,14 @@ pub fn agy_google_oauth_client() -> Option<ah_credentials::google_login::AgyOaut
 /// real-binary extraction under test).
 pub fn agy_google_oauth_client_from_binary(
     path: &Path,
-) -> Option<ah_credentials::google_login::AgyOauthClient> {
+) -> Option<ah_credentials::google_login::GoogleOauthClient> {
     let bytes = std::fs::read(path).ok()?;
     let secrets = extract_google_oauth_secrets(&bytes);
-    ah_credentials::google_login::AgyOauthClient::new(None, &serde_json::Value::from(secrets))
+    ah_credentials::google_login::GoogleOauthClient::new(
+        None,
+        ah_credentials::google_login::AGY_CONSUMER_CLIENT_ID,
+        &serde_json::Value::from(secrets),
+    )
 }
 
 /// Unified executor for AntiGravity CLI (agy).
@@ -1821,8 +1825,9 @@ mod google_oauth_tests {
         let found = extract_google_oauth_secrets(&buf);
         assert_eq!(found, vec![a, b]);
 
-        let client = ah_credentials::google_login::AgyOauthClient::new(
+        let client = ah_credentials::google_login::GoogleOauthClient::new(
             None,
+            ah_credentials::google_login::AGY_CONSUMER_CLIENT_ID,
             &serde_json::Value::from(found),
         )
         .expect("a client from the candidates");
@@ -1834,8 +1839,9 @@ mod google_oauth_tests {
 
         assert!(extract_google_oauth_secrets(b"nothing here").is_empty());
         assert!(
-            ah_credentials::google_login::AgyOauthClient::new(
+            ah_credentials::google_login::GoogleOauthClient::new(
                 None,
+                ah_credentials::google_login::AGY_CONSUMER_CLIENT_ID,
                 &serde_json::Value::from(Vec::<String>::new())
             )
             .is_none()

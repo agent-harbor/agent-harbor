@@ -105,6 +105,14 @@ const HELD_GROK: &str = "held-grok";
 /// The agy Google login the proxy host serves (not held: Google refresh
 /// tokens do not rotate, decision Q32).
 const AGY_GOOGLE: &str = "agy-google";
+/// The Gemini CLI Google login the proxy host serves (not held: Google
+/// refresh tokens do not rotate, decision Q48).
+const GEMINI_GOOGLE: &str = "gemini-google";
+/// A Gemini API key account (static; no custody).
+const GEMINI_KEY_ACCOUNT: &str = "gemini-key";
+/// The Gemini API key it stores (a fake test value the simulated Gemini API
+/// accepts).
+const GEMINI_KEY: &str = "fake-proxy-host-gemini-api-key-for-tests";
 /// An OpenCode Zen key account (static; no custody).
 const OPENCODE_ZEN: &str = "opencode-zen";
 /// The Zen key it stores (a fake test value the simulated gateway accepts).
@@ -316,6 +324,19 @@ impl Proxy {
                 AGY_GOOGLE,
                 sim.new_login(Style::Google).agy_stored_token(),
             ),
+            // As `ah credentials import gemini` stores Gemini CLI's login
+            // (its OAuth client is recorded by the Gemini test).
+            (
+                ah_credentials::AgentSoftware::Gemini,
+                GEMINI_GOOGLE,
+                sim.new_login(Style::Google).gemini_stored_login(),
+            ),
+            // As `GEMINI_API_KEY=… ah credentials add gemini` stores a key.
+            (
+                ah_credentials::AgentSoftware::Gemini,
+                GEMINI_KEY_ACCOUNT,
+                json!({ "GEMINI_API_KEY": GEMINI_KEY }),
+            ),
             // As `ah credentials import opencode` stores a Zen key.
             (
                 ah_credentials::AgentSoftware::Opencode,
@@ -368,6 +389,7 @@ impl Proxy {
             .expect("write account credentials");
         }
         sim.add_gateway_key(ZEN_KEY);
+        sim.add_gemini_key(GEMINI_KEY);
         sim.add_amp_key(AMP_KEY);
         sim.add_claude_key(CLAUDE_KEY);
         sim.add_claude_key(CLAUDE_SETUP_TOKEN);
@@ -375,11 +397,18 @@ impl Proxy {
         for entry in &mut stored.accounts {
             entry.credential_kind = Some(ah_credentials::CredentialKind::RotatingToken);
             if entry.agent == ah_credentials::AgentSoftware::Opencode
-                || [AMP_KEY_ACCOUNT, CLAUDE_KEY_ACCOUNT, CLAUDE_SETUP_ACCOUNT]
-                    .contains(&entry.name.as_str())
+                || [
+                    AMP_KEY_ACCOUNT,
+                    CLAUDE_KEY_ACCOUNT,
+                    CLAUDE_SETUP_ACCOUNT,
+                    GEMINI_KEY_ACCOUNT,
+                ]
+                .contains(&entry.name.as_str())
             {
                 entry.credential_kind = None;
-            } else if entry.agent != ah_credentials::AgentSoftware::AntiGravity {
+            } else if entry.agent != ah_credentials::AgentSoftware::AntiGravity
+                && entry.agent != ah_credentials::AgentSoftware::Gemini
+            {
                 entry.holder = Some(ah_credentials::HolderRecord::new(THIS_DEVICE, ""));
             }
         }
@@ -475,6 +504,7 @@ impl Proxy {
             .route_args()
             .into_iter()
             .chain(sim.google_route_args())
+            .chain(sim.gemini_route_args())
             .chain(sim.gateway_route_args())
             .chain(sim.amp_route_args())
             .chain(sim.claude_route_args())
@@ -555,14 +585,14 @@ impl Proxy {
             .collect()
     }
 
-    /// Record `client` as account `name`'s agy Google OAuth client in the
-    /// proxy host's store (what `ah credentials import agy` does; the proxy
-    /// re-reads the registry per connection, so it applies without a
-    /// restart).
-    async fn record_agy_google_oauth_client(
+    /// Record `client` as account `name`'s Google OAuth client in the proxy
+    /// host's store (what `ah credentials import agy` / `import gemini` does;
+    /// the proxy re-reads the registry per connection, so it applies without
+    /// a restart).
+    async fn record_google_oauth_client(
         &self,
         name: &str,
-        client: &ah_credentials::google_login::AgyOauthClient,
+        client: &ah_credentials::google_login::GoogleOauthClient,
     ) {
         let config = ah_credentials::CredentialsConfig {
             storage_path: Some(self.credentials_dir.clone()),
@@ -707,6 +737,8 @@ async fn launch(
             "AMP_",
             "CURSOR_",
             "AGENT_CLI_",
+            "GEMINI_",
+            "GOOGLE_",
         ]
         .iter()
         .any(|prefix| name.starts_with(prefix))
@@ -719,6 +751,7 @@ async fn launch(
     let binary_var = match agent {
         "codex" => "AH_CODEX_BINARY",
         "agy" => "AH_AGY_BINARY",
+        "gemini" => "AH_GEMINI_BINARY",
         "opencode" => "AH_OPENCODE_BINARY",
         "amp" => "AH_AMP_BINARY",
         "claude" => "AH_CLAUDE_BINARY",
@@ -1914,7 +1947,7 @@ async fn e2e_real_agy_runs_on_a_proxy_google_login_and_its_refresh_never_reaches
         ),
     );
     sim.set_google_client(&client.client_id, &client.client_secret_candidates);
-    proxy.record_agy_google_oauth_client(AGY_GOOGLE, &client).await;
+    proxy.record_google_oauth_client(AGY_GOOGLE, &client).await;
     let google_requests = |from: usize| -> Vec<rotating_provider::InferenceRecord> {
         sim.inferences()
             .into_iter()
@@ -2055,6 +2088,341 @@ async fn e2e_real_agy_runs_on_a_proxy_google_login_and_its_refresh_never_reaches
     assert_no_issued_token_on_device(
         &mut log,
         &sim,
+        &[
+            &device.relay_out,
+            &device.home,
+            &device.ah_home,
+            &device.state,
+        ],
+        &format!("{}\n{}", launched.stdout, launched.stderr),
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Gemini CLI (`specs/Remote-LLM-Proxy-Coverage.md` G8, decision Q48)
+// ---------------------------------------------------------------------------
+
+/// The text the simulated Code Assist and Gemini API answer Gemini CLI's
+/// turn with.
+const GEMINI_ANSWER_TEXT: &str = "simulated gemini answer through the remote proxy";
+
+/// The Gemini CLI variables of a hermetic run: the relay refuses every host
+/// the proxy does not intercept (Gemini CLI's telemetry, its update check)
+/// instead of tunnelling it, and still logs each such target.
+const GEMINI_HERMETIC_ENV: &[(&str, &str)] = &[("_AH_TEST_RELAY_REFUSE_LOCAL_TUNNELS", "1")];
+
+/// The real Gemini CLI (`AH_GEMINI_BINARY`, else `PATH`); `None` after
+/// skipping. The Google-login design was read from Gemini CLI 0.64.0 and the
+/// open-source tree of 0.65.
+fn real_gemini() -> Option<(PathBuf, String)> {
+    match real_agent("AH_GEMINI_BINARY", "gemini") {
+        Ok(found) => Some(found),
+        Err(reason) => {
+            missing_agent(&format!("the real Gemini CLI is unavailable: {reason}"));
+            None
+        }
+    }
+}
+
+/// The placeholder `oauth_creds.json` a Gemini CLI launch on `device` left
+/// in its session-scoped home (the one directory not in `before`).
+fn launched_gemini_placeholder(device: &Device, before: &[PathBuf], log: &mut TestLog) -> Value {
+    let new: Vec<PathBuf> = placeholder_homes(device)
+        .into_iter()
+        .filter(|dir| !before.contains(dir))
+        .collect();
+    log.check(
+        new.len() == 1,
+        format!("the launch made one session-scoped home: {new:?}"),
+    );
+    std::fs::read(new[0].join(".gemini/oauth_creds.json"))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or(Value::Null)
+}
+
+/// The hosts that carry a Gemini CLI account (token endpoint, identity,
+/// Code Assist, the Gemini API): the relay must forward them to the proxy,
+/// never tunnel them.
+fn gemini_login_host(host: &str) -> bool {
+    matches!(
+        host,
+        "oauth2.googleapis.com"
+            | "www.googleapis.com"
+            | "cloudcode-pa.googleapis.com"
+            | "generativelanguage.googleapis.com"
+    )
+}
+
+/// Spec § Gemini CLI (decision Q48), Verification: the real Gemini CLI,
+/// launched in remote mode with the Gemini CLI Google login the proxy host
+/// serves, starts from the placeholder `oauth_creds.json` in its
+/// session-scoped home, passes its token-info check of the placeholder
+/// (answered by the proxy), and completes its turn against the simulated
+/// Code Assist while the proxy refreshes the Google access token on expiry
+/// with the OAuth client recorded from the Gemini CLI installation under
+/// test (no secret in the test or the product). Its Code Assist requests
+/// upstream carry the proxy's access token, never the placeholder; the
+/// device holds no token Google issued.
+///
+/// A second launch with a placeholder that expires at once drives Gemini
+/// CLI's own refresh grant to `oauth2.googleapis.com`: the proxy answers it,
+/// the simulated Google endpoint never sees the placeholder, and Gemini CLI
+/// completes its turn on the one-year answer.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_real_gemini_runs_on_a_proxy_google_login_and_its_refresh_never_reaches_google() {
+    let Some((gemini, version)) = real_gemini() else {
+        return;
+    };
+    let mut log = TestLog::new("e2e_real_gemini_runs_on_a_proxy_google_login");
+    log.line(format!("gemini: {} ({version})", gemini.display()));
+    let work = tempfile::tempdir().expect("work");
+    let server = Server::start().await;
+    let sim = RotatingProviderSim::start(work.path(), Duration::from_secs(4)).await;
+    let backend =
+        CloudCodeBackend::start_for(work.path(), &mut log, "gemini", GEMINI_ANSWER_TEXT, 4).await;
+    sim.set_cloud_code_backend(&backend.url());
+    let proxy = Proxy::start(&server, &sim, work.path(), &mut log).await;
+    let device = Device::new(&server, &proxy);
+    // Record Gemini CLI's OAuth client with the login, as `ah credentials
+    // import gemini` does on a proxy store: the secret is read from the
+    // installation under test, never hard-coded. The simulated Google
+    // endpoint accepts exactly those candidates.
+    let client = ah_agents::gemini::gemini_google_oauth_client_from_install(&gemini)
+        .expect("the Gemini CLI installation embeds its Google OAuth client secret");
+    log.check(
+        client.client_id == ah_credentials::google_login::GEMINI_CLIENT_ID
+            && !client.client_secret_candidates.is_empty()
+            && client
+                .client_secret_candidates
+                .iter()
+                .all(|secret| secret.len() == 35 && secret.starts_with(concat!("GOCS", "PX-"))),
+        format!(
+            "read {} installed-app secret candidate(s) beside Gemini CLI's client id",
+            client.client_secret_candidates.len()
+        ),
+    );
+    sim.set_google_client(&client.client_id, &client.client_secret_candidates);
+    proxy.record_google_oauth_client(GEMINI_GOOGLE, &client).await;
+    let google_requests = |from: usize| -> Vec<rotating_provider::InferenceRecord> {
+        sim.inferences()
+            .into_iter()
+            .skip(from)
+            .filter(|record| record.style == Style::Google)
+            .collect()
+    };
+
+    // --- 1. The one-year placeholder; refreshes on the proxy host.
+    // The stored access token falls due first, so the proxy refreshes it.
+    sleep(Duration::from_secs(5)).await;
+    let since = chrono::Utc::now();
+    let launched = launch(
+        &device,
+        "gemini",
+        GEMINI_GOOGLE,
+        &gemini,
+        "gemini-google",
+        GEMINI_HERMETIC_ENV,
+        &mut log,
+    )
+    .await;
+    log_records(&mut log, &sim, &proxy);
+    log.check(
+        launched.status.success() && launched.stdout.contains(GEMINI_ANSWER_TEXT),
+        format!(
+            "the real Gemini CLI completed its turn through the proxy ({})",
+            launched.status
+        ),
+    );
+    let requests = google_requests(0);
+    log.check(
+        requests
+            .iter()
+            .any(|record| record.path.contains("GenerateContent") && record.status == 200),
+        "Gemini CLI's model turn reached the simulated Code Assist",
+    );
+    log.check(
+        requests.iter().all(|record| {
+            !record.authorization.contains(PLACEHOLDER)
+                && !record.authorization.contains("agent-harbor-llm-proxy-placeholder")
+        }),
+        "no request upstream carried the placeholder",
+    );
+    let grants: Vec<_> =
+        sim.grants().into_iter().filter(|grant| grant.style == Style::Google).collect();
+    log.check(
+        !grants.is_empty() && grants.iter().all(|grant| grant.outcome == "refreshed"),
+        format!(
+            "the proxy refreshed the Google access token with Gemini CLI's client ({} grants)",
+            grants.len()
+        ),
+    );
+    let token_host = auth_host_requests(&proxy, "oauth2.googleapis.com", since);
+    log.line(format!("oauth2.googleapis.com requests: {token_host:?}"));
+    log.check(
+        token_host
+            .iter()
+            .any(|(_, path, status)| path == "/tokeninfo" && *status == 200),
+        "Gemini CLI's token-info check of the placeholder was answered by the proxy",
+    );
+    let tunnelled = locally_tunnelled_hosts(&launched);
+    log.line(format!("refused local tunnels: {tunnelled:?}"));
+    log.check(
+        !tunnelled.iter().any(|host| gemini_login_host(host)),
+        "no host that carries the login was tunnelled around the proxy",
+    );
+    log.check(
+        sim.gemini_api_requests().is_empty(),
+        "the Google-login session never reached the Gemini API",
+    );
+    let login = launched_gemini_placeholder(&device, &[], &mut log);
+    log.check(
+        ah_credentials::held_placeholder::is_placeholder_login(
+            ah_credentials::AgentSoftware::Gemini,
+            &login,
+        ),
+        format!("Gemini CLI ran with the placeholder oauth_creds.json: {login}"),
+    );
+
+    // --- 2. An expiring placeholder: Gemini CLI's own refresh, answered by
+    // the proxy. A fresh backend: the scenario's answers belong to one
+    // session.
+    let second_work = work.path().join("second-backend");
+    std::fs::create_dir_all(&second_work).expect("second backend dir");
+    let backend =
+        CloudCodeBackend::start_for(&second_work, &mut log, "gemini", GEMINI_ANSWER_TEXT, 4).await;
+    sim.set_cloud_code_backend(&backend.url());
+    let homes_before = placeholder_homes(&device);
+    let since = chrono::Utc::now();
+    let grants_before = sim.grants().len();
+    let launched = launch(
+        &device,
+        "gemini",
+        GEMINI_GOOGLE,
+        &gemini,
+        "gemini-google-expired",
+        &[
+            ("_AH_TEST_RELAY_REFUSE_LOCAL_TUNNELS", "1"),
+            ("_AH_TEST_HELD_PLACEHOLDER_LIFETIME_SECS", "1"),
+        ],
+        &mut log,
+    )
+    .await;
+    log_records(&mut log, &sim, &proxy);
+    log.check(
+        launched.status.success() && launched.stdout.contains(GEMINI_ANSWER_TEXT),
+        format!(
+            "Gemini CLI with an expiring placeholder completed its turn ({})",
+            launched.status
+        ),
+    );
+    let token_requests = auth_host_requests(&proxy, "oauth2.googleapis.com", since);
+    log.check(
+        token_requests
+            .iter()
+            .any(|(method, path, status)| method == "POST" && path == "/token" && *status == 200)
+            && token_requests.iter().all(|(_, _, status)| *status == 200),
+        format!(
+            "Gemini CLI refreshed its placeholder at oauth2.googleapis.com, answered by the \
+             proxy: {token_requests:?}"
+        ),
+    );
+    log.check(
+        sim.grants()
+            .iter()
+            .skip(grants_before)
+            .all(|grant| grant.presented != PLACEHOLDER),
+        "the placeholder grant never reached the simulated Google token endpoint",
+    );
+    log.check(
+        proxy.output().contains("answered a device agent's placeholder refresh"),
+        "the proxy log records the answered refresh",
+    );
+    let login = launched_gemini_placeholder(&device, &homes_before, &mut log);
+    log.check(
+        login["refresh_token"] == PLACEHOLDER,
+        format!("Gemini CLI kept the placeholder refresh token: {login}"),
+    );
+    assert_no_issued_token_on_device(
+        &mut log,
+        &sim,
+        &[
+            &device.relay_out,
+            &device.home,
+            &device.ah_home,
+            &device.state,
+        ],
+        &format!("{}\n{}", launched.stdout, launched.stderr),
+    );
+}
+
+/// Spec Coverage G8 (decision Q48): the real Gemini CLI, launched in remote
+/// mode on a Gemini API-key account of the proxy host, runs with the
+/// remote-mode placeholder key and completes its turn against the simulated
+/// Gemini API; every Gemini API request upstream carried the proxy host's
+/// key, never the placeholder, and the key is nowhere on the device.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_real_gemini_runs_on_a_proxy_api_key_account() {
+    let Some((gemini, version)) = real_gemini() else {
+        return;
+    };
+    let mut log = TestLog::new("e2e_real_gemini_runs_on_a_proxy_api_key_account");
+    log.line(format!("gemini: {} ({version})", gemini.display()));
+    let work = tempfile::tempdir().expect("work");
+    let server = Server::start().await;
+    let sim = RotatingProviderSim::start(work.path(), Duration::from_secs(600)).await;
+    let backend =
+        CloudCodeBackend::start_for(work.path(), &mut log, "gemini", GEMINI_ANSWER_TEXT, 4).await;
+    sim.set_gemini_api_backend(&backend.url());
+    let proxy = Proxy::start(&server, &sim, work.path(), &mut log).await;
+    let device = Device::new(&server, &proxy);
+    let launched = launch(
+        &device,
+        "gemini",
+        GEMINI_KEY_ACCOUNT,
+        &gemini,
+        "gemini-key",
+        GEMINI_HERMETIC_ENV,
+        &mut log,
+    )
+    .await;
+    log_records(&mut log, &sim, &proxy);
+    let requests = sim.gemini_api_requests();
+    log.line(format!(
+        "Gemini API requests: {:?}",
+        requests
+            .iter()
+            .map(|record| format!("{} {} {}", record.method, record.path, record.status))
+            .collect::<Vec<_>>()
+    ));
+    log.check(
+        launched.status.success() && launched.stdout.contains(GEMINI_ANSWER_TEXT),
+        format!(
+            "the real Gemini CLI completed its turn on the API key ({})",
+            launched.status
+        ),
+    );
+    log.check(
+        !requests.is_empty()
+            && requests.iter().all(|record| record.key == GEMINI_KEY && record.status == 200),
+        "every Gemini API request upstream carried the proxy host's key",
+    );
+    log.check(
+        sim.inferences().iter().all(|record| record.style != Style::Google),
+        "the API-key session never reached Code Assist",
+    );
+    let tunnelled = locally_tunnelled_hosts(&launched);
+    log.line(format!("refused local tunnels: {tunnelled:?}"));
+    log.check(
+        !tunnelled.iter().any(|host| gemini_login_host(host)),
+        "no host that carries the account was tunnelled around the proxy",
+    );
+    assert_absent_on_device(
+        &mut log,
+        "the proxy host's Gemini API key",
+        GEMINI_KEY,
         &[
             &device.relay_out,
             &device.home,

@@ -417,7 +417,9 @@ Configuration keys:
 
 - `llm-proxy.allow-plain-http` (boolean, default `false`) - Issue device and service proxy
   tokens to requests that reached the server over plain HTTP from another host (otherwise
-  `403 llm_proxy_plain_http_refused`)
+  `403 llm_proxy_plain_http_refused`). `ah-rest-server` reads it from its `--config` TOML file;
+  `ah server start` from the system or user `ah` configuration, environment or command line
+  (never from a repository, workspace or database layer)
   - **Sources**: Configuration.md §"`[llm-proxy]` Section (server)", Remote-LLM-Proxy-Trust.md
     §"Device authentication" (decision Q29), REST-Service/API.md §"Remote LLM Proxy"
 

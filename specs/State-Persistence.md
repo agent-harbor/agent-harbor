@@ -28,30 +28,26 @@ All behavior follows standard configuration layering (CLI flags > env > projectâ
 ## DB Locations
 
 - Local SQLite DB, for a `release`-channel build:
-  - Linux: `${XDG_STATE_HOME:-~/.local/state}/agent-harbor/state.e2.db`
-  - macOS: `~/Library/Application Support/agent-harbor/state.e2.db`
-  - Windows: `%LOCALAPPDATA%\agent-harbor\state.e2.db`
-  - Custom (when `AH_HOME` is set): `$AH_HOME/state.e2.db`
+  - Linux: `${XDG_STATE_HOME:-~/.local/state}/agent-harbor/state.db`
+  - macOS: `~/Library/Application Support/agent-harbor/state.db`
+  - Windows: `%LOCALAPPDATA%\agent-harbor\state.db`
+  - Custom (when `AH_HOME` is set): `$AH_HOME/state.db`
 
-The `e2` is the [schema epoch](Local-State-Isolation.md#schema-epochs).
-Builds that predate channel isolation use `state.db` at the same places (the
-legacy file); newer builds never write it, and release and integration
-builds, and every build under `AH_HOME` (whose legacy file is
-`$AH_HOME/state.db`), copy-import from it once, when they create their own
-database. Integration, development, test and CI builds never use the release
-paths by default: each build has a compile-time **build channel**, and an
-`integration` or `dev` build resolves its own state root
-(`agent-harbor-integration/`, `agent-harbor-dev/<checkout>/` beside the
-release one), as do the daemon database, the PID file and the sockets. Test
-processes have no default at all. The full path table, the opt-in for sharing
-release state and the behaviour when a database carries another build's
-migrations are in [Local-State-Isolation.md](Local-State-Isolation.md)
-(DBISO-AREQ1 to DBISO-AREQ15).
+Development, test and CI builds never use the release paths by default: each
+build has a compile-time **build channel**, and a `dev` build resolves its own
+state root (`agent-harbor-dev/<checkout>/` beside the release one), as do the
+daemon database, the credential store, the PID file and the sockets. Test
+processes have no default at all. A database created under a retired genesis
+migration is reset automatically at the same path, with the original kept in
+`quarantine/` and its rows imported. The full path table, the opt-in for
+sharing release state and the behaviour when a database carries another
+build's migrations are in [Local-State-Isolation.md](Local-State-Isolation.md)
+(DBISO-AREQ1 to DBISO-AREQ20).
 
 SQLite is opened in WAL mode. Migrations are applied by the shared runner
 ([Database-Migrations.md](../docs/Database-Migrations.md)).
 
-The `AH_HOME` environment variable can override the default database location. When set, the database file is located at `$AH_HOME/state.e2.db` instead of the platform-specific default path (see [Configuration.md](Configuration.md)).
+The `AH_HOME` environment variable can override the default database location. When set, the database file is located at `$AH_HOME/state.db` instead of the platform-specific default path (see [Configuration.md](Configuration.md)).
 
 ## Relationship to Prior Drafts
 
@@ -393,7 +389,7 @@ This dual-layer design ensures reliability (persistent data survives restarts) w
 
 ### Schema Versioning
 
-- Migrations are versioned files applied by the shared runner and recorded in its tracking table, not `PRAGMA user_version`; the rules are in [Database-Migrations.md](../docs/Database-Migrations.md). What a build does when a database carries migrations it does not recognise (another channel's, another release's, renumbered or back-dated ones) is defined in [Local-State-Isolation.md Â§ Store identity and classification](Local-State-Isolation.md#store-identity-and-classification).
+- Migrations are versioned files applied by the shared runner and recorded in its tracking table, not `PRAGMA user_version`; the rules are in [Database-Migrations.md](../docs/Database-Migrations.md). What a build does when a database carries migrations it does not recognise (another channel's, another release's, renumbered or back-dated ones, or a retired lineage's) is defined in [Local-State-Classes.md](Local-State-Classes.md).
 
 ### Concurrency and Locking
 

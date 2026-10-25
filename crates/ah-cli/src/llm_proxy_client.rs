@@ -1209,6 +1209,67 @@ pub fn allow_plain_http(config: &crate::config::ConfigResult) -> bool {
     config.config.llm_proxy().is_some_and(|section| section.allow_plain_http)
 }
 
+/// Whether `ah server start` takes the server's `[llm-proxy]` keys from a value
+/// that `scope` won: the machine's configuration, the server account's own
+/// file, the environment and the command line, which the operator who runs the
+/// server controls. A repository, workspace or database layer cannot make the
+/// server hand out tokens in clear text.
+fn server_llm_proxy_scope_is_operators(scope: config_core::provenance::Scope) -> bool {
+    use config_core::provenance::Scope;
+    matches!(
+        scope,
+        Scope::System | Scope::User | Scope::Env | Scope::CliConfig | Scope::Flags
+    )
+}
+
+/// The server `[llm-proxy]` section `ah server start` applies
+/// (`specs/Configuration.md` § "`[llm-proxy]` Section (server)"): the
+/// `llm-proxy.allow-plain-http` of the merged configuration, when the layer
+/// that set it is one the operator controls
+/// ([`server_llm_proxy_scope_is_operators`]); a value from any other layer is
+/// ignored with a warning and the refusal stays on.
+pub fn server_llm_proxy_section(
+    config: &crate::config::ConfigResult,
+) -> ah_rest_server::config::TomlLlmProxyConfig {
+    let section = config.config.llm_proxy();
+    if section.is_some_and(|section| section.allow_plain_http) {
+        // A layer that changed the key itself is recorded under its dotted
+        // path; a layer that brought the whole section, under the section.
+        let winner = config
+            .provenance
+            .winner
+            .get("llm-proxy.allow-plain-http")
+            .or_else(|| config.provenance.winner.get("llm-proxy"))
+            .copied();
+        if !winner.is_some_and(server_llm_proxy_scope_is_operators) {
+            tracing::warn!(
+                scope = ?winner,
+                "ignoring [llm-proxy] allow-plain-http for this server: it comes from a layer \
+                 the server does not take it from (only the system and user configuration \
+                 files, the environment and the command line); the plain-HTTP refusal stays on"
+            );
+            return ah_rest_server::config::TomlLlmProxyConfig::from_ah_config(None);
+        }
+    }
+    ah_rest_server::config::TomlLlmProxyConfig::from_ah_config(section)
+}
+
+/// [`server_llm_proxy_section`] of the configuration loaded now, for a server
+/// started without one (`ah daemon serve`, `ah agent access-point`). A
+/// configuration that does not load leaves the refusal on.
+pub fn configured_server_llm_proxy_section() -> ah_rest_server::config::TomlLlmProxyConfig {
+    match crate::config::load_config(None, None, None) {
+        Ok(config) => server_llm_proxy_section(&config),
+        Err(error) => {
+            tracing::error!(
+                error = %format!("{error:#}"),
+                "could not load configuration; [llm-proxy] allow-plain-http stays off"
+            );
+            ah_rest_server::config::TomlLlmProxyConfig::from_ah_config(None)
+        }
+    }
+}
+
 /// The capture-session step's two non-error outcomes. The issued session is
 /// boxed: it is far larger than the empty rejection (it carries the held
 /// login's placeholder descriptor), and the enum is returned by value.

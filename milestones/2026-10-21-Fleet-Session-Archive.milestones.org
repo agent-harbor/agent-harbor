@@ -3665,7 +3665,7 @@ Spec amendments (Fleet-Session-Archive.md):
 - test_name: just test-rust-package-focused ah-rest-server --test session_import_api
   file: Justfile
   description: Register, re-register (same id, no change), append past the ack, finalize, re-import on converter bump, prefix-hash mismatch, wrong tenant and unauthenticated requests behave as specified, in single-user and multi-tenant modes (the lifecycle, converter and prefix scenarios run in both); an interrupted re-import is repeated; the session_import token reaches only its executor's imports; links resolve in either order; the store operations on PostgreSQL
-  status: passing 2026-10-25 (review, at origin/agents 5296e9b5701); 11 tests run, 11 passed (lifecycle, converter bump with the older converter's 409, and prefix mismatch with non-prefix-stable growth and a shrunk file, each in single-user and multi-tenant mode; an interrupted re-import; token scope; multi-tenant isolation; links; PostgreSQL store operations against the recipe's ephemeral cluster)
+  status: passing 2026-10-25 (follow-up fix review); 19 tests run, 19 passed (the stale-generation upload and the QUIC refusal in both modes, three lock interleavings, a live session unaffected; and, as at origin/agents 5296e9b5701: lifecycle, converter bump with the older converter's 409, and prefix mismatch with non-prefix-stable growth and a shrunk file, each in single-user and multi-tenant mode; an interrupted re-import; token scope; multi-tenant isolation; links; PostgreSQL store operations against the recipe's ephemeral cluster)
   falsifying_mutation: comparing only the prefix length in decide (dropping the hash comparison) failed prefix_mismatch_and_unstable_growth_reimport (confirmed again in review 2026-10-25, at "rewritten": action reimport expected); not removing events.ahr in complete_reimport failed 5 of 11 (both converter-bump and both prefix tests at "the recording was truncated", and the interrupted re-import); admitting any imported session for a session_import token (dropping the origin_node check in authorize_imported_session_upload) failed session_import_token_reaches_only_its_executors_imports with 200 for another executor's import; both reverted, files byte-identical (2026-10-23)
 - test_name: just test-rust-package-focused ah-rest-server --lib
   file: Justfile
@@ -3771,12 +3771,100 @@ Spec amendments (section: what it now says; why):
   =imported_sessions= row (request S/I/U). State-Persistence.md: the table's
   owning spec. Why: each lists what the new table, route or scope touches.
 
+Follow-up fix (2026-10-25): a stale upload could reach a re-imported
+recording. The review found that =recording/append= did not coordinate
+with =complete_reimport=: frames of the superseded upload (or of an append
+running during the truncation) could land in the freshly truncated
+recording, or move its high-water mark. The fix:
+- A recording generation per imported session
+  (=imported_sessions.recording_generation=, migration
+  =20261025000100_imported_sessions_recording_generation= in both dialects,
+  1 at creation). =complete_reimport= raises it
+  (=ImportedSessions::advance_recording_generation=) in the transaction that
+  truncates; every registration response returns it
+  (=SessionImportResponse.recording_generation=).
+- An imported session's append and finalize carry
+  =X-AH-Recording-Generation= (=400= without it); another generation than
+  the stored one is =409= with ={error, recording_generation,
+  received_recording_generation}= and writes nothing. Live sessions neither
+  require nor read the header, and their path is unchanged.
+- Serialization: the session's events lock (the =events.ahr.lock= file
+  lock every writer takes) is held by an imported append from the
+  generation check to the high-water-mark update, by an imported finalize
+  until it is marked final, and by the re-import from before its
+  transaction to after its commit (=AhrEventWriterRegistry::lock_session=,
+  =SessionEventsGuard=; acquired on the blocking pool; always before any
+  database lock). Uploaded events of an imported append are published
+  after the lock is released.
+- A cached writer is reused only while =events.ahr= is the file it opened
+  (=ahr_events::FileIdentity=: device and inode from one =stat= on Unix,
+  =same_file::Handle= elsewhere), so a writer that another process sharing
+  the recordings directory cached reopens the new file instead of appending
+  to the unlinked one.
+- Tests: =session_import_api= gained the stale-generation scenario in both
+  modes, two deterministic interleavings (the registry's =test-support=
+  hooks hold the lock holder and report a waiter: an append in flight
+  completes before the re-import's truncation removes its frames; an append
+  waiting on a re-import is refused and leaves the new recording empty),
+  and a live-session test; =ahr_events= gained
+  =a_cached_writer_follows_a_truncation_by_another_registry=; the hosted PG
+  test checks the generation. 16/16 =session_import_api=. Falsifying
+  mutations: removing the generation check failed both stale-generation
+  tests and the racing interleaving (200 instead of 409); not taking the
+  events lock in =complete_reimport= failed both interleavings at their
+  deadline; both reverted.
+- Spec amendments: Fleet-Session-Archive.md §3 (flow diagram, response
+  shape, the writer identity rule under "The key", the generation raise and
+  lock order under =reimport=, a new "Recording generation" item, the
+  upload format) and §7 (anchors, the second migration);
+  REST-Service/API.md (the header on append and finalize, the response
+  field); Hosted-Tenant-Isolation.md (the =imported_sessions= row's uses).
+
+Review of the follow-up fix (2026-10-25):
+- An =append= registration did not supersede the earlier upload. A
+  finalize of that upload still in flight could mark the reopened
+  recording final again after the reopen; the grown values being stored
+  already, the new frames met =409 session finalized= and every later
+  registration answered =unchanged=, so they were lost. The =append=
+  registration now takes the events lock before its reopen and raises the
+  generation in the transaction that stores the grown values
+  (=store_native_state= with =AdvanceGeneration::Yes=). Test
+  =a_finalize_racing_an_append_registration_cannot_close_the_reopened_recording=
+  (registration held inside the lock, finalize seen waiting, then refused
+  with 409 and the recording still open); the lifecycle and prefix tests
+  expect the raised generation and refuse the earlier upload's append.
+- QUIC ingest: =quic_recording_ingest::ingest_recording_stream= has no
+  production caller (the enrollment connection's uni streams are
+  heartbeats, its bidi streams control messages), so no credential reaches
+  it today. It now takes the caller's =TenantContext= and refuses a session
+  imported in that tenant before reading a frame
+  (=single_user_quic_ingest_refuses_an_imported_session=, and its
+  multi-tenant twin).
+- The cached writer's identity no longer holds a second descriptor per
+  cached session on Unix (=FileIdentity=; =same-file= is a
+  =cfg(not(unix))= dependency).
+- Spec amendments: Fleet-Session-Archive.md §3 (=append= raises the
+  generation under the events lock, and why; "Recording generation": an
+  append supersedes too, the append registration's lock span, the 409 body
+  reworded, the QUIC refusal); REST-Service/API.md (the generation rises
+  with every =append= and =reimport=).
+- 19/19 =session_import_api=. Falsifying mutations, each reverted
+  byte-identically: dropping the generation comparison in
+  =require_current_generation= failed 6 of 19 (both stale-generation tests,
+  both lifecycles, the racing re-import, the racing finalize: 200 instead
+  of 409); dropping the QUIC refusal failed both QUIC tests (2 frames
+  written); not taking the events lock in the =append= registration failed
+  the racing finalize at its deadline.
+
 *** Key Source Files
 - crates/ah-rest-server/src/handlers/session_import.rs - the route, =decide=, =complete_reimport=
 - crates/ah-local-db/src/imported_sessions.rs - =ImportedSessions=: insert, compare-and-set, link resolution
 - crates/ah-local-db/migrations/20261024000500_imported_sessions.up.sql - SQLite table (PostgreSQL twin under =postgres/=)
 - crates/ah-local-db/src/models.rs - =RecordingsIndexStore::truncate_on= and =reopen=
-- crates/ah-rest-server/src/ahr_events.rs - =AhrEventWriterRegistry::truncate_session=
+- crates/ah-rest-server/src/ahr_events.rs - =AhrEventWriterRegistry::truncate_session=, =lock_session= / =SessionEventsGuard=, the cached writer's file identity
+- crates/ah-rest-server/src/handlers/recording.rs - =append_imported=, =require_current_generation=
+- crates/ah-rest-server/src/quic_recording_ingest.rs - =ingest_recording_stream=, which refuses imported sessions
+- crates/ah-local-db/migrations/20261025000100_imported_sessions_recording_generation.up.sql - the recording generation (PostgreSQL twin under =postgres/=)
 - crates/ah-rest-server/src/recording_upload_auth.rs - the =session_import= scope, =issue_session_import_token=, =authorize_recording_upload=
 - crates/ah-rest-server/src/middleware/tenant.rs - =resolve_recording_upload_request=: route reach and tenant of both scopes
 - crates/ah-cli/src/agent/access_point.rs - the gateway's answer to =IssueSessionImportToken=

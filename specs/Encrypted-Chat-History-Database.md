@@ -19,6 +19,7 @@
 | Page-level database encryption, lockable history key                     | ⚠     | SQLCipher engine linked and proven on Linux (SDS2; macOS and Windows pending CI); `history.sqlite` and the lockable key are planned                                                                 |
 | History sidebar filter language                                          | ✓      | Parser (HSF1), REST filters + facets (§7.1, HSF2), sidebar search box, completion and advanced-search panel (§7.2, HSF3)                                                                            |
 | Per-conversation sync state (envelopes, body states, early-stop listing) | ✓      | [Chat-History-Sync-State.md](./Chat-History-Sync-State.md): `chat_history/sync.rs`, `chat_history_sync.rs`, `chat-history/backfill.ts` (HBR6); its §10 live checks are pending                      |
+| Accounts keyed by the provider's account id, email as a label            | ☐      | [Chat-History-Sync-State.md](./Chat-History-Sync-State.md) §4.1 (HBR8); bundle format 2 (below); the operator's stores by a one-time migration                                                      |
 
 ## Known Defects
 
@@ -469,6 +470,13 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_chat_sessions_provider_conv
 CREATE INDEX IF NOT EXISTS idx_chat_sessions_origin_updated
     ON chat_sessions (origin_kind, updated_at DESC);
 
+-- Planned (HBR8, Chat-History-Sync-State.md §4.1 and §4.2): `account_key`
+-- ('id:<provider account id>') is appended to chat_sessions by an
+-- ALTER TABLE guard, `account_email` becomes the account's label,
+-- idx_chat_sessions_provider_conv above is removed, and
+-- idx_chat_sessions_account_conv indexes
+-- (provider, account_key, provider_conversation_id), not unique.
+
 CREATE INDEX IF NOT EXISTS idx_chat_sessions_kind_updated
     ON chat_sessions (session_kind, updated_at DESC);
 
@@ -888,25 +896,28 @@ per cause without showing the error text. The CLI decides the reason from
 where the failure arose and from the RPC error code, never by matching
 message text.
 
-| `reason`                | Outcome             | Decided by                                                                                                                                                                                                   | Data          |
-| ----------------------- | ------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ------------- |
-| `signed-out`            | `not-authenticated` | RPC `-32003`                                                                                                                                                                                                 |               |
-| `no-cookies`            | `no-cookies`        | the profile holds no cookies for the provider                                                                                                                                                                |               |
-| `throttled`             | `throttled`         | a throttle stop, throttled reads, or an open window (§6.6)                                                                                                                                                   | `until`       |
-| `incomplete`            | `partial`           | failed reads, deferred reads, scraped conversations or a page listing (the `partial` row above)                                                                                                              |               |
-| `browser-unreachable`   | `error`             | the CLI could not start the automation host, the host did not report ready in time, or exited; or the host answered `-32006` (below)                                                                         | `timeoutSecs` |
-| `timed-out`             | `error`             | a request to the host was not answered within the CLI's `--timeout`                                                                                                                                          | `timeoutSecs` |
-| `listing-failed`        | `error`             | RPC `-32603` from a listing on a page the re-check sees as signed in (§6.5 "Login check after the listing")                                                                                                  |               |
-| `account-unknown`       | `error`             | no account email could be resolved (Chat-History-Sync-State.md §4.1.1)                                                                                                                                       |               |
-| `account-email-changed` | `error`             | the provider user id is recorded under another email (Chat-History-Sync-State.md §4.1); planned: only when that match is ambiguous, since an unambiguous one is re-keyed (Chat-History-Sync-State.md §4.1.2) |               |
-| `store-error`           | `error`             | a store read or write failed, including a sweep state not recorded (§6.6)                                                                                                                                    |               |
-| `host-error`            | `error`             | any other failure                                                                                                                                                                                            |               |
+| `reason`                 | Outcome             | Decided by                                                                                                                                                                            | Data          |
+| ------------------------ | ------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------- |
+| `signed-out`             | `not-authenticated` | RPC `-32003`                                                                                                                                                                          |               |
+| `no-cookies`             | `no-cookies`        | the profile holds no cookies for the provider                                                                                                                                         |               |
+| `throttled`              | `throttled`         | a throttle stop, throttled reads, or an open window (§6.6)                                                                                                                            | `until`       |
+| `incomplete`             | `partial`           | failed reads, deferred reads, scraped conversations or a page listing (the `partial` row above)                                                                                       |               |
+| `browser-unreachable`    | `error`             | the CLI could not start the automation host, the host did not report ready in time, or exited; or the host answered `-32006` (below)                                                  | `timeoutSecs` |
+| `timed-out`              | `error`             | a request to the host was not answered within the CLI's `--timeout`                                                                                                                   | `timeoutSecs` |
+| `listing-failed`         | `error`             | RPC `-32603` from a listing on a page the re-check sees as signed in (§6.5 "Login check after the listing")                                                                           |               |
+| `account-id-unavailable` | `error`             | RPC `-32007`: the session gave no valid provider account id (Chat-History-Sync-State.md §4.1.1, §4.1.2). Planned (HBR8); replaces HBR7's `account-unknown`, no account email resolved | `check`       |
+| `account-changed`        | `error`             | a result reported another account id than the sweep started with (Chat-History-Sync-State.md §4.1.1). Planned (HBR8)                                                                  |               |
+| `store-error`            | `error`             | a store read or write failed, including a sweep state not recorded (§6.6)                                                                                                             |               |
+| `host-error`             | `error`             | any other failure                                                                                                                                                                     |               |
 
 The automation host answers **`-32006` (`BrowserUnavailable`)** when it
 cannot launch the profile's browser, attach to it, or load the
 provider's page within its timeout, with `data: {"stage": "launch" |
 "attach" | "page-load", "timeoutMs"}`; `timeoutSecs` is `timeoutMs`
-rounded up. It is the next free code of the host's `JsonRpcErrorCode` (`automation-rpc.ts`; `-32005` is `StreamingError`); the `-32006` of Agent-Messaging-and-Presence-Adapters.md §14.2 belongs to another protocol. The CLI's own
+rounded up. It is the next free code of the host's `JsonRpcErrorCode` (`automation-rpc.ts`; `-32005` is `StreamingError`), and
+**`-32007` (`AccountIdUnavailable`, planned, HBR8)** the one after it, with
+`data: {"check"}` naming the failed check of Chat-History-Sync-State.md
+§4.1.2; the `-32006` of Agent-Messaging-and-Presence-Adapters.md §14.2 belongs to another protocol. The CLI's own
 start-up, ready and call timeouts are told apart by the type of the error
 its RPC client returns, not by its message.
 
@@ -2066,7 +2077,7 @@ ah chat-history import <file.ahh> [--dry-run] [--json]
   | Offset    | Length | Field                                                                        |
   | --------- | ------ | ---------------------------------------------------------------------------- |
   | 0         | 4      | Magic `AHH1`                                                                 |
-  | 4         | 1      | Format version, `1`                                                          |
+  | 4         | 1      | Format version, `1` (`2` planned, HBR8: entries carry the account key)       |
   | 5         | 3      | Reserved, zero                                                               |
   | 8         | 1      | `S`, the source device label's length (at most 128)                          |
   | 9         | `S`    | Source device label (UTF-8, no control characters): the exporter's device id |
@@ -2098,6 +2109,17 @@ ah chat-history import <file.ahh> [--dry-run] [--json]
   with its turns and citations) and `source` (the source capture, or null).
   The summary is not carried: the upsert derives it from the payload.
 
+  **Format version 2** (☐ planned, HBR8; Chat-History-Sync-State.md §4.1).
+  The entry JSON gains `accountKey` (`id:<provider account id>`, or
+  `archived:<n>` for an archive account of the one-time migration),
+  `accountEmail` (the account's label, or null) and `accountArchived`
+  (bool). The header layout is unchanged; the version byte is `2`. There
+  is no compatibility with version 1: such a bundle carries no account key
+  and is refused (`unsupported-version`). The operator's bundles are
+  exported again after their stores are migrated
+  ([Chat-History-Account-Key-Migration.md](Chat-History-Account-Key-Migration.md)
+  §3 step 11).
+
   `--output` is written through a `0600` temporary file in the same directory
   and a rename. An existing file is replaced only with `--force`. The bundle
   is safe to move over any channel (scp, the server's blob storage).
@@ -2107,7 +2129,8 @@ ah chat-history import <file.ahh> [--dry-run] [--json]
      (`not-a-bundle`), version (`unsupported-version`), then the structure:
      every length against the bytes that remain, the label grammar, the
      reserved bytes, entries that tile the body and match `N`, and the exact
-     length. A short file is `truncated`, any other violation `malformed`.
+     length. Planned (HBR8): a version other than 2 is
+     `unsupported-version`. A short file is `truncated`, any other violation `malformed`.
   2. The wrapped-to key is this vault's identity X25519 key, else
      `wrong-recipient`.
   3. The signer key is this vault's identity Ed25519 key, else
@@ -2120,16 +2143,25 @@ ah chat-history import <file.ahh> [--dry-run] [--json]
   6. Every entry opens under its AAD, parses, is a human chat session with
      valid times and a capture of its own provider, and is not a second entry
      for the same session id or provider conversation, else `bad-entry`.
+     Planned (HBR8): it also carries an `accountKey` of its provider's
+     shape (Chat-History-Sync-State.md §4.1.2), and `accountArchived`
+     agrees with the key's form; a second entry for the same provider
+     conversation means the same provider, account key and conversation id
+     (bare for Gemini), whatever the profile, since two accounts' sessions
+     of one conversation id are two conversations.
 
   The first failure is reported and nothing is written. Then each entry is
   matched to a stored session as the upsert matches it (an alias resolved,
-  then the same provider and conversation id under the account-email rule,
+  then the same provider and conversation id under the account rule,
   whatever the profile; [Chat-History-Sync-State.md](Chat-History-Sync-State.md)
-  §6.4), and decided, for all entries before any write:
-  1. Nothing stored: **inserted**. But when a session the email rule did not
-     match (another account's) holds the entry's session id, or its
-     provider, profile and conversation id, the entry cannot be inserted
-     without overwriting that session: **skipped, account-conflict**.
+  §6.4: the account email until HBR8, the account key after it), and
+  decided, for all entries before any write:
+  1. Nothing stored: **inserted**, with the entry's account recorded in
+     `chat_accounts` when the store has none (HBR8; the store's own label
+     is kept when it has one). But when another account's session holds
+     the entry's session id (and, until HBR8, its provider, profile and
+     conversation id), the entry cannot be inserted without overwriting
+     that session: **skipped, account-conflict**.
   2. The stored session has a source capture and the entry has none (a
      page-scraped copy): **skipped, kept-captured**. A page-scraped copy never
      replaces a captured one.
@@ -2168,3 +2200,15 @@ with another vault's key. A changed byte in each field class and a truncated
 bundle fail and write nothing; a unit test flips every byte. A re-import
 changes nothing, and a captured row survives the import of a page-scraped
 copy.
+
+Planned (HBR8): the same tests with format version 2, a round trip that
+preserves each session's account key, label and archive state, and the
+refusal of a version 1 bundle
+([Chat-History-Sync-State.md](Chat-History-Sync-State.md) §9 test 30).
+
+**Review note (2026-10-25).** Accounts are keyed by the provider's account
+id by operator decision ([Chat-History-Sync-State.md](Chat-History-Sync-State.md)
+§4.1). This page gains the planned format version 2 of the bundle, the
+`account-id-unavailable` and `account-changed` reasons in place of
+`account-unknown` and `account-email-changed`, the host error `-32007`,
+and the account columns of `chat_sessions`.

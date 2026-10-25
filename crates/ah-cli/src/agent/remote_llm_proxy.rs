@@ -1023,6 +1023,39 @@ const CURSOR_REMOTE_ROUTING_REMOVALS: &[&str] = &[
     "CURSOR_WEBSITE_URL",
 ];
 
+/// The variables every remote-mode Gemini CLI launch removes besides the
+/// credential variables (decision Q48, read from Gemini CLI 0.64's
+/// `contentGenerator.ts`, `code_assist/oauth2.ts`, `code_assist/server.ts`
+/// and `utils/paths.ts`): each takes its requests to another endpoint or
+/// authenticates them with something other than the session's account.
+///
+/// - Another endpoint: `GOOGLE_GEMINI_BASE_URL` (the Gemini API, or a
+///   gateway auth type), `CODE_ASSIST_ENDPOINT` and `CODE_ASSIST_API_VERSION`
+///   (Code Assist).
+/// - Another auth type or credential: `GOOGLE_GENAI_USE_VERTEXAI` (Vertex
+///   AI), `GOOGLE_GENAI_USE_GCA` with `GOOGLE_CLOUD_ACCESS_TOKEN` (an access
+///   token used in place of the stored login), `GOOGLE_APPLICATION_CREDENTIALS`
+///   (an Application Default Credentials file Gemini CLI also tries),
+///   `GEMINI_CLI_USE_COMPUTE_ADC` and `CLOUD_SHELL` (the metadata server's
+///   credentials), `GEMINI_FORCE_ENCRYPTED_FILE_STORAGE` (a login store other
+///   than `oauth_creds.json`).
+/// - Another home: `GEMINI_CLI_HOME`, which Gemini CLI reads its settings
+///   and login from instead of `HOME`; a Google-login session sets it again
+///   to its session-scoped home.
+const GEMINI_REMOTE_ROUTING_REMOVALS: &[&str] = &[
+    "GOOGLE_GEMINI_BASE_URL",
+    "CODE_ASSIST_ENDPOINT",
+    "CODE_ASSIST_API_VERSION",
+    "GOOGLE_GENAI_USE_VERTEXAI",
+    "GOOGLE_GENAI_USE_GCA",
+    "GOOGLE_CLOUD_ACCESS_TOKEN",
+    "GOOGLE_APPLICATION_CREDENTIALS",
+    "GEMINI_CLI_USE_COMPUTE_ADC",
+    "CLOUD_SHELL",
+    "GEMINI_FORCE_ENCRYPTED_FILE_STORAGE",
+    "GEMINI_CLI_HOME",
+];
+
 /// cursor-agent's credential-store selector (`AGENT_CLI_CREDENTIAL_STORE`:
 /// `file`, `memory`, else the platform default, the macOS Keychain or
 /// `$XDG_CONFIG_HOME/cursor/auth.json`).
@@ -1314,6 +1347,11 @@ fn agent_environment_overrides(agent: AgentSoftware) -> Vec<(&'static str, Optio
     // around the proxy, and its credential store is the in-memory one, so it
     // neither reads the device's own Cursor login (file or macOS Keychain)
     // nor writes the placeholder token the proxy answers its exchange with.
+    // Gemini CLI (decision Q48): its endpoint, auth-type and home variables
+    // would take the session around the proxy or off its account.
+    if agent == AgentSoftware::Gemini {
+        overrides.extend(GEMINI_REMOTE_ROUTING_REMOVALS.iter().map(|name| (*name, None)));
+    }
     if agent == AgentSoftware::CursorCli {
         overrides.extend(CURSOR_REMOTE_ROUTING_REMOVALS.iter().map(|name| (*name, None)));
         overrides.push((
@@ -1546,6 +1584,27 @@ mod tests {
         ] {
             assert!(!falls_back_when_unserved(&error), "{error}");
         }
+    }
+
+    /// Decision Q48: a Gemini CLI launch removes its endpoint, auth-type and
+    /// home variables, and a Google-login placeholder routes the Google
+    /// hosts for its session like agy's.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn gemini_launches_drop_their_routing_variables_and_route_the_google_hosts() {
+        let overrides = agent_environment_overrides(AgentSoftware::Gemini);
+        for name in GEMINI_REMOTE_ROUTING_REMOVALS {
+            assert!(overrides.contains(&(*name, None)), "{name} is removed");
+        }
+        assert!(overrides.contains(&("GEMINI_API_KEY", Some(PROXY_PLACEHOLDER_API_KEY))));
+        assert!(
+            !agent_environment_overrides(AgentSoftware::Codex)
+                .iter()
+                .any(|(name, _)| *name == "GOOGLE_GEMINI_BASE_URL")
+        );
+        let mut hosts = session_scoped_hosts(Some(&PlaceholderDescriptor::gemini_google()));
+        hosts.sort_unstable();
+        assert_eq!(hosts, vec!["oauth2.googleapis.com", "www.googleapis.com"]);
     }
 
     /// Decision Q32: only an agy Google placeholder makes the relay forward

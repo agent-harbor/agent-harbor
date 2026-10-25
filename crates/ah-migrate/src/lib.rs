@@ -393,11 +393,12 @@ const SESSION_SUPERVISION_LEDGER_TABLES: [&str; 4] =
 ///   check values (Fleet-Session-Archive.md §3; migration
 ///   `20261024000500_imported_sessions`). `ImportedSessions` registers a
 ///   session (INSERT), reads it by key or session id (SELECT), stores its
-///   new native-file values (UPDATE), and the recording routes read it to
-///   admit an executor's `session_import` token, each in the owning org's
-///   signed tenant transaction. Nothing deletes a row but the cascade of its
-///   session's deletion, so the request role gets no DELETE. Its text key has
-///   no sequence.
+///   new native-file values and raises its recording generation (UPDATE),
+///   and the recording routes read it to admit an executor's
+///   `session_import` token and check its generation, each in the owning
+///   org's signed tenant transaction. Nothing deletes a row but the cascade
+///   of its session's deletion, so the request role gets no DELETE. Its text
+///   key has no sequence.
 ///
 /// No worker principal has a consumer, so neither receives authority.
 /// Maintenance keeps its gated SELECT. The real-hosted boot posture check in

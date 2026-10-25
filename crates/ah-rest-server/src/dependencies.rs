@@ -6388,6 +6388,7 @@ mod tests {
             State(state.clone()),
             AxumPath(session_id.to_string()),
             None,
+            axum::http::HeaderMap::new(),
             Json(RecordingFinalizeRequest { final_event_seq: 4 }),
         )
         .await
