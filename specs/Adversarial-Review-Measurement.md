@@ -47,10 +47,11 @@ stop concurrent reviewers duplicating each other's work.
 | -------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------- |
 | [Requirements](Review-Bench/Requirements.md)                         | The authoritative requirements RVB-AREQ1–10, 14, 15 and 17–20                                  |
 | [Current state](Review-Bench/Current-State.md)                       | What exists in the tree today, verified at a named commit                                      |
-| [Data sources](Review-Bench/Data-Sources.md)                         | Production reviews as the primary source, the fleet transition, the optional corpus            |
-| [Panel runs](Review-Bench/Panel-Runs.md)                             | Contestants, identical inputs, supervised non-landing merges, shadow panels, budgets           |
+| [Data sources](Review-Bench/Data-Sources.md)                         | Production reviews as the only source, rotation, the fleet transition                          |
+| [Contestants](Review-Bench/Contestants.md)                           | Contestant identity, and several models in one production run                                  |
 | [Adjudication](Review-Bench/Adjudication.md)                         | Finding records, the supervisor as judge, valid and invalid, undecided findings                |
 | [Supervisor checks](Review-Bench/Supervisor-Checks.md)               | The automated checks that detect a biased or erratic supervisor                                |
+| [Rejected for now](Review-Bench/Rejected-For-Now.md)                 | Measurement designs considered and rejected, chiefly by the token principle                    |
 | [Scoring](Review-Bench/Scoring.md)                                   | Clustering, precision, match recall, the value score and $\lambda$, the "does it help?" report |
 | [Match ratings](Review-Bench/Match-Ratings.md)                       | Graded fix comparisons and match rankings, and their Bradley–Terry ratings                     |
 | [Results store](Review-Bench/Results-Store.md)                       | The records behind every score, their visibility and retention                                 |
@@ -67,19 +68,16 @@ stop concurrent reviewers duplicating each other's work.
 
 | Term                     | Meaning                                                                                                                                                                                                                                                                                                         |
 | ------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **Task**                 | One review subject plus everything that fixes what is asked: repository, commit, `changes` range or `codebase` scope, reviewer roles and focus text. A production review is a task, as is a corpus entry.                                                                                                       |
+| **Task**                 | One review subject plus everything that fixes what is asked: repository, commit, `changes` range or `codebase` scope, reviewer roles and focus text. A production review is a task.                                                                                                                             |
 | **Contestant**           | One reviewing configuration being measured: agent software, model and reasoning effort. Written `<agent>:<model>[@<effort>]`, for example `claude:example-model-a@high`. Effort is part of the identity, so `@high` and `@low` are different contestants. The account is recorded, but is not part of identity. |
 | **Model family**         | The provider lineage of a model, from a table AH maintains, with known distillation and synthetic-data edges. Relatedness for judging is defined over it.                                                                                                                                                       |
-| **Panel run**            | One task reviewed once by each of several contestants, from identical inputs ([Panel runs](Review-Bench/Panel-Runs.md)).                                                                                                                                                                                        |
 | **Finding**              | One entry of a reviewer report: a `fixes_applied`, `blocking_issues` or `warnings` element of the [Shared Review Harness](Code-Review-Agents/Shared-Review-Harness.md) schema.                                                                                                                                  |
 | **Defect cluster**       | The findings, across reviewers, that describe the same underlying problem.                                                                                                                                                                                                                                      |
 | **Match**                | One review run seen as a contest: its reviewers reviewed the same subject at the same moment, so what each found, missed and fixed is compared within it ([Match ratings](Review-Bench/Match-Ratings.md)).                                                                                                      |
 | **Review supervisor**    | The session that decides what of the reviewers' work enters the final merge, and so judges every finding: the Step-4 Manager, or the Manager-role supervisor of a review run ([Adjudication](Review-Bench/Adjudication.md)).                                                                                    |
-| **Check judge**          | A judge configuration, unrelated to the contestant, that re-decides a sample of findings to check the supervisor. It never overrides a decision ([Supervisor checks § 5](Review-Bench/Supervisor-Checks.md#5-check-judges)).                                                                                    |
 | **Decision record**      | The supervisor's recorded outcome for one finding (`accepted`, `rejected`, `duplicate`) with its reason. A finding no decision covers is `undecided`.                                                                                                                                                           |
-| **Gold label**           | A verdict an operator recorded on a finding. Optional input, never required ([Supervisor checks § 7](Review-Bench/Supervisor-Checks.md#7-operator-corrections-are-optional-gold-labels)).                                                                                                                       |
-| **Ground truth**         | Defects a task is known to contain, and changes it is known not to contain, independent of any judge.                                                                                                                                                                                                           |
-| **Decision vocabulary**  | The versioned definitions, outcomes and reasons of the decision record ([Supervisor checks § 8](Review-Bench/Supervisor-Checks.md#8-a-versioned-decision-vocabulary)).                                                                                                                                          |
+| **Gold label**           | A verdict an operator recorded on a finding. Optional input, never required ([Supervisor checks § 6](Review-Bench/Supervisor-Checks.md#6-operator-corrections-are-optional-gold-labels)).                                                                                                                       |
+| **Decision vocabulary**  | The versioned definitions, outcomes and reasons of the decision record ([Supervisor checks § 7](Review-Bench/Supervisor-Checks.md#7-a-versioned-decision-vocabulary)).                                                                                                                                          |
 | **Review plan**          | An ordered list of stages, each a set of reviews that run concurrently, with optional conditions ([Review plans](Code-Review-Agents/Review-Plans.md)).                                                                                                                                                          |
 | **Coordination model**   | How concurrent reviewers learn about each other: `none`, `transparent` or `hidden` ([Reviewer coordination](Code-Review-Agents/Reviewer-Coordination.md)).                                                                                                                                                      |
 | **Board**                | A leaderboard and its data source: the operator board or the global board ([Leaderboards](Review-Bench/Leaderboards.md)).                                                                                                                                                                                       |
@@ -118,19 +116,18 @@ Each entry records the answer and the pages it changed.
    informs it later ([Scoring § The value score](Review-Bench/Scoring.md#the-value-score-and-lambda)).
 2. **Contestant identity.** **RESOLVED.** Reasoning effort is part of a
    contestant's identity: `@high` and `@low` are scored separately
-   ([§ Terminology](#terminology), [Panel runs](Review-Bench/Panel-Runs.md#contestant-identity)).
+   ([§ Terminology](#terminology), [Contestants](Review-Bench/Contestants.md#contestant-identity)).
 3. **Human audit.** **RESOLVED.** There is no human audit requirement, and
    publication never waits for people. Correctness rests on automated
-   controls: canaries, a stronger check judge on a sample, and agreement
-   checks, which item 11 makes checks on the supervisor rather than a
-   separate jury. Operator corrections are optional gold labels, never a
+   checks on the supervisor (item 11), which item 13 limits to checks that
+   spend no tokens. Operator corrections are optional gold labels, never a
    gate. The process is fully autonomous
    ([RVB-AREQ3](Review-Bench/Requirements.md#rvb-areq3-the-supervisors-decisions-are-checked-for-bias-automatically),
    [Supervisor checks](Review-Bench/Supervisor-Checks.md)).
 4. **Corpus.** **RESOLVED.** Production reviews from the operator's own
-   product work are the primary data source. A curated corpus is small and
-   optional. The spec records the criticism that results lack a formal
-   benchmark, and the operator's reasons
+   product work are the data source. The spec records the criticism that
+   results lack a formal benchmark, and the operator's reasons. The small
+   optional corpus this item first kept was later rejected by item 13
    ([RVB-AREQ6](Review-Bench/Requirements.md#rvb-areq6-production-reviews-are-the-primary-evidence-and-answer-does-adversarial-review-help-over-time),
    [Data sources](Review-Bench/Data-Sources.md)).
 5. **Demand.** **RESOLVED.** Demand forecasting is a separate subsystem,
@@ -164,7 +161,8 @@ Each entry records the answer and the pages it changed.
     the final merge, and invalid when the supervisor rejects the evidence for
     the issue (the demonstrating test) or rejects the fix. Scores come from the
     decisions and reasons the supervisor already produces. Extra judges,
-    canaries and calibration remain only as checks on the supervisor. A
+    canaries and calibration were kept only as checks on the supervisor, and
+    item 13 later rejected them for their tokens. A
     finding the supervisor never decides on is undecided: excluded from
     scoring, never imputed, with the exclusion itself checked
     ([RVB-AREQ2](Review-Bench/Requirements.md#rvb-areq2-every-finding-is-adjudicated-by-the-review-supervisor-yielding-per-model-counts),
@@ -178,7 +176,7 @@ Each entry records the answer and the pages it changed.
     the run. Defects found later are not attributed back to the reviews that
     preceded them, because deciding who reviewed what, in which scope, and
     whether the defect was detectable then is too uncertain to be worth its
-    cost. Recall comes from matches and from corpus ground truth. The
+    cost. Recall comes from matches. The
     supervisor grades competing fixes and contributions on a scale whose
     midpoint means equal quality, and Bradley–Terry ratings are fitted from
     the grades as a separate axis. Whether a supervisor favours its own
@@ -188,6 +186,23 @@ Each entry records the answer and the pages it changed.
     [Match ratings](Review-Bench/Match-Ratings.md),
     [Scoring § Recall](Review-Bench/Scoring.md#recall),
     [Supervisor checks § 3](Review-Bench/Supervisor-Checks.md#3-the-supervisors-family-effect-measured-by-randomization)).
+
+13. **Tokens only for work justifiable without the leaderboard.**
+    **RESOLVED** on 2026-10-25. The operator spends agent tokens only on
+    activities they can justify without the leaderboard. Measurement therefore
+    rides on production reviews and their supervisor's decisions, and checks
+    the supervisor only in ways that cost no tokens: mechanical test re-runs,
+    randomized assignment, supervisor and presentation order, and later
+    outcomes. Replays (with canaries, planted findings and cross-family
+    re-decisions), check judges, panel and shadow runs, and the calibration
+    corpus are recorded as considered and rejected for now, and with them the
+    calibration-corrected precision, ground-truth recall and the global
+    board's canonical ranking they supported. Several models review one
+    subject only in production runs the operator configures that way for the
+    review's own sake, which is how RVB-AREQ1 is now met
+    ([Rejected for now](Review-Bench/Rejected-For-Now.md),
+    [RVB-AREQ1](Review-Bench/Requirements.md#rvb-areq1-one-review-run-can-put-several-models-on-the-same-subject-reproducibly),
+    [Supervisor checks](Review-Bench/Supervisor-Checks.md)).
 
 Six requirements are labelled as non-negotiable constraints from the
 operator: RVB-AREQ1 (built on `ah review`, with no second review engine),
@@ -204,13 +219,12 @@ developer's confirmation in final approval.
 | Component                                                            | Status | Page                                                                 |
 | -------------------------------------------------------------------- | ------ | -------------------------------------------------------------------- |
 | Finding records and judgments on production reviews                  | ☐      | [Data sources](Review-Bench/Data-Sources.md)                         |
-| Panel runs and shadow panels                                         | ☐      | [Panel runs](Review-Bench/Panel-Runs.md)                             |
+| Several contestants in one run                                       | ☐      | [Contestants](Review-Bench/Contestants.md)                           |
 | Supervisor decision records, undecided accounting, supervisor checks | ☐      | [Adjudication](Review-Bench/Adjudication.md)                         |
 | Scoring and snapshots                                                | ☐      | [Scoring](Review-Bench/Scoring.md)                                   |
 | Fix comparisons and match ratings                                    | ☐      | [Match ratings](Review-Bench/Match-Ratings.md)                       |
 | Results store and `ah review bench` read commands                    | ☐      | [Results store](Review-Bench/Results-Store.md)                       |
 | Score contract (CLI, REST, JSON Schema, contract test)               | ☐      | [Score contract](Review-Bench/Score-Contract.md)                     |
-| Optional calibration corpus                                          | ☐      | [Data sources](Review-Bench/Data-Sources.md)                         |
 | Review plans, with conditions                                        | ☐      | [Review plans](Code-Review-Agents/Review-Plans.md)                   |
 | Transparent and hidden coordination, and their measurement           | ☐      | [Reviewer coordination](Code-Review-Agents/Reviewer-Coordination.md) |
 | Operator and global leaderboards, methodology write-up               | ☐      | [Leaderboards](Review-Bench/Leaderboards.md)                         |

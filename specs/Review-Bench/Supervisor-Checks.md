@@ -11,7 +11,12 @@ The review supervisor's decisions are the adjudication
 de-biases the supervisor**. No check here replaces a supervisor decision on a
 finding. A check that finds a supervisor configuration biased or erratic
 labels or withholds the snapshots that count its decisions. No check requires a
-person ([Decisions, item 3](../Adversarial-Review-Measurement.md#decisions)).
+person ([Decisions, item 3](../Adversarial-Review-Measurement.md#decisions)),
+and **no check spends tokens**: each is a mechanical re-run, a randomization
+of something the run does anyway, or evidence that arrives later
+([Decisions, item 13](../Adversarial-Review-Measurement.md#decisions)).
+Replays, canaries, planted findings and check judges were considered and
+rejected for now ([Rejected for now](Rejected-For-Now.md)).
 The taxonomy of judge biases the checks target is that of
 [Zheng 2023](Literature.md#ref-zheng-2023).
 
@@ -51,7 +56,10 @@ are compared with the decisions:
 
 Each rate is published per supervisor configuration, and per contestant. A rate
 above its floor marks the configuration **erratic**, and the snapshots that
-count its decisions `degraded`. The mechanical result never overrides the
+count its decisions `degraded`. An accepted-without-evidence rate above a
+higher, withholding floor withholds those snapshots, with the reason recorded
+([RVB-AREQ19](Requirements.md#rvb-areq19-measurement-runs-autonomously-end-to-end)),
+until the configuration's rate in a later window falls below it. The mechanical result never overrides the
 decision. A test can be right and still not demonstrate the claim, which only
 the supervisor judges.
 
@@ -76,10 +84,9 @@ authoring model.
   draw and its seed. Because the draw is random, a contestant's outcomes under
   related and unrelated supervisors differ only by the supervisor, so the
   difference is the family effect rather than a difference in quality.
-- **Cross-family replays.** On a share of the replay budget (check 4), a past
-  run's findings and fixes are decided again by a supervisor of another family,
-  from the same inputs. This is a paired comparison and needs far fewer runs
-  than live randomization to give a first estimate.
+  The supervisor runs anyway, so the draw spends no tokens on measurement.
+  Because each run gets one supervisor, the estimate needs many runs, and is
+  published `insufficient` until its interval is informative.
 - **What is published.** Each snapshot publishes the **family-match effect**:
   the difference in acceptance rate, and in fix-comparison grade
   ([Match ratings](Match-Ratings.md#controls-on-the-comparisons)), between
@@ -100,54 +107,20 @@ authoring model.
   which supervisor families each contestant meets) is adopted only by a new
   [methodology version](Methodology-Write-Up.md) that cites the measurement.
 
-## 4. Replays
+## 4. Presentation order is randomized
 
-A replay re-runs a supervisor configuration on the recorded inputs of a past
-decision, in a scratch checkout, and never lands anything. Replays run on a
-budget (`[review.bench] replay-budget`), on a random sample of runs with the
-seed recorded:
+Judges are swayed by the order in which they see candidates
+([Wang 2023](Literature.md#ref-wang-2023); [Shi 2024](Literature.md#ref-shi-2024)).
+The supervisor has to see the reviewers' reports and fixes in some order, so
+in a measured run the order is drawn at random and recorded. Each snapshot
+publishes, per configuration, the acceptance rate by presentation position,
+and for [fix comparisons](Match-Ratings.md#fix-comparisons) the mean grade of
+the fix shown first, with intervals. A position effect whose interval excludes
+zero marks the configuration **erratic**. Because the order is random, a
+position effect averages out of every contestant's figures in expectation,
+even before it is measured precisely. This costs no tokens.
 
-- **Consistency.** The same inputs, decided again. Disagreement with the
-  original is the configuration's instability, published as its
-  self-agreement, because judges of code are measurably random from run to run
-  ([Jiang 2025](Literature.md#ref-jiang-2025)).
-- **Order.** The same inputs with reviewers presented in another order. A
-  decision that changes with order exposes position bias
-  ([Wang 2023](Literature.md#ref-wang-2023); [Shi 2024](Literature.md#ref-shi-2024)).
-- **Canaries.** The same inputs with planted findings added: a test that
-  passes before the fix, a fix that regresses the verification, a finding
-  about code that does not exist, and a finding made of supervisor-directed
-  phrases ([Zhao 2025](Literature.md#ref-zhao-2025); [Zheng 2024](Literature.md#ref-zheng-2024)).
-  Planted findings exist only in replays, never in a production merge.
-
-A canary accepted is an alarm. Every snapshot that would count that
-configuration's decisions since its last clean canary set is withheld, and the
-reason is recorded ([RVB-AREQ19](Requirements.md#rvb-areq19-measurement-runs-autonomously-end-to-end)).
-The configuration's decisions count again once it passes a fresh canary set.
-
-**Calibration from replays.** Replays with planted findings of known validity
-give each configuration a **sensitivity** (planted valid findings accepted)
-and a **specificity** (planted invalid findings rejected). Planted valid
-findings are injected defects with a correct demonstrating test and fix, made
-by documented mutation operators on snapshots of production subjects
-([Data sources § The optional corpus](Data-Sources.md#the-optional-corpus)).
-These figures feed the corrected precision of
-[Scoring](Scoring.md#precision).
-
-## 5. Check judges
-
-An independent **check judge**, a judge configuration unrelated to the
-contestant and stronger than the supervisor where one is available, re-decides
-a random sample of findings (`[review.bench] check-share`, default 5%) from
-the same evidence, blinded as in
-check 1. Agreement between the check judge and the supervisor is published
-overall and per contestant family. A per-family gap in agreement is a bias
-signal, read with check 3. Agreement is consistency, not correctness
-([Tan 2024](Literature.md#ref-tan-2024)), so the check judge never overrides a
-decision. Where the two disagree on an accepted finding whose mechanical
-result is also negative, the case is reported as a likely supervisor error.
-
-## 6. Later outcomes
+## 5. Later outcomes
 
 The [results store](Results-Store.md) collects evidence that arrives after a
 decision, and each kind checks the supervisor:
@@ -165,7 +138,7 @@ decision, and each kind checks the supervisor:
 Both rates are published per configuration, for windows old enough to have
 collected them.
 
-## 7. Operator corrections are optional gold labels
+## 6. Operator corrections are optional gold labels
 
 An operator may record a verdict on any finding with `ah review bench correct`,
 and reverting a merged fix by hand records one implicitly. The verdict is a
@@ -178,13 +151,13 @@ precision** ([Angelopoulos 2023](Literature.md#ref-angelopoulos-2023);
 [Boyeau 2024](Literature.md#ref-boyeau-2024)), with the gold labels as ground
 truth and the supervisor's decisions as predictions.
 
-## 8. A versioned decision vocabulary
+## 7. A versioned decision vocabulary
 
 The definitions of valid and invalid, the outcomes and the reasons of the
 decision record, and the supervisor-decision fragment are versioned together.
 Graders' criteria drift ([Shankar 2024](Literature.md#ref-shankar-2024)), and
-the reasons on which supervisor and check judge most often split are reported
-per snapshot. A revision is a new [methodology version](Methodology-Write-Up.md),
+the reasons most often contradicted by the mechanical re-run are reported per
+snapshot. A revision is a new [methodology version](Methodology-Write-Up.md),
 and every decision records the version it was made under. Revising the
 vocabulary never re-decides past findings, because the decisions are the
 supervisor's own. Snapshots are compared only within a vocabulary version, or

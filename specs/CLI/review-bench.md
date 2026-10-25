@@ -11,12 +11,11 @@
 
 ```text
 --contestants <LIST>
-    Comma-separated contestant IDs, <agent>:<model>[@<effort>]. Runs a panel:
-    the same review once per contestant, from identical inputs, each merged by
-    the supervisor onto its own coordinator branch that never lands.
-    Requires isolated working copies; refuses --working-copy in-place and any
-    --merge-policy/--push-policy other than manual/never.
-    See Review-Bench/Panel-Runs.md.
+    Comma-separated contestant IDs, <agent>:<model>[@<effort>]. Runs each
+    reviewer role once per listed contestant, so several models review the
+    same subject in the same role. The run merges and lands as it would
+    otherwise: this is a review configuration chosen for the review, and
+    measurement adds no session. See Review-Bench/Contestants.md.
 
 --plan <NAME|FILE>
     Run a review plan: a named [review.plans.<NAME>] from any configuration
@@ -37,15 +36,11 @@
 ah review bench <COMMAND> [OPTIONS]
 
 COMMANDS
-  run --corpus <DIR> [--tasks <IDS>] --contestants <LIST> [--plans <A,B>]
-      [--budget <TASKS|QUOTA>]
-      Panel runs over corpus tasks. With --plans, scores whole review plans
-      against each other on the same tasks.
-
   check [<RUN>…] [--since <DATE>]
-      Run the supervisor checks (mechanical re-run, replays, canaries, check
-      judges) on recorded decisions. Runs automatically after each measured run
-      in check mode; never changes a supervisor decision.
+      Run the supervisor checks on recorded decisions: the mechanical re-run
+      of each finding's test, and the later-outcome re-runs. Launches no agent.
+      Runs automatically after each measured run in check mode; never changes
+      a supervisor decision.
 
   correct <FINDING> --verdict valid|invalid [--reason <REASON>]
   correct --sample [--count <N>]
@@ -74,8 +69,8 @@ COMMANDS
   publish-board [--board operator|global] [--snapshot <ID>]
       Publish a snapshot to its leaderboard category.
 
-All commands accept --json. run and check launch agent sessions through ah-lib
-workflows; the others read or compute only.
+All commands accept --json. None launches an agent session: check re-runs
+tests, and the others read or compute only.
 
 EXIT CODES
   0  success
@@ -84,7 +79,7 @@ EXIT CODES
 ```
 
 Domain pages: [Data sources](../Review-Bench/Data-Sources.md),
-[Panel runs](../Review-Bench/Panel-Runs.md),
+[Contestants](../Review-Bench/Contestants.md),
 [Adjudication](../Review-Bench/Adjudication.md),
 [Supervisor checks](../Review-Bench/Supervisor-Checks.md),
 [Scoring](../Review-Bench/Scoring.md),
@@ -93,9 +88,7 @@ Domain pages: [Data sources](../Review-Bench/Data-Sources.md),
 [Leaderboards](../Review-Bench/Leaderboards.md).
 
 Configuration keys under `[review.bench]`: `production` (`off`, `record`,
-`check`), `check-share`, `replay-budget`, `pending-timeout`, `rotate`,
-`rotate-supervisor`, `rotate-coordination`,
-`shadow-contestants` and its sampling rate,
-`lambda`, and `[review.bench.projects]`; and `[review] supervisor`, which gives
+`check`), `pending-timeout`, `rotate`, `rotate-supervisor`,
+`rotate-coordination`, `lambda`, and `[review.bench.projects]`; and `[review] supervisor`, which gives
 a standalone run a Manager-role supervisor. Each is defined on the domain page
 that uses it.

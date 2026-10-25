@@ -22,31 +22,31 @@ The judge is the review supervisor, by the operator's decision
 shapes how the supervisor is checked, not who judges:
 
 - **Judges favour themselves and related models, and are swayed by order and
-  cues.** So the supervisor is blinded to contestant identity, its preference
-  for related contestants is measured, it is rotated where possible, and its
-  decisions are replayed in another order
+  cues.** So the supervisor is blinded to contestant identity, and its model
+  and the order it sees the work in are randomized, which measures both
+  effects and averages them out of every contestant's figures in expectation
   ([Supervisor checks § 1, 3, 4](Supervisor-Checks.md)).
-- **Agreement between judges is not correctness.** So check-judge agreement
-  is reported as consistency, and is read beside mechanical evidence and later
-  outcomes, never as truth
-  ([§ 5](Supervisor-Checks.md#5-check-judges)).
-- **Raw judge scores are biased.** So precision is also published corrected
-  for the supervisor's measured error, with intervals that carry the
-  calibration's own uncertainty ([Scoring § Precision](Scoring.md#precision)).
 - **Tests are weak oracles.** So each finding's demonstrating test is re-run
   before and after its fix, with the project's own verification
   ([§ 2](Supervisor-Checks.md#2-the-supervisors-evidence-is-re-run-mechanically)).
-- **Judges are fooled by planted inputs.** So replays carry canaries, and an
-  accepted canary withholds snapshots ([§ 4](Supervisor-Checks.md#4-replays)).
 - **Public boards are cheap to game.** So they follow the
   [integrity rules](Leaderboards.md#integrity-rules).
+
+The literature recommends more than this design does. Raw judge scores are
+biased and should be corrected with the judge's measured sensitivity and
+specificity ([Lee 2025](#ref-lee-2025)); judges should be replayed in other
+orders and seeded with canaries ([Wang 2023](#ref-wang-2023);
+[Zhao 2025](#ref-zhao-2025)); several judges should decide together, or a second judge should check a
+sample ([Verga 2024](#ref-verga-2024)). Each of those spends tokens on measurement
+alone, so each was considered and rejected for now
+([Rejected for now](Rejected-For-Now.md)).
 
 The literature also recommends human labels as the anchor of any judge-based
 evaluation ([Dorner 2024](#ref-dorner-2024); [Jung 2024](#ref-jung-2024)). The
 operator has ruled out human labels as a requirement, for a fully autonomous
 process. The design keeps the methods that can use them, such as
 prediction-powered inference, as optional uses of gold labels, and anchors
-everything else on mechanical evidence, planted findings and check judges.
+everything else on mechanical evidence and randomization.
 
 ## Limits this design cannot remove
 
@@ -57,15 +57,16 @@ The methodology write-up states each of these:
   milestone, as well as correctness. A finding it sets aside to keep a merge
   simple is recorded as rejected, though it may be real. Later outcomes
   ("rejected, but real") measure this, late and incompletely.
+- **The supervisor's error is not corrected.** Without replays there is no
+  measured sensitivity or specificity, so precision is the supervisor's raw
+  figure, and nothing detects a supervisor that a crafted finding fools
+  beyond what the mechanical re-run catches.
 - **No human anchor by default.** Correctness rests on the supervisor, checked
-  against mechanical evidence, planted findings and check judges. Where all of
+  against mechanical evidence, randomization and later outcomes. Where all of
   them share a blind spot, the scores share it too, and nothing automated
   reveals it ([Dorner 2024](#ref-dorner-2024)).
 - **A supervisor weaker than the reviewers it decides on cannot confirm their
   hardest correct findings**, and will reject some of them.
-- **Planted findings may not transfer.** Injected defects differ from real
-  ones, so a supervisor calibrated on them may err differently on real
-  findings. Check-judge agreement is the check on this, and is itself a judge.
 - **Style survives blinding**, and undisclosed distillation makes relatedness
   incomplete ([Panickssery 2024](#ref-panickssery-2024); [Li 2025](#ref-li-2025)).
 - **Excluding undecided findings assumes that censoring is unrelated to
@@ -76,8 +77,9 @@ The methodology write-up states each of these:
   family effect can only be estimated observationally.
 - **Match recall is relative.** It counts only defects some contestant in the
   match found, so a defect every contestant missed lowers no one's recall.
-- **Gaming adapts.** Rotation and canaries raise its cost, but do not prevent
-  it.
+- **Gaming adapts.** Rotation and blinding raise its cost, but do not prevent
+  it, and without canaries a finding crafted to sway the supervisor is caught
+  only if its test fails the mechanical re-run.
 
 ## References
 

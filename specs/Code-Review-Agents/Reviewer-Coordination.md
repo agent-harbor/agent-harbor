@@ -77,11 +77,8 @@ stage is recorded in the run manifest. Every model keeps the fix-first loop
 and per-reviewer copy-on-write workspaces unchanged (RVB-AREQ11). Coordination
 changes only what a reviewer learns about its peers, and when.
 
-**Coordination never crosses contestants in a scoring panel.** A
-[panel run](../Review-Bench/Panel-Runs.md) that produces per-model scores keeps
-contestants independent. Any coordination is applied within one contestant's
-reviewers, held identical across contestants, and recorded. Coordination across
-models is what a production adversarial review wants. It is measured as a
+**Coordination across contestants is recorded.** Coordination across models
+is what a production adversarial review wants. It is measured as a
 treatment ([§ Measuring duplicated effort](#measuring-duplicated-effort)), and
 a production finding made under cross-model coordination is scored with its
 coordination recorded, so per-model figures can be split by it.
@@ -202,11 +199,10 @@ give the counts:
   about.
 
 Production reviews give these counts for whichever model each run used.
-Comparing the models fairly needs the same subjects under each, which only
-panel runs or rotation provide. `ah review bench report coordination` uses
-production runs where an operator rotates the coordination model across runs
-(`[review.bench] rotate-coordination`), and panel runs of the same subjects
-and reviewers under `none`, `transparent` and `hidden` where they exist. It
+Comparing the models fairly needs comparable subjects under each, which
+rotation provides without extra sessions. `ah review bench report coordination`
+uses production runs where an operator rotates the coordination model across
+runs (`[review.bench] rotate-coordination`). It
 reports each model's difference from `none` in these figures, and in distinct
 valid clusters, lost clusters, the bias metrics above, wall time and merge
 conflicts. The default it recommends is the one with the lowest tokens per

@@ -1,4 +1,4 @@
-<!-- cspell:ignore Rogan Gladen operatorname Angelopoulos Boyeau Pereira Zeng stationarity -->
+<!-- cspell:ignore Angelopoulos Boyeau Pereira Zeng stationarity -->
 
 # Review-Bench: Scoring
 
@@ -12,10 +12,9 @@ Serves: [RVB-AREQ4](Requirements.md#rvb-areq4-each-model-receives-a-score-with-s
 Within one run, the supervisor's `duplicate` decisions link findings of the
 same defect, and those links form its defect clusters
 ([Adjudication § Valid and invalid](Adjudication.md#valid-and-invalid)).
-Across contestants of a panel run, whose supervisors decided separately, a
-clustering session groups the valid findings from blinded input, so it cannot
-favour any contestant. It decides only which findings describe the same
-defect, never whether one is valid. A cluster found by exactly one contestant
+One supervisor decides every reviewer of a run, whichever contestant filled
+each slot, so these links already cross contestants. No separate clustering
+session runs. A cluster found by exactly one contestant
 is that contestant's **unique valid finding**, the direct measure of what a
 second reviewer adds. Clusters also give the duplicate counts that
 [reviewer coordination](../Code-Review-Agents/Reviewer-Coordination.md#measuring-duplicated-effort)
@@ -46,27 +45,19 @@ $$\hat p_c = \frac{V_c + 1}{V_c + I_c + 2}$$
 Duplicates and undecided findings are excluded from precision and reported
 beside it ([Adjudication § Undecided findings](Adjudication.md#undecided-findings)).
 
-**Calibration-corrected precision.** A supervisor's decisions are biased
-whenever it errs ([Lee 2025](Literature.md#ref-lee-2025)). The correction uses
-the supervisor configuration's sensitivity $se$ and specificity $sp$ from
-replays with planted findings
-([Supervisor checks § 4](Supervisor-Checks.md#4-replays)). It is the
-Rogan–Gladen form, with the interval of Lee et al., which also carries the
-uncertainty of the replay sample:
-
-$$p^{*}_c = \operatorname{clamp}_{[0,1]}\left(\frac{\hat p_c + sp - 1}{se + sp - 1}\right)$$
-
-It is reported only when $se + sp - 1 \ge 0.5$. Below that the supervisor is
-too weak to correct for, and the snapshot is labelled `degraded`. Raw
-precision, the supervisor's own verdict, remains the headline. The correction
-assumes that the supervisor errs on real findings as it errs on planted ones,
-and the check-judge agreement of
-[Supervisor checks § 5](Supervisor-Checks.md#5-check-judges) is published
-beside it as the check on that assumption.
+**No calibration correction.** Raw precision is the supervisor's own verdict,
+and it is biased wherever the supervisor errs ([Lee 2025](Literature.md#ref-lee-2025)).
+Correcting it would need the supervisor's sensitivity and specificity, which
+only replays with planted findings measure, and those spend tokens on
+measurement alone ([Rejected for now § Replays](Rejected-For-Now.md#replays-of-past-runs)).
+The supervisor's error is instead bounded from below by the mechanical
+disagreement rates of
+[Supervisor checks § 2](Supervisor-Checks.md#2-the-supervisors-evidence-is-re-run-mechanically),
+published beside precision.
 
 **Prediction-powered precision** is published in addition when the window
 holds enough randomly sampled gold labels
-([Supervisor checks § 7](Supervisor-Checks.md#7-operator-corrections-are-optional-gold-labels)),
+([Supervisor checks § 6](Supervisor-Checks.md#6-operator-corrections-are-optional-gold-labels)),
 default 30 per contestant. It treats the gold labels as ground truth and the
 supervisor's decisions as predictions
 ([Angelopoulos 2023](Literature.md#ref-angelopoulos-2023);
@@ -83,14 +74,17 @@ Recall is the share of known defects that a contestant's valid findings cover.
 It is computed only where the defects are known at the time of the review:
 
 - **Within a match.** Among the contestants that reviewed the same subject in
-  the same reviewer role (every panel run, and production runs that ran a role
-  in more than one slot), the known defects are the union of their valid defect
+  the same reviewer role (production runs that ran a role in more than one
+  slot, filled by different contestants; see
+  [Contestants](Contestants.md#several-models-in-one-run)), the known defects are the union of their valid defect
   clusters. A contestant's **match recall** is the share of that union it
   found. It depends on who else took part, since a strong co-contestant finds
   defects a weak one would not, so it is compared only over the matches two
   contestants share, with the paired bootstrap below.
-- **Against ground truth.** Corpus tasks with known defects give true recall at
-  once.
+
+There is no recall against ground truth: a corpus with known defects was
+considered and rejected for now
+([Rejected for now § A calibration corpus](Rejected-For-Now.md#a-calibration-corpus)).
 
 Defects found after the review, in code it covered, are **not** attributed back
 to its reviewers. Deciding who reviewed what, in which scope, and whether the
@@ -143,7 +137,7 @@ when that is known.
 
 - **Small samples.** Intervals for yield, unique yield and $S_c$ come from a
   bootstrap over reviews (2,000 replicates by default). Where contestants
-  reviewed the same subjects (panel runs, or rotated slots of one run), the
+  reviewed the same subjects (slots of one run), the
   bootstrap is paired, which makes differences much tighter. A contestant with
   fewer than 20 reviews or fewer than 30 decided findings is labelled
   `insufficient`, and is not ordered against others.
@@ -152,17 +146,17 @@ when that is known.
   share where they share any. Overlapping marginal intervals neither imply nor
   rule out an order, so the snapshot publishes the orderings explicitly.
 - **Assignment.** Figures from rotated assignment and from operator-chosen
-  assignment are kept apart. Orderings are drawn from rotated assignment and
-  panel runs where they exist. Orderings from operator-chosen assignment alone
+  assignment are kept apart. Orderings are drawn from rotated assignment
+  where it exists. Orderings from operator-chosen assignment alone
   are labelled as such.
 - **Subject difficulty.** Results are reported per reviewer role. A model that
   is strong on security review and weak on idioms is visible as such, and is
   not averaged away.
-- **Supervisor error.** Corrected precision is published beside raw
-  precision. Each supervisor configuration's check results (mechanical
-  disagreement, self-agreement, order stability, canaries, check-judge
-  agreement, the family-match effect) and the decision-vocabulary
-  version travel with every snapshot.
+- **Supervisor error.** Precision is the supervisor's raw figure, with no
+  correction. Each supervisor configuration's check results (mechanical
+  disagreement, the presentation-position effect, the family-match effect and
+  later outcomes) and the decision-vocabulary version travel with every
+  snapshot.
 - **Volume gaming.** A contestant that reports many marginal findings raises
   $I_c$, and $\lambda$ charges it for that. Precision and yield are always
   published together, so neither can be read alone.

@@ -13,21 +13,28 @@ those features: RVB-AREQ11–13 in
 [Reviewer coordination](../Code-Review-Agents/Reviewer-Coordination.md#requirements),
 and RVB-AREQ16 in [Review plans](../Code-Review-Agents/Review-Plans.md#requirements).
 
-## RVB-AREQ1: The same review task runs through several models in parallel, reproducibly
+## RVB-AREQ1: One review run can put several models on the same subject, reproducibly
 
-An operator names a task and a set of contestants. AH reviews that task once
-per contestant, concurrently, from identical inputs: the same subject commit,
-the same reviewer roles, the same rendered prompts and the same verification
-instructions. It collects each contestant's findings separately. Re-running the
-same panel run reproduces every input exactly. Model outputs may differ, and
-the record says so. This is built on the existing `ah review` workflow and
-ah-lib review agents, not on a second review engine. That clause is a
-**non-negotiable constraint** from the operator's brief. Rationale: a comparison is
-only fair if every contestant faced the same task, and a second engine would
-measure something other than the reviews AH actually runs. Observed: a panel
-run of N contestants produces N reviewer-report sets. Their recorded input
-digests (subject commit, prompt digests, ah-lib digest) are byte-identical,
-and every reviewer session appears under the run in `ah session children`.
+An operator can configure one production `ah review` run to fill its reviewer
+slots with different contestants, including more than one contestant in the
+same reviewer role. Slots of one role receive the same subject commit, the
+same rendered prompts and the same verification instructions, and the run
+records those inputs, so a later reader can tell which contestants faced the
+same task. Each contestant's findings are recorded separately. The run merges
+and lands as it would without measurement. Measurement adds no reviewer
+session: several models review one subject only when the operator runs the
+review that way for the review's own sake. This is built on the existing
+`ah review` workflow and ah-lib review agents, not on a second review engine.
+That clause is a **non-negotiable constraint** from the operator's brief.
+Rationale: comparisons between models are only fair where they faced the same
+task, and a second engine would measure something other than the reviews AH
+actually runs. Reviewing a change with several model families is how AH
+expects review to find more, so it pays for itself; a session run only to
+measure would not ([Decisions, item 13](../Adversarial-Review-Measurement.md#decisions)).
+Observed: a run whose slots name N contestants produces N contestants' report
+sets, slots of one role carry byte-identical recorded prompt digests, subject
+commit and ah-lib digest, and every reviewer session appears under the run in
+`ah session children`.
 
 ## RVB-AREQ2: Every finding is adjudicated by the review supervisor, yielding per-model counts
 
@@ -52,26 +59,28 @@ and every undecided finding names why.
 
 ## RVB-AREQ3: The supervisor's decisions are checked for bias automatically
 
-The supervisor's decisions are checked, never replaced. In measured runs it does
-not see which contestant produced a finding. Its decisions are compared with a
-mechanical re-run of each finding's evidence, with its own decisions on
-replayed inputs (re-ordered, repeated, and seeded with canaries), with an
-independent check judge on a sample, and with later outcomes such as reverted
-fixes. Its preference for contestants related to its own model is measured
-by randomizing which model supervises, before any correction for it is
-adopted.
-A supervisor configuration found biased or erratic marks the snapshots that
-count its decisions, and one that accepts a canary has them withheld. No
-human label is required, and none gates publication. A verdict an operator
-records is an optional gold label. Rationale: a supervisor is an LLM judge, and
-LLM judges favour their own and related models' outputs and are swayed by
-order and cues, so its decisions are only as good as the checks on them. The
-operator wants the process fully autonomous, so the checks must not depend on
-people. Observed: each snapshot carries, per supervisor configuration, the
-accepted-without-evidence and contradicted-rejection rates, self-agreement,
-order stability, canary results, check-judge agreement and the family-match
-effect with its basis (randomized or observational), with sample sizes. A snapshot is published with no
-operator label in its window.
+The supervisor's decisions are checked, never replaced, and the checks spend no
+tokens. In measured runs the supervisor does not see which contestant produced
+a finding, and sees the reviewers' work in a random, recorded order. Its
+decisions are compared with a mechanical re-run of each finding's evidence and
+with later outcomes such as reverted fixes. Its preference for contestants
+related to its own model is measured by randomizing which configured model
+supervises, before any correction for it is adopted. A supervisor
+configuration found biased or erratic marks the snapshots that count its
+decisions, and one whose accepted-without-evidence rate passes a withholding
+floor has them withheld. No human label is required, and none gates
+publication. A verdict an operator records is an optional gold label.
+Rationale: a supervisor is an LLM judge, and LLM judges favour their own and
+related models' outputs and are swayed by order and cues, so its decisions are
+only as good as the checks on them. The operator wants the process fully
+autonomous, so the checks must not depend on people, and spends tokens only on
+work justifiable without the leaderboard, so they must not launch agents.
+Observed: each snapshot carries, per supervisor configuration, the
+accepted-without-evidence and contradicted-rejection rates, the
+presentation-position effect, the later-outcome rates and the family-match
+effect with its basis (randomized or observational), with sample sizes. No
+check launches an agent session. A snapshot is published with no operator
+label in its window.
 
 ## RVB-AREQ4: Each model receives a score with stated uncertainty
 
@@ -101,9 +110,9 @@ accounts, and to window kinds and scopes of the account limits store.
 ## RVB-AREQ6: Production reviews are the primary evidence, and answer "does adversarial review help?" over time
 
 The reviews that already happen while the operator develops their products are
-the primary source of findings and scores. A curated corpus is small and
-optional. It serves supervisor calibration and the global board, not the operator's
-scores. Results are stored durably, so they can be compared across time,
+the only source of findings and scores. Measurement spends no tokens on
+sessions of its own: no curated corpus, replay or check judge
+([Decisions, item 13](../Adversarial-Review-Measurement.md#decisions)). Results are stored durably, so they can be compared across time,
 models, prompts and AH versions. A report states, with an effect size and an
 interval, whether review by a different model family finds more valid defects
 than review by the authoring model. The specification and every methodology
@@ -111,8 +120,8 @@ write-up acknowledge that these results do not come from a formal benchmark,
 and give the operator's reasons. Rationale: the operator does not want to spend
 tokens on evaluations, and wants value from review work that already happens.
 Production reviews are also the distribution the operator's question is
-about. Observed: a snapshot of the operator board counts production reviews,
-and counts corpus tasks only where it says so. A comparison report states the
+about. Observed: a snapshot of the operator board counts production reviews
+only. A comparison report states the
 cross-family minus same-family difference in valid findings per review, with a
 confidence interval and the review count behind it. The write-up's limitations
 section names the absence of a formal benchmark.
@@ -139,20 +148,18 @@ report.
 
 ## RVB-AREQ9: Measurement never changes the code under review, and never leaks
 
-Measuring a review adds no change to the subject repository. A benchmark or
-shadow panel run never merges, lands or pushes a reviewer's changes into the
-subject's branches, and replays and checks work in checkouts of their own. A production
-review lands what its own merge and push policies decide, exactly as it would
-without measurement. Measurement never runs a contestant, a supervisor or a check judge on a
-repository whose account routing forbids its provider. Code, findings and
-judgments stay in AH's own stores, with the visibility of the repository they
-came from. The published contract carries only aggregates. Rationale:
-measurement must not create the changes it measures, must not route private
-code to a provider the operator excluded, and must not publish private code
-through a score feed. Observed: after a panel run, and after the checks, the
-subject repository's branches are as the reviewed run left them. An excluded
-contestant or check judge is recorded as `ineligible`. Contract snapshots contain no
-source text, paths or finding prose.
+Measuring a review adds no change to the subject repository. Mechanical checks
+work in checkouts of their own. A production review lands what its own merge
+and push policies decide, exactly as it would without measurement. Measurement
+never assigns a contestant or a supervisor to a repository whose account
+routing forbids its provider. Code, findings and judgments stay in AH's own
+stores, with the visibility of the repository they came from. The published
+contract carries only aggregates. Rationale: measurement must not create the
+changes it measures, must not route private code to a provider the operator
+excluded, and must not publish private code through a score feed. Observed:
+after the checks, the subject repository's branches are as the reviewed run
+left them. An excluded contestant or supervisor is recorded as `ineligible`.
+Contract snapshots contain no source text, paths or finding prose.
 
 ## RVB-AREQ10: Non-goals
 
@@ -240,10 +247,10 @@ its decision record.
 ## RVB-AREQ19: Measurement runs autonomously end to end
 
 From a review's completion to a published snapshot, no step waits for a person:
-decision records, supervisor checks, calibration, scoring and publication are
+decision records, supervisor checks, scoring and publication are
 automated, and
-each has an automated failure path. An automated alarm (for example a canary
-accepted by a supervisor) withholds the affected snapshot and records why. It never queues
+each has an automated failure path. An automated alarm (for example a supervisor
+whose accepted-without-evidence rate passes the withholding floor) withholds the affected snapshot and records why. It never queues
 work for a person. Rationale: the operator wants a fully autonomous process,
 and a step that waits on people stalls without notice. Observed: on a host with
 no operator interaction, reviews flow to published snapshots on schedule, and
@@ -261,5 +268,5 @@ already chooses between competing fixes and may combine them; a graded
 comparison within one run needs no attribution across time, and lets models be
 ranked on the quality of their work as well as its validity. Observed: a
 snapshot carries, per contestant with enough comparisons, a fix-quality rating
-and a match rating with intervals and comparison counts, and a supervisor's
-comparison order stability.
+and a match rating with intervals and comparison counts, and each supervisor
+configuration's comparison order effect.

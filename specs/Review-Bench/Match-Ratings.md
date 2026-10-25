@@ -41,33 +41,30 @@ was the base, and which parts came from others. The base fix's finding is
 ([Adjudication](Adjudication.md#valid-and-invalid)), whatever their shares. The grades judge correctness of
 the change, its scope, its test, and how well it fits the surrounding code. The
 fragment that asks for them is part of the
-[decision vocabulary](Supervisor-Checks.md#8-a-versioned-decision-vocabulary),
+[decision vocabulary](Supervisor-Checks.md#7-a-versioned-decision-vocabulary),
 so the scale and its wording are versioned with it.
 
-Where the comparisons come from:
-
-- **Production runs.** Reviewers in different slots fix the same defect. The
-  supervisor merges one and marks the others `duplicate`, and grades the fixes
-  as it does so. These comparisons are sparse and opportunistic.
-- **Panel runs.** Each contestant's work merges onto its own branch
-  ([Panel runs](Panel-Runs.md)), so no supervisor sees two contestants' fixes
-  side by side during the merge. After the per-contestant merges, a
-  **comparison session** of the same supervisor configuration grades the
-  fixes of each cross-contestant defect cluster
-  ([Scoring § Clustering](Scoring.md#clustering-unique-and-shared-findings)).
-  Panels overlap by design, so they give dense comparisons.
+The comparisons come only from production runs: reviewers in different slots
+fix the same defect, and the supervisor merges one, marks the others
+`duplicate`, and grades the fixes as it does so. The supervisor has to choose
+between the fixes anyway, so recording the grade adds only its output. No
+session runs to produce comparisons: panel runs and comparison sessions were
+considered and rejected for now
+([Rejected for now § Panel runs](Rejected-For-Now.md#panel-runs-and-shadow-panels)).
+The comparisons are therefore sparse and opportunistic, and accumulate slowly.
 
 Overlap and coordination pull in opposite directions:
 [reviewer coordination](../Code-Review-Agents/Reviewer-Coordination.md) exists to
-remove duplicated fixes, which are exactly what fix comparisons need. Panel
-runs, which are never coordinated across contestants, are the main source of
-comparisons for that reason. A comparison between two fixes by the same
-contestant is recorded, but enters no rating.
+remove duplicated fixes, which are exactly what fix comparisons need. Runs with
+coordination on give fewer comparisons, and the snapshot reports the
+comparison count by coordination model. A comparison between two fixes by the
+same contestant is recorded, but enters no rating.
 
 ## Match rankings
 
-In a panel run, and in a production run that ran more than one contestant in
-the same reviewer role, the supervisor (or the comparison session) also grades
+In a production run that ran more than one contestant in the same reviewer
+role ([Contestants](Contestants.md#several-models-in-one-run)), the supervisor
+also grades
 each pair of contestants' **whole contributions** in that role, on the same
 scale. This is the closest analogue of an Arena vote, and it captures what
 per-finding counts miss: coverage, the severity of what was found, and the
@@ -107,14 +104,15 @@ Pairwise LLM judgments carry known biases: order, length and self-preference
 
 - **Blinded.** Fixes are shown under neutral labels, as in
   [Supervisor checks § 1](Supervisor-Checks.md#1-blinding-the-supervisor).
-- **Both orders.** In replays, a sample of comparisons is graded again with the
-  fixes swapped. The share of re-graded comparisons whose grade mirrors the
-  original is published as the configuration's comparison order stability.
+- **Random order.** Which fix is shown first is drawn at random and recorded
+  ([Supervisor checks § 4](Supervisor-Checks.md#4-presentation-order-is-randomized)),
+  so an order preference averages out, and the mean grade of the fix shown
+  first is published as the configuration's comparison order effect. Grading
+  each pair again in the other order was rejected for now, because it spends
+  tokens on measurement alone.
 - **Mechanical facts beside the diffs.** The supervisor sees, for each fix, the
   mechanical re-run result, the verification result and the diff size, so a
   longer fix is not mistaken for a better one.
-- **Check judges** re-grade a sample of comparisons
-  ([Supervisor checks § 5](Supervisor-Checks.md#5-check-judges)).
 - **Family effect.** The supervisor's family affects its grades as it may
   affect its decisions, and is measured the same way
   ([Supervisor checks § 3](Supervisor-Checks.md#3-the-supervisors-family-effect-measured-by-randomization)).
