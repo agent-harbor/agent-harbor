@@ -939,14 +939,14 @@ Coverage: the entitlement module (`ah_credentials::entitlement`, planned) is gat
 and 95% branch like the other selection code, and every error path (each unreadable input, each
 unlisted label, each stale state) has a named test above.
 
-> **Decision Needed:** the ceilings of FM-15 to FM-18 and the bounds $A$, $G$ and the re-read
+> **Decision Needed** (recommended default OD-9 in the [consolidated table](Credentials-Management.md#mas-operator-decisions), proposed, pending operator): the ceilings of FM-15 to FM-18 and the bounds $A$, $G$ and the re-read
 > interval are first guesses for `X11`; they ratchet like the other fleet metrics. Until
 > signal-latency data exist (data-contract questions 33, 34 and 39), the lag levels of `O11` are
 > synthetic. Should a short measurement campaign (a label read at each token refresh for two
 > weeks, metadata only) precede freezing them? Research (2026-10-25) did not remove the need: it
 > found that the id-token claim can lag by the access-token lifetime, which it could not find, and
 > it added the lag level of days; probes P1 and P2 of the
-> [research findings](Credentials-Management.md#mas-probes) read the ages and the disagreement
+> [research findings](Credentials-Management.md#mas-probes) (live probes are on hold pending operator approval) read the ages and the disagreement
 > between sources on live accounts and would replace the synthetic levels.
 
 <a id="sel-worked"></a>
@@ -1538,17 +1538,17 @@ Tests whose subject is the harness or a group of properties, not one requirement
 
 ## Open questions for the reviewer
 
-> **Decision Needed:** thresholds. The ceilings of [Fleet metrics](#sel-metrics) are first
+> **Decision Needed** (recommended default OD-8, proposed, pending operator: ratchet): thresholds. The ceilings of [Fleet metrics](#sel-metrics) are first
 > guesses; they should be set by the first baseline runs, with the ratchet rule. Is the rule (measured
 > upper bound times 1.25, only downward) acceptable, or does the operator want to fix the ceilings now?
 >
-> **Decision Needed:** the exact reference is a small branch-and-bound written in Rust (no
+> **Decision Needed** (recommended default OD-7, proposed, pending operator: no solver dependency): the exact reference is a small branch-and-bound written in Rust (no
 > dependency, at most 12 sessions), which the nightly tier runs. The larger check (48 sessions)
 > would add a mixed-integer solver as a test-only dependency (HiGHS from nixpkgs, or a pure-Rust
 > crate), skipped where absent. Is that optional dependency acceptable, or should the reference stay
 > at the 12-session search?
 >
-> **Decision Needed:** recorded traces. They need the per-session labels of the data-contract
+> **Decision Needed** (recommended default OD-9 in the [consolidated table](Credentials-Management.md#mas-operator-decisions), proposed, pending operator: record, once approved): recorded traces. They need the per-session labels of the data-contract
 > questions 15 to 18; until then every threshold rests on synthetic generators whose realism is
 > itself untested. Should a first recording campaign (metadata only, 2 weeks) be scheduled before
 > the thresholds are frozen?
