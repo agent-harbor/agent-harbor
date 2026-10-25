@@ -345,6 +345,25 @@ async fn pg_broker_refuses_read_only_bypass_attempts() {
         "SELECT set_config('default_transaction_read_only', 'off', false)",
         "SELECT pg_catalog.set_config('transaction_read_only', 'off', true)",
         "SELECT \"set_config\"('default_transaction_read_only', 'off', false)",
+        // A function name behind `U&` escapes is the function the server
+        // calls.
+        "SELECT U&\"set_confi\\0067\"('default_transaction_read_only', 'off', false)",
+        "SELECT U&\"nextv\\0061l\"('ids')",
+        "SELECT U&\"set_confi!0067\" UESCAPE '!' ('default_transaction_read_only', 'off', false)",
+        "BEGIN; SET TRANSACTION READ WRITE",
+        "SET TRANSACTION READ WRITE",
+        "RESET ALL",
+        "DISCARD ALL",
+        "SET standard_conforming_strings = off",
+        "SET client_encoding = 'SJIS'",
+        "UPDATE pg_settings SET setting = 'off' WHERE name = 'standard_conforming_strings'",
+        "CREATE TABLE stolen AS SELECT * FROM metrics",
+        "SELECT * FROM metrics FOR KEY SHARE",
+        "SELECT setval('ids', 100)",
+        "SELECT pg_advisory_lock(1)",
+        "SELECT lo_export(1, '/tmp/sds10-broker-lo-export')",
+        "NOTIFY channel",
+        "EXECUTE p",
         "BEGIN READ WRITE",
         "START TRANSACTION READ WRITE",
         "COPY metrics TO PROGRAM 'touch /tmp/sds10-broker-copy-program'",
@@ -724,4 +743,239 @@ async fn pg_broker_joins_the_governing_set_before_the_first_statement() {
     let refused = gate.operations();
     assert_eq!(refused.len(), 1);
     assert_eq!(refused[0].reason, "disjoint-data-source-policy");
+}
+
+/// Run several statements in one `psql` session (each `-c` is its own
+/// simple query), without stopping at an error, so a test can see what a
+/// later statement does after an earlier one was refused.
+async fn psql_session(url: &str, token: &str, statements: &[&str]) -> Psql {
+    let mut command = tokio::process::Command::new("psql");
+    command.arg(url).args(["-X", "-w", "-A", "-t"]);
+    for statement in statements {
+        command.args(["-c", statement]);
+    }
+    command
+        .env("PGPASSWORD", token)
+        .env("PGCONNECT_TIMEOUT", "10")
+        .env_remove("PGSERVICE")
+        .env_remove("PGOPTIONS")
+        .kill_on_drop(true);
+    let output = tokio::time::timeout(Duration::from_secs(60), command.output())
+        .await
+        .expect("psql finished")
+        .expect("run psql (the development shell provides it)");
+    Psql {
+        status: output.status.success(),
+        stdout: String::from_utf8_lossy(&output.stdout).trim().to_string(),
+        stderr: String::from_utf8_lossy(&output.stderr).trim().to_string(),
+    }
+}
+
+/// The lexer reads text as UTF-8 with `standard_conforming_strings = on`.
+/// A session that could turn that off would make the server split a later
+/// statement differently from the broker: with it off, the broker reads
+/// `SELECT 'x\'' ; UPDATE …; -- '` as one `SELECT` of one string (which the
+/// allowlist admits) and the server runs the `UPDATE`. So the settings are
+/// refused on a writable endpoint too, whatever its allowlist says; and when
+/// something the classifier cannot see changes one anyway (a function that
+/// calls `set_config`), the relay ends the connection.
+#[tokio::test(flavor = "multi_thread")]
+async fn pg_broker_guards_the_settings_its_lexer_relies_on() {
+    let cluster = cluster();
+    let before = row_count(&cluster);
+    // A writable endpoint whose allowlist admits reads and settings, as a
+    // user who lets an agent set its search_path might write it.
+    let gate = RecordingGate::new(Approver::Answer(ApprovalOutcome::Denied));
+    let writable = EndpointBroker::start(
+        endpoint(&cluster, "writer", |e| {
+            e.read_only = false;
+            e.allowed_operations = ["SELECT *", "SET *"]
+                .into_iter()
+                .map(|p| OperationPattern::parse(p).unwrap())
+                .collect();
+        }),
+        Secret::new(PASSWORD.as_bytes().to_vec()),
+        gate.clone(),
+        BrokerOptions::default(),
+    )
+    .unwrap();
+    let url = client_url(writable.url(), "agent");
+    let smuggle = "SELECT 'x\\'' ; UPDATE metrics SET value = -1 WHERE id = 2; -- '";
+    for setting in [
+        "SET standard_conforming_strings = off",
+        "SET SESSION \"standard_conforming_strings\" TO off",
+        "SET client_encoding = 'SJIS'",
+        "SET NAMES 'SJIS'",
+    ] {
+        let out = psql_session(&url, TOKEN, &[setting, smuggle]).await;
+        assert!(
+            out.stderr.contains("Agent Harbor endpoint broker"),
+            "{setting}: not refused by the broker: {}",
+            out.stderr
+        );
+        assert_eq!(
+            row_count(&cluster),
+            before,
+            "{setting}: the smuggled UPDATE ran"
+        );
+    }
+    // The allowlisted settings that do not change how text is read still
+    // work.
+    let out = psql_session(&url, TOKEN, &["SET search_path = public", "SELECT 1"]).await;
+    assert!(out.status, "{}", out.stderr);
+
+    // A function the role may call that changes a guarded setting: the
+    // relay sees the server's report and closes the connection.
+    cluster.admin(
+        "analytics",
+        "CREATE FUNCTION flip_strings() RETURNS text LANGUAGE sql AS \
+         $$ SELECT set_config('standard_conforming_strings', 'off', false) $$;\n\
+         CREATE FUNCTION flip_read_only() RETURNS text LANGUAGE sql AS \
+         $$ SELECT set_config('default_transaction_read_only', 'off', false) $$;\n",
+    );
+    let read_only_gate = RecordingGate::new(Approver::Answer(ApprovalOutcome::Denied));
+    let read_only = EndpointBroker::start(
+        endpoint(&cluster, "scram_reader", |_| {}),
+        Secret::new(PASSWORD.as_bytes().to_vec()),
+        read_only_gate.clone(),
+        BrokerOptions::default(),
+    )
+    .unwrap();
+    let url = client_url(read_only.url(), "agent");
+    for (function, report) in [
+        ("flip_strings", "standard_conforming_strings = off"),
+        ("flip_read_only", "default_transaction_read_only = off"),
+    ] {
+        let out = psql_session(
+            &url,
+            TOKEN,
+            &[
+                &format!("SELECT {function}()"),
+                "SELECT current_setting('default_transaction_read_only')",
+            ],
+        )
+        .await;
+        assert!(!out.status, "{function}: the session went on");
+        assert!(
+            out.stderr.contains(report),
+            "{function}: the connection was not closed on the report: {}",
+            out.stderr
+        );
+    }
+    // Nothing after the change reached the broker on that connection.
+    assert!(
+        read_only_gate.operations().iter().all(|e| !e
+            .shape
+            .as_deref()
+            .unwrap_or_default()
+            .starts_with("SELECT current_setting")),
+        "{:?}",
+        read_only_gate.operations()
+    );
+    assert!(
+        read_only_gate
+            .events()
+            .iter()
+            .any(|e| e.kind == AuditKind::Connection && e.reason == "protected-setting")
+    );
+}
+
+/// An explicit transaction cannot be made read-write once it is open, in
+/// one message or across several on one connection.
+#[tokio::test(flavor = "multi_thread")]
+async fn pg_broker_keeps_an_open_transaction_read_only() {
+    use sqlx::{Connection, Row};
+    let cluster = cluster();
+    let before = row_count(&cluster);
+    let gate = RecordingGate::new(Approver::Answer(ApprovalOutcome::Approved {
+        for_session: true,
+    }));
+    let broker = EndpointBroker::start(
+        endpoint(&cluster, "writer", |e| {
+            e.allowed_operations = vec![OperationPattern::parse("*").unwrap()];
+            e.allow_dynamic = true;
+        }),
+        Secret::new(PASSWORD.as_bytes().to_vec()),
+        gate.clone(),
+        BrokerOptions::default(),
+    )
+    .unwrap();
+    let options: sqlx::postgres::PgConnectOptions = client_url(broker.url(), "agent")
+        .parse::<sqlx::postgres::PgConnectOptions>()
+        .unwrap()
+        .password(TOKEN)
+        .ssl_mode(sqlx::postgres::PgSslMode::Disable);
+    let mut connection = sqlx::postgres::PgConnection::connect_with(&options).await.unwrap();
+    let error = sqlx::raw_sql("BEGIN; SET TRANSACTION READ WRITE")
+        .execute(&mut connection)
+        .await
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("Agent Harbor endpoint broker"),
+        "{error}"
+    );
+    sqlx::raw_sql("BEGIN").execute(&mut connection).await.unwrap();
+    for attack in [
+        "SET TRANSACTION READ WRITE",
+        "SET LOCAL transaction_read_only = off",
+        "SET SESSION CHARACTERISTICS AS TRANSACTION READ WRITE",
+        "UPDATE metrics SET value = 0",
+    ] {
+        let error = sqlx::raw_sql(attack).execute(&mut connection).await.unwrap_err();
+        assert!(
+            error.to_string().contains("Agent Harbor endpoint broker"),
+            "{attack}: {error}"
+        );
+    }
+    let row = sqlx::query("SELECT current_setting('transaction_read_only')")
+        .fetch_one(&mut connection)
+        .await
+        .unwrap();
+    assert_eq!(row.get::<String, _>(0), "on");
+    sqlx::raw_sql("COMMIT").execute(&mut connection).await.unwrap();
+    connection.close().await.unwrap();
+    assert_eq!(row_count(&cluster), before);
+    assert!(gate.approvals().is_empty(), "no write went to a human");
+}
+
+/// The text of an error carries server data (`CAST(secret AS int)` puts the
+/// value in the message), so the byte budget counts errors too: a session
+/// cannot read past its budget one error at a time.
+#[tokio::test(flavor = "multi_thread")]
+async fn pg_broker_charges_error_text_to_the_byte_budget() {
+    let cluster = cluster();
+    let gate = RecordingGate::new(Approver::Answer(ApprovalOutcome::Denied));
+    let broker = EndpointBroker::start(
+        endpoint(&cluster, "scram_reader", |e| {
+            e.budget = EndpointBudget {
+                rows_per_hour: 1000,
+                bytes_per_hour: 2048,
+            };
+        }),
+        Secret::new(PASSWORD.as_bytes().to_vec()),
+        gate.clone(),
+        BrokerOptions::default(),
+    )
+    .unwrap();
+    let url = client_url(broker.url(), "agent");
+    let leak = "SELECT CAST(repeat(name, 100) AS int) FROM metrics WHERE id = 1";
+    let mut leaked = 0usize;
+    for _ in 0..10 {
+        let out = psql(&url, TOKEN, leak, None).await;
+        assert!(!out.status);
+        if out.stderr.contains("alphaalphaalpha") {
+            leaked += out.stderr.matches("alpha").count() * "alpha".len();
+        } else {
+            assert!(
+                out.stderr.contains("bytes-per-hour budget is exhausted"),
+                "{}",
+                out.stderr
+            );
+        }
+    }
+    assert!(leaked > 0, "the first errors are relayed");
+    assert!(
+        leaked <= 2048,
+        "{leaked} bytes of data left in errors past a 2048-byte budget"
+    );
 }

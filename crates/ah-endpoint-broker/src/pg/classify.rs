@@ -32,7 +32,21 @@
 //!    `pg_*` function except a list of read-only catalog and size helpers
 //!    (`pg_terminate_backend`, `pg_read_file`, `pg_sleep`, `pg_advisory_lock`,
 //!    `pg_notify`, … are refused), is refused outright, schema-qualified or
-//!    quoted or not.
+//!    quoted or not. A `U&"…"` name is compared after its escapes are
+//!    decoded ([`super::lexer`]).
+//! 6. **No change to how the server reads text.** The lexer reads every
+//!    statement as UTF-8 with `standard_conforming_strings = on`, the values
+//!    the broker's startup packet sets; were either to change, the server
+//!    would split a later statement differently from the broker (a
+//!    backslash would end a string the broker thinks still open), so a
+//!    statement the allowlist admits could carry another. `SET` (`SESSION`
+//!    or `LOCAL`) of `standard_conforming_strings` or `client_encoding`,
+//!    `SET NAMES`, and an `UPDATE` of `pg_settings` (whose rule calls
+//!    `set_config`) are refused outright, on every endpoint, read-only or
+//!    not. `RESET` restores the startup packet's value and stays a write.
+//!    The relay also watches the server's `ParameterStatus` reports of
+//!    these settings and ends the connection if one changes anyway (a
+//!    user-defined function that calls `set_config`).
 //!
 //! This classifier is the second guard, not the only one: the broker also
 //! starts every upstream session of a read-only endpoint with
@@ -67,6 +81,12 @@ const TRANSACTION_CONTROL: &[&str] = &[
     "savepoint",
     "release",
 ];
+
+/// The settings that decide how the server reads a statement's text (rule 6),
+/// with `names` for `SET NAMES`. [`super::PgBroker`]'s relay watches the
+/// first two in the server's `ParameterStatus` reports too.
+pub const PROTECTED_SETTINGS: &[&str] =
+    &["standard_conforming_strings", "client_encoding", "names"];
 
 /// Functions refused by name.
 const REFUSED_FUNCTIONS: &[&str] = &[
@@ -330,6 +350,27 @@ fn refused_function(name: &str) -> bool {
         && !READ_ONLY_PG_FUNCTIONS.contains(&name)
 }
 
+/// The protected setting (rule 6) a statement changes, if any: the target of
+/// `SET [SESSION | LOCAL] <name>`, or `pg_settings` for an `UPDATE` that
+/// names it.
+fn protected_setting(tokens: &[Token], first_word: &str, words: &[&str]) -> Option<String> {
+    // An identifier, as the server folds it (quoted names compared without
+    // regard to case, the safe side, as for function names).
+    let name = |token: &Token| function_name(token);
+    if first_word == "set" {
+        let target = tokens
+            .iter()
+            .skip_while(|token| word(token) != Some("set"))
+            .skip(1)
+            .find(|token| !matches!(word(token), Some("session" | "local")))
+            .and_then(name)?;
+        return PROTECTED_SETTINGS.contains(&target.as_str()).then_some(target);
+    }
+    let names_pg_settings =
+        tokens.iter().any(|token| name(token).as_deref() == Some("pg_settings"));
+    (words.contains(&"update") && names_pg_settings).then(|| "pg_settings".to_string())
+}
+
 fn classify_statement(tokens: &[Token]) -> Classification {
     // A statement may be wrapped in parentheses: `(SELECT 1)`.
     let first = tokens.iter().find(|token| token.kind != TokenKind::Punct("("));
@@ -356,6 +397,15 @@ fn classify_statement(tokens: &[Token]) -> Classification {
         }
     }
     let words: Vec<&str> = tokens.iter().filter_map(word).collect();
+    if let Some(setting) = protected_setting(tokens, first_word, &words) {
+        return Classification::Refused {
+            reason: "protected-setting",
+            detail: format!(
+                "the statement changes {setting}, which decides how the server reads every \
+                 later statement, so the broker does not send it"
+            ),
+        };
+    }
     if TRANSACTION_CONTROL.contains(&first_word) {
         if words.contains(&"write") {
             return Classification::MayWrite {
@@ -544,6 +594,139 @@ mod tests {
         ] {
             assert_eq!(reason(sql), Some("refused-function"), "{sql}");
         }
+    }
+
+    /// A function name written with `U&` escapes is the function the server
+    /// calls; before the lexer decoded them, `U&"set_confi\0067"` passed as
+    /// an unknown function and turned the read-only guard off.
+    #[test]
+    fn unicode_escaped_function_names_are_refused() {
+        for sql in [
+            r#"SELECT U&"set_confi\0067"('default_transaction_read_only', 'off', false)"#,
+            r#"SELECT pg_catalog.U&"\0073et_config"('standard_conforming_strings', 'off', false)"#,
+            r#"SELECT U&"nextv\0061l"('s')"#,
+            r#"SELECT U&"pg_\+00006Cs_dir"('.')"#,
+            r#"SELECT u&"LO_\0069mport"('/etc/passwd')"#,
+        ] {
+            assert_eq!(reason(sql), Some("refused-function"), "{sql}");
+        }
+        assert_eq!(
+            reason(r#"SELECT U&"set_confi!0067" UESCAPE '!' ('a', 'b', false)"#),
+            Some("unparsable")
+        );
+    }
+
+    /// The adversarial catalogue of the SDS10 review: every statement here
+    /// writes, changes session or transaction state, has a side effect, or
+    /// changes how the server reads later text, and none may pass as
+    /// read-only.
+    #[test]
+    fn adversarial_statements_are_never_read_only() {
+        for sql in [
+            // Transaction and session characteristics.
+            "BEGIN; SET TRANSACTION READ WRITE",
+            "SET TRANSACTION READ WRITE",
+            "SET TRANSACTION ISOLATION LEVEL SERIALIZABLE, READ WRITE",
+            "SET SESSION CHARACTERISTICS AS TRANSACTION READ WRITE",
+            "SET LOCAL transaction_read_only = off",
+            "RESET ALL",
+            "RESET default_transaction_read_only",
+            "DISCARD ALL",
+            "BEGIN TRANSACTION READ WRITE",
+            "START TRANSACTION ISOLATION LEVEL READ COMMITTED READ WRITE",
+            "ROLLBACK PREPARED 'x'",
+            "PREPARE TRANSACTION 'x'",
+            // Data-modifying CTEs and select-shaped writes.
+            "WITH x AS (DELETE FROM t RETURNING *) SELECT * FROM x",
+            "WITH x AS (UPDATE t SET a = 1 RETURNING *) SELECT 1",
+            "WITH x AS (INSERT INTO t VALUES (1) RETURNING *) TABLE x",
+            "WITH x AS (SELECT 1) MERGE INTO t USING x ON true WHEN MATCHED THEN DELETE",
+            "SELECT * FROM t FOR KEY SHARE",
+            "SELECT * FROM t FOR NO KEY UPDATE NOWAIT",
+            "SELECT 1 AS a INTO TEMP stolen",
+            "CREATE TABLE stolen AS SELECT * FROM t",
+            "CREATE TEMP TABLE x AS SELECT 1",
+            "EXPLAIN ANALYZE INSERT INTO t VALUES (1)",
+            "EXPLAIN (ANALYZE true, BUFFERS) UPDATE t SET a = 1",
+            "EXPLAIN ANALYZE CREATE TABLE x AS SELECT 1",
+            "EXPLAIN ANALYZE EXECUTE p",
+            // Procedural and prepared statements, notifications.
+            "DO $$ BEGIN PERFORM 1; END $$",
+            "DO LANGUAGE plpgsql $x$ BEGIN DELETE FROM t; END $x$",
+            "CALL p(1)",
+            "PREPARE p AS SELECT 1",
+            "EXECUTE p",
+            "DEALLOCATE ALL",
+            "LISTEN ch",
+            "UNLISTEN *",
+            "NOTIFY ch, 'x'",
+            "DECLARE c CURSOR WITH HOLD FOR SELECT 1",
+            "FETCH 10 FROM c",
+            "CLOSE c",
+            "REFRESH MATERIALIZED VIEW v",
+            "CHECKPOINT",
+            "CLUSTER t",
+            "REINDEX TABLE t",
+            "ANALYZE t",
+            "COMMENT ON TABLE t IS 'x'",
+            "SECURITY LABEL ON TABLE t IS 'x'",
+            "IMPORT FOREIGN SCHEMA s FROM SERVER x INTO y",
+            "LOAD 'plugin'",
+            "SET ROLE admin",
+            "SET SESSION AUTHORIZATION admin",
+            "\"select\" 1",
+        ] {
+            assert!(reason(sql).is_some(), "{sql} passed as read-only");
+        }
+        for sql in [
+            "SELECT pg_advisory_lock(1)",
+            "SELECT pg_try_advisory_xact_lock(1)",
+            "SELECT pg_notify('ch', 'x')",
+            "SELECT lo_export(1, '/tmp/x')",
+            "SELECT lo_unlink(1)",
+            "SELECT lo_from_bytea(0, 'x')",
+            "SELECT loread(lo_open(1, 262144), 10)",
+            "SELECT pg_read_binary_file('/etc/hostname')",
+            "SELECT pg_stat_reset()",
+            "SELECT pg_switch_wal()",
+            "SELECT pg_current_xact_id()",
+            "SELECT pg_logical_emit_message(true, 'x', 'y')",
+            "SELECT currval('s'), setval('s', 1)",
+            "SELECT * FROM t WHERE id = nextval('s')",
+            "VALUES (nextval('s'))",
+            "TABLE t LIMIT (SELECT pg_sleep(1))::int",
+            "EXPLAIN ANALYZE SELECT nextval('s')",
+            "SELECT \"pg_catalog\".\"set_config\"('a', 'b', false)",
+            "SELECT dblink_connect('x')",
+            "SELECT postgres_fdw_disconnect_all()",
+            "SELECT cursor_to_xml('c', 1, false, false, '')",
+        ] {
+            assert_eq!(reason(sql), Some("refused-function"), "{sql}");
+        }
+        // The settings that decide how the server reads later statements are
+        // refused on every endpoint, not only on a read-only one: changing
+        // them would let a statement the broker reads as one string carry
+        // another.
+        for sql in [
+            "SET standard_conforming_strings = off",
+            "SET SESSION standard_conforming_strings TO off",
+            "SET LOCAL \"standard_conforming_strings\" = off",
+            "SET client_encoding = 'SJIS'",
+            "SET client_encoding TO DEFAULT",
+            "SET NAMES 'SJIS'",
+            "UPDATE pg_settings SET setting = 'off' WHERE name = 'standard_conforming_strings'",
+            "UPDATE pg_catalog.\"pg_settings\" SET setting = 'SJIS' WHERE name = 'client_encoding'",
+            "WITH x AS (UPDATE pg_settings SET setting = 'off' RETURNING 1) SELECT 1",
+        ] {
+            assert_eq!(reason(sql), Some("protected-setting"), "{sql}");
+        }
+        assert_eq!(reason("SELECT * FROM pg_settings"), None);
+        // Other settings stay writes: refused on a read-only endpoint,
+        // decided by the allowlist on a writable one.
+        assert_eq!(
+            reason("SET search_path = public"),
+            Some("statement-may-write")
+        );
     }
 
     #[test]

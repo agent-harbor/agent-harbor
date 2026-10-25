@@ -244,6 +244,24 @@ impl PgBroker {
         Ok(Some(upstream))
     }
 
+    /// Whether a `ParameterStatus` from the upstream reports a setting the
+    /// broker relies on with another value: `standard_conforming_strings`
+    /// or `client_encoding` (which the lexer assumes, [`classify`] rule 6),
+    /// or, on a read-only endpoint, `default_transaction_read_only` (which
+    /// servers since PostgreSQL 14 report). The classifier refuses every
+    /// statement that changes them; this catches what it cannot see, such
+    /// as a user-defined function that calls `set_config`.
+    fn guard_violation(&self, message: &Message) -> Option<String> {
+        let (name, value) = upstream::parameter_status(message)?;
+        let expected = match name.as_str() {
+            "standard_conforming_strings" => "on",
+            "client_encoding" => "UTF8",
+            "default_transaction_read_only" if self.endpoint.read_only => "on",
+            _ => return None,
+        };
+        (!value.eq_ignore_ascii_case(expected)).then(|| format!("{name} = {value}"))
+    }
+
     /// Decide one statement; `Err` carries the `ErrorResponse` to emit.
     async fn admit_sql(&self, sql: &[u8]) -> Result<(), Message> {
         let refusal = |sqlstate: &str, message: String| error_response(false, sqlstate, &message);
@@ -458,10 +476,18 @@ impl PgBroker {
             let (tag, len) = read_header(&mut upstream).await?;
             let wire_len = len as u64 + 5;
             match tag {
-                b'D' => {
-                    // Charge the row before reading it: a row that does not
-                    // fit is never read, let alone relayed.
-                    if let Err(exhausted) = self.ledger.try_charge(1, wire_len, Instant::now()) {
+                _ if tag != b'D' && len > MAX_UPSTREAM_MESSAGE => {
+                    return Err(WireError::Protocol("an oversized upstream message".into()));
+                }
+                // Charge a row before reading it: a row that does not fit is
+                // never read, let alone relayed. An error, a notice or a
+                // notification carries server text too (`SELECT
+                // CAST(secret AS int)` returns the value in the error), so
+                // its bytes count against the byte budget as well; else a
+                // session could read without limit one error at a time.
+                b'D' | b'E' | b'N' | b'A' => {
+                    let row = u64::from(tag == b'D');
+                    if let Err(exhausted) = self.ledger.try_charge(row, wire_len, Instant::now()) {
                         let mut event = self.event(AuditKind::Usage, false, "budget-exhausted");
                         event.rows = Some(rows);
                         event.bytes = Some(bytes);
@@ -474,7 +500,7 @@ impl PgBroker {
                         let _ = write_message(&mut client, &fatal).await;
                         return Ok(());
                     }
-                    rows += 1;
+                    rows += row;
                     bytes += wire_len;
                 }
                 b'G' | b'H' | b'W' => {
@@ -486,14 +512,31 @@ impl PgBroker {
                     let _ = write_message(&mut client, &fatal).await;
                     return Err(WireError::Protocol("the upstream started COPY".into()));
                 }
-                _ if len > MAX_UPSTREAM_MESSAGE => {
-                    return Err(WireError::Protocol("an oversized upstream message".into()));
-                }
                 _ => {}
             }
             let mut body = vec![0u8; len];
             upstream.read_exact(&mut body).await?;
             let message = Message::new(tag, body);
+            if tag == b'S' {
+                if let Some(changed) = self.guard_violation(&message) {
+                    let fatal = error_response(
+                        true,
+                        "XX000",
+                        &format!(
+                            "Agent Harbor endpoint broker: the server reports {changed}, which \
+                             the broker relies on; the connection is closed"
+                        ),
+                    );
+                    let _ = write_message(&mut client, &fatal).await;
+                    let _ = self
+                        .gate
+                        .audit(&self.event(AuditKind::Connection, false, "protected-setting"))
+                        .await;
+                    return Err(WireError::Protocol(format!(
+                        "the upstream reports {changed}"
+                    )));
+                }
+            }
             if tag == b'Z' {
                 let next = pending.lock().await.pop_front();
                 match next {

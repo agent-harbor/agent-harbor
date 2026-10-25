@@ -21,7 +21,11 @@
 //! - `U&'…'`, `B'…'`, `X'…'` and `N'…'` are strings too;
 //! - dollar quoting: `$tag$ … $tag$` with an optional tag that follows the
 //!   rules of an unquoted identifier without `$`, while `$1` is a parameter;
-//! - quoted identifiers `"…"` with `""` as the quote, and `U&"…"`;
+//! - quoted identifiers `"…"` with `""` as the quote, and `U&"…"`, whose
+//!   Unicode escapes (`\0061`, `\+000061`) are decoded as the server decodes
+//!   them, so `U&"set_confi\0067"` is read as the `set_config` the server
+//!   calls. A `UESCAPE` clause, which changes the escape character, is
+//!   refused rather than interpreted;
 //! - unquoted identifiers may contain any byte at or above `0x80`, as the
 //!   server treats them as letters.
 //!
@@ -106,6 +110,8 @@ pub fn lex(sql: &str) -> Result<Vec<Token>, LexError> {
     let bytes = sql.as_bytes();
     let mut tokens = Vec::new();
     let mut i = 0usize;
+    // Whether the last token was a `U&` literal (see `UESCAPE` below).
+    let mut after_unicode_literal = false;
     while i < bytes.len() {
         let byte = bytes[i];
         if is_space(byte) {
@@ -127,9 +133,14 @@ pub fn lex(sql: &str) -> Result<Vec<Token>, LexError> {
         // U&"…". The prefix must touch the quote.
         if let Some((kind, end)) = prefixed_literal(bytes, i)? {
             tokens.push(Token { kind, start, end });
+            after_unicode_literal = byte.eq_ignore_ascii_case(&b'u');
             i = end;
             continue;
         }
+        // `U&"…" UESCAPE '!'` names another escape character for the literal
+        // before it. The broker decodes only the default one, so a literal it
+        // could read differently from the server is refused.
+        let unicode_literal_before = std::mem::take(&mut after_unicode_literal);
         match byte {
             b'\'' => {
                 let end = skip_standard_string(bytes, i + 1)?;
@@ -249,8 +260,14 @@ pub fn lex(sql: &str) -> Result<Vec<Token>, LexError> {
                 while end < bytes.len() && is_ident_continue(bytes[end]) {
                     end += 1;
                 }
+                let word = sql[i..end].to_ascii_lowercase();
+                if unicode_literal_before && word == "uescape" {
+                    return Err(LexError(
+                        "a UESCAPE clause, which the broker does not interpret".into(),
+                    ));
+                }
                 tokens.push(Token {
-                    kind: TokenKind::Word(sql[i..end].to_ascii_lowercase()),
+                    kind: TokenKind::Word(word),
                     start,
                     end,
                 });
@@ -356,10 +373,65 @@ fn prefixed_literal(bytes: &[u8], i: usize) -> Result<Option<(TokenKind, usize)>
         ))),
         (Some(b'u'), Some(b'&'), Some(b'"')) => {
             let (name, end) = quoted_identifier(bytes, i + 3)?;
-            Ok(Some((TokenKind::QuotedIdent(name), end)))
+            Ok(Some((
+                TokenKind::QuotedIdent(decode_unicode_escapes(&name)?),
+                end,
+            )))
         }
         _ => Ok(None),
     }
+}
+
+/// Decode the escapes of a `U&"…"` identifier with the default escape
+/// character, as the server does
+/// (<https://www.postgresql.org/docs/current/sql-syntax-lexical.html#SQL-SYNTAX-IDENTIFIERS-UESCAPE>):
+/// `\XXXX` and `\+XXXXXX` are code points in hex (a UTF-16 surrogate pair
+/// written as two escapes is one code point), and `\\` is a backslash. Any
+/// other use of the escape character, NUL, an invalid code point and a lone
+/// surrogate are errors, as they are to the server.
+fn decode_unicode_escapes(name: &str) -> Result<String, LexError> {
+    let invalid = || LexError("an invalid Unicode escape in a U& identifier".into());
+    let chars: Vec<char> = name.chars().collect();
+    let hex = |at: usize, len: usize| -> Option<u32> {
+        let digits = chars.get(at..at + len)?;
+        if !digits.iter().all(char::is_ascii_hexdigit) {
+            return None;
+        }
+        u32::from_str_radix(&digits.iter().collect::<String>(), 16).ok()
+    };
+    let mut out = String::with_capacity(name.len());
+    let mut i = 0usize;
+    let mut high_surrogate: Option<u32> = None;
+    while i < chars.len() {
+        if chars[i] != '\\' || chars.get(i + 1) == Some(&'\\') {
+            if high_surrogate.is_some() {
+                return Err(invalid());
+            }
+            out.push(chars[i]);
+            // `\\` is one backslash.
+            i += if chars[i] == '\\' { 2 } else { 1 };
+            continue;
+        }
+        let (code, len) = if chars.get(i + 1) == Some(&'+') {
+            (hex(i + 2, 6).ok_or_else(invalid)?, 8)
+        } else {
+            (hex(i + 1, 4).ok_or_else(invalid)?, 5)
+        };
+        i += len;
+        match (high_surrogate.take(), code) {
+            (None, 0xD800..=0xDBFF) => high_surrogate = Some(code),
+            (Some(high), 0xDC00..=0xDFFF) => {
+                let combined = 0x10000 + ((high - 0xD800) << 10) + (code - 0xDC00);
+                out.push(char::from_u32(combined).ok_or_else(invalid)?);
+            }
+            (Some(_), _) | (None, 0 | 0xDC00..=0xDFFF) => return Err(invalid()),
+            (None, code) => out.push(char::from_u32(code).ok_or_else(invalid)?),
+        }
+    }
+    if high_surrogate.is_some() {
+        return Err(invalid());
+    }
+    Ok(out)
 }
 
 /// A dollar-quoted string starting at `i` (`$`): `Ok(None)` when `$` does
@@ -535,5 +607,39 @@ mod tests {
             words("SELECT naïve FROM t"),
             ["select", "naïve", "from", "t"]
         );
+    }
+
+    /// `U&` identifiers are decoded as the server decodes them, so a
+    /// function name cannot hide behind an escape; a `UESCAPE` clause, which
+    /// would change the escape character, is refused.
+    #[test]
+    fn unicode_escaped_identifiers_are_decoded_and_uescape_is_refused() {
+        let decoded = |sql: &str| {
+            lex(sql)
+                .unwrap()
+                .into_iter()
+                .find_map(|token| match token.kind {
+                    TokenKind::QuotedIdent(name) => Some(name),
+                    _ => None,
+                })
+                .unwrap()
+        };
+        assert_eq!(decoded(r#"SELECT U&"set_confi\0067"(1)"#), "set_config");
+        assert_eq!(decoded(r#"SELECT u&"\+00006Eextval"(1)"#), "nextval");
+        assert_eq!(decoded(r#"SELECT U&"a\\b""#), r"a\b");
+        assert_eq!(decoded(r#"SELECT U&"\D83D\DE00""#), "\u{1F600}");
+        for bad in [
+            r#"SELECT U&"\00""#,
+            r#"SELECT U&"\x""#,
+            r#"SELECT U&"\D83D""#,
+            r#"SELECT U&"\DE00""#,
+            r#"SELECT U&"\0000""#,
+            r#"SELECT U&"!0061" UESCAPE '!'"#,
+            r#"SELECT U&'!0061' /* c */ uescape '!'"#,
+        ] {
+            assert!(lex(bad).is_err(), "{bad}");
+        }
+        // UESCAPE is special only after a U& literal.
+        assert!(lex("SELECT uescape FROM t").is_ok());
     }
 }
