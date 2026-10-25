@@ -1970,6 +1970,7 @@ mod tests {
     /// @spec specs/Communication-Channels.md
     /// @spec specs/Agent-Feedback.md
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_the_originating_channel_is_recorded_on_the_request_rather_than_inferred() {
         let (state, tenant) = origin_fixture().await;
         let launcher = ChannelOrigin::surface(builtin_channel::LAUNCHER);
@@ -2039,6 +2040,7 @@ mod tests {
     /// without an explicit origin, and writes nothing: the missing thing is
     /// the task, not its channel.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn a_request_for_an_unknown_task_is_not_found_rather_than_originless() {
         let (state, tenant) = origin_fixture().await;
         for origin in [None, Some(ChannelOrigin::surface(builtin_channel::TRAY))] {
@@ -2106,6 +2108,7 @@ mod tests {
     /// @spec specs/Design-First-Product-Development.md
     /// @spec specs/Agent-Feedback.md
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_creating_a_derived_request_without_the_disclaimer_is_refused() {
         use ah_rest_api_contract::DERIVED_MOCKUP_DISCLAIMER;
         use axum::http::StatusCode;

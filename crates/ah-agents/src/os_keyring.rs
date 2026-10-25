@@ -638,6 +638,7 @@ mod tests {
     };
 
     #[test]
+    #[serial_test::parallel(env)]
     fn go_keyring_values_decode() {
         let plain = r#"{"token":{"access_token":"fixture"}}"#;
         assert_eq!(decode_go_keyring_value(plain).as_deref(), Ok(plain));
@@ -672,6 +673,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn keyring_secret_debug_is_redacted() {
         let secret = KeyringSecret::new("fixture-secret-value");
         let rendered = format!("{secret:?} {:?}", KeyringLookup::Found(secret.clone()));
@@ -715,6 +717,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn entry_display_names_service_and_account() {
         assert_eq!(
             ENTRY.to_string(),
@@ -728,6 +731,7 @@ mod tests {
     /// justified because the real `security` reads the user's login Keychain.
     #[cfg(unix)]
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn security_cli_backend_parses_found_missing_and_failure() {
         use std::os::unix::fs::PermissionsExt as _;
         let dir = tempfile::tempdir().expect("tempdir");

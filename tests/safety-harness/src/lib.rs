@@ -1700,7 +1700,9 @@ impl SandboxedCommand<'_> {
         // kills the child at `limit`, and the case's watchdog kills the whole
         // tree shortly after if that did not finish the job. Giving them the
         // same deadline would make which one fired a race, and the case's
-        // verdict is the louder report of the two.
+        // verdict is the louder report of the two. Layer 7 is Linux-only
+        // (`bounded`); elsewhere the launch's own bound is the only one.
+        #[cfg(target_os = "linux")]
         let case = match harness.containment.as_ref() {
             Some(containment) => Some(containment.open(&name, limit + CASE_GRACE).map_err(refuse)?),
             // An establishment without layer 7 (the S1 entry point, which
@@ -1715,17 +1717,22 @@ impl SandboxedCommand<'_> {
         // A second `verify_tree_is_contained` here would only widen the
         // window in which a short-lived child can exit before it is looked
         // for; the case's own survivor check closes the launch out.
+        #[cfg(target_os = "linux")]
         let adopt = |pid: u32| match case.as_ref() {
             Some(case) => case.adopt(pid),
             None => Ok(()),
         };
+        #[cfg(not(target_os = "linux"))]
+        let adopt = |_pid: u32| Ok(());
         let output =
             sandbox::run_bounded_adopting(command, &harness.layout.preflight, limit, &adopt)
                 .map_err(|e| refuse(format!("launch `{name}`: {e}")));
         // The case is finished whatever the launch did, so a failed launch
         // cannot leave its tree running either.
+        #[cfg(target_os = "linux")]
         let report = case.map(BoundedCase::finish);
         let output = output?;
+        #[cfg(target_os = "linux")]
         if let Some(report) = report {
             report.verdict().map_err(refuse)?;
         }

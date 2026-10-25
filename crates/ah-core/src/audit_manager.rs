@@ -453,6 +453,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_audit_manager_config_defaults() {
         let config = AuditManagerConfig::default();
         assert!(config.session_id.is_none());
@@ -462,12 +463,14 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_audit_manager_config_for_session() {
         let config = AuditManagerConfig::for_session("test-session");
         assert_eq!(config.session_id, Some("test-session".to_string()));
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_audit_manager_config_builder() {
         let config = AuditManagerConfig::for_session("session-1")
             .with_batch_size(50)
@@ -481,6 +484,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_convert_audit_entry_fs_access() {
         let db = setup_test_db().await;
         let config = AuditManagerConfig::for_session("session-1");
@@ -511,6 +515,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_convert_audit_entry_allowed() {
         let db = setup_test_db().await;
         let config = AuditManagerConfig::for_session("session-2");
@@ -535,6 +540,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_convert_audit_entry_unknown_event_type() {
         let db = setup_test_db().await;
         let config = AuditManagerConfig::default();
@@ -564,6 +570,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_convert_audit_entry_missing_fields() {
         let db = setup_test_db().await;
         let config = AuditManagerConfig::default();
@@ -585,6 +592,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_audit_manager_subscribe() {
         let db = setup_test_db().await;
         let config = AuditManagerConfig::default();
@@ -596,6 +604,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_audit_manager_subscribe_disabled() {
         let db = setup_test_db().await;
         let config = AuditManagerConfig::default().with_streaming(false);
@@ -607,6 +616,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_audit_manager_run_and_flush() {
         let db = setup_test_db().await;
         let config = AuditManagerConfig::for_session("test-session")
@@ -661,6 +671,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_audit_query_list_denied() {
         let db = setup_test_db().await;
 
@@ -709,6 +720,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_audit_query_stats() {
         let db = setup_test_db().await;
 

@@ -208,6 +208,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[serial_test::parallel(env)]
     fn fields_round_trip_every_wire_type_and_skip_unknown_ones() {
         let mut message = Vec::new();
         varint_field(&mut message, 26, 1_700_000_000_000);
@@ -235,6 +236,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn malformed_messages_are_refused() {
         // A length past the end.
         assert_eq!(fields(&[(1 << 3) | 2, 5, b'a']), Err(WireError::Truncated));

@@ -113,6 +113,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[serial_test::parallel(env)]
     fn a_session_s_report_file_sits_in_its_recording_directory() {
         let root = Path::new("/state/recordings");
         assert_eq!(
@@ -128,6 +129,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn an_id_that_would_leave_the_recordings_root_has_no_report_file() {
         let root = Path::new("/state/recordings");
         for hostile in ["", ".", "..", "a/b", "a\\b", "../x", "/abs", "a\0b"] {

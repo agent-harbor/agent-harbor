@@ -1175,6 +1175,7 @@ mod persisted_draft_tests {
     use super::*;
 
     #[test]
+    #[serial_test::parallel(env)]
     fn persisted_draft_decoder_accepts_legacy_and_maps_versioned_agents() {
         assert!(
             agent_choices_from_persisted_draft("[]")
@@ -1193,6 +1194,7 @@ mod persisted_draft_tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn persisted_draft_decoder_fails_closed_for_unknown_agents_and_malformed_values() {
         assert!(
             agent_choices_from_persisted_draft(

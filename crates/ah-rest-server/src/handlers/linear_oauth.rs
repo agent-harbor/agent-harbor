@@ -783,6 +783,7 @@ mod tests {
     use super::scope_contains_actor_app;
 
     #[test]
+    #[serial_test::parallel(env)]
     fn scope_actor_app_detection() {
         assert!(scope_contains_actor_app("read write actor=app"));
         assert!(scope_contains_actor_app("read+write+actor=app"));

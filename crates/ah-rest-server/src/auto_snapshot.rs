@@ -802,6 +802,7 @@ leaked_readonly_mounts={leaked:?}"
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn cleanup_waits_for_registered_snapshot_and_rejects_late_work() {
         let session_id = format!(
             "snapshot-lifecycle-{}",
@@ -881,6 +882,7 @@ leaked_readonly_mounts={leaked:?}"
     /// capability detection and uses `GitProvider` directly) — so the test
     /// works regardless of whether AgentHarborFS is also available on the host.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn automatic_snapshot_diff_captures_new_untracked_file() {
         let session_id = format!(
             "auto-snapshot-untracked-{}",
@@ -979,6 +981,7 @@ leaked_readonly_mounts={leaked:?}"
     /// Ordinary source-state requests stay tracked-only, while automatic
     /// snapshots override that policy and retain ignored mutable state.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn automatic_snapshot_diff_captures_ignored_file_without_changing_default_scope() {
         let session_id = format!(
             "auto-snapshot-ignored-{}",

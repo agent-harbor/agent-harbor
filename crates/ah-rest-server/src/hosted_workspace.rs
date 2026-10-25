@@ -690,6 +690,7 @@ mod tests {
     /// any server, and an empty, relative, `..`-climbing or control-character
     /// path is refused before anything reaches an executor.
     #[test]
+    #[serial_test::parallel(env)]
     fn a_hosted_workspace_path_is_checked_lexically_for_any_executor_platform() {
         for accepted in [
             "/home/agent/repo",

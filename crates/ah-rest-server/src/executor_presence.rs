@@ -1544,6 +1544,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn fresh_state_is_available() {
         let now = Instant::now();
         let s = PresenceState::newly_available(now);
@@ -1553,6 +1554,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn heartbeat_keeps_available() {
         let now = Instant::now();
         let s = PresenceState::newly_available(now);
@@ -1563,6 +1565,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn tick_past_degraded_threshold_moves_to_degraded() {
         let cfg = cfg_tests();
         let now = Instant::now();
@@ -1574,6 +1577,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn tick_past_lost_threshold_moves_to_lost_and_sets_entered() {
         let cfg = cfg_tests();
         let now = Instant::now();
@@ -1590,6 +1594,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn heartbeat_from_degraded_returns_to_available() {
         let cfg = cfg_tests();
         let now = Instant::now();
@@ -1603,6 +1608,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn tick_past_reattach_window_moves_to_reaped() {
         let cfg = cfg_tests();
         let now = Instant::now();
@@ -1621,6 +1627,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn resume_with_same_svid_in_lost_returns_to_available() {
         let cfg = cfg_tests();
         let now = Instant::now();
@@ -1654,6 +1661,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn reaped_is_terminal() {
         let cfg = cfg_tests();
         let now = Instant::now();
@@ -1674,6 +1682,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn reap_actions_apply_policy_per_session() {
         let sessions = vec![
             SessionEntry {
@@ -1726,6 +1735,7 @@ mod tests {
     /// alone, the second registration replaced the first, org B's heartbeats
     /// kept org A's row alive, and org B's disconnect dropped org A's row.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn two_orgs_under_one_executor_id_keep_independent_presence_rows() {
         let cfg = cfg_tests();
         let registry = ExecutorPresenceRegistry::new(cfg);
@@ -1830,6 +1840,7 @@ mod tests {
     /// lookup falls back to an untenanted binding but never to another
     /// organization's.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn an_org_lookup_falls_back_to_an_untenanted_binding_only() {
         let registry = ExecutorPresenceRegistry::new(cfg_tests());
         let now = Instant::now();

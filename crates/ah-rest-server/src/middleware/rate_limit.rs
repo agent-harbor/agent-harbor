@@ -264,6 +264,7 @@ mod tests {
     // =========================================================================
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_rate_limit_bucket_isolation() {
         // Create a rate limiter with a low limit for testing
         let config = RateLimitConfig {
@@ -317,6 +318,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_rate_limit_key_format_with_tenant() {
         let tenant =
             TenantContext::new(TenantId::new("123e4567-e89b-12d3-a456-426614174000").unwrap());
@@ -330,12 +332,14 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_rate_limit_key_format_without_tenant() {
         let key = RateLimitState::build_rate_limit_key(None, "10.0.0.1");
         assert_eq!(key, "ip:10.0.0.1");
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_rate_limit_sliding_window() {
         let config = RateLimitConfig {
             requests_per_minute: 3,
@@ -358,6 +362,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_rate_limit_independent_keys() {
         let config = RateLimitConfig {
             requests_per_minute: 2,
@@ -383,6 +388,7 @@ mod tests {
     /// by client IP even though the tenant middleware gave them the default
     /// tenant context; other routes keep the tenant key.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_inbound_email_routes_fall_back_to_client_ip() {
         let state = RateLimitState::new(RateLimitConfig::default());
         let headers = axum::http::HeaderMap::new();
@@ -407,6 +413,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_default_tenant_isolation() {
         // Test that default tenant (tenant zero) has its own bucket
         let config = RateLimitConfig {

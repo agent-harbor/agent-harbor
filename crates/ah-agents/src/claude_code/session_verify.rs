@@ -1063,6 +1063,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn markers_are_the_first_and_last_messages_with_text() {
         let lines = [
             json!({"type": "summary", "summary": "title"}).to_string(),
@@ -1098,6 +1099,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn requests_must_carry_both_markers_in_one_request() {
         let markers = SessionMarkers {
             first_message: "FIRST".into(),
@@ -1172,6 +1174,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn hardening_flags_come_from_help_and_shape_the_command() {
         let help = "  --bare      Minimal mode\n  --strict-mcp-config  Only\n  --setting-sources <sources>  x\n  --settings <file-or-json>\n";
         let flags = ClaudeHardeningFlags::from_help(help);
@@ -1233,6 +1236,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    #[serial_test::parallel(env)]
     async fn endpoint_records_requests_and_answers_streamed_and_plain() {
         let endpoint = VerifyEndpoint::start().await.unwrap();
         let url = endpoint.url.clone();
@@ -1527,6 +1531,7 @@ mod tests {
     /// hanging `ah session migrate --verify`.
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread")]
+    #[serial_test::parallel(env)]
     async fn a_hanging_claude_is_killed_at_the_timeout_and_fails_verification() {
         let dir = tempfile::tempdir().unwrap();
         let cwd = dir.path().join("work");
@@ -1592,6 +1597,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn proxied_hosts_are_reduced_to_the_host() {
         assert_eq!(
             proxied_host("CONNECT api.example.com:443 HTTP/1.1\r\nHost: x\r\n"),
@@ -1608,6 +1614,7 @@ mod tests {
     /// Managed settings that set routing, credentials or proxies in `env`, or
     /// that cannot be read, are found; harmless ones are not.
     #[test]
+    #[serial_test::parallel(env)]
     fn routing_managed_settings_are_found() {
         assert_eq!(
             managed_settings_routing(

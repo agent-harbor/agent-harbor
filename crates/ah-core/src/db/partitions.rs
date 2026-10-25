@@ -266,6 +266,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_sanitize_tenant_id() {
         let org_id = TenantId::new("123e4567-e89b-12d3-a456-426614174000").unwrap();
         let sanitized = sanitize_tenant_id(&org_id);
@@ -274,6 +275,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_sanitize_default_tenant() {
         let org_id = TenantId::default();
         let sanitized = sanitize_tenant_id(&org_id);
@@ -281,6 +283,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_partition_name_for_tenant() {
         let org_id = TenantId::new("123e4567-e89b-12d3-a456-426614174000").unwrap();
 
@@ -301,6 +304,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_partition_name_for_default_tenant() {
         let org_id = TenantId::default();
         let name = partition_name_for_tenant(&org_id, "tasks");
@@ -308,6 +312,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_partition_name_is_valid_postgres_identifier() {
         let org_id = TenantId::new("123e4567-e89b-12d3-a456-426614174000").unwrap();
         let name = partition_name_for_tenant(&org_id, "tasks");

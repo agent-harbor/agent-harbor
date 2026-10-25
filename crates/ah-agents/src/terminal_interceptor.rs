@@ -502,6 +502,7 @@ mod tests {
 
     /// Verifies non-terminal messages return None from intercept.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_intercept_non_terminal_returns_none() {
         // Create a non-terminal message
         let message = json!({
@@ -549,6 +550,7 @@ mod tests {
 
     /// Verifies SessionHandler returns SandboxCommandStarted event data.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_session_handler_on_execution_start() {
         // Create a SessionHandler
         let mut handler = SessionHandler;
@@ -589,6 +591,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn terminal_executor_error_display_preserves_context_chain() {
         let error = TerminalInterceptError::ExecutorError(format!(
             "{:#}",
@@ -603,6 +606,7 @@ mod tests {
 
     /// Verifies AccessPointHandler rewrites params to ah command.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_access_point_handler_on_execution_start() {
         // Create an AccessPointHandler
         let follower_command = PathBuf::from("/opt/agent-harbor/bin/ah");
@@ -647,6 +651,7 @@ mod tests {
     /// Requires Unix PTY support (PassthroughRecorder uses Unix domain sockets and PTY).
     #[cfg(unix)]
     #[test]
+    #[serial_test::parallel(env)]
     fn test_intercept_result_has_handler_data() {
         // Create a terminal/create message
         let message = json!({
@@ -730,6 +735,7 @@ mod tests {
     /// another's terminal commands.
     #[cfg(unix)]
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn relative_cwd_is_workspace_scoped_without_process_cwd_drift() {
         use std::fmt::Write as _;
 

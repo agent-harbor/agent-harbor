@@ -616,6 +616,7 @@ mod tests {
 
     /// Verifies new pool is empty with zero sessions.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_pool_creation() {
         let pool = AcpAgentPool::new();
         assert!(pool.is_empty());
@@ -625,6 +626,7 @@ mod tests {
 
     /// Verifies Default trait creates an empty pool.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_pool_default() {
         let pool = AcpAgentPool::default();
         assert!(pool.is_empty());
@@ -632,6 +634,7 @@ mod tests {
 
     /// Verifies session creation adds a new session to the pool.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_create_session() {
         let mut pool = AcpAgentPool::new();
         let config = create_test_config();
@@ -654,6 +657,7 @@ mod tests {
 
     /// Verifies sessions can be retrieved by ID (mutable and immutable).
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_get_session() {
         let mut pool = AcpAgentPool::new();
         let config = create_test_config();
@@ -678,6 +682,7 @@ mod tests {
 
     /// Verifies session removal decrements pool size correctly.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_remove_session() {
         let mut pool = AcpAgentPool::new();
         let config = create_test_config();
@@ -695,6 +700,7 @@ mod tests {
 
     /// Verifies pool can manage multiple concurrent sessions.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_multiple_sessions() {
         let mut pool = AcpAgentPool::new();
 
@@ -721,6 +727,7 @@ mod tests {
 
     /// Verifies polling empty pool returns no events.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_poll_all_events_empty() {
         let mut pool = AcpAgentPool::new();
         let events = pool.poll_all_events();
@@ -729,6 +736,7 @@ mod tests {
 
     /// Verifies waiting on empty pool returns false immediately.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_wait_for_events_empty_pool() {
         let pool = AcpAgentPool::new();
         let result = pool.wait_for_events().await;

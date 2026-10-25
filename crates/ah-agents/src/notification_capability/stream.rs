@@ -219,6 +219,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn the_command_names_the_session_and_database_and_runs_as_the_sessions_own_reader() {
         let command = monitor_command(Path::new("/opt/ah/bin/ah"), &binding());
         assert_eq!(
@@ -235,6 +236,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn only_a_verified_stream_tool_yields_a_bootstrap() {
         let ah = Path::new("/opt/ah/bin/ah");
         let verified = notification_capability(&AgentType::ClaudeCode, Some("2.1.272"));
@@ -275,6 +277,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn the_launch_allows_exactly_the_bound_command_under_the_shell_tool() {
         let ah = Path::new("/opt/ah (beta)/bin/ah");
         let verified = notification_capability(&AgentType::ClaudeCode, Some("2.1.272"));

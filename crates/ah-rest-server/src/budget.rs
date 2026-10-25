@@ -734,6 +734,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn a_task_with_no_budget_label_is_uncapped() {
         assert_eq!(BudgetCeiling::from_labels(&labels(&[])), Ok(None));
         // Uncapped admits anything, including work larger than any total.
@@ -744,6 +745,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn the_ceiling_is_read_from_the_typed_create_task_field() {
         let ceiling = BudgetCeiling::from_request(Some(&TaskBudget {
             unit: BudgetUnit::Tokens,
@@ -759,6 +761,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn a_typed_ceiling_that_cannot_be_read_refuses_the_task() {
         // Non-finite and negative totals are caller mistakes, not uncapped
         // tasks. Every one of these is an `Err`, never `Ok(None)` — the whole
@@ -793,6 +796,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn a_misspelled_field_inside_the_budget_object_is_fatal() {
         // The typed field's `deny_unknown_fields` is what makes this a refusal
         // rather than a ceiling of nothing. Asserted on the CONTRACT type,
@@ -816,6 +820,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn an_unknown_agent_harbor_label_is_refused_rather_than_ignored() {
         // The GENERAL form of the M27 defect. Silent-ignore is the mechanism;
         // the budget key was one instance of it.
@@ -851,6 +856,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn a_misspelled_budget_label_key_is_refused_rather_than_uncapping_the_task() {
         // THE M27 SECURITY PROPERTY, at the unit. Under M17 every one of these
         // returned `Ok(None)` from `from_labels` and produced a task with no
@@ -878,6 +884,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn a_top_level_key_aiming_at_budget_and_missing_is_caught() {
         for near_miss in [
             "budgt",
@@ -897,6 +904,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn known_top_level_field_names_do_not_trip_the_budget_guard() {
         // The near-miss guard is a heuristic, so the thing that keeps it honest
         // is this list: every field `CreateTaskRequest` actually has must pass
@@ -944,6 +952,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn the_typed_ceiling_round_trips_through_the_labels_it_is_stamped_onto() {
         // The durability half. M27 changed where the ceiling COMES FROM; it
         // still lives on the task's own sessions afterwards, so a daemon
@@ -970,6 +979,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn the_ceiling_is_read_back_from_the_labels_creation_stamped() {
         let ceiling = BudgetCeiling::from_labels(&labels(&[("agentHarbor.budgetTotal", "250000")]))
             .expect("parses")
@@ -984,6 +994,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn a_malformed_ceiling_is_refused_rather_than_ignored() {
         // Silently ignoring it would tell a caller who asked for a bound that
         // they had one.
@@ -1018,6 +1029,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn reserved_holds_a_per_role_estimate_and_settles_to_actual() {
         let ceiling = BudgetCeiling {
             unit: BudgetUnit::Tokens,
@@ -1056,6 +1068,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn an_in_flight_session_past_its_estimate_does_not_double_count() {
         let ceiling = BudgetCeiling {
             unit: BudgetUnit::Tokens,
@@ -1076,6 +1089,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn admission_reads_remaining_minus_reserved() {
         let ceiling = BudgetCeiling {
             unit: BudgetUnit::Tokens,
@@ -1107,6 +1121,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn asks_and_sessions_are_reported_separately() {
         let ceiling = BudgetCeiling {
             unit: BudgetUnit::Tokens,
@@ -1137,6 +1152,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn a_usd_reservation_is_priced_at_the_sessions_model_and_an_unpriced_one_refused() {
         // 40k reviewer tokens: 36k at Opus 5.5's $4 input, 4k at its $20 output.
         let estimate =
@@ -1154,6 +1170,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn an_execution_role_reserves_nothing_in_either_unit_on_any_model() {
         // An operation's execution session records a placeholder agent whose
         // model it never runs. Under a usd ceiling that model may be unpriced;
@@ -1172,6 +1189,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn usd_spend_prices_each_request_by_tier_and_flags_what_it_cannot_price() {
         let request = |model: &str, usage: ah_rest_api_contract::TokenUsage| {
             SessionEvent::LlmRequest(ah_rest_api_contract::SessionLlmRequestEvent {

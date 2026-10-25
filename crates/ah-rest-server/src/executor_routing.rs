@@ -1438,6 +1438,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn typed_client_unwraps_session_diff() {
         let client: Arc<dyn ExecutorPullClient> = Arc::new(StubClient {
             diff: SessionDiffPayload {
@@ -1458,6 +1459,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn durable_router_reuses_stable_execute_command_across_replica_reentry() {
         let db = Database::open_in_memory().await.expect("database");
         let tenant = TenantContext::default();
@@ -1590,6 +1592,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn static_router_returns_executor_route() {
         let router = StaticExecutorRouter::new();
         let client: Arc<dyn ExecutorPullClient> = Arc::new(StubClient {
@@ -1615,6 +1618,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn router_returns_none_for_unknown_session() {
         let router = StaticExecutorRouter::new();
         assert!(router.route_session("no-such-session").await.is_none());
@@ -1625,6 +1629,7 @@ mod tests {
     /// unrelated routes (other executors + server-resident routes)
     /// alone. The return value is the number of routes removed.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn forget_routes_for_executor_drops_matching_routes() {
         let router = StaticExecutorRouter::new();
         let stub: Arc<dyn ExecutorPullClient> = Arc::new(StubClient {
@@ -1678,6 +1683,7 @@ mod tests {
     /// only org B's routes (and a route bound to no organization) under the
     /// id are dropped; org A's route keeps resolving to its executor.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn forget_routes_for_executor_keeps_another_orgs_routes_under_the_same_id() {
         let router = StaticExecutorRouter::new();
         let stub: Arc<dyn ExecutorPullClient> = Arc::new(StubClient {
@@ -1726,6 +1732,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn alias_route_with_tenant_records_executor_session_and_tenant() {
         let router = StaticExecutorRouter::new();
         let stub: Arc<dyn ExecutorPullClient> = Arc::new(StubClient {
@@ -1770,6 +1777,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn conditional_forget_preserves_alias_rebound_to_new_executor() {
         let router = StaticExecutorRouter::new();
         let stub: Arc<dyn ExecutorPullClient> = Arc::new(StubClient {
@@ -1821,6 +1829,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn exact_binding_forget_preserves_alias_rebound_to_new_child_on_same_executor() {
         let router = StaticExecutorRouter::new();
         let stub: Arc<dyn ExecutorPullClient> = Arc::new(StubClient {
@@ -1883,6 +1892,7 @@ mod tests {
     /// single-use reference; a request without credentials is unchanged; a
     /// credentialed request without a key is refused rather than carried.
     #[test]
+    #[serial_test::parallel(env)]
     fn credentials_move_behind_a_reference_or_the_dispatch_is_refused() {
         let key = ah_local_db::ExecutorCredentialKey::from_bytes(&[0x61; 32]).expect("key");
         let binding = ah_local_db::GrantBinding {

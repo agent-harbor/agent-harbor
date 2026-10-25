@@ -444,6 +444,7 @@ mod tests {
     use std::io::Write;
 
     #[test]
+    #[serial_test::parallel(env)]
     fn a_relocated_absolute_gitfile_names_the_clones_git_dir_and_only_reads_alternates() {
         let fixture = tempfile::tempdir().unwrap();
         let source = fixture.path().join("source");
@@ -562,6 +563,7 @@ mod tests {
     /// The workspace captures both the member and its relative Git links;
     /// relocation leaves links already confined to the snapshot untouched.
     #[test]
+    #[serial_test::parallel(env)]
     fn repo_tool_metadata_and_worktrees_share_the_workspace_boundary() {
         let fixture = tempfile::tempdir().unwrap();
         let source = fixture.path().join("source");
@@ -590,6 +592,7 @@ mod tests {
     /// A `.git` marker git cannot open must not fall through to an enclosing
     /// repository: that is the dangling-symlink review workspace.
     #[test]
+    #[serial_test::parallel(env)]
     fn a_dangling_git_link_is_refused_not_resolved_to_an_enclosing_repository() {
         let fixture = tempfile::tempdir().unwrap();
         let outer = fixture.path().join("outer");
@@ -607,6 +610,7 @@ mod tests {
     /// A declared workspace includes all its members but not a repository
     /// beside it. Without a marker, a lone repository is its own boundary.
     #[test]
+    #[serial_test::parallel(env)]
     fn the_nearest_workspace_marker_bounds_the_repository() {
         let fixture = tempfile::tempdir().unwrap();
         let m = fixture.path().join("m");
@@ -637,6 +641,7 @@ mod tests {
     /// A metadata symlink other than the ones `relocate` rewrites (`.git`,
     /// `commondir`, `gitdir`, `objects`) that reaches the live tree is refused.
     #[test]
+    #[serial_test::parallel(env)]
     fn a_metadata_link_that_leaves_the_snapshot_is_refused() {
         let fixture = tempfile::tempdir().unwrap();
         let repo = fixture.path().join("x");
@@ -720,6 +725,7 @@ mod tests {
 
     /// Inside `.git` Git reports no worktree; that is refused, not widened.
     #[test]
+    #[serial_test::parallel(env)]
     fn a_launch_inside_a_git_directory_is_refused() {
         let fixture = tempfile::tempdir().unwrap();
         git(fixture.path(), &["init", "-q"]).unwrap();

@@ -746,6 +746,7 @@ mod tests {
     /// Every row of Fleet-Session-Archive.md §3's action table, plus the
     /// converter-version and prefix-stability rules.
     #[test]
+    #[serial_test::parallel(env)]
     fn decide_follows_the_native_file_check_table() {
         let stored = Stored {
             converter_version: 2,
@@ -771,6 +772,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn validation_refuses_malformed_registrations() {
         let ok = request(1, 10, None, true);
         assert!(validate_request(&ok).is_ok());

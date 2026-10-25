@@ -1130,6 +1130,7 @@ mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
 
     #[test]
+    #[serial_test::parallel(env)]
     fn zfs_list_row_parses_and_skips_malformed() {
         assert_eq!(
             parse_zfs_list_row("pool/home-ah_branch_branch-abc\t/tmp/ah-zfs-clones/x\tno"),
@@ -1148,6 +1149,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn unmounted_clone_remediation_targets_the_dormant_clone() {
         let rows = vec![
             ZfsListRow {
@@ -1185,6 +1187,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn unmounted_clone_remediation_is_silent_when_the_path_exists() {
         let dir = tempfile::tempdir().expect("tempdir");
         // Even if a row would match by prefix, an existing path needs no hint.
@@ -1411,6 +1414,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn rest_zfs_resume_lifetime_survives_transient_handle_until_session_stops() {
         let mut log =
             TestLog::new("rest-zfs-resume-lifetime-survives-transient-handle-until-session-stops");
@@ -1475,6 +1479,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn rest_zfs_resume_cleanup_remains_retryable_without_absence_confirmation() {
         let mut log =
             TestLog::new("rest-zfs-resume-cleanup-remains-retryable-without-absence-confirmation");
@@ -1505,6 +1510,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn rest_zfs_resume_terminal_replay_requires_confirmed_absence_without_redelete() {
         let mut log = TestLog::new("rest-zfs-resume-terminal-replay-confirms-absence");
         let substrate = Arc::new(FakeResumeSubstrate::default());
@@ -1565,6 +1571,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn rest_zfs_resume_wait_failure_still_cleans_confirmed_stopped_runtime() {
         let mut log = TestLog::new("rest-zfs-resume-wait-failure-cleans-stopped-runtime");
         let substrate = Arc::new(FakeResumeSubstrate::default());
@@ -1608,6 +1615,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn prelaunch_resume_failure_retains_exact_zfs_identity_for_retry() {
         let mut log = TestLog::new("prelaunch-resume-failure-retains-exact-zfs-identity");
         let substrate = Arc::new(FakeResumeSubstrate::default());
@@ -1632,6 +1640,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn rest_zfs_resume_identity_is_stable_per_durable_generation() {
         let mut log = TestLog::new("rest-zfs-resume-identity-is-stable-per-durable-generation");
         let first = zfs_resume_branch_id("session-1", "generation-1");
@@ -1700,6 +1709,7 @@ mod tests {
     /// type, so a dormant session of it resumes, including Gemini, Qwen and
     /// Grok.
     #[test]
+    #[serial_test::parallel(env)]
     fn every_agent_with_a_session_writer_is_mapped_by_its_cli_name() {
         for (name, expected) in [
             ("claude", AgentType::ClaudeCode),

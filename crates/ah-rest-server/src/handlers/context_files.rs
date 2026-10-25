@@ -1108,6 +1108,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[serial_test::parallel(env)]
     fn derive_name_lowercases_and_strips_extension() {
         assert_eq!(derive_name("backlog.md"), Some("backlog".to_string()));
         assert_eq!(
@@ -1119,12 +1120,14 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn derive_name_rejects_invalid_chars() {
         assert_eq!(derive_name("file with spaces.md"), None);
         assert_eq!(derive_name("emoji-😀.md"), None);
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn validate_name_accepts_lowercase_kebab() {
         assert!(ContextFile::validate_name("backlog").is_ok());
         assert!(ContextFile::validate_name("dispatcher-prompt").is_ok());
@@ -1133,6 +1136,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn validate_name_rejects_traversal_and_uppercase() {
         assert!(ContextFile::validate_name("..").is_err());
         assert!(ContextFile::validate_name("../etc/passwd").is_err());
@@ -1147,6 +1151,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn auto_discover_skips_hidden_and_directories() {
         let tmp =
             std::env::temp_dir().join(format!("ah-context-files-test-{}", std::process::id()));
@@ -1168,6 +1173,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn validate_registered_context_file_path_accepts_workspace_ah_child() {
         let tmp = tempfile::tempdir().unwrap();
         let ah = tmp.path().join(".ah");
@@ -1184,6 +1190,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn validate_registered_context_file_path_rejects_outside_workspace_ah() {
         let tmp = tempfile::tempdir().unwrap();
         let ah = tmp.path().join(".ah");
@@ -1202,6 +1209,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn validate_registered_context_file_path_rejects_parent_components() {
         let tmp = tempfile::tempdir().unwrap();
         let ah = tmp.path().join(".ah");
@@ -1218,6 +1226,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    #[serial_test::parallel(env)]
     fn validate_registered_context_file_path_rejects_symlinked_ah_directory() {
         let tmp = tempfile::tempdir().unwrap();
         let real = tmp.path().join("real-ah");
@@ -1236,6 +1245,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    #[serial_test::parallel(env)]
     fn auto_discover_skips_symlink_files() {
         let tmp = tempfile::tempdir().unwrap();
         let ah = tmp.path().join(".ah");

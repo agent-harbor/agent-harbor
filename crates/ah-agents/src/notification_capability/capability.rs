@@ -1078,6 +1078,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[serial_test::parallel(env)]
     fn every_verified_range_parses_and_is_ordered() {
         for row in VERIFIED_VERSIONS {
             let first = parse_agent_version(row.first).expect("first parses");
@@ -1088,6 +1089,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn versions_are_read_out_of_version_banners() {
         assert_eq!(
             parse_agent_version("codex-cli 0.162.1"),
@@ -1102,6 +1104,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn a_nightly_sorts_below_its_release() {
         let capability = notification_capability(&AgentType::Gemini, Some("0.66.0"));
         assert!(
@@ -1113,6 +1116,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn agents_without_a_contract_have_no_hook_tier() {
         let claude = notification_capability(&AgentType::ClaudeCode, Some("2.1.272"));
         assert_eq!(claude.hook, HookTier::Absent);
@@ -1133,6 +1137,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn every_verified_stream_range_parses_and_is_ordered() {
         for row in VERIFIED_STREAM_WATCH_TOOLS {
             let first = parse_agent_version(row.first).expect("first parses");
@@ -1171,6 +1176,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn a_stream_tool_degrades_outside_its_verified_range() {
         let verified =
             notification_capability(&AgentType::ClaudeCode, Some("2.1.272 (Claude Code)"));
@@ -1204,6 +1210,7 @@ mod tests {
     /// row that can resolves to `monitor`. Pins the record → resolution path
     /// end to end, through the production `ProcessTimeouts::resolve`.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_the_capability_record_selects_the_process_timeout_delivery() {
         use ah_command_trace_server::anti_halting::{
             CommandLaunch, ProcessTimeoutMode, ProcessTimeouts,
@@ -1267,6 +1274,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn surveyed_facilities_that_do_not_qualify_say_why() {
         let codex = notification_capability(&AgentType::Codex, Some("0.162.1"));
         assert!(matches!(codex.stream, StreamTier::Absent { .. }));
@@ -1289,6 +1297,7 @@ mod tui_tests {
     use super::*;
 
     #[test]
+    #[serial_test::parallel(env)]
     fn every_verified_tui_range_parses_and_is_ordered() {
         for row in VERIFIED_TUI_INJECTION {
             let first = parse_agent_version(row.first).expect("first parses");
@@ -1305,6 +1314,7 @@ mod tui_tests {
     /// TUI injection serves only a session whose traffic passes no proxy and
     /// that no native tier reaches, and only at a verified version.
     #[test]
+    #[serial_test::parallel(env)]
     fn tui_injection_is_the_tier_only_where_nothing_else_reaches_the_agent() {
         let claude = notification_capability(&AgentType::ClaudeCode, Some("2.1.272"));
         assert_eq!(
@@ -1359,6 +1369,7 @@ mod tui_coverage_tests {
     /// a verified boundary or recorded with the reason it is not, so no agent
     /// is left out of the TUI-injection record silently.
     #[test]
+    #[serial_test::parallel(env)]
     fn every_interactive_agent_has_a_tui_injection_answer() {
         let interactive = [
             "claude_code",

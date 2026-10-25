@@ -68,6 +68,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_sandbox_defaults_are_resolved_lazily_from_host_capacity() {
         let resolved =
             resolve_sandbox_defaults_for_host(SandboxConfig::default(), host(24, 10 * GIB));

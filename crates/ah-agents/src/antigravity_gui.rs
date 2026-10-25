@@ -791,6 +791,7 @@ mod tests {
     use tempfile::tempdir;
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_resolve_project_creation() {
         let tmp = tempdir().unwrap();
         let module = DiscoveryModule::new(tmp.path());

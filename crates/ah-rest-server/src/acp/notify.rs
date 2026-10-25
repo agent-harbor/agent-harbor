@@ -225,6 +225,7 @@ mod tests {
 
     /// Verifies that notifier broadcasts JSON-RPC formatted session notifications.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn notifier_forwards_jsonrpc_notifications() {
         let notifier = Notifier::new_threaded();
         let mut rx = notifier.subscribe().expect("subscription");
@@ -289,6 +290,7 @@ mod tests {
 
     /// Verifies that raw notifications reach all subscribed receivers.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn raw_notifications_reach_subscribers() {
         let notifier = Notifier::new_threaded();
         let mut rx = notifier.subscribe().expect("subscription");

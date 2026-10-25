@@ -395,6 +395,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_replica_config_new() {
         let urls = vec![
             "postgres://r1/db".to_string(),
@@ -444,6 +445,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_replica_config_builder() {
         let config = ReplicaConfig::new(vec![])
             .with_max_connections(20)
@@ -458,6 +460,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_sanitize_url() {
         // Test password removal
         let sanitized = ReplicaAwarePool::sanitize_url("postgres://user:password@host/db");

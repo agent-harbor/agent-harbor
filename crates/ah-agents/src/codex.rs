@@ -1757,24 +1757,12 @@ impl AgentExecutor for CodexAgent {
     async fn detect_version(&self) -> AgentResult<AgentVersion> {
         debug!("Detecting Codex CLI version");
 
-        // `kill_on_drop`: a caller that bounds this probe with a timeout
-        // (`ah agent start` does) must not leave a hung binary running after
-        // it gives up on it.
-        let output = crate::binary_resolver::agent_command(&self.binary_path)
-            .arg("--version")
-            .kill_on_drop(true)
-            .output()
-            .await
-            .map_err(|e| {
-                if e.kind() == std::io::ErrorKind::NotFound {
-                    AgentError::AgentNotFound(self.binary_path.clone())
-                } else {
-                    AgentError::VersionDetectionFailed(format!(
-                        "Failed to execute version command: {}",
-                        e
-                    ))
-                }
-            })?;
+        // Bounded, with the probe's process group killed on timeout
+        // (`crate::installed_version::detect_version_output`).
+        let mut command = crate::binary_resolver::agent_command(&self.binary_path);
+        command.arg("--version");
+        let output =
+            crate::installed_version::detect_version_output(command, &self.binary_path).await?;
 
         let stdout = String::from_utf8_lossy(&output.stdout);
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -2563,6 +2551,7 @@ mod tests {
 
     /// Verifies version parsing from "codex X.Y.Z" format.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_version() {
         let output = "codex 0.46.0";
         let result = CodexAgent::parse_version(output);
@@ -2573,6 +2562,7 @@ mod tests {
 
     /// Verifies version parsing from bare version number string.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_version_simple() {
         let output = "0.46.0";
         let result = CodexAgent::parse_version(output);
@@ -2585,6 +2575,7 @@ mod tests {
     /// `0.162.1-alpha.2` would pass the notification hook's version pin
     /// (verified for 0.162.1 only) although its contract was never checked.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_version_keeps_the_pre_release() {
         let version = CodexAgent::parse_version("codex-cli 0.162.1-alpha.2\n").expect("parses");
         assert_eq!(version.version, "0.162.1-alpha.2");
@@ -2597,12 +2588,14 @@ mod tests {
 
     /// Verifies agent name returns "codex".
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_agent_name() {
         let agent = CodexAgent::new();
         assert_eq!(agent.name(), "codex");
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn auth_mode_detection_accepts_current_codex_chatgpt_spellings() {
         assert!(CodexAgent::auth_mode_is_chatgpt_subscription("chatgpt"));
         assert!(CodexAgent::auth_mode_is_chatgpt_subscription(
@@ -2619,6 +2612,7 @@ mod tests {
 
     /// Verifies config directory is ~/.config/codex under home.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_config_dir() {
         let agent = CodexAgent::new();
         let home = PathBuf::from("/home/user");
@@ -3878,6 +3872,7 @@ Options:
 
     /// The probe parser accepts `--no-daemon` only as a listed option word.
     #[test]
+    #[serial_test::parallel(env)]
     fn codex_help_probe_detects_no_daemon_as_a_whole_word() {
         assert!(codex_help_lists_flag(
             CODEX_0_159_HELP_EXCERPT,
@@ -3916,6 +3911,7 @@ Options:
 
     /// The interactive argv carries `--no-daemon` exactly when it is supported.
     #[test]
+    #[serial_test::parallel(env)]
     fn codex_interactive_daemon_args_follow_the_probe() {
         assert_eq!(codex_interactive_daemon_args(true), ["--no-daemon"]);
         assert!(codex_interactive_daemon_args(false).is_empty());
@@ -4045,6 +4041,7 @@ Options:
     /// every launch; after the upgrade back, a stale "unsupported" would bring
     /// the startup failure back.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     #[cfg(unix)]
     async fn no_daemon_probe_is_redone_when_the_codex_binary_changes() {
         use tempfile::TempDir;
@@ -4344,6 +4341,7 @@ Options:
     /// after Codex consumes it, avoiding durable prompt residue in the isolated
     /// home directory.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     async fn test_prompt_stdin_wrapper_feeds_prompt_and_cleans_file() {
         use tempfile::TempDir;
@@ -4385,6 +4383,7 @@ Options:
     /// neither step. Without the marker, Codex starts with empty stdin and never
     /// issues an inference request, so transparent capture records nothing.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     #[cfg(windows)]
     async fn test_prompt_stdin_wrapper_advertises_prompt_file_for_relaunch() {
         use tempfile::TempDir;
@@ -4407,6 +4406,7 @@ Options:
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn codex_parent_task_complete_detection_ignores_subagent_rollouts() {
         use std::io::Write as _;
         use tempfile::TempDir;
@@ -4467,6 +4467,7 @@ Options:
     /// mid-turn and reported exit 0 with no output: an `ah implement` phase that
     /// reports through a file then reads a file its session never got to write.
     #[test]
+    #[serial_test::parallel(env)]
     fn a_rollout_completed_before_the_launch_is_not_this_launchs_completion() {
         use tempfile::TempDir;
 
@@ -4530,6 +4531,7 @@ Options:
     /// own child — the behaviour that predates the watchdog. The alternative,
     /// guessing, kills a live session five seconds after its sibling finishes.
     #[test]
+    #[serial_test::parallel(env)]
     fn concurrent_launches_sharing_a_codex_home_do_not_claim_each_others_completion() {
         use tempfile::TempDir;
 
@@ -4560,6 +4562,7 @@ Options:
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     #[cfg(unix)]
     async fn supervised_codex_exec_exits_after_parent_task_complete_when_child_hangs() {
         use std::os::unix::fs::PermissionsExt as _;
@@ -4659,6 +4662,7 @@ exit 17
     }
 
     #[tokio::test(flavor = "current_thread")]
+    #[serial_test::parallel(env)]
     async fn test_prepare_launch_does_not_log_prompt_content() {
         use std::io;
         use std::sync::{Arc, Mutex};
@@ -4915,6 +4919,7 @@ exit 17
     /// Malformed OAuth containers cannot be mistaken for absence of OAuth;
     /// unknown modes stay native even when a key field happens to be present.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_native_auth_api_key_projection_guard_is_conservative() {
         let log = CodexTestLog::new("native-auth-api-key-projection-guard");
         for value in [
@@ -5273,6 +5278,7 @@ exit 17
 
     /// Verifies status handles version detection timeout gracefully.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_get_codex_status_timeout() {
         use std::time::Duration;
         use tokio::time::sleep;
@@ -5331,6 +5337,7 @@ exit 17
 
     /// Verifies OPENAI_API_KEY detected as auth method.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_detect_auth_method_openai_api_key() {
         // Mock agent that simulates OPENAI_API_KEY environment variable
         struct TestCodexAgent;
@@ -5350,6 +5357,7 @@ exit 17
 
     /// Verifies OPENAI_API_KEY_FILE detected as auth method.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_detect_auth_method_openai_api_key_file() {
         // Mock agent that simulates OPENAI_API_KEY_FILE environment variable
         struct TestCodexAgent;
@@ -5369,6 +5377,7 @@ exit 17
 
     /// Verifies CODEX_API_KEY detected as auth method.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_detect_auth_method_codex_api_key() {
         // Mock agent that simulates CODEX_API_KEY environment variable
         struct TestCodexAgent;
@@ -5388,6 +5397,7 @@ exit 17
 
     /// Verifies OAuth token exchange detected from auth.json file.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_detect_auth_method_oauth_token() {
         use std::fs;
         use tempfile::TempDir;
@@ -5446,6 +5456,7 @@ exit 17
 
     /// Verifies "Unknown" returned when no auth methods available.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_detect_auth_method_unknown() {
         // Mock agent that simulates no environment variables or auth files
         struct TestCodexAgent;
@@ -5465,6 +5476,7 @@ exit 17
 
     /// Verifies OPENAI_API_KEY detected as auth source.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_detect_auth_source_openai_api_key() {
         // Mock agent that simulates OPENAI_API_KEY environment variable
         struct TestCodexAgent;
@@ -5484,6 +5496,7 @@ exit 17
 
     /// Verifies file path detected as OPENAI_API_KEY_FILE auth source.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_detect_auth_source_openai_api_key_file() {
         // Mock agent that simulates OPENAI_API_KEY_FILE environment variable
         struct TestCodexAgent;
@@ -5503,6 +5516,7 @@ exit 17
 
     /// Verifies CODEX_API_KEY detected as auth source.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_detect_auth_source_codex_api_key() {
         // Mock agent that simulates CODEX_API_KEY environment variable
         struct TestCodexAgent;
@@ -5522,6 +5536,7 @@ exit 17
 
     /// Verifies OAuth credentials file path detected as auth source.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_detect_auth_source_oauth_credentials() {
         use std::fs;
         use tempfile::TempDir;
@@ -5581,6 +5596,7 @@ exit 17
 
     /// Verifies "Unknown" returned when no auth sources available.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_detect_auth_source_unknown() {
         // Mock agent that simulates no environment variables and no auth file
         struct TestCodexAgent;
@@ -5601,6 +5617,7 @@ exit 17
 
     /// Verifies successful status with version and authentication details.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_get_codex_status_successful_with_auth() {
         // Create a test agent that mocks successful version detection and authentication
         struct TestCodexAgent {}
@@ -5688,6 +5705,7 @@ exit 17
 
     /// Verifies status shows available but not authenticated without API key.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_get_codex_status_no_auth() {
         struct TestCodexAgentNoAuth;
 

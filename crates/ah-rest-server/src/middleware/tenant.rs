@@ -1342,6 +1342,7 @@ mod tests {
     /// only by a single-user server with a session secret, only on the two
     /// recording routes, and only for the session it names.
     #[test]
+    #[serial_test::parallel(env)]
     fn recording_upload_tokens_reach_only_their_sessions_recording_routes() {
         use crate::recording_upload_auth::{
             RECORDING_UPLOAD_TOKEN_TTL, RecordingUploadGrant, RecordingUploadTokens,
@@ -1481,6 +1482,7 @@ mod tests {
     /// only. On a multi-tenant server its tenant is its organization and it
     /// must name an owner; on a single-user server its tenant is tenant zero.
     #[test]
+    #[serial_test::parallel(env)]
     fn session_import_tokens_reach_only_the_import_and_recording_routes() {
         use crate::recording_upload_auth::{
             RECORDING_UPLOAD_TOKEN_TTL, RecordingUploadScope, RecordingUploadTokens,
@@ -1592,6 +1594,7 @@ mod tests {
     // ==========================================================================
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_single_user_mode_uses_default_tenant() {
         // In single-user mode, we should get the default tenant without any JWT
         let config = TenantMiddlewareConfig {
@@ -1619,6 +1622,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_multi_tenant_requires_jwt() {
         // In multi-tenant mode, requests without JWT should fail
         let config = TenantMiddlewareConfig {
@@ -1648,6 +1652,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_multi_tenant_rejects_api_key_auth_scheme() {
         let config = TenantMiddlewareConfig {
             deployment_mode: DeploymentMode::MultiTenant,
@@ -1676,6 +1681,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_multi_tenant_rejects_ah_sdk_token_auth_scheme() {
         let config = TenantMiddlewareConfig {
             deployment_mode: DeploymentMode::MultiTenant,
@@ -1706,6 +1712,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_multi_tenant_accepts_tenant_scoped_sdk_token() {
         let org_id = "123e4567-e89b-12d3-a456-426614174000";
         let issuer = Arc::new(SdkTokenIssuer::with_secret(b"tenant-sdk-secret".to_vec()));
@@ -1748,6 +1755,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_single_user_preserves_api_key_and_sdk_default_tenant_behavior() {
         let issuer = Arc::new(SdkTokenIssuer::with_secret(
             b"single-user-sdk-secret".to_vec(),
@@ -1789,6 +1797,7 @@ mod tests {
     /// single-user mode, while an unknown key is still rejected (auth is not
     /// weakened) and never silently attributed.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_oss_api_key_maps_to_user_principal() {
         let mut api_keys = std::collections::HashMap::new();
         api_keys.insert("sk-alice-team-01".to_string(), "alice".to_string());
@@ -1854,6 +1863,7 @@ mod tests {
     /// in single-user mode (cooperative OSS attribution), while the tenant stays
     /// pinned to tenant-zero.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_oss_x_user_id_header_resolves_user_id() {
         let config = TenantMiddlewareConfig {
             deployment_mode: DeploymentMode::SingleUser,
@@ -1913,6 +1923,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_exempt_paths() {
         // Health check endpoints (without prefix)
         assert!(is_tenant_exempt_path("/healthz"));
@@ -1958,6 +1969,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn llm_proxy_service_exemption_is_method_and_path_exact() {
         let introspect = "/api/v1/llm-proxy/tokens/introspect";
         let registration = "/api/v1/llm-proxy/registration";
@@ -1980,6 +1992,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_agentharborfs_share_bearer_exemption_is_narrow() {
         assert!(is_agentharborfs_share_bearer_request(
             &Method::GET,
@@ -2015,6 +2028,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_extract_tenant_from_claims_valid() {
         let claims = Claims {
             sub: "user-123".to_string(),
@@ -2037,6 +2051,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn jwt_principal_role_prefers_canonical_authority_independent_of_claim_order() {
         let roles =
             |values: &[&str]| values.iter().map(|value| (*value).to_string()).collect::<Vec<_>>();
@@ -2061,6 +2076,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_extract_tenant_from_claims_missing() {
         let claims = Claims {
             sub: "user-123".to_string(),
@@ -2084,6 +2100,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_extract_tenant_from_claims_invalid_uuid() {
         let claims = Claims {
             sub: "user-123".to_string(),
@@ -2107,6 +2124,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn selected_team_header_requires_one_canonical_uuid() {
         let canonical = "11111111-1111-4111-8111-111111111111";
         let mut headers = HeaderMap::new();
@@ -2197,6 +2215,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_tenant_error_unauthorized_response() {
         let error = TenantError::Unauthorized("test message".to_string());
         let response = error.into_response();
@@ -2204,6 +2223,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_tenant_error_forbidden_response() {
         let error = TenantError::Forbidden("test message".to_string());
         let response = error.into_response();

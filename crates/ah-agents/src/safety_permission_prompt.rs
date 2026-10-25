@@ -1022,6 +1022,7 @@ mod tests {
     ///
     /// @tag safety-prompts
     #[test]
+    #[serial_test::parallel(env)]
     fn the_gate_decides_the_headless_answer() {
         for enabled in [true, false] {
             for veto_live in [true, false] {
@@ -1076,6 +1077,7 @@ mod tests {
     ///
     /// @tag safety-prompts
     #[test]
+    #[serial_test::parallel(env)]
     fn a_session_whose_shell_cannot_carry_the_veto_is_denied_here_too() {
         let dir = tempfile::tempdir().expect("tempdir");
         let state = dir.path().join("state");
@@ -1127,6 +1129,7 @@ mod tests {
     ///
     /// @tag safety-prompts
     #[test]
+    #[serial_test::parallel(env)]
     fn an_acceptance_is_logged_with_the_proposed_command() {
         let dir = tempfile::tempdir().expect("tempdir");
         let state = session(dir.path(), true, true);
@@ -1150,6 +1153,7 @@ mod tests {
     ///
     /// @tag safety-prompts
     #[test]
+    #[serial_test::parallel(env)]
     fn an_unrecordable_acceptance_becomes_a_denial() {
         let dir = tempfile::tempdir().expect("tempdir");
         let state = session(dir.path(), true, true);
@@ -1172,6 +1176,7 @@ mod tests {
     ///
     /// @tag safety-prompts
     #[test]
+    #[serial_test::parallel(env)]
     fn an_unrecognised_call_is_denied_on_a_fully_gated_session() {
         let dir = tempfile::tempdir().expect("tempdir");
         let state = session(dir.path(), true, true);
@@ -1260,6 +1265,7 @@ mod tests {
     ///
     /// @tag safety-prompts
     #[test]
+    #[serial_test::parallel(env)]
     fn the_catalogued_removal_spellings_are_recognised() {
         for (command, tool) in [
             ("rm -rf /", "rm"),
@@ -1296,6 +1302,7 @@ mod tests {
     ///
     /// @tag safety-prompts
     #[test]
+    #[serial_test::parallel(env)]
     fn the_json_rpc_surface_answers_the_real_messages() {
         let dir = tempfile::tempdir().expect("tempdir");
         let state = session(dir.path(), true, true);
@@ -1431,6 +1438,7 @@ mod tests {
     ///
     /// @tag safety-prompts
     #[test]
+    #[serial_test::parallel(env)]
     fn the_stdio_loop_answers_requests_and_skips_notifications() {
         let dir = tempfile::tempdir().expect("tempdir");
         let state = session(dir.path(), true, true);
@@ -1469,6 +1477,7 @@ mod tests {
     ///
     /// @tag safety-prompts
     #[test]
+    #[serial_test::parallel(env)]
     fn no_answer_carries_an_allow_and_dont_ask_again_shape() {
         let forbidden = [
             "updatedPermissions",
@@ -1518,6 +1527,7 @@ mod tests {
     ///
     /// @tag safety-prompts
     #[test]
+    #[serial_test::parallel(env)]
     fn all_does_not_enable_the_category_on_this_surface() {
         let dir = tempfile::tempdir().expect("tempdir");
         let state = session(dir.path(), true, true);

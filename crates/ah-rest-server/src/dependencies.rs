@@ -5656,6 +5656,7 @@ mod tests {
     /// only when it is a file: a SQLite path in any of its spellings, never an
     /// in-memory or PostgreSQL database.
     #[test]
+    #[serial_test::parallel(env)]
     fn sqlite_database_file_names_only_a_file() {
         for (path, file) in [
             ("/srv/ah/daemon.sqlite", Some("/srv/ah/daemon.sqlite")),
@@ -5720,6 +5721,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn real_hosted_background_children_receive_only_worker_database_url() {
         let request_url = "postgresql://request:request-secret@db/app";
         let worker_url = "postgresql://worker:worker-secret@db/app";
@@ -5807,6 +5809,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn read_only_dependencies_do_not_start_executor_or_task_controller() -> anyhow::Result<()>
     {
         let config = ServerConfig {
@@ -5829,6 +5832,7 @@ mod tests {
         Ok(())
     }
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn read_only_file_backed_dependencies_do_not_start_executor_or_layer4_commands()
     -> anyhow::Result<()> {
         let temp_dir = tempfile::tempdir()?;
@@ -5860,6 +5864,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn default_task_executor_omits_launch_layer4_service_for_in_memory_database()
     -> anyhow::Result<()> {
         let config = ServerConfig {
@@ -5887,6 +5892,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn default_task_executor_omits_launch_layer4_service_for_sqlite_memory_url()
     -> anyhow::Result<()> {
         let config = ServerConfig {
@@ -5914,6 +5920,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn default_task_executor_wires_launch_layer4_service_for_file_backed_database()
     -> anyhow::Result<()> {
         let temp_dir = tempfile::tempdir()?;
@@ -5946,6 +5953,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn default_task_executor_wires_rest_source_only_delta_applier() -> anyhow::Result<()> {
         let config = ServerConfig {
             database_path: ":memory:".to_string(),
@@ -5964,6 +5972,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn local_vm_image_launcher_config_disabled_does_not_probe_qemu() -> anyhow::Result<()> {
         let mut log =
             TestLog::create("local_vm_image_launcher_config_disabled_does_not_probe_qemu");
@@ -6034,6 +6043,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn local_vm_image_launcher_config_enabled_launches_and_cleans_mock_qemu()
     -> anyhow::Result<()> {
         let mut log =
@@ -6103,6 +6113,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn default_task_executor_wires_provider_native_image_launcher() -> anyhow::Result<()> {
         let mut log = TestLog::create("default_task_executor_wires_provider_native_image_launcher");
         let config = ServerConfig {
@@ -6287,6 +6298,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn dependency_build_backfills_recordings_index_from_events_ahr() -> anyhow::Result<()> {
         let mut log = TestLog::create("dependency-backfill-terminal-recording-remains-appendable");
         let tmp = tempfile::tempdir()?;
@@ -6415,6 +6427,7 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn recordings_index_backfill_rejects_symlinked_candidates() -> anyhow::Result<()> {
         use std::os::unix::fs::symlink;
 
@@ -6477,6 +6490,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn production_dependency_build_spawns_recordings_index_backfill() -> anyhow::Result<()> {
         let tmp = tempfile::tempdir()?;
         let recordings_dir = tmp.path().join("recordings");

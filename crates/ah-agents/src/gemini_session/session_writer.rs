@@ -511,6 +511,7 @@ mod tests {
     /// "fold both identities" fix, because the hash is asserted over the
     /// real-cased path.
     #[test]
+    #[serial_test::parallel(env)]
     fn gemini_fork_writes_a_folded_registry_key_and_a_real_cased_project_hash() {
         let temp = tempfile::tempdir().expect("tempdir");
         let home = temp.path().join("home");
@@ -620,6 +621,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_agent_type_and_extension() {
         let w = GeminiSessionWriter::new();
         assert_eq!(w.agent_type(), AgentType::Gemini);
@@ -627,6 +629,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_tool_name_mapping() {
         assert_eq!(map_tool_name_to_gemini("Bash"), "run_shell_command");
         assert_eq!(map_tool_name_to_gemini("Read"), "read_file");
@@ -637,6 +640,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_generated_record_shapes() {
         let w = GeminiSessionWriter::new();
         let timeline = create_test_timeline();
@@ -668,6 +672,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_error_tool_status() {
         let metadata = SessionMetadata::new("s".to_string(), PathBuf::from("/ws"));
         let mut timeline = ObservedEventTimeline::new(AgentType::Gemini, metadata);
@@ -691,6 +696,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_thinking_skipped() {
         let metadata = SessionMetadata::new("s".to_string(), PathBuf::from("/ws"));
         let mut timeline = ObservedEventTimeline::new(AgentType::Gemini, metadata);
@@ -719,6 +725,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_out_of_bounds() {
         let w = GeminiSessionWriter::new();
         let timeline = create_test_timeline();
@@ -731,6 +738,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_trim_and_inject() {
         let w = GeminiSessionWriter::new();
         let timeline = create_test_timeline();
@@ -765,6 +773,7 @@ mod tests {
     /// Write -> read via the production Gemini read watcher yields the same
     /// observed events (write->read identity).
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_write_read_round_trip_via_watcher() {
         use crate::session_watchers::{GeminiSessionWatcher, SessionEntryType, SessionFileWatcher};
         use tokio::time::{Duration, timeout};

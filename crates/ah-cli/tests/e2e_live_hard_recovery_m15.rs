@@ -134,6 +134,7 @@ use zeroize::Zeroizing;
 
 const EXECUTOR: &str = "tier2b-executor";
 /// Upper bound for one hermetic `ah` invocation.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))] // only `hermetic` uses it
 const HERMETIC_CLI_TIMEOUT: Duration = Duration::from_secs(180);
 /// Upper bound for one live `ah` invocation (a real provider is slower).
 const LIVE_CLI_TIMEOUT: Duration = Duration::from_secs(900);
@@ -142,8 +143,10 @@ const HERMETIC_PASSPHRASE: &str = "tier2b-hermetic-vault-passphrase";
 /// RFC 6238 Appendix B seed (Base32): the invented hermetic TOTP seed.
 const HERMETIC_SEED: &str = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ";
 /// A syntactically valid seed that is not the vendor's.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))] // only `hermetic` uses it
 const WRONG_SEED: &str = "JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP";
 /// Browser flags the sandboxed build needs for Chromium.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))] // only `hermetic` uses it
 const BROWSER_ARGS: &str = "--no-sandbox --disable-gpu --disable-dev-shm-usage --no-zygote";
 /// Shortest secret the output scanner looks for: shorter values would match
 /// ordinary words and make the leak check meaningless.
@@ -173,6 +176,7 @@ impl TestLog {
         writeln!(file, "{}", message.as_ref()).expect("write the test log");
     }
 
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))] // only `hermetic` uses it
     fn path(&self) -> &Path {
         &self.path
     }
@@ -374,6 +378,7 @@ impl Home {
     }
 
     /// The managed Agent Browser Profile `name`, with its Chromium data dir.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))] // only `hermetic` uses it
     fn profile(&self, name: &str) -> PathBuf {
         let profile = self.profiles_dir().join(name);
         std::fs::create_dir_all(profile.join("browsers").join("chromium"))
@@ -495,6 +500,7 @@ enum FactorSource {
     /// the operator's own `ah credentials enroll` does once.
     Seed(Zeroizing<String>),
     /// The vault already holds the factor (the M17 variant enrolled it).
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))] // only `hermetic` uses it
     AlreadyEnrolled,
     /// No factor at all: the command must fail closed on a challenge.
     Absent,

@@ -85,6 +85,7 @@ mod tests {
     use std::time::Duration;
 
     #[test]
+    #[serial_test::parallel(env)]
     fn resolved_json_reads_both_tables() {
         let resolved = serde_json::json!({
             "credentials": {

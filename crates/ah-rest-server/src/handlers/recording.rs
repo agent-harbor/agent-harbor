@@ -573,6 +573,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn decode_round_trips_one_record() {
         let rec = Record::AgentEvent(RecAgentEvent::new(
             42,
@@ -592,6 +593,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn decode_round_trips_many_records() {
         let mut buf = Vec::new();
         for i in 0..5u32 {
@@ -608,6 +610,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn decode_accepts_agent_event_before_pty_frames_in_same_transport_batch() {
         let mut buf = Vec::new();
         let agent_event = Record::AgentEvent(RecAgentEvent::new(
@@ -631,6 +634,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn decode_rejects_agent_event_not_aligned_to_inferred_transport_frame() {
         let mut buf = Vec::new();
         let pty_data = Record::Data(RecData::new(100, 0, b"terminal output".to_vec()));
@@ -655,6 +659,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn decode_rejects_agent_event_misalignment_without_frame_count_header() {
         let rec = Record::AgentEvent(RecAgentEvent::new(
             100,
@@ -676,12 +681,14 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn decode_rejects_truncated_prefix() {
         let buf = vec![0u8, 0, 0];
         assert!(validate_length_prefixed_frames(&buf, None, None).is_err());
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn decode_rejects_short_body() {
         let buf = vec![10, 0, 0, 0, 1, 2, 3];
         assert!(validate_length_prefixed_frames(&buf, None, None).is_err());

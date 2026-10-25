@@ -141,6 +141,7 @@ mod tests {
 
     /// Verifies truthy values like "1", "true", "yes" parse to true.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_push_to_remote_flag_truthy() {
         assert!(parse_push_to_remote_flag("1").unwrap());
         assert!(parse_push_to_remote_flag("true").unwrap());
@@ -152,6 +153,7 @@ mod tests {
 
     /// Verifies falsy values like "0", "false", "no" parse to false.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_push_to_remote_flag_falsy() {
         assert!(!parse_push_to_remote_flag("0").unwrap());
         assert!(!parse_push_to_remote_flag("false").unwrap());
@@ -163,6 +165,7 @@ mod tests {
 
     /// Verifies invalid values return an error.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_push_to_remote_flag_invalid() {
         assert!(parse_push_to_remote_flag("maybe").is_err());
         assert!(parse_push_to_remote_flag("invalid").is_err());
@@ -171,6 +174,7 @@ mod tests {
 
     /// Verifies PushOptions builder correctly sets all fields.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_push_options_builder() {
         let options = PushOptions::new("feature-branch".to_string())
             .with_push_to_remote(Some(true))

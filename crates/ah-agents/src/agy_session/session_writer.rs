@@ -550,6 +550,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_antigravity_session_writer_generation() {
         let writer = AntiGravitySessionWriter::new();
         let timeline = create_test_timeline();
@@ -606,6 +607,7 @@ mod tests {
     /// The writer's output must parse back through the watcher that reads real
     /// agy transcripts — otherwise a forked session is unreadable by AH itself.
     #[test]
+    #[serial_test::parallel(env)]
     fn e2e_agy_session_writer_round_trip() {
         let writer = AntiGravitySessionWriter::new();
         let timeline = create_test_timeline();
@@ -656,6 +658,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_antigravity_session_writer_trim() {
         let writer = AntiGravitySessionWriter::new();
         let timeline = create_test_timeline();
@@ -682,6 +685,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_antigravity_session_writer_inject() {
         let writer = AntiGravitySessionWriter::new();
         let timeline = create_test_timeline();

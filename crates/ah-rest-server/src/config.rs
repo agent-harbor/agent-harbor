@@ -1677,6 +1677,7 @@ mod tests {
     /// A session's configuration answers what the database layers set and
     /// nothing the server process's own environment or files set.
     #[test]
+    #[serial_test::parallel(env)]
     fn database_values_keeps_only_database_layers() {
         let mut provenance = config_core::provenance::Provenance::default();
         for (key, scope) in [
@@ -1708,6 +1709,7 @@ mod tests {
 
     /// Verifies AcpConfig defaults are secure and ACP is opt-in.
     #[test]
+    #[serial_test::parallel(env)]
     fn acp_config_defaults() {
         let mut log = TestLog::new("acp_config_defaults");
         let config = ServerConfig::default();
@@ -2430,6 +2432,7 @@ mod toml_tests {
     use super::*;
 
     #[test]
+    #[serial_test::parallel(env)]
     fn org_context_secret_is_exact_and_redacted_from_platform_debug() {
         let mut log = super::tests::TestLog::new(
             "org_context_secret_is_exact_and_redacted_from_platform_debug",
@@ -2450,6 +2453,7 @@ mod toml_tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn real_hosted_database_environment_rejects_owner_visibility_before_resolution() {
         for variable in FORBIDDEN_HOSTED_SERVING_DATABASE_ENV {
             let error = resolve_real_hosted_database_urls(
@@ -2495,6 +2499,7 @@ mod toml_tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn real_hosted_database_environment_requires_both_restricted_urls() {
         let missing_request = resolve_real_hosted_database_urls(
             std::iter::empty::<&str>(),
@@ -2554,6 +2559,7 @@ mod toml_tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_load_toml_execution_config() {
         let toml_str = r#"
             [execution]
@@ -2578,6 +2584,7 @@ mod toml_tests {
     /// malformed entry fails the load and names the key; absent, the list is
     /// empty.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_load_toml_workspace_feed_fetch_allow() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("server.toml");
@@ -2611,6 +2618,7 @@ mod toml_tests {
     /// from the server's TOML file, and an unknown key in the section fails
     /// the load.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_load_toml_llm_proxy_allow_plain_http() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("server.toml");
@@ -2629,6 +2637,7 @@ mod toml_tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_load_toml_server_config() {
         let toml_str = r#"
             [server]
@@ -2645,6 +2654,7 @@ mod toml_tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_load_toml_starting_point_local_vm_image_launcher_config() {
         let toml_str = r#"
             [starting-point.local-vm-image-launcher]
@@ -2666,6 +2676,7 @@ mod toml_tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_load_toml_starting_point_local_vm_image_launcher_merges_partial_config() {
         let toml_str = r#"
             [starting-point.local-vm-image-launcher]
@@ -2704,6 +2715,7 @@ mod toml_tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_toml_postgres_database_path_auto_detects_multi_tenant() {
         let toml_str = r#"
             [server]
@@ -2726,6 +2738,7 @@ mod toml_tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_load_toml_auth_config() {
         let toml_str = r#"
             [auth]
@@ -2748,6 +2761,7 @@ mod toml_tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_load_toml_acp_config() {
         let toml_str = r#"
             [acp]
@@ -2764,6 +2778,7 @@ mod toml_tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_partial_toml_config() {
         // Test that unspecified fields retain their defaults
         let toml_str = r#"
@@ -2783,6 +2798,7 @@ mod toml_tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn auth_env_fallbacks_fill_missing_values() {
         let merged = ServerConfig::default().with_auth_env_fallbacks(
             Some("env-jwt-secret".to_string()),
@@ -2794,6 +2810,7 @@ mod toml_tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn api_key_sources_resolve_file_and_named_directory() {
         let dir = tempfile::tempdir().unwrap();
         let key_file = dir.path().join("api-key");
@@ -2854,6 +2871,7 @@ mod toml_tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn auth_env_fallbacks_do_not_replace_explicit_values() {
         let config = ServerConfig {
             jwt_secret: Some("explicit-jwt-secret".to_string()),
@@ -2871,6 +2889,7 @@ mod toml_tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_deployment_mode_from_sqlite_url() {
         // SQLite URLs should default to SingleUser mode
         assert_eq!(
@@ -2888,6 +2907,7 @@ mod toml_tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_deployment_mode_from_postgres_url() {
         // PostgreSQL URLs should default to MultiTenant mode
         assert_eq!(
@@ -2901,6 +2921,7 @@ mod toml_tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_deployment_mode_explicit_override() {
         // Test that explicit deployment_mode config overrides auto-detection
         let toml_str = r#"
@@ -2917,6 +2938,7 @@ mod toml_tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_deployment_mode_requires_jwt() {
         assert!(DeploymentMode::MultiTenant.requires_jwt());
         assert!(!DeploymentMode::SingleUser.requires_jwt());
@@ -2929,6 +2951,7 @@ mod toml_tests {
     /// over the org tier while an org pin binds it — with a DbRepo value shadowing
     /// a differing in-tree repo value reported as a conflict.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn resolve_session_config_injects_db_layers_end_to_end() {
         use ah_local_db::{Database as Db, NewConfigFragment};
 

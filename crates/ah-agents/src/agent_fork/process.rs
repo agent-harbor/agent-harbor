@@ -328,6 +328,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn claude_fork_resumes_forks_and_persists_nothing() {
         let args = spec(ProcessForkKind::ClaudeCode {
             resume_session_at: Some("entry-7".into()),
@@ -352,6 +353,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn codex_fork_reads_the_question_from_stdin() {
         let ephemeral = spec(ProcessForkKind::Codex { ephemeral: true }).args();
         assert_eq!(
@@ -374,6 +376,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn output_parsers_read_answers_and_ids() {
         let (answer, session) = parse_claude_print_json(
             r#"{"type":"result","result":"FORK-ANSWER","session_id":"s-2","is_error":false}"#,
@@ -403,6 +406,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn latest_completed_claude_turn_is_found_only_when_a_later_turn_is_open() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("t.jsonl");

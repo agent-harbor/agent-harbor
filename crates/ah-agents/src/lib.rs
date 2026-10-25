@@ -360,6 +360,10 @@ pub use ah_domain_types::AgentSoftware;
 pub mod test_utils;
 
 // Test support utilities
+/// Test-only: which unit tests may change the process environment
+/// (`serial(env)`) and which run beside each other (`parallel(env)`).
+#[cfg(test)]
+mod test_env;
 #[cfg(any(test, doctest))]
 pub mod test_support;
 
@@ -834,6 +838,7 @@ mod tests {
 
     /// Verifies available_agents returns enabled agents.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_available_agents() {
         let agents = available_agents();
         assert!(!agents.is_empty());
@@ -860,6 +865,7 @@ mod tests {
     /// Verifies Grok is exposed by the public agent registry when compiled in.
     #[cfg(feature = "grok-build")]
     #[test]
+    #[serial_test::parallel(env)]
     fn test_available_agents_includes_grok() {
         let agents = available_agents();
         assert!(
@@ -873,6 +879,7 @@ mod tests {
 
     /// Verifies AntiGravity is exposed by the public agent registry.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_available_agents_includes_agy() {
         let agents = available_agents();
         assert!(
@@ -887,6 +894,7 @@ mod tests {
     /// Verifies claude() returns agent with correct name.
     #[cfg(feature = "claude")]
     #[test]
+    #[serial_test::parallel(env)]
     fn test_claude_constructor() {
         let agent = claude();
         assert_eq!(agent.name(), "claude");
@@ -895,6 +903,7 @@ mod tests {
     /// Verifies acp() returns agent with correct name.
     #[cfg(feature = "acp")]
     #[test]
+    #[serial_test::parallel(env)]
     fn test_acp_constructor() {
         let agent = acp();
         assert_eq!(agent.name(), "acp");
@@ -903,6 +912,7 @@ mod tests {
     /// Verifies codex() returns agent with correct name.
     #[cfg(feature = "codex")]
     #[test]
+    #[serial_test::parallel(env)]
     fn test_codex_constructor() {
         let agent = codex();
         assert_eq!(agent.name(), "codex");
@@ -911,6 +921,7 @@ mod tests {
     /// Verifies cursor_cli() returns agent with correct name.
     #[cfg(feature = "cursor-cli")]
     #[test]
+    #[serial_test::parallel(env)]
     fn test_cursor_cli_constructor() {
         let agent = cursor_cli();
         assert_eq!(agent.name(), "cursor-cli");
@@ -919,6 +930,7 @@ mod tests {
     /// Verifies copilot_cli() returns agent with correct name.
     #[cfg(feature = "copilot-cli")]
     #[test]
+    #[serial_test::parallel(env)]
     fn test_copilot_cli_constructor() {
         let agent = copilot_cli();
         assert_eq!(agent.name(), "copilot-cli");
@@ -927,6 +939,7 @@ mod tests {
     /// Verifies gemini() returns agent with correct name.
     #[cfg(feature = "gemini")]
     #[test]
+    #[serial_test::parallel(env)]
     fn test_gemini_constructor() {
         let agent = gemini();
         assert_eq!(agent.name(), "gemini");
@@ -935,6 +948,7 @@ mod tests {
     /// Verifies agent_by_name("claude") returns Claude agent.
     #[cfg(feature = "claude")]
     #[test]
+    #[serial_test::parallel(env)]
     fn test_agent_by_name_claude() {
         let agent = agent_by_name("claude");
         assert!(agent.is_some());
@@ -944,6 +958,7 @@ mod tests {
     /// Verifies agent_by_name("cursor-cli") returns Cursor agent.
     #[cfg(feature = "cursor-cli")]
     #[test]
+    #[serial_test::parallel(env)]
     fn test_agent_by_name_cursor_cli() {
         let agent = agent_by_name("cursor-cli");
         assert!(agent.is_some());
@@ -953,6 +968,7 @@ mod tests {
     /// Verifies agent_by_name("copilot-cli") returns Copilot agent.
     #[cfg(feature = "copilot-cli")]
     #[test]
+    #[serial_test::parallel(env)]
     fn test_agent_by_name_copilot_cli() {
         let agent = agent_by_name("copilot-cli");
         assert!(agent.is_some());
@@ -962,6 +978,7 @@ mod tests {
     /// Verifies agent_by_name("gemini") returns Gemini agent.
     #[cfg(feature = "gemini")]
     #[test]
+    #[serial_test::parallel(env)]
     fn test_agent_by_name_gemini() {
         let agent = agent_by_name("gemini");
         assert!(agent.is_some());
@@ -971,6 +988,7 @@ mod tests {
     /// Verifies agent_by_name("acp") returns ACP agent.
     #[cfg(feature = "acp")]
     #[test]
+    #[serial_test::parallel(env)]
     fn test_agent_by_name_acp() {
         let agent = agent_by_name("acp");
         assert!(agent.is_some());
@@ -979,6 +997,7 @@ mod tests {
 
     /// Verifies agent_by_name returns None for unknown names.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_agent_by_name_unknown() {
         let agent = agent_by_name("unknown-agent");
         assert!(agent.is_none());
@@ -987,6 +1006,7 @@ mod tests {
     /// Verifies opencode() returns agent with correct name.
     #[cfg(feature = "opencode")]
     #[test]
+    #[serial_test::parallel(env)]
     fn test_opencode_constructor() {
         let agent = opencode();
         assert_eq!(agent.name(), "opencode");
@@ -995,6 +1015,7 @@ mod tests {
     /// Verifies agent_by_name("opencode") returns OpenCode agent.
     #[cfg(feature = "opencode")]
     #[test]
+    #[serial_test::parallel(env)]
     fn test_agent_by_name_opencode() {
         let agent = agent_by_name("opencode");
         assert!(agent.is_some());
@@ -1004,6 +1025,7 @@ mod tests {
     /// Verifies goose() returns agent with correct name.
     #[cfg(feature = "goose")]
     #[test]
+    #[serial_test::parallel(env)]
     fn test_goose_constructor() {
         let agent = goose();
         assert_eq!(agent.name(), "goose");
@@ -1012,6 +1034,7 @@ mod tests {
     /// Verifies agent_by_name("goose") returns Goose agent.
     #[cfg(feature = "goose")]
     #[test]
+    #[serial_test::parallel(env)]
     fn test_agent_by_name_goose() {
         let agent = agent_by_name("goose");
         assert!(agent.is_some());
@@ -1021,6 +1044,7 @@ mod tests {
     /// Verifies amp() returns agent with correct name.
     #[cfg(feature = "amp")]
     #[test]
+    #[serial_test::parallel(env)]
     fn test_amp_constructor() {
         let agent = amp();
         assert_eq!(agent.name(), "amp");
@@ -1029,6 +1053,7 @@ mod tests {
     /// Verifies agent_by_name("amp") returns Amp agent.
     #[cfg(feature = "amp")]
     #[test]
+    #[serial_test::parallel(env)]
     fn test_agent_by_name_amp() {
         let agent = agent_by_name("amp");
         assert!(agent.is_some());
@@ -1038,6 +1063,7 @@ mod tests {
     /// Verifies grok() returns agent with correct name.
     #[cfg(feature = "grok-build")]
     #[test]
+    #[serial_test::parallel(env)]
     fn test_grok_constructor() {
         let agent = grok();
         assert_eq!(agent.name(), "grok");
@@ -1046,6 +1072,7 @@ mod tests {
     /// Verifies agent_by_name("grok") returns Grok agent.
     #[cfg(feature = "grok-build")]
     #[test]
+    #[serial_test::parallel(env)]
     fn test_agent_by_name_grok() {
         let agent = agent_by_name("grok");
         assert!(agent.is_some());
@@ -1087,6 +1114,7 @@ mod tests {
     /// registry does not know made them silently find none: `copilot` was
     /// registered only as `copilot-cli`.
     #[test]
+    #[serial_test::parallel(env)]
     fn every_rest_agent_name_resolves_to_its_adapter() {
         for &software in ah_domain_types::AgentSoftware::all() {
             assert_eq!(

@@ -1133,6 +1133,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[serial_test::parallel(env)]
     fn the_synced_paths_are_the_task_state_only() {
         for synced in [
             ".ah/memory/decisions.md",
@@ -1160,6 +1161,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn the_decision_follows_which_side_changed() {
         assert_eq!(decide(Some("b"), Some("b"), Some("b")), Decision::InStep);
         assert_eq!(decide(None, Some("t"), Some("t")), Decision::InStep);
@@ -1185,6 +1187,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn a_three_way_merge_combines_separate_changes_and_refuses_overlapping_ones() {
         let base = "one\ntwo\nthree\nfour\nfive\n";
         assert_eq!(
@@ -1272,6 +1275,7 @@ mod tests {
     /// unrelated rewrites end as a conflict within the diff budget instead of
     /// a Myers diff quadratic in their size.
     #[test]
+    #[serial_test::parallel(env)]
     fn a_three_way_merge_keeps_either_side_whole_and_is_bounded() {
         let base = "a\r\nb\r\nc\r\nd\r\n";
         for side in ["A\r\nb\r\nc\r\nd\r\n", "a\nb\nc\nd", "", "x", "a\r\nb\r\n"] {
@@ -1315,6 +1319,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn a_conflict_copy_keeps_the_extension_and_never_collides() {
         assert_eq!(
             conflict_copy_path(".ah/memory/decisions.md", "1a2b3c4d-5e6f", 1),
@@ -1345,6 +1350,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn the_base_lives_below_the_sync_directory() {
         let key = replica_key("executor-x", "/home/agent/repo");
         assert_eq!(key.len(), 64);

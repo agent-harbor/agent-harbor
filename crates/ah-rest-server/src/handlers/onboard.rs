@@ -905,6 +905,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn authorize_migration_profile_path_accepts_discovered_canonical_alias() {
         let root = tempfile::tempdir().expect("create temp root");
         let profile = root.path().join("abc123.default-release");
@@ -922,6 +923,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn authorize_migration_profile_path_rejects_relative_path() {
         let root = tempfile::tempdir().expect("create temp root");
         let profile = root.path().join("abc123.default-release");
@@ -938,6 +940,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn authorize_migration_profile_path_rejects_undiscovered_absolute_path() {
         let root = tempfile::tempdir().expect("create temp root");
         let allowed = root.path().join("abc123.default-release");

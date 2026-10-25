@@ -398,6 +398,7 @@ mod tests {
     /// served every byte anyway, from the in-memory backlog it resubscribes
     /// to, instead of being dropped at the first `Lagged`.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn a_follower_that_falls_behind_is_resumed_not_dropped() {
         let db = Arc::new(ah_local_db::Database::open_in_memory().await.unwrap());
         let store = Arc::new(crate::models::DatabaseSessionStore::new(Arc::clone(&db)));

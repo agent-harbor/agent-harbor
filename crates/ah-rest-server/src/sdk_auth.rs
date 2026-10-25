@@ -905,6 +905,7 @@ mod tests {
     use axum::http::StatusCode;
 
     #[test]
+    #[serial_test::parallel(env)]
     fn manager_sdk_environment_only_injects_sdk_vars() {
         let issuer = SdkTokenIssuer::with_secret(b"test-secret-for-sdk".to_vec());
         let env =
@@ -921,6 +922,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn task_path_parser_keeps_tail() {
         assert_eq!(
             parse_task_path("/tasks/t-1/memory/decisions.md"),
@@ -931,6 +933,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn session_path_parser_keeps_tail() {
         assert_eq!(
             parse_session_path("/sessions/s-1/events"),
@@ -941,6 +944,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn session_resource_read_is_allowed_without_widening_session_mutations() {
         assert!(authorize_session_sdk_tail(&Method::GET, "").is_ok());
         assert!(authorize_session_sdk_tail(&Method::DELETE, "").is_ok());
@@ -957,6 +961,7 @@ mod tests {
     // path — a token scoped to task A may ask a question just as a token
     // scoped to task B may, because an ask touches neither one's state.
     #[test]
+    #[serial_test::parallel(env)]
     fn unscoped_ask_route_allows_post_only() {
         assert!(authorize_unscoped_sdk_path(&Method::POST, "/ask").expect("known route").is_ok());
         for denied in [Method::GET, Method::PUT, Method::DELETE, Method::PATCH] {
@@ -984,6 +989,7 @@ mod tests {
     // become task-to-task privilege escalation. It must be refused for every
     // method, and the refusal must not depend on the `_` fallthrough.
     #[test]
+    #[serial_test::parallel(env)]
     fn an_sdk_token_can_never_reach_the_mint_route() {
         for method in [
             Method::POST,
@@ -1013,6 +1019,7 @@ mod tests {
     // and abandoning the work while the run still reports success. Only the
     // process that owns the run — which holds real REST auth — closes.
     #[test]
+    #[serial_test::parallel(env)]
     fn an_sdk_token_can_never_close_its_own_task() {
         for method in [
             Method::POST,
@@ -1033,6 +1040,7 @@ mod tests {
     // its own ceiling has no ceiling — "ask the user for more" is the whole
     // mechanism, and it only exists while every write verb is refused.
     #[test]
+    #[serial_test::parallel(env)]
     fn the_spend_ceiling_is_readable_and_never_writable() {
         assert!(authorize_task_sdk_tail(&Method::GET, "/budget").is_ok());
         for denied in [
@@ -1051,6 +1059,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn operation_routes_allow_exactly_their_methods() {
         let id = "/operations/op_0123456789abcdef0123456789abcdef";
         assert!(authorize_task_sdk_tail(&Method::POST, "/operations").is_ok());
@@ -1076,6 +1085,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn wrong_method_is_forbidden() {
         assert!(authorize_task_sdk_tail(&Method::PUT, "/loop-state").is_ok());
         let err = authorize_task_sdk_tail(&Method::PATCH, "/loop-state").unwrap_err();
@@ -1087,6 +1097,7 @@ mod tests {
     /// a process with a key of its own verifies only its own tokens. The key
     /// never renders.
     #[test]
+    #[serial_test::parallel(env)]
     fn a_shared_key_verifies_tokens_across_processes() {
         let key = SdkTokenKey::decode(&"5a".repeat(32)).expect("a 32-byte hex key decodes");
         let minting = SdkTokenIssuer::for_deployment(Some(&key));
@@ -1121,6 +1132,7 @@ mod tests {
     // The manual `Debug` impl must redact the key while keeping the
     // non-secret TTL visible.
     #[test]
+    #[serial_test::parallel(env)]
     fn debug_redacts_hmac_signing_secret() {
         let secret: Vec<u8> = b"attack-hmac-signing-key-should-not-leak".to_vec();
         let secret_needle = std::str::from_utf8(&secret).expect("attack secret is ascii");

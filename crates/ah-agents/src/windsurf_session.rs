@@ -94,6 +94,7 @@ mod tests {
     const ID: &str = "5f0c3a52-0000-4000-8000-0000000000aa";
 
     #[test]
+    #[serial_test::parallel(env)]
     fn cascade_and_implicit_paths_follow_windsurfs_layout() {
         let cascade = format!("/h/.codeium/windsurf/cascade/{ID}.pb");
         let next = format!("/h/.codeium/windsurf-next/cascade/{ID}.pb");
@@ -115,6 +116,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn a_cascade_is_read_by_the_trajectory_decoder() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join(format!(".codeium/windsurf/cascade/{ID}.pb"));
@@ -136,6 +138,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn a_cascade_converts_as_windsurf_without_an_antigravity_overlay() {
         use crate::session_watchers::{
             AntiGravitySessionWatcher, NonSessionStoreFile, SessionEntryType, SessionFileWatcher,

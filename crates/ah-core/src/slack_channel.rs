@@ -217,6 +217,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_slack_message_formatting_normal() {
         let msg = ChannelMessage {
             id: MessageId::new(),
@@ -238,6 +239,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_slack_message_formatting_critical() {
         let msg = ChannelMessage {
             id: MessageId::new(),
@@ -258,6 +260,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_slack_urgency_colors() {
         let colors: Vec<(&str, Urgency)> = vec![
             ("#dc3545", Urgency::Critical),
@@ -282,6 +285,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_slack_from_config_valid() {
         let mut config = std::collections::HashMap::new();
         config.insert(
@@ -294,18 +298,21 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_slack_from_config_missing_url() {
         let config = std::collections::HashMap::new();
         assert!(SlackChannel::from_config(&config).is_err());
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_slack_status_invalid_url() {
         let channel = SlackChannel::new("ftp://invalid-protocol/webhook".to_string());
         assert!(matches!(channel.status(), ChannelStatus::Error(_)));
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_event_normal_message() {
         let json: serde_json::Value = serde_json::json!({
             "event": {
@@ -331,6 +338,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_event_threaded_reply() {
         let json: serde_json::Value = serde_json::json!({
             "event": {
@@ -351,6 +359,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_event_skips_bot_message() {
         let json: serde_json::Value = serde_json::json!({
             "event": {
@@ -366,6 +375,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_event_skips_subtype() {
         let json: serde_json::Value = serde_json::json!({
             "event": {
@@ -382,6 +392,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_event_skips_non_message_event() {
         let json: serde_json::Value = serde_json::json!({
             "event": {
@@ -395,12 +406,14 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_event_missing_event_field() {
         let json: serde_json::Value = serde_json::json!({ "challenge": "abc" });
         assert!(SlackChannel::parse_event(&json).is_none());
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_event_missing_text() {
         let json: serde_json::Value = serde_json::json!({
             "event": {
@@ -415,6 +428,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_event_missing_user_defaults() {
         let json: serde_json::Value = serde_json::json!({
             "event": {
@@ -430,6 +444,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_slack_thread_propagation() {
         let msg = ChannelMessage {
             id: MessageId::new(),
@@ -451,6 +466,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_slack_no_thread_ts_without_context() {
         let msg = ChannelMessage {
             id: MessageId::new(),
@@ -466,6 +482,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_slack_no_thread_ts_without_thread_id() {
         let msg = ChannelMessage {
             id: MessageId::new(),
@@ -493,6 +510,7 @@ mod e2e_tests {
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     #[tokio::test(flavor = "multi_thread")]
+    #[serial_test::parallel(env)]
     async fn test_slack_send_e2e_wiremock() {
         let server = MockServer::start().await;
 
@@ -528,6 +546,7 @@ mod e2e_tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    #[serial_test::parallel(env)]
     async fn test_slack_send_thread_e2e() {
         let server = MockServer::start().await;
 
@@ -560,6 +579,7 @@ mod e2e_tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    #[serial_test::parallel(env)]
     async fn test_slack_send_error_on_server_failure() {
         let server = MockServer::start().await;
 

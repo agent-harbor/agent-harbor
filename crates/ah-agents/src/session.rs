@@ -175,6 +175,7 @@ mod tests {
 
     /// Verifies directory export/import preserves files and structure.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_export_import_roundtrip() {
         let temp = TempDir::new().unwrap();
 
@@ -218,6 +219,7 @@ mod tests {
     /// shape a malicious archive crafted with the `tar(1)` CLI or a
     /// non-Rust tarball would have on the wire.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn import_rejects_parent_traversal_entry() {
         use flate2::write::GzEncoder;
         use std::io::Write;
@@ -274,6 +276,7 @@ mod tests {
     /// symlink pointing outside `dest_dir` (followed by a file written
     /// through that symlink) must be refused at the symlink entry.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn import_rejects_symlink_entry() {
         use flate2::write::GzEncoder;
         use tar::{Builder, Header};

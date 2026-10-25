@@ -10,8 +10,17 @@
 //! environment therefore takes `#[serial_test::serial(env)]`, so no other
 //! `env` test runs beside it, and holds an [`EnvRestore`] over every variable
 //! it touches, so the next one starts from the environment the process began
-//! with. A test that reads one of those variables and must not see another
-//! test's value takes `#[serial_test::parallel(env)]`.
+//! with.
+//!
+//! Every other test — one that changes neither the environment, the working
+//! directory nor the process's signal handling, itself or through a fixture —
+//! takes `#[serial_test::parallel(env)]`. Those tests still run in parallel
+//! with each other but never beside a `serial(env)` writer, whether or not
+//! they read the environment knowingly: much of this crate resolves a home,
+//! a config file or `PATH` somewhere below the call a test makes, and on
+//! macOS a C library `getenv` racing `setenv` on another thread can crash the
+//! process outright. The rule is the one `ah-cli` and `ah-rest-server` follow;
+//! a new test picks one of the two attributes, never neither.
 
 use std::ffi::OsString;
 

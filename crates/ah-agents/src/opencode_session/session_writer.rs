@@ -1079,6 +1079,7 @@ mod tests {
     /// fields and does NOT let `--model` override them, so the mismatch aborts
     /// the resume with `ProviderModelNotFoundError` before the first request.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_generated_db_carries_metadata_provider_and_model() {
         let metadata = SessionMetadata::new(
             "ses_provider01".to_string(),
@@ -1137,6 +1138,7 @@ mod tests {
 
     /// Falls back to the documented defaults only when metadata carries none.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_generated_db_falls_back_to_default_provider_when_metadata_has_none() {
         let metadata = SessionMetadata::new(
             "ses_provider02".to_string(),
@@ -1163,6 +1165,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_agent_type() {
         assert_eq!(
             OpenCodeSessionWriter::new().agent_type(),
@@ -1171,11 +1174,13 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_file_extension_is_db() {
         assert_eq!(OpenCodeSessionWriter::new().file_extension(), "db");
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_default_and_clone() {
         let writer: OpenCodeSessionWriter = Default::default();
         let clone = writer.clone();
@@ -1187,6 +1192,7 @@ mod tests {
     /// Windows host that sets it to `%LOCALAPPDATA%`), else
     /// `~/.local/share/opencode`, on every platform.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_storage_pattern_points_at_opencode_db_dir() {
         let writer = OpenCodeSessionWriter::new();
         let pattern = writer.storage_pattern(Path::new("/home/user/project"));
@@ -1207,6 +1213,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_tool_name_mapping() {
         assert_eq!(map_tool_name_to_opencode("Bash"), "bash");
         assert_eq!(map_tool_name_to_opencode("runCmd"), "bash");
@@ -1218,6 +1225,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_generated_db_message_and_part_shapes() {
         let writer = OpenCodeSessionWriter::new();
         let timeline = create_test_timeline();
@@ -1251,6 +1259,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_error_tool_result_marks_error_state() {
         let metadata = SessionMetadata::new("ses_x".to_string(), PathBuf::from("/workspace"));
         let mut timeline = ObservedEventTimeline::new(AgentType::OpenCode, metadata);
@@ -1285,6 +1294,7 @@ mod tests {
     /// the production reader is a failed result with its message, paired
     /// with its call.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn c2_a_failed_call_round_trips_as_a_failed_result() {
         use crate::session_watchers::{OpenCodeSessionWatcher, SessionEntryType};
 
@@ -1326,6 +1336,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_thinking_messages_skipped() {
         let metadata = SessionMetadata::new("ses_t".to_string(), PathBuf::from("/workspace"));
         let mut timeline = ObservedEventTimeline::new(AgentType::OpenCode, metadata);
@@ -1358,6 +1369,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_generate_partial_and_empty() {
         let writer = OpenCodeSessionWriter::new();
         let timeline = create_test_timeline();
@@ -1377,6 +1389,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_generate_out_of_bounds() {
         let writer = OpenCodeSessionWriter::new();
         let timeline = create_test_timeline();
@@ -1385,6 +1398,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_session_id_generated_when_metadata_blank() {
         let metadata = SessionMetadata::new(String::new(), PathBuf::from("/ws"));
         let id = OpenCodeSessionWriter::resolve_session_id(&metadata);
@@ -1395,6 +1409,7 @@ mod tests {
     /// by `time_created, id`), so every written ID must sort in the order the
     /// rows were written; random IDs shuffled text and tool parts.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_message_and_part_ids_sort_in_written_order() {
         let writer = OpenCodeSessionWriter::new();
         let timeline = create_test_timeline();
@@ -1422,6 +1437,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_session_id_kept_when_valid_and_replaced_when_not_prefixed() {
         let kept = SessionMetadata::new("ses_test001".to_string(), PathBuf::from("/ws"));
         assert_eq!(
@@ -1441,6 +1457,7 @@ mod tests {
     /// content reports the ID it is actually stored under — the fresh one
     /// when the recorded ID does not fit — through generate, inject and trim.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_content_reports_the_stored_session_id() {
         let writer = OpenCodeSessionWriter::new();
         let timeline = create_test_timeline();
@@ -1470,6 +1487,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_trim_session_file() {
         let writer = OpenCodeSessionWriter::new();
         let timeline = create_test_timeline();
@@ -1499,6 +1517,7 @@ mod tests {
     /// by the agent (its header says WAL; no `-wal` file travels with the
     /// bytes) still trims.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_trim_uses_hardened_opens_for_the_stored_database() {
         let writer = OpenCodeSessionWriter::new();
         let timeline = create_test_timeline();
@@ -1542,6 +1561,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_trim_nonexistent_file() {
         let writer = OpenCodeSessionWriter::new();
         let timeline = create_test_timeline();
@@ -1553,6 +1573,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_inject_message_appends_user_turn() {
         let writer = OpenCodeSessionWriter::new();
         let timeline = create_test_timeline();
@@ -1585,6 +1606,7 @@ mod tests {
     /// and AgentMessage. Each result names its call by the call's own ID, so
     /// a conversion pairs them and keeps the output (FSA2 class 8).
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_write_read_round_trip_via_watcher() {
         use crate::session_watchers::{
             OpenCodeSessionWatcher, SessionEntryType, SessionFileWatcher,
@@ -1673,6 +1695,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_legacy_types_still_serialize() {
         // The read watcher and its fixtures still depend on these types.
         let call = OpenCodeToolCall::new("id".into(), "shell".into(), "{}".into());

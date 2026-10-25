@@ -1008,6 +1008,7 @@ mod tests {
 
     /// Decision Q29: the token-issuing routes' channel rule.
     #[test]
+    #[serial_test::parallel(env)]
     fn token_channel_refuses_plain_http_from_another_host() {
         let none = HeaderMap::new();
         let peer = |addr: &str| Some(addr.parse::<std::net::SocketAddr>().expect("addr"));
@@ -1113,6 +1114,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn minted_tokens_have_the_prefix_and_256_bits() {
         let a = mint_token(LLM_PROXY_DEVICE_TOKEN_PREFIX);
         let b = mint_token(LLM_PROXY_DEVICE_TOKEN_PREFIX);
@@ -1156,6 +1158,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn custody_validation_and_storage() {
         let sha = "a".repeat(64);
         let device = "0a1b2c3d4e5f60718293a4b5c6d7e8f9";
@@ -1220,6 +1223,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn registration_validation() {
         let sha = "a".repeat(64);
         assert!(
@@ -1251,6 +1255,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn rfc3339_round_trips_at_full_precision() {
         let time = DateTime::parse_from_rfc3339("2026-10-17T10:00:00.123456789Z")
             .unwrap()

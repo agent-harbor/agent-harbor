@@ -1360,6 +1360,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn app_data_dir_is_read_in_every_go_flag_form() {
         let args = |values: &[&str]| values.iter().map(OsString::from).collect::<Vec<_>>();
         for form in [
@@ -1386,6 +1387,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn app_data_dir_values_resolve_under_the_gemini_home() {
         let gemini = Path::new("/home/u/.gemini");
         assert_eq!(
@@ -1399,6 +1401,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn agy_process_is_recognized_by_executable_or_argv0() {
         let cmd = |arg0: &str| vec![OsString::from(arg0)];
         assert!(is_agy_process("agy".as_ref(), &cmd("/opt/bin/agy")));
@@ -1408,6 +1411,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn process_gemini_home_prefers_gemini_dir_over_home() {
         let env = |entries: &[&str]| entries.iter().map(OsString::from).collect::<Vec<_>>();
         assert_eq!(
@@ -1422,6 +1426,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn roots_are_deduplicated_and_keep_their_origin() {
         let (_temp, gemini) = temp_gemini();
         let extra = gemini.join("custom");
@@ -1451,6 +1456,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn transcript_layout_is_recognized_structurally() {
         for path in [
             "/h/.gemini/antigravity/brain/x/.system_generated/logs/transcript_full.jsonl",
@@ -1470,6 +1476,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn every_reference_form_resolves_to_the_full_transcript() {
         let (_temp, gemini) = temp_gemini();
         let root = gemini.join("antigravity-cli");
@@ -1498,6 +1505,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn lossy_fallback_is_reported_and_refused_with_require_full() {
         let (_temp, gemini) = temp_gemini();
         let root = gemini.join("antigravity-cli");
@@ -1530,6 +1538,7 @@ mod tests {
     /// The one precedence rule, independent of what counts as present: the
     /// live recorder passes its scan, `conversation_source_in_logs_dir` the filesystem.
     #[test]
+    #[serial_test::parallel(env)]
     fn preferred_transcript_prefers_full_under_any_presence_test() {
         let logs = Path::new("/r/brain/c/.system_generated/logs");
         let full = logs.join(TRANSCRIPT_FULL_FILE_NAME);
@@ -1550,6 +1559,7 @@ mod tests {
     /// the full file when both are present, the lossy file alone as the
     /// fallback, a pinned sibling never switched, other paths untouched.
     #[test]
+    #[serial_test::parallel(env)]
     fn keep_one_transcript_per_conversation_prefers_full_and_honours_pins() {
         let both = Path::new("/r/brain/a/.system_generated/logs");
         let lossy_only = Path::new("/r/brain/b/.system_generated/logs");
@@ -1589,6 +1599,7 @@ mod tests {
     /// an AntiGravity fork after the complete transcript: the writer elides
     /// nothing, so readers must not treat a fork as a lossy fallback.
     #[test]
+    #[serial_test::parallel(env)]
     fn forked_transcript_is_named_after_the_full_transcript() {
         assert_eq!(
             ah_core::session_forker::ANTIGRAVITY_FORK_TRANSCRIPT_FILE_NAME,
@@ -1600,6 +1611,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn unknown_id_lists_every_root_searched() {
         let (_temp, gemini) = temp_gemini();
         let extra = gemini.parent().unwrap().join("elsewhere");
@@ -1624,6 +1636,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn id_in_two_distinct_roots_is_ambiguous_and_lists_both() {
         let (_temp, gemini) = temp_gemini();
         let id = uuid::Uuid::new_v4().to_string();
@@ -1645,6 +1658,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    #[serial_test::parallel(env)]
     fn symlinked_brain_dir_is_one_match_not_an_ambiguity() {
         let (_temp, gemini) = temp_gemini();
         let id = uuid::Uuid::new_v4().to_string();
@@ -1670,6 +1684,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn flag_root_is_searched_for_a_bare_id() {
         let (_temp, gemini) = temp_gemini();
         let extra = gemini.parent().unwrap().join("isolated-root");
@@ -1691,6 +1706,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn conversation_without_transcript_names_the_expected_files() {
         let (_temp, gemini) = temp_gemini();
         let root = gemini.join("antigravity-cli");
@@ -1718,6 +1734,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn path_rule_names_the_conversation_and_never_a_file_stem() {
         let id = "0f3c2a4e-1111-4b22-8c33-444455556666";
         for path in [
@@ -1744,6 +1761,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn database_of_transcript_finds_the_sibling_store() {
         let (_temp, gemini) = temp_gemini();
         let root = gemini.join("antigravity");
@@ -1767,6 +1785,7 @@ mod tests {
 
     /// The data root of every file of a conversation, by layout alone.
     #[test]
+    #[serial_test::parallel(env)]
     fn data_root_of_conversation_path_reads_the_layout() {
         let root = Path::new("/g/antigravity-cli");
         let id = "0b0e2f8e-6666-4666-8666-000000000001";
@@ -1800,6 +1819,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn plain_directory_is_not_a_reference() {
         let (_temp, gemini) = temp_gemini();
         let err = resolve_agy_source(
@@ -1819,6 +1839,7 @@ mod tests {
     /// M5/M4: a conversation with no transcript resolves to its trajectory
     /// store, from every reference form, the `.db` before the `.pb`.
     #[test]
+    #[serial_test::parallel(env)]
     fn store_only_conversation_resolves_to_its_store() {
         let (_temp, gemini) = temp_gemini();
         let roots = roots_under(&gemini, &[]);
@@ -1900,6 +1921,7 @@ mod tests {
     /// still comes first, and a store too short to hold a trajectory never
     /// shadows the transcript.
     #[test]
+    #[serial_test::parallel(env)]
     fn a_store_outranks_the_lossy_transcript_but_not_the_full_one() {
         let (_temp, gemini) = temp_gemini();
         let root = gemini.join("antigravity");
@@ -1958,6 +1980,7 @@ mod tests {
     /// transcript of another, from a bare ID, the transcript's path and the
     /// store's path alike, as directory discovery keeps it.
     #[test]
+    #[serial_test::parallel(env)]
     fn a_store_in_another_root_outranks_a_lossy_transcript() {
         let (_temp, gemini) = temp_gemini();
         let id = uuid::Uuid::new_v4().to_string();
@@ -1981,6 +2004,7 @@ mod tests {
     /// A transcript is preferred to a store, and the backup root's
     /// transcript to nothing only: a live root's copy shadows it.
     #[test]
+    #[serial_test::parallel(env)]
     fn backup_root_is_searched_last_and_shadowed() {
         let (_temp, gemini) = temp_gemini();
         let roots = roots_under(&gemini, &[]);
@@ -2009,6 +2033,7 @@ mod tests {
     /// the demo-mode backup; a root outside AntiGravity's names searches
     /// only itself.
     #[test]
+    #[serial_test::parallel(env)]
     fn the_transcript_beside_a_store_is_found_in_every_root() {
         let (_temp, gemini) = temp_gemini();
         let id = uuid::Uuid::new_v4().to_string();

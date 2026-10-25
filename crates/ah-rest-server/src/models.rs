@@ -4870,6 +4870,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn delivery_projection_retries_only_the_failed_publication_target() -> anyhow::Result<()>
     {
         use std::sync::atomic::{AtomicUsize, Ordering};
@@ -4923,6 +4924,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn concurrent_delivery_projection_waits_for_the_real_publication_result()
     -> anyhow::Result<()> {
         use std::sync::atomic::{AtomicUsize, Ordering};
@@ -4996,6 +4998,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn delivery_recovery_rehydrates_parent_fanout_from_the_durable_dag() -> anyhow::Result<()>
     {
         let mut log = TestLog::new("delivery-recovery-durable-parent-fanout")?;
@@ -5068,6 +5071,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn historical_task_launch_agent_config_classifier_is_exact() -> anyhow::Result<()> {
         let mut log = TestLog::new("historical-task-launch-agent-config-classifier")?;
         let accepted = [
@@ -5270,6 +5274,7 @@ mod tests {
     // Real file-backed SQLite and production store/cache/reload. No store,
     // filesystem, database, configuration or wait result is substituted.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn session_output_survives_durable_reload_cache_and_legacy_absence() -> anyhow::Result<()>
     {
         use sqlx::Row;
@@ -5335,6 +5340,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn batch_event_refresh_preserves_an_event_appended_after_the_snapshot() -> anyhow::Result<()> {
         let mut log = TestLog::new("batch-event-refresh-concurrent-append")?;
         let session_id = "session-concurrent-terminal".to_string();
@@ -5390,6 +5396,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn persisted_starting_point_build_is_discarded_when_canonical_identity_differs()
     -> anyhow::Result<()> {
         let mut log = TestLog::new("discard-stale-starting-point-build-metadata")?;
@@ -5419,6 +5426,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn database_store_preserves_from_snapshot_as_starting_point_base() -> anyhow::Result<()> {
         let db = Arc::new(Database::open_in_memory().await?);
         let store = DatabaseSessionStore::new(Arc::clone(&db));
@@ -5465,6 +5473,7 @@ mod tests {
     /// @tag ah-rest-server
     /// @spec specs/Task-Orchestration-SDK.md
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_a_projection_naming_no_parent_does_not_erase_a_recorded_parent()
     -> anyhow::Result<()> {
         let mut log = TestLog::new("projection-must-not-erase-recorded-parentage")?;
@@ -5516,6 +5525,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn database_store_round_trips_filesystem_starting_point_selection_after_cold_reload()
     -> anyhow::Result<()> {
         let mut log = TestLog::new("filesystem-starting-point-selection-cold-reload")?;
@@ -5596,6 +5606,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn database_store_persists_starting_point_fallback_reason_to_rest_session()
     -> anyhow::Result<()> {
         let mut log = TestLog::new("starting-point-fallback-reason-rest-session")?;
@@ -5652,6 +5663,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn database_store_round_trips_starting_point_selection_to_rest_session_after_cold_reload()
     -> anyhow::Result<()> {
         let mut log = TestLog::new("starting-point-selection-rest-session-cold-reload")?;
@@ -5772,6 +5784,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn task_session_info_serializes_starting_point_selection_metadata() -> anyhow::Result<()> {
         let mut log = TestLog::new("task-session-info-starting-point-selection")?;
         let starting_point_id = "sp-m64-task-session";
@@ -5844,6 +5857,7 @@ mod tests {
     /// listing showed it again, and its status change was appended to the
     /// event log, which is what a dormant `GET /sessions/{id}` is rebuilt from.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn database_store_late_update_does_not_resurrect_a_deleted_session() -> anyhow::Result<()>
     {
         let mut log = TestLog::new("late-update-does-not-resurrect-deleted-session")?;
@@ -5930,6 +5944,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn database_store_get_session_refreshes_stale_cached_lifecycle_from_db()
     -> anyhow::Result<()> {
         let mut log = TestLog::new("get-session-refreshes-stale-cache")?;
@@ -5962,6 +5977,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn database_store_get_session_for_tenant_refreshes_stale_unscoped_cache_from_db()
     -> anyhow::Result<()> {
         let mut log = TestLog::new("get-session-for-tenant-refreshes-stale-cache")?;
@@ -5988,6 +6004,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn database_store_list_sessions_for_tenant_filters_after_refreshing_stale_cache()
     -> anyhow::Result<()> {
         let mut log = TestLog::new("list-sessions-for-tenant-refreshes-stale-cache")?;
@@ -6046,6 +6063,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn database_store_session_prefix_does_not_readd_another_team_from_warm_cache()
     -> anyhow::Result<()> {
         let mut log = TestLog::new("database-session-prefix-team-cache-isolation")?;
@@ -6099,6 +6117,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn database_store_session_prefix_decodes_only_requested_persisted_rows()
     -> anyhow::Result<()> {
         let mut log = TestLog::new("database-session-prefix-bounds-decoding")?;
@@ -6140,6 +6159,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn database_store_session_prefix_preserves_cache_only_create_race() -> anyhow::Result<()>
     {
         let mut log = TestLog::new("database-session-prefix-cache-only-race")?;
@@ -6169,6 +6189,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn database_store_session_prefix_preserves_task_filtered_cache_only_create_race()
     -> anyhow::Result<()> {
         let mut log = TestLog::new("database-session-prefix-task-cache-only-race")?;
@@ -6231,6 +6252,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn database_store_cache_only_create_race_stays_with_owning_team_before_and_after_row()
     -> anyhow::Result<()> {
         let mut log = TestLog::new("database-session-cache-only-owning-team-race")?;
@@ -6506,6 +6528,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn database_store_session_prefix_rejects_mismatched_org_filter() -> anyhow::Result<()> {
         let mut log = TestLog::new("database-session-prefix-org-filter")?;
         let db = Arc::new(Database::open_in_memory().await?);
@@ -6532,6 +6555,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn session_prefix_sort_is_stable_for_equal_timestamps() -> anyhow::Result<()> {
         let mut log = TestLog::new("session-prefix-stable-equal-timestamps")?;
         let db = Arc::new(Database::open_in_memory().await?);
@@ -6557,6 +6581,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn database_store_db_fallback_preserves_vm_workspace_metadata() -> anyhow::Result<()> {
         let db = Arc::new(Database::open_in_memory().await?);
         let store = DatabaseSessionStore::new(Arc::clone(&db));
@@ -6697,6 +6722,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn database_store_list_sessions_for_tenant_filters_status_from_persisted_rows()
     -> anyhow::Result<()> {
         let mut log = TestLog::new("list-sessions-for-tenant-status-filter")?;
@@ -6743,6 +6769,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn database_store_persists_initial_and_updated_status_events_to_ahr() -> anyhow::Result<()>
     {
         let tmp = tempfile::tempdir()?;
@@ -6776,6 +6803,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn database_store_indexes_session_events_for_default_policy() -> anyhow::Result<()> {
         let mut log = TestLog::new("indexes-session-events-default-policy")?;
         let db = Arc::new(Database::open_in_memory().await?);
@@ -6883,6 +6911,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn database_store_serializes_concurrent_session_event_producers() -> anyhow::Result<()> {
         const PRODUCER_COUNT: usize = 48;
 
@@ -6972,6 +7001,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn shared_runtime_state_delivers_worker_events_to_serving_subscribers()
     -> anyhow::Result<()> {
         let mut log = TestLog::new("shared-runtime-worker-event-delivery")?;
@@ -7009,6 +7039,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn database_store_get_session_events_prefers_durable_sqlite_history_over_stale_cache()
     -> anyhow::Result<()> {
         let mut log = TestLog::new("get-session-events-prefers-durable-history")?;
@@ -7056,6 +7087,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn database_store_keeps_sqlite_event_log_empty_for_ahr_only_policy() -> anyhow::Result<()>
     {
         let mut log = TestLog::new("ahr-only-sqlite-event-log-empty")?;
@@ -7099,6 +7131,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn database_store_delete_session_removes_cached_tenant_session() -> anyhow::Result<()> {
         let mut log = TestLog::new("delete-session-removes-cached-tenant-session")?;
         let db = Arc::new(Database::open_in_memory().await?);
@@ -7144,6 +7177,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn database_store_persists_parent_fanout_events_to_ahr() -> anyhow::Result<()> {
         let tmp = tempfile::tempdir()?;
         let store = recording_store(tmp.path()).await?;
@@ -7186,6 +7220,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn database_store_add_session_log_preserves_history_and_activity() -> anyhow::Result<()> {
         let tmp = tempfile::tempdir()?;
         let store = recording_store(tmp.path()).await?;
@@ -7254,6 +7289,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn database_store_persists_published_parent_fanout_events_to_history_and_ahr()
     -> anyhow::Result<()> {
         let tmp = tempfile::tempdir()?;
@@ -7305,6 +7341,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn database_store_delete_preserves_remaining_parent_fanout() -> anyhow::Result<()> {
         let mut log = TestLog::new("delete-preserves-remaining-parent-fanout")?;
         let tmp = tempfile::tempdir()?;

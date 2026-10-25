@@ -328,6 +328,7 @@ mod tests {
 
     /// Verifies backlog is capped by max frame count limit.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn backlog_is_capped_by_frame_count() {
         let hub = TaskSocketHub::new();
         for _ in 0..(HUB_MAX_FRAMES + 128) {
@@ -345,6 +346,7 @@ mod tests {
 
     /// Verifies backlog is capped by max byte limit.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn backlog_is_capped_by_bytes() {
         let hub = TaskSocketHub::new();
         let big = TaskManagerMessage::PtyData(vec![0u8; HUB_MAX_BYTES / 2]);
@@ -366,6 +368,7 @@ mod tests {
 
     /// Verifies backlog preserves PTY data, resize, and command chunk variants.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn backlog_preserves_terminal_variants() {
         let hub = TaskSocketHub::new();
         let session = "sess-backlog";
@@ -396,6 +399,7 @@ mod tests {
 
     /// Verifies command chunk messages reach live subscribers.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn command_chunk_reaches_subscribers() {
         let hub = TaskSocketHub::new();
         let session = "sess-cmd";
@@ -418,6 +422,7 @@ mod tests {
 
     /// Verifies eviction counters increment when frames are dropped.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn eviction_is_counted_and_logged() {
         let hub = TaskSocketHub::new();
         let oversized = TaskManagerMessage::PtyData(vec![0u8; HUB_MAX_BYTES]);
@@ -443,6 +448,7 @@ mod tests {
     /// `BacklogFloor` that restates the current position is not forwarded; one
     /// that moves it drops the now non-contiguous backlog.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn the_floor_tracks_the_first_retained_byte() {
         let hub = TaskSocketHub::new();
         let session = "sess-floor";
@@ -500,6 +506,7 @@ mod tests {
     /// its broadcaster with it, which ends live followers — and an idle live
     /// session nobody follows loses its frames but keeps its position.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn ended_sessions_are_evicted_and_idle_backlogs_are_dropped() {
         let hub = TaskSocketHub::new();
         hub.recorder_attached("ended").await;
@@ -545,6 +552,7 @@ mod tests {
     /// arrives before the recorder still gets the stream. If the recorder
     /// never comes and the follower leaves, the entry must not stay forever.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn a_session_that_never_streamed_is_evicted_once_unfollowed() {
         let hub = TaskSocketHub::new();
         let follower = hub.subscribe_from_floor("never-streamed").await;
