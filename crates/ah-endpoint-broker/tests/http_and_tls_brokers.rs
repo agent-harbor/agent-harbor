@@ -261,6 +261,7 @@ async fn http_broker_injects_the_credential_and_enforces_the_policy() {
         "/v1/..%2fadmin",
         "//v1/items",
         "/v1/.%2E/admin",
+        "/v1/..;/admin",
     ] {
         let response = raw_request(addr, path, "").await;
         assert!(response.starts_with("HTTP/1.1 400"), "{path}: {response}");
@@ -271,10 +272,43 @@ async fn http_broker_injects_the_credential_and_enforces_the_policy() {
         "nothing refused reached the upstream"
     );
 
+    // A GET the read-only rule admits cannot ask the upstream to treat it as
+    // another method.
+    let overrides = [
+        ("x-http-method-override", "DELETE"),
+        ("x-http-method", "DELETE"),
+        ("x-method-override", "DELETE"),
+    ];
+    let (status, _, _) = http_request(addr, "GET", "/v1/items", Some(TOKEN), &overrides).await;
+    assert_eq!(status, 200);
+    {
+        let seen = seen.lock().unwrap();
+        let headers = &seen.last().unwrap().headers;
+        assert!(
+            headers.iter().all(|h| !h.to_ascii_lowercase().contains("method")),
+            "a method override reached the upstream: {headers:?}"
+        );
+    }
+
     // A debug endpoint that echoes the request headers does not hand the
-    // session the credential.
-    let (status, headers, body) =
-        http_request(addr, "GET", "/echo-headers", Some(TOKEN), &[]).await;
+    // session the credential, even when the session asks for a compressed
+    // body the scan could not read: the upstream is asked for identity.
+    let (status, headers, body) = http_request(
+        addr,
+        "GET",
+        "/echo-headers",
+        Some(TOKEN),
+        &[("accept-encoding", "gzip, br")],
+    )
+    .await;
+    {
+        let seen = seen.lock().unwrap();
+        let headers = &seen.last().unwrap().headers;
+        assert!(
+            headers.iter().any(|h| h == "accept-encoding: identity"),
+            "the upstream may compress the body: {headers:?}"
+        );
+    }
     assert_eq!(status, 200);
     let body = body.unwrap();
     assert!(

@@ -71,6 +71,16 @@ const HOP_BY_HOP: &[&str] = &[
     "trailer",
 ];
 
+/// Request headers that ask a server to treat a request as another method
+/// (Google APIs, ASP.NET, Symfony and others honour one of them), so a `GET`
+/// the read-only rule admits could be a `DELETE` upstream. They are never
+/// forwarded.
+const METHOD_OVERRIDES: &[&str] = &[
+    "x-http-method-override",
+    "x-http-method",
+    "x-method-override",
+];
+
 /// The shortest secret the response scan looks for; a shorter one would
 /// match ordinary content.
 const MIN_REDACTED_LEN: usize = 8;
@@ -434,6 +444,16 @@ impl HttpBroker {
         parts.headers.remove(header::AUTHORIZATION);
         parts.headers.remove(&self.auth_name);
         parts.headers.remove(header::HOST);
+        for name in METHOD_OVERRIDES {
+            parts.headers.remove(*name);
+        }
+        // The response scan reads the body as the upstream sends it: a
+        // compressed body would carry an echoed credential past it, and the
+        // session chooses `accept-encoding`. Ask for an identity body.
+        parts.headers.insert(
+            header::ACCEPT_ENCODING,
+            HeaderValue::from_static("identity"),
+        );
         if !self.grpc {
             parts.headers.insert(
                 header::HOST,
@@ -570,7 +590,10 @@ fn contains(haystack: &[u8], needle: &[u8]) -> bool {
 
 /// Whether a request path means the same thing to every reader: it starts
 /// with `/`, has no empty, `.` or `..` segment (except a trailing `/`), no
-/// backslash, and no percent-encoded `.`, `/` or `\`.
+/// backslash, and no percent-encoded `.`, `/` or `\`. A segment's path
+/// parameters (`;…`, RFC 3986 § 3.3) do not count: Java servlet containers
+/// strip them before resolving dot segments, so `/v1/..;/admin` is
+/// `/admin` there.
 fn path_is_unambiguous(path: &str) -> bool {
     if !path.starts_with('/') || path.contains('\\') {
         return false;
@@ -582,8 +605,9 @@ fn path_is_unambiguous(path: &str) -> bool {
     let segments: Vec<&str> = path[1..].split('/').collect();
     let last = segments.len().saturating_sub(1);
     segments.iter().enumerate().all(|(index, segment)| {
-        let empty_ok = index == last;
-        !(matches!(*segment, "." | "..") || (segment.is_empty() && !empty_ok))
+        let empty_ok = index == last && !segment.contains(';');
+        let name = segment.split(';').next().unwrap_or_default();
+        !(matches!(name, "." | "..") || (name.is_empty() && !empty_ok))
     })
 }
 
@@ -799,6 +823,7 @@ mod tests {
             "/v1/items/",
             "/v1/items%20x",
             "/pkg.Svc/Method",
+            "/v1/items;v=2",
         ] {
             assert!(path_is_unambiguous(ok), "{ok}");
         }
@@ -812,6 +837,13 @@ mod tests {
             "/v1%2Fadmin",
             "/v1\\admin",
             "/a/%5cb",
+            // Path parameters a servlet container strips before it
+            // resolves dot segments.
+            "/v1/..;/admin",
+            "/v1/..;x=1/admin",
+            "/v1/.;/x",
+            "/v1/;x/admin",
+            "/v1/;",
         ] {
             assert!(!path_is_unambiguous(bad), "{bad}");
         }
