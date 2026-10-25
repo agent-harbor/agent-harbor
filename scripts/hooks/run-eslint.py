@@ -75,8 +75,10 @@ def find_yarn_js() -> str | None:
 
 
 def main(argv: list[str]) -> int:
-    if os.environ.get("NIX_BUILD_TOP"):
-        # Preserve the previous bash entry's short-circuit inside a nix build.
+    if os.environ.get("NIX_BUILD_TOP") and not os.environ.get("IN_NIX_SHELL"):
+        # Short-circuit inside a Nix package build only: `nix develop` (so
+        # scripts/nix-env.sh) and direnv export NIX_BUILD_TOP too, together
+        # with IN_NIX_SHELL, which a package build never sets.
         print("Skipping eslint in nix build.", file=sys.stderr)
         return 0
     if not argv:

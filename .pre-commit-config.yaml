@@ -376,8 +376,10 @@ repos:
         name: clippy
         entry: |
           bash -c '
-          # Skip in nix build environment
-          if [ -n "${NIX_BUILD_TOP:-}" ]; then
+          # Skip inside a Nix package build. NIX_BUILD_TOP alone is not that
+          # marker: `nix develop` (so scripts/nix-env.sh) and direnv export it
+          # too, together with IN_NIX_SHELL, which a package build never sets.
+          if [ -n "${NIX_BUILD_TOP:-}" ] && [ -z "${IN_NIX_SHELL:-}" ]; then
             echo "Skipping clippy in nix build." >&2
             exit 0
           fi
@@ -420,8 +422,10 @@ repos:
         name: commitlint
         entry: |
           bash -c '
-          # Skip in nix build environment
-          if [ -n "${NIX_BUILD_TOP:-}" ]; then
+          # Skip inside a Nix package build. NIX_BUILD_TOP alone is not that
+          # marker: `nix develop` (so scripts/nix-env.sh) and direnv export it
+          # too, together with IN_NIX_SHELL, which a package build never sets.
+          if [ -n "${NIX_BUILD_TOP:-}" ] && [ -z "${IN_NIX_SHELL:-}" ]; then
             echo "Skipping commitlint in nix build." >&2
             exit 0
           fi
@@ -760,8 +764,10 @@ repos:
         name: webui type-check
         entry: |
           bash -c '
-          # Skip in nix build environment
-          if [ -n "${NIX_BUILD_TOP:-}" ]; then
+          # Skip inside a Nix package build. NIX_BUILD_TOP alone is not that
+          # marker: `nix develop` (so scripts/nix-env.sh) and direnv export it
+          # too, together with IN_NIX_SHELL, which a package build never sets.
+          if [ -n "${NIX_BUILD_TOP:-}" ] && [ -z "${IN_NIX_SHELL:-}" ]; then
             echo "Skipping webui-type-check in nix build." >&2
             exit 0
           fi
