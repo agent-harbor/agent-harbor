@@ -284,6 +284,32 @@ describe('account-limits view model groups, sorts by availability and presumes r
       );
     });
 
+    // AL-INVALID-FIX: `-overage-status: rejected` on a 200, with no share and
+    // no reset, says extra usage is not available; it is no limited meter.
+    it('shows a rejected overage as extra usage not available', () => {
+      const rejected = window({
+        window_kind: 'overage',
+        label: 'overage',
+        used_percent: null,
+        status: 'limited',
+        reset_at_ms: null,
+        window_seconds: null,
+      });
+      const meter = toWindowMeterModel(rejected, NOW, UTC);
+      expect(meter.label).toBe('Extra usage');
+      expect(meter.percentLabel).toBe('not available');
+      expect(meter.tone).toBe('unknown');
+      expect(meter.barPercent).toBeNull();
+      expect(meter.resetLabel).toBeNull();
+      const open = toWindowMeterModel(
+        window({ window_kind: 'overage', used_percent: 10, status: 'ok', reset_at_ms: null }),
+        NOW,
+        UTC,
+      );
+      expect(open.percentLabel).toBe('10%');
+      expect(open.tone).toBe('ok');
+    });
+
     it('formats ages and clock times', () => {
       expect(formatAge(2 * SECOND)).toBe('just now');
       expect(formatAge(12 * SECOND)).toBe('12s ago');

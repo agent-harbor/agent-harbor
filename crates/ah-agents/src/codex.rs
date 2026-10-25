@@ -1757,24 +1757,12 @@ impl AgentExecutor for CodexAgent {
     async fn detect_version(&self) -> AgentResult<AgentVersion> {
         debug!("Detecting Codex CLI version");
 
-        // `kill_on_drop`: a caller that bounds this probe with a timeout
-        // (`ah agent start` does) must not leave a hung binary running after
-        // it gives up on it.
-        let output = crate::binary_resolver::agent_command(&self.binary_path)
-            .arg("--version")
-            .kill_on_drop(true)
-            .output()
-            .await
-            .map_err(|e| {
-                if e.kind() == std::io::ErrorKind::NotFound {
-                    AgentError::AgentNotFound(self.binary_path.clone())
-                } else {
-                    AgentError::VersionDetectionFailed(format!(
-                        "Failed to execute version command: {}",
-                        e
-                    ))
-                }
-            })?;
+        // Bounded, with the probe's process group killed on timeout
+        // (`crate::installed_version::detect_version_output`).
+        let mut command = crate::binary_resolver::agent_command(&self.binary_path);
+        command.arg("--version");
+        let output =
+            crate::installed_version::detect_version_output(command, &self.binary_path).await?;
 
         let stdout = String::from_utf8_lossy(&output.stdout);
         let stderr = String::from_utf8_lossy(&output.stderr);

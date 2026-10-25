@@ -205,7 +205,8 @@ fn record_account_cache_exchange(
 }
 
 /// Record the limit headers of an upstream inference response, successful or
-/// not (Account Limits Dashboard AL2, spec § Rank 1), attributed to the
+/// not, except one that refused the credential (401 or 403;
+/// AL-INVALID-FIX) (Account Limits Dashboard AL2, spec § Rank 1), attributed to the
 /// account whose credential the request carried: the rewriter's active
 /// profile, else the launcher's `--credential-account`. Nothing is recorded
 /// without a recorder or an account. The write is spawned off the response
@@ -213,6 +214,7 @@ fn record_account_cache_exchange(
 fn record_account_limit_headers<'h>(
     context: &MitmProxyContext,
     inference_endpoint: bool,
+    status: u16,
     active: Option<&ActiveAccountCredential>,
     headers: impl IntoIterator<Item = (&'h str, &'h str)>,
 ) {
@@ -220,6 +222,11 @@ fn record_account_limit_headers<'h>(
     else {
         return;
     };
+    // A response that refused the credential records nothing
+    // (`crate::account_limits::response_refuses_credential`; AL-INVALID-FIX).
+    if crate::account_limits::response_refuses_credential(status) {
+        return;
+    }
     if let Some(account) = limit_attributed_account(context, active) {
         recorder.record_response(account, None, headers);
     }
@@ -2336,6 +2343,7 @@ where
     record_account_limit_headers(
         &context,
         inference_endpoint,
+        status.as_u16(),
         active_credential.as_ref(),
         header_pairs(&headers),
     );
@@ -2674,6 +2682,7 @@ async fn handle_h2_request(
     record_account_limit_headers(
         &context,
         inference_endpoint,
+        status.as_u16(),
         active_credential.as_ref(),
         header_pairs(&headers),
     );
@@ -2889,6 +2898,7 @@ where
     record_account_limit_headers(
         &context,
         inference_endpoint,
+        upstream_response.status().as_u16(),
         active_credential.as_ref(),
         header_pairs(upstream_response.headers()),
     );

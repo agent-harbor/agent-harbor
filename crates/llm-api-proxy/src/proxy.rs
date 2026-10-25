@@ -3488,7 +3488,10 @@ impl LlmApiProxy {
         if let Some((recorder, account)) = recording {
             let headers = match &result {
                 Ok(response) => Some(&response.headers),
-                Err(Error::Provider { headers, .. }) => Some(headers),
+                // A refused credential records nothing (AL-INVALID-FIX).
+                Err(Error::Provider {
+                    status, headers, ..
+                }) if !crate::account_limits::response_refuses_credential(*status) => Some(headers),
                 Err(_) => None,
             };
             if let Some(headers) = headers {

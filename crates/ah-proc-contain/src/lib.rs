@@ -21,6 +21,9 @@
 //!   blocking forever in `pthread_join`.
 //! - [`traits`]: The [`ProcessContainer`] and [`ContainedProcess`] traits
 //!   defining the containment interface.
+//! - [`bounded_output`]: [`bounded_output::output_within`], a time-limited
+//!   [`std::process::Command::output`] for probes such as `<tool> --version`
+//!   that kills the probe's whole process group when it does not answer.
 //!
 //! # Containment Tiers
 //!
@@ -177,6 +180,7 @@
 // Deny unsafe unwrap/expect patterns for safety
 #![deny(clippy::unwrap_used, clippy::expect_used)]
 
+pub mod bounded_output;
 pub mod error;
 pub mod id;
 pub mod tier;

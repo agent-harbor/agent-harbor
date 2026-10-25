@@ -1599,6 +1599,9 @@ fn window_cell(window: &AccountLimitWindow, now_ms: i64) -> String {
     if window.window_kind == "credits" {
         return credits_cell(window);
     }
+    if extra_usage_unavailable(window) {
+        return EXTRA_USAGE_UNAVAILABLE.to_string();
+    }
     let mut cell = match window.used_percent {
         Some(percent) => format!("{percent:.0}%"),
         None if window.status == "limited" => "limited".to_string(),
@@ -1623,8 +1626,8 @@ fn other_cell(account: &AccountLimits, now_ms: i64) -> String {
     match others.as_slice() {
         [] => "-".to_string(),
         [window] => {
-            if window.window_kind == "credits" {
-                credits_cell(window)
+            if window.window_kind == "credits" || extra_usage_unavailable(window) {
+                window_cell(window, now_ms)
             } else {
                 format!("{} {}", window_name(window), window_cell(window, now_ms))
             }
@@ -1655,8 +1658,24 @@ fn is_common_window(window: &AccountLimitWindow) -> bool {
         && (window.window_kind == "rolling_5h" || window.window_kind == "weekly")
 }
 
-/// A window's name: its scope, else the provider's label, else its kind.
+/// What an `overage` window that is `limited` (the provider's `rejected`)
+/// reads as: extra usage is not available. It is never a limit the account
+/// waits for (`ah_account_limits::is_plan_limit`; AL-INVALID-FIX).
+const EXTRA_USAGE_UNAVAILABLE: &str = "extra usage: not available";
+
+/// Whether `window` is an `overage` that says extra usage is not available
+/// (`ah_account_limits::is_extra_usage_unavailable`, read from the served
+/// row). A rolled-over one is served `unknown`, so it reads as rolled over.
+fn extra_usage_unavailable(window: &AccountLimitWindow) -> bool {
+    window.window_kind == "overage" && window.status == "limited"
+}
+
+/// A window's name: its scope, else the provider's label, else its kind; an
+/// account-wide `overage` window is "extra usage", the provider's own words.
 fn window_name(window: &AccountLimitWindow) -> &str {
+    if window.window_kind == "overage" && window.scope.is_empty() {
+        return "extra usage";
+    }
     if !window.scope.is_empty() {
         window.scope.as_str()
     } else {
@@ -1746,8 +1765,12 @@ fn headline_expiry(
 /// `OAuth · refresh not stated`, `session · 9d left`, `API key · no expiry`,
 /// `setup token · expired`; `issued token · >1y left` past the countdown
 /// horizon and `OAuth access · expiry implausible` for an access token
-/// expiring beyond it ([`COUNTDOWN_HORIZON_MS`]); `signed out` and `invalid`
-/// from the signed-in state; `-` with no facts.
+/// expiring beyond it ([`COUNTDOWN_HORIZON_MS`]); `-` with no facts.
+///
+/// The signed-in state never replaces the badge (AL-INVALID-FIX): it is shown
+/// on its own, under AVAILABLE (`signed out`, `invalid`) and on the single
+/// account view's "Signed in" line, so a credential the provider refused
+/// still says what it is and when it expires.
 fn credential_cell(
     summary: &AccountCredentialSummary,
     facts: Option<&AccountCredentialFacts>,
@@ -1778,11 +1801,6 @@ fn credential_cell(
         headline.filter(|expiry| implausible_expiry(expiry.role, expiry.at_ms, now_ms))
     {
         return format!("{} · expiry implausible", named(expiry.role));
-    }
-    match facts.signed_in.as_str() {
-        "signed_out" => return "signed out".to_string(),
-        "invalid" => return "invalid".to_string(),
-        _ => {}
     }
     match (headline, kind) {
         (Some(expiry), _) => format!(
@@ -2668,12 +2686,17 @@ mod tests {
         key.issued_token_expires_at_ms = Some(NOW + 80 * DAY);
         assert_eq!(badge("claude", &key), "API key · 80d left");
 
-        // The signed-in state when no expiry has passed.
-        let mut refused = facts(Some("static-key"));
+        // The signed-in state never replaces the badge (AL-INVALID-FIX):
+        // AVAILABLE and the single-account view show it.
+        let mut refused = facts(Some("long-lived-issued-token"));
+        refused.issued_token_expires_at_ms = Some(NOW + 352 * DAY + HOUR);
         refused.signed_in = "invalid".into();
-        assert_eq!(badge("claude", &refused), "invalid");
+        assert_eq!(badge("claude", &refused), "setup token · 352d left");
         refused.signed_in = "signed_out".into();
-        assert_eq!(badge("claude", &refused), "signed out");
+        assert_eq!(badge("claude", &refused), "setup token · 352d left");
+        let mut key_refused = facts(Some("static-key"));
+        key_refused.signed_in = "invalid".into();
+        assert_eq!(badge("claude", &key_refused), "API key · no expiry");
 
         // No kind: the expiry's own name.
         let mut unknown = facts(None);

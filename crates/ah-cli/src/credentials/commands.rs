@@ -3546,7 +3546,7 @@ async fn verify_account(
             ))?
         );
     } else if verified {
-        println!("{} verified successfully", account.name.as_str().green());
+        println!("{}", verify_success_line(&account, &health));
     }
 
     if health.skipped {
@@ -4050,6 +4050,26 @@ fn usage_observation_json(usage: Option<&ah_credentials::RateLimitInfo>) -> serd
     })
 }
 
+/// The line `ah credentials verify` prints for a verified account.
+///
+/// A Claude setup token (`CredentialKind::LongLivedIssuedToken`) is never
+/// sent by verify: `check_account_health` checks its structure and stated
+/// expiry only and reports `api_verified` null (AL-INVALID-FIX). The line
+/// says so, so nobody reads "verified" as "the provider accepted it": a
+/// revoked setup token passes this check, and only a turn tells.
+fn verify_success_line(account: &ah_credentials::Account, health: &AccountHealthResult) -> String {
+    let setup_token = account.agent == AgentSoftware::Claude
+        && account.credential_kind == Some(ah_credentials::CredentialKind::LongLivedIssuedToken);
+    if setup_token && health.api_verified.is_none() {
+        format!(
+            "{} checked: not probed (setup token); its structure and stated expiry are valid",
+            account.name.as_str().green()
+        )
+    } else {
+        format!("{} verified successfully", account.name.as_str().green())
+    }
+}
+
 fn verify_output_json(
     account: &ah_credentials::Account,
     health: &AccountHealthResult,
@@ -4276,6 +4296,101 @@ mod tests {
         );
 
         Ok(())
+    }
+
+    /// AL-INVALID-FIX: `ah credentials verify <setup-token account>` on an
+    /// account a previous verify had marked `invalid` / `error` (the
+    /// operator's report, invented names). The setup token is checked without
+    /// a request (it can make no metadata call and an inference call would
+    /// spend quota), so verify succeeds, the registry records `success` and
+    /// status `active`, and `ah credentials list` no longer shows `[error]`.
+    #[tokio::test]
+    async fn verify_of_a_setup_token_succeeds_without_a_request_and_clears_error() -> Result<()> {
+        let temp_dir = tempfile::TempDir::new().expect("temp credentials dir");
+        let config = test_credentials_config(&temp_dir);
+        let mut account = Account::new("invented-setup".to_string(), AgentSoftware::Claude);
+        account.credential_kind = Some(ah_credentials::CredentialKind::LongLivedIssuedToken);
+        account.status = AccountStatus::Error;
+        account
+            .telemetry
+            .record_failure(ah_credentials::VerifyResult::Invalid, Some("stale".into()));
+        let expires_at = (Utc::now() + chrono::Duration::days(352)).to_rfc3339();
+        store_account(
+            &config,
+            account,
+            serde_json::json!({
+                "CLAUDE_CODE_OAUTH_TOKEN": "sk-ant-oat01-INVENTED-CLI-VERIFY-0001",
+                "token_kind": "setup-token",
+                "expires_at": expires_at,
+            }),
+        )
+        .await?;
+        // Backoff from the stale failure would otherwise not matter: verify
+        // forces.
+        verify_account(
+            &config,
+            "invented-setup",
+            None,
+            ReauthMethod::Native,
+            "default",
+            0,
+            false,
+        )
+        .await
+        .expect("verify of a setup token succeeds");
+
+        let registry = AccountRegistry::new(config.clone());
+        registry.load().await?;
+        let stored = registry
+            .find_account_by_name_and_agent("invented-setup", &AgentSoftware::Claude)
+            .await
+            .expect("the account is still registered");
+        assert_eq!(stored.status, AccountStatus::Active);
+        assert_eq!(
+            stored.telemetry.last_verify_result,
+            Some(ah_credentials::VerifyResult::Success)
+        );
+        assert!(
+            stored.telemetry.expires_at.is_some(),
+            "the stated expiry is recorded"
+        );
+        // Review: the stale failure's backoff is gone too, so nothing keeps
+        // the account out of selection or of the next scheduled verify (the
+        // operator's remedy for an account an older build left `error`).
+        assert_eq!(stored.telemetry.next_verify_after, None);
+        assert_eq!(stored.telemetry.consecutive_failures, 0);
+        Ok(())
+    }
+
+    /// Review (AL-INVALID-FIX): verify never sends a setup token, so its
+    /// success line says "not probed (setup token)" rather than claiming the
+    /// provider verified it; a provider-verified account keeps the old line.
+    #[test]
+    fn verify_success_line_says_a_setup_token_was_not_probed() {
+        let mut account = Account::new("invented-setup".to_string(), AgentSoftware::Claude);
+        account.credential_kind = Some(ah_credentials::CredentialKind::LongLivedIssuedToken);
+        let mut health = AccountHealthResult {
+            name: account.name.clone(),
+            agent: account.agent,
+            credential_readable: true,
+            credential_valid: true,
+            api_verified: None,
+            new_status: AccountStatus::Active,
+            telemetry: account.telemetry.clone(),
+            error: None,
+            skipped: false,
+            skip_reason: None,
+            limit_windows: Vec::new(),
+        };
+        let line = verify_success_line(&account, &health);
+        assert!(line.contains("not probed (setup token)"), "{line}");
+        assert!(!line.contains("verified successfully"), "{line}");
+
+        health.api_verified = Some(true);
+        account.credential_kind = Some(ah_credentials::CredentialKind::StaticKey);
+        let line = verify_success_line(&account, &health);
+        assert!(line.contains("verified successfully"), "{line}");
+        assert!(!line.contains("not probed"), "{line}");
     }
 
     #[tokio::test]

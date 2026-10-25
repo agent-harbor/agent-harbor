@@ -1973,3 +1973,187 @@ async fn e2e_manual_refresh_reaches_the_copilot_and_openrouter_fixtures() {
         assert_no_token_shaped_word("al14 refresh", &run.stdout);
     }
 }
+
+// ---------------------------------------------------------------------------
+// AL-INVALID-FIX: a setup token that served a turn after a failed verify
+// ---------------------------------------------------------------------------
+
+/// A window as the proxy records it from one response, with optional values
+/// (an `overage` that is `rejected` on a 200 carries neither a share nor a
+/// reset).
+fn proxy_observation(
+    account_id: &str,
+    kind: WindowKind,
+    status: WindowStatus,
+    used_percent: Option<f64>,
+    reset_at_ms: Option<i64>,
+    observed_at_ms: i64,
+) -> WindowObservation {
+    WindowObservation {
+        values: WindowValues {
+            account_id: account_id.into(),
+            agent: "claude".into(),
+            limit_provider: LimitProvider::Anthropic,
+            window_kind: kind,
+            scope: String::new(),
+            label: (kind == WindowKind::Overage).then(|| "overage".to_string()),
+            used_percent,
+            used: None,
+            limit_value: None,
+            unit: None,
+            status,
+            reset_at_ms,
+            window_seconds: None,
+            observed_at_ms,
+            source: LimitSource::ProxyHeader,
+            source_detail: Some("anthropic-ratelimit-unified".into()),
+            device_id: PROXY_DEVICE.into(),
+            observation_id: ObservationId::generate(observed_at_ms),
+        },
+        observed_at_raw_ms: observed_at_ms,
+        reset_basis: ResetBasis::Absolute,
+    }
+}
+
+/// The operator's report, rebuilt from invented fixtures: a Claude setup
+/// token (352 days left) that `ah credentials verify` had recorded `invalid`
+/// an hour ago, and one successful turn through the proxy three minutes ago
+/// (5-hour 13 % ok, weekly 4 % ok, `overage` rejected with no reset). The
+/// table must read AVAILABLE `now`, keep `setup token · 352d left` under
+/// CREDENTIAL, show the overage as extra usage that is not available rather
+/// than a limit, and `--json` must say `signed_in` and `now`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e2e_a_setup_token_that_served_a_turn_after_a_failed_verify_is_not_invalid() {
+    let mut log = TestLog::new("al_invalid_fix");
+    let fixture = Fixture::new("ah-alif-").await;
+    let now = now_ms();
+    let account_id = "claude:invented-setup";
+    let credentials = CredentialsConfig {
+        ah_home_override: Some(fixture.home().to_path_buf()),
+        ..CredentialsConfig::default()
+    };
+    let mut registry = ah_credentials::storage::load_registry(&credentials)
+        .await
+        .expect("read the registry");
+    let mut setup = Account::new("invented-setup".to_string(), AgentSoftware::Claude);
+    setup.credential_kind = Some(CredentialKind::LongLivedIssuedToken);
+    registry.add_account(setup);
+    ah_credentials::storage::save_registry(&credentials, &registry)
+        .await
+        .expect("write the registry");
+
+    let store = AccountLimitStore::new(fixture.proxy_db.pool());
+    let verified_at = now - HOUR_MS;
+    let facts = ah_account_limits::CredentialFacts {
+        account_id: account_id.into(),
+        device_id: PROXY_DEVICE.into(),
+        signed_in: ah_account_limits::SignedInState::Invalid,
+        credential_kind: Some(ah_account_limits::CredentialKindFact::LongLivedIssuedToken),
+        access_expires_at_ms: None,
+        refresh_expires_at_ms: None,
+        issued_token_expires_at_ms: Some(now + 352 * DAY_MS + HOUR_MS),
+        session_expires_at_ms: None,
+        plan_tier: None,
+        last_verified_at_ms: Some(verified_at),
+        last_verify_result: Some(ah_account_limits::VerifyResultFact::Invalid),
+        refresh_urgency: None,
+        factors: Vec::new(),
+        observed_at_ms: verified_at,
+        source: LimitSource::CredentialMetadata,
+        observation_id: ObservationId::generate(verified_at),
+    };
+    store
+        .upsert_credential_facts(DEFAULT_TENANT_ID, &facts, now)
+        .await
+        .expect("store the invalid verdict");
+    let turn = now - 3 * MINUTE_MS;
+    for observation in [
+        proxy_observation(
+            account_id,
+            WindowKind::Rolling5h,
+            WindowStatus::Ok,
+            Some(13.0),
+            Some(now + 2 * HOUR_MS),
+            turn,
+        ),
+        proxy_observation(
+            account_id,
+            WindowKind::Weekly,
+            WindowStatus::Ok,
+            Some(4.0),
+            Some(now + 3 * DAY_MS),
+            turn,
+        ),
+        proxy_observation(
+            account_id,
+            WindowKind::Overage,
+            WindowStatus::Limited,
+            None,
+            None,
+            turn,
+        ),
+    ] {
+        store
+            .record_observation(DEFAULT_TENANT_ID, &observation, None, now)
+            .await
+            .expect("record a window from the proxy connection");
+    }
+
+    let offline = |args: &[&str]| {
+        let mut command = fixture.command(args);
+        command.env("AH_DAEMON_INPROC", "1");
+        command
+    };
+    let table = fixture.run_command(offline(&[]), &[], &mut log).await;
+    assert!(
+        table.success,
+        "the table run failed; see {}",
+        log.path.display()
+    );
+    let line = row(&table.stdout, "claude:invented-setup ");
+    assert!(line.contains("13%") && line.contains("4%"), "{line}");
+    assert!(line.contains(" now "), "AVAILABLE is now: {line}");
+    assert!(line.contains("setup token · 352d left"), "{line}");
+    assert!(line.contains("extra usage: not available"), "{line}");
+    assert!(
+        !line.contains("invalid") && !line.contains("limited"),
+        "{line}"
+    );
+
+    let single = fixture.run_command(offline(&[account_id]), &[account_id], &mut log).await;
+    assert!(
+        single.success,
+        "the single-account run failed; see {}",
+        log.path.display()
+    );
+    assert!(
+        single.stdout.contains("extra usage: not available"),
+        "{}",
+        single.stdout
+    );
+    assert!(
+        !single.stdout.contains("invalid (the provider"),
+        "{}",
+        single.stdout
+    );
+
+    let json = fixture.run_command(offline(&["--json"]), &["--json"], &mut log).await;
+    assert!(
+        json.success,
+        "the JSON run failed; see {}",
+        log.path.display()
+    );
+    let list: AccountLimitsList = serde_json::from_str(&json.stdout).expect("the list shape");
+    let account = list
+        .accounts
+        .iter()
+        .find(|account| account.account_id == account_id)
+        .expect("the setup-token account is listed");
+    assert_eq!(account.signed_in, "signed_in");
+    assert_eq!(account.availability.state, "now");
+    assert_eq!(account.availability.reason, None);
+    assert!(account.credentials.iter().all(|facts| facts.signed_in == "signed_in"));
+    for text in [&table.stdout, &single.stdout, &json.stdout] {
+        assert_eq!(leak_count(text), 0, "a token-shaped string was printed");
+    }
+}
