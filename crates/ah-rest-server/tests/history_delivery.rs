@@ -45,6 +45,9 @@ const CODING_ID: &str = "coding-sds8-fixture";
 const ACCOUNT: &str = "fixture.user@example.invalid";
 /// An invented credential the masking must catch (a GitHub token shape).
 const SECRET: &str = "ghp_Z9y8X7w6V5u4T3s2R1q0P9o8N7m6L5k4J3i2";
+/// A live team-chat room and a message in it that mentions the search word.
+const LIVE_ROOM: &str = "C-SDS8-LIVE";
+const LIVE_MESSAGE: &str = "live channel note: the kestrel nest is on the east ridge";
 const ALLOWED_ACCOUNT: &str = "fixture-account-a";
 const OTHER_ACCOUNT: &str = "fixture-account-b";
 
@@ -87,6 +90,26 @@ impl Answer {
 }
 
 impl RunningServer {
+    /// One team-chat message in the live buffer (`channel_messages`), as a
+    /// bot's dispatcher records it.
+    async fn seed_live_message(&self) {
+        ah_local_db::ChannelMessageStore::for_database(&self.db, &TenantContext::default())
+            .insert(&ah_local_db::ChannelMessageRecord {
+                id: 0,
+                channel_type: "slack".to_string(),
+                conversation_id: LIVE_ROOM.to_string(),
+                external_message_id: Some("live-1".to_string()),
+                timestamp: 1_792_900_000,
+                direction: ah_local_db::ChannelMessageDirection::Inbound,
+                sender: "fixture-teammate".to_string(),
+                content: LIVE_MESSAGE.to_string(),
+                session_id: None,
+                created_at: "2026-10-24T09:00:00Z".to_string(),
+            })
+            .await
+            .expect("seed the live buffer");
+    }
+
     fn rows(&self) -> ah_local_db::SessionStore {
         ah_local_db::SessionStore::for_database(&self.db, &TenantContext::default())
     }
@@ -699,11 +722,13 @@ async fn the_read_budget_is_spent_through_the_history() {
 }
 
 /// The live chat tools also search the history for a granted session, under
-/// the same governance; without a session token, or with one that grants
-/// no history source, they answer exactly as before.
+/// the same governance, and never serve a session token the live buffer;
+/// a session token that grants no history source is refused as before
+/// SDS8, and without a token they answer exactly as before.
 #[tokio::test]
 async fn chat_tools_search_history_when_the_session_holds_the_grant() {
     let server = start_server(granted()).await;
+    server.seed_live_message().await;
     let session = server.session(None).await;
     let token = server.token(&session, &[LLM_CHAT_HISTORY_SOURCE]);
     let auth = Some(format!("AhSessionToken {token}"));
@@ -717,7 +742,11 @@ async fn chat_tools_search_history_when_the_session_holds_the_grant() {
         )
         .await;
     assert_eq!(search.status, StatusCode::OK, "{}", search.text);
-    assert_eq!(search.body["messages"], json!([]));
+    // The live buffer holds a matching team-chat message, but a grant of
+    // `llm-chat-history` is not a grant of the live channels: a session
+    // token is served the history only.
+    assert_eq!(search.body["messages"], json!([]), "{}", search.text);
+    assert!(!search.text.contains(LIVE_MESSAGE), "{}", search.text);
     let history: Vec<&str> = search.body["history"]
         .as_array()
         .expect("history hits")
@@ -743,6 +772,17 @@ async fn chat_tools_search_history_when_the_session_holds_the_grant() {
     let messages = recent.body["history"]["messages"].as_array().expect("history messages");
     assert_eq!(messages.len(), 2);
     assert_eq!(messages[1]["message"]["body"], "kestrel follow-up number 5");
+    let live_room = server
+        .request(
+            &server.session_base,
+            "/api/v1/chat/tools/recent-history",
+            auth.clone(),
+            Some(json!({"room_id": LIVE_ROOM})),
+        )
+        .await;
+    assert_eq!(live_room.status, StatusCode::OK, "{}", live_room.text);
+    assert_eq!(live_room.body["messages"], json!([]), "{}", live_room.text);
+    assert!(!live_room.text.contains(LIVE_MESSAGE), "{}", live_room.text);
     let coding_room = server
         .request(
             &server.session_base,
@@ -758,20 +798,46 @@ async fn chat_tools_search_history_when_the_session_holds_the_grant() {
         coding_room.text
     );
 
-    // No history grant: the tools answer as before, with no history field.
+    // No history grant: a session token is refused on the chat tools, as it
+    // was before SDS8 (the live buffer is not a source the token can name),
+    // on the session listener and on the main port alike.
     let plain = server.session(None).await;
     let token = server.token(&plain, &[]);
-    let answer = server
-        .request(
-            &server.session_base,
-            "/api/v1/chat/tools/search-messages",
-            Some(format!("AhSessionToken {token}")),
-            Some(json!({"query": "kestrel"})),
-        )
-        .await;
-    assert_eq!(answer.status, StatusCode::OK, "{}", answer.text);
-    assert!(answer.body.get("history").is_none(), "{}", answer.text);
-    // And without a token on the main port, as the manager agent calls it.
+    for base in [&server.session_base, &server.base] {
+        for (path, body) in [
+            (
+                "/api/v1/chat/tools/search-messages",
+                json!({"query": "kestrel"}),
+            ),
+            (
+                "/api/v1/chat/tools/recent-history",
+                json!({"room_id": LIVE_ROOM}),
+            ),
+        ] {
+            let answer = server
+                .request(
+                    base,
+                    path,
+                    Some(format!("AhSessionToken {token}")),
+                    Some(body),
+                )
+                .await;
+            assert_eq!(
+                answer.status,
+                StatusCode::FORBIDDEN,
+                "{base}{path}: {}",
+                answer.text
+            );
+            assert_eq!(answer.problem(), Some("data-source-not-granted"), "{path}");
+            assert!(
+                !answer.text.contains(LIVE_MESSAGE),
+                "{path}: {}",
+                answer.text
+            );
+        }
+    }
+    // And without a token on the main port, as the manager agent calls it:
+    // the live buffer, unchanged, and no history.
     let manager = server
         .request(
             &server.base,
@@ -781,7 +847,25 @@ async fn chat_tools_search_history_when_the_session_holds_the_grant() {
         )
         .await;
     assert_eq!(manager.status, StatusCode::OK, "{}", manager.text);
+    assert_eq!(
+        manager.body["messages"][0]["content"], LIVE_MESSAGE,
+        "{}",
+        manager.text
+    );
     assert!(manager.body.get("history").is_none());
+    let manager_recent = server
+        .request(
+            &server.base,
+            "/api/v1/chat/tools/recent-history",
+            None,
+            Some(json!({"room_id": LIVE_ROOM})),
+        )
+        .await;
+    assert_eq!(
+        manager_recent.body["messages"][0]["content"], LIVE_MESSAGE,
+        "{}",
+        manager_recent.text
+    );
     // A session token is still refused on every other non-data route.
     let other = server
         .request(
@@ -794,8 +878,8 @@ async fn chat_tools_search_history_when_the_session_holds_the_grant() {
     assert_eq!(other.status, StatusCode::FORBIDDEN, "{}", other.text);
 }
 
-/// A refused history read in a chat tool serves no history, says why, and
-/// still returns the live results.
+/// A refused history read in a chat tool serves no history and says why,
+/// without failing the tool call.
 #[tokio::test]
 async fn a_refused_history_read_in_a_chat_tool_serves_no_history() {
     let restricted = DataAccessPolicy::default().with_agent_policy(

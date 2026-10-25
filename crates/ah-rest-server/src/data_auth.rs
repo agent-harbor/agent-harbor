@@ -593,8 +593,7 @@ fn cookie_request_is_same_origin(headers: &HeaderMap) -> bool {
 
 /// Validate a session capability token and require that it lists every source
 /// in `required` (`every`), or at least one of them (`!every`: the history
-/// tree), for a session that is still live. An empty `required` admits any
-/// live session (the live chat tools, whose handlers check the grant).
+/// tree and the live chat tools), for a session that is still live.
 async fn authorize_session_token(
     state: &AppState,
     token: &str,
@@ -1149,8 +1148,11 @@ fn insert_single_user_context(req: &mut Request, principal: &DataPrincipal) {
 }
 
 /// Admit a live chat tool request ([`is_session_tool_route`]) that carries a
-/// session capability token: the token must verify and name a live session.
-/// The handler then reads the history only for the sources the token lists,
+/// session capability token: the token must verify, name a live session and
+/// list at least one conversation-model history source. A token without one
+/// is refused (`403 data-source-not-granted`), as every session token was on
+/// these routes before SDS8: the tools serve a session nothing but the
+/// history, which the handler reads only for the sources the token lists,
 /// through the governed read path (`crate::handlers::chat_tools`).
 async fn authorize_session_tool(
     state: &AppState,
@@ -1162,7 +1164,14 @@ async fn authorize_session_tool(
         return ServerError::DataAuthRequired("a session capability token is required".to_string())
             .into_response();
     };
-    match authorize_session_token(state, token, &[], true).await {
+    match authorize_session_token(
+        state,
+        token,
+        ah_domain_types::conversation::HISTORY_MODEL_SOURCES,
+        false,
+    )
+    .await
+    {
         Ok(principal) => {
             insert_single_user_context(&mut req, &principal);
             req.extensions_mut().insert(principal);

@@ -28,10 +28,16 @@
 //! the configuration offers to agents (`specs/Sensitive-Data-Sources.md`
 //! § "Delivery to agents"), through the same governed, budgeted, masked and
 //! audited path as `/api/v1/history` (`crate::handlers::history`). The
-//! results come in a separate `history` field, so the live buffer's shape is
+//! results come in a separate `history` field, so the response's shape is
 //! unchanged; a refused history read serves no history and is reported in
-//! `historyError`, and the live results are still returned. Without a
-//! session token, or with one that grants no history source, nothing changes.
+//! `historyError`.
+//!
+//! A session token is served **only** the history. The live buffer
+//! (`channel_messages`, the team chats a bot relays) is not a source a token
+//! can list, so its `messages` stay empty for a session, and a token that
+//! lists no history source is refused before the handler
+//! (`crate::data_auth`), as every session token was before SDS8. Without a
+//! session token nothing changes.
 
 use crate::data_auth::DataPrincipal;
 use crate::error::ServerError;
@@ -57,6 +63,13 @@ fn history_sources_of(
         return None;
     }
     super::history::effective_sources(state, principal, None).ok()
+}
+
+/// Whether the caller presented a session capability token. Such a caller
+/// is an agent session, whose reads are bounded by the sources its token
+/// lists: the live buffer is none of them (module docs).
+fn is_agent_session(principal: Option<&DataPrincipal>) -> bool {
+    matches!(principal, Some(DataPrincipal::AgentSession { .. }))
 }
 
 /// A refused history read, as the chat tools report it (never content).
@@ -159,34 +172,38 @@ pub async fn search_messages(
 ) -> Result<Json<SearchMessagesResponse>, ServerError> {
     let principal = principal.map(|Extension(principal)| principal);
     let limit = req.limit.unwrap_or(50).clamp(1, 500);
-    let store = ChannelMessageStore::for_database(state.db.as_ref(), &tenant);
+    let matched: Vec<SearchedMessage> = if is_agent_session(principal.as_ref()) {
+        // A session token is served the history only (module docs).
+        Vec::new()
+    } else {
+        let store = ChannelMessageStore::for_database(state.db.as_ref(), &tenant);
 
-    // For Slice 2 we list with the structured filters that the store
-    // supports natively (channel_type, conversation_id, since), then
-    // post-filter by substring.  The store is tenant-scoped so cross-
-    // workspace messages never surface.
-    let filter = ChannelMessageFilter {
-        channel_type: req.channel_type.clone(),
-        conversation_id: req.room_id.clone(),
-        session_id: None,
-        since_timestamp: req.since,
-        // Pull more than `limit` from the store so the substring
-        // post-filter has headroom; the response is then capped to
-        // `limit`.  Cap the pre-filter pull at a sane 2000 rows.
-        limit: Some((limit * 4).min(2000)),
+        // For Slice 2 we list with the structured filters that the store
+        // supports natively (channel_type, conversation_id, since), then
+        // post-filter by substring.  The store is tenant-scoped so cross-
+        // workspace messages never surface.
+        let filter = ChannelMessageFilter {
+            channel_type: req.channel_type.clone(),
+            conversation_id: req.room_id.clone(),
+            session_id: None,
+            since_timestamp: req.since,
+            // Pull more than `limit` from the store so the substring
+            // post-filter has headroom; the response is then capped to
+            // `limit`.  Cap the pre-filter pull at a sane 2000 rows.
+            limit: Some((limit * 4).min(2000)),
+        };
+        let rows = store
+            .list(&filter)
+            .await
+            .map_err(|e| ServerError::Internal(format!("channel_messages list: {e}")))?;
+
+        let needle = req.query.as_str();
+        rows.into_iter()
+            .filter(|r| needle.is_empty() || r.content.contains(needle))
+            .take(limit as usize)
+            .map(SearchedMessage::from)
+            .collect()
     };
-    let rows = store
-        .list(&filter)
-        .await
-        .map_err(|e| ServerError::Internal(format!("channel_messages list: {e}")))?;
-
-    let needle = req.query.as_str();
-    let matched: Vec<SearchedMessage> = rows
-        .into_iter()
-        .filter(|r| needle.is_empty() || r.content.contains(needle))
-        .take(limit as usize)
-        .map(SearchedMessage::from)
-        .collect();
 
     let (history, history_error) = match history_sources_of(&state, principal.as_ref()) {
         None => (None, None),
@@ -467,6 +484,17 @@ pub async fn recent_history(
 ) -> Result<Json<RecentHistoryResponse>, ServerError> {
     let principal = principal.map(|Extension(principal)| principal);
     let limit = req.n.unwrap_or(20).clamp(1, 200);
+    if is_agent_session(principal.as_ref()) {
+        // A session token is served the history only (module docs): neither
+        // the live buffer nor the Slack fallback below.
+        let (history, history_error) =
+            recent_history_of(&state, &tenant, principal.as_ref(), &req.room_id, limit).await;
+        return Ok(Json(RecentHistoryResponse {
+            messages: Vec::new(),
+            history,
+            history_error,
+        }));
+    }
     let store = ChannelMessageStore::for_database(state.db.as_ref(), &tenant);
     let filter = ChannelMessageFilter {
         channel_type: req.channel_type.clone(),
