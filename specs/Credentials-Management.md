@@ -1112,7 +1112,11 @@ policy must balance four competing objectives:
    provider exposes. Agent Harbor must implement provider-specific telemetry adapters
    gradually. The selection policy must therefore work usefully with _zero_ telemetry (just
    round-robin + a sane concurrency cap), get better as each adapter lands, and never fail
-   closed because one signal is missing.
+   closed because one signal is missing. A daemon database that is unavailable is not a
+   missing signal: a launch that would choose among several accounts then fails with an
+   error naming the database and its repair command
+   ([Local-State-Isolation.md § Unavailable stores](Local-State-Isolation.md#unavailable-stores),
+   DBISO-AREQ7, proposed).
 
 These goals interact and sometimes conflict. A naive "highest remaining quota" would over-use
 fresh-window accounts at the expense of accounts about to expire. A naive "round-robin" wastes

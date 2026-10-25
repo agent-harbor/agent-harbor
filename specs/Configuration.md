@@ -32,7 +32,7 @@ A legacy `<workspace>/.ah/config.toml` is **not** a configuration location: it i
 
 Paths are illustrative; the CLI prints the exact search order in `ah config --explain` and logs them at debug level.
 
-The `AH_HOME` environment variable can override the default user configuration and data directory locations. When set, it changes the user configuration file to `$AH_HOME/config.toml` and the local SQLite database to `$AH_HOME/state.db` (see [State-Persistence.md](State-Persistence.md)). Without `AH_HOME`, the data directories depend on the build's compile-time channel: development, test and CI builds never default to a release build's state ([Local-State-Isolation.md](Local-State-Isolation.md#state-roots)). The user configuration file is the same for every channel.
+The `AH_HOME` environment variable can override the default user configuration and data directory locations. When set, it changes the user configuration file to `$AH_HOME/config.toml` and the local SQLite database to `$AH_HOME/state.e2.db` (see [State-Persistence.md](State-Persistence.md)). Without `AH_HOME`, the data directories depend on the build's compile-time channel: integration, development, test and CI builds never default to a release build's state ([Local-State-Isolation.md](Local-State-Isolation.md#state-roots)). The user configuration file is the same for every channel.
 
 #### Choosing the user configuration location (`user-config-location`)
 
