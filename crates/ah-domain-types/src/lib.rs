@@ -20,6 +20,7 @@ pub mod cli;
 pub mod command_diagnostics;
 pub mod compaction;
 pub mod convergence;
+pub mod conversation;
 pub mod delegated_agent;
 pub mod desktop_artifacts;
 pub mod desktop_cadence;
