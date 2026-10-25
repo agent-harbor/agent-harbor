@@ -26,6 +26,7 @@
 
 pub mod audit;
 pub mod budget;
+pub mod governance;
 pub mod handlers;
 pub mod masking;
 pub mod step_up;
@@ -109,6 +110,13 @@ pub enum DataAccessAlert {
     StepUpLockedOut,
     /// The first step-up factor was enrolled without a prior step-up.
     FirstFactorEnrolled { method: &'static str },
+    /// An agent session asks a human to approve an operation on an
+    /// authenticated endpoint outside its allowlist (SDS10).
+    EndpointApprovalRequested {
+        session_id: String,
+        source: String,
+        request_id: u64,
+    },
 }
 
 /// Where [`DataAccessAlert`]s go.
@@ -192,6 +200,19 @@ pub fn describe_alert(alert: &DataAccessAlert) -> (String, String) {
              your history passphrase."
                 .to_string(),
         ),
+        DataAccessAlert::EndpointApprovalRequested {
+            session_id,
+            source,
+            request_id,
+        } => (
+            "An agent asks to run an operation on an endpoint".to_string(),
+            format!(
+                "Session {session_id} asks to run an operation on {source} that its allowlist \
+                 does not cover (request {request_id}). A signed-in Agent Harbor UI can approve or \
+                 deny it (`/api/v1/sessions/{session_id}/endpoint-approvals`); it is refused if \
+                 nobody answers in time."
+            ),
+        ),
         DataAccessAlert::FirstFactorEnrolled { method } => (
             "History step-up factor set".to_string(),
             format!(
@@ -255,6 +276,8 @@ pub struct DataAccess {
     attempts: AttemptLimiter,
     presence: SharedUserPresence,
     alerts: Arc<dyn DataAccessAlerts>,
+    /// SDS10: the Approval Bus registries of the sessions' endpoint brokers.
+    endpoint_approvals: crate::endpoint_brokers::EndpointApprovalBridge,
 }
 
 impl Default for DataAccess {
@@ -286,7 +309,28 @@ impl DataAccess {
             attempts: AttemptLimiter::new(),
             presence,
             alerts,
+            endpoint_approvals: crate::endpoint_brokers::EndpointApprovalBridge::new(),
         }
+    }
+
+    /// The same state answering endpoint approvals through `bridge` (the one
+    /// the daemon's endpoint brokers park their requests on).
+    pub fn with_endpoint_approvals(
+        mut self,
+        bridge: crate::endpoint_brokers::EndpointApprovalBridge,
+    ) -> Self {
+        self.endpoint_approvals = bridge;
+        self
+    }
+
+    /// The endpoint brokers' Approval Bus registries (SDS10).
+    pub fn endpoint_approvals(&self) -> &crate::endpoint_brokers::EndpointApprovalBridge {
+        &self.endpoint_approvals
+    }
+
+    /// Where data-access alerts go.
+    pub fn alerts(&self) -> Arc<dyn DataAccessAlerts> {
+        Arc::clone(&self.alerts)
     }
 
     /// The same state with `alerts` as its alert sink.
@@ -333,7 +377,7 @@ impl DataAccess {
         }
     }
 
-    fn fire(&self, alert: DataAccessAlert) {
+    pub(crate) fn fire(&self, alert: DataAccessAlert) {
         let alerts = Arc::clone(&self.alerts);
         // Alerts never delay or fail the request that raised them.
         tokio::spawn(async move { alerts.alert(alert).await });
@@ -597,45 +641,11 @@ impl ContentRead<'_> {
     /// the governing set, under the session row's lock, before the response
     /// is served.
     async fn check_agent_governance(&self, session_id: &str) -> Result<(), ServerError> {
-        let governance = self.source_governance();
-        if let Some((source, _)) = governance.iter().find(|(_, policy)| {
-            policy.agent_access != ah_config_types::data_sources::AgentAccess::Granted
-        }) {
-            self.audit_refusal("agent-access-never", Charge::default()).await?;
-            return Err(ServerError::DataSourceNotGranted(format!(
-                "{source} is not offered to agent sessions (its agent-access is \"never\"); the \
-                 user's configuration must set agent-access = \"granted\""
-            )));
+        let store = self.session_store()?;
+        match governance::probe(&store, session_id, &self.source_governance()).await {
+            Ok(()) => Ok(()),
+            Err(refusal) => Err(self.governance_refused(refusal).await),
         }
-        let affinity = self
-            .session_store()?
-            .account_affinity(session_id)
-            .await
-            .map_err(|error| {
-                tracing::error!(error = %error, "could not read the session's governing set");
-                ServerError::ServiceUnavailable(
-                    "the session's LLM governance could not be checked, so the read was not served"
-                        .to_string(),
-                )
-            })?
-            .ok_or_else(|| {
-                ServerError::ServiceUnavailable(
-                    "the session has no durable record to govern, so the read was not served"
-                        .to_string(),
-                )
-            })?;
-        let mut probe = affinity;
-        for (source, policy) in &governance {
-            if let Err(disjoint) = probe.govern_data_source(policy.governance(source)) {
-                self.audit_refusal(
-                    ah_domain_types::DISJOINT_DATA_SOURCE_POLICY_CODE,
-                    Charge::default(),
-                )
-                .await?;
-                return Err(ServerError::DisjointDataSourcePolicy(disjoint.to_string()));
-            }
-        }
-        Ok(())
     }
 
     /// SDS7: add every source of this read to the agent session's governing
@@ -646,28 +656,28 @@ impl ContentRead<'_> {
     /// the source excludes.
     async fn record_agent_governance(&self, session_id: &str) -> Result<(), ServerError> {
         let store = self.session_store()?;
-        for (source, policy) in self.source_governance() {
-            match store.record_data_source_read(session_id, &policy.governance(&source)).await {
-                Ok(_) => {}
-                Err(ah_local_db::Error::DataSourcePolicy(disjoint)) => {
-                    self.audit_refusal(
-                        ah_domain_types::DISJOINT_DATA_SOURCE_POLICY_CODE,
-                        Charge::default(),
-                    )
-                    .await?;
-                    return Err(ServerError::DisjointDataSourcePolicy(disjoint.to_string()));
-                }
-                Err(error) => {
-                    tracing::error!(error = %error, "could not record a data-source read in the session's governing set");
-                    return Err(ServerError::ServiceUnavailable(
-                        "the read could not be recorded in the session's governing set, so it was \
-                         not served"
-                            .to_string(),
-                    ));
-                }
+        match governance::record(&store, session_id, &self.source_governance()).await {
+            Ok(()) => Ok(()),
+            Err(refusal) => Err(self.governance_refused(refusal).await),
+        }
+    }
+
+    /// The error a governance refusal answers, audited first (a failure to
+    /// read or write the row is not a policy decision and is not audited).
+    async fn governance_refused(&self, refusal: governance::GovernanceRefusal) -> ServerError {
+        use governance::GovernanceRefusal;
+        if !matches!(refusal, GovernanceRefusal::Unavailable(_)) {
+            if let Err(error) = self.audit_refusal(refusal.code(), Charge::default()).await {
+                return error;
             }
         }
-        Ok(())
+        match refusal {
+            GovernanceRefusal::NotOffered { .. } => {
+                ServerError::DataSourceNotGranted(refusal.message())
+            }
+            GovernanceRefusal::Disjoint(message) => ServerError::DisjointDataSourcePolicy(message),
+            GovernanceRefusal::Unavailable(message) => ServerError::ServiceUnavailable(message),
+        }
     }
 
     async fn audit_refusal(&self, reason: &str, charge: Charge) -> Result<(), ServerError> {

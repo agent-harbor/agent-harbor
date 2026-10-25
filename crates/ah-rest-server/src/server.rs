@@ -2588,6 +2588,17 @@ impl Server {
                     "/audit/data-sources",
                     get(crate::data_access::handlers::list_audit),
                 )
+                // SDS10: answering an endpoint's dynamic operations. Human-UI-only
+                // (`crate::data_auth::is_human_ui_route`), so a session cannot
+                // approve its own request.
+                .route(
+                    "/sessions/:id/endpoint-approvals",
+                    get(handlers::endpoint_approvals::list_endpoint_approvals),
+                )
+                .route(
+                    "/sessions/:id/endpoint-approvals/:rid/decision",
+                    post(handlers::endpoint_approvals::resolve_endpoint_approval),
+                )
         } else {
             api_routes
         };

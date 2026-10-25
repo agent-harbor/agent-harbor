@@ -1098,6 +1098,33 @@ impl Vault {
         Ok(ids)
     }
 
+    /// The `secret` of every **named service credential** whose payload
+    /// `name` is `name` (the `{name, service, kind, secret}` JSON that
+    /// `ah credentials add --service` seals), in id order. Requires an
+    /// unlocked session. Callers that need exactly one (the Extras injector,
+    /// the endpoint brokers) refuse zero or several, so a launch never
+    /// proceeds with an absent or ambiguous secret.
+    ///
+    /// # Errors
+    ///
+    /// A locked vault, an object that does not open, or a matching payload
+    /// without a `secret` string.
+    pub fn service_secrets_named(&mut self, name: &str) -> Result<Vec<zeroize::Zeroizing<String>>> {
+        let mut matches = Vec::new();
+        for id in self.service_credential_ids()? {
+            let bytes = zeroize::Zeroizing::new(self.open_object(&id)?);
+            let value: serde_json::Value = serde_json::from_slice(&bytes)?;
+            if value.get("name").and_then(|v| v.as_str()) != Some(name) {
+                continue;
+            }
+            let secret = value.get("secret").and_then(|v| v.as_str()).ok_or(
+                VaultError::Malformed("a service credential has no `secret` field"),
+            )?;
+            matches.push(zeroize::Zeroizing::new(secret.to_string()));
+        }
+        Ok(matches)
+    }
+
     /// Seal `plaintext` into a personal vault object under `id` (a fresh
     /// per-secret DEK wrapped under the UMK), persist it, and record its
     /// version/epoch in the sync-state ledger. Shared by the agent-login

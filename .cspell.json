@@ -11,6 +11,13 @@
     "third_party/**"
   ],
   "words": [
+    "dblink",
+    "GSSAPI",
+    "GSSENC",
+    "nextval",
+    "PGOPTIONS",
+    "setval",
+    "SSPI",
     "\"fa\\xE7ade\"",
     "\"Fran\\xE7ois\"",
     "AAAAC",

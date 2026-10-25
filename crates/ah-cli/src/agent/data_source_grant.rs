@@ -308,7 +308,11 @@ mod tests {
             directory_exposure(&policy, &["directory:finance".to_string()], &[]).is_err(),
             "a missing directory is not exposed"
         );
-        for bad in [Some("not json"), Some(r#"["endpoint:db"]"#)] {
+        for bad in [
+            Some("not json"),
+            Some(r#"["endpoint:Db"]"#),
+            Some(r#"["mail"]"#),
+        ] {
             assert!(launch_grant(&[], bad).is_err(), "{bad:?}");
         }
         assert!(launch_grant(&["email:".to_string()], None).is_err());

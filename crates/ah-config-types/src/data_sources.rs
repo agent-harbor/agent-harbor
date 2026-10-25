@@ -31,10 +31,9 @@
 //!
 //! **Sources.** A source is a history kind (`llm-chat-history`,
 //! `session-history`, `messages`, `email`), optionally partitioned by account
-//! (`<kind>:<partition>`), or a directory (`directory:<name>`). Endpoint
-//! sources (`endpoint:<name>`) arrive with SDS10 and are refused until then,
-//! so a policy for one is never silently ignored. An unknown kind or key is an
-//! error for the same reason.
+//! (`<kind>:<partition>`), a directory (`directory:<name>`), or an
+//! authenticated endpoint (`endpoint:<name>`, SDS10; see [`endpoints`]). An
+//! unknown kind or key is an error, so a policy is never silently ignored.
 //!
 //! **Only the user's and the organization's layers may widen.** Every key here is a
 //! security-critical key of [`crate::policy_floor`] (`data-sources.*.<field>`,
@@ -47,8 +46,12 @@
 //! step-up method, shorten the lifetime. A relaxation it attempts is ignored
 //! and reported ([`DataAccessPolicy::ignored_relaxations`]). A directory's
 //! `path` is set only by a layer that may widen: a repository that could move a
-//! granted directory would choose what the session sees. A partition inherits
-//! its source's effective policy and may only narrow it, from any layer.
+//! granted directory would choose what the session sees. An endpoint's
+//! definition (`protocol`, `upstream`, `credential`, …) follows the same rule.
+//! A partition inherits its source's effective policy and may only narrow it,
+//! from any layer.
+
+pub mod endpoints;
 
 use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
@@ -57,6 +60,11 @@ use std::time::Duration;
 use ah_domain_types::DataSourceGovernance;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+
+pub use endpoints::{
+    CredentialReference, DEFAULT_ENDPOINT_ROWS_PER_HOUR, EndpointBudget, EndpointProtocol,
+    EndpointSource, EndpointUpstream, OperationPattern, UpstreamTlsMode, endpoint_url_env,
+};
 
 use crate::duration::parse_config_duration;
 use crate::policy_floor::{
@@ -120,6 +128,11 @@ pub enum DataSourceName {
         /// The directory's name (`finance`).
         name: String,
     },
+    /// An authenticated endpoint (SDS10).
+    Endpoint {
+        /// The endpoint's name (`analytics-db`).
+        name: String,
+    },
 }
 
 impl DataSourceName {
@@ -127,9 +140,10 @@ impl DataSourceName {
     ///
     /// # Errors
     ///
-    /// An empty, overlong or non-printable name; an unknown kind; an
-    /// `endpoint:` source (SDS10); a directory name outside
-    /// `[a-z0-9][a-z0-9._-]*` or a partitioned directory; an empty partition.
+    /// An empty, overlong or non-printable name; an unknown kind; a directory
+    /// or endpoint name outside `[a-z0-9][a-z0-9._-]*` (at most 64
+    /// characters), or a partitioned directory or endpoint; an empty
+    /// partition.
     pub fn parse(raw: &str) -> Result<Self, String> {
         if raw.is_empty() || raw.len() > MAX_SOURCE_NAME_LEN {
             return Err(format!(
@@ -167,13 +181,21 @@ impl DataSourceName {
             });
         }
         if kind == ENDPOINT_KIND {
-            return Err(format!(
-                "endpoint source {raw:?}: authenticated endpoints are not supported yet"
-            ));
+            let name = rest.unwrap_or_default();
+            if !endpoints::valid_endpoint_name(name) {
+                return Err(format!(
+                    "endpoint source {raw:?} must be `endpoint:<name>` with a name of lowercase \
+                     letters, digits, `.`, `_` and `-` (and no partition)"
+                ));
+            }
+            return Ok(Self::Endpoint {
+                name: name.to_string(),
+            });
         }
         let Some(kind) = HISTORY_KINDS.iter().copied().find(|known| *known == kind) else {
             return Err(format!(
-                "unknown data source `{raw}`; the source kinds are {}, {DIRECTORY_KIND}:<name>",
+                "unknown data source `{raw}`; the source kinds are {}, {DIRECTORY_KIND}:<name>, \
+                 {ENDPOINT_KIND}:<name>",
                 HISTORY_KINDS.join(", ")
             ));
         };
@@ -202,6 +224,7 @@ impl DataSourceName {
                 partition: Some(partition),
             } => format!("{kind}:{partition}"),
             Self::Directory { name } => format!("{DIRECTORY_KIND}:{name}"),
+            Self::Endpoint { name } => format!("{ENDPOINT_KIND}:{name}"),
         }
     }
 
@@ -217,13 +240,19 @@ impl DataSourceName {
             Self::History {
                 partition: None, ..
             }
-            | Self::Directory { .. } => None,
+            | Self::Directory { .. }
+            | Self::Endpoint { .. } => None,
         }
     }
 
     /// Whether this is a directory source.
     pub fn is_directory(&self) -> bool {
         matches!(self, Self::Directory { .. })
+    }
+
+    /// Whether this is an endpoint source.
+    pub fn is_endpoint(&self) -> bool {
+        matches!(self, Self::Endpoint { .. })
     }
 }
 
@@ -417,6 +446,9 @@ pub struct ReadBudgetConfig {
     pub snippets_per_hour: Option<u64>,
     /// Content bytes served per hour (`"2MiB"` or a bare integer).
     pub bytes_per_hour: Option<ByteCount>,
+    /// Result rows an agent session reads from a `postgres` endpoint per
+    /// hour. Endpoints only.
+    pub rows_per_hour: Option<u64>,
 }
 
 /// `[data-sources.<source>]`: the keys of one source.
@@ -445,6 +477,38 @@ pub struct DataSourceAccessConfig {
     /// Whether a granted directory may be exposed read-write (default
     /// `false`). Directories only.
     pub writable: Option<bool>,
+    /// An endpoint's protocol (`postgres`, `http`, `grpc`, `tls`). Endpoints
+    /// only, and only from the user's own layers.
+    pub protocol: Option<EndpointProtocol>,
+    /// Where an endpoint's broker connects: `postgres://<user>@<host>[:<port>][/<db>]`,
+    /// an `http(s)://` base URL, or `<host>:<port>` for `tls`; never a
+    /// credential. Endpoints only, and only from the user's own layers.
+    pub upstream: Option<String>,
+    /// The credential the broker presents upstream, as a reference
+    /// (`vault:<name>`), never a value. Endpoints only, and only from the
+    /// user's own layers.
+    pub credential: Option<String>,
+    /// `verify` (default for a non-loopback upstream) or `disable` (default
+    /// for a loopback one): TLS on the broker's upstream connection.
+    /// `postgres` and `http`/`grpc` endpoints only, from the user's own
+    /// layers.
+    pub upstream_tls: Option<UpstreamTlsMode>,
+    /// An extra trust anchor (an absolute path to a PEM file) for the
+    /// upstream's certificate. Endpoints only, from the user's own layers.
+    pub upstream_ca: Option<String>,
+    /// For `http` and `grpc` endpoints: the header that carries the
+    /// credential (default `authorization`, sent as `Bearer <secret>`).
+    pub auth_header: Option<String>,
+    /// Refuse every operation that may write (default `true`). Inspectable
+    /// endpoints only (not `tls`).
+    pub read_only: Option<bool>,
+    /// Glob allowlist of the operations admitted without approval (default:
+    /// none). Inspectable endpoints only.
+    pub allowed_operations: Option<Vec<String>>,
+    /// Let the agent request an operation outside the allowlist, which a
+    /// human approves through the Approval Bus (default `false`).
+    /// Inspectable endpoints only.
+    pub allow_dynamic: Option<bool>,
 }
 
 /// `[step-up]`.
@@ -616,12 +680,42 @@ struct SourceValues {
     bytes_per_hour: SecurityValue,
     writable: SecurityValue,
     path: Option<PathBuf>,
+    /// Endpoint policy keys (SDS10).
+    read_only: SecurityValue,
+    allow_dynamic: SecurityValue,
+    allowed_operations: Option<SecurityValue>,
+    rows_per_hour: SecurityValue,
+    /// Endpoint definition keys, from layers that may widen only.
+    definition: EndpointDefinition,
+    /// The inspection keys some layer set (`read-only`, …), so a `tls`
+    /// endpoint that sets one is rejected whichever layer set it.
+    inspection_keys_set: Vec<&'static str>,
+}
+
+/// An endpoint's definition keys as the layers that may set them left them.
+#[derive(Debug, Clone, Default)]
+struct EndpointDefinition {
+    protocol: Option<EndpointProtocol>,
+    upstream: Option<String>,
+    credential: Option<String>,
+    upstream_tls: Option<UpstreamTlsMode>,
+    upstream_ca: Option<PathBuf>,
+    auth_header: Option<String>,
 }
 
 impl Default for SourceValues {
     fn default() -> Self {
         let budget = ReadBudget::default();
         Self {
+            read_only: SecurityValue::Bool(true),
+            allow_dynamic: SecurityValue::Bool(false),
+            // An allowlist arms an endpoint: absent means nothing is
+            // admitted without approval, so a narrow-only layer starts from
+            // the empty list and cannot add to it.
+            allowed_operations: Some(SecurityValue::List(Vec::new())),
+            rows_per_hour: SecurityValue::Count(DEFAULT_ENDPOINT_ROWS_PER_HOUR),
+            definition: EndpointDefinition::default(),
+            inspection_keys_set: Vec::new(),
             agent_access: SecurityValue::text(AgentAccess::Never.as_str()),
             allowed_providers: None,
             allowed_accounts: None,
@@ -693,6 +787,135 @@ impl SourceValues {
             allowed_accounts: as_list(&self.allowed_accounts),
         }
     }
+
+    /// The endpoint these values define (SDS10): `Ok(None)`, reported, when
+    /// no layer that may define it gave it a protocol, an upstream and a
+    /// credential (it is then neither offered nor brokered).
+    ///
+    /// # Errors
+    ///
+    /// An invalid definition: an unparsable upstream or credential
+    /// reference, inspection keys on a `tls` endpoint, a key that does not
+    /// apply to the protocol, or a plaintext upstream that would carry the
+    /// credential off the host.
+    fn endpoint(
+        &self,
+        source: &str,
+        ignored: &mut Vec<String>,
+    ) -> Result<Option<EndpointSource>, String> {
+        let definition = &self.definition;
+        let (Some(protocol), Some(upstream), Some(credential)) = (
+            definition.protocol,
+            definition.upstream.as_deref(),
+            definition.credential.as_deref(),
+        ) else {
+            ignored.push(format!(
+                "data-sources.{source}: no layer that may define an endpoint gave it a protocol, \
+                 an upstream and a credential, so it is not offered to any session"
+            ));
+            return Ok(None);
+        };
+        let name = source.strip_prefix("endpoint:").unwrap_or(source).to_string();
+        if !protocol.is_supported() {
+            return Err(format!(
+                "data-sources.{source}.protocol: the {} broker is not supported yet",
+                protocol.as_str()
+            ));
+        }
+        if !protocol.is_inspectable() && !self.inspection_keys_set.is_empty() {
+            return Err(format!(
+                "data-sources.{source}: a tls endpoint forwards an opaque stream and cannot \
+                 enforce {}; remove them",
+                self.inspection_keys_set.join(", ")
+            ));
+        }
+        if self.inspection_keys_set.contains(&"read-budget.rows-per-hour")
+            && protocol != EndpointProtocol::Postgres
+        {
+            return Err(format!(
+                "data-sources.{source}.read-budget.rows-per-hour applies only to postgres endpoints"
+            ));
+        }
+        if definition.auth_header.is_some()
+            && !matches!(protocol, EndpointProtocol::Http | EndpointProtocol::Grpc)
+        {
+            return Err(format!(
+                "data-sources.{source}.auth-header applies only to http and grpc endpoints"
+            ));
+        }
+        let upstream = endpoints::parse_upstream(protocol, upstream)
+            .map_err(|e| format!("data-sources.{source}.upstream: {e}"))?;
+        let credential = CredentialReference::parse(credential)
+            .map_err(|e| format!("data-sources.{source}.credential: {e}"))?;
+        let upstream_tls = match (protocol, &upstream) {
+            (EndpointProtocol::Tls, _) => {
+                if definition.upstream_tls == Some(UpstreamTlsMode::Disable) {
+                    return Err(format!(
+                        "data-sources.{source}.upstream-tls: a tls endpoint always uses TLS"
+                    ));
+                }
+                UpstreamTlsMode::Verify
+            }
+            (_, EndpointUpstream::Http { scheme, .. }) => {
+                let implied = if scheme == "https" {
+                    UpstreamTlsMode::Verify
+                } else {
+                    UpstreamTlsMode::Disable
+                };
+                if definition.upstream_tls.is_some_and(|mode| mode != implied) {
+                    return Err(format!(
+                        "data-sources.{source}.upstream-tls contradicts the upstream's scheme"
+                    ));
+                }
+                if implied == UpstreamTlsMode::Disable
+                    && !upstream.is_loopback()
+                    && definition.upstream_tls != Some(UpstreamTlsMode::Disable)
+                {
+                    return Err(format!(
+                        "data-sources.{source}.upstream: a plaintext http upstream off this host \
+                         would carry the credential in the clear; use https, or set \
+                         upstream-tls = \"disable\" to accept that"
+                    ));
+                }
+                implied
+            }
+            _ => definition.upstream_tls.unwrap_or(if upstream.is_loopback() {
+                UpstreamTlsMode::Disable
+            } else {
+                UpstreamTlsMode::Verify
+            }),
+        };
+        let mut allowed_operations = Vec::new();
+        for raw in as_list(&self.allowed_operations).unwrap_or_default() {
+            allowed_operations.push(
+                OperationPattern::parse(&raw)
+                    .map_err(|e| format!("data-sources.{source}.allowed-operations: {e}"))?,
+            );
+        }
+        Ok(Some(EndpointSource {
+            source: source.to_string(),
+            name,
+            protocol,
+            upstream,
+            credential,
+            upstream_tls,
+            upstream_ca: definition.upstream_ca.clone(),
+            auth_header: definition
+                .auth_header
+                .clone()
+                .unwrap_or_else(|| "authorization".to_string()),
+            // A tls endpoint inspects nothing; recording it as read-only
+            // would claim a control that does not exist.
+            read_only: protocol.is_inspectable() && as_bool(&self.read_only, true),
+            allowed_operations,
+            allow_dynamic: protocol.is_inspectable() && as_bool(&self.allow_dynamic, false),
+            budget: EndpointBudget {
+                rows_per_hour: as_count(&self.rows_per_hour, 0),
+                bytes_per_hour: as_count(&self.bytes_per_hour, 0),
+            },
+            agent: self.agent(),
+        }))
+    }
 }
 
 /// The resolved data-source policy: per-source human and agent settings, the
@@ -702,6 +925,7 @@ pub struct DataAccessPolicy {
     sources: BTreeMap<String, SourceAccessPolicy>,
     agents: BTreeMap<String, SourceAgentPolicy>,
     directories: BTreeMap<String, DirectorySource>,
+    endpoints: BTreeMap<String, EndpointSource>,
     step_up: StepUpPolicy,
     /// Relaxations a narrow-only layer attempted and that were ignored, as
     /// `"<scope tag>: <key> …"`, for the daemon to log.
@@ -751,6 +975,13 @@ impl DataAccessPolicy {
             // A directory without a usable path is not offered to anyone.
             return SourceAgentPolicy::default();
         }
+        if let Some(endpoint) = self.endpoints.get(source) {
+            return endpoint.agent.clone();
+        }
+        if source.starts_with("endpoint:") {
+            // An endpoint without a complete definition is not offered.
+            return SourceAgentPolicy::default();
+        }
         self.agents.get(source).cloned().unwrap_or_default()
     }
 
@@ -776,6 +1007,22 @@ impl DataAccessPolicy {
     /// One directory source.
     pub fn directory(&self, source: &str) -> Option<&DirectorySource> {
         self.directories.get(source)
+    }
+
+    /// The endpoint sources with a complete definition, by name.
+    pub fn endpoints(&self) -> impl Iterator<Item = &EndpointSource> {
+        self.endpoints.values()
+    }
+
+    /// One endpoint source.
+    pub fn endpoint(&self, source: &str) -> Option<&EndpointSource> {
+        self.endpoints.get(source)
+    }
+
+    /// Add or replace an endpoint source (tests and embedders).
+    pub fn with_endpoint(mut self, endpoint: EndpointSource) -> Self {
+        self.endpoints.insert(endpoint.source.clone(), endpoint);
+        self
     }
 
     /// The step-up policy.
@@ -909,8 +1156,26 @@ impl DataAccessPolicy {
                 }
                 continue;
             }
+            if name.starts_with("endpoint:") {
+                if let Some(endpoint) = source_values.endpoint(&name, &mut policy.ignored)? {
+                    policy.endpoints.insert(name, endpoint);
+                }
+                continue;
+            }
             policy.sources.insert(name.clone(), source_values.human());
             policy.agents.insert(name, source_values.agent());
+        }
+        // Each endpoint's URL travels in its own environment variable; two
+        // names that map to one variable would let one shadow the other.
+        let mut variables: BTreeMap<String, &str> = BTreeMap::new();
+        for endpoint in policy.endpoints.values() {
+            if let Some(other) = variables.insert(endpoint.url_env(), &endpoint.source) {
+                return Err(format!(
+                    "[data-sources]: {other} and {} would both be passed as {}; rename one",
+                    endpoint.source,
+                    endpoint.url_env()
+                ));
+            }
         }
 
         let mut step_up = StepUpValues::default();
@@ -973,7 +1238,64 @@ fn validate_keys_for_kind(
     config: &DataSourceAccessConfig,
 ) -> Result<(), String> {
     let source = name.as_string();
-    if name.is_directory() {
+    let rows = config.read_budget.as_ref().and_then(|b| b.rows_per_hour);
+    let endpoint_keys = [
+        (config.protocol.is_some(), "protocol"),
+        (config.upstream.is_some(), "upstream"),
+        (config.credential.is_some(), "credential"),
+        (config.upstream_tls.is_some(), "upstream-tls"),
+        (config.upstream_ca.is_some(), "upstream-ca"),
+        (config.auth_header.is_some(), "auth-header"),
+        (config.read_only.is_some(), "read-only"),
+        (config.allowed_operations.is_some(), "allowed-operations"),
+        (config.allow_dynamic.is_some(), "allow-dynamic"),
+        (rows.is_some(), "read-budget.rows-per-hour"),
+    ];
+    if name.is_endpoint() {
+        let sessions = config.read_budget.as_ref().and_then(|b| b.sessions_per_hour);
+        let snippets = config.read_budget.as_ref().and_then(|b| b.snippets_per_hour);
+        for (set, key) in [
+            (config.human_access.is_some(), "human-access"),
+            (config.masking.is_some(), "masking"),
+            (config.path.is_some(), "path"),
+            (config.writable.is_some(), "writable"),
+            (sessions.is_some(), "read-budget.sessions-per-hour"),
+            (snippets.is_some(), "read-budget.snippets-per-hour"),
+        ] {
+            if set {
+                return Err(format!(
+                    "{tag}: data-sources.{source}.{key} does not apply to an endpoint source: \
+                     agents reach it through its broker, not through the daemon's history \
+                     endpoints"
+                ));
+            }
+        }
+        if let Some(protocol) = config.protocol.filter(|p| !p.is_supported()) {
+            return Err(format!(
+                "{tag}: data-sources.{source}.protocol: the {} broker is not supported yet",
+                protocol.as_str()
+            ));
+        }
+        if let Some(credential) = &config.credential {
+            CredentialReference::parse(credential)
+                .map_err(|e| format!("{tag}: data-sources.{source}.credential: {e}"))?;
+        }
+        if let Some(header) = &config.auth_header {
+            endpoints::parse_auth_header(header)
+                .map_err(|e| format!("{tag}: data-sources.{source}.auth-header: {e}"))?;
+        }
+        for raw in config.allowed_operations.iter().flatten() {
+            OperationPattern::parse(raw)
+                .map_err(|e| format!("{tag}: data-sources.{source}.allowed-operations: {e}"))?;
+        }
+    } else if let Some((_, key)) = endpoint_keys.iter().find(|(set, _)| *set) {
+        return Err(format!(
+            "{tag}: data-sources.{source}.{key} applies only to endpoint sources"
+        ));
+    }
+    if name.is_endpoint() {
+        // The shared keys below (agent-access, the LLM lists) apply.
+    } else if name.is_directory() {
         for (set, key) in [
             (config.human_access.is_some(), "human-access"),
             (config.masking.is_some(), "masking"),
@@ -1123,6 +1445,63 @@ fn fold_source(
                 );
             }
         }
+        if let Some(count) = budget.rows_per_hour {
+            ordered(
+                SecurityCriticalKey::DataSourceReadBudgetRows,
+                "read-budget.rows-per-hour",
+                &mut values.rows_per_hour,
+                SecurityValue::Count(count),
+            );
+        }
+    }
+    // SDS10: an endpoint's policy keys narrow like every other; which of the
+    // inspection keys some layer set is remembered, so a `tls` endpoint that
+    // sets one is rejected whichever layer did.
+    let mut inspected = |key: &'static str| {
+        if !values.inspection_keys_set.contains(&key) {
+            values.inspection_keys_set.push(key);
+        }
+    };
+    if config.read_only.is_some() {
+        inspected("read-only");
+    }
+    if config.allow_dynamic.is_some() {
+        inspected("allow-dynamic");
+    }
+    if config.allowed_operations.is_some() {
+        inspected("allowed-operations");
+    }
+    if let Some(budget) = &config.read_budget {
+        if budget.rows_per_hour.is_some() {
+            inspected("read-budget.rows-per-hour");
+        }
+        if budget.bytes_per_hour.is_some() && name.is_endpoint() {
+            inspected("read-budget.bytes-per-hour");
+        }
+    }
+    if let Some(read_only) = config.read_only {
+        ordered(
+            SecurityCriticalKey::DataSourceReadOnly,
+            "read-only",
+            &mut values.read_only,
+            SecurityValue::Bool(read_only),
+        );
+    }
+    if let Some(allow_dynamic) = config.allow_dynamic {
+        ordered(
+            SecurityCriticalKey::DataSourceAllowDynamic,
+            "allow-dynamic",
+            &mut values.allow_dynamic,
+            SecurityValue::Bool(allow_dynamic),
+        );
+    }
+    if let Some(operations) = &config.allowed_operations {
+        step(
+            SecurityCriticalKey::DataSourceAllowedOperations,
+            "allowed-operations",
+            &mut values.allowed_operations,
+            SecurityValue::List(operations.iter().map(|op| op.trim().to_string()).collect()),
+        );
     }
     let normalize = |tokens: &Vec<String>, lowercase: bool| -> Vec<String> {
         tokens
@@ -1167,6 +1546,54 @@ fn fold_source(
             if let Ok(path) = directory_path(raw) {
                 values.path = Some(path);
             }
+        }
+    }
+    // SDS10: an endpoint's definition says which service receives the
+    // user's credential, so like a directory's path it comes only from a
+    // layer that may widen.
+    let definition_keys = [
+        (config.protocol.is_some(), "protocol"),
+        (config.upstream.is_some(), "upstream"),
+        (config.credential.is_some(), "credential"),
+        (config.upstream_tls.is_some(), "upstream-tls"),
+        (config.upstream_ca.is_some(), "upstream-ca"),
+        (config.auth_header.is_some(), "auth-header"),
+    ];
+    if !layer.may_widen {
+        for (set, key) in definition_keys {
+            if set {
+                ignored.push(format!(
+                    "{}: data-sources.{source}.{key} defines an endpoint, which a repository or \
+                     workspace layer may not do, and was ignored",
+                    layer.tag
+                ));
+            }
+        }
+        return;
+    }
+    let definition = &mut values.definition;
+    if let Some(protocol) = config.protocol {
+        definition.protocol = Some(protocol);
+    }
+    if let Some(upstream) = &config.upstream {
+        definition.upstream = Some(upstream.trim().to_string());
+    }
+    if let Some(credential) = &config.credential {
+        definition.credential = Some(credential.trim().to_string());
+    }
+    if let Some(mode) = config.upstream_tls {
+        definition.upstream_tls = Some(mode);
+    }
+    if let Some(raw) = &config.upstream_ca {
+        // Validated before folding.
+        if let Ok(path) = directory_path(raw) {
+            definition.upstream_ca = Some(path);
+        }
+    }
+    if let Some(raw) = &config.auth_header {
+        // Validated before folding.
+        if let Ok(header) = endpoints::parse_auth_header(raw) {
+            definition.auth_header = Some(header);
         }
     }
 }
@@ -1277,6 +1704,10 @@ impl ParsedLayer {
             if let Some(raw) = &config.path {
                 directory_path(raw)
                     .map_err(|e| format!("{}: data-sources.{source}.path: {e}", self.tag))?;
+            }
+            if let Some(raw) = &config.upstream_ca {
+                directory_path(raw)
+                    .map_err(|e| format!("{}: data-sources.{source}.upstream-ca: {e}", self.tag))?;
             }
         }
         Ok(())

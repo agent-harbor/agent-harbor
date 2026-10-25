@@ -682,6 +682,9 @@ ah-cred-test-server = { path = "../ah-cred-test-server" }
 # Yahoo playbook against the hermetic mock in the hidden `FormBrowser`.
 ah-credentials = { workspace = true, features = ["test-support"] }
 ah-credentials-tests = { path = "../ah-credentials-tests" }
+# SDS10: `e2e_endpoint_broker_hides_credential_and_enforces_read_only` runs a
+# password-requiring PostgreSQL cluster for the endpoint broker.
+ah-endpoint-broker = { workspace = true, features = ["test-support"] }
 # Task-Resource-Management M12: the live Tart+Incus container substrate for the
 # two-replica non-cooperative-crash cell gate (macOS-via-Tart / Linux-direct).
 ah-m15-substrate = { workspace = true }

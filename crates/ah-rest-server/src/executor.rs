@@ -2135,10 +2135,13 @@ impl TaskExecutor {
             capabilities
                 .environment(session_id, &contract_data_source_grant(contract))
                 .map_err(|error| anyhow::anyhow!("mint the session capability token: {error}"))?;
+        // SDS10: nor an endpoint URL, which would point the session at a
+        // broker the daemon did not start for it.
         env_vars.retain(|(key, _)| {
             key != crate::data_auth::SESSION_TOKEN_ENV
                 && key != crate::data_auth::SESSION_URL_ENV
                 && key != crate::data_auth::DATA_SOURCE_GRANT_ENV
+                && !ah_config_types::data_sources::endpoints::is_endpoint_url_env(key)
         });
         env_vars.extend(entries);
         Ok(())

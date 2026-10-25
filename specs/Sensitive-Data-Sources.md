@@ -37,14 +37,15 @@ Related specs: [Execution-Profiles.md](Execution-Profiles.md) (grants),
 
 ## Implementation Status
 
-| Component                                            | Status | Notes                                                                                                                                                                                               |
-| ---------------------------------------------------- | ------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Chat/session history store and REST endpoints        | ✓      | `/api/v1/chat-history/*` requires a data credential since SDS5; see [Current state](#current-state)                                                                                                 |
-| Data-source configuration and grants                 | ⚠     | SDS7: implemented and verified on Linux; Windows does not hide directory sources yet ([as implemented](#data-sources-grants-and-routing-as-implemented-sds7))                                       |
-| Composition with repository provider/account routing | ✓      | SDS7: the governing set, row-level switch and binding gates, the proxy switcher, forks; custom providers in the vocabulary ([as implemented](#data-sources-grants-and-routing-as-implemented-sds7)) |
-| Sandbox hiding of data-source stores                 | ⚠     | Agent Harbor's state is hidden in every profile (SDS1); directory sources since SDS7 on Linux and macOS; mail and chat client stores are not yet                                                    |
-| Daemon authentication, session capability tokens     | ✓      | SDS5: verified on Linux and, for the code-signature and Seatbelt parts, on macOS CI ([as implemented](#daemon-authentication-as-implemented-sds5))                                                  |
-| Step-up, read budgets, masking, audit                | ⚠     | SDS6: implemented and verified on Linux; the macOS and Windows user-presence prompts are pending CI ([as implemented](#step-up-budgets-masking-and-audit-as-implemented-sds6))                      |
+| Component                                            | Status | Notes                                                                                                                                                                                                  |
+| ---------------------------------------------------- | ------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Chat/session history store and REST endpoints        | ✓      | `/api/v1/chat-history/*` requires a data credential since SDS5; see [Current state](#current-state)                                                                                                    |
+| Data-source configuration and grants                 | ⚠     | SDS7: implemented and verified on Linux; Windows does not hide directory sources yet ([as implemented](#data-sources-grants-and-routing-as-implemented-sds7))                                          |
+| Composition with repository provider/account routing | ✓      | SDS7: the governing set, row-level switch and binding gates, the proxy switcher, forks; custom providers in the vocabulary ([as implemented](#data-sources-grants-and-routing-as-implemented-sds7))    |
+| Sandbox hiding of data-source stores                 | ⚠     | Agent Harbor's state is hidden in every profile (SDS1); directory sources since SDS7 on Linux and macOS; mail and chat client stores are not yet                                                       |
+| Daemon authentication, session capability tokens     | ✓      | SDS5: verified on Linux and, for the code-signature and Seatbelt parts, on macOS CI ([as implemented](#daemon-authentication-as-implemented-sds5))                                                     |
+| Step-up, read budgets, masking, audit                | ⚠     | SDS6: implemented and verified on Linux; the macOS and Windows user-presence prompts are pending CI ([as implemented](#step-up-budgets-masking-and-audit-as-implemented-sds6))                         |
+| Authenticated endpoints (database and RPC brokers)   | ⚠     | SDS10: PostgreSQL, HTTP, gRPC and `tls` brokers, implemented and verified on Linux; macOS type-checked only, no Windows sandbox path ([as implemented](#authenticated-endpoints-as-implemented-sds10)) |
 
 ## Authoritative Requirements
 
@@ -1012,7 +1013,7 @@ switcher), `crates/ah-cli/src/agent/data_source_grant.rs` and `start.rs`
 above. A source is a history kind (`llm-chat-history`, `session-history`,
 `messages`, `email`), a partition of one (`<kind>:<partition>`), or
 `directory:<name>` (lowercase letters, digits, `.`, `_`, `-`; no partition).
-`endpoint:<name>` is refused until SDS10, an unknown kind or key is an error,
+`endpoint:<name>` (accepted since SDS10; see [as implemented](#authenticated-endpoints-as-implemented-sds10)); an unknown kind or key is an error,
 and so is a key that does not apply to the kind: `human-access`, `masking`
 and `read-budget` on a directory (the sandbox serves it, so its reads do not
 pass through the daemon), `path` and `writable` on anything else. Names are
@@ -1225,6 +1226,256 @@ A repository layer the agent writes is still folded as narrow-only.
 - **A same-user process** can still read a directory source directly, and the
   daemon's history key, as § "What SDS6 does not stop" records.
 
+### Authenticated endpoints as implemented (SDS10)
+
+The decisions below settle what § "Authenticated endpoints" leaves open.
+They are implemented in `crates/ah-config-types/src/data_sources/endpoints.rs`
+(the schema), `crates/ah-endpoint-broker` (the protocol brokers),
+`crates/ah-rest-server/src/endpoint_brokers.rs` (the daemon's session gate,
+credential resolver and Approval Bus bridge),
+`crates/ah-rest-server/src/data_access/governance.rs` (the governance shared
+with the history read path), `crates/ah-cli/src/agent/endpoint_access.rs`
+(the sandbox's view) and `crates/ah-rest-api-contract/src/endpoint.rs`.
+
+**Configuration.** `[data-sources."endpoint:<name>"]` (a name of lowercase
+letters, digits, `.`, `_` and `-`, at most 64 characters, no partition):
+
+```toml
+[data-sources."endpoint:analytics-db"]
+protocol = "postgres"                 # postgres | http | grpc | tls; mysql and redis are refused (not yet)
+upstream = "postgres://analytics_ro@db.internal.example:5432/analytics"
+credential = "vault:analytics-readonly"
+upstream-tls = "verify"               # verify (default off loopback) | disable (default on loopback)
+upstream-ca = "/etc/agent-harbor/internal-ca.pem"   # optional extra trust anchor
+agent-access = "granted"
+allowed-accounts = ["custom:home-llm"]
+read-only = true                      # default true
+allowed-operations = ["SELECT *", "EXPLAIN *"]      # default: none
+allow-dynamic = true                  # default false
+read-budget = { rows-per-hour = 50000, bytes-per-hour = "20MiB" }   # defaults 10000 rows, 4MiB
+```
+
+- **Two kinds of keys.** The _definition_ (`protocol`, `upstream`,
+  `credential`, `upstream-tls`, `upstream-ca`, `auth-header`) says which
+  service receives the user's credential. Like a directory's `path`, only a
+  layer that may widen (the user's and the organization's) sets it; a
+  repository or workspace layer's definition keys are ignored and reported,
+  so a repository can neither define an endpoint nor repoint one. An endpoint
+  without a protocol, an upstream and a credential from such a layer is
+  reported and not offered. The _policy_ keys are security-critical keys of
+  `policy_floor`: `data-sources.*.read-only` (safe value `true`),
+  `allow-dynamic` (safe value `false`), `allowed-operations` (adding relaxes;
+  absent is the empty list, so a narrow-only layer cannot add to it) and
+  `read-budget.rows-per-hour` (at most), next to the `agent-access`,
+  `allowed-providers`, `allowed-accounts` and `read-budget.bytes-per-hour`
+  every source has. They fold with `narrow_layer` exactly like the SDS7 keys.
+- **An allowlist arms an endpoint.** Without `allowed-operations` nothing is
+  admitted unless `allow-dynamic` lets a human approve each operation (as
+  `[sudo] allowed-commands` arms the sudo broker). A pattern is a glob where
+  `*` matches any run of characters and `?` one; there are no character
+  classes. A SQL statement is matched in its canonical form (comments
+  removed, whitespace collapsed, trailing `;` dropped) without regard to
+  ASCII case; an HTTP request as `METHOD /path` (without the query) and a
+  gRPC call as its method path, exactly.
+- **The credential is a reference.** Only `vault:<name>` is accepted: the
+  vault service credential named `<name>` (`ah credentials add --service …
+--credential <name>`), whose payload's `secret` is the database password,
+  the API token, or (for `tls`) the PEM client certificate chain and private
+  key. A value where a reference belongs, and a password in `upstream`, are
+  configuration errors whose messages never repeat the value.
+- **Plaintext only where nobody can listen.** A non-loopback upstream uses
+  TLS unless the user sets `upstream-tls = "disable"`; an `http://` upstream
+  off the host is refused without that explicit setting, since it would carry
+  the credential in the clear. The PostgreSQL broker sends a cleartext or MD5
+  password only to a loopback or TLS upstream; elsewhere only SCRAM-SHA-256.
+- **Opaque `tls`.** `read-only`, `allowed-operations`, `allow-dynamic` and
+  `read-budget` on a `tls` endpoint are rejected, whichever layer sets them,
+  as § "Authenticated endpoints" requires, and so is `upstream-tls =
+"disable"`. `rows-per-hour` applies only to `postgres`, `auth-header` only
+  to `http` and `grpc`; `human-access`, `masking`, `path`, `writable` and the
+  history budget dimensions do not apply to endpoints.
+- Two endpoint names that map to the same variable (`a-b`, `a.b`) are a
+  configuration error.
+
+**Delivery.** When the executor mints a session's capability environment
+(`SessionCapabilities::environment`, the call that mints `AH_SESSION_TOKEN`),
+every `endpoint:` source the token lists (the contract's grant restricted to
+what the configuration offers, SDS7) gets a broker:
+`EndpointBrokers::start_for_session` resolves the credential in the daemon
+(`VaultEndpointCredentials`: the vault beside the daemon's credential
+registry, unlocked with `AH_VAULT_PASSPHRASE` when the daemon has it and the
+OS keystore otherwise) and starts the broker on `127.0.0.1:<ephemeral
+port>`. A credential that cannot be resolved, or a broker that cannot start,
+**fails the launch**. The session gets only the secret-free URL, as
+`AH_ENDPOINT_<NAME>_URL` (`postgres://127.0.0.1:<port>/<database>`,
+`http://127.0.0.1:<port>`, `tcp://127.0.0.1:<port>`); the executor removes any
+such variable an operator override or a plan carried, so only the daemon's
+brokers are named. A relaunch replaces the session's brokers, and a reaper
+stops the brokers of sessions that ended (every 15 seconds). Brokers live in
+daemon memory: a daemon restart stops them with the session's other
+capabilities. A session the daemon does not launch (a direct `ah agent start
+--data-source endpoint:…`) gets no broker.
+
+**The sandbox allows exactly the broker's port.** `ah agent start` carries
+each loopback `AH_ENDPOINT_*_URL` into the Linux sandbox the way it carries
+`AH_DAEMON_SESSION_URL` (SDS5): the broker's port joins the launch's host
+loopback ports (the per-port exception through slirp) and the URL's host is
+rewritten to the slirp host address. A URL that carries credentials, is not
+loopback, has no port or another scheme is not carried, and without a slirp
+uplink none is (the endpoint is unavailable to that session, and the launch
+logs why). On macOS a profile with network reaches the broker as any loopback
+port, and one without network does not; Windows has no endpoint path yet.
+
+**The session authenticates with its own token.** Every broker connection
+presents the session's capability token: as the PostgreSQL password
+(`PGPASSWORD=$AH_SESSION_TOKEN`; the broker asks for a cleartext password on
+its loopback hop), as `Authorization: AhSessionToken <token>` for HTTP and
+gRPC (removed before the request goes upstream), and as the first line
+`AhSessionToken <token>` of a `tls` stream. The daemon's gate
+(`DaemonSessionGate::authenticate`) admits it only when it verifies, names
+this broker's session, lists this endpoint, the session is live, the
+configuration offers the endpoint to agents, and the session's LLM account
+satisfies the endpoint's governance and what the session already read. Other
+local processes, and other sessions (whose sandboxes do not name the port
+anyway), are refused before anything reaches the upstream.
+
+**First use joins the governing set.** Before the first operation of a
+session is forwarded, the gate probes and then records the endpoint in the
+session's governing set under the row lock (`governance::record`, the same
+code the history read path uses since this milestone); a refusal there
+(`disjoint-data-source-policy`) refuses the operation. From then on the
+session's account switches, forks and sub-sessions stay within the
+endpoint's `allowed-providers` and `allowed-accounts`, as for any source.
+
+**PostgreSQL.** The broker speaks the frontend/backend protocol v3:
+
+- _Startup._ `SSLRequest` and `GSSENCRequest` get `N`; `CancelRequest` is
+  not relayed (the broker hands out its own backend key, so cancellation is
+  unavailable). The upstream startup packet is the broker's: the endpoint's
+  role and database, `client_encoding = UTF8`, `standard_conforming_strings
+= on` and, for a read-only endpoint, `default_transaction_read_only = on`.
+  Of the client's parameters only `application_name`, `DateStyle`,
+  `TimeZone`, `IntervalStyle` and `extra_float_digits` pass; `options`
+  (`PGOPTIONS`) and everything else are dropped, `replication` is refused,
+  and another `client_encoding` is refused. After authenticating, the broker
+  asks the server `SHOW default_transaction_read_only` and refuses the
+  session unless it is `on`.
+- _Upstream authentication._ SCRAM-SHA-256 (RFC 5802 and RFC 7677, the
+  server's signature checked, at most 10 000 000 iterations), and MD5 or
+  cleartext only on a loopback or TLS connection. Kerberos, GSSAPI, SSPI
+  and channel-binding SCRAM are refused. A password that SASLprep would
+  change is not supported.
+- _Classification_ (`pg::classify`). The broker lexes every `Query` and
+  `Parse` with PostgreSQL's own lexical rules (nested block comments,
+  `--` inside operators, `E''` escapes, `U&''`, `B''`, `X''`, dollar quoting,
+  quoted identifiers, high-bit identifier bytes, numeric constants followed by
+  identifier characters refused as in PostgreSQL 15 and later). Unreadable
+  text (an unterminated literal or comment, a stray character, invalid UTF-8,
+  a NUL) is refused as `unparsable`; a message with more than one statement
+  as `multiple-statements`. A statement is read-only only when it starts with
+  `SELECT`, `WITH`, `VALUES`, `TABLE`, `SHOW` or `EXPLAIN` (whose explained
+  statement must be one of the first four, so `EXPLAIN ANALYZE DELETE` is a
+  write), or is transaction control without `READ WRITE` or two-phase commit,
+  and contains none of the words `INSERT`, `UPDATE`, `DELETE`, `MERGE`,
+  `INTO`, `SHARE` and `WRITE` outside quotes. `set_config`, `nextval`,
+  `setval`, the large-object functions, `dblink*`, `postgres_fdw*`, the
+  functions that run SQL text (`query_to_xml*`, `cursor_to_xml*`, `ts_stat`,
+  `ts_rewrite`) and every `pg_*` function except a list of catalog and size
+  helpers are refused outright, quoted or schema-qualified. The fast-path
+  `FunctionCall` and every `COPY` sub-protocol message are refused.
+- _Decision_ (`policy::OperationPolicy`). An outright refusal, and a
+  statement that is not read-only on a read-only endpoint, are refused with
+  no approval possible: a human approving a request cannot make a read-only
+  endpoint write. Otherwise the allowlist admits, then an approval for the
+  session, then (with `allow-dynamic`) a human on the Approval Bus.
+- _Refusals in place._ A refused message is replaced by a `Sync` upstream,
+  and the broker emits its `ErrorResponse` when the `ReadyForQuery` that
+  answers that `Sync` arrives, so the client sees the refusal exactly where
+  the server's own error would be, after the responses to what it sent
+  before; in the extended protocol the client's messages up to its `Sync`
+  are discarded. One deviation from the server: a refusal inside an
+  explicit transaction does not abort that transaction upstream.
+- _Budget._ Every `DataRow` is charged (one row, its wire bytes) before it is
+  read; the first row that does not fit ends the connection with a `FATAL`
+  error, so the session receives at most its budget. A statement or
+  `Execute` with no budget left is refused before it is sent.
+
+**HTTP and gRPC.** A reverse proxy (HTTP/1.1, and HTTP/2 with prior
+knowledge, which gRPC clients use for `http://` URLs). The broker removes the
+session's token, `proxy-authorization`, the endpoint's `auth-header` and the
+hop-by-hop headers from the request, and injects the credential as
+`authorization: Bearer <secret>` (or the raw secret in `auth-header`),
+marked sensitive. A path the upstream might read differently from the broker
+(`.`, `..` or empty segments, a backslash, an encoded `.`, `/`, `\` or NUL)
+is refused, and so are upgrades and `CONNECT`, which could not be inspected.
+A read-only HTTP endpoint admits only `GET`, `HEAD` and `OPTIONS`. A gRPC call
+does not say whether it writes, so on a gRPC endpoint (read-only or not) only
+the allowlist or a human admits a call: `read-only` adds nothing there. The
+upstream response is scanned for the injected header value and the bare
+secret, in headers, body and trailers (an occurrence split across chunks
+included), and each is replaced by `*` of the same length, so a debug
+endpoint that echoes request headers does not hand the agent the credential;
+a credential re-encoded by the upstream (base64, say) is not caught. Response
+body bytes are charged as they stream; the part that fits is relayed and the
+stream is then cut with an error. Refusals are `401`, `403`, `400`, `429`,
+`502` or `503` with a JSON body for HTTP, and a trailers-only response with
+`grpc-status` 16, 7, 3, 8 or 14 for gRPC.
+
+**`tls`.** The broker is the TLS client: it verifies the server's
+certificate and name against the platform store and `upstream-ca`, presents
+the client certificate from the credential (the PEM text is dropped once
+rustls holds the key), and relays the stream opaquely after the session's
+preamble line. A refused connection gets one line `AH-REFUSED <code>:
+<message>` and is closed. Bytes are recorded, not budgeted.
+
+**Dynamic operations and the Approval Bus.** A request is parked on the
+session's `PendingRegistry` (the generic Approval Bus of `ah-sudo-broker`,
+re-exported by `ah-egress-broker`) and announced through the data-access
+alerts (`EndpointApprovalRequested`). A human answers through two
+**human-UI-only** routes (a GUI token or the signed-in WebUI; never a session
+token, so an agent cannot approve its own request):
+`GET /api/v1/sessions/{id}/endpoint-approvals` and
+`POST /api/v1/sessions/{id}/endpoint-approvals/{rid}/decision` with
+`{"decision": {"action": "allow" | "allow-for-session" | "deny"}}`. An
+unanswered request is refused when the timeout passes (30 seconds, the
+Approval Bus's default; `ServerConfig::endpoint_approval_timeout`), and so is
+one whose surface cannot be reached. An approval for the session admits the
+same canonical operation again without asking.
+
+**Audit.** Every connection, every operation decision and every exchange's
+usage is a record of verb `data-source.endpoint` in the hash-chained policy
+decision log, listed by `ah audit data-sources` and the WebUI audit view.
+The decision record is written **before** an admitted operation is forwarded;
+when it cannot be written the operation is refused. The detail names the
+session, the source, the protocol, the record's kind (`connection`,
+`operation`, `usage`), the reason, the approval outcome, the operation's
+_shape_ (for SQL its canonical text with every string, number and parameter
+replaced by `?`; for HTTP `METHOD /path`; for gRPC the method path; at most
+512 characters), the SHA-256 of its canonical text, and the rows and bytes
+returned. It never holds a literal value, a result, or the credential.
+
+**What SDS10 does not stop.** Known gaps:
+
+- **Functions the role may call.** The classifier refuses the built-in
+  functions that reach outside the transaction, and the upstream refuses
+  writes in a read-only transaction; a user-defined function the database
+  lets the role call that itself reaches outside (through `dblink`, say) is
+  not seen. The upstream role should hold only the privileges the endpoint
+  needs.
+- **Re-encoded echoes.** An HTTP upstream that returns the credential
+  re-encoded defeats the response scan.
+- **Same-user processes.** The broker refuses connections without the
+  session's token, but a same-user process can read the token from the
+  agent's environment, as it can read the vault's files and guess its
+  passphrase; Tier 1 key custody (SDS21–SDS23) is what moves those out of
+  reach.
+- **Platforms.** The sandbox path is implemented and verified on Linux; macOS
+  is type-checked only, and Windows has no sandbox endpoint path.
+- **No WebUI card** answers endpoint approvals yet; the REST routes are the
+  surface.
+- **MySQL and Redis** brokers do not exist; their protocols are refused at
+  configuration time.
+
 ## Planned Changes
 
 - ✓ Fix the key-handling defects and hide Agent Harbor's state in all sandbox
@@ -1243,8 +1494,10 @@ A repository layer the agent writes is still folded as narrow-only.
   server for agents, over the LLM-chat and session-history sources (SDS8).
 - ☐ History adapters for team chat, personal messaging, e-mail, and forums and
   issue trackers (SDS9).
-- ☐ Authenticated endpoints: protocol-aware brokers for databases and RPC
+- ⚠ Authenticated endpoints: protocol-aware brokers for databases and RPC
   services, with allowlists, dynamic approval, budgets and audit (SDS10).
+  Verified on Linux; macOS is type-checked only and Windows has no sandbox
+  endpoint path yet ([as implemented](#authenticated-endpoints-as-implemented-sds10)).
 
 Milestones: [milestones/2026-10-16-Sensitive-Data-Sources.milestones.org](../milestones/2026-10-16-Sensitive-Data-Sources.milestones.org).
 

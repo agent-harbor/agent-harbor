@@ -9374,6 +9374,28 @@ impl AgentStartArgs {
                         host_loopback_ports.push(port);
                     }
                 }
+                // SDS10: the session's endpoint brokers run on the host's
+                // loopback; each broker's port is a per-port exception through
+                // the slirp uplink and its secret-free URL is rewritten to the
+                // slirp host address. No other host port opens.
+                let endpoint_access = super::endpoint_access::sandbox_endpoint_access(
+                    std::env::vars(),
+                    egress_plan.allow_internet.then_some(sandbox_core::SLIRP_HOST_ADDR),
+                );
+                env_vars.retain(|(key, _)| !super::endpoint_access::is_endpoint_url_variable(key));
+                for (variable, reason) in &endpoint_access.dropped {
+                    tracing::warn!(
+                        %variable,
+                        reason,
+                        "an authenticated endpoint is not reachable from this sandbox"
+                    );
+                }
+                env_vars.extend(endpoint_access.env);
+                for port in endpoint_access.host_loopback_ports {
+                    if !host_loopback_ports.contains(&port) {
+                        host_loopback_ports.push(port);
+                    }
+                }
                 // Account Limits AL2c: the capture wrapper's limit-ingest
                 // listener crosses the sandbox the same way, as a per-port
                 // exception through the slirp uplink; the daemon database

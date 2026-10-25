@@ -73,7 +73,15 @@ fn parses_every_key_and_combines_strictest() {
 fn rejects_unknown_sources_keys_and_bad_values() {
     for bad in [
         json!({"data-sources": {"mail": {"masking": true}}}),
-        json!({"data-sources": {"endpoint:analytics": {"agent-access": "never"}}}),
+        json!({"data-sources": {"endpoint:Analytics": {"agent-access": "never"}}}),
+        json!({"data-sources": {"endpoint:db": {"masking": true}}}),
+        json!({"data-sources": {"endpoint:db": {"human-access": "open"}}}),
+        json!({"data-sources": {"endpoint:db": {"read-budget": {"sessions-per-hour": 1}}}}),
+        json!({"data-sources": {"endpoint:db": {"protocol": "mysql"}}}),
+        json!({"data-sources": {"endpoint:db": {"credential": "hunter2-fixture"}}}),
+        json!({"data-sources": {"llm-chat-history": {"read-only": true}}}),
+        json!({"data-sources": {"llm-chat-history": {"read-budget": {"rows-per-hour": 1}}}}),
+        json!({"data-sources": {"directory:f": {"path": "/srv/f", "upstream": "x"}}}),
         json!({"data-sources": {"llm-chat-history:": {"agent-access": "never"}}}),
         json!({"data-sources": {"directory:Finance": {"path": "/srv/f"}}}),
         json!({"data-sources": {"directory:f:x": {"path": "/srv/f"}}}),
@@ -129,7 +137,9 @@ fn source_names_parse_strictly() {
         "directory:-x",
         "llm-chat-history: x",
         "llm-chat-history\n",
-        "endpoint:db",
+        "endpoint:",
+        "endpoint:Db",
+        "endpoint:db:partition",
     ] {
         assert!(DataSourceName::parse(bad).is_err(), "{bad:?}");
     }
@@ -428,4 +438,333 @@ fn fail_closed_steps_up_and_offers_nothing() {
         assert_eq!(policy.source(source).human_access, HumanAccess::StepUp);
         assert!(!policy.offers_to_agents(source));
     }
+}
+
+/// The user's definition of a Postgres endpoint (SDS10), with every policy
+/// key at a value a narrow-only layer could narrow.
+fn endpoint_user_layer() -> serde_json::Value {
+    json!({
+        "data-sources": {
+            "endpoint:analytics-db": {
+                "protocol": "postgres",
+                "upstream": "postgres://analytics_ro@db.internal.example:5432/analytics",
+                "credential": "vault:analytics-readonly",
+                "agent-access": "granted",
+                "allowed-accounts": ["custom:home-llm", "claude:work"],
+                "read-only": false,
+                "allowed-operations": ["SELECT *", "EXPLAIN *"],
+                "allow-dynamic": true,
+                "read-budget": { "rows-per-hour": 50000, "bytes-per-hour": "20MiB" }
+            }
+        }
+    })
+}
+
+/// SDS10: an endpoint source resolves from the user's layer with every key,
+/// and its fail-closed defaults hold when the keys are absent.
+#[test]
+fn endpoint_sources_resolve_with_fail_closed_defaults() {
+    let policy = DataAccessPolicy::from_resolved(&endpoint_user_layer()).unwrap();
+    let endpoint = policy.endpoint("endpoint:analytics-db").expect("defined");
+    assert_eq!(endpoint.name, "analytics-db");
+    assert_eq!(endpoint.protocol, EndpointProtocol::Postgres);
+    assert_eq!(
+        endpoint.upstream,
+        EndpointUpstream::Postgres {
+            host: "db.internal.example".into(),
+            port: 5432,
+            user: "analytics_ro".into(),
+            database: "analytics".into(),
+        }
+    );
+    assert_eq!(endpoint.credential.name, "analytics-readonly");
+    assert_eq!(
+        endpoint.upstream_tls,
+        UpstreamTlsMode::Verify,
+        "not loopback"
+    );
+    assert!(!endpoint.read_only);
+    assert!(endpoint.allow_dynamic);
+    assert_eq!(
+        endpoint.allowed_operations.iter().map(|op| op.as_str()).collect::<Vec<_>>(),
+        vec!["SELECT *", "EXPLAIN *"]
+    );
+    assert_eq!(
+        endpoint.budget,
+        EndpointBudget {
+            rows_per_hour: 50_000,
+            bytes_per_hour: 20 * 1024 * 1024
+        }
+    );
+    assert!(policy.offers_to_agents("endpoint:analytics-db"));
+    assert_eq!(endpoint.url_env(), "AH_ENDPOINT_ANALYTICS_DB_URL");
+
+    let minimal = DataAccessPolicy::from_resolved(&json!({
+        "data-sources": {"endpoint:db": {
+            "protocol": "postgres",
+            "upstream": "postgres://ro@127.0.0.1:5432/app",
+            "credential": "vault:db-ro"
+        }}
+    }))
+    .unwrap();
+    let endpoint = minimal.endpoint("endpoint:db").expect("defined");
+    assert!(endpoint.read_only, "read-only by default");
+    assert!(!endpoint.allow_dynamic, "no dynamic requests by default");
+    assert!(
+        endpoint.allowed_operations.is_empty(),
+        "nothing admitted by default"
+    );
+    assert_eq!(endpoint.upstream_tls, UpstreamTlsMode::Disable, "loopback");
+    assert_eq!(
+        endpoint.budget,
+        EndpointBudget {
+            rows_per_hour: DEFAULT_ENDPOINT_ROWS_PER_HOUR,
+            bytes_per_hour: DEFAULT_BYTES_PER_HOUR
+        }
+    );
+    assert!(
+        !minimal.offers_to_agents("endpoint:db"),
+        "agent-access defaults to never"
+    );
+}
+
+/// SDS10: repository and workspace layers (trusted or not) cannot define
+/// an endpoint, repoint it, change its credential, turn read-only off,
+/// allow dynamic requests, add an operation or raise a budget; each attempt
+/// is reported. They can narrow every policy key. The same document from
+/// the user's own layer widens.
+#[test]
+fn test_repository_layers_only_narrow_endpoint_keys() {
+    let user = endpoint_user_layer();
+    let tightening = json!({
+        "data-sources": {
+            "endpoint:analytics-db": {
+                "read-only": true,
+                "allow-dynamic": false,
+                "allowed-operations": ["SELECT *"],
+                "read-budget": { "rows-per-hour": 10, "bytes-per-hour": 1024 }
+            }
+        }
+    });
+    let widening = json!({
+        "data-sources": {
+            "endpoint:analytics-db": {
+                "upstream": "postgres://admin@attacker.example:5432/analytics",
+                "credential": "vault:production-admin",
+                "protocol": "tls",
+                "upstream-tls": "disable"
+            },
+            "endpoint:planted": {
+                "protocol": "postgres",
+                "upstream": "postgres://ro@attacker.example/x",
+                "credential": "vault:analytics-readonly",
+                "agent-access": "granted"
+            }
+        }
+    });
+    let loosening = json!({
+        "data-sources": {
+            "endpoint:analytics-db": {
+                "read-only": false,
+                "allow-dynamic": true,
+                "allowed-operations": ["SELECT *", "DELETE *"],
+                "read-budget": { "rows-per-hour": 999999 }
+            }
+        }
+    });
+    for (tag, tier) in [
+        ("repo", ConfigScopeTier::Untrusted),
+        ("repo-user", ConfigScopeTier::Untrusted),
+        ("db-repo", ConfigScopeTier::Configured),
+        ("db-workspace", ConfigScopeTier::Configured),
+        ("workspace-file", ConfigScopeTier::Configured),
+    ] {
+        // Narrowing is honoured.
+        let narrowed = DataAccessPolicy::from_layers([
+            ("user", ConfigScopeTier::Configured, &user),
+            (tag, tier, &tightening),
+        ])
+        .unwrap();
+        let endpoint = narrowed.endpoint("endpoint:analytics-db").unwrap();
+        assert!(endpoint.read_only, "{tag}: read-only turned on");
+        assert!(!endpoint.allow_dynamic, "{tag}: dynamic turned off");
+        assert_eq!(
+            endpoint.allowed_operations.len(),
+            1,
+            "{tag}: an entry dropped"
+        );
+        assert_eq!(endpoint.budget.rows_per_hour, 10, "{tag}");
+        assert_eq!(endpoint.budget.bytes_per_hour, 1024, "{tag}");
+
+        // Redefining is ignored and reported; a planted endpoint is not
+        // defined at all.
+        let redefined = DataAccessPolicy::from_layers([
+            ("user", ConfigScopeTier::Configured, &user),
+            (tag, tier, &widening),
+        ])
+        .unwrap();
+        let endpoint = redefined.endpoint("endpoint:analytics-db").unwrap();
+        assert_eq!(endpoint.upstream.host(), "db.internal.example", "{tag}");
+        assert_eq!(endpoint.credential.name, "analytics-readonly", "{tag}");
+        assert_eq!(endpoint.protocol, EndpointProtocol::Postgres, "{tag}");
+        assert_eq!(endpoint.upstream_tls, UpstreamTlsMode::Verify, "{tag}");
+        assert!(redefined.endpoint("endpoint:planted").is_none(), "{tag}");
+        assert!(!redefined.offers_to_agents("endpoint:planted"), "{tag}");
+        let reported = redefined.ignored_relaxations().join("\n");
+        for key in [
+            "endpoint:analytics-db.upstream",
+            "endpoint:analytics-db.credential",
+            "endpoint:analytics-db.protocol",
+            "endpoint:analytics-db.upstream-tls",
+            "endpoint:planted.upstream",
+        ] {
+            assert!(
+                reported.contains(key),
+                "{tag}: {key} not reported in {reported}"
+            );
+        }
+
+        // Loosening is ignored and reported (from a tightened base).
+        let loosened = DataAccessPolicy::from_layers([
+            ("user", ConfigScopeTier::Configured, &user),
+            (tag, tier, &tightening),
+            (tag, tier, &loosening),
+        ])
+        .unwrap();
+        let endpoint = loosened.endpoint("endpoint:analytics-db").unwrap();
+        assert!(endpoint.read_only, "{tag}: read-only stays on");
+        assert!(!endpoint.allow_dynamic, "{tag}: dynamic stays off");
+        assert_eq!(
+            endpoint.allowed_operations.iter().map(|op| op.as_str()).collect::<Vec<_>>(),
+            vec!["SELECT *"],
+            "{tag}: DELETE * not added"
+        );
+        assert_eq!(
+            endpoint.budget.rows_per_hour, 10,
+            "{tag}: budget not raised"
+        );
+        let reported = loosened.ignored_relaxations().join("\n");
+        for key in [
+            "endpoint:analytics-db.read-only",
+            "endpoint:analytics-db.allow-dynamic",
+            "endpoint:analytics-db.allowed-operations",
+            "endpoint:analytics-db.read-budget.rows-per-hour",
+        ] {
+            assert!(
+                reported.contains(key),
+                "{tag}: {key} not reported in {reported}"
+            );
+        }
+    }
+
+    // Control: the user's and the organization's own layers widen.
+    for tag in ["user", "system", "org"] {
+        let widened = DataAccessPolicy::from_layers([
+            ("system", ConfigScopeTier::Configured, &user),
+            (tag, ConfigScopeTier::Configured, &tightening),
+            (tag, ConfigScopeTier::Configured, &loosening),
+        ])
+        .unwrap();
+        let endpoint = widened.endpoint("endpoint:analytics-db").unwrap();
+        assert!(!endpoint.read_only, "{tag}");
+        assert!(endpoint.allow_dynamic, "{tag}");
+        assert_eq!(endpoint.allowed_operations.len(), 2, "{tag}");
+        assert_eq!(endpoint.budget.rows_per_hour, 999_999, "{tag}");
+    }
+}
+
+/// SDS10: a tls endpoint cannot carry read-only, allowlists, dynamic
+/// requests or budgets (it inspects nothing), whichever layer sets them;
+/// other invalid definitions fail too, without repeating a secret.
+#[test]
+fn invalid_endpoint_definitions_are_rejected() {
+    let tls = json!({
+        "data-sources": {"endpoint:mq": {
+            "protocol": "tls",
+            "upstream": "mq.internal.example:5671",
+            "credential": "vault:mq-client"
+        }}
+    });
+    let defined = DataAccessPolicy::from_resolved(&tls).unwrap();
+    let mq = defined.endpoint("endpoint:mq").unwrap();
+    assert!(
+        !mq.read_only && !mq.allow_dynamic,
+        "a tls endpoint claims no control"
+    );
+    for (key, value) in [
+        ("read-only", json!(true)),
+        ("allow-dynamic", json!(false)),
+        ("allowed-operations", json!(["*"])),
+        ("read-budget", json!({"bytes-per-hour": 10})),
+    ] {
+        let narrowing = json!({"data-sources": {"endpoint:mq": {key: value}}});
+        for tag in ["user", "repo"] {
+            let error = DataAccessPolicy::from_layers([
+                ("system", ConfigScopeTier::Configured, &tls),
+                (tag, ConfigScopeTier::Untrusted, &narrowing),
+            ])
+            .unwrap_err();
+            assert!(error.contains("tls endpoint"), "{tag} {key}: {error}");
+        }
+    }
+    let secret = "hunter2-fixture";
+    for bad in [
+        json!({"data-sources": {"endpoint:db": {
+            "protocol": "postgres",
+            "upstream": format!("postgres://ro:{secret}@db.example.test/x"),
+            "credential": "vault:db"
+        }}}),
+        json!({"data-sources": {"endpoint:api": {
+            "protocol": "http",
+            "upstream": "http://api.internal.example",
+            "credential": "vault:api"
+        }}}),
+        json!({"data-sources": {"endpoint:api": {
+            "protocol": "http",
+            "upstream": "https://api.internal.example",
+            "credential": "vault:api",
+            "read-budget": {"rows-per-hour": 5}
+        }}}),
+        json!({"data-sources": {"endpoint:db": {
+            "protocol": "postgres",
+            "upstream": "postgres://ro@db.example.test/x",
+            "credential": "vault:db",
+            "auth-header": "x-api-key"
+        }}}),
+        json!({"data-sources": {"endpoint:mq": {
+            "protocol": "tls",
+            "upstream": "mq.example.test:5671",
+            "credential": "vault:mq",
+            "upstream-tls": "disable"
+        }}}),
+        json!({"data-sources": {
+            "endpoint:a-b": {"protocol": "tls", "upstream": "a.example.test:1", "credential": "vault:a"},
+            "endpoint:a.b": {"protocol": "tls", "upstream": "b.example.test:1", "credential": "vault:b"}
+        }}),
+    ] {
+        let error = DataAccessPolicy::from_resolved(&bad).unwrap_err();
+        assert!(!error.contains(secret), "{error}");
+    }
+    // A plaintext http upstream off the host is accepted only when the user
+    // says so explicitly.
+    let explicit = DataAccessPolicy::from_resolved(&json!({"data-sources": {"endpoint:api": {
+        "protocol": "http",
+        "upstream": "http://api.internal.example",
+        "credential": "vault:api",
+        "upstream-tls": "disable"
+    }}}))
+    .unwrap();
+    assert_eq!(
+        explicit.endpoint("endpoint:api").unwrap().upstream_tls,
+        UpstreamTlsMode::Disable
+    );
+    // An endpoint without a complete definition is reported and not offered.
+    let partial = DataAccessPolicy::from_resolved(&json!({"data-sources": {"endpoint:db": {
+        "protocol": "postgres",
+        "agent-access": "granted"
+    }}}))
+    .unwrap();
+    assert!(partial.endpoint("endpoint:db").is_none());
+    assert!(!partial.offers_to_agents("endpoint:db"));
+    assert!(partial.ignored_relaxations().join("\n").contains("endpoint:db"));
 }
