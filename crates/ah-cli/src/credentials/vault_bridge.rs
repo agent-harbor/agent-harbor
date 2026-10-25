@@ -139,8 +139,26 @@ pub fn rotating_credential_warning(label: &str) -> String {
 /// out of the vault.
 pub fn rotating_import_kept_local_note(label: &str) -> String {
     format!(
-        "{label} was not sealed into the vault: it stays on this device unless you push it \
-         with `ah credentials push --include-rotating`."
+        "{label} was not sealed into the vault: it stays on this device unless \
+         `ah credentials push --include-rotating` hands it over to the LLM proxy host of this \
+         vault (it is never sealed for every device)."
+    )
+}
+
+/// The code of a rotating login `push --include-rotating` refuses because no
+/// single custodian can take it (`specs/Remote-LLM-Proxy-Held-Login-Custody.md`
+/// § Sync of held logins, decision Q50).
+pub const ROTATING_LOGIN_HAS_NO_CUSTODIAN: &str = "rotating_login_has_no_custodian";
+
+/// The reason reported for a [`ROTATING_LOGIN_HAS_NO_CUSTODIAN`] refusal.
+pub fn rotating_login_without_custodian_reason() -> String {
+    format!(
+        "{ROTATING_LOGIN_HAS_NO_CUSTODIAN}: a rotating login is never sealed for every device \
+         of the vault (two holders of one refresh token invalidate each other at the first \
+         refresh); `--include-rotating` hands a Codex, grok, Claude Code or Amp subscription \
+         login over to the LLM proxy host when the server's proxy registration names one of \
+         this vault, and there is none, or the proxy cannot hold this login. Nothing was sealed \
+         or uploaded for it; `ah credentials add` the login on the proxy host instead"
     )
 }
 
@@ -241,10 +259,12 @@ pub async fn seal_account(
 ///
 /// Rotating OAuth credentials (see [`RegistryVaultPayload::is_rotating`]) are
 /// only re-sealed when an object for them **already exists** — i.e. the user
-/// opted that account into sync by minting/adding it with a vault, or by
-/// passing `include_rotating`. `import` never seals a rotating login, so an
-/// imported one is uploaded only with `include_rotating`. Fanning a rotating token out to every device
-/// silently would break it the first time two devices refresh.
+/// opted that account into sync by minting/adding it with a vault. One with
+/// no object is never sealed here: without `include_rotating` it is skipped,
+/// and with it (the caller has already handed every login the LLM proxy can
+/// hold over to it and lists those in `skip`) it is refused with
+/// [`ROTATING_LOGIN_HAS_NO_CUSTODIAN`] (decision Q50). Fanning a rotating
+/// token out to every device breaks it the first time two devices refresh.
 pub async fn reconcile_registry_into_vault(
     vault: &mut Vault,
     config: &CredentialsConfig,
@@ -371,11 +391,29 @@ pub async fn reconcile_registry_into_vault_except(
                 break 'item;
             }
             let id = registry_object_id(&account.name, &account.agent);
-            if payload.is_rotating() && !include_rotating && vault.read_object(&id)?.is_none() {
-                one.skipped.push(format!(
-                    "{label}: rotating OAuth credential not yet opted into sync \
-                 (pass --include-rotating to seal it)"
-                ));
+            // A rotating login with no vault object yet is never sealed here:
+            // sealing it under the UMK would give every device of the vault a
+            // copy, and the first two holders that refresh it invalidate each
+            // other (decision Q50). `--include-rotating` hands such a login
+            // over to the LLM proxy host before this reconcile runs (it is in
+            // `skip` then); what is left has no single custodian and is
+            // refused. A tombstone (a removed or handed-over account) is not
+            // an opt-in: the login stored under its name since is new.
+            let opted_in = open_payload(vault, &id)?.is_some_and(|existing| !existing.tombstone);
+            if payload.is_rotating() && !opted_in {
+                if include_rotating {
+                    one.refuse(
+                        label.clone(),
+                        tier.clone(),
+                        rotating_login_without_custodian_reason(),
+                        Vec::new(),
+                    );
+                } else {
+                    one.skipped.push(format!(
+                        "{label}: rotating OAuth credential not yet opted into sync \
+                         (`--include-rotating` hands it over to the LLM proxy host)"
+                    ));
+                }
                 break 'item;
             }
             match seal_payload(vault, &payload)? {
@@ -1907,7 +1945,7 @@ mod tests {
 
     #[tokio::test]
     #[serial_test::parallel(env)]
-    async fn reconcile_only_fans_out_rotating_credentials_after_opt_in() {
+    async fn reconcile_never_fans_out_a_rotating_credential_that_was_not_opted_in() {
         let log = TestLog::new("vault_bridge_rotating_opt_in");
         let (a, _b) = two_devices();
         let imported = Account::new("personal".to_string(), AgentSoftware::Claude);
@@ -1926,14 +1964,37 @@ mod tests {
         assert_eq!(report.sealed, vec!["work/claude"]);
         assert!(report.skipped.iter().any(|s| s.starts_with("personal/claude: rotating")));
 
+        // Decision Q50, regression: `--include-rotating` with no custodian to
+        // hand the login over to (the caller hands over first and lists those
+        // in `skip`) used to seal it under the UMK, giving every device a copy
+        // of one rotating refresh token. It is refused, and nothing is sealed.
         let report =
             reconcile_registry_into_vault(&mut vault, &a.config, None, true).await.unwrap();
-        assert_eq!(report.sealed, vec!["personal/claude"]);
+        log.append(format!("{report:?}"));
+        assert!(report.sealed.is_empty(), "{report:?}");
         assert_eq!(report.unchanged, vec!["work/claude"]);
-        assert_eq!(report.warnings.len(), 1);
+        assert!(
+            report.refused.iter().any(|r| r.starts_with("personal/claude: ")
+                && r.contains(ROTATING_LOGIN_HAS_NO_CUSTODIAN)),
+            "{report:?}"
+        );
+        let outcome = report
+            .outcomes
+            .iter()
+            .find(|o| o.label == "personal/claude")
+            .expect("an outcome for the refused login");
+        assert_eq!(outcome.status, OutcomeStatus::Refused);
+        assert!(
+            vault
+                .read_object(&registry_object_id("personal", &AgentSoftware::Claude))
+                .unwrap()
+                .is_none(),
+            "the rotating login was not sealed"
+        );
 
-        // Once an object exists the account is opted in: a later refresh is
-        // re-sealed without the flag.
+        // A login `add` / `mint` sealed on this device is opted in; a later
+        // refresh is re-sealed without the flag.
+        seal_account(&mut vault, &a.config, &imported, None).await.unwrap();
         a.store(
             &imported,
             &json!({"claudeAiOauth": {"accessToken": "a2", "refreshToken": "r2"}}),
@@ -1942,6 +2003,62 @@ mod tests {
         let report =
             reconcile_registry_into_vault(&mut vault, &a.config, None, false).await.unwrap();
         assert_eq!(report.sealed, vec!["personal/claude"]);
+    }
+
+    /// Decision Q50, regression: a tombstone is not an opt-in. A rotating
+    /// login stored again under the name of a removed (or handed-over)
+    /// account finds the account's tombstone under its object id; taking that
+    /// for "already has a vault object" sealed the new login under the UMK
+    /// for every device, even on a plain `push`.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn a_tombstone_does_not_opt_a_rotating_login_into_sync() {
+        let log = TestLog::new("vault_bridge_rotating_over_tombstone");
+        let (a, _b) = two_devices();
+        let account = Account::new("personal".to_string(), AgentSoftware::Claude);
+        let mut vault = a.vault();
+        // The account was removed before this login was stored again.
+        seal_deletion_tombstone(
+            &mut vault,
+            &account,
+            account.created - chrono::Duration::seconds(60),
+        )
+        .unwrap();
+        a.store(
+            &account,
+            &json!({"claudeAiOauth": {"accessToken": "a", "refreshToken": "r"}}),
+        )
+        .await;
+        let id = registry_object_id("personal", &AgentSoftware::Claude);
+        let still_a_tombstone =
+            |vault: &mut Vault| open_payload(vault, &id).unwrap().is_some_and(|p| p.tombstone);
+
+        let report =
+            reconcile_registry_into_vault(&mut vault, &a.config, None, false).await.unwrap();
+        log.append(format!("{report:?}"));
+        assert!(report.sealed.is_empty(), "{report:?}");
+        assert!(
+            report.skipped.iter().any(|s| s.starts_with("personal/claude: rotating")),
+            "{report:?}"
+        );
+        assert!(
+            still_a_tombstone(&mut vault),
+            "nothing sealed over the tombstone"
+        );
+
+        let report =
+            reconcile_registry_into_vault(&mut vault, &a.config, None, true).await.unwrap();
+        log.append(format!("{report:?}"));
+        assert!(report.sealed.is_empty(), "{report:?}");
+        assert!(
+            report.refused.iter().any(|r| r.starts_with("personal/claude: ")
+                && r.contains(ROTATING_LOGIN_HAS_NO_CUSTODIAN)),
+            "{report:?}"
+        );
+        assert!(
+            still_a_tombstone(&mut vault),
+            "nothing sealed over the tombstone"
+        );
     }
 
     #[tokio::test]

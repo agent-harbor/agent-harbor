@@ -1608,3 +1608,303 @@ async fn import_claude_takes_custody_of_the_login_and_retires_its_entry() {
         "the device's Claude Code file is untouched",
     );
 }
+
+/// Decision Q50, regression (the 18 Oct refresh-token reuse incident): with no
+/// LLM proxy host of this vault to hand a rotating login over to (a
+/// registration of another vault's proxy here), `push --include-rotating`
+/// used to seal the login under the UMK for every device of the vault. It is
+/// refused (`rotating_login_has_no_custodian`): nothing is sealed or uploaded
+/// and the device's copy stays as it was.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn include_rotating_never_seals_a_rotating_login_without_a_custodian() {
+    let mut log = TestLog::new("include_rotating_never_seals_a_rotating_login_without_a_custodian");
+    const REFRESH: &str = "fake-refresh-no-custodian-0001";
+    let fleet = Fleet::new().await;
+    let device = fleet.device();
+    store_login(&device, "work", &codex_login(REFRESH)).await;
+    // The server's proxy belongs to another vault: no handover target here.
+    let now = chrono::Utc::now().to_rfc3339();
+    fleet.relay.set_registration(json!({
+        "url": "https://proxy.example.test:18443",
+        "sha256": "0".repeat(64),
+        "not_after": now,
+        "rotated_at": now,
+        "name_constraints": { "permitted_dns": ["chatgpt.com"] },
+        "updated_at": now,
+        "vault_device": "another-vaults-proxy-device",
+        "vault_fingerprint": "f".repeat(64),
+        "held_accounts": [],
+    }));
+
+    let (ok, stdout, _) = device.ah(
+        &mut log,
+        &[
+            "credentials",
+            "--json",
+            "push",
+            "--include-rotating",
+            "--server",
+            &fleet.relay.base_url,
+        ],
+        &[],
+    );
+    log.check(ok, "a refusal is the policy working; the push succeeds");
+    let report: Value = serde_json::from_str(stdout.trim()).expect("push JSON");
+    log.check(
+        report["registry"]["refused"]
+            .to_string()
+            .contains("work/codex: rotating_login_has_no_custodian"),
+        format!("the rotating login is refused: {}", report["registry"]),
+    );
+    log.check(
+        fleet.relay.stored_objects().is_empty(),
+        "nothing reached the relay",
+    );
+    let mut vault = Vault::open(device.credentials());
+    vault.unlock(PASSPHRASE).expect("unlock");
+    log.check(
+        vault.read_object("acct_work_codex").expect("read").is_none(),
+        "the login was never sealed under the vault key",
+    );
+    log.check(
+        device.key_file("work", "codex").is_file()
+            && device.entry("work", AgentSoftware::Codex).await.map(|entry| entry.status)
+                == Some(AccountStatus::Active),
+        "the device's copy is unchanged",
+    );
+}
+
+/// A Google installed-app OAuth client secret of the shape the agy binary
+/// scan looks for, built at run time so no secret-shaped literal is
+/// committed. A fake value that the simulated token endpoint accepts.
+fn fake_agy_client_secret() -> String {
+    format!(
+        "{}{}",
+        concat!("GOCS", "PX-"),
+        "fakeAgyClientSecretForTest01"
+    )
+}
+
+/// A stand-in agy executable: bytes embedding `secret` as a Go binary
+/// embeds its string literals. Only scanned, never run.
+fn fake_agy_binary(dir: &std::path::Path, secret: &str) -> PathBuf {
+    let path = dir.join("fake-agy");
+    let mut bytes = b"\x7fELF stand-in agy binary for tests\0".to_vec();
+    bytes.extend_from_slice(secret.as_bytes());
+    bytes.extend_from_slice(b"\0trailing string literals\0");
+    std::fs::write(&path, bytes).expect("write the stand-in agy");
+    path
+}
+
+/// Store `login` (an agy `StoredToken`) where agy keeps it on `host` and
+/// `ah credentials import agy <name>` it, with `agy_binary` as the installed
+/// agy (`AH_AGY_BINARY`; a missing path means agy is not installed).
+fn import_agy(
+    host: &Host,
+    log: &mut TestLog,
+    name: &str,
+    login: &Value,
+    agy_binary: &std::path::Path,
+) -> String {
+    let gemini_dir = host.home.join(".gemini");
+    let token = gemini_dir.join("antigravity-cli/antigravity-oauth-token");
+    std::fs::create_dir_all(token.parent().expect("parent")).expect("agy dir");
+    std::fs::write(&token, login.to_string()).expect("agy login");
+    let gemini_dir = gemini_dir.display().to_string();
+    let agy = agy_binary.display().to_string();
+    let (ok, _, stderr) = host.ah(
+        log,
+        &["credentials", "import", "agy", name],
+        &[
+            ("GEMINI_DIR", gemini_dir.as_str()),
+            ("AH_AGY_BINARY", agy.as_str()),
+            ("AH_DISABLE_KEYCHAIN_FALLBACK", "1"),
+        ],
+    );
+    log.check(ok, format!("import agy {name}"));
+    stderr
+}
+
+/// The OAuth client recorded in `host`'s stored agy login `name`.
+async fn recorded_agy_client(host: &Host, name: &str) -> Option<Value> {
+    let account = host.entry(name, AgentSoftware::AntiGravity).await?;
+    let payload = ah_credentials::storage::read_account_credentials(&host.config(), &account, None)
+        .await
+        .ok()?;
+    payload.get("google_oauth_client").cloned()
+}
+
+/// One capture session for the agy account `account`.
+async fn agy_session(
+    proxy: &support::ProxyProcess,
+    ca_pem: &str,
+    account: &str,
+) -> support::HttpResponse {
+    open_capture_session(
+        proxy.addr(),
+        ca_pem,
+        support::VALID_TOKEN,
+        &json!({ "ah_session_id": "agy-push-test-session", "agent": "agy", "account": account }),
+    )
+    .await
+}
+
+/// Decision Q51, regression: agy's Google OAuth client was recorded only by
+/// `add` / `import` on the proxy host, so an agy login pushed from another
+/// device reached the proxy host without it and could never be served (the
+/// proxy answered `remote_proxy_google_login_needs_login`, claiming Google
+/// had rejected a refresh it never attempted). Now:
+///
+/// - `import agy` on a device records the client from the device's agy, it
+///   travels inside the sealed login, and the proxy host (no agy installed)
+///   serves the pushed login, refreshing it with that client;
+/// - a login pushed from a device without agy is answered with a message
+///   naming the missing client, and once `pull` on the proxy host (agy
+///   installed there) records it, the same login is served.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_agy_login_pushed_from_a_device_is_served_by_the_proxy_host() {
+    let mut log = TestLog::new("an_agy_login_pushed_from_a_device_is_served_by_the_proxy_host");
+    let work = tempfile::tempdir().expect("work dir");
+    let sim = RotatingProviderSim::start(work.path(), std::time::Duration::from_secs(3600)).await;
+    let secret = fake_agy_client_secret();
+    sim.set_google_client(
+        ah_credentials::google_login::AGY_CONSUMER_CLIENT_ID,
+        std::slice::from_ref(&secret),
+    );
+    let agy = fake_agy_binary(work.path(), &secret);
+    let no_agy = work.path().join("agy-is-not-installed-here");
+    let expired = (chrono::Utc::now() - chrono::Duration::hours(1)).to_rfc3339();
+    let agy_login = |login: &rotating_provider::IssuedLogin| {
+        let mut stored = login.agy_stored_token();
+        // Expired, so serving it takes a refresh with the recorded client.
+        stored["token"]["expiry"] = json!(expired);
+        stored
+    };
+
+    let fleet = Fleet::new().await;
+    fleet.register(&[]);
+    let device = fleet.device();
+    import_agy(
+        &device,
+        &mut log,
+        "agy-work",
+        &agy_login(&sim.new_login(Style::Google)),
+        &agy,
+    );
+    log.check(
+        recorded_agy_client(&device, "agy-work")
+            .await
+            .is_some_and(|client| client.to_string().contains(&secret)),
+        "the device recorded the client of its agy",
+    );
+    let (ok, _, _) = device.ah(
+        &mut log,
+        &["credentials", "push", "--server", &fleet.relay.base_url],
+        &[],
+    );
+    log.check(ok, "the device pushes the agy login");
+
+    let no_agy_env = no_agy.display().to_string();
+    let (ok, _, _) = fleet.proxy.ah(
+        &mut log,
+        &["credentials", "pull", "--server", &fleet.relay.base_url],
+        &[("AH_AGY_BINARY", no_agy_env.as_str())],
+    );
+    log.check(ok, "the proxy host pulls");
+    log.check(
+        recorded_agy_client(&fleet.proxy, "agy-work")
+            .await
+            .is_some_and(|client| client.to_string().contains(&secret)),
+        "the client arrived inside the pushed login",
+    );
+
+    let mut setup = support::ProxySetup::new(work.path()).await;
+    setup.credentials_dir = fleet.proxy.credentials();
+    setup.routes.extend(sim.route_args());
+    setup.routes.extend(sim.google_route_args());
+    setup.upstream_ca = Some(sim.ca_path.clone());
+    let proxy = setup.start(&mut log, "agy-pushed").await;
+    let ca_pem = setup.ca_pem();
+    let google_grants =
+        || sim.grants().into_iter().filter(|grant| grant.style == Style::Google).count();
+
+    let served = agy_session(&proxy, &ca_pem, "agy-work").await;
+    log.check(
+        served.status == 201,
+        format!(
+            "the pushed agy login is served: {} {}",
+            served.status,
+            served.body_text()
+        ),
+    );
+    log.check(
+        google_grants() == 1,
+        "refreshed once, with the client recorded on the device",
+    );
+
+    // A device without agy pushes a login with no client.
+    let bare = fleet.device();
+    let stderr = import_agy(
+        &bare,
+        &mut log,
+        "agy-bare",
+        &agy_login(&sim.new_login(Style::Google)),
+        &no_agy,
+    );
+    log.check(
+        stderr.contains("could not read the agy Google OAuth client secret"),
+        "the import says no client was recorded",
+    );
+    let (ok, _, _) = bare.ah(
+        &mut log,
+        &["credentials", "push", "--server", &fleet.relay.base_url],
+        &[],
+    );
+    log.check(ok, "the agy-less device pushes");
+    let (ok, _, _) = fleet.proxy.ah(
+        &mut log,
+        &["credentials", "pull", "--server", &fleet.relay.base_url],
+        &[("AH_AGY_BINARY", no_agy_env.as_str())],
+    );
+    log.check(ok, "the proxy host pulls it without agy");
+    let grants_before = google_grants();
+    let missing = agy_session(&proxy, &ca_pem, "agy-bare").await;
+    let body = missing.body_text();
+    log.check(
+        missing.status == 502
+            && support::error_code(&missing) == "remote_proxy_google_login_needs_login"
+            && body.contains("oauth_client_unavailable")
+            && body.contains("has no Google OAuth client recorded")
+            && !body.contains("Google rejected"),
+        format!(
+            "the missing client is named, not a rejection: {} {body}",
+            missing.status
+        ),
+    );
+    log.check(google_grants() == grants_before, "no grant was sent");
+
+    // With agy installed on the proxy host, a pull records the client.
+    let agy_env = agy.display().to_string();
+    let (ok, _, _) = fleet.proxy.ah(
+        &mut log,
+        &["credentials", "pull", "--server", &fleet.relay.base_url],
+        &[("AH_AGY_BINARY", agy_env.as_str())],
+    );
+    log.check(ok, "the proxy host pulls with agy installed");
+    log.check(
+        recorded_agy_client(&fleet.proxy, "agy-bare")
+            .await
+            .is_some_and(|client| client.to_string().contains(&secret)),
+        "the pull recorded the client of the proxy host's agy",
+    );
+    let served = agy_session(&proxy, &ca_pem, "agy-bare").await;
+    log.check(
+        served.status == 201,
+        format!(
+            "the login is served once its client is recorded: {} {}",
+            served.status,
+            served.body_text()
+        ),
+    );
+    drop(proxy);
+}

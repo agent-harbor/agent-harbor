@@ -736,9 +736,11 @@ push` syncs it by default
    the proxy refreshes its access token itself, keeps it in memory and never
    rewrites the key file, whatever kind the account records
    ([Remote-LLM-Proxy-Google-Logins.md](Remote-LLM-Proxy-Google-Logins.md),
-   decisions Q32 and Q48). The agent's OAuth client is recorded with the
-   login by `ah credentials add` / `import` on the proxy's store, from the
-   agent installed there; Agent Harbor carries no client secret. The
+   decisions Q32, Q48 and Q51). The agent's OAuth client is recorded with
+   the login by `ah credentials add` / `import` on any store, from the agent
+   installed there, and travels with the login when it is pushed; `pull` on
+   the proxy's store records a missing one from the agent installed on the
+   proxy host. Agent Harbor carries no client secret. The
    device's agent runs with a placeholder login, whose refresh (and, for
    Gemini CLI, token-info check) the proxy answers.
 

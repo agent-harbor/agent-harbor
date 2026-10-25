@@ -45,8 +45,13 @@ use crate::registry::{SecretTier, SoftSecretKind, TestAccountsRegistry, soft_sec
 pub const GATE_ENV: &str = "AH_LIVE_CRED_TESTS";
 /// Environment variable that gates the soft-only Tier-2a suite.
 pub const SOFT_GATE_ENV: &str = "AH_LIVE_SOFT_CRED_TESTS";
-/// Opt-in for syncing rotating soft lineages in Tier 2a (mirrors
-/// `ah credentials push --include-rotating`).
+/// Opt-in for syncing rotating soft lineages in Tier 2a. The pipeline seals
+/// such a lineage with `ah credentials mint` on the source host (the opt-in of
+/// `specs/Credential-Minting-and-Sync.md` § Minting or adding a rotating
+/// login), so its `push` uploads it; `push --include-rotating` alone no longer
+/// seals a rotating login for every device (decision Q50 of
+/// `specs/Remote-LLM-Proxy.md`; the mint path is the open gap G15 of
+/// `specs/Remote-LLM-Proxy-Coverage.md`).
 pub const INCLUDE_ROTATING_ENV: &str = "AH_LIVE_SOFT_CRED_INCLUDE_ROTATING";
 /// Environment variable that overrides the decrypted cred-live directory.
 pub const CRED_LIVE_DIR_ENV: &str = "AH_CRED_LIVE_DIR";

@@ -250,21 +250,38 @@ pub enum RequestOrigin {
 /// the operator can approve). Leaves `vault` initialized, protected by
 /// `options.passphrase`, and unlocked.
 ///
-/// Writes no vault when the host already has one, when no approval arrives
-/// within `options.wait`, when the request is gone from the relay, or when the
-/// grant fails verification. Running out of time keeps the request on the relay
-/// and the saved copy, so a later run finishes once it is approved; a request
-/// the relay no longer has (expired, or removed by an approver) and a grant
-/// from an unexpected vault remove the saved copy.
+/// A host that holds a copy of a vault (`vault/umk.json`) but is not one of
+/// its devices joins **that** vault: the grant must be for the vault the
+/// copy belongs to (as if `options.expect_vault_fingerprint` named it), and
+/// the join replaces the copied `umk.json` with this device's own wrapping
+/// (`specs/Remote-LLM-Proxy-Held-Login-Custody.md` § The proxy host's vault
+/// device, decision Q49).
+///
+/// Writes no vault when the host is already a vault device, when no approval
+/// arrives within `options.wait`, when the request is gone from the relay, or
+/// when the grant fails verification. Running out of time keeps the request
+/// on the relay and the saved copy, so a later run finishes once it is
+/// approved; a request the relay no longer has (expired, or removed by an
+/// approver) and a grant from an unexpected vault remove the saved copy.
 pub async fn join_vault(
     vault: &mut Vault,
     transport: &VaultSyncTransport,
     options: &JoinOptions,
     on_waiting: &mut dyn FnMut(&EnrollmentRequest, RequestOrigin),
 ) -> Result<JoinReport> {
-    if vault.is_initialized() {
+    if vault.is_initialized() && vault.is_device() {
         bail!("this host already has a vault; use `ah credentials unlock` to open it");
     }
+    // The vault a copied `umk.json` belongs to: the only one this host may join.
+    let held_vault = if vault.is_initialized() {
+        Some(
+            vault
+                .vault_fingerprint()
+                .map_err(|e| anyhow!("read the vault this host holds: {e}"))?,
+        )
+    } else {
+        None
+    };
     if options.passphrase.is_empty() {
         bail!("a passphrase is required to protect the vault on this device");
     }
@@ -381,6 +398,19 @@ pub async fn join_vault(
                  one; nothing was joined. If you did not expect another vault, do not \
                  trust this server's enrollment relay.",
                 vault_fingerprint.short,
+            );
+        }
+    }
+    if let Some(held) = &held_vault {
+        if held.digest_hex != vault_fingerprint.digest_hex {
+            let _ = transport.delete_enrollment(&request.id).await;
+            let _ = vault.clear_pending_enrollment();
+            bail!(
+                "the enrollment was granted by the vault with fingerprint {}, but this host holds \
+                 the vault {}; nothing was joined. Approve the request on a device of the vault \
+                 this host holds.",
+                vault_fingerprint.short,
+                held.short,
             );
         }
     }
@@ -508,9 +538,26 @@ pub async fn run_enroll(
 ) -> Result<()> {
     let credentials_dir = credentials_dir(config)?;
     let mut vault = Vault::open(&credentials_dir);
-    if vault.is_initialized() {
+    if vault.is_initialized() && vault.is_device() {
         bail!(
             "this host already has a vault at {}; use `ah credentials unlock` to open it",
+            credentials_dir.display()
+        );
+    }
+    // A copied `umk.json` makes this host a holder of the vault key but not a
+    // device of the vault (decision Q49): it enrolls into that vault like a
+    // new host, approved by an enrolled device, and the copy is replaced.
+    let copied_vault = vault.is_initialized();
+    if copied_vault {
+        let held = vault
+            .vault_fingerprint()
+            .map_err(|e| anyhow!("read the vault this host holds: {e}"))?;
+        eprintln!(
+            "This host holds a copy of the vault {} at {} but is not one of its devices. \
+             Enrolling makes it a device of that vault (a grant from any other vault is \
+             refused); its copied key file is replaced by this device's own, protected by the \
+             passphrase given now.",
+            held.short,
             credentials_dir.display()
         );
     }
@@ -559,7 +606,8 @@ pub async fn run_enroll(
         );
     };
     let report = join_vault(&mut vault, &transport, &options, &mut announce).await?;
-    if args.vault_fingerprint.is_none() {
+    // A copied vault pins the vault itself, so there is nothing to compare.
+    if args.vault_fingerprint.is_none() && !copied_vault {
         // Without a pin this device accepted whichever vault the server's relay
         // answered with. Say which one, so the operator can compare it with
         // `ah credentials device list` on a device they trust (stderr, so a
