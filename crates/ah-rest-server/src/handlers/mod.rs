@@ -24,6 +24,7 @@ pub mod chat_tools;
 pub mod chat_webhook;
 pub mod config_reload;
 pub mod context_files;
+pub mod history;
 // Credential-Automation M12: the local credentials REST API (health/metadata,
 // never plaintext; Refresh-now via M2+M5).
 pub mod credentials;

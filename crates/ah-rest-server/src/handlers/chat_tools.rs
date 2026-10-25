@@ -21,12 +21,61 @@
 //! search / recent-history endpoints REFUSE to surface messages
 //! belonging to another tenant — cross-workspace privacy is enforced
 //! at the store layer (the [`ChannelMessageStore`] is tenant-scoped).
+//!
+//! **History (SDS8).** Called with a session capability token
+//! (`crate::data_auth::is_session_tool_route`), search-messages and
+//! recent-history also read the history of the sources the token lists and
+//! the configuration offers to agents (`specs/Sensitive-Data-Sources.md`
+//! § "Delivery to agents"), through the same governed, budgeted, masked and
+//! audited path as `/api/v1/history` (`crate::handlers::history`). The
+//! results come in a separate `history` field, so the live buffer's shape is
+//! unchanged; a refused history read serves no history and is reported in
+//! `historyError`, and the live results are still returned. Without a
+//! session token, or with one that grants no history source, nothing changes.
 
+use crate::data_auth::DataPrincipal;
 use crate::error::ServerError;
 use crate::state::AppState;
+use ah_domain_types::conversation::{
+    ConversationTranscript, HISTORY_MODEL_SOURCES, HistorySearchHit,
+};
 use ah_local_db::{ChannelMessageFilter, ChannelMessageRecord, ChannelMessageStore, TenantContext};
 use axum::{Extension, Json, extract::State};
 use serde::{Deserialize, Serialize};
+
+/// The history sources a chat tool reads for `principal`: those its session
+/// token lists and the configuration offers; `None` when it is not a session
+/// or holds no history grant.
+fn history_sources_of(
+    state: &AppState,
+    principal: Option<&DataPrincipal>,
+) -> Option<Vec<&'static str>> {
+    let Some(DataPrincipal::AgentSession { sources, .. }) = principal else {
+        return None;
+    };
+    if !HISTORY_MODEL_SOURCES.iter().any(|source| sources.iter().any(|s| s == source)) {
+        return None;
+    }
+    super::history::effective_sources(state, principal, None).ok()
+}
+
+/// A refused history read, as the chat tools report it (never content).
+fn history_error_of(error: &ServerError) -> String {
+    format!("{}: {error}", error_status(error))
+}
+
+fn error_status(error: &ServerError) -> u16 {
+    match error {
+        ServerError::DataSourceNotGranted(_)
+        | ServerError::DisjointDataSourcePolicy(_)
+        | ServerError::Forbidden(_)
+        | ServerError::StepUpRequired { .. } => 403,
+        ServerError::ReadBudgetExhausted { .. } => 429,
+        ServerError::BadRequest(_) => 400,
+        ServerError::NotFound(_) => 404,
+        _ => 503,
+    }
+}
 
 /// Request body for `POST /api/v1/chat/tools/search-messages`.
 #[derive(Debug, Clone, Deserialize)]
@@ -92,14 +141,23 @@ impl From<ChannelMessageRecord> for SearchedMessage {
 pub struct SearchMessagesResponse {
     /// Matched messages, ordered by `timestamp` ascending.
     pub messages: Vec<SearchedMessage>,
+    /// SDS8: matching history conversations, for a session granted a history
+    /// source (absent otherwise).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub history: Option<Vec<HistorySearchHit>>,
+    /// SDS8: why the history was not searched, when the read was refused.
+    #[serde(rename = "historyError", skip_serializing_if = "Option::is_none")]
+    pub history_error: Option<String>,
 }
 
 /// `POST /api/v1/chat/tools/search-messages`.
 pub async fn search_messages(
     State(state): State<AppState>,
     Extension(tenant): Extension<TenantContext>,
+    principal: Option<Extension<DataPrincipal>>,
     Json(req): Json<SearchMessagesRequest>,
 ) -> Result<Json<SearchMessagesResponse>, ServerError> {
+    let principal = principal.map(|Extension(principal)| principal);
     let limit = req.limit.unwrap_or(50).clamp(1, 500);
     let store = ChannelMessageStore::for_database(state.db.as_ref(), &tenant);
 
@@ -130,7 +188,37 @@ pub async fn search_messages(
         .map(SearchedMessage::from)
         .collect();
 
-    Ok(Json(SearchMessagesResponse { messages: matched }))
+    let (history, history_error) = match history_sources_of(&state, principal.as_ref()) {
+        None => (None, None),
+        Some(sources) => {
+            let tenant_extension = Extension(tenant.clone());
+            let searched = match ah_local_db::history::query::HistoryQuery::parse(&req.query) {
+                Ok(query) => {
+                    super::history::search_for(
+                        &state,
+                        principal.as_ref(),
+                        Some(&tenant_extension),
+                        &sources,
+                        &query,
+                        &super::history::HistoryFilterParams::default(),
+                        limit as usize,
+                    )
+                    .await
+                }
+                Err(error) => Err(ServerError::BadRequest(error.to_string())),
+            };
+            match searched {
+                Ok(served) => (Some(served.results.hits), None),
+                Err(error) => (Some(Vec::new()), Some(history_error_of(&error))),
+            }
+        }
+    };
+
+    Ok(Json(SearchMessagesResponse {
+        messages: matched,
+        history,
+        history_error,
+    }))
 }
 
 /// Request body for `POST /api/v1/chat/tools/get-user`.
@@ -349,6 +437,13 @@ pub struct RecentHistoryResponse {
     /// The most-recent N messages, ordered by `timestamp` ascending
     /// (oldest first; the caller renders them as a transcript).
     pub messages: Vec<SearchedMessage>,
+    /// SDS8: the last N messages of the history conversation `room_id`
+    /// names (its id or its platform id), for a session granted its source.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub history: Option<ConversationTranscript>,
+    /// SDS8: why the history was not read, when the read was refused.
+    #[serde(rename = "historyError", skip_serializing_if = "Option::is_none")]
+    pub history_error: Option<String>,
 }
 
 /// `POST /api/v1/chat/tools/recent-history`.
@@ -367,8 +462,10 @@ pub struct RecentHistoryResponse {
 pub async fn recent_history(
     State(state): State<AppState>,
     Extension(tenant): Extension<TenantContext>,
+    principal: Option<Extension<DataPrincipal>>,
     Json(req): Json<RecentHistoryRequest>,
 ) -> Result<Json<RecentHistoryResponse>, ServerError> {
+    let principal = principal.map(|Extension(principal)| principal);
     let limit = req.n.unwrap_or(20).clamp(1, 200);
     let store = ChannelMessageStore::for_database(state.db.as_ref(), &tenant);
     let filter = ChannelMessageFilter {
@@ -396,10 +493,49 @@ pub async fn recent_history(
     if buffered.is_empty() && req.channel_type.as_deref() == Some("slack") {
         let merged =
             try_slack_conversations_history_fallback(&state, &tenant, &req.room_id, limit).await;
-        return Ok(Json(RecentHistoryResponse { messages: merged }));
+        let (history, history_error) =
+            recent_history_of(&state, &tenant, principal.as_ref(), &req.room_id, limit).await;
+        return Ok(Json(RecentHistoryResponse {
+            messages: merged,
+            history,
+            history_error,
+        }));
     }
 
-    Ok(Json(RecentHistoryResponse { messages: buffered }))
+    let (history, history_error) =
+        recent_history_of(&state, &tenant, principal.as_ref(), &req.room_id, limit).await;
+    Ok(Json(RecentHistoryResponse {
+        messages: buffered,
+        history,
+        history_error,
+    }))
+}
+
+/// SDS8: the history part of recent-history for a granted session.
+async fn recent_history_of(
+    state: &AppState,
+    tenant: &TenantContext,
+    principal: Option<&DataPrincipal>,
+    room: &str,
+    limit: i64,
+) -> (Option<ConversationTranscript>, Option<String>) {
+    let Some(sources) = history_sources_of(state, principal) else {
+        return (None, None);
+    };
+    let tenant = Extension(tenant.clone());
+    match super::history::recent_messages_for(
+        state,
+        principal,
+        Some(&tenant),
+        &sources,
+        room,
+        usize::try_from(limit).unwrap_or(20),
+    )
+    .await
+    {
+        Ok(transcript) => (transcript, None),
+        Err(error) => (None, Some(history_error_of(&error))),
+    }
 }
 
 /// Best-effort cold-cache fallback: query the Slack adapter's
