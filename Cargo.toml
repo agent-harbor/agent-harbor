@@ -824,6 +824,9 @@ wait-timeout = "0.2"
 # Cross-platform file locking (for cargo-test-catalog concurrency control)
 fs2 = "0.4"
 
+# Cross-platform file identity (device+inode, volume serial+file index)
+same-file = "1.0"
+
 # Handle-relative, no-follow filesystem access for untrusted Extra payloads.
 cap-fs-ext = "4.0.3"
 cap-std = "4.0.3"
