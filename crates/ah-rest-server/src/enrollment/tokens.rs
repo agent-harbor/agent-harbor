@@ -259,6 +259,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn mint_then_validate_roundtrips() {
         let issuer = BootstrapTokenIssuer::with_secret(b"deterministic-secret".to_vec());
         let minted = issuer.mint(scope()).expect("mint");
@@ -271,6 +272,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn expired_token_returns_expired_error() {
         let issuer = BootstrapTokenIssuer::with_secret(b"deterministic-secret".to_vec());
         // 1h in the past.
@@ -283,6 +285,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn tampered_token_rejected_with_invalid() {
         let issuer = BootstrapTokenIssuer::with_secret(b"sec".to_vec());
         let minted = issuer.mint(scope()).expect("mint");
@@ -294,6 +297,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn wrong_secret_rejected() {
         let issuer_a = BootstrapTokenIssuer::with_secret(b"sec-a".to_vec());
         let issuer_b = BootstrapTokenIssuer::with_secret(b"sec-b".to_vec());

@@ -1020,6 +1020,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_antigravity_agent_name() {
         let agent = AntiGravityAgent::new();
         assert_eq!(agent.name(), "agy");
@@ -1029,6 +1030,7 @@ mod tests {
     /// agent registry, or `agent_by_name` resolves an executor that writes
     /// somewhere the watcher never looks.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_antigravity_executor_name() {
         let agent = AntiGravityAgent::new();
         assert_eq!(agent.name(), "agy");
@@ -1043,6 +1045,7 @@ mod tests {
 
     /// `agy` shares Gemini's home; it never creates `~/.antigravity`.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_antigravity_config_dir() {
         let agent = AntiGravityAgent::new();
         let home = PathBuf::from("/tmp/session-home");
@@ -1057,6 +1060,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_antigravity_parse_version() {
         let version = AntiGravityAgent::parse_version("agy 1.2.3").unwrap();
         assert_eq!(version.version, "1.2.3");
@@ -1065,6 +1069,7 @@ mod tests {
     /// Verifies credential discovery targets the OAuth token agy actually
     /// writes, not the `auth.json` an earlier revision assumed.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_agy_credential_paths() {
         let paths = credential_paths();
         assert_eq!(paths.len(), 3);
@@ -1083,6 +1088,7 @@ mod tests {
     /// home (never the real one), and a stale marker is made fresh again, so
     /// every launch restarts `agy`'s one-hour file-only window.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn antigravity_keyring_markers_are_created_and_refreshed() {
         let fx = ResolverFixture::new("keyring-markers");
         let home = fx._dir.path();
@@ -1135,6 +1141,7 @@ mod tests {
     /// accepting the older invented string shape would provision a credential
     /// that the real binary rejects at launch time.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_agy_validates_structured_oauth_token() {
         let log_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../target/test-logs/ah-agents/antigravity");
@@ -1329,6 +1336,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn antigravity_resolver_reads_keyring_only_login() {
         let fx = ResolverFixture::new("resolver-keyring-only");
         let resolved = fx
@@ -1346,6 +1354,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn antigravity_resolver_reads_legacy_cli_file_only_login() {
         let fx = ResolverFixture::new("resolver-cli-file-only");
         fx.write_cli(&stored_token("fixture-cli-access"));
@@ -1361,6 +1370,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn antigravity_resolver_reads_jetski_file_only_login() {
         let fx = ResolverFixture::new("resolver-jetski-only");
         fx.write_jetski(&stored_token("fixture-jetski-access"));
@@ -1378,6 +1388,7 @@ mod tests {
     /// agy reads the keyring first, so a stale fallback file must not win
     /// over the live keyring login, and the CLI file precedes the jetski file.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn antigravity_resolver_prefers_keyring_then_cli_file() {
         let fx = ResolverFixture::new("resolver-precedence");
         fx.write_cli(&stored_token("fixture-cli-access"));
@@ -1412,6 +1423,7 @@ mod tests {
     /// With nothing usable, the error names all three locations, in order,
     /// each with its reason, and carries no token content.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn antigravity_resolver_error_lists_every_location() {
         let fx = ResolverFixture::new("resolver-nothing");
         // The CLI file exists but holds no access token; its refresh token is
@@ -1453,6 +1465,7 @@ mod tests {
     /// go-keyring stores a macOS Keychain value base64-encoded (or, in older
     /// releases, hex-encoded) behind a prefix. The resolver must decode both.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn antigravity_resolver_decodes_go_keyring_prefixes() {
         use base64::Engine as _;
         let fx = ResolverFixture::new("resolver-go-keyring-prefixes");
@@ -1479,6 +1492,7 @@ mod tests {
     /// An unusable keyring value must not stop the import while a valid file
     /// exists, and when no file exists the keyring's reason is reported.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn antigravity_resolver_invalid_keyring_value_falls_through() {
         let fx = ResolverFixture::new("resolver-invalid-keyring");
         let invalid =
@@ -1517,6 +1531,7 @@ mod tests {
     /// or otherwise unavailable keyring is `Unknown`, because it may hold the
     /// login; a valid file is `Present` whatever the keyring says.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn antigravity_login_presence_is_absent_only_when_definitive() {
         use crate::os_keyring::KeyringUnavailableKind;
         let fx = ResolverFixture::new("login-presence");
@@ -1606,6 +1621,7 @@ mod tests {
     /// `locate` reports a keyring entry without reading it, and otherwise
     /// falls back to the validated files with the same reasons as `resolve`.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn antigravity_resolver_locate_does_not_need_the_secret() {
         let fx = ResolverFixture::new("resolver-locate");
         // An entry whose value would not validate still counts as present:
@@ -1634,6 +1650,7 @@ mod tests {
 
     /// `extract_credentials` reads an explicit home and never the keyring.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn antigravity_extract_credentials_reads_both_files_under_home() {
         let home = tempfile::tempdir().expect("tempdir");
         let agent = AntiGravityAgent::new();
@@ -1791,6 +1808,7 @@ mod google_oauth_tests {
     use super::*;
 
     #[test]
+    #[serial_test::parallel(env)]
     fn extract_finds_distinct_installed_app_secrets_in_order() {
         // A synthetic buffer: the prefix is built from parts so no
         // secret-shaped literal appears in the source.
@@ -1836,6 +1854,7 @@ mod google_oauth_tests {
     /// is directly followed by a lowercase word and two secrets are adjacent.
     /// Each is cut at its fixed length, never extended into the neighbour.
     #[test]
+    #[serial_test::parallel(env)]
     fn extract_cuts_secrets_out_of_adjacent_go_string_literals() {
         let prefix = AGY_OAUTH_SECRET_PREFIX;
         let a = format!("{prefix}a1Bc2de-fGh3IjKlM4nOpQrS5tU6");

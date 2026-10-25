@@ -275,6 +275,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn non_session_files_are_recognized_by_name_and_place() {
         let cases = [
             (
@@ -345,6 +346,7 @@ mod tests {
     /// splits there as it splits `/` elsewhere.
     #[cfg(windows)]
     #[test]
+    #[serial_test::parallel(env)]
     fn non_session_files_are_recognized_in_windows_paths() {
         let cases = [
             (
@@ -370,6 +372,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn grok_summary_needs_both_message_counts() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("summary.json");
@@ -401,6 +404,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn grok_sessions_without_transcript_lists_summary_only_directories() {
         let dir = tempfile::tempdir().expect("tempdir");
         let root = dir.path().join("sessions");

@@ -548,6 +548,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn a_token_validates_only_under_its_own_derived_key() {
         let tokens = RecordingUploadTokens::from_session_secret("hub-secret");
         let token = tokens.mint(grant(), RECORDING_UPLOAD_TOKEN_TTL).expect("mint");
@@ -576,6 +577,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn an_expired_token_is_refused() {
         let tokens = RecordingUploadTokens::from_session_secret("hub-secret");
         let now = chrono::Utc::now().timestamp() as usize;
@@ -599,6 +601,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn only_the_two_recording_routes_match() {
         assert_eq!(
             recording_upload_route(&Method::POST, "/api/v1/sessions/s-1/recording/append"),
@@ -625,6 +628,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn debug_never_renders_the_key() {
         let tokens = RecordingUploadTokens::from_session_secret("hub-secret");
         let rendered = format!("{tokens:?}");
@@ -701,6 +705,7 @@ mod tests {
     /// executor, and the handlers' re-check accepts it only for that session
     /// while it stays placed there.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn tokens_are_issued_and_accepted_only_for_sessions_placed_on_the_executor() {
         let db = placed("sess-1", "exec-a").await;
         let org = TenantContext::default().org_id().as_str().to_string();
@@ -776,6 +781,7 @@ mod tests {
     /// with a key of its own that verifies only its own tokens; a dedicated
     /// gateway without a secret issues none.
     #[test]
+    #[serial_test::parallel(env)]
     fn a_hub_without_a_session_secret_signs_with_a_per_process_key() {
         let (derived, origin) =
             RecordingUploadTokens::for_hub(Some("hub-secret"), false).expect("derived signer");
@@ -810,6 +816,7 @@ mod tests {
     /// and is told apart from a `recording_upload` token by its scope; a
     /// token that mixes the two shapes is refused.
     #[test]
+    #[serial_test::parallel(env)]
     fn session_import_tokens_validate_with_their_own_shape() {
         let tokens = RecordingUploadTokens::from_session_secret("hub-secret");
         let token = tokens
@@ -867,6 +874,7 @@ mod tests {
     /// session its executor imported into the request's tenant, never for a
     /// live session or another executor's import.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn session_import_tokens_reach_only_their_executors_imported_sessions() {
         use ah_local_db::{
             ImportKey, ImportProvenanceFields, ImportedSessions, NativeFileState,
@@ -946,6 +954,7 @@ mod tests {
     /// presented SVID; a serial the store does not know has none, which a
     /// single-user (SQLite) hub accepts.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn session_import_tokens_carry_the_svid_owner() {
         let db = Database::open_in_memory().await.expect("database");
         let org = TenantContext::default().org_id().as_str().to_string();
@@ -999,6 +1008,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn no_secret_means_no_signer() {
         assert!(RecordingUploadTokens::from_optional_secret(None).is_none());
         assert!(RecordingUploadTokens::from_optional_secret(Some("")).is_none());

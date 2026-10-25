@@ -212,6 +212,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn decrypt_metadata_tokens_rejects_plaintext_only_sensitive_fields_by_default() {
         let state = test_state(ServerConfig::default()).await;
         let tenant = TenantContext::default();
@@ -232,6 +233,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn decrypt_metadata_tokens_allows_plaintext_only_fields_when_compat_enabled() {
         let state = test_state(ServerConfig {
             allow_plaintext_oauth_metadata_tokens: true,
@@ -252,6 +254,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn decrypt_metadata_tokens_prefers_ciphertext_over_plaintext_fallback() {
         let state = test_state(ServerConfig::default()).await;
         let tenant = TenantContext::default();

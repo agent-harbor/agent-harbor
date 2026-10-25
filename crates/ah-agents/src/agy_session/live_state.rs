@@ -525,6 +525,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn transcript_liveness_rules() {
         let steps = parse_transcript_steps(&script().text());
         let items = live_items(&steps, None);
@@ -547,6 +548,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn database_status_wins_over_the_transcript() {
         let steps = parse_transcript_steps(&script().text());
         // The database says the live cron's announcement is DONE and the
@@ -582,6 +584,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn a_kill_before_the_schedule_does_not_end_it_and_multi_call_steps_pair_by_position() {
         let mut s = Script(Vec::new());
         s.call(
@@ -647,6 +650,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn a_failed_parallel_schedule_does_not_borrow_the_next_announcement() {
         let mut s = Script(Vec::new());
         s.push(
@@ -669,6 +673,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn an_extra_step_between_results_does_not_shift_the_pairing() {
         let mut s = Script(Vec::new());
         s.push(
@@ -701,6 +706,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn kills_count_only_for_their_own_task_and_only_after_the_call() {
         let mut s = Script(Vec::new());
         s.call(
@@ -746,6 +752,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn malformed_calls_and_results_are_handled() {
         let mut s = Script(Vec::new());
         // A nameless call keeps its position; a cron that is not
@@ -789,6 +796,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn unannounced_or_unparseable_steps_are_not_live() {
         let mut s = Script(Vec::new());
         s.call("schedule", &[("CronExpression", json!("* * * * *"))]);
@@ -804,6 +812,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn task_ids_are_cut_at_the_end_of_the_token() {
         assert_eq!(
             task_id_after(
@@ -820,6 +829,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn extraction_reads_the_database_and_falls_back_with_a_warning() {
         let dir = tempfile::tempdir().unwrap();
         let transcript = dir.path().join("transcript_full.jsonl");

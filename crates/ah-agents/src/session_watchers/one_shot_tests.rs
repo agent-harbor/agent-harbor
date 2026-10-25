@@ -120,6 +120,7 @@ fn claude_metadata_records() -> Vec<serde_json::Value> {
 /// nothing to convert, not a file of the wrong kind: its records are read, and
 /// recognised as Claude Code's own.
 #[tokio::test]
+#[serial_test::parallel(env)]
 async fn class2_metadata_only_claude_transcript_is_recognized_as_claude_records() {
     let dir = TempDir::new().expect("temp dir");
     let path = dir.path().join("metadata-only.jsonl");
@@ -144,6 +145,7 @@ async fn class2_metadata_only_claude_transcript_is_recognized_as_claude_records(
 /// `agent-setting` was in [`super::claude_code::CLAUDE_RECORD_TYPES`] the
 /// read refused it as `read:no-events`.
 #[tokio::test]
+#[serial_test::parallel(env)]
 async fn fsa2w_metadata_only_transcript_with_an_agent_setting_is_recognized() {
     let dir = TempDir::new().expect("temp dir");
     let path = dir.path().join("metadata-only-2.1.280.jsonl");
@@ -175,6 +177,7 @@ async fn fsa2w_metadata_only_transcript_with_an_agent_setting_is_recognized() {
 /// non-transcript JSONL, or another agent's rollout handed to the Claude
 /// parser) are not recognised, so such a file is still refused.
 #[tokio::test]
+#[serial_test::parallel(env)]
 async fn class2_records_claude_does_not_write_are_not_recognized() {
     let dir = TempDir::new().expect("temp dir");
     let foreign = dir.path().join("foreign.jsonl");
@@ -205,6 +208,7 @@ async fn class2_records_claude_does_not_write_are_not_recognized() {
 /// `attachment` are common words), and a Claude Code record type the
 /// vocabulary does not know yet must be reported, not passed over.
 #[tokio::test]
+#[serial_test::parallel(env)]
 async fn class2_metadata_mixed_with_an_unknown_record_is_not_recognized() {
     let dir = TempDir::new().expect("temp dir");
     let path = dir.path().join("mixed.jsonl");
@@ -230,6 +234,7 @@ async fn class2_metadata_mixed_with_an_unknown_record_is_not_recognized() {
 /// `parentUuid` names a record in the PARENT session's file, so the whole
 /// chain hangs from a parent this file does not hold.
 #[tokio::test]
+#[serial_test::parallel(env)]
 async fn class3_subagent_transcript_yields_its_whole_conversation() {
     let dir = TempDir::new().expect("temp dir");
     let subagents = dir.path().join("00000000-0000-4000-8000-000000000001/subagents");
@@ -300,6 +305,7 @@ async fn class3_subagent_transcript_yields_its_whole_conversation() {
 /// conversation chains from it. Those records must be read, and stay in file
 /// order relative to the records around them.
 #[tokio::test]
+#[serial_test::parallel(env)]
 async fn class4_records_under_a_missing_parent_are_kept_in_file_order() {
     let dir = TempDir::new().expect("temp dir");
     let path = dir.path().join("resumed.jsonl");
@@ -362,6 +368,7 @@ async fn class4_records_under_a_missing_parent_are_kept_in_file_order() {
 /// written before the question it answers (Claude Code's inverted batches),
 /// the question, which the file does hold, is waited for.
 #[tokio::test]
+#[serial_test::parallel(env)]
 async fn complete_read_keeps_restoring_causal_order_of_inverted_batches() {
     let dir = TempDir::new().expect("temp dir");
     let path = dir.path().join("inverted.jsonl");
@@ -390,6 +397,7 @@ async fn complete_read_keeps_restoring_causal_order_of_inverted_batches() {
 /// a parent: the gate still holds both records when the file ends, and
 /// stopping the watcher releases them in file order.
 #[tokio::test]
+#[serial_test::parallel(env)]
 async fn complete_read_returns_when_a_chain_never_resolves() {
     let dir = TempDir::new().expect("temp dir");
     let path = dir.path().join("cycle.jsonl");
@@ -420,6 +428,7 @@ async fn complete_read_returns_when_a_chain_never_resolves() {
 /// A last line without a newline (a transcript cut off mid-write) does not
 /// keep a complete read waiting for the rest of the line.
 #[tokio::test]
+#[serial_test::parallel(env)]
 async fn complete_read_returns_when_the_last_line_is_unterminated() {
     let dir = TempDir::new().expect("temp dir");
     let path = dir.path().join("cut.jsonl");
@@ -434,6 +443,7 @@ async fn complete_read_returns_when_the_last_line_is_unterminated() {
 /// Copilot's watcher reports itself caught up only once a partial last line is
 /// complete; a complete read must stop at the end of the bytes instead.
 #[tokio::test]
+#[serial_test::parallel(env)]
 async fn complete_read_of_copilot_returns_when_the_last_line_is_unterminated() {
     let dir = TempDir::new().expect("temp dir");
     let session = dir.path().join("session-state/00000000-0000-4000-8000-000000000003");
@@ -488,6 +498,7 @@ fn codex_tail_records(count: usize) -> Vec<serde_json::Value> {
 /// first read was lost. A complete read waits for the watcher to reach the end
 /// of the file, however long that takes.
 #[tokio::test]
+#[serial_test::parallel(env)]
 async fn class5_starved_codex_watcher_loses_no_tail() {
     let dir = TempDir::new().expect("temp dir");
     let path = dir.path().join("rollout-2026-10-01T10-00-00-starved.jsonl");
@@ -513,6 +524,7 @@ async fn class5_starved_codex_watcher_loses_no_tail() {
 
 /// The same starvation under the Claude Code watcher.
 #[tokio::test]
+#[serial_test::parallel(env)]
 async fn class5_starved_claude_watcher_loses_no_tail() {
     let dir = TempDir::new().expect("temp dir");
     let path = dir.path().join("starved.jsonl");
@@ -557,6 +569,7 @@ async fn class5_starved_claude_watcher_loses_no_tail() {
 /// waiting forever.
 #[cfg(unix)]
 #[tokio::test]
+#[serial_test::parallel(env)]
 async fn complete_read_of_an_unreadable_file_fails_instead_of_hanging() {
     use std::os::unix::fs::PermissionsExt;
 
@@ -600,6 +613,7 @@ async fn complete_read_of_an_unreadable_file_fails_instead_of_hanging() {
 /// A directory opens like a file on Unix but cannot be read as one; the read
 /// reports that instead of retrying the read forever.
 #[tokio::test]
+#[serial_test::parallel(env)]
 async fn complete_read_of_a_directory_fails_instead_of_hanging() {
     let dir = TempDir::new().expect("temp dir");
     let path = dir.path().join("not-a-file.jsonl");
@@ -618,6 +632,7 @@ async fn complete_read_of_a_directory_fails_instead_of_hanging() {
 
 /// A source that does not exist is an error, not an empty session.
 #[tokio::test]
+#[serial_test::parallel(env)]
 async fn complete_read_of_a_missing_file_fails() {
     let dir = TempDir::new().expect("temp dir");
     let mut watcher = ClaudeCodeSessionWatcher::new(dir.path().join("missing.jsonl"));
@@ -637,6 +652,7 @@ async fn complete_read_of_a_missing_file_fails() {
 /// instead, and reports that it did not reach the end of the store rather
 /// than returning an empty session.
 #[tokio::test]
+#[serial_test::parallel(env)]
 async fn complete_read_of_an_unscannable_sqlite_store_fails_as_stopped() {
     let dir = TempDir::new().expect("temp dir");
     let path = dir.path().join("sessions.db");
@@ -710,6 +726,7 @@ const SETTLE: Duration = Duration::from_millis(200);
 /// consumer that drains the channel until it closes after `stop` always
 /// returns, in every steady state.
 #[tokio::test]
+#[serial_test::parallel(env)]
 async fn stop_and_drain_returns_for_every_watcher_in_every_state() {
     let (_dir, sources) = live_watcher_sources();
     for path in &sources {
@@ -742,6 +759,7 @@ async fn stop_and_drain_returns_for_every_watcher_in_every_state() {
 /// forwarding task (`pty_running_agent`), and the in-VM `--follow` child ends
 /// a file's forwarding task when its output fails.
 #[tokio::test]
+#[serial_test::parallel(env)]
 async fn dropping_a_running_watcher_ends_its_task_in_every_state() {
     let (_dir, sources) = live_watcher_sources();
     for path in &sources {
@@ -769,6 +787,7 @@ async fn dropping_a_running_watcher_ends_its_task_in_every_state() {
 /// `CAUSAL_HOLD_LIMIT`, and `stop_and_drain` releases it at once, after its
 /// predecessor in the file.
 #[tokio::test]
+#[serial_test::parallel(env)]
 async fn stop_and_drain_delivers_what_the_live_causal_gate_holds() {
     let dir = TempDir::new().expect("temp dir");
     let path = dir.path().join("live.jsonl");
@@ -907,6 +926,7 @@ const MULTI_BLOCK_TURN: [&str; 9] = [
 /// causal gate keeps a record's blocks together when it puts the records in
 /// order: the calls and results are on disk before the prompt they hang from.
 #[tokio::test]
+#[serial_test::parallel(env)]
 async fn c2_complete_read_yields_every_block_of_every_record_in_order() {
     let dir = TempDir::new().expect("temp dir");
     let path = dir.path().join("multi-block.jsonl");
@@ -922,6 +942,7 @@ async fn c2_complete_read_yields_every_block_of_every_record_in_order() {
 /// the file yet, and releases all of its blocks, in block order, when the
 /// parent arrives, before the records that hang from it.
 #[tokio::test]
+#[serial_test::parallel(env)]
 async fn c2_live_watcher_releases_every_block_of_a_held_record_in_order() {
     let dir = TempDir::new().expect("temp dir");
     let path = dir.path().join("multi-block-live.jsonl");
@@ -981,6 +1002,7 @@ async fn c2_live_watcher_releases_every_block_of_a_held_record_in_order() {
 /// of its blocks until the line is complete, and then converts all of them,
 /// in block order, once.
 #[tokio::test]
+#[serial_test::parallel(env)]
 async fn c2_live_watcher_converts_a_partly_written_multi_block_record_once_whole() {
     let dir = TempDir::new().expect("temp dir");
     let path = dir.path().join("multi-block-partial.jsonl");

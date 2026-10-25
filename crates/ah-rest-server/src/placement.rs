@@ -425,6 +425,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn a_task_declaring_no_tiers_resolves_every_tier_to_its_agent() {
         let registry = PlacementRegistry::new();
         registry.register_task(
@@ -443,6 +444,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn an_unknown_tier_is_refused_rather_than_resolved_to_the_most_capable_agent() {
         let registry = PlacementRegistry::new();
         registry.register_task(
@@ -462,6 +464,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn a_declared_tier_resolves_to_the_agent_the_user_named() {
         let registry = PlacementRegistry::new();
         registry.register_task(
@@ -482,6 +485,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn a_nodes_requirements_are_added_to_the_tasks_and_never_replace_them() {
         let task: Vec<RequiredFeature> =
             serde_json::from_value(serde_json::json!([{"feature": "os.linux"}])).unwrap();
@@ -499,6 +503,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn a_tier_backed_session_does_not_report_which_agent_backs_it() {
         let mut labels = std::collections::HashMap::new();
         assert_eq!(

@@ -697,6 +697,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn a_registry_parses_commands_actions_and_limits() {
         let config = parse(
             r#"
@@ -752,6 +753,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn invalid_registrations_are_refused_whole() {
         for (bad, why) in [
             (
@@ -815,6 +817,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn a_command_pins_its_program_bytes() {
         let dir = tempfile::tempdir().unwrap();
         let program = dir.path().join("tool.sh");

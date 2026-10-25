@@ -426,6 +426,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn the_third_transcript_over_a_budget_of_two_is_refused_and_not_charged() {
         let budgets = ReadBudgets::new();
         let limit = budget(2, 100, 1_000_000);
@@ -453,6 +454,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn the_window_slides_and_principals_are_separate() {
         let budgets = ReadBudgets::new();
         let limit = budget(1, 100, 1_000_000);
@@ -471,6 +473,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn bytes_and_snippets_are_budgeted_and_untouched_dimensions_do_not_refuse() {
         let budgets = ReadBudgets::new();
         let limit = budget(10, 5, 100);
@@ -499,6 +502,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn a_burst_alert_fires_once_per_window_at_the_threshold() {
         let budgets = ReadBudgets::new();
         let limit = budget(10, 1000, 1_000_000);
@@ -530,6 +534,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn a_zero_budget_admits_nothing() {
         let budgets = ReadBudgets::new();
         let limit = budget(0, 0, 0);

@@ -347,6 +347,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[serial_test::parallel(env)]
     fn input_request_round_trips_prompt() {
         let body = serde_json::json!({"kind": "prompt", "payload": "hello"});
         let parsed: RunningAgentInputRequest = serde_json::from_value(body).expect("parse");
@@ -357,6 +358,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn input_request_round_trips_keystrokes() {
         let body = serde_json::json!({"kind": "keystrokes", "payload": [27, 91, 65]});
         let parsed: RunningAgentInputRequest = serde_json::from_value(body).expect("parse");
@@ -367,6 +369,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn input_request_round_trips_acp_request() {
         let body = serde_json::json!({
             "kind": "acp_request",
@@ -399,6 +402,7 @@ mod tests {
     /// @tag multi-participant
     /// @spec specs/Multi-Participant-Sessions.md
     #[test]
+    #[serial_test::parallel(env)]
     fn test_prompt_from_field_authorized_and_back_compatible() {
         use ah_rest_api_contract::{ParticipantKind, PromptFrom};
 

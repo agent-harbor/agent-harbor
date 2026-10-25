@@ -215,6 +215,7 @@ mod tests {
     use super::folder_paths;
 
     #[test]
+    #[serial_test::parallel(env)]
     fn folder_paths_come_back_in_the_order_the_user_gave_them() {
         // `PathList::new(["/b", "/a"])` sorts to "/a\n/b" with order "1,0".
         assert_eq!(folder_paths(Some("/a\n/b"), Some("1,0")), ["/b", "/a"]);

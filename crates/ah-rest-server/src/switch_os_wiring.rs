@@ -270,6 +270,7 @@ mod tests {
     /// After the fix the value is a literal revision, so the clone fails for
     /// naming an unknown revision and the secret never appears.
     #[test]
+    #[serial_test::parallel(env)]
     fn a_base_commit_that_looks_like_an_option_cannot_steer_git() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let source = tmp.path().join("source");

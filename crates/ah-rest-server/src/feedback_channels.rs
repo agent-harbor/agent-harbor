@@ -1494,6 +1494,7 @@ mod tests {
     /// Fails if the delay does not grow (a long outage would be retried at
     /// the same pace for hours) or grows without bound.
     #[test]
+    #[serial_test::parallel(env)]
     fn retraction_retries_back_off_up_to_an_hour() {
         let delays: Vec<i64> = (1..=FEEDBACK_RETRACTION_MAX_ATTEMPTS)
             .map(retraction_retry_delay_secs)
@@ -1544,6 +1545,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn announcement_text_names_what_is_missing_and_links_to_the_full_surface() {
         let text = delivery_text(
             "Which checkout?",
@@ -1567,6 +1569,7 @@ mod tests {
     /// question in both delivery modes, so a chat user meets it before the
     /// link to the mockup.
     #[test]
+    #[serial_test::parallel(env)]
     fn a_derived_mockup_delivery_carries_the_disclaimer_under_the_question() {
         for mode in [
             FeedbackDeliveryMode::Request,
@@ -1595,6 +1598,7 @@ mod tests {
     /// An interrupted delivery is re-sent only where the channel recognises
     /// the repeat; elsewhere it is recorded, never sent twice.
     #[test]
+    #[serial_test::parallel(env)]
     fn an_interrupted_delivery_is_resent_only_on_an_idempotent_channel() {
         assert_eq!(
             interrupted_delivery_action(false, false),
@@ -1620,6 +1624,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn task_origin_defaults_to_the_rest_api_and_validates_declared_origins() {
         assert_eq!(
             task_origin_from_request(None).expect("default origin").channel,

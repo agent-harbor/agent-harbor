@@ -137,6 +137,7 @@ mod tests {
     /// inherited, and `child_pwd_override` returns `None` for it — which is what
     /// this asserts against.
     #[test]
+    #[serial_test::parallel(env)]
     fn set_child_working_dir_pins_both_cwd_and_pwd() {
         let (decoy, target) = decoy_and_target();
 
@@ -168,6 +169,7 @@ mod tests {
     /// Same contract for the tokio spelling, asserted through `as_std()` so the
     /// two implementations cannot drift apart unnoticed.
     #[test]
+    #[serial_test::parallel(env)]
     fn set_tokio_child_working_dir_pins_both_cwd_and_pwd() {
         let (_decoy, target) = decoy_and_target();
 
@@ -187,6 +189,7 @@ mod tests {
     /// from the parent environment, so an append leaves the inherited value
     /// still present and lets the consumer's fold order decide the winner.
     #[test]
+    #[serial_test::parallel(env)]
     fn set_child_pwd_env_var_replaces_the_inherited_entry() {
         let mut env_vars = vec![
             ("PATH".to_string(), "/usr/bin".to_string()),
@@ -213,6 +216,7 @@ mod tests {
     /// is somewhere specific, which sends the interpose shim's `AT_FDCWD` seed to
     /// `/`.
     #[test]
+    #[serial_test::parallel(env)]
     fn child_pwd_override_distinguishes_removal_from_inheritance() {
         let mut removed = std::process::Command::new("does-not-need-to-exist");
         removed.env_remove(PWD_ENV);

@@ -395,6 +395,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn a_panicking_handler_costs_only_its_recipient() {
         let template = AddressTemplate::for_mail_domain("mail.example.test").unwrap();
         let audit = Arc::new(Records::default());

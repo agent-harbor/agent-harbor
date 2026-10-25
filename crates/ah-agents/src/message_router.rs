@@ -425,6 +425,7 @@ mod tests {
 
     /// Verifies message routed by sessionId in params.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_route_message_with_session_id() {
         let ctx = MockContext::new();
 
@@ -448,6 +449,7 @@ mod tests {
 
     /// Verifies pending request response handled correctly.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_route_pending_request_response() {
         let ctx = MockContext::new();
         ctx.add_pending_request("req-uuid", "req-123").await;
@@ -469,6 +471,7 @@ mod tests {
 
     /// Verifies response routed by request-to-session mapping.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_route_response_by_request_id() {
         let ctx = MockContext::new();
         ctx.add_request_session("req-789", "session-999").await;
@@ -490,6 +493,7 @@ mod tests {
 
     /// Verifies numeric response IDs are routed via request-to-session mapping.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_route_response_by_numeric_request_id() {
         let ctx = MockContext::new();
         ctx.add_request_session("42", "session-321").await;
@@ -511,6 +515,7 @@ mod tests {
 
     /// Verifies responses with explicit sessionId still consume request mappings.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_route_response_with_session_id_cleans_request_mapping() {
         let ctx = MockContext::new();
         ctx.add_request_session("42", "session-legacy").await;
@@ -535,6 +540,7 @@ mod tests {
 
     /// Verifies messages without session ID update activity but not routed.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_route_message_without_session_id() {
         let ctx = MockContext::new();
 
@@ -555,6 +561,7 @@ mod tests {
 
     /// Verifies error returned for invalid JSON input.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_route_invalid_json() {
         let ctx = MockContext::new();
 

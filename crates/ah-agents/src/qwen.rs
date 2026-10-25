@@ -488,6 +488,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_qwen_parse_version() {
         let version = QwenAgent::parse_version("0.10.5").unwrap();
         assert_eq!(version.version, "0.10.5");

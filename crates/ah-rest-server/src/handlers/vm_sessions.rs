@@ -3455,6 +3455,7 @@ mod tests {
     /// and answered with `in-VM ExecuteAgent dispatch lost executor before
     /// completion: lost` — discarding confirmed, finished security work.
     #[tokio::test(flavor = "multi_thread")]
+    #[serial_test::parallel(env)]
     async fn execute_agent_survives_heartbeat_lapse_past_lost_threshold() {
         let log = create_test_log("execute-agent-survives-heartbeat-lapse-past-lost-threshold");
         let registry = Arc::new(crate::executor_presence::ExecutorPresenceRegistry::new(
@@ -3542,6 +3543,7 @@ mod tests {
     /// tokio picks an arm at random, so this fails with probability
     /// `1 - 2^-ROUNDS`.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn execute_agent_guard_prefers_a_delivered_result_over_terminal_presence() {
         let log = create_test_log(
             "execute-agent-guard-prefers-a-delivered-result-over-terminal-presence",
@@ -3578,6 +3580,7 @@ mod tests {
     /// `Executor-Enrollment.md §6.7.1` has already rescheduled the executor's
     /// sessions and revoked its SVIDs, and which `transition()` never leaves.
     #[tokio::test(flavor = "multi_thread")]
+    #[serial_test::parallel(env)]
     async fn execute_agent_guard_terminates_only_at_reaped_not_at_lost() {
         let log = create_test_log("execute-agent-guard-terminates-only-at-reaped-not-at-lost");
         let cfg = crate::executor_presence::PresenceConfig::tight_for_tests();
@@ -3641,6 +3644,7 @@ mod tests {
     /// the bound that keeps an ungracefully-killed guest from parking the
     /// request behind the channel's 6 h QUIC idle timeout.
     #[tokio::test(flavor = "multi_thread")]
+    #[serial_test::parallel(env)]
     async fn execute_agent_guard_terminates_when_the_presence_row_disappears() {
         let log =
             create_test_log("execute-agent-guard-terminates-when-the-presence-row-disappears");
@@ -3763,6 +3767,7 @@ mod tests {
     /// the RPC future's own failure is what bounds this case, so relaxing the
     /// presence watchdog did not turn a dead executor into a hang.
     #[tokio::test(flavor = "multi_thread")]
+    #[serial_test::parallel(env)]
     async fn execute_agent_guard_surfaces_a_closed_connection_as_a_transport_error() {
         let log = create_test_log(
             "execute-agent-guard-surfaces-a-closed-connection-as-a-transport-error",
@@ -3857,6 +3862,7 @@ mod tests {
     /// have no bound short of those six hours. Here the executor reconnects on
     /// a second, real QUIC connection and the dispatch on the first one ends.
     #[tokio::test(flavor = "multi_thread")]
+    #[serial_test::parallel(env)]
     async fn execute_agent_guard_terminates_when_the_executor_reconnects_on_a_new_connection() {
         let log = create_test_log(
             "execute-agent-guard-terminates-when-the-executor-reconnects-on-a-new-connection",
@@ -4042,6 +4048,7 @@ mod tests {
     /// result over the new connection instead of answering
     /// `lost executor before completion: disconnected`.
     #[tokio::test(flavor = "multi_thread")]
+    #[serial_test::parallel(env)]
     async fn execute_agent_reattach_delivers_the_buffered_result_after_a_midrun_reconnect() {
         let log = create_test_log("execute-agent-reattach-delivers-the-buffered-result");
         let (server, client) = loopback_executor_control_endpoints();
@@ -4196,6 +4203,7 @@ mod tests {
     /// the dispatched binding, holds the row table so the poll stops again, and
     /// runs the epilogue there.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn the_disconnect_epilogue_reads_as_a_superseded_connection_never_a_forgotten_executor() {
         let log = create_test_log("disconnect-epilogue-reads-as-superseded");
         let (server, client) = loopback_executor_control_endpoints();
@@ -4265,6 +4273,7 @@ mod tests {
     /// is rebound, the dispatch ends with a clear error once the reattach window
     /// has genuinely expired.
     #[tokio::test(flavor = "multi_thread")]
+    #[serial_test::parallel(env)]
     async fn execute_agent_reattach_gives_up_after_the_reattach_window_without_hanging() {
         let log = create_test_log("execute-agent-reattach-gives-up-after-the-reattach-window");
         let (server, client) = loopback_executor_control_endpoints();
@@ -4372,6 +4381,7 @@ mod tests {
     /// (a re-issued or stolen SVID, or §6.7.1's duplicate-identity case) and must
     /// never be handed the buffered result — the fetch must not even be sent.
     #[tokio::test(flavor = "multi_thread")]
+    #[serial_test::parallel(env)]
     async fn execute_agent_reattach_refuses_a_reconnect_authorized_for_a_different_tenant() {
         let log = create_test_log("execute-agent-reattach-refuses-a-different-tenant");
         let (server, client) = loopback_executor_control_endpoints();
@@ -4585,6 +4595,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn vm_session_agent_choice_accepts_grok() {
         let mut req = sample_request(Some("run Grok in the VM"));
         req.agent = "grok".to_string();
@@ -4599,6 +4610,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn starting_point_provider_validation_matches_production_local_vm_routes() {
         let log = create_test_log("starting-point-provider-production-local-vm-routes");
         for provider in ["tart", "tart-macos", "tart-linux-arm"] {
@@ -4642,6 +4654,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn vm_session_creation_preserves_selected_team_and_task_scope() {
         let log = create_test_log("vm-session-selected-team-and-task-scope");
         let _failure_log = FailureLog(log.clone());
@@ -4820,6 +4833,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn teardown_active_vm_session_launch_forgets_executor_route() {
         let deps =
             crate::mock_dependencies::MockServerDependencies::new(crate::ServerConfig::default())
@@ -4861,6 +4875,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn register_executor_session_routes_installs_parent_session_alias() {
         let deps =
             crate::mock_dependencies::MockServerDependencies::new(crate::ServerConfig::default())
@@ -4909,6 +4924,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn durable_inspection_live_route_registration_invalidates_stale_parent_bundle() {
         let log = create_test_log("live-route-invalidates-stale-durable-parent");
         let _failure_log = FailureLog(log.clone());
@@ -4977,6 +4993,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn teardown_active_vm_session_launch_forgets_parent_executor_route_alias() {
         let deps =
             crate::mock_dependencies::MockServerDependencies::new(crate::ServerConfig::default())
@@ -5046,6 +5063,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn teardown_active_vm_session_launch_captures_before_stop_or_delete_cleanup() {
         let log = create_test_log("teardown-active-captures-before-stop-delete");
         let _failure_log = FailureLog(log.clone());
@@ -5156,6 +5174,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn single_user_stop_capture_uses_default_tenant_storage_scope() {
         let log = create_test_log("single-user-stop-capture-default-tenant");
         let _failure_log = FailureLog(log.clone());
@@ -5265,6 +5284,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn durable_inspection_teardown_failure_restores_spec_and_live_route_for_retry() {
         let log = create_test_log("teardown-failure-restores-live-binding");
         let _failure_log = FailureLog(log.clone());
@@ -5353,6 +5373,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn durable_inspection_cancelled_teardown_continues_and_redundant_teardown_waits() {
         let log = create_test_log("cancelled-teardown-continues");
         let _failure_log = FailureLog(log.clone());
@@ -5462,6 +5483,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn timed_out_terminal_inspection_still_tears_down_runtime() {
         let log = create_test_log("timed-out-terminal-inspection-teardown");
         let _failure_log = FailureLog(log.clone());
@@ -5558,6 +5580,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn terminal_vm_session_cleanup_removes_parent_route_after_capture_boundary() {
         let log = create_test_log("terminal-cleanup-request-parent-fallback");
         let _failure_log = FailureLog(log.clone());
@@ -5642,6 +5665,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn teardown_active_vm_session_launch_preserves_rebound_parent_alias() {
         let deps =
             crate::mock_dependencies::MockServerDependencies::new(crate::ServerConfig::default())
@@ -5719,6 +5743,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn teardown_active_vm_session_launch_preserves_same_executor_rebound_parent_alias() {
         let deps =
             crate::mock_dependencies::MockServerDependencies::new(crate::ServerConfig::default())
@@ -5807,6 +5832,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn teardown_active_vm_session_launch_preserves_rebound_canonical_route() {
         let log = create_test_log("teardown-preserves-rebound-canonical-route");
         let _failure_log = FailureLog(log.clone());
@@ -5895,6 +5921,7 @@ mod tests {
     /// AgentHarborFS state if the host happens to hold a stale local mirror under
     /// the same parent id.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn redundant_teardown_after_spec_drained_preserves_new_owner_parent_alias() {
         let deps =
             crate::mock_dependencies::MockServerDependencies::new(crate::ServerConfig::default())
@@ -5978,6 +6005,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn route_only_teardown_forgets_self_binding_but_preserves_rebound_child() {
         let log = create_test_log("route-only-teardown-binding-check");
         let _failure_log = FailureLog(log.clone());
@@ -6047,6 +6075,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn task_launch_params_preserve_vm_session_prompt() {
         let mut request = sample_request(Some("full review prompt"));
         request.task_label = Some("ah review security reviewer".to_string());
@@ -6066,6 +6095,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn session_task_prompt_uses_task_label_without_changing_execution_prompt() {
         let mut request = sample_request(Some("full review prompt with generated context"));
         request.task_label = Some(" ah review security reviewer ".to_string());
@@ -6089,6 +6119,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn execute_agent_request_preserves_acp_stdio_command() {
         let mut request = sample_request(Some("review focus"));
         request.agent = "acp".to_string();
@@ -6113,6 +6144,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn parent_session_ids_preserve_remote_executor_parent_link() {
         let mut request = sample_request(Some("review focus"));
         request.parent_session_id = Some(" parent-session ".to_string());
@@ -6127,6 +6159,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn executor_route_session_ids_trim_and_dedupe_parent_alias() {
         let log = create_test_log("executor-route-id-bounds");
         let _failure_log = FailureLog(log.clone());
@@ -6172,6 +6205,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn task_labels_prefer_host_owner_url_over_guest_callback_url() {
         let mut request = sample_request(Some("review focus"));
         request.server_url = "http://10.0.2.2:3001".to_string();
@@ -6186,6 +6220,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn execute_agent_request_preserves_requested_snapshot_provider() {
         let req = sample_request(Some("review focus"));
 
@@ -6207,6 +6242,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn enrollment_timeout_defaults_to_bootstrap_token_lifetime() {
         let mut req = sample_request(Some("review focus"));
         req.enrollment_timeout_ms = None;
@@ -6218,6 +6254,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn enrollment_timeout_preserves_shorter_explicit_override() {
         let mut req = sample_request(Some("review focus"));
         req.enrollment_timeout_ms = Some(42);
@@ -6229,6 +6266,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn enrollment_timeout_caps_explicit_override_at_bootstrap_token_expiry() {
         let mut req = sample_request(Some("review focus"));
         req.enrollment_timeout_ms = Some(600_000);
@@ -6240,6 +6278,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn await_enrollment_without_timeout_waits_for_late_registration() {
         let registry = crate::executor_presence::ExecutorPresenceRegistry::new(
             crate::executor_presence::PresenceConfig::tight_for_tests(),
@@ -6262,6 +6301,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn await_enrollment_with_explicit_timeout_still_fails_when_absent() {
         let registry = crate::executor_presence::ExecutorPresenceRegistry::new(
             crate::executor_presence::PresenceConfig::tight_for_tests(),
@@ -6284,6 +6324,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn await_enrollment_stops_when_active_launch_is_cancelled() {
         let deps =
             crate::mock_dependencies::MockServerDependencies::new(crate::ServerConfig::default())

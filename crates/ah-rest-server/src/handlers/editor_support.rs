@@ -656,6 +656,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[serial_test::parallel(env)]
     fn manifest_conversion_uses_editor_change_kinds() {
         let files = vec![
             SnapshotDiffFileStat {
@@ -729,6 +730,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn stash_basename_is_sanitized_to_one_component() {
         assert_eq!(
             sanitize_stash_basename("../tabs/dirty buffer.rs"),
@@ -739,6 +741,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn stash_directory_rejects_symlinked_components() {
         let temp = tempfile::tempdir().expect("tempdir");
         let workspace = temp.path().join("workspace");

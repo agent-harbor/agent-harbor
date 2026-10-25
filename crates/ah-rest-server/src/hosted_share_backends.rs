@@ -145,6 +145,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn participant_class_maps_1to1() {
         assert_eq!(
             platform_class(ShareParticipantClass::Viewer),
@@ -157,6 +158,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn scope_maps_1to1() {
         assert_eq!(
             platform_scope(OssShareScope::OrgMembers),
@@ -173,6 +175,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn open_record_carries_the_metering_fields() {
         let ev = event(OssShareScope::SignedIn, ShareParticipantClass::Driver);
         let rec = open_record(&ev);
@@ -184,6 +187,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn login_request_carries_tenant_actor_scope() {
         let ev = event(OssShareScope::OrgMembers, ShareParticipantClass::Viewer);
         let req = login_request(&ev);

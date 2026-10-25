@@ -1385,6 +1385,7 @@ mod tests {
     /// whitespace.
     #[cfg(windows)]
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn windows_exit_race_preload_is_named_in_a_spelling_node_can_resolve() {
         let home = tempfile::tempdir().expect("temp home");
         let options = windows_exit_race_node_options(home.path())
@@ -1433,6 +1434,7 @@ mod tests {
     /// stopwatch, but a wrong status and a hang both are.
     #[cfg(windows)]
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn the_exit_race_preload_keeps_the_status_and_never_hangs() {
         let Ok(node) = which::which("node") else {
             panic!("node is required to exercise the gemini exit-race preload");
@@ -1478,6 +1480,7 @@ mod tests {
 
     /// Verifies version parsing from "gemini X.Y.Z" format.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_version() {
         let output = "gemini 1.0.0";
         let result = GeminiAgent::parse_version(output);
@@ -1488,6 +1491,7 @@ mod tests {
 
     /// Verifies version parsing from "gemini version X.Y.Z" format.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_version_with_prefix() {
         let output = "gemini version 0.2.2";
         let result = GeminiAgent::parse_version(output);
@@ -1498,6 +1502,7 @@ mod tests {
 
     /// Verifies version parsing from bare version number string.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_version_simple() {
         let output = "1.2.3";
         let result = GeminiAgent::parse_version(output);
@@ -1512,6 +1517,7 @@ mod tests {
     /// the verified `0.66.0-nightly.20261013` nightly would be read as the
     /// unverified 0.66.0 release.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_version_keeps_the_pre_release() {
         for banner in ["0.66.0-nightly.20261013.g204db94ae", "0.64.0-preview.1"] {
             let version = GeminiAgent::parse_version(&format!("{banner}\n")).expect("parses");
@@ -1529,6 +1535,7 @@ mod tests {
     /// without disturbing what is there, a user's own `PreCompress` hook
     /// included.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_install_compaction_hook_merges_into_settings() {
         let dir = tempfile::tempdir().unwrap();
         let config_dir = dir.path().join(".gemini");
@@ -1583,6 +1590,7 @@ mod tests {
 
     /// Verifies agent name returns "gemini".
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_agent_name() {
         let agent = GeminiAgent::new();
         assert_eq!(agent.name(), "gemini");
@@ -1590,6 +1598,7 @@ mod tests {
 
     /// Verifies config directory is ~/.gemini under home.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_config_dir() {
         let agent = GeminiAgent::new();
         let home = PathBuf::from("/home/user");
@@ -1599,6 +1608,7 @@ mod tests {
 
     /// Verifies gemini-api-key auth type detected from settings.json.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_get_auth_type_gemini_api_key() {
         let agent = GeminiAgent::new();
         let temp_dir = tempfile::tempdir().unwrap();
@@ -1629,6 +1639,7 @@ mod tests {
 
     /// Verifies vertex-ai auth type detected from settings.json.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_get_auth_type_vertex_ai() {
         let agent = GeminiAgent::new();
         let temp_dir = tempfile::tempdir().unwrap();
@@ -1659,6 +1670,7 @@ mod tests {
 
     /// Verifies None returned when settings.json does not exist.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_get_auth_type_no_settings() {
         let agent = GeminiAgent::new();
         let temp_dir = tempfile::tempdir().unwrap();
@@ -1670,6 +1682,7 @@ mod tests {
 
     /// Verifies error returned for malformed settings.json.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_get_auth_type_malformed_settings() {
         let agent = GeminiAgent::new();
         let temp_dir = tempfile::tempdir().unwrap();
@@ -1688,6 +1701,7 @@ mod tests {
 
     /// Verifies credential_paths includes all Gemini credential files.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_credential_paths() {
         let agent = GeminiAgent::new();
         let paths = agent.credential_paths();
@@ -1699,6 +1713,7 @@ mod tests {
 
     /// Verifies OAuth acquisition extraction preserves every native Gemini credential file.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_extract_credentials_collects_oauth_files() {
         let agent = GeminiAgent::new();
         let temp_dir = tempfile::tempdir().unwrap();
@@ -2185,6 +2200,7 @@ mod tests {
 
     /// Verifies status reports unavailable when Gemini CLI is not found.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_get_gemini_status_agent_not_found() {
         let mock_agent = MockGeminiAgent::new().with_not_found();
         let status = mock_agent.get_gemini_status().await;
@@ -2202,6 +2218,7 @@ mod tests {
 
     /// Verifies status handles version detection timeout gracefully.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_get_gemini_status_timeout() {
         let mock_agent = MockGeminiAgent::new().with_timeout();
         let status = mock_agent.get_gemini_status().await;
@@ -2219,6 +2236,7 @@ mod tests {
 
     /// Verifies status reports version detection failure error.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_get_gemini_status_version_detection_failed() {
         let mock_agent = MockGeminiAgent::new().with_failure();
         let status = mock_agent.get_gemini_status().await;
@@ -2362,6 +2380,7 @@ mod tests {
 
     /// Verifies HTTP MCP server config written with httpUrl field.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_configure_mcp_servers_http() {
         let agent = GeminiAgent::new();
         let temp_dir = tempfile::tempdir().unwrap();
@@ -2409,6 +2428,7 @@ mod tests {
 
     /// Verifies SSE MCP server config written with url field.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_configure_mcp_servers_sse() {
         let agent = GeminiAgent::new();
         let temp_dir = tempfile::tempdir().unwrap();
@@ -2453,6 +2473,7 @@ mod tests {
 
     /// Verifies stdio MCP server config with command, args, and cwd.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_configure_mcp_servers_stdio() {
         let agent = GeminiAgent::new();
         let temp_dir = tempfile::tempdir().unwrap();
@@ -2514,6 +2535,7 @@ mod tests {
 
     /// Verifies existing MCP servers preserved when adding new ones.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_configure_mcp_servers_preserves_existing() {
         let agent = GeminiAgent::new();
         let temp_dir = tempfile::tempdir().unwrap();
@@ -2584,6 +2606,7 @@ mod tests {
 
     /// Verifies existing MCP server config updated with new values.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_configure_mcp_servers_updates_existing() {
         let agent = GeminiAgent::new();
         let temp_dir = tempfile::tempdir().unwrap();
@@ -2643,6 +2666,7 @@ mod tests {
 
     /// Verifies multiple MCP servers configured with default timeout.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_configure_mcp_servers_multiple() {
         let agent = GeminiAgent::new();
         let temp_dir = tempfile::tempdir().unwrap();
@@ -2785,6 +2809,7 @@ mod tests {
     /// Regression: the stdin wrapper should delete the temporary prompt file
     /// after Gemini consumes it, avoiding durable prompt residue.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     async fn test_prompt_stdin_wrapper_feeds_prompt_and_cleans_file() {
         let temp_home = tempfile::tempdir().unwrap();

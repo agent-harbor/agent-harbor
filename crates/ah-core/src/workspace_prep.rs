@@ -255,6 +255,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[serial_test::parallel(env)]
     fn payload_roundtrip_inplace() {
         let p = PrepareWorkspaceRequestPayload {
             repo_path: PathBuf::from("/tmp/r"),
@@ -272,6 +273,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn prepared_workspace_roundtrip() {
         let pw = PreparedWorkspace {
             path: PathBuf::from("/tmp/r"),
@@ -298,6 +300,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn cleanup_payload_roundtrip() {
         let payload = CleanupWorkspaceRequestPayload {
             cleanup_token: "git:abc".to_string(),
@@ -309,12 +312,14 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn cleanup_with_empty_token_is_noop() {
         let r = cleanup_workspace_local("", std::path::Path::new("/tmp/r")).await;
         assert!(r.is_ok());
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn prepare_inplace_short_circuits_subprocess() {
         let payload = PrepareWorkspaceRequestPayload {
             repo_path: PathBuf::from("/tmp"),

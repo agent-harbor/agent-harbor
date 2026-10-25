@@ -298,6 +298,7 @@ mod tests {
     };
 
     #[test]
+    #[serial_test::parallel(env)]
     fn recognizes_codex_single_choice_from_bytes() {
         let recognized = recognize_from_bytes(QuestionAgent::Codex, CODEX_FRAME, DEFAULT_SIZE)
             .expect("codex question recognized");
@@ -310,6 +311,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn target_index_locates_answer_option() {
         let recognized = recognize_from_bytes(QuestionAgent::Codex, CODEX_FRAME, DEFAULT_SIZE)
             .expect("recognized");
@@ -322,6 +324,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn answer_spec_shapes_choice() {
         let recognized = recognize_from_bytes(QuestionAgent::Codex, CODEX_FRAME, DEFAULT_SIZE)
             .expect("recognized");
@@ -340,6 +343,7 @@ mod tests {
     /// size in; this proves detection no longer depends on the fixed 80x24 the
     /// M12 harness had to force.
     #[test]
+    #[serial_test::parallel(env)]
     fn recognizer_adapts_across_screen_sizes() {
         // A tall PTY paints the question near the bottom: pad with blank lines
         // so the option list lands well past row 24. A fixed-24-row emulator
@@ -390,6 +394,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn confirm_parses_affirmatives() {
         assert!(parse_confirm("y"));
         assert!(parse_confirm("YES"));

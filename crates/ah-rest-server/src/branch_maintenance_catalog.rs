@@ -218,6 +218,7 @@ mod tests {
     use tempfile::TempDir;
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn default_branch_maintenance_service_with_db_reports_already_current() -> Result<()> {
         let log_path =
             test_log_path("default_branch_maintenance_service_with_db_reports_already_current")?;
@@ -293,8 +294,9 @@ mod tests {
     }
 
     #[tokio::test]
-    #[serial_test::serial(layer4_command_runner)]
+    #[serial_test::serial(env, layer4_command_runner)]
     async fn default_branch_maintenance_service_with_db_builds_on_catalog_miss() -> Result<()> {
+        let _env = crate::test_env::EnvSnapshot::take();
         let log_path =
             test_log_path("default_branch_maintenance_service_with_db_builds_on_catalog_miss")?;
         append_log(&log_path, "starting DB-backed command-builder miss test\n")?;
@@ -407,6 +409,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn db_catalog_accepts_commit_pinned_source_ref_for_resolved_commit() -> Result<()> {
         let log_path =
             test_log_path("db_catalog_accepts_commit_pinned_source_ref_for_resolved_commit")?;
@@ -454,6 +457,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn db_catalog_matches_command_backend_alias_environment_name() -> Result<()> {
         let log_path = test_log_path("db_catalog_matches_command_backend_alias_environment_name")?;
         append_log(&log_path, "starting backend-alias catalog test\n")?;
@@ -507,6 +511,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn default_dependencies_branch_maintenance_service_uses_db_catalog() -> Result<()> {
         let log_path =
             test_log_path("default_dependencies_branch_maintenance_service_uses_db_catalog")?;

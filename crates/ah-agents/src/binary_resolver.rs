@@ -607,6 +607,7 @@ mod tests {
     /// A binary that answers `--version` is read normally.
     #[cfg(unix)]
     #[test]
+    #[serial_test::parallel(env)]
     fn version_probe_reads_a_responsive_binary() {
         let dir = TempDir::new().expect("tempdir");
         let bin = write_probe_script(dir.path(), "mytool", "#!/bin/sh\necho 'mytool 4.5.6'\n");
@@ -619,6 +620,7 @@ mod tests {
     /// killed child is the `sleep` itself, leaving no orphan.
     #[cfg(unix)]
     #[test]
+    #[serial_test::parallel(env)]
     fn version_probe_times_out_on_a_hanging_binary_instead_of_blocking() {
         let dir = TempDir::new().expect("tempdir");
         let bin = write_probe_script(dir.path(), "hang", "#!/bin/sh\nexec sleep 30\n");
@@ -637,6 +639,7 @@ mod tests {
 
     /// A binary that cannot be spawned is simply "version unknown", not a panic.
     #[test]
+    #[serial_test::parallel(env)]
     fn version_probe_reports_unknown_for_a_missing_binary() {
         assert_eq!(
             probe_version_output(Path::new("/nonexistent/ah-no-such-binary")),
@@ -700,6 +703,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn uses_env_override_and_expands_tilde() {
         let (mut log, log_path) = create_test_log("uses_env_override_and_expands_tilde");
 
@@ -730,6 +734,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    #[serial_test::parallel(env)]
     fn codex_prefers_highest_version_on_path() {
         let (mut log, log_path) = create_test_log("codex_prefers_highest_version_on_path");
 
@@ -771,6 +776,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    #[serial_test::parallel(env)]
     fn codex_prefers_user_local_bin_over_nix_store() {
         let (mut log, log_path) = create_test_log("codex_prefers_user_local_bin_over_nix_store");
 
@@ -813,6 +819,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    #[serial_test::parallel(env)]
     fn codex_falls_back_to_nix_store_when_no_local_install() {
         let (mut log, log_path) =
             create_test_log("codex_falls_back_to_nix_store_when_no_local_install");
@@ -851,6 +858,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    #[serial_test::parallel(env)]
     fn falls_back_to_path_when_no_user_candidate() {
         let (mut log, log_path) = create_test_log("falls_back_to_path_when_no_user_candidate");
 
@@ -925,6 +933,7 @@ exec node  "$basedir/../{package}/{entry}" "$@"
     /// must be node-wrapped rather than spawned directly — nothing can exec a
     /// bare `.js`.
     #[test]
+    #[serial_test::parallel(env)]
     fn node_wraps_a_javascript_entry_point() {
         let dir = TempDir::new().expect("tempdir");
         let js_entry =
@@ -946,6 +955,7 @@ exec node  "$basedir/../{package}/{entry}" "$@"
     /// CVE-2024-24576 mitigation), which is exactly how the per-version qwen /
     /// gemini / copilot agreement cells failed.
     #[test]
+    #[serial_test::parallel(env)]
     fn node_wraps_npm_launcher_shims() {
         let dir = TempDir::new().expect("tempdir");
         let js_entry =
@@ -976,6 +986,7 @@ exec node  "$basedir/../{package}/{entry}" "$@"
     /// and Rust rejects any argument containing CR/LF. The shim names its
     /// interpreter and JS entry outright, so it must resolve to `node <entry>`.
     #[test]
+    #[serial_test::parallel(env)]
     fn node_wraps_a_toolchain_batch_launcher_naming_its_interpreter() {
         let dir = TempDir::new().expect("tempdir");
         let node = dir.path().join("node").join("node.exe");
@@ -1017,6 +1028,7 @@ exec node  "$basedir/../{package}/{entry}" "$@"
     /// interpreter is not a shim we understand, so it must be left alone rather
     /// than silently rewritten into a `node` launch.
     #[test]
+    #[serial_test::parallel(env)]
     fn batch_launcher_without_an_interpreter_is_not_node_wrapped() {
         let dir = TempDir::new().expect("tempdir");
         let js_entry = dir.path().join("tool.js");
@@ -1038,6 +1050,7 @@ exec node  "$basedir/../{package}/{entry}" "$@"
     /// Native agent binaries (codex, goose, opencode, grok, cursor) must be
     /// spawned untouched — the node-wrap is strictly an npm-layout affordance.
     #[test]
+    #[serial_test::parallel(env)]
     fn native_binaries_are_not_node_wrapped() {
         let dir = TempDir::new().expect("tempdir");
         let native = dir.path().join(if cfg!(windows) { "codex.exe" } else { "codex" });
@@ -1057,6 +1070,7 @@ exec node  "$basedir/../{package}/{entry}" "$@"
     /// against the launching process's own PATH would pin the wrong build.
     #[cfg(windows)]
     #[test]
+    #[serial_test::parallel(env)]
     fn resolves_a_cmd_only_agent_by_name_against_the_child_path() {
         let dir = TempDir::new().expect("tempdir");
         let node = dir.path().join("node.exe");
@@ -1096,6 +1110,7 @@ exec node  "$basedir/../{package}/{entry}" "$@"
     /// caller spawns exactly what it was handed. This is what keeps the recorder
     /// change inert for every native agent, and on Unix generally.
     #[test]
+    #[serial_test::parallel(env)]
     fn a_native_executable_command_is_left_untouched() {
         let dir = TempDir::new().expect("tempdir");
         let native = dir.path().join(if cfg!(windows) { "codex.exe" } else { "codex" });
@@ -1118,6 +1133,7 @@ exec node  "$basedir/../{package}/{entry}" "$@"
     /// A shim shape we cannot parse (or whose target is missing) must degrade to
     /// "spawn the path as-is", never to a hard failure or a bogus node target.
     #[test]
+    #[serial_test::parallel(env)]
     fn unparseable_shim_falls_through_to_the_raw_path() {
         let dir = TempDir::new().expect("tempdir");
         let bin_dir = dir.path().join("node_modules").join(".bin");

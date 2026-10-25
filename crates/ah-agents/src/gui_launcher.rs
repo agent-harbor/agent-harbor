@@ -322,6 +322,7 @@ mod tests {
     /// fields of its own beside these, `bounds` as `[x, y, w, h]`, and a
     /// `null` title for an untitled window, which must parse.
     #[test]
+    #[serial_test::parallel(env)]
     fn parses_a_guiassert_window_listing() {
         let listed: Vec<DesktopWindow> = serde_json::from_str(
             r#"[{"id":"5","pid":4711,"app":"cursor","appId":"org.invented.Editor",
@@ -337,6 +338,7 @@ mod tests {
 
     /// AXDocument is authoritative and must match the full path.
     #[test]
+    #[serial_test::parallel(env)]
     fn matches_workspace_by_document_url() {
         let workspace = Path::new("/work/branches/feature-a");
         assert!(window_matches_workspace(
@@ -354,6 +356,7 @@ mod tests {
     /// branches of one repository share a directory basename, so a window whose
     /// document points at a sibling branch must NOT match.
     #[test]
+    #[serial_test::parallel(env)]
     fn rejects_sibling_branch_with_same_basename() {
         let workspace = Path::new("/work/branches/feature-a/repo");
         let sibling = window(Some("file:///work/branches/feature-b/repo"), "repo");
@@ -363,6 +366,7 @@ mod tests {
     /// Without a document, only a full-path title match counts — a bare
     /// basename in the title is not evidence of identity.
     #[test]
+    #[serial_test::parallel(env)]
     fn title_fallback_requires_the_full_path() {
         let workspace = Path::new("/work/branches/feature-a/repo");
         assert!(window_matches_workspace(
@@ -375,6 +379,7 @@ mod tests {
     /// A window with an empty document string must fall through to the title
     /// rather than matching an empty workspace prefix.
     #[test]
+    #[serial_test::parallel(env)]
     fn empty_document_falls_back_to_title() {
         let workspace = Path::new("/work/repo");
         assert!(!window_matches_workspace(
@@ -388,6 +393,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn parses_desktop_windows_json() {
         let json = r#"[
             {"app":"Cursor","title":"repo","document":"file:///work/repo","focused":true,

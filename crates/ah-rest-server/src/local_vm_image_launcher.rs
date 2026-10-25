@@ -1032,6 +1032,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn local_vm_image_launches_with_metadata_and_retains_vm() {
         let mut log = TestLog::create("local_vm_image_launches_with_metadata_and_retains_vm");
         let (launcher, orchestrator, registry, tunnel_opener) =
@@ -1136,6 +1137,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn local_vm_image_cleanup_deletes_retained_vm_and_is_idempotent() {
         let mut log =
             TestLog::create("local_vm_image_cleanup_deletes_retained_vm_and_is_idempotent");
@@ -1192,6 +1194,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn local_vm_image_missing_access_metadata_bootstraps_rest_tunnel_and_cleanup() {
         let mut log = TestLog::create(
             "local_vm_image_missing_access_metadata_bootstraps_rest_tunnel_and_cleanup",
@@ -1382,6 +1385,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn local_vm_image_rejects_invalid_access_metadata_before_vm_create() {
         let mut log =
             TestLog::create("local_vm_image_rejects_invalid_access_metadata_before_vm_create");
@@ -1422,6 +1426,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn local_vm_image_rejects_option_like_target_ssh_user_before_vm_create() {
         let mut log =
             TestLog::create("local_vm_image_rejects_option_like_target_ssh_user_before_vm_create");
@@ -1464,6 +1469,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn local_vm_image_rejects_unsupported_provider_and_cloud_kind_without_vm_create() {
         let mut log = TestLog::create(
             "local_vm_image_rejects_unsupported_provider_and_cloud_kind_without_vm_create",
@@ -1518,6 +1524,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn local_vm_image_start_failure_deletes_unretained_vm() {
         let mut log = TestLog::create("local_vm_image_start_failure_deletes_unretained_vm");
         let orchestrator = Arc::new(
@@ -1571,6 +1578,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn local_vm_image_tunnel_open_failure_deletes_vm_and_retains_nothing() {
         let mut log =
             TestLog::create("local_vm_image_tunnel_open_failure_deletes_vm_and_retains_nothing");
@@ -1629,6 +1637,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn local_vm_rest_tunnel_argv_binds_loopback_and_exits_on_forward_failure() {
         let log = TestLog::create(
             "local_vm_rest_tunnel_argv_binds_loopback_and_exits_on_forward_failure",
@@ -1667,6 +1676,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn local_vm_image_cleanup_orchestrator_unavailable_preserves_retained_launch() {
         let log = TestLog::create(
             "local_vm_image_cleanup_orchestrator_unavailable_preserves_retained_launch",

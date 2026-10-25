@@ -1178,6 +1178,7 @@ mod tests {
     /// 2. Each subsequent entry's parentUuid points to the previous entry's uuid
     /// 3. Tool result's parentUuid points to the tool_use entry
     #[test]
+    #[serial_test::parallel(env)]
     fn test_claude_session_uuid_threading() {
         let writer = ClaudeCodeSessionWriter::new("2.0.15".to_string());
         let timeline = create_test_timeline();
@@ -1238,6 +1239,7 @@ mod tests {
     /// 3. Content is an array with a tool_use block
     /// 4. Tool use has correct id, name, and input fields
     #[test]
+    #[serial_test::parallel(env)]
     fn test_claude_session_tool_use_format() {
         let writer = ClaudeCodeSessionWriter::new("2.0.15".to_string());
         let timeline = create_test_timeline();
@@ -1311,6 +1313,7 @@ mod tests {
     /// 3. Content is an array with a tool_result block
     /// 4. Tool result has correct tool_use_id, content, and is_error fields
     #[test]
+    #[serial_test::parallel(env)]
     fn test_claude_session_tool_result_format() {
         let writer = ClaudeCodeSessionWriter::new("2.0.15".to_string());
         let timeline = create_test_timeline();
@@ -1382,6 +1385,7 @@ mod tests {
 
     /// Test that ClaudeCodeSessionWriter generates valid session files.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_claude_code_session_writer_generation() {
         let writer = ClaudeCodeSessionWriter::new("2.0.15".to_string());
         let timeline = create_test_timeline();
@@ -1419,6 +1423,7 @@ mod tests {
 
     /// Test trimming to event index works correctly.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_claude_session_writer_trim_to_event() {
         let writer = ClaudeCodeSessionWriter::new("2.0.15".to_string());
         let timeline = create_test_timeline();
@@ -1450,6 +1455,7 @@ mod tests {
 
     /// Test message injection works correctly.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_claude_session_writer_inject_message() {
         let writer = ClaudeCodeSessionWriter::new("2.0.15".to_string());
         let timeline = create_test_timeline();
@@ -1505,6 +1511,7 @@ mod tests {
 
     /// Test generating partial session file.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_generate_partial_session() {
         let writer = ClaudeCodeSessionWriter::new("2.0.15".to_string());
         let timeline = create_test_timeline();
@@ -1525,6 +1532,7 @@ mod tests {
 
     /// Test generating empty session file.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_generate_empty_session() {
         let writer = ClaudeCodeSessionWriter::new("2.0.15".to_string());
         let timeline = create_test_timeline();
@@ -1540,6 +1548,7 @@ mod tests {
 
     /// Test error handling for out-of-bounds event index.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_generate_session_out_of_bounds() {
         let writer = ClaudeCodeSessionWriter::new("2.0.15".to_string());
         let timeline = create_test_timeline();
@@ -1554,6 +1563,7 @@ mod tests {
 
     /// Test file extension.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_file_extension() {
         let writer = ClaudeCodeSessionWriter::new("2.0.15".to_string());
         assert_eq!(writer.file_extension(), "jsonl");
@@ -1561,6 +1571,7 @@ mod tests {
 
     /// Test storage pattern with various paths.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_storage_pattern() {
         let writer = ClaudeCodeSessionWriter::new("2.0.15".to_string());
 
@@ -1595,6 +1606,7 @@ mod tests {
 
     /// Test agent type.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_agent_type() {
         let writer = ClaudeCodeSessionWriter::new("2.0.15".to_string());
         assert_eq!(writer.agent_type(), AgentType::ClaudeCode);
@@ -1602,6 +1614,7 @@ mod tests {
 
     /// Test Clone implementation.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_clone() {
         let writer1 = ClaudeCodeSessionWriter::new("2.0.15".to_string());
         let writer2 = writer1.clone();
@@ -1614,6 +1627,7 @@ mod tests {
 
     /// Test ClaudeSessionEntry serialization round-trip.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_session_entry_serialization() {
         let entries = vec![
             ClaudeSessionEntry::user_message(
@@ -1672,6 +1686,7 @@ mod tests {
 
     /// Test ClaudeContent variants serialization.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_claude_content_serialization() {
         // Test Text variant
         let text_content = ClaudeContent::Text("Hello, world!".to_string());
@@ -1698,6 +1713,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_current_claude_bookkeeping_entry_deserializes() {
         let json = r#"{"type":"summary","summary":"short session title","leafUuid":"entry-1"}"#;
         let entry: ClaudeSessionEntry =
@@ -1708,6 +1724,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_current_claude_tool_result_array_content_deserializes() {
         let json = r#"{
             "type":"user",
@@ -1740,6 +1757,7 @@ mod tests {
 
     /// Test thinking messages are skipped.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_thinking_messages_skipped() {
         let writer = ClaudeCodeSessionWriter::new("2.0.15".to_string());
 
@@ -1789,6 +1807,7 @@ mod tests {
 
     /// Test encode_project_path function.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_encode_project_path() {
         assert_eq!(
             encode_project_path(Path::new("/home/user/project")),
@@ -1804,6 +1823,7 @@ mod tests {
 
     /// Test generate_tool_id format.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_generate_tool_id_format() {
         let tool_id = generate_tool_id();
         assert!(
@@ -1822,6 +1842,7 @@ mod tests {
 
     /// Test error tool result format.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_error_tool_result() {
         let writer = ClaudeCodeSessionWriter::new("2.0.15".to_string());
 
@@ -1871,6 +1892,7 @@ mod tests {
 
     /// Test injecting message into empty session.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_inject_into_empty_session() {
         let writer = ClaudeCodeSessionWriter::new("2.0.15".to_string());
         let timeline = create_test_timeline();
@@ -1899,6 +1921,7 @@ mod tests {
 
     /// Test trimming with fewer entries than requested.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_trim_with_fewer_entries() {
         let writer = ClaudeCodeSessionWriter::new("2.0.15".to_string());
         let timeline = create_test_timeline();
@@ -1925,6 +1948,7 @@ mod tests {
 
     /// Test trimming file that doesn't exist.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_trim_nonexistent_file() {
         let writer = ClaudeCodeSessionWriter::new("2.0.15".to_string());
         let timeline = create_test_timeline();
@@ -1937,6 +1961,7 @@ mod tests {
 
     /// Test session entry fields are populated correctly.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_session_entry_fields() {
         let writer = ClaudeCodeSessionWriter::new("2.0.15".to_string());
         let timeline = create_test_timeline();
@@ -1964,6 +1989,7 @@ mod tests {
 
     /// Test format_timestamp produces valid ISO 8601 format.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_format_timestamp() {
         let now = Utc::now();
         let formatted = format_timestamp(now);
@@ -1984,6 +2010,7 @@ mod tests {
 
     /// Test that find_dangling_tool_use_ids detects unmatched tool_use blocks.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_find_dangling_tool_use_ids() {
         // Create entries with a tool_use but no matching tool_result
         let tool_use_entry = ClaudeSessionEntry::tool_use(
@@ -2006,6 +2033,7 @@ mod tests {
 
     /// Test that matched tool_use/tool_result pairs are not reported as dangling.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_find_dangling_tool_use_ids_matched() {
         let tool_use_entry = ClaudeSessionEntry::tool_use(
             "Read".to_string(),
@@ -2036,6 +2064,7 @@ mod tests {
 
     /// Test that dangling tool_use gets a synthetic error result in session output.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_dangling_tool_use_synthesizes_error_result() {
         let writer = ClaudeCodeSessionWriter::new("2.0.15".to_string());
 
@@ -2152,6 +2181,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn a_fork_is_stamped_with_the_version_its_source_session_recorded() {
         let (writer, calls) = fork_writer(Ok("9.9.9"));
         let mut timeline = create_test_timeline();
@@ -2170,6 +2200,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn a_fork_without_a_recorded_version_gets_the_installed_one_asked_once() {
         let (writer, calls) = fork_writer(Ok("2.1.300"));
         let timeline = create_test_timeline();
@@ -2197,6 +2228,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn a_fork_with_no_version_anywhere_is_refused_and_never_stamps_a_placeholder() {
         let (writer, calls) = fork_writer(Err("`claude` was not found on PATH"));
         let timeline = create_test_timeline();
@@ -2219,6 +2251,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn an_injected_turn_keeps_the_forked_version() {
         let (writer, calls) = fork_writer(Ok("2.1.300"));
         let mut timeline = create_test_timeline();
@@ -2267,6 +2300,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn assistant_records_keep_the_model_the_source_names() {
         let models = stamped_models(&generated_with_model(Some("gemini-3-pro")));
         let assistant: Vec<_> = models.iter().filter(|(kind, _)| kind == "assistant").collect();
@@ -2285,6 +2319,7 @@ mod tests {
     /// gets Claude Code's own model-less marker, never a missing field and
     /// never an invented model name.
     #[test]
+    #[serial_test::parallel(env)]
     fn assistant_records_without_a_source_model_get_the_synthetic_marker() {
         assert_eq!(SYNTHETIC_MODEL, "<synthetic>");
         for source in [None, Some(""), Some("   ")] {
@@ -2316,6 +2351,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn the_assistant_constructors_always_set_a_model() {
         let text = ClaudeSessionEntry::assistant_message(
             "hi".to_string(),

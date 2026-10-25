@@ -804,12 +804,14 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_goose_parse_version() {
         let version = GooseAgent::parse_version("goose 1.23.2").unwrap();
         assert_eq!(version.version, "1.23.2");
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_goose_splits_openai_base_url_for_goose_env() {
         let endpoint = GooseAgent::split_openai_endpoint("http://127.0.0.1:12345/v1").unwrap();
         assert_eq!(endpoint.host, "http://127.0.0.1:12345");

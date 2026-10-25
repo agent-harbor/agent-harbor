@@ -535,6 +535,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn fenced_snapshot_id_is_deterministic_blake3_identity() {
         let a = FencedSnapshot {
             base_commit: "abc".into(),
@@ -566,6 +567,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn present_blob_is_not_refetched_missing_is_fetched_and_verified() {
         let tmp = tempfile::tempdir().unwrap();
         let cas = Arc::new(DiskBlobStore::new(tmp.path().join("cas")).unwrap());
@@ -615,6 +617,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn tampered_fetched_blob_fails_verification() {
         let tmp = tempfile::tempdir().unwrap();
         let cas = Arc::new(DiskBlobStore::new(tmp.path().join("cas")).unwrap());
@@ -651,6 +654,7 @@ mod tests {
     /// moments later; the fenced files must refuse it too.
     #[cfg(unix)]
     #[test]
+    #[serial_test::parallel(env)]
     fn a_fenced_file_cannot_be_written_through_a_symlinked_parent() {
         let tmp = tempfile::tempdir().unwrap();
         let cas = Arc::new(DiskBlobStore::new(tmp.path().join("cas")).unwrap());
@@ -694,6 +698,7 @@ mod tests {
     /// names a path the checkout left as a symlink pointing outside.
     #[cfg(unix)]
     #[test]
+    #[serial_test::parallel(env)]
     fn a_fenced_file_cannot_be_written_onto_a_symlink() {
         let tmp = tempfile::tempdir().unwrap();
         let cas = Arc::new(DiskBlobStore::new(tmp.path().join("cas")).unwrap());
@@ -737,6 +742,7 @@ mod tests {
     /// [`WorkingTreeMaterializer::materialize`] is a public seam, so the
     /// containment cannot depend on which caller reached it.
     #[test]
+    #[serial_test::parallel(env)]
     fn a_traversing_fenced_path_is_refused_by_the_writer_itself() {
         let tmp = tempfile::tempdir().unwrap();
         let outside = tmp.path().join("outside");

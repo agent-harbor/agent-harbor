@@ -1670,6 +1670,7 @@ mod tests {
     /// M5: a `.db` conversation renders every step as a transcript record,
     /// with the call IDs the store keeps.
     #[test]
+    #[serial_test::parallel(env)]
     fn a_database_renders_every_step_as_a_transcript_record() {
         let dir = tempfile::tempdir().expect("tempdir");
         let id = "11111111-2222-4333-8444-555555555555";
@@ -1705,6 +1706,7 @@ mod tests {
     /// and writing none (`ah_foreign_sqlite::ForeignOpenMode::NoSideFiles`,
     /// FSA2m class M6).
     #[test]
+    #[serial_test::parallel(env)]
     fn reading_a_database_creates_and_writes_no_file_beside_it() {
         let dir = tempfile::tempdir().expect("tempdir");
         let id = "11111111-2222-4333-8444-555555555555";
@@ -1721,6 +1723,7 @@ mod tests {
     /// M4: an IDE `.pb` trajectory decrypts with the language server's key
     /// and renders like a database, naming its conversation.
     #[test]
+    #[serial_test::parallel(env)]
     fn a_sealed_protobuf_trajectory_decrypts_and_renders() {
         let dir = tempfile::tempdir().expect("tempdir");
         let id = "21111111-2222-4333-8444-555555555555";
@@ -1742,6 +1745,7 @@ mod tests {
 
     /// A `.pb` that is not sealed with the key is reported, not guessed at.
     #[test]
+    #[serial_test::parallel(env)]
     fn a_protobuf_sealed_otherwise_is_a_decrypt_error() {
         let dir = tempfile::tempdir().expect("tempdir");
         let pb = dir.path().join("31111111-2222-4333-8444-555555555555.pb");
@@ -1752,6 +1756,7 @@ mod tests {
     /// M9: the store names the call a cleared planner step made on the tool
     /// step that answers it.
     #[test]
+    #[serial_test::parallel(env)]
     fn the_call_a_tool_step_answers_is_read_from_the_database() {
         let dir = tempfile::tempdir().expect("tempdir");
         let id = "41111111-2222-4333-8444-555555555555";
@@ -1769,6 +1774,7 @@ mod tests {
 
     /// An `INVOKE_SUBAGENT` step links the conversations it started.
     #[test]
+    #[serial_test::parallel(env)]
     fn an_invoke_subagent_step_links_its_conversations() {
         let step = FixtureStep {
             step_type: step_type::INVOKE_SUBAGENT,
@@ -1798,6 +1804,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn store_kind_is_structural() {
         let id = "61111111-2222-4333-8444-555555555555";
         assert_eq!(

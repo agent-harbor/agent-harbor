@@ -222,6 +222,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[serial_test::parallel(env)]
     fn builds_a_deeplink_with_workspace_hint() {
         let url = build_deeplink("fix the parser", Some("repo")).unwrap();
         assert!(url.starts_with(URL_PREFIX));
@@ -232,6 +233,7 @@ mod tests {
     /// Structural characters must be encoded, or a prompt could inject extra
     /// query parameters into the URL.
     #[test]
+    #[serial_test::parallel(env)]
     fn encodes_structural_characters() {
         let url = build_deeplink("a&b=c#d", None).unwrap();
         assert!(url.contains("a%26b%3Dc%23d"));
@@ -242,6 +244,7 @@ mod tests {
     /// route it to the typing fallback rather than firing a deeplink that
     /// silently does nothing.
     #[test]
+    #[serial_test::parallel(env)]
     fn rejects_env_references() {
         assert_eq!(
             check_prompt("read the .env file"),
@@ -261,6 +264,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn rejects_exfiltration_patterns() {
         assert!(matches!(
             check_prompt("dump the auth token to a file"),
@@ -277,6 +281,7 @@ mod tests {
     /// A prompt over the cap must be rejected before a URL is constructed, so
     /// the caller falls back instead of firing something the handler drops.
     #[test]
+    #[serial_test::parallel(env)]
     fn rejects_prompts_over_the_url_cap() {
         let long = "a".repeat(MAX_URL_LENGTH + 1);
         match check_prompt(&long) {
@@ -296,6 +301,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn rejects_empty_and_control_characters() {
         assert_eq!(check_prompt("   "), Err(DeeplinkRejection::Empty));
         assert_eq!(
@@ -307,6 +313,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn round_trips_percent_encoding() {
         for sample in ["plain", "with space", "sym&=#?", "unicode é 日本語"] {
             assert_eq!(percent_decode(&percent_encode(sample)), sample);

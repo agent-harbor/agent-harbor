@@ -1305,6 +1305,7 @@ mod tests {
     static ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
     #[test]
+    #[serial_test::parallel(env)]
     fn command_diagnostics_redact_credentials_without_changing_argument_shape() {
         let secret = "deployment-secret-that-must-never-be-logged";
         let args = vec![
@@ -1426,21 +1427,25 @@ mod tests {
     /// exits. Successful executor completion must retire it and join both readers;
     /// aborting the async readers cannot cancel Windows' underlying blocking read.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_agent_process_root_exit_retires_inherited_pipe_writers() -> Result<()> {
         check_agent_process_retirement("root-exit").await
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_agent_process_cancellation_retires_writers_after_waiter_retry() -> Result<()> {
         check_agent_process_retirement("cancel-live").await
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_agent_process_cancellation_during_output_drain_joins_readers() -> Result<()> {
         check_agent_process_retirement("cancel-drain").await
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_agent_process_normal_exit_preserves_late_output() -> Result<()> {
         check_agent_process_retirement("late-output").await
     }
@@ -1866,6 +1871,7 @@ else:
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn recording_path_from_agent_env_uses_explicit_ah_home() {
         let temp = tempfile::TempDir::new().expect("tempdir");
         let env = vec![(
@@ -1885,6 +1891,7 @@ else:
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn rewrite_out_file_arg_updates_recording_command_path() {
         let mut args = vec![
             "ah".to_string(),
@@ -2678,6 +2685,7 @@ else:
 
     /// Test that `resolve_exe_path` returns the canonical path for a valid file.
     #[test]
+    #[serial_test::parallel(env)]
     fn resolve_exe_path_returns_canonical_for_valid_file() {
         let tmp = tempfile::NamedTempFile::new().expect("create tempfile");
         let path = tmp.path().to_path_buf();
@@ -2689,6 +2697,7 @@ else:
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn workspace_ah_from_current_exe_uses_target_sibling_binary() {
         use std::fs;
 
@@ -2716,6 +2725,7 @@ else:
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn workspace_ah_from_current_exe_returns_none_outside_deps_dir() {
         use std::fs;
 
@@ -2733,6 +2743,7 @@ else:
     /// replaces a binary while the process is running.
     #[cfg(unix)]
     #[test]
+    #[serial_test::parallel(env)]
     fn resolve_exe_path_handles_deleted_suffix_with_replacement() {
         use std::fs;
 
@@ -2758,6 +2769,7 @@ else:
     /// This allows the caller to fall back to PATH lookup.
     #[cfg(unix)]
     #[test]
+    #[serial_test::parallel(env)]
     fn resolve_exe_path_returns_raw_when_deleted_and_no_replacement() {
         let deleted_path = PathBuf::from("/tmp/nonexistent-ah-binary-for-test-12345 (deleted)");
         // Neither the deleted path nor the stripped path should exist
@@ -2771,6 +2783,7 @@ else:
     /// Test that `resolve_exe_path` returns an error for a non-existent path
     /// that does NOT have the " (deleted)" suffix — this is a genuine failure.
     #[test]
+    #[serial_test::parallel(env)]
     fn resolve_exe_path_errors_on_nonexistent_without_deleted_suffix() {
         let bad_path = PathBuf::from("/tmp/definitely-does-not-exist-73821");
         assert!(!bad_path.exists());
@@ -2782,6 +2795,7 @@ else:
 
     /// Verifies that an empty SandboxConfig produces no CLI arguments.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_sandbox_config_to_cli_args_empty_config() {
         let config = SandboxConfig::default();
         let args = AgentExecutor::sandbox_config_to_cli_args(&config);
@@ -2790,6 +2804,7 @@ else:
 
     /// Verifies that `allow_network: Some(true)` produces `--allow-network`.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_sandbox_config_to_cli_args_allow_network() {
         let config = SandboxConfig {
             allow_network: Some(true),
@@ -2801,6 +2816,7 @@ else:
 
     /// Verifies that `allow_network: Some(false)` is preserved at the executor boundary.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_sandbox_config_to_cli_args_allow_network_false() {
         let config = SandboxConfig {
             allow_network: Some(false),
@@ -2812,6 +2828,7 @@ else:
 
     /// Verifies that `containers: Some(true)` produces `--allow-containers`.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_sandbox_config_to_cli_args_containers() {
         let config = SandboxConfig {
             containers: Some(true),
@@ -2823,6 +2840,7 @@ else:
 
     /// Verifies that `vm: Some(true)` produces the documented VM flag.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_sandbox_config_to_cli_args_vm() {
         let config = SandboxConfig {
             vm: Some(true),
@@ -2834,6 +2852,7 @@ else:
 
     /// Verifies that `allow_kvm: Some(false)` is preserved even when VM support is enabled.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_sandbox_config_to_cli_args_vm_respects_allow_kvm_false() {
         let config = SandboxConfig {
             vm: Some(true),
@@ -2846,6 +2865,7 @@ else:
 
     /// Verifies that `allow_kvm: Some(true)` without `vm` also enables VM workloads.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_sandbox_config_to_cli_args_allow_kvm_standalone() {
         let config = SandboxConfig {
             allow_kvm: Some(true),
@@ -2857,6 +2877,7 @@ else:
 
     /// Verifies that runtime-only sandbox settings are not leaked to agent launch commands.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_sandbox_config_to_cli_args_omits_runtime_only_settings() {
         let config = SandboxConfig {
             debug: Some(false),
@@ -2886,6 +2907,7 @@ else:
 
     /// Verifies that a comprehensive config with all options produces correct CLI arguments.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_sandbox_config_to_cli_args_comprehensive() {
         let config = SandboxConfig {
             mode: Some(SandboxMode::Static),
@@ -2934,6 +2956,7 @@ else:
 
     /// Verifies that empty path lists produce no path-related arguments.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_sandbox_config_to_cli_args_empty_paths() {
         let config = SandboxConfig {
             rw_paths: vec![],

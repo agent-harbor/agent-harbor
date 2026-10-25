@@ -159,6 +159,7 @@ mod tests {
     /// under the `AgentHarborFsBranch` bucket (NOT FSKit/FUSE), and delete confirms
     /// gone via a control-transport list-back before advancing to terminal.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn e2e_server_side_branch_obligation_recorded_and_confirmed() {
         let db = Database::open_in_memory().await.expect("open db");
         let tenant = TenantContext::default();

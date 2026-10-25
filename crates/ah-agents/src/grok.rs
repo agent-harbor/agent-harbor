@@ -1022,6 +1022,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_grok_parse_version() {
         let version = GrokAgent::parse_version("grok 0.2.73 (9ff14c43bb)").unwrap();
         assert_eq!(version.version, "0.2.73");
@@ -1029,12 +1030,14 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_grok_agent_name() {
         let agent = GrokAgent::new();
         assert_eq!(agent.name(), "grok");
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_grok_config_dir() {
         let agent = GrokAgent::new();
         let home = PathBuf::from("/tmp/session-home");
@@ -1045,6 +1048,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_grok_credential_paths() {
         let agent = GrokAgent::new();
         let paths = agent.credential_paths();
@@ -1055,6 +1059,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_grok_extract_token_from_oauth_entry() {
         let auth_json = include_str!("../tests/fixtures/grok/auth.json");
         let token = GrokAgent::extract_token_from_auth(auth_json).unwrap();
@@ -1062,6 +1067,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_grok_extract_token_from_api_key_entry() {
         let auth_json = r#"{"api_key": "xai-fixture-api-key"}"#;
         let token = GrokAgent::extract_token_from_auth(auth_json).unwrap();
@@ -1236,6 +1242,7 @@ exit 0
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_grok_export_import_session_round_trip() {
         let agent = GrokAgent::new();
         let home = TempDir::new().unwrap();

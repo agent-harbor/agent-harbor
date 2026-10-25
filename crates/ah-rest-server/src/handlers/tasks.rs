@@ -5393,6 +5393,7 @@ mod tests {
     /// — which on a developer's machine is a request to a REAL provider with a
     /// real key. Asserted per agent because the list is the thing that rots.
     #[test]
+    #[serial_test::parallel(env)]
     fn an_injected_default_provider_speaks_the_agents_own_dialect() {
         for openai_dialect in [
             AgentSoftware::Codex,
@@ -5422,6 +5423,7 @@ mod tests {
     /// different styles and `[claude, claude, codex]` two, so whether a request
     /// "disagrees" would depend on how the caller happened to spell it.
     #[test]
+    #[serial_test::parallel(env)]
     fn a_requests_style_is_settled_by_agreement_not_by_agent_order() {
         let request = |softwares: &[AgentSoftware]| -> CreateTaskRequest {
             let mut request = minimal_create_task_request();
@@ -5511,6 +5513,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn agent_harbor_loop_agent_uses_first_requested_agent() {
         assert_eq!(
             loop_driver_agent_for_choices(&[test_agent_choice(AgentSoftware::Codex)]),
@@ -5524,6 +5527,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn agent_harbor_loop_model_uses_first_concrete_model() {
         assert_eq!(
             loop_driver_model_for_choices(&[test_agent_choice(AgentSoftware::Codex)]),
@@ -5537,6 +5541,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn agent_harbor_loop_title_uses_root_task_label() {
         let mut labels = std::collections::HashMap::new();
         labels.insert(
@@ -5566,6 +5571,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn task_response_projects_loop_driver_state_from_dump_directory() {
         let temp = tempfile::tempdir().expect("temp workspace");
         let run_dir = temp
@@ -5613,6 +5619,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn task_response_ignores_unmatched_loop_driver_dump_directory() {
         let temp = tempfile::tempdir().expect("temp workspace");
         let run_dir = temp
@@ -5658,6 +5665,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn task_response_merges_store_session_ids_when_loop_driver_state_is_stale() {
         let temp = tempfile::tempdir().expect("temp workspace");
         let run_dir = temp
@@ -5707,6 +5715,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn task_response_projects_store_session_ids_without_loop_state_file() {
         let _log = TestLog::new("task-response-store-session-ids-without-loop-state");
         let temp = tempfile::tempdir().expect("temp workspace");
@@ -5735,6 +5744,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn task_response_counts_loop_state_parent_session_when_db_link_is_missing() {
         let temp = tempfile::tempdir().expect("temp workspace");
         let run_dir = temp
@@ -5780,6 +5790,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn pending_task_projects_terminal_sessions_without_finishing_live_loop() {
         use ah_rest_api_contract::TaskStatus;
         let mut log = TestLog::new("pending-task-terminal-projection");
@@ -5814,6 +5825,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn task_status_stays_running_while_any_session_is_active() {
         assert_eq!(
             reconcile_task_status_with_session_statuses(
@@ -5835,6 +5847,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn loop_state_is_live_only_while_the_driver_still_owns_the_task() {
         // One rule, read by both layers that can end a task: the REST status
         // projection and the executor's per-session reconcile, which writes
@@ -5867,6 +5880,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn task_status_stays_running_when_a_live_loop_is_between_phases() {
         // Regression: `scenario_neovim_feedback_delayed` /
         // `scenario_emacs_feedback_delayed` observed `GET /tasks` reporting
@@ -5937,6 +5951,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn task_without_a_loop_phase_still_completes_from_its_sessions() {
         // The guard above must stay scoped to live loops: a plain task carries
         // no loop phase, and its sessions finishing is the only signal that it
@@ -5961,6 +5976,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn terminal_loop_state_stays_completed_with_stale_running_session() {
         let temp = tempfile::tempdir().expect("temp workspace");
         let run_dir = temp
@@ -6020,6 +6036,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn completed_loop_phase_wins_after_active_session_reconciliation() {
         let temp = tempfile::tempdir().expect("temp workspace");
         let run_dir = temp
@@ -6075,6 +6092,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn latest_session_status_event_prefers_terminal_history_over_stale_row_status() {
         let log = TestLog::new("latest-session-status-event-terminal-history");
         let events = vec![
@@ -6098,6 +6116,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn task_loop_state_clears_terminal_active_session_after_restart() {
         let temp = tempfile::tempdir().expect("temp workspace");
         let run_dir = temp
@@ -6146,6 +6165,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn task_status_projects_failed_when_running_loop_loses_all_sessions() {
         let temp = tempfile::tempdir().expect("temp workspace");
         let run_dir = temp
@@ -6202,6 +6222,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn task_response_uses_loop_state_mtime_for_updated_at_projection() {
         let temp = tempfile::tempdir().expect("temp workspace");
         let run_dir = temp
@@ -6248,6 +6269,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn projected_task_updated_at_uses_live_session_activity() {
         let _log = TestLog::new("projected-task-updated-at-uses-live-session-activity");
         let task_updated_at = "2026-07-05T19:14:03Z";
@@ -6270,6 +6292,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn task_response_projects_failed_status_from_terminal_loop_phase() {
         let temp = tempfile::tempdir().expect("temp workspace");
         let run_dir = temp
@@ -6312,6 +6335,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn loop_state_session_ids_reads_dump_state_for_task_session_convergence() {
         let temp = tempfile::tempdir().expect("temp workspace");
         let run_dir = temp
@@ -6343,6 +6367,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn task_session_response_role_uses_loop_state_parent_for_legacy_startup_anchor() {
         let labels = std::collections::HashMap::new();
 
@@ -6367,6 +6392,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn startup_decision_log_message_projects_planning_manager_history() {
         let message = startup_decision_log_message(
             &serde_json::json!({
@@ -6388,6 +6414,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn startup_decision_log_message_reads_dump_directory() {
         let temp = tempfile::tempdir().expect("temp workspace");
         let run_dir = temp
@@ -6419,6 +6446,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn startup_decision_log_message_ignores_unmatched_dump_directory() {
         let temp = tempfile::tempdir().expect("temp workspace");
         let run_dir = temp
@@ -6446,6 +6474,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_context_files_deserializes_from_json() {
         let json = serde_json::json!({
             "prompt": "Fix the login bug",
@@ -6467,6 +6496,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_context_files_none_when_absent() {
         let json = serde_json::json!({
             "prompt": "Fix the login bug",
@@ -6481,6 +6511,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_merge_context_files_prepends_and_deduplicates() {
         // Create a temp dir so path validation passes
         let tmp = std::env::temp_dir().join("ah_test_merge_ctx");
@@ -6544,6 +6575,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_validate_context_file_path_rejects_traversal() {
         let tmp = std::env::temp_dir().join("ah_test_validate_ctx");
         let _ = std::fs::create_dir_all(&tmp);
@@ -6556,6 +6588,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_task_callback_port_falls_back_to_bound_server_port() {
         assert_eq!(
             rest_server_port_from_sources(None, 52123, None),
@@ -6564,6 +6597,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_task_callback_port_prefers_state_then_env_then_bind_port() {
         assert_eq!(
             rest_server_port_from_sources(Some(4100), 52123, Some(4200)),

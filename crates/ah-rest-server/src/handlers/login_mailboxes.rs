@@ -1573,6 +1573,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[serial_test::parallel(env)]
     fn default_slug_follows_the_account_name() {
         let template = AddressTemplate::for_mail_domain("mail.example.test").expect("template");
         assert_eq!(

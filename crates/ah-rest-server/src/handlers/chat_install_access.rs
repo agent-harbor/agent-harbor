@@ -80,6 +80,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn own_tenant_is_authorized() {
         let tenant = ctx(ORG_A);
         assert_eq!(
@@ -89,6 +90,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn surrounding_whitespace_does_not_smuggle_a_tenant() {
         let tenant = ctx(ORG_A);
         assert_eq!(
@@ -98,6 +100,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn foreign_tenant_is_forbidden() {
         let tenant = ctx(ORG_A);
         assert!(matches!(
@@ -107,6 +110,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn malformed_tenant_is_a_bad_request() {
         let tenant = ctx(ORG_A);
         assert!(matches!(

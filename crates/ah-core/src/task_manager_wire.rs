@@ -1404,6 +1404,7 @@ mod tests {
     /// `any(target_os = "linux", test)`) from being dead code in non-Linux
     /// test builds.
     #[test]
+    #[serial_test::parallel(env)]
     fn only_an_unmapped_overflow_owner_counts_as_root() {
         // An Agent Harbor sandbox: only the caller's uid is mapped.
         assert!(owner_is_unmapped(
@@ -1433,6 +1434,7 @@ mod tests {
     /// and a sandboxed recorder could not allocate its endpoint).
     #[cfg(target_os = "linux")]
     #[test]
+    #[serial_test::parallel(env)]
     fn a_socket_base_validates_in_a_user_namespace_that_maps_only_this_user() {
         use std::os::unix::process::CommandExt as _;
         const CHILD: &str = "AH_TEST_SCOPED_SOCKET_BASE_IN_USER_NAMESPACE";
@@ -1529,6 +1531,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn stable_prompt_operation_and_ack_round_trip() {
         let mut log = WireFailureLog::new("stable-prompt-round-trip");
         let frames = [
@@ -1560,6 +1563,7 @@ mod tests {
     /// selector keeps its byte, so an older peer still decodes every frame it
     /// knew, and the new opener round-trips with and without a session socket.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn recorder_control_registration_is_appended_and_round_trips() {
         use ssz::Encode;
         let mut log = WireFailureLog::new("recorder-control-registration");
@@ -1627,6 +1631,7 @@ mod tests {
     /// it. A producer that only half-closed would be invisible to the task
     /// manager on Windows, where a named pipe's `poll_shutdown` is a flush.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn finishing_a_producer_stream_announces_the_drain_before_eof() {
         let mut log = WireFailureLog::new("finish-producer-stream");
         let (mut producer, mut consumer) = tokio::io::duplex(1024);
@@ -1663,6 +1668,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn declared_oversized_frame_is_rejected_before_payload_read() {
         let mut log = WireFailureLog::new("oversized-frame");
         let (mut writer, mut reader) = tokio::io::duplex(16);
@@ -1678,6 +1684,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn oversized_outbound_prompt_is_rejected_before_socket_write() {
         let mut log = WireFailureLog::new("oversized-outbound-prompt");
         let frame = TaskManagerMessage::SendPromptOperation(PromptOperationPayload {
@@ -1826,6 +1833,7 @@ mod tests {
 
     /// Verifies all TaskManagerMessage variants serialize and deserialize correctly.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn task_manager_message_round_trip() {
         use tokio::io::duplex;
 
@@ -2359,6 +2367,7 @@ mod tests {
     /// @tag security
     #[cfg(unix)]
     #[test]
+    #[serial_test::parallel(env)]
     fn portable_socket_path_rejects_invalid_components() {
         let mut log = SocketTestLog::new("portable_socket_path_rejects_invalid_components");
 
@@ -2580,6 +2589,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    #[serial_test::parallel(env)]
     fn scoped_socket_path_rejects_invalid_components() {
         let mut log = SocketTestLog::new("scoped_socket_path_rejects_invalid_components");
         let invalid_components = [
@@ -2619,6 +2629,7 @@ mod tests {
     /// @tag security
     #[cfg(unix)]
     #[test]
+    #[serial_test::parallel(env)]
     fn scoped_socket_path_refuses_to_reuse_colliding_directory() {
         let mut log = SocketTestLog::new("scoped_socket_path_refuses_to_reuse_colliding_directory");
         let root = tempfile::Builder::new()
@@ -3069,6 +3080,7 @@ mod tests {
     /// @tag security
     #[cfg(unix)]
     #[test]
+    #[serial_test::parallel(env)]
     fn scoped_socket_path_revalidates_already_exists_race_winner() {
         let mut log =
             SocketTestLog::new("scoped_socket_path_revalidates_already_exists_race_winner");

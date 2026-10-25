@@ -1906,6 +1906,7 @@ mod tests {
     use std::os::unix::fs::PermissionsExt as _;
 
     #[test]
+    #[serial_test::parallel(env)]
     fn claude_hooks_signal_stop_and_prompt_resume() {
         let log_path = std::env::temp_dir().join(format!(
             "claude_hooks_signal_stop_and_prompt_resume-{}.log",
@@ -1939,6 +1940,7 @@ mod tests {
     /// "re-authenticate three accounts interactively", and the latter hits the
     /// same rate limit again.
     #[test]
+    #[serial_test::parallel(env)]
     fn the_credential_preflight_error_keeps_the_underlying_reason() {
         let error = claude_credential_preflight_error("Claude OAuth refresh failed with HTTP 429");
         let message = error.to_string();
@@ -1958,6 +1960,7 @@ mod tests {
 
     /// A genuinely bad credential still gets the re-authenticate advice.
     #[test]
+    #[serial_test::parallel(env)]
     fn a_non_rate_limited_preflight_failure_advises_reauthentication() {
         let error = claude_credential_preflight_error("refresh token rejected (HTTP 400)");
         let message = error.to_string();
@@ -1982,6 +1985,7 @@ mod tests {
     /// stopped being reported here, a rate-limited refresh would silently be
     /// described as a dead credential again.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn a_rate_limited_oauth_refresh_is_reported_as_rate_limited() {
         let dir = tempfile::tempdir().expect("temp dir");
         let cred_path = dir.path().join("credentials.json");
@@ -2014,6 +2018,7 @@ mod tests {
     /// `C:/Users/...`, never `C:\Users\...` and never the `\\?\C:\...`
     /// verbatim form that `std::fs::canonicalize` returns there.
     #[test]
+    #[serial_test::parallel(env)]
     fn claude_project_key_uses_the_spelling_claude_code_persists() {
         let temp = tempfile::TempDir::new().expect("workspace");
         let key = claude_project_key(temp.path());
@@ -2038,6 +2043,7 @@ mod tests {
 
     /// Verifies version parsing from "claude version X.Y.Z" format.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_version() {
         let output = "claude version 2.0.15";
         let result = ClaudeAgent::parse_version(output);
@@ -2048,6 +2054,7 @@ mod tests {
 
     /// Verifies version parsing from bare version number string.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_version_simple() {
         let output = "2.0.15";
         let result = ClaudeAgent::parse_version(output);
@@ -2058,6 +2065,7 @@ mod tests {
 
     /// Verifies agent name returns "claude".
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_agent_name() {
         let agent = ClaudeAgent::new();
         assert_eq!(agent.name(), "claude");
@@ -2065,6 +2073,7 @@ mod tests {
 
     /// Verifies config directory is ~/.claude under home.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_config_dir() {
         let agent = ClaudeAgent::new();
         let home = PathBuf::from("/home/user");
@@ -2074,6 +2083,7 @@ mod tests {
 
     /// Verifies OAuth credentials JSON deserialization.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_oauth_credentials() {
         let json_str = r#"{"claudeAiOauth":{"accessToken":"sk-ant-oat01-test-token","refreshToken":"refresh-token","expiresAt":1792443506258,"scopes":["user:inference"],"subscriptionType":null}}"#;
 
@@ -2086,6 +2096,7 @@ mod tests {
 
     /// Verifies parsing of real Claude credentials format with full tokens.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_real_claude_credentials() {
         // Test with the real format from the user's example
         let json_str = r#"{"claudeAiOauth":{"accessToken":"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","refreshToken":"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","expiresAt":1792443506258,"scopes":["user:inference"],"subscriptionType":null}}"#;
@@ -2099,6 +2110,7 @@ mod tests {
 
     /// Verifies credentials retrieval from ~/.claude/.credentials.json.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     async fn test_retrieve_credentials_primary_location() {
         use tempfile::TempDir;
@@ -2124,6 +2136,7 @@ mod tests {
 
     /// Verifies credentials retrieval from ~/.claude.json.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     async fn test_retrieve_credentials_claude_json_location() {
         use tempfile::TempDir;
@@ -2145,6 +2158,7 @@ mod tests {
 
     /// Verifies credentials retrieval from ~/.config/claude.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     async fn test_retrieve_credentials_config_location() {
         use tempfile::TempDir;
@@ -2170,6 +2184,7 @@ mod tests {
 
     /// Verifies ~/.claude takes precedence over ~/.config/claude for credentials.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     async fn test_retrieve_credentials_prefers_primary() {
         use tempfile::TempDir;
@@ -2201,6 +2216,7 @@ mod tests {
 
     /// Verifies ~/.claude.json takes precedence over legacy credential file locations.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     async fn test_retrieve_credentials_prefers_claude_json() {
         use tempfile::TempDir;
@@ -2228,6 +2244,7 @@ mod tests {
 
     /// Verifies onboarding-style ~/.claude.json is ignored unless it contains OAuth credentials.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     async fn test_retrieve_credentials_ignores_non_credential_claude_json() {
         use tempfile::TempDir;
@@ -2277,6 +2294,7 @@ mod tests {
 
     /// Verifies credential_paths includes all supported Claude credential locations.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_credential_paths() {
         let agent = ClaudeAgent::new();
         let paths = agent.credential_paths();
@@ -2486,6 +2504,7 @@ mod tests {
     /// - and the session's own `--mcp-config` servers still there, because
     ///   this must add a host rather than replace a configuration.
     #[tokio::test(flavor = "current_thread")]
+    #[serial_test::parallel(env)]
     async fn a_headless_launch_is_wired_to_the_host_side_safety_prompt_gate() {
         use crate::safety_permission_prompt as spp;
         use tempfile::TempDir;
@@ -2615,6 +2634,7 @@ mod tests {
     /// found"`). A launch that named a tool it had not configured would turn
     /// every headless session into a failed one.
     #[tokio::test(flavor = "current_thread")]
+    #[serial_test::parallel(env)]
     async fn a_headless_launch_with_no_host_side_gate_names_no_permission_prompt_tool() {
         use tempfile::TempDir;
 
@@ -2677,6 +2697,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
+    #[serial_test::parallel(env)]
     async fn test_prepare_launch_does_not_log_prompt_content() {
         use std::io;
         use std::sync::{Arc, Mutex};
@@ -2823,6 +2844,7 @@ mod tests {
     /// after Claude consumes it, avoiding durable prompt residue in the
     /// isolated home directory.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     async fn test_prompt_stdin_wrapper_feeds_prompt_and_cleans_file() {
         use tempfile::TempDir;
@@ -2867,6 +2889,7 @@ mod tests {
     /// capture on Windows never observed an inference request at all. The marker
     /// env asserted here is what lets `run_prepared_command_and_exit` restore it.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     #[cfg(windows)]
     async fn test_prompt_stdin_wrapper_advertises_prompt_file_for_relaunch() {
         use tempfile::TempDir;
@@ -3856,6 +3879,7 @@ mod tests {
 
     /// Verifies status handles version detection timeout gracefully.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_get_claude_status_timeout() {
         use std::time::Duration;
         use tokio::time::sleep;
@@ -3919,6 +3943,7 @@ mod tests {
 
     /// Verifies ANTHROPIC_API_KEY detected as auth method.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_detect_auth_method_anthropic_api_key() {
         // Mock agent that simulates ANTHROPIC_API_KEY environment variable
         struct TestClaudeAgent;
@@ -3938,6 +3963,7 @@ mod tests {
 
     /// Verifies ANTHROPIC_API_KEY_FILE detected as auth method.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_detect_auth_method_anthropic_api_key_file() {
         // Mock agent that simulates ANTHROPIC_API_KEY_FILE environment variable
         struct TestClaudeAgent;
@@ -3957,6 +3983,7 @@ mod tests {
 
     /// Verifies Claude OAuth credentials detected as auth method.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_detect_auth_method_claude_oauth() {
         use std::fs;
         use tempfile::TempDir;
@@ -3993,6 +4020,7 @@ mod tests {
 
     /// Verifies "Unknown" returned when no auth methods available.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_detect_auth_method_unknown() {
         // Mock agent that simulates no authentication methods available
         struct TestClaudeAgent;
@@ -4012,6 +4040,7 @@ mod tests {
 
     /// Verifies ANTHROPIC_API_KEY detected as auth source.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_detect_auth_source_anthropic_api_key() {
         // Mock agent that simulates ANTHROPIC_API_KEY environment variable
         struct TestClaudeAgent;
@@ -4031,6 +4060,7 @@ mod tests {
 
     /// Verifies ANTHROPIC_API_KEY_FILE path detected as auth source.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_detect_auth_source_anthropic_api_key_file() {
         // Mock agent that simulates ANTHROPIC_API_KEY_FILE environment variable
         struct TestClaudeAgent;
@@ -4054,6 +4084,7 @@ mod tests {
     /// Verifies credentials file path detected as OAuth auth source.
     /// Both macOS and Linux use file-based credential storage for Claude Code CLI.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_detect_auth_source_claude_oauth_file() {
         use std::fs;
         use tempfile::TempDir;
@@ -4107,6 +4138,7 @@ mod tests {
 
     /// Verifies "Unknown" returned when no auth sources available.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_detect_auth_source_unknown() {
         // Mock agent that simulates no authentication sources available
         struct TestClaudeAgent;
@@ -4126,6 +4158,7 @@ mod tests {
 
     /// Verifies successful status with version and authentication details.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_get_claude_status_successful_with_auth() {
         // Create a test agent that mocks successful version detection and authentication
         struct TestClaudeAgent {}
@@ -4218,6 +4251,7 @@ mod tests {
 
     /// Verifies status shows available but not authenticated without API key.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_get_claude_status_no_auth() {
         struct TestClaudeAgentNoAuth;
 
@@ -4292,6 +4326,7 @@ mod tests {
 
     /// Verifies status reports authentication check failure in error field.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_get_claude_status_authentication_error() {
         struct TestClaudeAgentAuthError;
 
@@ -4835,6 +4870,7 @@ mod tests {
     /// tools that can change files and must NOT match read-only tools like
     /// Read, Grep, Glob, WebFetch, etc.
     #[test]
+    #[serial_test::parallel(env)]
     fn hook_matcher_only_matches_file_modifying_tools() {
         let pattern = regex::Regex::new(r"^(Bash|Write|Edit|NotebookEdit|MultiEdit)$").unwrap();
 
@@ -4879,6 +4915,7 @@ mod tests {
     /// macOS Claude Code can use native account state from `.claude.json`
     /// without a separate `.claude/.credentials.json` OAuth file.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     #[cfg(target_os = "macos")]
     async fn test_native_claude_config_detects_oauth_account_state() {
         use tempfile::TempDir;
@@ -4897,6 +4934,7 @@ mod tests {
     /// Onboarding-skip configuration is not authentication and must not block
     /// Keychain credential materialization into an isolated session HOME.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     #[cfg(target_os = "macos")]
     async fn test_onboarding_config_is_not_native_claude_auth() {
         use tempfile::TempDir;
@@ -5188,6 +5226,7 @@ mod tests {
 
     /// Verifies that an expired token triggers a refresh attempt.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_refresh_detects_expired_token() {
         use tempfile::TempDir;
 
@@ -5226,6 +5265,7 @@ mod tests {
 
     /// Verifies that a valid (non-expired) token skips the refresh entirely.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_refresh_skips_valid_token() {
         use tempfile::TempDir;
 
@@ -5258,6 +5298,7 @@ mod tests {
     /// Verifies that after a successful refresh the credential file contains
     /// the new access token, refresh token, and a future expiresAt.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_refresh_writes_updated_credentials() {
         use tempfile::TempDir;
 
@@ -5305,6 +5346,7 @@ mod tests {
 
     /// Verifies that `subscriptionType` and `rateLimitTier` survive a refresh cycle.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_refresh_preserves_subscription_type() {
         use tempfile::TempDir;
 
@@ -5357,6 +5399,7 @@ mod tests {
     /// Verifies that a network / HTTP error during refresh does NOT panic and
     /// returns an Err that the caller can log-and-continue.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_refresh_handles_network_error_gracefully() {
         use tempfile::TempDir;
 
@@ -5398,6 +5441,7 @@ mod tests {
     /// https://www.rfc-editor.org/rfc/rfc9110#section-15.4.8
     /// https://www.rfc-editor.org/rfc/rfc9110#section-15.4.9
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn oauth_refresh_does_not_forward_body_across_redirects() {
         use std::io::Write as _;
         use tokio::io::AsyncWriteExt as _;
@@ -5532,6 +5576,7 @@ mod tests {
 
     /// Verifies CredentialInfo returns OAuthSubscription for OAuth token prefix.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_credential_info_oauth_token_detection() {
         // OAuth tokens have sk-ant-oat01- prefix
         let oauth_token = "sk-ant-oat01-abcdef123456";
@@ -5544,6 +5589,7 @@ mod tests {
 
     /// Verifies CredentialInfo creation with API key mode.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_credential_info_api_key_mode() {
         let cred = CredentialInfo::api_key("sk-ant-api03-test-key");
         assert_eq!(cred.token, "sk-ant-api03-test-key");
@@ -5553,6 +5599,7 @@ mod tests {
 
     /// Verifies CredentialInfo creation with OAuth subscription mode.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_credential_info_oauth_subscription_mode() {
         let cred = CredentialInfo::oauth_subscription("sk-ant-oat01-test-token");
         assert_eq!(cred.token, "sk-ant-oat01-test-token");
@@ -5562,6 +5609,7 @@ mod tests {
 
     /// Verifies CredentialInfo creation with provider-native bearer mode.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_credential_info_bearer_token_mode() {
         let cred = CredentialInfo::bearer_token("cursor-or-copilot-token");
         assert_eq!(cred.token, "cursor-or-copilot-token");
@@ -5571,6 +5619,7 @@ mod tests {
 
     /// Verifies AuthMode serialization.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_auth_mode_serialization() {
         let api_key_mode = AuthMode::ApiKey;
         let oauth_mode = AuthMode::OAuthSubscription;
@@ -5599,6 +5648,7 @@ mod tests {
     /// counts as authenticated for the non-interactive preflight; an empty
     /// value, a missing file or a file without that login does not.
     #[test]
+    #[serial_test::parallel(env)]
     fn a_launch_named_login_store_counts_as_authentication() {
         let home = tempfile::tempdir().expect("home");
         let store = tempfile::tempdir().expect("store");

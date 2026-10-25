@@ -192,6 +192,7 @@ mod tests {
 
     /// Verifies sink creation with task ID.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_task_manager_sink_creation() {
         let (sender, _receiver) = broadcast::channel(10);
         let sender = Arc::new(sender);
@@ -203,6 +204,7 @@ mod tests {
 
     /// Verifies events forwarded to broadcast channel receivers.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_task_manager_sink_forwards_events() {
         let (sender, mut receiver) = broadcast::channel(10);
         let sender = Arc::new(sender);
@@ -228,6 +230,7 @@ mod tests {
 
     /// Verifies sink continues when no receivers subscribed.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_task_manager_sink_no_receivers() {
         let (sender, _receiver) = broadcast::channel(10);
         // Drop the receiver so there are no subscribers
@@ -249,6 +252,7 @@ mod tests {
 
     /// Verifies session ended callback does not panic.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_task_manager_sink_session_ended() {
         let (sender, _receiver) = broadcast::channel(10);
         let sender = Arc::new(sender);

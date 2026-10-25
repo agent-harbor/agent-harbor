@@ -1781,6 +1781,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn only_non_hosted_deployments_run_sessions_locally() {
         use DeploymentMode::{MultiTenant, SingleUser};
         use SessionExecution::{Local, OrgExecutor, Unavailable};
@@ -1810,6 +1811,7 @@ mod tests {
     /// places native work that names an executor or declares `requires`;
     /// everything else keeps its previous execution.
     #[test]
+    #[serial_test::parallel(env)]
     fn single_user_placement_needs_byo_native_and_a_placement_request() {
         use DeploymentMode::{MultiTenant, SingleUser};
         let requires: Vec<RequiredFeature> =
@@ -1849,6 +1851,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn executor_api_base_url_is_the_front_door_origin() {
         let mut config = ServerConfig::default();
         assert_eq!(
@@ -1866,6 +1869,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn refusals_name_requirements_never_executors() {
         let ServerError::NoMatchingExecutor { unmet } = (PlacementRefusal::NoConnectedExecutor {
             requested: Some("exec-secret".to_string()),
@@ -1883,6 +1887,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn execute_agent_request_drops_the_default_model() {
         let PullRpcRequest::ExecuteAgent {
             model,

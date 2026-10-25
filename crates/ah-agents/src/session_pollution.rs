@@ -373,6 +373,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn codex_mock_agent_originator_is_pollution_wherever_it_ran() {
         let facts = facts_for(&[json!({
             "type": "session_meta",
@@ -385,6 +386,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn nested_meta_originator_is_read() {
         let facts = facts_for(&[json!({
             "type": "session_meta",
@@ -397,6 +399,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn real_codex_originator_in_a_project_is_not_pollution() {
         let facts = facts_for(&[json!({
             "type": "session_meta",
@@ -406,6 +409,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn temporary_roots_are_matched_by_component_not_by_prefix_text() {
         for cwd in [
             "/tmp",
@@ -449,6 +453,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_dataset_cwds_are_pollution() {
         for cwd in [
             "/AH_test_zfs/test_dataset/repo",
@@ -472,6 +477,7 @@ mod tests {
     /// directories whose next component is not an AgentHarborFS branch id,
     /// may be the operator's own.
     #[test]
+    #[serial_test::parallel(env)]
     fn windows_test_drive_branch_cwds_are_pollution() {
         for cwd in [
             "T:\\branches\\0123456789abcdef\\repo",
@@ -512,6 +518,7 @@ mod tests {
     /// script accepts all name it, the default drive stays a test drive, and
     /// a value that is no drive letter adds nothing.
     #[test]
+    #[serial_test::parallel(env)]
     fn a_configured_windows_test_drive_is_a_test_drive_too() {
         let branch = |drive: char| {
             facts_for(&[json!({"cwd": format!("{drive}:\\branches\\0123456789abcdef\\repo")})])
@@ -537,6 +544,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn the_first_recorded_cwd_decides() {
         let facts = facts_for(&[
             json!({"type": "user", "cwd": "/home/u/project"}),
@@ -547,6 +555,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn a_converter_cwd_fills_in_when_records_name_none() {
         let mut facts = facts_for(&[json!({"type": "USER_INPUT"})]);
         facts.add_cwd(Path::new("/tmp/agy-workspace"));
@@ -554,6 +563,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn root_as_an_extra_temporary_root_matches_nothing() {
         let roots = PollutionRoots::with_extra_temporary_roots([PathBuf::from("/")]);
         let facts = facts_for(&[json!({"cwd": "/home/u/project"})]);
@@ -561,6 +571,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn a_session_without_facts_is_not_pollution() {
         assert_eq!(roots().classify(&PollutionFacts::default()), None);
     }

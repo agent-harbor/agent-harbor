@@ -363,6 +363,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn claude_resume_and_continue_are_detected_in_every_form() {
         // Long and short spellings of --resume / --continue.
         assert!(claude_resumes_or_continues(&args(&["--resume", "abc"])));
@@ -391,6 +392,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn long_option_is_found_in_separate_and_inline_forms() {
         let option = MODEL_LONG_ONLY;
         assert!(contains_option(&args(&["--model", "x"]), &option));
@@ -408,6 +410,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn short_option_is_found_in_separate_inline_and_attached_forms() {
         let option = MODEL_WITH_SHORT_M;
         assert!(contains_option(&args(&["-m", "x"]), &option));
@@ -419,6 +422,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn nothing_after_an_inner_separator_is_an_option() {
         let option = MODEL_WITH_SHORT_M;
         assert!(!contains_option(
@@ -433,6 +437,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn option_values_reads_inline_and_following_values() {
         let option = CODEX_CONFIG_OVERRIDE;
         let list = args(&[
@@ -451,6 +456,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn model_selection_is_recognised_per_agent() {
         // Claude Code has no `-m`; only `--model` selects its model.
         assert!(selects_model(
@@ -495,6 +501,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn append_preserves_every_argument_verbatim_and_in_order() {
         let list = args(&[
             "--permission-mode",
@@ -517,6 +524,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn native_sandbox_bypass_is_recognised_per_agent() {
         assert!(disables_native_sandbox(
             AgentSoftware::Claude,

@@ -123,7 +123,9 @@ fn alive(pid: u32) -> bool {
 }
 
 #[tokio::test]
+#[serial_test::serial(env)]
 async fn job_runs_to_completion_with_stdin_env_and_exit_code() {
+    let _env = crate::test_env::EnvSnapshot::take();
     let fx = Fixture::new();
     let m = fx.manager().await;
     // SAFETY-irrelevant: a var the server has but did not allow-list.
@@ -190,6 +192,7 @@ fi
 }
 
 #[tokio::test]
+#[serial_test::parallel(env)]
 async fn command_status_is_reported_apart_from_the_launcher_status() {
     let fx = Fixture::new();
     let m = SandboxJobManager::open(
@@ -239,6 +242,7 @@ async fn command_status_is_reported_apart_from_the_launcher_status() {
 }
 
 #[tokio::test]
+#[serial_test::parallel(env)]
 async fn destroy_kills_process_tree_and_is_idempotent() {
     let fx = Fixture::new();
     let m = fx.manager().await;
@@ -274,6 +278,7 @@ async fn destroy_kills_process_tree_and_is_idempotent() {
 }
 
 #[tokio::test]
+#[serial_test::parallel(env)]
 async fn ttl_and_idle_timeout_destroy_jobs_without_the_caller() {
     let fx = Fixture::new();
     let m = fx.manager().await;
@@ -296,6 +301,7 @@ async fn ttl_and_idle_timeout_destroy_jobs_without_the_caller() {
 }
 
 #[tokio::test]
+#[serial_test::parallel(env)]
 async fn name_conflict_idempotency_capacity_and_tenancy() {
     let mut fx = Fixture::new();
     fx.config.max_concurrent_jobs = 1;
@@ -348,6 +354,7 @@ async fn name_conflict_idempotency_capacity_and_tenancy() {
 }
 
 #[tokio::test]
+#[serial_test::parallel(env)]
 async fn unavailable_substrate_is_rejected_before_anything_is_recorded() {
     let fx = Fixture::new();
     let m = fx.manager().await;
@@ -369,6 +376,7 @@ async fn unavailable_substrate_is_rejected_before_anything_is_recorded() {
 }
 
 #[tokio::test]
+#[serial_test::parallel(env)]
 async fn launch_failure_is_a_recorded_failed_job() {
     let fx = Fixture::new();
     let m = fx.manager().await;
@@ -386,6 +394,7 @@ async fn launch_failure_is_a_recorded_failed_job() {
 }
 
 #[tokio::test]
+#[serial_test::parallel(env)]
 async fn restart_reconcile_frees_jobs_left_live_by_a_crashed_server() {
     let fx = Fixture::new();
     let first = fx.manager().await;
@@ -416,6 +425,7 @@ async fn restart_reconcile_frees_jobs_left_live_by_a_crashed_server() {
 }
 
 #[tokio::test]
+#[serial_test::parallel(env)]
 async fn cleanup_token_frees_a_job_whose_ledger_is_lost() {
     let fx = Fixture::new();
     let m = fx.manager().await;
@@ -463,6 +473,7 @@ async fn cleanup_token_frees_a_job_whose_ledger_is_lost() {
 }
 
 #[tokio::test]
+#[serial_test::parallel(env)]
 async fn capability_manifest_is_signed_and_labels_follow_availability() {
     let fx = Fixture::new();
     let m = fx.manager().await;

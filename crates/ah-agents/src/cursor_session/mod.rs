@@ -98,6 +98,7 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    #[serial_test::parallel(env)]
     fn a_transcript_yields_to_a_readable_store_of_its_conversation() {
         let dir = tempfile::tempdir().expect("tempdir");
         let chats = dir.path().join(".cursor/chats");

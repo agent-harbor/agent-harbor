@@ -646,6 +646,7 @@ pub(crate) mod tests {
     use super::*;
 
     #[test]
+    #[serial_test::parallel(env)]
     fn a_provisioned_workspace_names_the_mode_the_executor_knows() {
         let worktree = resolve_provision(
             &ProvisionRequest {
@@ -686,6 +687,7 @@ pub(crate) mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn a_request_that_could_smuggle_a_flag_is_refused() {
         for (working_copy, fs, branch) in [
             ("in-place", None, None),
@@ -710,6 +712,7 @@ pub(crate) mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn a_continuation_shares_its_predecessors_tree_but_not_its_release() {
         let mut labels = HashMap::new();
         labels.insert(WORKSPACE_STATE_LABEL.to_string(), "ready".to_string());
@@ -802,6 +805,7 @@ pub(crate) mod tests {
     /// another repository, and the executor's launch-time check refuses a
     /// worktree that has gone away since the spawn was accepted.
     #[test]
+    #[serial_test::parallel(env)]
     fn only_a_worktree_of_the_tasks_repository_is_an_acceptable_path() {
         let mut log = TestLog::new("sub-session-workspace-path");
         let root = tempfile::tempdir().expect("tempdir");
@@ -902,6 +906,7 @@ pub(crate) mod tests {
     /// write and lets everything else through — including the caller-facing
     /// `ah.` labels `ah exec` sets (`ah.workflow`, `ah.origin`).
     #[test]
+    #[serial_test::parallel(env)]
     fn a_caller_cannot_write_a_server_owned_launch_or_workspace_label() {
         for key in [
             LAUNCH_SLOT_LABEL,
@@ -929,6 +934,7 @@ pub(crate) mod tests {
     /// workspace record (above all not the cleanup token that would release
     /// the PARENT's tree) but keeps the launch slot it continues under.
     #[test]
+    #[serial_test::parallel(env)]
     fn a_branch_inherits_its_parents_slot_but_never_its_workspace() {
         let parent = HashMap::from([
             (WORKSPACE_STATE_LABEL.to_string(), "ready".to_string()),
@@ -960,6 +966,7 @@ pub(crate) mod tests {
     /// slot only selects among the creator's assignments, and a slot that
     /// cannot be honoured is a refusal — never the launcher defaults.
     #[test]
+    #[serial_test::parallel(env)]
     fn a_launch_plan_comes_from_the_tasks_envelope_and_fails_closed() {
         // A path absolute on the host running the test: the database is a path
         // on the host that launches the session, checked by that platform's
@@ -1027,6 +1034,7 @@ pub(crate) mod tests {
     /// A requested branch becomes an argument of `ah branch create`, so it is
     /// re-validated when the executor reads it.
     #[test]
+    #[serial_test::parallel(env)]
     fn a_requested_branch_is_validated_when_it_is_read() {
         let ok = HashMap::from([(
             WORKSPACE_REQUESTED_BRANCH_LABEL.to_string(),

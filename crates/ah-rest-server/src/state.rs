@@ -2142,6 +2142,7 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn hosted_create_user_stores_argon2id_phc_and_verifies_passwords() {
         let store = HostedPlatformStore::new();
         let user = store

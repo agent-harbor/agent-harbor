@@ -602,6 +602,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn chat_history_sessions_structured_filters() {
         let (_db, store) = seeded_store().await;
 
@@ -778,6 +779,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn chat_history_post_decryption_filters_only_touch_survivors() {
         let (_db, store) = seeded_store().await;
         let counting = CountingDecryptor::new(&store);
@@ -820,6 +822,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn chat_history_facets_have_no_content() {
         let (_db, store) = seeded_store().await;
         let facets = store.facets(&ChatModelFacetCache::new()).await.expect("facets");
@@ -909,6 +912,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn chat_history_facets_cache_invalidated_on_write() {
         let (db, store) = seeded_store().await;
         let cache = ChatModelFacetCache::new();
@@ -1003,6 +1007,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn chat_history_sessions_rejects_invalid_values_naming_parameter() {
         let cases: &[(&str, &str)] = &[
             ("kind=bogus", "kind"),

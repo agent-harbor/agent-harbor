@@ -408,6 +408,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_multiplexer_status_with_version() {
         let (avail, ver) = parse_multiplexer_status("available:3.4a");
         assert!(avail);
@@ -415,6 +416,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_multiplexer_status_without_version() {
         let (avail, ver) = parse_multiplexer_status("available");
         assert!(avail);
@@ -422,12 +424,14 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_multiplexer_status_not_available() {
         let (avail, _) = parse_multiplexer_status("not_available");
         assert!(!avail);
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_display_name_for_multiplexer() {
         assert_eq!(display_name_for_multiplexer("tmux"), "tmux");
         assert_eq!(display_name_for_multiplexer("zellij"), "Zellij");
@@ -435,6 +439,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_extract_version_from_output() {
         assert_eq!(
             extract_version_from_output("tmux 3.3a"),

@@ -188,6 +188,7 @@ mod tests {
     };
 
     #[test]
+    #[serial_test::parallel(env)]
     fn setting_classifies_every_documented_spelling() {
         for value in ["0", "false", "FALSE", " no ", "Off"] {
             assert_eq!(
@@ -213,6 +214,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn capture_is_on_by_default_and_each_rule_applies_in_order() {
         assert!(transparent_request_capture_enabled(MONITORED, env_of(&[])));
 
@@ -273,6 +275,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn provider_endpoint_override_reads_only_the_agents_own_variables() {
         let anthropic = env_of(&[("ANTHROPIC_BASE_URL", "http://127.0.0.1:9")]);
         assert!(provider_endpoint_overridden_in_env(
