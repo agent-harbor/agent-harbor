@@ -1818,6 +1818,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[serial_test::parallel(env)]
     fn carrier_probe_treats_only_not_found_as_absent() {
         let missing = anyhow::Error::new(std::io::Error::from(std::io::ErrorKind::NotFound))
             .context("open optional carrier");
@@ -1833,6 +1834,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn derive_enrollment_name_hashes_the_full_normalized_url() {
         let production = derive_enrollment_name("https://ap.example.com:4433/prod").unwrap();
         let staging = derive_enrollment_name("https://ap.example.com:4433/staging").unwrap();
@@ -1846,6 +1848,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn derive_enrollment_name_rejects_relative() {
         assert!(derive_enrollment_name("not a url").is_err());
     }
@@ -1855,6 +1858,7 @@ mod tests {
     /// `decode_env_carrier` + `extract_inner_json` + `serde_json::from_slice`
     /// to the same payload shape the on-disk carriers produce.
     #[test]
+    #[serial_test::parallel(env)]
     fn env_carrier_round_trips_canonical_payload() {
         use ah_cloud_bootstrap::{CreatorCredential, EnrollmentDetails, EnrollmentMethod};
         use base64::Engine as _;
@@ -1904,6 +1908,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn guess_carrier_kind_handles_known_extensions() {
         assert_eq!(
             guess_carrier_kind(Path::new("/tmp/a.iso")),
@@ -1921,6 +1926,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    #[serial_test::parallel(env)]
     fn transient_handoff_requires_root_owner_and_exact_mode() {
         let path = Path::new("/var/lib/ah/bootstrap.json");
         validate_transient_handoff_metadata(path, 0, 0o600, 1)
@@ -1933,6 +1939,7 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    #[serial_test::parallel(env)]
     fn container_fallback_uses_the_staged_payload_state_directory() {
         use std::os::unix::ffi::OsStrExt as _;
 

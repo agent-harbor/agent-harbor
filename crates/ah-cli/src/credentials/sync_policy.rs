@@ -575,12 +575,14 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn a_provider_only_jar_is_not_device_bound() {
         assert!(device_bound_refusal(jar(&[(".claude.ai", "sessionKey")])).is_empty());
         assert!(device_bound_refusal(Vec::new()).is_empty());
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn google_and_microsoft_hosts_are_device_bound() {
         for domain in [
             ".google.com",
@@ -594,6 +596,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn a_dbsc_marker_cookie_makes_any_host_device_bound() {
         let dropped = device_bound_refusal(jar(&[
             (".example.test", "sid"),
@@ -604,6 +607,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn a_huge_refusal_is_capped_with_a_summary() {
         let cookies: Vec<(String, String)> =
             (0..50).map(|i| (".google.com".to_string(), format!("c{i}"))).collect();
@@ -613,6 +617,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn registry_session_refusal_reads_only_domain_and_name() {
         let credential = serde_json::json!({
             "cookies": [{"domain": ".google.com", "name": "SID", "value": "fixture-not-a-secret"}]
@@ -627,6 +632,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn derive_outcomes_covers_every_bucket_once() {
         let mut report = BridgeReport::default();
         report.sealed.push("a/claude".to_string());
@@ -651,6 +657,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn a_factor_envelope_round_trips_and_ignores_other_objects() {
         let factor = SyncableFactor {
             metadata: ah_credentials::two_factor::FactorMetadata {
@@ -706,6 +713,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn a_hostile_label_or_account_is_skipped_and_writes_nothing() {
         let (dir, config) = temp_config();
         for (account, label) in [("alice", "../../evil"), ("alice", "a/b"), ("../x", "main")] {
@@ -740,6 +748,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn an_envelope_under_the_wrong_object_id_is_skipped() {
         let (_dir, config) = temp_config();
         let payload = FactorVaultPayload::new("alice", totp_factor("main", "AAAA", 0));
@@ -750,6 +759,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn a_pulled_factor_never_silently_replaces_a_local_one() {
         let (_dir, config) = temp_config();
         let store = VaultTwoFactorStore::new(config.clone(), "pw");
@@ -813,6 +823,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn push_side_export_leaves_local_only_out_and_reports_carry_no_secret() {
         let (_dir, config) = temp_config();
         let store = VaultTwoFactorStore::new(config.clone(), "pw");

@@ -802,6 +802,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[serial_test::parallel(env)]
     fn projection_home_names_are_distinct_and_readable() {
         let root = Path::new("/r");
         let a = projection_home(root, AgentSoftware::Codex, "work/a");

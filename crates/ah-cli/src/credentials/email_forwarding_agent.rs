@@ -571,6 +571,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn options_are_validated_before_anything_exists() {
         let planned = plan_agent_interactive(&options(), false).expect("plan");
         assert_eq!(

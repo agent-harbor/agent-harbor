@@ -6391,6 +6391,7 @@ mod tests {
     // certificate valid for the address it advertises in
     // AH_EXECUTOR_GATEWAY_URL, or executors enrolling by IP fail TLS.
     #[test]
+    #[serial_test::parallel(env)]
     fn fleet_sans_cover_the_gateway_url_host_on_a_wildcard_listener() {
         let sans = fleet_server_sans(
             "hub-host",
@@ -6439,6 +6440,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn fleet_certificate_carries_the_gateway_ip_as_an_ip_san() {
         use x509_parser::prelude::*;
         let issuer = ah_rest_server::enrollment::svid::SvidIssuer::new_self_signed_ca("test ca");
@@ -6464,6 +6466,7 @@ mod tests {
     // and its restarted self) derive identical stateless-reset tokens, so
     // the restarted hub's resets are accepted by executors.
     #[test]
+    #[serial_test::parallel(env)]
     fn stateless_reset_key_is_stable_and_verifies() {
         use quinn::crypto::HmacKey as _;
         let before = StatelessResetKey::new(&[3u8; 32]);
@@ -6483,6 +6486,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn persistent_identity_flags_parse() {
         let cli = TestCli::try_parse_from([
             "test",
@@ -6671,6 +6675,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn access_point_terminal_states_discharge_workspace_cleanup() {
         let log = FailureLog::new("access-point-terminal-cleanup");
         for terminal_state in [SessionState::Completed, SessionState::Failed] {
@@ -6707,6 +6712,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn access_point_stale_removal_detaches_then_discharges_workspace_cleanup() {
         let log = FailureLog::new("access-point-stale-cleanup");
         let (_repo, workspace, workspace_path) = test_git_cleanup_obligation(&log, "stale-session");
@@ -6748,6 +6754,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn access_point_terminal_and_stale_cleanup_share_one_lifecycle_fence() {
         let log = FailureLog::new("access-point-cleanup-lifecycle-fence");
         let (_repo, workspace, workspace_path) =
@@ -6821,6 +6828,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn access_point_cleanup_failure_remains_retryable_across_terminal_and_stale_paths() {
         let log = FailureLog::new("access-point-cleanup-failure-retryable");
         let branch_id = format!("m19-missing-{}", uuid::Uuid::new_v4());
@@ -6890,6 +6898,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn access_point_launch_rollback_restores_ownership_when_cleanup_fails() {
         let log = FailureLog::new("access-point-launch-rollback-ownership");
         let branch_id = format!("m19-rollback-missing-{}", uuid::Uuid::new_v4());
@@ -6944,6 +6953,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn access_point_launch_failure_reports_cleanup_failure() {
         let log = FailureLog::new("access-point-launch-and-cleanup-failure");
         let error = combine_access_point_failure_and_cleanup(
@@ -6958,6 +6968,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn access_point_isolation_failure_never_falls_back_to_host_workspace() {
         let log = FailureLog::new("access-point-isolation-fails-closed");
         let source = Path::new("/sensitive/host/workspace");
@@ -6978,6 +6989,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn fleet_endpoint_from_socket_addr_advertises_loopback_for_unspecified_binds() {
         let log = create_test_log(
             "fleet_endpoint_from_socket_addr_advertises_loopback_for_unspecified_binds",
@@ -6994,6 +7006,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn publish_fleet_endpoint_to_pid_file_updates_current_process_pid_file() {
         let log =
             create_test_log("publish_fleet_endpoint_to_pid_file_updates_current_process_pid_file");
@@ -7023,6 +7036,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn publish_fleet_endpoint_to_pid_file_refuses_foreign_pid_file() {
         let log = create_test_log("publish_fleet_endpoint_to_pid_file_refuses_foreign_pid_file");
         let dir = tempfile::tempdir().unwrap();
@@ -7060,6 +7074,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_acp_only_mode() {
         // ACP-only mode (backward compatible, no fleet flags)
         let cli =
@@ -7073,6 +7088,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_acp_plus_fleet_mode() {
         // ACP + fleet mode with all fleet flags
         let cli = TestCli::parse_from([
@@ -7097,6 +7113,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_fleet_listen_only() {
         // Fleet mode with only listen address (name and config optional)
         let cli = TestCli::parse_from([
@@ -7113,6 +7130,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_multiple_acp_agent_cmds() {
         // Multiple agent commands with fleet services
         let cli = TestCli::parse_from([
@@ -7132,6 +7150,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn duplicate_agent_info_names_get_stable_unique_prefixes() {
         let mut seen = HashMap::new();
 
@@ -7148,6 +7167,7 @@ mod tests {
     /// (`rest_cli.rs`, the VM-session launcher in `agent/start.rs`,
     /// `daemon/upgrade.rs`) and `nix/nixos-modules/ah-fleet-hub.nix`.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_only_the_device_daemon_runs_the_account_limits_scheduler() {
         let parse = |args: &[&str]| {
             let mut argv = vec!["test", "--no-access-point-loop"];
@@ -7208,6 +7228,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_acp_uds_with_fleet() {
         // Custom UDS path with fleet services
         let cli = TestCli::parse_from([
@@ -7225,6 +7246,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_standard_agents_disabled() {
         // Disable standard agent auto-discovery
         let cli = TestCli::parse_from([
@@ -7239,6 +7261,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_load_fleet_config_empty() {
         // Test that load_fleet_config returns empty vec when no config provided
         let args = AccessPointArgs {
@@ -7294,6 +7317,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_load_fleet_config_missing_file() {
         // Test that load_fleet_config returns error for missing file
         let args = AccessPointArgs {
@@ -7354,6 +7378,7 @@ mod tests {
     // =============================================================================
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_gen_fleet_server_config() {
         // Verify that gen_fleet_server_config produces valid configuration
         let (server_config, cert_der) = gen_fleet_server_config();
@@ -7370,6 +7395,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_executor_registry_add_and_get() {
         let registry = ExecutorRegistry::new();
 
@@ -7393,6 +7419,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_executor_registry_list_ids() {
         let registry = ExecutorRegistry::new();
 
@@ -7402,6 +7429,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_enrolled_executor_from_hello() {
         // Test that EnrolledExecutor correctly extracts data from Hello
         // This test verifies the data extraction logic without needing a real connection
@@ -7428,6 +7456,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_executor_spiffe_id_production_format() {
         // The enrollment service issues SVIDs of the form
         // `spiffe://<trust-domain>/ah/executor/<vm_id>`.
@@ -7438,6 +7467,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_executor_spiffe_id_trailing_segment_is_vm_id() {
         // The vm_id is always the trailing path segment regardless of the
         // intermediate workload path (e.g. test harnesses use /ah/agent/).
@@ -7448,6 +7478,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_executor_spiffe_id_rejects_malformed() {
         // Missing scheme.
         assert!(parse_executor_spiffe_id("https://ah.local/ah/executor/vm-1").is_err());
@@ -7460,6 +7491,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_hello_tenant_validation() {
         // Test tenant validation in Hello messages
         let authz = AuthzContext::new("tenant-123");
@@ -7474,6 +7506,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_control_message_serialization_roundtrip() {
         // Test that control messages can be serialized and deserialized
         let authz = AuthzContext::new("tenant-test");
@@ -7502,6 +7535,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_hello_ack_serialization() {
         // Test HelloAck message serialization
         let ack = HelloAck {
@@ -7520,6 +7554,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_heartbeat_serialization() {
         // Test Heartbeat message serialization
         use ah_connectivity::control_messages::Heartbeat;
@@ -7536,6 +7571,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_goodbye_serialization() {
         // Test Goodbye message serialization
         use ah_connectivity::control_messages::Goodbye;
@@ -7555,6 +7591,7 @@ mod tests {
     // =============================================================================
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_authority_host_port() {
         let (host, port) = parse_authority("example.com:22").unwrap();
         assert_eq!(host, "example.com");
@@ -7562,6 +7599,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_authority_host_only() {
         let (host, port) = parse_authority("example.com").unwrap();
         assert_eq!(host, "example.com");
@@ -7569,6 +7607,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_authority_ipv4() {
         let (host, port) = parse_authority("192.168.1.100:2222").unwrap();
         assert_eq!(host, "192.168.1.100");
@@ -7576,6 +7615,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_authority_ipv6() {
         let (host, port) = parse_authority("[::1]:22").unwrap();
         assert_eq!(host, "::1");
@@ -7583,6 +7623,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_authority_ipv6_no_port() {
         let (host, port) = parse_authority("[2001:db8::1]").unwrap();
         assert_eq!(host, "2001:db8::1");
@@ -7590,6 +7631,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_connect_request_parse_basic() {
         let request_line = "CONNECT executor-1:22 HTTP/1.1";
         let headers = vec![("Host".to_string(), "executor-1:22".to_string())];
@@ -7601,6 +7643,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_connect_request_parse_with_auth() {
         let request_line = "CONNECT executor-2:22 HTTP/1.1";
         let headers = vec![
@@ -7618,6 +7661,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_connect_request_parse_case_insensitive_headers() {
         let request_line = "CONNECT test-host:8080 HTTP/1.1";
         let headers = vec![
@@ -7635,6 +7679,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_connect_request_parse_non_bearer_auth() {
         let request_line = "CONNECT host:22 HTTP/1.1";
         let headers = vec![(
@@ -7749,6 +7794,7 @@ mod tests {
     /// the other's entry, and a lookup that names no organization refuses
     /// the id while two organizations share it.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn executor_registry_keeps_two_orgs_executors_under_one_id_apart() {
         let (connection_a, _executor_a, _endpoints_a) = loopback_executor_connection().await;
         let (connection_b, _executor_b, _endpoints_b) = loopback_executor_connection().await;
@@ -7811,6 +7857,7 @@ mod tests {
     /// executors share is refused with `409 Conflict`, and the response names
     /// neither organization.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn http_connect_refuses_an_executor_id_two_orgs_share() {
         let log = create_test_log("http-connect-ambiguous-executor");
         let (connection_a, _executor_a, _endpoints_a) = loopback_executor_connection().await;
@@ -7839,6 +7886,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn http_connect_rejects_missing_auth_before_executor_lookup() {
         let log = create_test_log("http-connect-missing-auth");
         let response = http_connect_response(
@@ -7866,6 +7914,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn http_connect_rejects_wrong_auth_before_executor_lookup() {
         let log = create_test_log("http-connect-wrong-auth");
         let response = http_connect_response(
@@ -7888,6 +7937,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_connect_request_parse_invalid_method() {
         let request_line = "GET /path HTTP/1.1";
         let headers = vec![];
@@ -7898,6 +7948,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_connect_request_parse_malformed() {
         let request_line = "CONNECT";
         let headers = vec![];
@@ -7907,6 +7958,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_fleet_connect_listen_flag() {
         let cli = TestCli::parse_from([
             "test",
@@ -7926,6 +7978,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_fleet_without_connect() {
         let cli = TestCli::parse_from([
             "test",
@@ -7940,6 +7993,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_tunnel_message_roundtrip() {
         // Test that OpenTunnel can be serialized and deserialized correctly
         let open = OpenTunnel::new("127.0.0.1", 22).with_reason("ssh");
@@ -7960,6 +8014,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_tunnel_ready_roundtrip() {
         let ready = TunnelReady::new("127.0.0.1:22");
         let msg = ControlMessage::TunnelReady(ready);
@@ -7977,6 +8032,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_tunnel_error_roundtrip() {
         let error = TunnelError::connection_refused("localhost:22");
         let msg = ControlMessage::TunnelError(error);
@@ -7999,6 +8055,7 @@ mod tests {
     /// releases the credentials once; every refusal (another executor, another
     /// organization, a replay, no key) is the same answer, carrying nothing.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn the_gateway_redeems_a_grant_only_for_its_own_connection_and_only_once() {
         let log = FailureLog::new("gateway-credential-redemption");
         let database = Database::open_in_memory().await.expect("open the gateway database");

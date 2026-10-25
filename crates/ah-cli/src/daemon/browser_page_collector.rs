@@ -757,6 +757,7 @@ mod tests {
 
     /// The run's bounds are the spec's.
     #[test]
+    #[serial_test::parallel(env)]
     fn the_pacing_and_spacing_are_the_spec_s() {
         assert_eq!(ACCOUNT_SPACING, Duration::from_secs(900));
         assert_eq!(DEFAULT_THROTTLE_WINDOW, ACCOUNT_SPACING);
@@ -766,6 +767,7 @@ mod tests {
     /// the last collection (up to the bound) and never longer than the
     /// bound; the first collection does not wait.
     #[test]
+    #[serial_test::parallel(env)]
     fn pacing_waits_at_least_the_floor_and_at_most_the_bound() {
         let pacing = BrowserPacing {
             min_gap: Duration::from_secs(20),
@@ -789,6 +791,7 @@ mod tests {
     /// when it looks like a profile, and so is a name that is not one path
     /// component.
     #[test]
+    #[serial_test::parallel(env)]
     fn a_profile_outside_the_profile_root_is_refused() {
         let dir = tempfile::tempdir().expect("tempdir");
         let root = dir.path().join("profiles");
@@ -832,6 +835,7 @@ mod tests {
     /// origin) and always use the Electron host; an explicit `with_env`
     /// (the tests' fixture pages) still applies.
     #[test]
+    #[serial_test::parallel(env)]
     fn the_runner_pins_the_backend_and_never_inherits_the_base_url() {
         let envs = |runner: &AhBrowserRunner| -> Vec<(String, Option<String>)> {
             let command = runner.command(&["browser", "run-script"]);
@@ -874,6 +878,7 @@ mod tests {
     /// at the same instant as the first, waits the floor; the third, asked
     /// for just after the second began, waits about the floor again.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn the_next_collection_is_paced_from_this_one_s_actual_start() {
         let dir = tempfile::tempdir().expect("tempdir");
         let database = Arc::new(
@@ -911,6 +916,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn the_envelope_yields_its_payload_or_a_fixed_code() {
         let ok = br#"{"status":"ok","result":{"payload":{"outcome":"no_source"}},"error":null}"#;
         assert_eq!(

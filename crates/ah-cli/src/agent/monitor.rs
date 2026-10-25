@@ -1528,6 +1528,7 @@ mod tests {
     /// nor makes the prefix ambiguous, and a missing table or an unmatched
     /// prefix leaves the id to `resolve_target`'s "no such session".
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn a_session_prefix_expands_only_within_the_authenticated_organization() {
         let pool = sqlx::sqlite::SqlitePoolOptions::new()
             .max_connections(1)
@@ -1597,6 +1598,7 @@ mod tests {
     /// Lowest layer for `test_monitor_emits_one_json_object_per_line`: a
     /// summary carrying newlines and quotes still occupies exactly one line.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn one_line_per_event_even_when_the_summary_is_hostile_to_framing() {
         let fixture = queue_fixture().await;
         let summaries = [
@@ -1636,6 +1638,7 @@ mod tests {
 
     /// Lowest layer for `test_monitor_since_resumes_without_gap_or_duplicate`.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn since_returns_exactly_the_events_after_the_given_id() {
         let fixture = queue_fixture().await;
         for index in 1..=4 {
@@ -1695,6 +1698,7 @@ mod tests {
     /// keeps polling while the session is live and returns once it is not,
     /// and an event appended in the final pass is still delivered.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn the_stream_returns_once_the_session_has_ended() {
         let fixture = queue_fixture().await;
         fixture
@@ -1728,6 +1732,7 @@ mod tests {
     /// `--session` wins over the environment, and with neither the command
     /// refuses rather than guessing.
     #[test]
+    #[serial_test::parallel(env)]
     fn the_session_comes_from_the_flag_or_the_environment() {
         let ambient = |value: &'static str| {
             move |name: &str| (name == ENV_SESSION_ID).then(|| value.to_string())
@@ -1770,6 +1775,7 @@ mod tests {
     /// beats `AH_SESSION_ID` — whose database is the default, never the bound
     /// one.
     #[test]
+    #[serial_test::parallel(env)]
     fn the_database_travels_with_the_session_source() {
         use ah_agents::notification_capability::{
             BOUND_DATABASE_ENV, BOUND_SESSION_ENV, BOUND_TENANT_ENV,
@@ -1869,6 +1875,7 @@ mod tests {
     /// which exists only on Unix, so the Windows test build did not compile.
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+    #[serial_test::parallel(env)]
     async fn the_note_and_the_own_monitor_never_deliver_one_event_twice_under_concurrency() {
         use ah_domain_types::proxy_note::PROXY_INJECT_READER;
         use ah_notification_routing::{
@@ -2245,6 +2252,7 @@ mod tests {
     /// @tag unit
     #[cfg(unix)]
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn an_own_monitor_whose_delivery_record_is_not_confirmed_writes_nothing() {
         use ah_notification_routing::MonitorPresence;
 
@@ -2303,6 +2311,7 @@ mod tests {
     /// @tag agent-notification-channel
     /// @tag unit
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn an_own_monitor_whose_delivery_record_meets_a_held_write_lock_writes_nothing() {
         use ah_notification_routing::MonitorPresence;
         use sqlx::Connection as _;
@@ -2466,6 +2475,7 @@ mod tests {
     /// @tag unit
     #[cfg(unix)]
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn an_ended_sessions_monitor_gives_up_on_unconfirmed_events_naming_them() {
         let fixture = RefusedMonitorFixture::new().await;
         let grace = Duration::from_millis(150);
@@ -2511,6 +2521,7 @@ mod tests {
     /// @tag agent-notification-channel
     /// @tag unit
     #[test]
+    #[serial_test::parallel(env)]
     fn a_run_of_unconfirmed_records_is_warned_about_once_per_interval() {
         let policy = UnconfirmedRecordPolicy {
             grace_after_end: Duration::from_secs(30),
@@ -2599,6 +2610,7 @@ mod tests {
     /// @tag unit
     #[cfg(unix)]
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn a_live_monitor_keeps_warning_while_its_records_stay_unconfirmed() {
         const TEST_PATH: &str = "agent::monitor::tests::a_live_monitor_keeps_warning_while_its_records_stay_unconfirmed";
         const CHILD_ENV: &str = "AH_CLI_MONITOR_WARNING_TEST_ALONE";
@@ -2749,6 +2761,7 @@ mod tests {
     /// which exists only on Unix, so the Windows test build did not compile.
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial_test::parallel(env)]
     async fn a_sandboxed_own_monitor_records_its_deliveries_through_its_endpoint() {
         use ah_domain_types::proxy_note::PROXY_INJECT_READER;
         use ah_notification_routing::{BatchClaim, ClaimOutcome, MONITOR_DELIVERED_READER};
@@ -2957,6 +2970,7 @@ mod tests {
     /// @tag agent-notification-channel
     /// @tag unit
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn the_own_monitor_records_through_the_endpoint_handed_for_its_session() {
         use crate::notification_drain::{
             ENV_NOTIFICATION_DRAIN_SESSION_ID, ENV_NOTIFICATION_MONITOR_SOCKET,
@@ -3027,6 +3041,7 @@ mod tests {
     /// @tag agent-notification-channel
     /// @tag unit
     #[test]
+    #[serial_test::parallel(env)]
     fn the_own_monitor_reads_through_the_endpoint_handed_for_its_session() {
         use crate::notification_drain::{
             ENV_NOTIFICATION_DRAIN_SESSION_ID, ENV_NOTIFICATION_MONITOR_SOCKET,
@@ -3095,6 +3110,7 @@ mod tests {
     /// metadata cannot be read for permission (Seatbelt's deny) is denied.
     #[cfg(unix)]
     #[test]
+    #[serial_test::parallel(env)]
     fn a_hidden_daemon_database_is_told_apart_from_a_missing_or_readable_one() {
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().expect("tempdir");
@@ -3127,6 +3143,7 @@ mod tests {
     /// names the endpoint its launch did not hand it, or the one nothing
     /// serves.
     #[test]
+    #[serial_test::parallel(env)]
     fn a_monitor_refused_by_a_hidden_database_names_the_route_it_lacks() {
         let database = Path::new("/home/u/.local/share/agent-harbor/daemon.sqlite");
         let other = refusal_for_hidden_database(

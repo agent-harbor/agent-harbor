@@ -1156,6 +1156,7 @@ mod tests {
     /// A problem document renders as its detail plus its `errors`, sorted;
     /// any other error keeps its own message.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_describe_rest_client_error_renders_problem_documents() {
         let error = ah_rest_client::RestClientError::ServerError {
             status: StatusCode::CONFLICT,
@@ -1250,6 +1251,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn local_daemon_health_probe_accepts_auth_denial_as_reachable() {
         let base_url = spawn_readiness_probe_server(
             axum::http::StatusCode::UNAUTHORIZED,
@@ -1264,6 +1266,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn local_daemon_health_probe_reports_server_error() {
         let base_url = spawn_readiness_probe_server(
             axum::http::StatusCode::INTERNAL_SERVER_ERROR,
@@ -1283,6 +1286,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn local_daemon_session_probe_reports_schema_bootstrap_error() {
         let base_url = spawn_readiness_probe_server(
             axum::http::StatusCode::OK,
@@ -1306,6 +1310,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn local_daemon_session_probe_treats_any_schema_readiness_failure_as_restartable() {
         let mut log = TestLog::new("schema-probe-restarts-for-stale-column");
         let base_url = spawn_readiness_probe_server(
@@ -1329,6 +1334,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn local_daemon_schema_probe_does_not_wait_for_session_listing() {
         use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -1372,6 +1378,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn session_probe_schema_bootstrap_failure_is_restartable() {
         let err = anyhow::anyhow!(
             "local daemon session schema readiness probe failed with HTTP 503 Service Unavailable: \
@@ -1389,6 +1396,7 @@ mod tests {
     // itself unix-only, so keep this test unix-scoped.
     #[cfg(unix)]
     #[test]
+    #[serial_test::parallel(env)]
     fn session_local_daemon_auto_start_uses_unified_server_recipe() {
         let opts = local_daemon_ensure_options_with(
             PathBuf::from("/opt/agent-harbor/bin/ah"),
@@ -1433,6 +1441,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn observer_local_daemon_discovery_reuses_any_reachable_payload() {
         let opts = local_daemon_ensure_options_with(
             PathBuf::from("/opt/agent-harbor/bin/ah"),
@@ -1454,6 +1463,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn session_local_daemon_uses_live_pid_file_control_socket() {
         let dir = tempfile::tempdir().expect("tempdir");
         let pid_file = dir.path().join("daemon.pid");
@@ -1481,6 +1491,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn local_daemon_discovery_rejects_rest_host_authority_confusion() {
         let dir = tempfile::tempdir().expect("tempdir");
         let pid_file = dir.path().join("daemon.pid");
@@ -1512,6 +1523,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn local_daemon_discovery_rejects_non_local_rest_host() {
         let dir = tempfile::tempdir().expect("tempdir");
         let pid_file = dir.path().join("daemon.pid");
@@ -1543,6 +1555,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn local_daemon_discovery_formats_loopback_ipv6_rest_host() {
         let dir = tempfile::tempdir().expect("tempdir");
         let pid_file = dir.path().join("daemon.pid");
@@ -1570,6 +1583,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn session_auto_start_respects_explicit_remote_target() {
         let args = RestTargetArgs {
             remote_server: Some("http://127.0.0.1:9".to_string()),
@@ -1633,7 +1647,9 @@ mod tests {
     /// `ah --api-base-url http://127.0.0.1:<port> list` must NOT spawn a local
     /// daemon and must send its HTTP requests straight to that server.
     #[tokio::test]
+    #[serial_test::serial(env)]
     async fn test_api_base_url_flag_bypasses_autodaemonization() {
+        let _env = crate::test_env::EnvSnapshot::take();
         use std::sync::atomic::{AtomicUsize, Ordering};
 
         let _guard = ENV_LOCK.lock().await;
@@ -1702,7 +1718,9 @@ mod tests {
     /// `AH_API_BASE_URL=http://127.0.0.1:<port>` selects direct-remote execution
     /// when the `--api-base-url` flag is omitted.
     #[tokio::test]
+    #[serial_test::serial(env)]
     async fn test_api_base_url_env_var_honored() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let _guard = ENV_LOCK.lock().await;
 
         let url = "http://127.0.0.1:9999".to_string();
@@ -1728,6 +1746,7 @@ mod tests {
     /// WebSocket directly to the named remote server (no local daemon), and the
     /// direct base URL outranks `--server` / `--remote-server`.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_api_base_url_session_attach_connects_remotely() {
         use tokio::net::TcpListener;
 

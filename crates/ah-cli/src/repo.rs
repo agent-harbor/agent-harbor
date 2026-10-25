@@ -1267,6 +1267,7 @@ mod tests {
     /// Verifies `ah repo init` composes the ah-lib workflow prompt and prepares
     /// a non-interactive `ah task` delegation with the selected branch/agent.
     #[test]
+    #[serial_test::parallel(env)]
     fn repo_init_plan_uses_ah_lib_prompt_and_task_delegation() {
         let repo = tempfile::TempDir::new().expect("repo tempdir");
         std::fs::write(
@@ -1327,6 +1328,7 @@ build={{DETECTED_BUILD_COMMAND}}
 
     /// Verifies `ah repo init --agent grok` preserves the Grok selection for task launch.
     #[test]
+    #[serial_test::parallel(env)]
     fn repo_init_plan_forwards_grok_agent_to_task() {
         let repo = tempfile::TempDir::new().expect("repo tempdir");
         let (_lib_dir, ah_lib) = test_ah_lib("repo={{REPO_PATH}}");
@@ -1357,6 +1359,7 @@ build={{DETECTED_BUILD_COMMAND}}
     /// Verifies ah-lib override semantics for `repo init`: replacing the active
     /// ah-lib changes the prompt template consumed by the command.
     #[test]
+    #[serial_test::parallel(env)]
     fn repo_init_plan_honors_ah_lib_override() {
         let repo = tempfile::TempDir::new().expect("repo tempdir");
         let (_lib_dir, ah_lib) = test_ah_lib("OVERRIDE {{PROJECT_DESCRIPTION}} {{DEPS}}");
@@ -1385,6 +1388,7 @@ build={{DETECTED_BUILD_COMMAND}}
     /// (Makefile, Cargo.toml, package.json, Justfile, CMakeLists.txt, build.gradle)
     /// and returns `None` when no recognized build system file is present.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_repo_init_populates_build_command() {
         use tempfile::TempDir;
 
@@ -1504,6 +1508,7 @@ build={{DETECTED_BUILD_COMMAND}}
     /// same POSIX string was emitted on every platform, so `ah repo init` on
     /// Windows wrote a `build-command` that could never build.
     #[test]
+    #[serial_test::parallel(env)]
     fn makefile_detection_is_valid_for_the_interpreter_that_runs_it() {
         let dir = repo_with("Makefile");
 
@@ -1533,6 +1538,7 @@ build={{DETECTED_BUILD_COMMAND}}
     /// `cmd.exe`'s search path (also verified: bare `gradlew.bat` failed,
     /// `.\gradlew.bat` succeeded).
     #[test]
+    #[serial_test::parallel(env)]
     fn gradle_detection_names_the_launcher_that_exists_on_the_platform() {
         for marker in ["build.gradle", "build.gradle.kts"] {
             let dir = repo_with(marker);
@@ -1554,6 +1560,7 @@ build={{DETECTED_BUILD_COMMAND}}
     /// not gratuitously differ between checkouts. `&&` is a `cmd.exe` operator
     /// as well as a POSIX shell one, so the npm command needs no split.
     #[test]
+    #[serial_test::parallel(env)]
     fn platform_independent_build_systems_produce_identical_commands() {
         for (marker, expected) in [
             ("Justfile", "just build"),
@@ -1575,6 +1582,7 @@ build={{DETECTED_BUILD_COMMAND}}
     /// The host wrapper really does target the host, so `ah repo init` writes a
     /// command the machine it ran on can execute.
     #[test]
+    #[serial_test::parallel(env)]
     fn host_detection_matches_the_host_platform() {
         let dir = repo_with("Makefile");
         assert_eq!(
@@ -1596,6 +1604,7 @@ build={{DETECTED_BUILD_COMMAND}}
 
     /// No recognised build system stays `None` on every platform.
     #[test]
+    #[serial_test::parallel(env)]
     fn unrecognised_repository_detects_nothing_on_any_platform() {
         let dir = tempfile::TempDir::new().unwrap();
         for platform in [ShellPlatform::Posix, ShellPlatform::Windows] {

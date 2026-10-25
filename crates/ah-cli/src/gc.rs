@@ -4207,6 +4207,7 @@ mod zfs_gc_tests {
     /// `ah gc zfs-snapshots` runs without `--dataset-prefix`, because the
     /// inventory enumerates the whole pool and lets this check reject them.
     #[test]
+    #[serial_test::parallel(env)]
     fn an_unset_authority_property_is_reported_as_unset_not_inherited() {
         let unset = "ah:owner\t-\t-\n\
                      ah:branch\t-\t-\n\
@@ -4230,6 +4231,7 @@ mod zfs_gc_tests {
     /// A genuinely inherited property is still refused — a marker on an ancestor
     /// must not authorize destroying a descendant AH never created — and says so.
     #[test]
+    #[serial_test::parallel(env)]
     fn an_inherited_authority_property_is_refused_and_named_as_inherited() {
         let inherited = "ah:owner\tah-local\tinherited from rpool\n\
                          ah:branch\tbranch-x\tinherited from rpool\n\
@@ -4387,6 +4389,7 @@ exit 1
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn zfs_gc_uses_canonical_default_deployment_id() {
         let _log = test_log("canonical-default-deployment");
         assert_eq!(DEFAULT_AH_DEPLOYMENT_ID, "ah-local");
@@ -4394,8 +4397,10 @@ exit 1
 
     #[cfg(unix)]
     #[test]
+    #[serial_test::serial(env)]
     fn system_zfs_gc_runner_falls_back_to_sudo_for_list() {
         let _env_lock = ENV_LOCK.lock().expect("environment lock");
+        let _env = crate::test_env::EnvSnapshot::take();
         let temp = tempfile::tempdir().expect("tempdir");
         let fake_bin = temp.path().join("bin");
         let argv_log = temp.path().join("argv.log");
@@ -4430,8 +4435,10 @@ exit 1
 
     #[cfg(unix)]
     #[test]
+    #[serial_test::serial(env)]
     fn system_zfs_gc_runner_falls_back_to_sudo_for_destroy() {
         let _env_lock = ENV_LOCK.lock().expect("environment lock");
+        let _env = crate::test_env::EnvSnapshot::take();
         let temp = tempfile::tempdir().expect("tempdir");
         let fake_bin = temp.path().join("bin");
         let argv_log = temp.path().join("argv.log");
@@ -4460,8 +4467,10 @@ exit 1
 
     #[cfg(unix)]
     #[test]
+    #[serial_test::serial(env)]
     fn system_zfs_gc_runner_requests_exact_authority_values_and_sources() {
         let _env_lock = ENV_LOCK.lock().expect("environment lock");
+        let _env = crate::test_env::EnvSnapshot::take();
         let temp = tempfile::tempdir().expect("tempdir");
         let fake_bin = temp.path().join("bin");
         let argv_log = temp.path().join("argv.log");
@@ -4492,6 +4501,7 @@ exit 1
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn zfs_gc_uses_lifecycle_not_session_or_branch_names() {
         let _log = test_log("lifecycle-not-session-or-branch-name");
         let old = old_zfs_creation_epoch();
@@ -4527,6 +4537,7 @@ exit 1
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn zfs_gc_branch_clone_flag_does_not_authorize_name_only_cleanup() {
         let _log = test_log("branch-clone-flag-not-authority");
         let old = old_zfs_creation_epoch();
@@ -4551,6 +4562,7 @@ exit 1
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn zfs_gc_dataset_prefix_filters_candidates() {
         let _log = test_log("dataset-prefix");
         let old = old_zfs_creation_epoch();
@@ -4590,6 +4602,7 @@ exit 1
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn zfs_gc_apply_destroys_clones_before_snapshots() {
         let _log = test_log("destroy-order");
         let old = old_zfs_creation_epoch();
@@ -4635,6 +4648,7 @@ exit 1
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn zfs_gc_apply_revalidates_authority_before_mutation() {
         let log = write_test_log(
             "apply-revalidates-authority",
@@ -4684,6 +4698,7 @@ exit 1
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn zfs_gc_protects_active_leases_partial_metadata_and_non_ah_names() {
         let _log = test_log("lease-and-ownership-protection");
         let old = old_zfs_creation_epoch();
@@ -4719,6 +4734,7 @@ exit 1
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn zfs_gc_lifecycle_protects_retained_snapshots_until_explicitly_included() {
         let log = write_test_log(
             "retained-lifecycle-protection",
@@ -4757,6 +4773,7 @@ exit 1
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn zfs_gc_ephemeral_branch_named_clone_uses_lifecycle_and_precedes_origin() {
         let log = write_test_log(
             "ephemeral-branch-clone-lifecycle",
@@ -4792,6 +4809,7 @@ exit 1
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn zfs_gc_unknown_lifecycle_is_never_authorized_by_ah_name() {
         let _log = test_log("unknown-lifecycle-name-not-authority");
         let old = old_zfs_creation_epoch();
@@ -4808,6 +4826,7 @@ exit 1
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn zfs_gc_apply_skips_too_recent_resources() {
         let _log = test_log("apply-skips-too-recent");
         let old = old_zfs_creation_epoch();
@@ -4864,6 +4883,7 @@ exit 1
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn zfs_gc_apply_protects_missing_or_unparseable_creation_times() {
         let _log = test_log("apply-protects-missing-unparseable");
         let runner = FakeZfsRunner::default()
@@ -4929,6 +4949,7 @@ exit 1
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn zfs_gc_min_age_zero_still_requires_valid_creation_timestamps() {
         let _log = test_log("min-age-zero");
         let runner = FakeZfsRunner::default()
@@ -4945,6 +4966,7 @@ exit 1
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn zfs_gc_rejects_inherited_authority_without_destructive_commands() {
         let log = write_test_log(
             "inherited-authority-no-command",
@@ -4977,6 +4999,7 @@ exit 1
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn zfs_gc_rejects_default_received_and_duplicate_authority_without_commands() {
         let log = write_test_log(
             "nonlocal-duplicate-authority-no-command",
@@ -5032,6 +5055,7 @@ exit 1
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn zfs_gc_rejects_zero_negative_and_malformed_expiries_without_commands() {
         let log = write_test_log(
             "invalid-expiries-no-command",
@@ -5090,6 +5114,7 @@ exit 1
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn zfs_gc_rejects_clone_origin_identity_mismatch_without_commands() {
         let log = write_test_log(
             "origin-identity-mismatch-no-command",
@@ -5122,6 +5147,7 @@ exit 1
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn zfs_gc_rejects_multiple_clones_for_one_origin_without_commands() {
         let log = write_test_log(
             "multiple-clones-one-origin-no-command",
@@ -5148,6 +5174,7 @@ exit 1
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn zfs_gc_rejects_duplicate_and_ambiguous_list_rows_without_commands() {
         let log = write_test_log(
             "duplicate-ambiguous-list-no-command",
@@ -5177,6 +5204,7 @@ exit 1
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn zfs_gc_protected_clone_makes_shared_origin_closure_non_deletable() {
         let log = write_test_log(
             "protected-clone-shared-origin-no-command",
@@ -5218,6 +5246,7 @@ exit 1
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn zfs_gc_clone_failure_never_attempts_origin_destroy() {
         let log = write_test_log(
             "clone-failure-preserves-origin",
@@ -5245,6 +5274,7 @@ exit 1
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn zfs_gc_min_age_zero_with_valid_timestamp_deletes_exact_pair() {
         let log = write_test_log(
             "min-age-zero-valid-pair",
@@ -5275,6 +5305,7 @@ exit 1
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn retained_include_does_not_bypass_owner_lease_or_age_checks() {
         let log = write_test_log(
             "retained-include-normal-gates",
@@ -5372,6 +5403,7 @@ mod sandbox_job_in_use_tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn starting_points_held_by_sandbox_jobs_are_in_use() {
         let dir = tempfile::tempdir().unwrap();
         for (id, state, sp, branch) in [

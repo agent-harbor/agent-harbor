@@ -302,6 +302,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_private_workload_absent_stdio_never_borrows_invalid_handle() -> Result<()> {
         struct Absent(std::os::windows::io::RawHandle);
         impl AsRawHandle for Absent {
@@ -390,6 +391,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_private_workload_cancellation_and_signal_error_retire_atomic_owner() -> Result<()> {
         use std::os::windows::io::FromRawHandle;
         use windows_sys::Win32::System::Threading::{
@@ -442,6 +444,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_private_workload_retirement_error_keeps_outcome_and_exact_retry() -> Result<()> {
         with_log("pending-outcome-retry", |log| {
             for code in [Some(0), Some(37), Some(130), None] {

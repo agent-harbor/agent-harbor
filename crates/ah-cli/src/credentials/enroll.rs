@@ -543,6 +543,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[serial_test::parallel(env)]
     fn page_contract_parses_and_rejects_unknown_fields() {
         let pages: EnrollmentPages = serde_json::from_str(
             r#"{ "passkey": { "rp_id": "provider.example", "origin": "https://provider.example",
@@ -559,6 +560,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn intent_profiles_resolve_paths_and_refuse_nested_names() {
         // Absolute on this platform: a rooted `/x` is relative to the current
         // drive on Windows, so it is spelled `C:/x` there
@@ -578,6 +580,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn a_profile_without_chromium_data_is_refused() {
         let dir = tempfile::tempdir().unwrap();
         assert!(chromium_user_data_dir(dir.path()).is_err());

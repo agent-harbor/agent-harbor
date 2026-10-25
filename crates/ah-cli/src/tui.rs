@@ -2948,6 +2948,7 @@ mod tests {
     ];
 
     #[test]
+    #[serial_test::parallel(env)]
     fn fs_snapshots_type_parses_documented_agentharborfs_cli_values() {
         for (wire_value, expected) in AGENTHARBORFS_WIRE_VALUES {
             assert_eq!(
@@ -2965,6 +2966,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn fs_snapshots_help_exposes_canonical_agentharborfs_values() {
         // Built on the stack `ah` runs Clap on (`crate::on_ah_main_stack`).
         let possible_values: Vec<String> = crate::on_ah_main_stack(|| {
@@ -2995,6 +2997,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn fs_snapshots_type_serde_preserves_agentharborfs_wire_values() {
         for (wire_value, variant) in AGENTHARBORFS_WIRE_VALUES {
             assert_eq!(
@@ -3012,6 +3015,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn fs_snapshots_type_rejects_accidental_split_agentharborfs_values() {
         for accidental_value in ACCIDENTAL_SPLIT_AGENTHARBORFS_VALUES {
             assert!(
@@ -3222,12 +3226,14 @@ exit 0
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn manual_tmux_attach_command_includes_socket() {
         let cmd = TuiArgs::manual_tmux_attach_command("ah-test", "ah:1");
         assert_eq!(cmd, "tmux -L ah-test attach-session -t ah:1");
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn tmux_post_attach_only_runs_when_launcher_started_inside_tmux() {
         assert!(
             !TuiArgs::should_post_attach_to_tmux(false),
@@ -3243,8 +3249,10 @@ exit 0
     // bash shell-script stub on PATH, which Windows cannot execute as a binary.
     #[cfg(unix)]
     #[test]
+    #[serial_test::serial(env)]
     fn tmux_current_window_target_reads_tmux_display_message() {
         let _env_guard = env_lock().lock().expect("env lock");
+        let _env = crate::test_env::EnvSnapshot::take();
         let (fake_tmux_dir, fake_tmux_log, _path_guard, _fake_log_guard) = setup_fake_tmux();
         let _display_guard =
             EnvVarGuard::set("FAKE_TMUX_DISPLAY_MESSAGE_OUTPUT", "agent-harbor-35:7");
@@ -3267,8 +3275,10 @@ exit 0
     // bash shell-script stub, which Windows cannot execute as a binary.
     #[cfg(unix)]
     #[test]
+    #[serial_test::serial(env)]
     fn create_and_enter_multiplexer_session_outside_tmux_skips_post_attach() {
         let _env_guard = env_lock().lock().expect("env lock");
+        let _env = crate::test_env::EnvSnapshot::take();
         let (fake_tmux_dir, fake_tmux_log, _path_guard, _fake_log_guard) = setup_fake_tmux();
         let _tmux_guard = EnvVarGuard::unset("TMUX");
         let _tmux_pane_guard = EnvVarGuard::unset("TMUX_PANE");
@@ -3325,7 +3335,9 @@ exit 0
 
     #[cfg(unix)]
     #[test]
+    #[serial_test::serial(env)]
     fn create_and_enter_multiplexer_session_inside_tmux_uses_named_session_target() {
+        let _env = crate::test_env::EnvSnapshot::take();
         ci_skip_tracker::skip_in_ci!("Requires TTY for tmux switch-client path");
         // The switch-client code path requires a TTY; nextest captures output
         // so /dev/tty is typically unavailable. Skip when that's the case.
@@ -3414,8 +3426,10 @@ exit 0
     // bash shell-script stub, which Windows cannot execute as a binary.
     #[cfg(unix)]
     #[test]
+    #[serial_test::serial(env)]
     fn create_and_enter_multiplexer_session_inside_tmux_skips_switch_when_target_missing() {
         let _env_guard = env_lock().lock().expect("env lock");
+        let _env = crate::test_env::EnvSnapshot::take();
         let (fake_tmux_dir, fake_tmux_log, _path_guard, _fake_log_guard) = setup_fake_tmux();
         let _display_status_guard = EnvVarGuard::set("FAKE_TMUX_DISPLAY_MESSAGE_STATUS", "1");
         let _display_output_guard = EnvVarGuard::unset("FAKE_TMUX_DISPLAY_MESSAGE_OUTPUT");
@@ -3466,9 +3480,11 @@ exit 0
     }
 
     #[test]
+    #[serial_test::serial(env)]
     #[cfg(unix)]
     fn tmux_binary_from_path_matching_version_prefers_matching_candidate() {
         let _env_guard = env_lock().lock().expect("env lock");
+        let _env = crate::test_env::EnvSnapshot::take();
         let unique = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .expect("valid system time")
@@ -3507,6 +3523,7 @@ exit 0
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn terminal_attach_error_detects_dev_tty_failure() {
         assert!(TuiArgs::is_tmux_terminal_attach_error(
             "open terminal failed: can't use /dev/tty"
@@ -3520,6 +3537,7 @@ exit 0
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn terminal_capability_error_detects_terminfo_failures() {
         assert!(TuiArgs::is_tmux_terminal_capability_error(
             "open terminal failed: terminal does not support clear"
@@ -3533,6 +3551,7 @@ exit 0
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn terminal_tty_error_detects_tty_control_failures() {
         assert!(TuiArgs::is_tmux_tty_attach_error(
             "open terminal failed: can't use /dev/tty"
@@ -3547,6 +3566,7 @@ exit 0
 
     #[cfg(unix)]
     #[test]
+    #[serial_test::parallel(env)]
     fn terminal_attach_unavailable_error_detects_eio() {
         use anyhow::Context as _;
 
@@ -3580,8 +3600,10 @@ exit 0
     // bash shell-script stub, which Windows cannot execute as a binary.
     #[cfg(unix)]
     #[test]
+    #[serial_test::serial(env)]
     fn install_tmux_dashboard_shortcut_sets_global_fallback_and_f1_binding() {
         let _env_guard = env_lock().lock().expect("env lock");
+        let _env = crate::test_env::EnvSnapshot::take();
         let (fake_tmux_dir, fake_tmux_log, _path_guard, _fake_log_guard) = setup_fake_tmux();
 
         let result = TuiArgs::install_tmux_dashboard_shortcut("sess", "1");
@@ -3666,8 +3688,10 @@ exit 0
     // bash shell-script stub, which Windows cannot execute as a binary.
     #[cfg(unix)]
     #[test]
+    #[serial_test::serial(env)]
     fn install_tmux_mouse_bindings_enable_drag_to_select() {
         let _env_guard = env_lock().lock().expect("env lock");
+        let _env = crate::test_env::EnvSnapshot::take();
         let (fake_tmux_dir, fake_tmux_log, _path_guard, _fake_log_guard) = setup_fake_tmux();
 
         let result = TuiArgs::install_tmux_mouse_pane_navigation_bindings("sess");
@@ -3763,8 +3787,10 @@ exit 0
     // bash shell-script stub, which Windows cannot execute as a binary.
     #[cfg(unix)]
     #[test]
+    #[serial_test::serial(env)]
     fn install_truecolor_sets_multiple_entries_when_no_client_attached() {
         let _env_guard = env_lock().lock().expect("env lock");
+        let _env = crate::test_env::EnvSnapshot::take();
         let (fake_tmux_dir, fake_tmux_log, _path_guard, _fake_log_guard) = setup_fake_tmux();
 
         // Simulate running inside a detached tmux session: $TMUX is set (pane
@@ -3831,6 +3857,7 @@ exit 0
     /// Verifies that the dashboard command always starts with the `tui dashboard`
     /// subcommand and never includes `--multiplexer`.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_build_dashboard_command_omits_multiplexer_flag() {
         let args = make_tui_args(None, None, None, Some(TerminalMultiplexer::Tmux));
         let cmd =
@@ -3848,6 +3875,7 @@ exit 0
 
     /// Verifies that `--multiplexer` is omitted when auto-detection is used (None).
     #[test]
+    #[serial_test::parallel(env)]
     fn test_build_dashboard_command_omits_multiplexer_none() {
         // None represents auto-detection (no --multiplexer flag)
         let args = make_tui_args(None, None, None, None);
@@ -3859,6 +3887,7 @@ exit 0
 
     /// Verifies that `--multiplexer` is omitted when the explicit Auto variant is used.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_build_dashboard_command_omits_multiplexer_auto() {
         let args = make_tui_args(None, None, None, Some(TerminalMultiplexer::Auto));
         let cmd =
@@ -3869,6 +3898,7 @@ exit 0
 
     /// Verifies that `--multiplexer` is omitted when no multiplexer is set.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_build_dashboard_command_no_multiplexer_set() {
         let args = make_tui_args(None, None, None, None);
         let cmd =
@@ -3880,6 +3910,7 @@ exit 0
 
     /// Verifies that `--remote-server` is forwarded to the dashboard command.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_build_dashboard_command_includes_remote_server() {
         let args = make_tui_args(Some("https://example.com"), None, None, None);
         let cmd =
@@ -3893,6 +3924,7 @@ exit 0
 
     /// Verifies that `--api-key` is forwarded to the dashboard command.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_build_dashboard_command_includes_api_key() {
         let args = make_tui_args(None, Some("secret-key-123"), None, None);
         let cmd =
@@ -3906,6 +3938,7 @@ exit 0
 
     /// Verifies that `--bearer-token` is forwarded to the dashboard command.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_build_dashboard_command_includes_bearer_token() {
         let args = make_tui_args(None, None, Some("tok_abc"), None);
         let cmd =
@@ -3920,6 +3953,7 @@ exit 0
     /// Verifies that all dashboard-specific flags are forwarded while
     /// `--multiplexer` is still excluded.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_build_dashboard_command_all_flags_combined() {
         let args = make_tui_args(
             Some("https://srv.io"),
@@ -3943,6 +3977,7 @@ exit 0
 
     /// Verifies that valid instance names are accepted by the validator.
     #[test]
+    #[serial_test::parallel(env)]
     fn validate_instance_name_accepts_valid_names() {
         assert!(validate_instance_name("dev").is_ok());
         assert!(validate_instance_name("my-test_1").is_ok());
@@ -3955,6 +3990,7 @@ exit 0
 
     /// Verifies that empty instance names are rejected.
     #[test]
+    #[serial_test::parallel(env)]
     fn validate_instance_name_rejects_empty() {
         let err = validate_instance_name("").unwrap_err();
         assert!(
@@ -3965,6 +4001,7 @@ exit 0
 
     /// Verifies that instance names exceeding the max length are rejected.
     #[test]
+    #[serial_test::parallel(env)]
     fn validate_instance_name_rejects_too_long() {
         let long_name = "a".repeat(MAX_INSTANCE_NAME_LEN + 1);
         let err = validate_instance_name(&long_name).unwrap_err();
@@ -3976,6 +4013,7 @@ exit 0
 
     /// Verifies that instance names with special characters are rejected.
     #[test]
+    #[serial_test::parallel(env)]
     fn validate_instance_name_rejects_special_chars() {
         for bad in &["has space", "foo/bar", "foo.bar", "foo@bar", "café"] {
             let err = validate_instance_name(bad).unwrap_err();
@@ -3990,6 +4028,7 @@ exit 0
 
     /// Verifies that derive_instance_socket produces the correct socket name.
     #[test]
+    #[serial_test::parallel(env)]
     fn derive_instance_socket_with_name() {
         assert_eq!(derive_instance_socket(Some("dev")), "agent-harbor-dev");
         assert_eq!(
@@ -4000,6 +4039,7 @@ exit 0
 
     /// Verifies that derive_instance_socket returns the default when no name is given.
     #[test]
+    #[serial_test::parallel(env)]
     fn derive_instance_socket_without_name() {
         assert_eq!(
             derive_instance_socket(None),
@@ -4011,6 +4051,7 @@ exit 0
 
     /// Verifies that --name is propagated to the dashboard subcommand.
     #[test]
+    #[serial_test::parallel(env)]
     fn build_dashboard_command_propagates_name() {
         let args = make_tui_args_with_name(Some("dev"));
         let cmd =
@@ -4024,6 +4065,7 @@ exit 0
 
     /// Verifies that --name is absent when no instance name is set.
     #[test]
+    #[serial_test::parallel(env)]
     fn build_dashboard_command_omits_name_when_none() {
         let args = make_tui_args_with_name(None);
         let cmd =
@@ -4042,6 +4084,7 @@ exit 0
     /// or the `pid-<PID>` fallback when all 98 numeric slots are occupied
     /// (e.g. from stale tmux sockets left by previous test runs).
     #[test]
+    #[serial_test::parallel(env)]
     fn find_next_available_instance_name_returns_valid_number() {
         let name = find_next_available_instance_name();
         if let Some(pid_str) = name.strip_prefix("pid-") {
@@ -4066,6 +4109,7 @@ exit 0
     /// Verifies that `build_dashboard_command_with_globals` propagates an
     /// auto-generated effective name via `--name`, overriding `self.name`.
     #[test]
+    #[serial_test::parallel(env)]
     fn build_dashboard_command_propagates_auto_name() {
         let args = make_tui_args_with_name(None);
         // Simulate auto-detection providing effective_name = "3".
@@ -4080,6 +4124,7 @@ exit 0
     /// Verifies that an explicit `--name` is overridden by `effective_name`
     /// (auto-generated name takes priority in the call chain).
     #[test]
+    #[serial_test::parallel(env)]
     fn build_dashboard_command_effective_name_overrides_self_name() {
         let args = make_tui_args_with_name(Some("dev"));
         // effective_name = "5" should appear instead of "dev".
@@ -4100,6 +4145,7 @@ exit 0
     /// Verifies that the default dashboard (no --name) uses the default tmux
     /// socket and derives the session name `"agent-harbor"`.
     #[test]
+    #[serial_test::parallel(env)]
     fn default_dashboard_uses_default_socket_and_session() {
         // derive_instance_socket(None) must return the well-known default.
         assert_eq!(
@@ -4127,6 +4173,7 @@ exit 0
     /// Verifies that `--name dev` creates a distinct socket `agent-harbor-dev`
     /// and propagates the name to the dashboard subprocess.
     #[test]
+    #[serial_test::parallel(env)]
     fn named_instance_creates_distinct_socket_and_session() {
         assert_eq!(
             derive_instance_socket(Some("dev")),
@@ -4153,6 +4200,7 @@ exit 0
     /// makes this test environment-independent (works whether or not a real
     /// dashboard is running).
     #[test]
+    #[serial_test::parallel(env)]
     fn auto_detect_skips_when_no_session_exists() {
         let bogus_socket = "ah-test-nonexistent-ds214";
 
@@ -4184,6 +4232,7 @@ exit 0
     /// and mixed case. Asserts all names pass validation, all derived sockets
     /// are unique and non-empty, and all follow the `agent-harbor-<name>` format.
     #[test]
+    #[serial_test::parallel(env)]
     fn fuzz_instance_names_produce_unique_sockets() {
         let corpus = [
             "dev",
@@ -4243,6 +4292,7 @@ exit 0
     /// command containing `tui dashboard` and `--name <name>` for each name in a
     /// hardcoded corpus, and no `--name` when `None` is provided.
     #[test]
+    #[serial_test::parallel(env)]
     fn fuzz_build_dashboard_command_with_random_names() {
         let corpus = [
             "dev",
@@ -4291,6 +4341,7 @@ exit 0
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn startup_scan_discovers_local_repositories_from_configured_paths() {
         let scan_root = tempfile::tempdir().expect("scan root");
         let repo_dir = scan_root.path().join("repo-a");
@@ -4326,6 +4377,7 @@ exit 0
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn startup_scan_can_be_disabled() {
         let scan_root = tempfile::tempdir().expect("scan root");
         let repo_dir = scan_root.path().join("repo-b");
@@ -4355,6 +4407,7 @@ exit 0
     #[tokio::test]
     #[serial_test::serial(env)]
     async fn headless_record_dependencies_do_not_require_default_database() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let invalid_home = tempfile::NamedTempFile::new().expect("invalid AH_HOME file");
         let invalid_home = invalid_home.path().to_string_lossy().to_string();
         let _ah_home_guard = EnvVarGuard::set("AH_HOME", &invalid_home);
@@ -4374,6 +4427,7 @@ exit 0
 
     /// When no CLI flag and no config preference, auto-detection is active.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_is_auto_mode_no_cli_no_config() {
         let args = make_tui_args(None, None, None, None);
         let config = TuiConfig::default();
@@ -4385,6 +4439,7 @@ exit 0
 
     /// Explicit `--multiplexer auto` with no config preference stays in auto mode.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_is_auto_mode_auto_cli_no_config() {
         let args = make_tui_args(None, None, None, Some(TerminalMultiplexer::Auto));
         let config = TuiConfig::default();
@@ -4397,6 +4452,7 @@ exit 0
     /// When CLI is auto but config specifies a concrete multiplexer, auto mode
     /// is disabled in favour of the configured preference.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_is_auto_mode_auto_cli_config_tmux() {
         let args = make_tui_args(None, None, None, Some(TerminalMultiplexer::Auto));
         let config = TuiConfig {
@@ -4411,6 +4467,7 @@ exit 0
 
     /// Config value "auto" does not override auto-detection.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_is_auto_mode_auto_cli_config_auto() {
         let args = make_tui_args(None, None, None, Some(TerminalMultiplexer::Auto));
         let config = TuiConfig {
@@ -4425,6 +4482,7 @@ exit 0
 
     /// An explicit CLI flag always wins, regardless of config.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_is_auto_mode_explicit_cli_overrides_config() {
         let args = make_tui_args(None, None, None, Some(TerminalMultiplexer::Tmux));
         let config = TuiConfig {
@@ -4439,6 +4497,7 @@ exit 0
 
     /// No CLI flag but config specifies zellij: auto mode disabled.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_is_auto_mode_no_cli_config_zellij() {
         let args = make_tui_args(None, None, None, None);
         let config = TuiConfig {
@@ -4453,6 +4512,7 @@ exit 0
 
     /// No CLI flag but config specifies screen: auto mode disabled.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_is_auto_mode_no_cli_config_screen() {
         let args = make_tui_args(None, None, None, None);
         let config = TuiConfig {
@@ -4467,6 +4527,7 @@ exit 0
 
     /// Unrecognized config value falls through to auto-detection.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_is_auto_mode_config_unrecognized_value() {
         let args = make_tui_args(None, None, None, None);
         let config = TuiConfig {
@@ -4481,6 +4542,7 @@ exit 0
 
     /// Config value is case-insensitive (e.g. "Tmux" or "TMUX" should work).
     #[test]
+    #[serial_test::parallel(env)]
     fn test_is_auto_mode_config_case_insensitive() {
         let args = make_tui_args(None, None, None, None);
 
@@ -4514,6 +4576,7 @@ exit 0
     /// Asserting via `as_config_str()` rather than a hand-written list means a
     /// future rename cannot drift the two apart without failing here.
     #[test]
+    #[serial_test::parallel(env)]
     fn fs_snapshots_accepts_documented_spellings() {
         use clap::ValueEnum as _;
 

@@ -324,6 +324,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[serial_test::parallel(env)]
     fn format_bytes_pretty_prints() {
         assert_eq!(format_bytes(0), "0 B");
         assert_eq!(format_bytes(1023), "1023 B");
@@ -333,6 +334,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn expand_tilde_resolves_home() {
         if let Some(home) = dirs::home_dir() {
             assert_eq!(expand_tilde("~/foo"), home.join("foo"));
@@ -342,6 +344,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn entry_from_toml_parses_minimal() {
         let v: toml::Value = toml::from_str(
             r#"
@@ -357,6 +360,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn entry_from_toml_defaults_kind_to_unknown() {
         let v: toml::Value = toml::from_str(r#"path = "/tmp/x""#).unwrap();
         let entry = entry_from_toml("x", &v).expect("parses");

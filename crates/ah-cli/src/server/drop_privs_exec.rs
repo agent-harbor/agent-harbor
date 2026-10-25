@@ -305,6 +305,7 @@ mod tests {
     /// test runs against the current user so we don't depend on a
     /// specific passwd entry being present.
     #[test]
+    #[serial_test::parallel(env)]
     fn supplementary_group_ids_includes_primary_gid() {
         // Probe the current user's name + primary gid.
         let user = std::env::var("USER").unwrap_or_else(|_| "nobody".into());
@@ -322,6 +323,7 @@ mod tests {
     #[test]
     #[serial_test::serial(env)]
     fn target_identity_env_resets_xdg_dirs_to_target_home() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let _home = EnvGuard::set("HOME", "/var/lib/ah/enrollment-daemon");
         let _user = EnvGuard::set("USER", "ah-enroll");
         let _logname = EnvGuard::set("LOGNAME", "ah-enroll");

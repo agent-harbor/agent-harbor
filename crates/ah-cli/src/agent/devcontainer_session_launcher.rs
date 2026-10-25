@@ -632,6 +632,7 @@ mod tests {
     #[test]
     #[serial_test::serial(env)]
     fn validated_starting_point_image_ignores_devcontainer_override() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let log_path = std::env::temp_dir().join(format!(
             "ah-devcontainer-launcher-validated-image-{}.log",
             uuid::Uuid::new_v4()
@@ -670,6 +671,7 @@ mod tests {
     /// `vm_orchestrator = "tart"` would silently dispatch into the
     /// Docker code path.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn rejects_non_devcontainer_orchestrator() {
         let mut spec = sample_spec();
         spec.vm_orchestrator = "tart".to_string();
@@ -683,6 +685,7 @@ mod tests {
     /// in-container enrollment-daemon's redemption path matches the
     /// in-VM one verbatim.
     #[test]
+    #[serial_test::parallel(env)]
     fn builds_bi1_payload_with_jwt_and_fleet_url() {
         let spec = sample_spec();
         let payload = DevcontainerSessionLauncher::build_bootstrap_payload(&spec);
@@ -705,6 +708,7 @@ mod tests {
     /// bootstrap-from-carrier decoder shape (standard base64 alphabet,
     /// padding allowed).
     #[test]
+    #[serial_test::parallel(env)]
     fn encode_payload_env_value_is_standard_base64() {
         let spec = sample_spec();
         let payload = DevcontainerSessionLauncher::build_bootstrap_payload(&spec);
@@ -721,6 +725,7 @@ mod tests {
     /// name, and a `--detach` flag so the container starts in the
     /// background.
     #[test]
+    #[serial_test::parallel(env)]
     fn build_run_argv_carries_env_and_image() {
         let mut spec = sample_spec();
         spec.runtime_env.insert("AH_NIX_DEVSHELL".to_string(), "ci".to_string());
@@ -822,6 +827,7 @@ mod tests {
     /// typically `repo/image:tag` (slashes + colons are illegal in
     /// container names).
     #[test]
+    #[serial_test::parallel(env)]
     fn sanitize_name_replaces_slashes_and_colons() {
         assert_eq!(
             sanitize_name("mcr.microsoft.com/devcontainers/base:ubuntu-24.04"),
@@ -832,6 +838,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn container_name_includes_bootstrap_jti_to_isolate_concurrent_sessions() {
         let first = container_name_for_launch("debian:12-slim", "jti-session-a");
         let second = container_name_for_launch("debian:12-slim", "jti-session-b");
@@ -845,6 +852,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn build_run_argv_uses_distinct_container_names_for_same_image_sessions() {
         let launcher = DevcontainerSessionLauncher::with_runtime("docker");
         let mut first = sample_spec();
@@ -878,6 +886,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     #[cfg(unix)]
     async fn teardown_removes_only_per_launch_container_name() {
         let temp = tempfile::tempdir().expect("tempdir");
@@ -910,6 +919,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     #[cfg(unix)]
     async fn teardown_treats_missing_container_as_idempotent_success() {
         let temp = tempfile::tempdir().expect("tempdir");
@@ -930,6 +940,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     #[cfg(unix)]
     async fn launch_replaces_running_container_before_staging_new_bootstrap_capability() {
         let log_path = {

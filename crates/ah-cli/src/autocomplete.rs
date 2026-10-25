@@ -423,6 +423,7 @@ mod tests {
     /// Triggers are recognized at a token start, which is the start of the row
     /// or just after whitespace or a quote.
     #[test]
+    #[serial_test::parallel(env)]
     fn triggers_are_recognized_at_token_starts() {
         for (line, trigger, needle, start) in [
             ("@edi", Trigger::At, "edi", 0),
@@ -449,6 +450,7 @@ mod tests {
     /// A trigger character in the middle of a token stays literal — the
     /// dashboard does not switch providers mid-token, so neither may we.
     #[test]
+    #[serial_test::parallel(env)]
     fn triggers_mid_token_stay_literal() {
         for line in [
             "src/lib.rs",
@@ -474,6 +476,7 @@ mod tests {
 
     /// The cursor, not the end of the line, bounds the needle.
     #[test]
+    #[serial_test::parallel(env)]
     fn needle_stops_at_the_cursor() {
         let line = "@editor more text";
         let found = extract_token(line, 4).expect("token");
@@ -483,6 +486,7 @@ mod tests {
 
     /// `@` needs at least one character; `/` and `~` do not.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn empty_needle_rules_match_the_dashboard() {
         let cwd = std::env::current_dir().expect("cwd");
         assert!(
@@ -502,6 +506,7 @@ mod tests {
     /// `//` is invalid in the dashboard's UX and must not silently complete to
     /// the filesystem root here.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn double_slash_yields_nothing() {
         let cwd = std::env::current_dir().expect("cwd");
         assert!(candidates(Trigger::Slash, "/", &cwd, 5).await.expect("slash").is_empty());
@@ -510,6 +515,7 @@ mod tests {
     /// Path candidates insert the absolute path, with a trailing `/` marking a
     /// directory so a client can keep the menu open and descend.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn path_candidates_are_absolute_and_mark_directories() {
         let dir = tempfile::tempdir().expect("tempdir");
         let nested = dir.path().join("nested-dir");
@@ -537,6 +543,7 @@ mod tests {
     /// `@` replacements re-include the sigil, because a client replaces the
     /// whole token — the same contract the dashboard's `commit_selection` has.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn workspace_file_replacements_carry_the_at_sigil() {
         let repo = std::env::current_dir().expect("cwd");
         let items = candidates(Trigger::At, "editor.rs", &repo, 25).await.expect("candidates");
@@ -560,6 +567,7 @@ mod tests {
     /// which is what makes `@editor` find `crates/ah-core/src/editor.rs`
     /// instead of some long path that merely contains those letters.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn basename_matches_outrank_incidental_path_matches() {
         let repo = std::env::current_dir().expect("cwd");
         let items = candidates(Trigger::At, "editor.rs", &repo, 5).await.expect("candidates");
@@ -572,6 +580,7 @@ mod tests {
 
     /// Outside a repository `@` yields nothing rather than failing.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn at_completion_outside_a_repository_is_empty() {
         let dir = tempfile::tempdir().expect("tempdir");
         let items = candidates(Trigger::At, "anything", dir.path(), 10).await.expect("candidates");
@@ -580,6 +589,7 @@ mod tests {
 
     /// The `--line`/`--cursor` form reports the span a client must replace.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn resolve_reports_the_replaceable_span() {
         let args = AutocompleteArgs {
             line: Some("please read @editor.rs".to_string()),
@@ -600,6 +610,7 @@ mod tests {
     /// With no active trigger the command reports an inactive completion
     /// rather than an error, so a client can call it on every keystroke.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn resolve_is_inactive_without_a_trigger() {
         let args = AutocompleteArgs {
             line: Some("just some prose".to_string()),
@@ -615,6 +626,7 @@ mod tests {
 
     /// The JSON wire shape is a contract with the editor integrations.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn json_shape_is_camel_case() {
         let completion = Completion {
             trigger: Some("at"),

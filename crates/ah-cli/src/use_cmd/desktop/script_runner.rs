@@ -1131,6 +1131,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_detect_lang_js_default() {
         assert_eq!(detect_lang(None), ScriptLang::JavaScript);
         assert_eq!(detect_lang(Some("script.js")), ScriptLang::JavaScript);
@@ -1138,6 +1139,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_detect_lang_ts() {
         assert_eq!(detect_lang(Some("script.ts")), ScriptLang::TypeScript);
         assert_eq!(detect_lang(Some("script.mts")), ScriptLang::TypeScript);
@@ -1148,6 +1150,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_read_script_from_file() {
         let dir = tempfile::tempdir().unwrap();
         let script_path = dir.path().join("test.js");
@@ -1158,12 +1161,14 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_read_script_missing_file() {
         let result = read_script(Some("/nonexistent/path/script.js"));
         assert!(result.is_err());
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_assemble_script_contains_wrapper() {
         let script = assemble_script(
             "return await desktop.getTree();",
@@ -1185,6 +1190,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_assemble_script_wraps_user_code_in_async() {
         let script = assemble_script("const x = 42;", "http://localhost:4723", "/tmp/art");
         // User code should be inside an async IIFE
@@ -1193,6 +1199,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn desktop_script_defaults_to_root_app_for_tree_sessions() {
         let mut log = TestLog::new("desktop_script_defaults_to_root_app_for_tree_sessions");
         let output_dir = tempfile::tempdir().expect("create output dir");
@@ -1247,6 +1254,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn desktop_script_attaches_to_friendly_running_app_by_pid() {
         let mut log = TestLog::new("desktop_script_attaches_to_friendly_running_app_by_pid");
         let output_dir = tempfile::tempdir().expect("create output dir");
@@ -1319,6 +1327,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn desktop_script_quotes_running_app_names_without_xpath_injection() {
         let mut log =
             TestLog::new("desktop_script_quotes_running_app_names_without_xpath_injection");
@@ -1383,6 +1392,7 @@ return { tree };"#,
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn desktop_script_rejects_ambiguous_running_app_names_and_cleans_root_session() {
         let mut log = TestLog::new(
             "desktop_script_rejects_ambiguous_running_app_names_and_cleans_root_session",
@@ -1438,6 +1448,7 @@ return { tree };"#,
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn desktop_script_rejects_missing_and_empty_running_app_names() {
         let mut log = TestLog::new("desktop_script_rejects_missing_and_empty_running_app_names");
         let output_dir = tempfile::tempdir().expect("create output dir");
@@ -1511,6 +1522,7 @@ return { tree };"#,
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn desktop_script_fails_on_webdriver_error_payloads() {
         let mut log = TestLog::new("desktop_script_fails_on_webdriver_error_payloads");
 
@@ -1580,6 +1592,7 @@ return { tree };"#,
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_scan_artifacts_empty_dir() {
         let dir = tempfile::tempdir().unwrap();
         let manifest = scan_artifacts(dir.path(), "test-session").unwrap();
@@ -1588,6 +1601,7 @@ return { tree };"#,
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_scan_artifacts_with_files() {
         let dir = tempfile::tempdir().unwrap();
 
@@ -1608,12 +1622,14 @@ return { tree };"#,
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_scan_artifacts_nonexistent_dir() {
         let manifest = scan_artifacts(Path::new("/nonexistent/dir"), "test").unwrap();
         assert!(manifest.artifacts.is_empty());
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_classify_artifact() {
         assert_eq!(
             classify_artifact("test.png"),
@@ -1638,6 +1654,7 @@ return { tree };"#,
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_artifact_manifest_deterministic_ordering() {
         let dir = tempfile::tempdir().unwrap();
 
@@ -1652,6 +1669,7 @@ return { tree };"#,
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_script_result_serialization() {
         let result = ScriptResult {
             success: true,
@@ -1675,6 +1693,7 @@ return { tree };"#,
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_indent_user_code() {
         let code = "const x = 1;\nconst y = 2;";
         let indented = indent_user_code(code);

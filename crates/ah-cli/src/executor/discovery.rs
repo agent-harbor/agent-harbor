@@ -462,6 +462,7 @@ mod tests {
     /// Self-Hosted-Fleet M4: `--requires` accepts a catalog name with an
     /// optional version requirement, and refuses anything else by value.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_required_features_accepts_names_and_version_requirements() {
         let parsed =
             parse_required_features(&["os.linux".to_string(), " gpu.cuda@>=12.0 ".to_string()])
@@ -510,6 +511,7 @@ mod tests {
     /// `crates/ah-cli/tests/executor_discovery.rs` drives the real binary;
     /// this pins the two wordings themselves, which is where the remedy lives.
     #[test]
+    #[serial_test::parallel(env)]
     fn the_two_empty_answers_have_different_remedies() {
         let empty = inventory(Vec::new(), FleetEntitlement::Entitled);
         let empty_error = find_executor(&empty, "exec-1").unwrap_err().to_string();
@@ -545,6 +547,7 @@ mod tests {
     /// An unknown id in a non-empty fleet lists the ids that do exist, and an
     /// id missing from a PAGED view says so instead of claiming it is unknown.
     #[test]
+    #[serial_test::parallel(env)]
     fn an_unknown_id_is_reported_against_what_is_visible() {
         let one = inventory(
             vec![executor("exec-linux", linux_zfs())],
@@ -573,6 +576,7 @@ mod tests {
     /// The `list` filters match against the projection's fields, and an
     /// executor whose OS the server does not know is not a wildcard.
     #[test]
+    #[serial_test::parallel(env)]
     fn the_list_filters_read_the_projection() {
         let args = |os: Option<&str>, provider: Option<&str>, entitled: bool| ExecutorListArgs {
             rest: RestTargetArgs::default(),

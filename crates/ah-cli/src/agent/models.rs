@@ -347,6 +347,7 @@ mod tests {
 
     /// Tests ModelInfo builder pattern sets all fields correctly.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_model_info_builder() {
         let model = ModelInfo::new("claude-sonnet-4.5")
             .with_name("Claude Sonnet 4.5")
@@ -363,6 +364,7 @@ mod tests {
 
     /// Verifies ModelsResult serializes to JSON with expected structure.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_models_result_serialization() {
         let result = ModelsResult {
             agent: "claude".to_string(),
@@ -381,6 +383,7 @@ mod tests {
 
     /// Tests format_model_name capitalizes hyphen-separated words.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_format_model_name() {
         let args = AgentModelsArgs {
             agent: AgentSoftware::Claude,
@@ -398,6 +401,7 @@ mod tests {
 
     /// Tests list_models returns valid models for Claude agent.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_list_models_for_claude() {
         let args = AgentModelsArgs {
             agent: AgentSoftware::Claude,
@@ -426,6 +430,7 @@ mod tests {
 
     /// Tests Grok Build model listing uses the deterministic catalog fallback.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_list_models_for_grok() {
         let args = AgentModelsArgs {
             agent: AgentSoftware::Grok,

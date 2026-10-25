@@ -691,6 +691,7 @@ mod tests {
     /// @tag security
     /// @tag unit
     #[test]
+    #[serial_test::parallel(env)]
     fn the_wire_request_admits_no_field_that_chooses_a_queue() {
         let admitted: SupervisorNotifyRequest = serde_json::from_str(
             r#"{"protocol":1,"op":"confirm","artifact":{"kind":"issue_file","file":"a.md"}}"#,
@@ -732,6 +733,7 @@ mod tests {
     /// @tag security
     /// @tag unit
     #[test]
+    #[serial_test::parallel(env)]
     fn a_wire_artifact_name_is_revalidated_by_the_endpoint() {
         assert!(
             WireArtifact::IssueFile {
@@ -770,6 +772,7 @@ mod tests {
     /// @tag security
     /// @tag unit
     #[test]
+    #[serial_test::parallel(env)]
     fn a_request_may_narrow_the_workspace_and_may_not_leave_it() {
         let root = tempfile::tempdir().expect("tempdir");
         let inside = root.path().join("nested").join("deeper");
@@ -804,6 +807,7 @@ mod tests {
     /// @tag agent-notification-channel
     /// @tag unit
     #[test]
+    #[serial_test::parallel(env)]
     fn the_workspace_an_endpoint_is_scoped_to_is_the_enclosing_repository() {
         let root = tempfile::tempdir().expect("tempdir");
         let repo = root.path().join("repo");
@@ -840,7 +844,9 @@ mod tests {
     /// @tag agent-notification-channel
     /// @tag unit
     #[test]
+    #[serial_test::serial(env)]
     fn a_blank_endpoint_variable_counts_as_absent() {
+        let _env = crate::test_env::EnvSnapshot::take();
         // Serialized with the sibling environment tests in this crate by
         // nextest's per-test process model: each test binary thread shares the
         // process, so the guard restores the previous value on drop.

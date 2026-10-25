@@ -162,6 +162,7 @@ mod tests {
     /// AL19 adds the agent-screen collector on Unix, AL13 the browser
     /// collector, the costliest.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn the_daemon_registers_every_provider_api_collector() {
         let registry = ah_credentials::CredentialsConfig::default();
         let dir = tempfile::tempdir().expect("tempdir");

@@ -434,6 +434,7 @@ mod tests {
 "#;
 
     #[test]
+    #[serial_test::parallel(env)]
     fn gate_flags_completed_milestone_with_pending_test() {
         let v = check_file(&parse(COMPLETED_BUT_FAILING));
         assert_eq!(v.len(), 1, "exactly the pending test must be flagged");
@@ -442,6 +443,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn gate_passes_clean_completed_milestone() {
         assert!(
             check_file(&parse(CLEAN)).is_empty(),
@@ -450,6 +452,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn gate_ignores_non_completed_milestones() {
         assert!(
             check_file(&parse(IN_PROGRESS_WITH_PENDING)).is_empty(),
@@ -458,6 +461,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn gate_flags_failing_token() {
         let content = COMPLETED_BUT_FAILING.replace("status: pending", "status: failing");
         let v = check_file(&parse(&content));

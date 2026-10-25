@@ -1336,6 +1336,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[serial_test::parallel(env)]
     fn device_proxy_token_debug_is_redacted() {
         let token = DeviceProxyToken("ahpx_secretvalue".into());
         assert!(!format!("{token:?}").contains("secretvalue"));
@@ -1344,6 +1345,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn default_state_dir_follows_xdg_state_home() {
         let dir = default_state_dir().expect("state dir");
         assert!(dir.ends_with("agent-harbor/llm-proxy"), "{}", dir.display());

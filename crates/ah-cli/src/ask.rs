@@ -777,6 +777,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn deep_research_is_a_separate_flag_from_deep_think() {
         let research = parse(&["--deep-research", "What is Rust's borrow checker?"]);
         assert!(research.deep_research);
@@ -798,6 +799,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn incognito_defaults_to_true_inside_agent_shell_unless_explicitly_overridden() {
         let default_args = parse(&["What is 2+2?"]);
         assert!(!default_args.resolve_incognito_with_env(None));
@@ -820,6 +822,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn deep_research_raises_the_thinking_level_without_overriding_an_explicit_one() {
         let config = AskConfig::default();
         // The documented default: deep research reasons at deep-think depth.
@@ -836,6 +839,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn the_batch_form_parses_and_selects_every_provider() {
         let args = parse(&[
             "--deep-research",
@@ -863,6 +867,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn a_batch_run_writes_one_file_per_provider_and_skips_the_ones_that_failed() {
         let dir = tempfile::tempdir().expect("tempdir");
         let args = parse(&[
@@ -916,6 +921,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn a_custom_filename_template_reaches_the_written_file() {
         let dir = tempfile::tempdir().expect("tempdir");
         let args = parse(&[

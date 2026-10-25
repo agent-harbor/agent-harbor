@@ -199,6 +199,7 @@ mod tests {
     /// CM2 verification: `ah session goal` drives a goal-capable agent (Codex)
     /// into its persistent-objective loop via the (AH loop-driver) mechanism.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_ah_session_goal_drives_supported_agent() {
         let outcome = resolve_session_feature(
             AgentSoftware::Codex,
@@ -228,6 +229,7 @@ mod tests {
     /// lacks the feature reports a clear capability-derived message (agent,
     /// version, feature) and exits non-zero.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_ah_session_feature_unsupported_reports_capability_message() {
         // Copilot has no Plan mode.
         let outcome = resolve_session_feature(AgentSoftware::Copilot, "0.0.339", "plan", "");
@@ -252,6 +254,7 @@ mod tests {
 
     /// Codex Plan mode is launch-time only → a running session cannot switch it.
     #[test]
+    #[serial_test::parallel(env)]
     fn codex_plan_on_running_session_is_launch_time_only() {
         let outcome = resolve_session_feature(AgentSoftware::Codex, "0.128.0", "plan", "");
         match &outcome {
@@ -266,6 +269,7 @@ mod tests {
 
     /// Claude Plan mode has no recorded native entry → EntryUnknown (hard, clear).
     #[test]
+    #[serial_test::parallel(env)]
     fn claude_plan_entry_unknown_is_reported() {
         let outcome = resolve_session_feature(AgentSoftware::Claude, "2.1.77", "plan", "");
         assert!(matches!(

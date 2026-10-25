@@ -3567,6 +3567,7 @@ mod tests {
     /// produces, for every agent that has a writer (Copilot is read-only), so
     /// the two cannot drift apart again (they did for Goose and OpenCode).
     #[test]
+    #[serial_test::parallel(env)]
     fn default_extension_is_the_writers_file_extension() {
         let version = TargetVersion {
             version: "1.2.3".to_string(),
@@ -3712,6 +3713,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn converts_claude_session_file_to_codex_with_existing_infrastructure() {
         let temp = TempDir::new().expect("temp dir");
         let input = temp.path().join(".claude/projects/-tmp-session-file-cli-test/session.jsonl");
@@ -3774,6 +3776,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn converts_claude_session_file_to_antigravity_with_existing_infrastructure() {
         let temp = TempDir::new().expect("temp dir");
         let input = temp.path().join(".claude/projects/-tmp-session-file-cli-test/session.jsonl");
@@ -3832,6 +3835,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn converts_antigravity_session_file_to_claude_with_existing_infrastructure() {
         let temp = TempDir::new().expect("temp dir");
         let input = temp.path().join(
@@ -3891,6 +3895,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn discovers_known_native_session_files_under_directory() {
         let temp = TempDir::new().expect("temp dir");
         let claude = temp.path().join(".claude/projects/proj/session.jsonl");
@@ -3917,6 +3922,7 @@ mod tests {
     /// not refused with `no-events`: the untyped header names the session,
     /// and its bare items become messages and paired tool executions.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn legacy_codex_rollout_without_session_meta_is_read() -> Result<()> {
         let log = SessionFileTestLog::new("codex-legacy-pre-session-meta")?;
         let temp = TempDir::new().context("create legacy Codex fixture")?;
@@ -3998,6 +4004,7 @@ mod tests {
     /// timeline and its `SessionInfo` all carry it; the injected
     /// `<user_instructions>` are not a user prompt.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn legacy_codex_environment_context_names_the_cwd() -> Result<()> {
         let log = SessionFileTestLog::new("codex-legacy-environment-context-cwd")?;
         let temp = TempDir::new().context("create legacy Codex fixture")?;
@@ -4069,6 +4076,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn copilot_events_jsonl_is_discoverable_readable_and_explicitly_read_only() -> Result<()>
     {
         let log = SessionFileTestLog::new("copilot-native-read-only")?;
@@ -4179,6 +4187,7 @@ mod tests {
     /// R2: a SQLite file, a non-JSON first line and a mostly unparseable file
     /// are refused by the sniff; a few bad lines are only counted.
     #[test]
+    #[serial_test::parallel(env)]
     fn jsonl_sniff_refuses_sqlite_non_json_and_mostly_bad_input() {
         let temp = TempDir::new().expect("temp dir");
         let write = |name: &str, bytes: &[u8]| {
@@ -4227,6 +4236,7 @@ mod tests {
     /// <https://learn.microsoft.com/powershell/module/microsoft.powershell.core/about/about_character_encoding>)
     /// is JSONL like any other; a BOM later in the file is a bad line.
     #[test]
+    #[serial_test::parallel(env)]
     fn jsonl_sniff_reads_past_a_leading_bom_only() {
         let temp = TempDir::new().expect("temp dir");
         let path = temp.path().join("bom.jsonl");
@@ -4243,6 +4253,7 @@ mod tests {
 
     /// R2: AntiGravity's sniff refusal points at what R1 accepts.
     #[test]
+    #[serial_test::parallel(env)]
     fn agy_sniff_refusal_names_the_accepted_transcripts() {
         let temp = TempDir::new().expect("temp dir");
         let path = temp.path().join("notes.txt");
@@ -4257,6 +4268,7 @@ mod tests {
 
     /// R2: formats whose native store is SQLite are exempt from sniffing.
     #[test]
+    #[serial_test::parallel(env)]
     fn sqlite_native_stores_are_exempt_from_jsonl_sniffing() {
         assert!(!reads_jsonl(
             SessionFileAgent::Opencode,
@@ -4293,6 +4305,7 @@ mod tests {
     /// session no store holds. With `--agent opencode` it also leaves out the
     /// message and part files of the JSON storage, which are no sessions.
     #[test]
+    #[serial_test::parallel(env)]
     fn opencode_listing_shows_each_session_once() -> Result<()> {
         let log = SessionFileTestLog::new("opencode-listing-dedup")?;
         let temp = TempDir::new()?;
@@ -4358,6 +4371,7 @@ mod tests {
     /// under `transcript_full.jsonl`; one with only `transcript.jsonl` is
     /// listed as a lossy fallback.
     #[test]
+    #[serial_test::parallel(env)]
     fn agy_discovery_reports_each_conversation_once_preferring_the_full_transcript() {
         let temp = TempDir::new().expect("temp dir");
         let brain = temp.path().join(".gemini/antigravity-cli/brain");
@@ -4410,6 +4424,7 @@ mod tests {
     /// from outside the backup (the most recently modified copy). Before the
     /// fix only `brain/` transcripts were listed.
     #[test]
+    #[serial_test::parallel(env)]
     fn agy_discovery_lists_store_only_conversations_once_across_roots() -> Result<()> {
         let log = SessionFileTestLog::new("agy-store-discovery-once-across-roots")?;
         let temp = TempDir::new().expect("temp dir");
@@ -4485,6 +4500,7 @@ mod tests {
     /// with only another agent's files yields nothing, and the convert error
     /// names what the agent accepts (T7).
     #[test]
+    #[serial_test::parallel(env)]
     fn explicit_agent_discovery_excludes_other_agents_and_names_accepted_files() {
         let temp = TempDir::new().expect("temp dir");
         let codex = temp.path().join(".codex/sessions/2026/06/17/rollout-2026-06-17-x.jsonl");
@@ -4516,6 +4532,7 @@ mod tests {
     /// tool output; AntiGravity's positional IDs pair the second call of a
     /// multi-call step with its result too.
     #[test]
+    #[serial_test::parallel(env)]
     fn tool_results_complete_their_calls_in_the_timeline() {
         let event = |entry_type: SessionEntryType| {
             SessionFileEvent::new(
@@ -4577,6 +4594,7 @@ mod tests {
     /// there are calls ahead, so a duplicate result is unpaired instead of
     /// taking a later call's own result, and AntiGravity never waits.
     #[test]
+    #[serial_test::parallel(env)]
     fn early_results_wait_only_for_calls_still_ahead() {
         let event = |entry_type: SessionEntryType| {
             SessionFileEvent::new(
@@ -4677,6 +4695,7 @@ mod tests {
     /// not an orphan, since its call converted. A result whose ID no call of
     /// the events has is still an orphan.
     #[test]
+    #[serial_test::parallel(env)]
     fn f_further_results_of_a_converted_call_are_its_outputs() {
         let event = |entry_type: SessionEntryType| {
             SessionFileEvent::new(
@@ -4749,6 +4768,7 @@ mod tests {
     /// the import writes its frames through
     /// [`crate::session_import::write_frames_to_ahr`].)
     #[test]
+    #[serial_test::parallel(env)]
     fn f_an_imported_timeline_is_written_in_batched_blocks() -> Result<()> {
         let frames: Vec<crate::session_import::ImportFrame> = (0..504u32)
             .map(|index| crate::session_import::ImportFrame {
@@ -4782,6 +4802,7 @@ mod tests {
     /// the later call would take a result that is not its own and lose its
     /// own. The early result is kept apart; the later call keeps its result.
     #[test]
+    #[serial_test::parallel(env)]
     fn results_without_an_id_never_wait() {
         let event = |entry_type: SessionEntryType| {
             SessionFileEvent::new(
@@ -4879,6 +4900,7 @@ mod tests {
     /// first. Before the fix the result completed no call (an orphan whose
     /// output was dropped) and the call kept an empty result.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn class8_a_call_later_in_the_file_pairs_with_its_result() -> Result<()> {
         let log = SessionFileTestLog::new("class8-call-later-in-the-file")?;
         let session = read_claude_fixture("tool-result-before-its-call.jsonl", &log).await?;
@@ -4916,6 +4938,7 @@ mod tests {
     /// outside this file, in the parent's record its
     /// `sourceToolAssistantUUID` names, and is no longer an orphan.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn class8_a_result_whose_call_is_in_another_file_is_kept() -> Result<()> {
         let log = SessionFileTestLog::new("class8-call-in-another-file")?;
         let session = read_claude_fixture("subagent-result-of-a-parent-call.jsonl", &log).await?;
@@ -4986,6 +5009,7 @@ mod tests {
     /// record it names, and is no longer an unexplained orphan. Before the
     /// fix it was an orphan without provenance.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn fsa2m_a_result_whose_call_record_is_outside_the_file_says_so() -> Result<()> {
         let log = SessionFileTestLog::new("fsa2m-call-record-outside-the-file")?;
         let session =
@@ -5051,6 +5075,7 @@ mod tests {
     ///   known;
     /// - the file's last line has no newline, so the same.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn fsa2m_a_result_whose_call_record_is_not_provably_absent_stays_an_orphan() -> Result<()>
     {
         let log = SessionFileTestLog::new("fsa2m-call-record-not-provably-absent")?;
@@ -5116,6 +5141,7 @@ mod tests {
     /// was a known Claude Code record type it was refused with "parsed no
     /// events" (`read:no-events` in the audit).
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn fsa2w_a_metadata_only_transcript_with_an_agent_setting_is_an_empty_session()
     -> Result<()> {
         let log = SessionFileTestLog::new("fsa2w-metadata-only-agent-setting")?;
@@ -5180,6 +5206,7 @@ mod tests {
     /// the fix the reader kept only the first call and the first result, and
     /// dropped the thinking and both texts.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn c2_every_block_of_a_multi_block_record_converts() -> Result<()> {
         let log = SessionFileTestLog::new("c2-multi-block-records")?;
         let session = read_claude_fixture("multi-block-records.jsonl", &log).await?;
@@ -5211,6 +5238,7 @@ mod tests {
     /// gives every block a record of its own and leaves out thinking, which
     /// it never writes; the calls keep their results and their failure.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn c2_multi_block_records_survive_a_claude_code_round_trip() -> Result<()> {
         let log = SessionFileTestLog::new("c2-multi-block-round-trip")?;
         let source = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -5303,6 +5331,7 @@ mod tests {
     /// (`class10_a_pr_link_reaches_the_ahr_beside_the_sessions_identity`).
     /// Before this round the prompt was an `Unknown` event and was lost.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn class10_a_queued_prompt_converts_and_survives_a_round_trip() -> Result<()> {
         let log = SessionFileTestLog::new("class10-queued-command")?;
         let session = read_claude_fixture("queued-command.jsonl", &log).await?;
@@ -5353,6 +5382,7 @@ mod tests {
     /// own header), so a conversion back to a Claude Code transcript does
     /// not carry the link; the AHR is the archive that keeps it.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn class10_a_pr_link_reaches_the_ahr_beside_the_sessions_identity() -> Result<()> {
         let log = SessionFileTestLog::new("class10-pr-link-ahr")?;
         let source = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -5421,6 +5451,7 @@ mod tests {
     /// writer. The system prompt and the encrypted reasoning convert to
     /// nothing. Before this round the search was an `Unknown` event.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn class10_a_grok_backend_tool_call_converts_and_survives_a_round_trip() -> Result<()> {
         let log = SessionFileTestLog::new("class10-grok-backend-tool-call")?;
         let source = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -5469,6 +5500,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn explicit_agent_directory_discovery_ignores_unrelated_files() {
         let temp = TempDir::new().expect("temp dir");
         let session = temp.path().join("session.jsonl");
@@ -5489,6 +5521,7 @@ mod tests {
     /// not the workflow tool's journal beside it, whether an agent is named
     /// or inferred from the path.
     #[test]
+    #[serial_test::parallel(env)]
     fn class9_discovery_leaves_out_the_claude_workflow_journal() {
         let temp = TempDir::new().expect("temp dir");
         let projects = temp.path().join(".claude/projects");
@@ -5519,6 +5552,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn convert_command_accepts_explicit_source_format_for_one_file() {
         let temp = TempDir::new().expect("temp dir");
         let input = temp.path().join("source.jsonl");
@@ -5557,6 +5591,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn summarizes_empty_ahr_file() {
         let temp = TempDir::new().expect("temp dir");
         let ahr = temp.path().join("empty.ahr");
@@ -5573,6 +5608,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn summarizes_raw_ahr_records_that_do_not_decode_to_events() {
         let temp = TempDir::new().expect("temp dir");
         let ahr = temp.path().join("raw-only/events.ahr");
@@ -5600,6 +5636,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn raw_record_json_omits_input_and_output_payloads() {
         let input_record = Record::Input(RecInput::new(10, b"typed-secret".to_vec()));
         let data_record = Record::Data(RecData::new(20, 5, b"terminal output".to_vec()));
@@ -5624,6 +5661,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn rejects_rest_recording_json_as_binary_ahr() {
         let temp = TempDir::new().expect("temp dir");
         let ahr_json = temp.path().join("recording.json");
@@ -5643,6 +5681,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn exports_binary_ahr_session_events_to_codex_session_file() {
         let temp = TempDir::new().expect("temp dir");
         let ahr = temp.path().join("recordings/session-abc/events.ahr");
@@ -5761,6 +5800,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn imports_native_codex_session_file_to_binary_ahr() {
         let temp = TempDir::new().expect("temp dir");
         let input = temp.path().join("source.rollout.jsonl");
@@ -5839,6 +5879,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn import_native_session_refuses_to_overwrite_existing_ahr() {
         let temp = TempDir::new().expect("temp dir");
         let input = temp.path().join("source.rollout.jsonl");
@@ -5866,6 +5907,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn export_rejects_raw_ahr_without_native_timeline_events() {
         let temp = TempDir::new().expect("temp dir");
         let ahr = temp.path().join("recordings/raw-only/events.ahr");

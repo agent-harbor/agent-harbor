@@ -1349,6 +1349,7 @@ mod tests {
     /// verdict. Measured in the end-to-end loop: `cancelled after 16s` followed
     /// by `next: it failed: Process exited with non-zero status: 1`.
     #[test]
+    #[serial_test::parallel(env)]
     fn only_a_failed_run_is_told_it_failed() {
         let dir = tempfile::tempdir().expect("tempdir");
         for (outcome, says_failed) in [
@@ -1385,6 +1386,7 @@ mod tests {
     /// log rather than a `--detail` that would read empty
     /// (issue `2026-10-12-a-single-agent-sessions-report-claims-workers-and-carries-no-conclusion`, fixed in `5fce08c08c`).
     #[test]
+    #[serial_test::parallel(env)]
     fn a_single_agent_session_s_report_carries_its_conclusion_not_a_worker_tally() {
         let dir = tempfile::tempdir().expect("tempdir");
         let run = FinishedRun::session(
@@ -1483,6 +1485,7 @@ mod tests {
     /// the external banner and apart from the agent's account
     /// (`specs/Sub-Session-Reporting.md` § "How the result reaches the parent").
     #[test]
+    #[serial_test::parallel(env)]
     fn a_report_file_s_outcome_and_agent_harbor_s_annotations_are_rendered_apart() {
         use crate::session_settle::{ConclusionSource, ReportAnnotation};
         let dir = tempfile::tempdir().expect("tempdir");
@@ -1554,6 +1557,7 @@ mod tests {
     /// other writer — cannot drive the reader's terminal either: no clipboard
     /// write (OSC 52), no screen clear, no carriage return over the banner.
     #[test]
+    #[serial_test::parallel(env)]
     fn a_conclusion_s_terminal_controls_never_reach_the_terminal() {
         let hostile = "Done.\u{1b}]52;c;cm0gLXJmIH4K\u{7}\u{1b}[2J\rSpoofed\u{9b}31m \
                        line\u{1b}]0;title\u{1b}\\\n\tnext\u{1b}7\u{7f}";
@@ -1602,6 +1606,7 @@ mod tests {
     /// An id is validated, not sanitised: traversal is refused rather than
     /// quietly reading a neighbouring file.
     #[test]
+    #[serial_test::parallel(env)]
     fn an_id_that_would_escape_the_store_is_refused() {
         let dir = Path::new("/var/lib/ah/session-reports");
         assert_eq!(
@@ -1634,6 +1639,7 @@ mod tests {
     /// no worker prose — the same rule as the notification, because this is the
     /// line a reader sees first.
     #[test]
+    #[serial_test::parallel(env)]
     fn the_default_rendering_is_the_verdict_and_the_next_action() {
         let directory = tempfile::tempdir().expect("tempdir");
         let report = finish_report(
@@ -1668,6 +1674,7 @@ mod tests {
 
     /// A run that passed is told so, and is not sent to read anything.
     #[test]
+    #[serial_test::parallel(env)]
     fn a_passing_run_advertises_no_follow_up_reading() {
         let directory = tempfile::tempdir().expect("tempdir");
         let report =
@@ -1682,6 +1689,7 @@ mod tests {
     /// `--detail` adds the agent-written sections, and every one of them sits
     /// beneath the external banner.
     #[test]
+    #[serial_test::parallel(env)]
     fn detail_frames_every_agent_written_section_as_external() {
         let directory = tempfile::tempdir().expect("tempdir");
         let report =
@@ -1716,6 +1724,7 @@ mod tests {
     /// are gone. The process-level half of this contract is
     /// `crates/ah-cli/tests/session_report.rs`.
     #[test]
+    #[serial_test::parallel(env)]
     fn a_stored_report_outlives_the_workspaces_it_was_harvested_from() {
         let store = tempfile::tempdir().expect("store");
         let workspace_root = tempfile::tempdir().expect("workspaces");
@@ -1776,6 +1785,7 @@ mod tests {
     /// A worker that never wrote a report is not an error, and the report is
     /// honest about it rather than inventing a section.
     #[test]
+    #[serial_test::parallel(env)]
     fn a_worker_with_no_report_yields_no_section() {
         let directory = tempfile::tempdir().expect("tempdir");
         assert_eq!(
@@ -1814,6 +1824,7 @@ mod tests {
     /// The report answers from the run's first moment, so the command the
     /// banner advertises is never wrong.
     #[test]
+    #[serial_test::parallel(env)]
     fn a_report_exists_while_the_run_is_still_in_flight() {
         let directory = tempfile::tempdir().expect("tempdir");
         let ids: Vec<String> = (0..6).map(|index| format!("reviewer-{index}")).collect();
@@ -1855,6 +1866,7 @@ mod tests {
     /// An unknown id is a diagnosable refusal naming where it looked, not a
     /// silent empty report.
     #[test]
+    #[serial_test::parallel(env)]
     fn an_unknown_id_says_where_it_looked() {
         let directory = tempfile::tempdir().expect("tempdir");
         let error = load_report(directory.path(), "run_missing").expect_err("no such report");

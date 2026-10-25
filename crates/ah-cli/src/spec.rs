@@ -5971,6 +5971,7 @@ mod tests {
     /// correctly, and every ah-lib case for it passed while the flag was
     /// unreachable from the binary.
     #[test]
+    #[serial_test::parallel(env)]
     fn spec_new_accepts_the_agent_its_own_refusal_message_names() {
         use clap::Parser;
 
@@ -6013,6 +6014,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_apply_agent_prompt_file_resolves_from_relative_project_cwd() {
         let project_dir = Path::new("specs/features");
         let (host_path, child_path) = apply_agent_prompt_paths(project_dir, 4242);
@@ -6046,6 +6048,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_initial_refinement_ledger_contains_project_metadata() {
         let ledger = initial_refinement_ledger(
             "my-project",
@@ -6059,6 +6062,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_record_round_in_ledger_creates_parseable_subsystem_milestone() {
         let tmp = tempfile::tempdir().unwrap();
         let ledger_path = tmp.path().join("demo.milestones.org");
@@ -6115,6 +6119,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_record_round_in_ledger_reuses_subsystem_and_marks_converged_completed() {
         let tmp = tempfile::tempdir().unwrap();
         let ledger_path = tmp.path().join("demo.milestones.org");
@@ -6201,6 +6206,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_read_refinement_ledger_preserves_round_history() {
         let tmp = tempfile::tempdir().unwrap();
         let ledger_path = tmp.path().join("demo.milestones.org");
@@ -6313,6 +6319,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_convergence_requires_all_four_signals() {
         let must_fix_round = RecordedLedgerRound {
             round_number: 1,
@@ -6478,6 +6485,7 @@ mod tests {
     // `--apply-findings` path (`apply_findings_with_agent`'s voice-repair loop),
     // so they are re-pointed at that live collector rather than deleted.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_refine_apply_allows_existing_history_wording_when_diff_is_clean() {
         assert!(
             design_voice_violations(
@@ -6493,6 +6501,7 @@ mod tests {
     // runtime behavior. The lint must NOT fire on them — only on changelog
     // narration of the edit itself.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_refine_apply_allows_design_prose_with_updated_and_fixed() {
         let original = "# Migration\n\n## Live re-home\n\n- Drain anything unsalvageable.\n";
         // The exact line that aborted the dogfood round, plus other common
@@ -6533,6 +6542,7 @@ mod tests {
     // contract, so changing one language's markers means changing this golden
     // list and the TypeScript one, where a reviewer can see both halves.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_refine_apply_still_rejects_edit_narration() {
         let expected: &[&str] = &[
             "previously documented",
@@ -6579,6 +6589,7 @@ mod tests {
     // offending added line paired with the marker it tripped (so the repair
     // prompt can list them all), and nothing for clean prose.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_design_voice_violations_collects_all_flagged_lines() {
         let original = "# S\n\n- Baseline.\n";
         let updated = "# S\n\n- Baseline.\n\
@@ -6606,6 +6617,7 @@ mod tests {
     // emit → parse, including multi-word sections/summaries and empty
     // verdict/rationale (the un-evaluated form).
     #[test]
+    #[serial_test::parallel(env)]
     fn test_findings_org_roundtrip() {
         let findings = vec![
             EvaluatedFinding {
@@ -6648,6 +6660,7 @@ mod tests {
     // deterministic parse and assert the per-finding severities, then assert the
     // emitted findings.org carries the matching `:severity:` drawer values.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_triage_severity_flows_into_findings_org() {
         let triage = "\
 - STATUS: ACCEPT
@@ -6710,6 +6723,7 @@ mod tests {
     // output) still parses — the finding defaults to "unset" rather than
     // hard-erroring — while a sibling block that DOES carry SEVERITY is captured.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_triage_without_severity_defaults_to_unset() {
         let triage = "\
 - STATUS: ACCEPT
@@ -6737,6 +6751,7 @@ mod tests {
     // and cross-spec rationale ("already covered in a sibling spec") parse, and
     // only accepted findings feed the mechanical apply.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_evaluation_org_parses_verdicts_regrade_and_filters_accepted() {
         let doc = "\
 #+TITLE: Refinement findings — OnPremMigration — round 1
@@ -6793,6 +6808,7 @@ mod tests {
     // feeds into `apply_findings_with_agent`, asserting the EXACT set of
     // TriagedFindings that would be applied (not merely a count).
     #[test]
+    #[serial_test::parallel(env)]
     fn test_apply_findings_selects_only_accepted() {
         // Build a crafted evaluation document with a mix of verdicts via the
         // real emitter (round-trips through parse), so the selection is exercised
@@ -6897,6 +6913,7 @@ mod tests {
 
     // An empty accepted set (nothing accepted) is a clean no-op selection.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_apply_findings_empty_when_none_accepted() {
         let findings = vec![
             EvaluatedFinding {
@@ -6935,6 +6952,7 @@ mod tests {
 
     // A typo in a verdict must fail loudly, not silently apply nothing.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_evaluation_org_rejects_unknown_verdict() {
         let doc = "\n* F1: x\n  :PROPERTIES:\n  :finding_id: F1\n  :location: A.md\n  :verdict: maybe\n  :END:\n  Problem: p\n  Instruction: i\n";
         assert!(parse_evaluation_org(doc).unwrap_err().to_string().contains("verdict"));
@@ -6959,6 +6977,7 @@ mod tests {
     /// which asserted the working tree was left dirty but never asserted the
     /// sentinel — the value the ledger actually keeps.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_delivery_no_commit_records_the_sentinel_without_committing() {
         let tmp = tempfile::tempdir().unwrap();
         init_git_repo(tmp.path());
@@ -7014,6 +7033,7 @@ mod tests {
     /// [`DeliveryMode::default`], which is what clap gives the sub-tool when the
     /// loop forwards nothing.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_delivery_commit_default_commits_and_records_the_sha() {
         let tmp = tempfile::tempdir().unwrap();
         init_git_repo(tmp.path());
@@ -7068,6 +7088,7 @@ mod tests {
     /// the round could still be told `commit` — which happens to do the right
     /// thing here, and would not once anything else moved the branch back.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_delivery_branch_commits_on_new_branch() {
         let tmp = tempfile::tempdir().unwrap();
         init_git_repo(tmp.path());
@@ -7140,6 +7161,7 @@ mod tests {
     /// `--delivery branch|pr` derives a deterministic branch name from the
     /// project name plus optional suffix (no wall-clock timestamp).
     #[test]
+    #[serial_test::parallel(env)]
     fn test_delivery_branch_name_is_deterministic() {
         let root = std::path::Path::new("/tmp");
         let mut args = test_refine_args(root, vec![]);
@@ -7152,6 +7174,7 @@ mod tests {
     /// The `Delivery: …` dry-run line reflects the mode; branch/pr also show the
     /// resolved branch name.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_delivery_dry_run_line() {
         let root = std::path::Path::new("/tmp");
         let mut args = test_refine_args(root, vec![]);
@@ -7172,6 +7195,7 @@ mod tests {
 
     /// The rigid `--dry-run` output includes the `Delivery:` line.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_rigid_dry_run_shows_delivery() {
         let tmp = tempfile::tempdir().unwrap();
         init_git_repo(tmp.path());
@@ -7212,6 +7236,7 @@ mod tests {
     /// BEFORE provider discovery: the test configures no reachable provider and
     /// still gets the invariant's message rather than a discovery failure.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn a_rigid_round_that_should_have_routed_to_the_engine_is_refused_not_silently_skipped() {
         let tmp = tempfile::tempdir().unwrap();
         init_git_repo(tmp.path());
@@ -7254,6 +7279,7 @@ mod tests {
     /// missing `gh` degrades gracefully: `prepare_pull_request` prints a fallback
     /// instruction and never panics.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_delivery_pr_creates_branch_and_degrades_without_gh() {
         let tmp = tempfile::tempdir().unwrap();
         init_git_repo(tmp.path());
@@ -7494,6 +7520,7 @@ The `auth_domain_policy` binds a `verified_domain` to a tenant. When \
 `current_org_id` on each session.\n";
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_review_is_on_topic_accepts_review_that_names_external_dependency_specs() {
         // Regression: a rigorous review that engages this bundle's content but names
         // foreign specs only in its mandatory external-dependencies section must be
@@ -7514,6 +7541,7 @@ The `auth_domain_policy` binds a `verified_domain` to a tenant. When \
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_review_is_on_topic_rejects_different_subsystem() {
         // The off-topic guard is preserved: a review entirely about a DIFFERENT
         // subsystem — names only foreign files, engages none of the bundle's
@@ -7534,6 +7562,7 @@ write-off transition.\n";
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_review_is_on_topic_names_own_file_or_stem() {
         let topic = bundle_topic("full-spec", ECP_BUNDLE);
         // Directly naming the bundle's file is on-topic even without shared tokens.
@@ -7549,6 +7578,7 @@ write-off transition.\n";
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_review_is_on_topic_vacuous_when_no_files_named() {
         let topic = bundle_topic("full-spec", ECP_BUNDLE);
         // No `.md` references at all → lenient (on-topic).
@@ -7559,6 +7589,7 @@ write-off transition.\n";
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_bundle_topic_filters_generic_tokens() {
         let topic = bundle_topic("full-spec", ECP_BUNDLE);
         // Distinctive schema identifiers are kept.
@@ -7592,6 +7623,7 @@ write-off transition.\n";
     // Change 3: `--deep-think` is the default review modality. No flag → DeepThink;
     // explicit `--deep-research`/`--instant` still opt in to their modality.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_resolve_review_modality_defaults_to_deep_think() {
         let root = std::path::Path::new("/tmp");
 
@@ -7655,6 +7687,7 @@ write-off transition.\n";
     // reviewer. This test drives `resolve_review_providers` directly with a
     // synthesised gemini browser service plus two local agents.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_with_agents_appends_local_agents_to_explicit_reviewers() {
         use ah_config_types::research::ResearchService;
         let root = std::path::Path::new("/tmp");
@@ -7725,6 +7758,7 @@ write-off transition.\n";
     // plus the full review-prompt instructions — and dispatches NOTHING (the
     // `--browser` selects the engine for browser reviewers and the dry-run shows it.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_dry_run_shows_browser_engine() {
         let root = std::path::Path::new("/tmp");
         let bundle_body =
@@ -7764,6 +7798,7 @@ write-off transition.\n";
 
     // renderer is a pure string function; it never calls query/commit).
     #[test]
+    #[serial_test::parallel(env)]
     fn test_dry_run_renders_dispatches_without_side_effects() {
         let root = std::path::Path::new("/tmp");
         let mut args = test_refine_args(root, vec![]);
@@ -7855,6 +7890,7 @@ write-off transition.\n";
     // any reviewer. A query closure that panics if ever called proves no
     // browser/agent work happened; the ledger stays empty (no rounds recorded).
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_rigid_dry_run_no_dispatch() {
         let tmp = tempfile::tempdir().unwrap();
         init_git_repo(tmp.path());
@@ -7899,6 +7935,7 @@ write-off transition.\n";
     // prompt (as a "## Operator steering guidance" section). Empty leaves both
     // unchanged.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_guidance_flows_into_review_prompt_and_driver_prompt() {
         let reviewer = test_reviewers(&["claude:security"]).pop().unwrap();
 
@@ -7968,6 +8005,7 @@ write-off transition.\n";
     /// behavior belongs to the gate-driven Smart loop, M4). This asserts the
     /// per-mode decision at the smallest seam: `agentic_completion_probe`.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_agentic_completion_probe_is_natural_turn_end_not_ledger_gate() {
         // A gate closure that would report "converged" if it were ever consulted.
         // If the agentic path wired this, a crashed-but-unconverged supervisor
@@ -8001,6 +8039,7 @@ write-off transition.\n";
     /// NATURALLY — and must NOT instruct the default flow to call
     /// `--apply-findings` or to "stop only when the ledger reports convergence".
     #[test]
+    #[serial_test::parallel(env)]
     fn test_agentic_driver_prompt_is_direct_apply_and_natural_turn_end() {
         let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
         // Skip cleanly if the canonical workflow file is not resolvable from the
@@ -8092,6 +8131,7 @@ write-off transition.\n";
     ///    cannot declare a victory the ledger does not support — is pinned on the
     ///    loop side by `ah-lib/tests/refinement-round.test.ts`.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_loop_smart_routes_to_the_fixed_manager_supervised_loop() {
         let tmp = tempfile::tempdir().unwrap();
         init_git_repo(tmp.path());
@@ -8163,6 +8203,7 @@ write-off transition.\n";
     /// ledger root (what the gate is evaluated over). A flag dropped here is a
     /// guardrail that silently stops applying.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_loop_rigid_routes_with_every_guardrail_input() {
         let tmp = tempfile::tempdir().unwrap();
         init_git_repo(tmp.path());
@@ -8239,6 +8280,7 @@ write-off transition.\n";
     /// Asserted on the hand-off because that is where the name is either
     /// forwarded or lost — the loop cannot invent it.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_fixed_loop_campaign_sessions_run_the_named_agent() {
         let tmp = tempfile::tempdir().unwrap();
         init_git_repo(tmp.path());
@@ -8280,6 +8322,7 @@ write-off transition.\n";
     /// HERE — so the loop never falls back to its own hard-coded default and
     /// quietly turns a two-model campaign into a two-persona one.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_routed_campaign_never_leaves_the_roster_to_the_loop() {
         let tmp = tempfile::tempdir().unwrap();
         init_git_repo(tmp.path());
@@ -8331,6 +8374,7 @@ write-off transition.\n";
     /// verdict from the four-signal gate — a loop cannot record a convergence the
     /// ledger does not support.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_spec_record_round_seam_writes_through_the_gate() {
         let tmp = tempfile::tempdir().unwrap();
         init_git_repo(tmp.path());
@@ -8388,6 +8432,7 @@ write-off transition.\n";
     /// converges via `subsystem_has_converged` / `refinement_ledger_fully_converged`
     /// — WITHOUT weakening the gate.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_review_only_records_rounds_and_drives_convergence() {
         let tmp = tempfile::tempdir().unwrap();
         init_git_repo(tmp.path());
@@ -8479,6 +8524,7 @@ write-off transition.\n";
     /// path's two-reviewer floor), so a single clean reviewer can never spoof a
     /// converged review round.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_review_only_refuses_single_clean_reviewer() {
         let tmp = tempfile::tempdir().unwrap();
         init_git_repo(tmp.path());
@@ -8520,6 +8566,7 @@ write-off transition.\n";
     /// any prompt that mentions the word, so it counts that reviewer's
     /// dispatches and nothing else.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn a_stub_review_is_recorded_unreadable_not_clean() {
         let log = write_spec_test_log("a_stub_review_is_recorded_unreadable_not_clean", "");
         let tmp = tempfile::tempdir().unwrap();
@@ -8600,6 +8647,7 @@ write-off transition.\n";
     /// review prompt with its line breaks removed. It is long and on-topic, so
     /// neither the length floor nor the off-topic filter catches it.
     #[test]
+    #[serial_test::parallel(env)]
     fn an_answer_that_echoes_the_prompt_is_not_a_review() {
         let prompt = "# External Design Review\n\nYou are a rigorous, skeptical design reviewer \
                       looking at ONE subsystem of a larger system. Review ONLY the bundle named \
@@ -8627,6 +8675,7 @@ write-off transition.\n";
     /// DISCRIMINATING: with the probe taken from the prompt instead of the
     /// answer, the first assertion fails.
     #[test]
+    #[serial_test::parallel(env)]
     fn an_echo_missing_the_prompt_heading_is_still_refused() {
         let prompt = render_review_prompt(
             "# Architecture\n\n## Reliability\n\nKeep the first release simple.\n",
@@ -8654,6 +8703,7 @@ write-off transition.\n";
     /// document are the campaign's only record of what was rejected and why, and
     /// the next round's judge needs them to tell a repeat from a new finding.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn review_only_keeps_every_rounds_reviews_and_findings() {
         let log = write_spec_test_log("review_only_keeps_every_rounds_reviews_and_findings", "");
         let hint = spec_test_log_hint(&log);
@@ -8711,6 +8761,7 @@ write-off transition.\n";
     /// (seen live: `Frame Challenge`, the prompt's heading) is not an answer;
     /// the lens moves on to the next provider.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn a_frame_challenge_answer_that_is_its_own_prompt_heading_is_skipped() {
         let tmp = tempfile::tempdir().unwrap();
         let providers: Vec<provider_discovery::Provider> =
@@ -8756,6 +8807,7 @@ write-off transition.\n";
     /// answers for the one it kept, and a provider that hung held the round
     /// until its timeout.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn the_frame_challenge_asks_providers_in_turn_until_one_answers() {
         let tmp = tempfile::tempdir().unwrap();
         let providers: Vec<provider_discovery::Provider> =
@@ -8806,6 +8858,7 @@ write-off transition.\n";
     /// campaign's modality: the primed evaluator judges the findings, so a
     /// second deep-think answer per reviewer bought nothing but time.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn review_only_triages_at_instant_depth() {
         let tmp = tempfile::tempdir().unwrap();
         init_git_repo(tmp.path());
@@ -8868,6 +8921,7 @@ write-off transition.\n";
     /// read with `ah --repo`, so the omission produced a review of the wrong
     /// documents filed under the right subsystem.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn a_named_bundle_without_bundle_configuration_is_refused() {
         let tmp = tempfile::tempdir().unwrap();
         init_git_repo(tmp.path());
@@ -8906,6 +8960,7 @@ write-off transition.\n";
     /// file, because a packer that drops an unmatched pattern silently ships a
     /// bundle without the document a reviewer was meant to read.
     #[test]
+    #[serial_test::parallel(env)]
     fn a_bundle_pattern_that_matches_nothing_is_refused() {
         let tmp = tempfile::tempdir().unwrap();
         init_git_repo(tmp.path());
@@ -8937,6 +8992,7 @@ write-off transition.\n";
     /// no `--project-name`, no `--output-dir`, no `--repo`, and none of the
     /// roster, modality, profile, timeout, round cap or delivery the operator set.
     #[test]
+    #[serial_test::parallel(env)]
     fn the_supervisor_is_given_the_operators_review_command_and_limits() {
         let tmp = tempfile::tempdir().unwrap();
         init_git_repo(tmp.path());
@@ -8999,6 +9055,7 @@ write-off transition.\n";
     /// side forwards; with none, the server's `ah ask` default of 120 seconds
     /// cut off every deep-think review.
     #[test]
+    #[serial_test::parallel(env)]
     fn a_fixed_loop_always_forwards_a_review_timeout() {
         let tmp = tempfile::tempdir().unwrap();
         let mut args = test_refine_args(tmp.path(), vec!["mock:security", "mock:sre"]);
@@ -9042,6 +9099,7 @@ write-off transition.\n";
     /// dry run tells the two apart without a provider: the review sub-tool
     /// previews its dispatches, the campaign renders a driver prompt.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn review_only_under_the_default_loop_is_the_review_sub_tool() {
         let tmp = tempfile::tempdir().unwrap();
         init_git_repo(tmp.path());
@@ -9065,6 +9123,7 @@ write-off transition.\n";
     /// the default is `Smart` and that a Smart `SpecRefineArgs` no longer bails
     /// reserved through the shared dispatch, covering the consolidate default path.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_consolidate_default_loop_smart_does_not_bail() {
         let args = SpecConsolidateArgs {
             bundle_glob: None,
@@ -9099,6 +9158,7 @@ write-off transition.\n";
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_resolve_refinement_bundles_uses_project_repo_root_for_configured_bundles() {
         let tmp = tempfile::tempdir().unwrap();
         init_git_repo(tmp.path());
@@ -9164,6 +9224,7 @@ write-off transition.\n";
     /// run with different working-copy isolation, a different consent boundary,
     /// or against a ledger the front-end did not create.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_supervisor_campaign_handoff_forwards_every_launch_knob() {
         let tmp = tempfile::tempdir().unwrap();
         init_git_repo(tmp.path());
@@ -9251,6 +9312,7 @@ write-off transition.\n";
     /// engine-resolved default would clobber every inner command's own
     /// `[manager] auto-answer` precedence chain.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_supervisor_campaign_handoff_omits_an_unset_consent_boundary() {
         let tmp = tempfile::tempdir().unwrap();
         init_git_repo(tmp.path());
@@ -9534,6 +9596,7 @@ write-off transition.\n";
     /// the rounds are recorded — not on an in-memory verdict — because
     /// `:status: completed` is what `ah plan`'s admission gate admits on.
     #[test]
+    #[serial_test::parallel(env)]
     fn the_convergence_gate_parity_fixture_holds_for_the_native_gate() {
         for case in parity_fixture().cases {
             let tmp = tempfile::tempdir().unwrap();
@@ -9653,6 +9716,7 @@ write-off transition.\n";
     /// and `packages/workflow-sdk/tests/ledger.test.ts`, which reads the floor
     /// from the GENERATED view of this same module.
     #[test]
+    #[serial_test::parallel(env)]
     fn the_native_gate_enforces_the_shared_reviewer_floor() {
         let rounds = MIN_SURVIVED_RE_REVIEWS;
         let measured_floor = (0..8)
@@ -9667,6 +9731,7 @@ write-off transition.\n";
 
     /// And the streak floor, measured the same way.
     #[test]
+    #[serial_test::parallel(env)]
     fn the_native_gate_enforces_the_shared_survived_re_review_floor() {
         let measured_floor = (0..8)
             .find(|rounds| native_gate_accepts(*rounds, MIN_CLEAN_INDEPENDENT_REVIEWERS))
@@ -9690,6 +9755,7 @@ write-off transition.\n";
     /// `run_review_only_with_query` and this fails — both rounds record 0 and the
     /// second stamps `completed`.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn review_only_measures_the_frame_challenge_instead_of_asserting_zero() {
         let tmp = tempfile::tempdir().unwrap();
         init_git_repo(tmp.path());
@@ -9769,6 +9835,7 @@ write-off transition.\n";
     /// `frame_challenge_open_count` gives an answer nobody could read. Zero would
     /// make "we never asked" a vote for "the frame survives scrutiny".
     #[test]
+    #[serial_test::parallel(env)]
     fn an_unmeasured_frame_challenge_records_an_open_challenge() {
         let record = LedgerRoundRecord::review_round(
             vec!["mock:alpha".to_string(), "mock:beta".to_string()],
@@ -9870,6 +9937,7 @@ write-off transition.\n";
     /// DISCRIMINATING: filter this writer's roster by `clean_reviewers` and the
     /// dirty reviewer disappears from the assertion below.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn a_read_and_dirty_reviewer_is_named_in_the_durable_reviewers_field() {
         let tmp = tempfile::tempdir().unwrap();
         init_git_repo(tmp.path());
@@ -9932,6 +10000,7 @@ write-off transition.\n";
     /// frame survives still converges. The fix measures the signal; it does not
     /// simply block every review-only round.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn review_only_with_a_surviving_frame_still_converges() {
         let tmp = tempfile::tempdir().unwrap();
         init_git_repo(tmp.path());
@@ -9982,6 +10051,7 @@ write-off transition.\n";
     /// DISCRIMINATING: restore the early `return TriageOutcome::Unreadable(...)`
     /// and `findings()` is empty here.
     #[test]
+    #[serial_test::parallel(env)]
     fn a_malformed_accept_block_keeps_the_findings_that_did_parse() {
         let mixed = "- STATUS: ACCEPT\n  SEVERITY: high\n  LOCATION: Architecture.md\n  \
                      SECTION: Reliability\n  SUMMARY: Define retry budgets.\n  \
@@ -10021,6 +10091,7 @@ write-off transition.\n";
     /// DISCRIMINATING: with the pre-M25 discard, the recorded round carries
     /// `new_must_fix_count: 0`.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn a_half_legible_triage_records_the_findings_it_did_state() {
         let tmp = tempfile::tempdir().unwrap();
         init_git_repo(tmp.path());
@@ -10109,6 +10180,7 @@ write-off transition.\n";
     /// `clean_independent_reviewers >= 2`. It is an invariant guard worth
     /// keeping and it is NOT evidence for any fix.
     #[test]
+    #[serial_test::parallel(env)]
     fn no_sequence_of_unreadable_verdicts_stamps_completed_into_the_ledger() {
         let tmp = tempfile::tempdir().unwrap();
         let bundle_name = "full-spec";
@@ -10149,6 +10221,7 @@ write-off transition.\n";
     /// STATUS, and still accepts a genuine no-findings verdict — so the fix does
     /// not simply make everything unreadable.
     #[test]
+    #[serial_test::parallel(env)]
     fn triage_distinguishes_read_with_no_findings_from_unreadable() {
         let prose = "The bundle looks fine to me. I have no concerns about the design.";
         let outcome = parse_triaged_findings(prose);
@@ -10195,6 +10268,7 @@ write-off transition.\n";
     /// DISCRIMINATING: with the reflow fallback removed, every assertion on the
     /// collapsed inputs fails with an unreadable outcome.
     #[test]
+    #[serial_test::parallel(env)]
     fn a_newline_collapsed_triage_answer_still_parses() {
         // No whitespace at all between a value and the next key, bullets gone.
         let glued = "STATUS: ACCEPTSEVERITY: highLOCATION: spec/A.mdSECTION: §6 Leases\
@@ -10243,6 +10317,7 @@ write-off transition.\n";
     /// Seen live in a round-3 review-only run. DISCRIMINATING: without the
     /// placeholder check the first assertion fails with one "finding".
     #[test]
+    #[serial_test::parallel(env)]
     fn an_echoed_triage_template_is_not_a_finding() {
         let echoed = "Un-primed TriageJudge each finding against the current subsystem bundle \
                       without assuming it is already covered.Return one item per finding in \
@@ -10283,6 +10358,7 @@ write-off transition.\n";
     /// DISCRIMINATING: with a single triage attempt, the first (failing) answer
     /// ends the round with an error and no findings document is written.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn a_failed_triage_query_is_retried_within_its_budget() {
         let tmp = tempfile::tempdir().unwrap();
         init_git_repo(tmp.path());
@@ -10367,6 +10443,7 @@ write-off transition.\n";
     /// DISCRIMINATING: with only the first-attempt file considered, the stub
     /// fails the substance check and nothing is reused.
     #[test]
+    #[serial_test::parallel(env)]
     fn reuse_prefers_the_retry_answer_over_a_stub_first_attempt() {
         let tmp = tempfile::tempdir().unwrap();
         let bundle_content = "# File: Architecture.md\n\nReliability section.\n";
@@ -10440,6 +10517,7 @@ write-off transition.\n";
     /// DISCRIMINATING: without reuse, the query double panics on the first
     /// review prompt.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn reuse_reviews_resumes_a_round_from_the_reviews_on_disk() {
         let tmp = tempfile::tempdir().unwrap();
         init_git_repo(tmp.path());
@@ -10540,6 +10618,7 @@ write-off transition.\n";
 
     /// An unreadable frame-challenge answer is ONE open challenge, not zero.
     #[test]
+    #[serial_test::parallel(env)]
     fn an_unreadable_frame_challenge_is_an_open_challenge() {
         assert_eq!(frame_challenge_open_count(r#"{"openChallenges": []}"#), 0);
         assert_eq!(
@@ -10623,6 +10702,7 @@ write-off transition.\n";
     /// Asserted on the durable `:status:` rather than an in-memory count,
     /// because the ledger file is what `ah plan`'s admission gate reads.
     #[test]
+    #[serial_test::parallel(env)]
     fn an_unreadable_spec_verdict_never_advances_the_durable_gate() {
         assert_eq!(
             unreadable_verdict_campaign_status(RefinementDomain::Spec, 4),
@@ -10632,6 +10712,7 @@ write-off transition.\n";
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn an_unreadable_research_verdict_never_advances_the_durable_gate() {
         assert_eq!(
             unreadable_verdict_campaign_status(RefinementDomain::Research, 4),
@@ -10641,6 +10722,7 @@ write-off transition.\n";
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn an_unreadable_plan_verdict_never_advances_the_durable_gate() {
         assert_eq!(
             unreadable_verdict_campaign_status(RefinementDomain::Plan, 4),
@@ -10669,6 +10751,7 @@ write-off transition.\n";
     /// `subsystem_has_converged` and the durable status here becomes
     /// `completed`.
     #[test]
+    #[serial_test::parallel(env)]
     fn the_native_gate_refuses_a_campaign_that_never_found_anything() {
         let tmp = tempfile::tempdir().unwrap();
         let bundle_name = "full-spec";
@@ -10726,6 +10809,7 @@ write-off transition.\n";
     /// converges anything, which would pass every case in the parity fixture and
     /// stall every real campaign.
     #[test]
+    #[serial_test::parallel(env)]
     fn the_native_gate_converges_a_campaign_that_found_something() {
         let tmp = tempfile::tempdir().unwrap();
         let bundle_name = "full-spec";
@@ -10774,6 +10858,7 @@ write-off transition.\n";
     /// whether it produced one recently, and "recently" is the reading that
     /// quietly re-opens the hole.
     #[test]
+    #[serial_test::parallel(env)]
     fn the_findings_floor_reads_the_whole_history_not_the_streak() {
         let tmp = tempfile::tempdir().unwrap();
         let bundle_name = "full-spec";
@@ -10816,6 +10901,7 @@ write-off transition.\n";
     /// readable converge in every domain, so those tests cannot pass merely by
     /// never converging anything.
     #[test]
+    #[serial_test::parallel(env)]
     fn a_campaign_whose_verdicts_are_all_readable_converges_in_every_domain() {
         for domain in RefinementDomain::ALL {
             let tmp = tempfile::tempdir().unwrap();
@@ -10869,6 +10955,7 @@ write-off transition.\n";
     /// all three domains to the SPEC router would satisfy the first and be a
     /// research campaign recording into a spec ledger.
     #[test]
+    #[serial_test::parallel(env)]
     fn every_refinement_domain_routes_to_its_own_workflow() {
         let mut workflows = std::collections::HashSet::new();
         let mut ledgers = std::collections::HashSet::new();

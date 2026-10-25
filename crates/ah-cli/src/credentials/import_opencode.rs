@@ -455,6 +455,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn a_proxy_store_imports_every_servable_login_under_suffixed_names() {
         let plan = plan_import(entries(), "work", true, true);
         let names: Vec<(&str, AgentSoftware)> = plan
@@ -480,6 +481,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn elsewhere_rotating_logins_are_skipped_and_a_single_login_keeps_its_name() {
         let plan = plan_import(entries(), "work", true, false);
         let names: Vec<&str> = plan.accounts.iter().map(|planned| planned.name.as_str()).collect();
@@ -501,6 +503,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn logins_are_read_from_the_environment_first_then_the_files() {
         let temp = tempfile::tempdir().expect("tempdir");
         let missing = temp.path().join("missing/auth.json");

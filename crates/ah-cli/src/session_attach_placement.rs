@@ -380,6 +380,7 @@ mod tests {
     /// The pane runs the plain attach addressed at the server the user named,
     /// quoted for a shell, and nothing that could carry a credential.
     #[test]
+    #[serial_test::parallel(env)]
     fn the_pane_runs_the_plain_attach_with_the_server() {
         let command = pane_attach_command(
             Path::new("/opt/ah dir/ah"),
@@ -409,6 +410,7 @@ mod tests {
     /// Without a server the pane resolves the session locally, as this
     /// terminal would have.
     #[test]
+    #[serial_test::parallel(env)]
     fn without_a_server_the_pane_attaches_locally() {
         let command = pane_attach_command(Path::new("/bin/ah"), None, false, None, "s-1");
         assert_eq!(command, "/bin/ah session attach -- s-1");
@@ -416,6 +418,7 @@ mod tests {
 
     /// A hostile session id stays one argument.
     #[test]
+    #[serial_test::parallel(env)]
     fn a_hostile_session_id_is_one_argument() {
         let command = pane_attach_command(Path::new("/bin/ah"), None, false, None, "x; rm -rf ~ #");
         let argv = shell_words::split(&command).expect("valid");
@@ -423,6 +426,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn split_spellings_map_onto_split_modes() {
         assert_eq!(SplitMode::from(AttachSplit::None), SplitMode::None);
         assert_eq!(
@@ -450,6 +454,7 @@ mod tests {
     /// An explicit credential or share token is refused rather than dropped
     /// silently or put on the pane's command line.
     #[test]
+    #[serial_test::parallel(env)]
     fn explicit_credentials_are_refused() {
         for extra in [
             &["--split", "none", "--api-key", "k", "s-1"][..],
@@ -469,6 +474,7 @@ mod tests {
     /// otherwise, `--executor` only with `--running`, `--title` only with a
     /// single placement.
     #[test]
+    #[serial_test::parallel(env)]
     fn flags_parse_as_specified() {
         use clap::Parser;
         #[derive(clap::Parser)]

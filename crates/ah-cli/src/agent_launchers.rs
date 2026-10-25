@@ -3319,6 +3319,7 @@ mod tests {
     /// no daemon database or no device id hands it none of them. All values
     /// are invented.
     #[test]
+    #[serial_test::parallel(env)]
     fn the_capture_wrapper_records_limits_only_for_a_stored_account() {
         let dir = tempfile::tempdir().expect("tempdir");
         let database = dir.path().join("daemon.sqlite");
@@ -3445,6 +3446,7 @@ mod tests {
     /// cannot parse, so the spelling the wrapper is given must parse back to
     /// the same agent for every agent a launch can run.
     #[test]
+    #[serial_test::parallel(env)]
     fn every_agent_spelling_handed_to_the_limit_recorder_parses_back() {
         for agent in AgentSoftware::all() {
             assert_eq!(
@@ -3462,6 +3464,7 @@ mod tests {
     /// only: macOS file systems refuse such names.)
     #[cfg(target_os = "linux")]
     #[test]
+    #[serial_test::parallel(env)]
     fn a_daemon_database_whose_path_is_not_utf8_records_nothing() {
         use std::os::unix::ffi::OsStrExt as _;
         let dir = tempfile::tempdir().expect("tempdir");
@@ -3484,6 +3487,7 @@ mod tests {
     /// line names that agent, and its stored account, and nothing else
     /// differs. The three agents the operator checks live are spelled out.
     #[test]
+    #[serial_test::parallel(env)]
     fn every_agents_wrapper_line_names_that_agent_for_the_limit_recorder() {
         let dir = tempfile::tempdir().expect("tempdir");
         let database = dir.path().join("daemon.sqlite");
@@ -3535,6 +3539,7 @@ mod tests {
     /// capability is minted for the qualified account, and not at all
     /// without a stored account or a device id.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn a_sandboxed_launch_hands_the_wrapper_the_ingest_sink_and_never_the_database() {
         use ah_server::rpc::client::SessionIngestCapability;
         let token = "invented-ingest-token-al2c";
@@ -3656,6 +3661,7 @@ mod tests {
     /// session it names, explicitly, since the wrapper would otherwise read a
     /// scrubbed `AH_SESSION_ID` — never as part of the child command.
     #[test]
+    #[serial_test::parallel(env)]
     fn the_monitor_bootstrap_goes_to_the_wrapper_before_the_child_command() {
         let capability = ah_agents::notification_capability::notification_capability(
             &ah_core::AgentType::ClaudeCode,
@@ -3709,6 +3715,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn the_proxy_note_goes_to_the_wrapper_before_the_child_command() {
         let spec = ah_domain_types::proxy_note::ProxyNoteSpec {
             agent: "goose".into(),
@@ -3781,6 +3788,7 @@ mod tests {
     /// @tag cli
     /// @tag unit
     #[test]
+    #[serial_test::parallel(env)]
     fn test_the_launcher_macro_threads_branch_and_role_for_every_generated_agent() {
         /// One (command spelling, generated type, agent) row, asserted in full.
         macro_rules! assert_threads_branch_and_role {
@@ -3900,6 +3908,7 @@ mod tests {
     /// @tag cli
     /// @tag unit
     #[test]
+    #[serial_test::parallel(env)]
     fn test_role_selects_the_registered_system_prompt_and_an_unknown_role_fails_loudly() {
         let parse = |role: &str| {
             let matches = <ClaudeArgs as clap::Args>::augment_args(clap::Command::new("probe"))
@@ -3994,6 +4003,7 @@ mod tests {
     /// @tag cli
     /// @tag unit
     #[test]
+    #[serial_test::parallel(env)]
     fn test_the_no_record_reexec_respects_a_two_word_subcommand() {
         let (_program, args) = crate::on_ah_main_stack(move || {
             build_no_record_command_from_args_at(
@@ -4086,6 +4096,7 @@ mod tests {
     /// @tag cli
     /// @tag unit
     #[test]
+    #[serial_test::parallel(env)]
     fn test_the_no_record_reexec_lands_after_the_subcommand_behind_global_flags() {
         let tail = [
             "--branch",
@@ -4185,6 +4196,7 @@ mod tests {
     /// @tag session-supervision
     /// @spec specs/Agent-Session-Supervision.md#4-reconciliation-and-exclusive-recovery
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_session_supervision_current_direct_launcher_owns_recorded_child_lifetime() {
         let (polled_tx, polled_rx) = tokio::sync::oneshot::channel();
         let (release_tx, release_rx) = tokio::sync::oneshot::channel();
@@ -4394,6 +4406,7 @@ mod tests {
     #[test]
     #[serial_test::serial(env)]
     fn native_shim_discovery_resolves_the_host_platform_artifact() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let _shim_env = EnvGuard::unset("AH_CMDTRACE_SHIM_PATH");
         let _shim_env_alt = EnvGuard::unset("AH_COMMAND_TRACE_SHIM");
         let (_dir, proxy_bin, shim_path) = plant_proxy_tree_with_shim();
@@ -4413,6 +4426,7 @@ mod tests {
     #[test]
     #[serial_test::serial(env)]
     fn request_capture_wrapper_discovers_native_shim_without_env_override() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let (_dir, proxy_bin, shim_path) = plant_proxy_tree_with_shim();
         let _capture = EnvGuard::set("AH_REQUEST_CAPTURE", "required");
         let _active = EnvGuard::unset("AH_REQUEST_CAPTURE_ACTIVE");
@@ -4445,6 +4459,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn no_record_command_with_ah_bin_drops_original_argv0() {
         let log = write_test_log(
             "no-record-command-ah-bin-argv0",
@@ -4485,6 +4500,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn no_record_command_without_ah_bin_uses_current_executable_not_argv0() {
         let log = write_test_log(
             "no-record-command-current-executable-fallback",
@@ -4515,6 +4531,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn owned_ah_command_pins_program_and_recursive_environment_to_one_path() {
         let log = write_test_log(
             "owned-ah-command-pins-program-and-environment",
@@ -4540,6 +4557,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    #[serial_test::parallel(env)]
     fn owned_ah_command_preserves_non_utf8_executable_bytes() {
         use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
 
@@ -4571,6 +4589,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    #[serial_test::parallel(env)]
     fn recording_recursion_rejects_non_utf8_ah_bin_without_lossy_execution() {
         use std::os::unix::ffi::OsStringExt as _;
 
@@ -4594,6 +4613,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    #[serial_test::parallel(env)]
     fn review_accepted_report_wrapper_exits_zero_and_cleans_child_process_tree() {
         let log = write_test_log(
             "review-accepted-report-wrapper-cleanup",
@@ -4654,6 +4674,7 @@ mod tests {
     #[test]
     #[serial_test::serial(env)]
     fn cursor_recording_forwards_mock_protocol_environment() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let _endpoint = EnvGuard::set("CURSOR_API_ENDPOINT", "http://127.0.0.1:12345");
         let _token = EnvGuard::set("CURSOR_AUTH_TOKEN", "test-token");
         let _force_file = EnvGuard::set("AH_CURSOR_FORCE_FILE_CREDENTIALS", "1");
@@ -4671,6 +4692,7 @@ mod tests {
     #[test]
     #[serial_test::serial(env)]
     fn codex_recording_forwards_proxy_environment_without_cursor_environment() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let _endpoint = EnvGuard::set("CURSOR_API_ENDPOINT", "http://127.0.0.1:12345");
         let _openai_base = EnvGuard::set("OPENAI_BASE_URL", "http://127.0.0.1:23456/");
         let _openai_key = EnvGuard::set("OPENAI_API_KEY", "test-openai-key");
@@ -4689,6 +4711,7 @@ mod tests {
     #[test]
     #[serial_test::serial(env)]
     fn recording_infrastructure_env_forwards_private_daemon_endpoint() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let _pid = EnvGuard::set("AH_DAEMON_PID_FILE", "/tmp/review-run/server.pid");
         let _control = EnvGuard::set("AH_DAEMON_CONTROL_SOCK", "/tmp/review-run/daemon.sock");
         let _socket_dir = EnvGuard::set("AH_SOCKET_DIR", "/tmp/review-run");
@@ -4720,6 +4743,7 @@ mod tests {
     #[test]
     #[serial_test::serial(env)]
     fn recording_infrastructure_forwards_complete_request_capture_contract() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let capture_env = [
             ("AH_REQUEST_CAPTURE", "required"),
             ("AH_REQUEST_CAPTURE_BACKEND", "http://192.0.2.10:18081"),
@@ -4781,6 +4805,7 @@ mod tests {
     #[test]
     #[serial_test::serial(env)]
     fn sub_session_reporting_recorder_captures_parent_before_reexec() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let log = write_test_log(
             "reporting-launch-context",
             "parent resolution before recorder re-exec\n",
@@ -4846,6 +4871,7 @@ mod tests {
     #[test]
     #[serial_test::serial(env)]
     fn recording_infrastructure_env_for_session_forwards_recorder_session_id() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let log = write_test_log(
             "recording-infrastructure-session-id",
             "verifies recorded children inherit the recorder-owned session id used as a remote parent alias\n",
@@ -4889,6 +4915,7 @@ mod tests {
     #[test]
     #[serial_test::serial(env)]
     fn computed_recording_path_honors_ah_home() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let log = write_test_log(
             "computed-recording-path-ah-home",
             "verifies direct launcher fallback recordings stay inside isolated AH_HOME\n",
@@ -4925,6 +4952,7 @@ mod tests {
     #[test]
     #[serial_test::serial(env)]
     fn computed_recording_path_prefers_recordings_dir_over_ah_home() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let log = write_test_log(
             "computed-recording-path-recordings-dir",
             "verifies explicit AH_RECORDINGS_DIR wins over AH_HOME for direct launcher recordings\n",
@@ -4960,6 +4988,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn detach_summary_titles_a_prompt_file_launch_with_its_first_line() {
         let dir = tempfile::tempdir().expect("tempdir");
         let file = dir.path().join("task.md");
@@ -4988,6 +5017,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn detach_summary_shortens_a_long_first_line() {
         let line = "é".repeat(DETACH_TITLE_MAX_CHARS + 40);
         let title = detach_summary(Some(&line), None, "claude");
@@ -4997,6 +5027,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    #[serial_test::parallel(env)]
     fn detach_summary_never_reads_a_pipe_given_as_the_prompt_file() {
         let dir = tempfile::tempdir().expect("tempdir");
         let fifo = dir.path().join("prompt.fifo");
@@ -5019,6 +5050,7 @@ mod tests {
     #[test]
     #[serial_test::serial(env)]
     fn recording_task_prompt_prefers_environment_label_over_prompt_file_body() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let log = write_test_log(
             "recording-task-prompt-prefers-env",
             "verifies review-provided task labels avoid exposing the full prompt-file body in metadata\n",
@@ -5049,6 +5081,7 @@ mod tests {
     #[test]
     #[serial_test::serial(env)]
     fn recording_workspace_provider_reads_environment_label() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let log = write_test_log(
             "recording-workspace-provider-env",
             "verifies review-provided workspace provider labels reach RecordArgs metadata\n",
@@ -5073,6 +5106,7 @@ mod tests {
     #[test]
     #[serial_test::serial(env)]
     fn copilot_recording_forwards_custom_provider_environment() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let _base = EnvGuard::set("COPILOT_PROVIDER_BASE_URL", "http://127.0.0.1:12345/v1");
         let _kind = EnvGuard::set("COPILOT_PROVIDER_TYPE", "openai");
         let _key = EnvGuard::set("COPILOT_PROVIDER_API_KEY", "test-key");
@@ -5093,6 +5127,7 @@ mod tests {
     #[test]
     #[serial_test::serial(env)]
     fn claude_recording_forwards_mock_protocol_environment() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let _base = EnvGuard::set("ANTHROPIC_BASE_URL", "http://127.0.0.1:12345");
         let _key = EnvGuard::set("ANTHROPIC_API_KEY", "test-key-main_agent");
         let _traffic = EnvGuard::set("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1");
@@ -5105,6 +5140,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn recording_backend_keeps_full_recorder_when_hooks_need_snapshot_ipc() {
         // Non-headless calls always resolve to the full recorder — no
         // platform exception applies because interactive sessions have a
@@ -5142,6 +5178,7 @@ mod tests {
     #[test]
     #[serial_test::serial(env)]
     fn recording_task_manager_socket_uses_existing_dashboard_socket() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let _socket = EnvGuard::set("AH_TASK_MANAGER_SOCKET", "/tmp/ah-dashboard.sock");
 
         assert_eq!(
@@ -5153,6 +5190,7 @@ mod tests {
     #[test]
     #[serial_test::serial(env)]
     fn recording_task_manager_socket_defaults_to_daemon_socket() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let _socket = EnvGuard::unset("AH_TASK_MANAGER_SOCKET");
 
         assert_eq!(
@@ -5164,6 +5202,7 @@ mod tests {
     #[test]
     #[serial_test::serial(env)]
     fn no_monitoring_disables_daemon_session_reporting() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let _socket = EnvGuard::set("AH_TASK_MANAGER_SOCKET", "/tmp/ah-dashboard.sock");
 
         assert_eq!(recording_task_manager_socket(false), None);
@@ -5172,6 +5211,7 @@ mod tests {
     #[test]
     #[serial_test::serial(env)]
     fn request_capture_default_routes_cover_supported_agent_hosts() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let _backend = EnvGuard::unset("AH_REQUEST_CAPTURE_BACKEND");
 
         let claude = request_capture_default_routes(AgentSoftware::Claude);
@@ -5213,6 +5253,7 @@ mod tests {
     #[test]
     #[serial_test::serial(env)]
     fn request_capture_default_routes_keep_grok_oauth_forward_only_with_backend() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let _backend = EnvGuard::set("AH_REQUEST_CAPTURE_BACKEND", "http://127.0.0.1:18080");
 
         let grok = request_capture_default_routes(AgentSoftware::Grok);
@@ -5241,6 +5282,7 @@ mod tests {
     #[test]
     #[serial_test::serial(env)]
     fn request_capture_backend_override_routes_antigravity_without_process_env() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let log = write_test_log(
             "request-capture-antigravity-backend-override",
             "checking explicit AntiGravity backend routing\n",
@@ -5275,6 +5317,7 @@ mod tests {
     #[test]
     #[serial_test::serial(env)]
     fn request_capture_wrapper_uses_recorder_notification_socket() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let socket = std::env::temp_dir().join("agent-harbor-test-events.sock");
         let socket = socket.to_string_lossy().to_string();
         let _capture = EnvGuard::set("AH_REQUEST_CAPTURE", "required");
@@ -5313,6 +5356,7 @@ mod tests {
     #[test]
     #[serial_test::serial(env)]
     fn request_capture_wrapper_threads_request_recorder_tee_flags() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let _capture = EnvGuard::set("AH_REQUEST_CAPTURE", "required");
         let _active = EnvGuard::unset("AH_REQUEST_CAPTURE_ACTIVE");
         let existing_file = existing_test_file();
@@ -5361,6 +5405,7 @@ mod tests {
     #[test]
     #[serial_test::serial(env)]
     fn request_capture_wrapper_omits_agent_version_when_unknown() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let _capture = EnvGuard::set("AH_REQUEST_CAPTURE", "required");
         let _active = EnvGuard::unset("AH_REQUEST_CAPTURE_ACTIVE");
         let existing_file = existing_test_file();
@@ -5398,6 +5443,7 @@ mod tests {
     #[test]
     #[serial_test::serial(env)]
     fn request_capture_wrapper_keeps_the_shim_quiet_unless_asked() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let existing_file = existing_test_file();
         let _proxy = EnvGuard::set("AH_LLM_API_PROXY_BIN", &existing_file);
         let _shim = EnvGuard::set("AH_CMDTRACE_SHIM_PATH", &existing_file);
@@ -5446,6 +5492,7 @@ mod tests {
     #[test]
     #[serial_test::serial(env)]
     fn request_capture_wrapper_keeps_codex_websockets_interceptable() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let _capture = EnvGuard::set("AH_REQUEST_CAPTURE", "required");
         let _active = EnvGuard::unset("AH_REQUEST_CAPTURE_ACTIVE");
         let existing_file = existing_test_file();
@@ -5538,6 +5585,7 @@ mod tests {
     #[test]
     #[serial_test::serial(env)]
     fn request_capture_wrapper_keeps_native_codex_auth() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let _capture = EnvGuard::set("AH_REQUEST_CAPTURE", "required");
         let _active = EnvGuard::unset("AH_REQUEST_CAPTURE_ACTIVE");
         let existing_file = existing_test_file();
@@ -5603,6 +5651,7 @@ mod tests {
     #[test]
     #[serial_test::serial(env)]
     fn configured_llm_api_proxy_must_exist() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let dir = tempfile::tempdir().expect("tempdir");
         // Named as the program is on this platform (`llm-api-proxy.exe` on
         // Windows, where a bare name resolves to its `.exe` as `Command`
@@ -5635,6 +5684,7 @@ mod tests {
     #[test]
     #[serial_test::serial(env)]
     fn request_capture_wrapper_allows_codex_test_api_key_override() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let _capture = EnvGuard::set("AH_REQUEST_CAPTURE", "required");
         let _active = EnvGuard::unset("AH_REQUEST_CAPTURE_ACTIVE");
         let existing_file = existing_test_file();
@@ -5678,6 +5728,7 @@ mod tests {
     #[test]
     #[serial_test::serial(env)]
     fn request_capture_wrapper_threads_secret_shielding_flags() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let _capture = EnvGuard::set("AH_REQUEST_CAPTURE", "required");
         let _active = EnvGuard::unset("AH_REQUEST_CAPTURE_ACTIVE");
         let existing_file = existing_test_file();
@@ -5750,6 +5801,7 @@ mod tests {
     #[test]
     #[serial_test::serial(env)]
     fn session_trust_class_flag_follows_the_grant_marker() {
+        let _env = crate::test_env::EnvSnapshot::take();
         use ah_config_types::session_trust::SessionTrustClass;
 
         let _mode = EnvGuard::set("AH_SECRET_SHIELD_MODE", "on");
@@ -5810,6 +5862,7 @@ mod tests {
     #[test]
     #[serial_test::serial(env)]
     fn secret_shielding_launch_args_off_is_empty() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let _mode = EnvGuard::unset("AH_SECRET_SHIELD_MODE");
         assert!(secret_shielding_launch_args().is_empty());
         let _off = EnvGuard::set("AH_SECRET_SHIELD_MODE", "off");
@@ -5825,6 +5878,7 @@ mod tests {
     #[test]
     #[serial_test::serial(env)]
     fn secret_shielding_config_exports_round_trip_to_launch_args() {
+        let _env = crate::test_env::EnvSnapshot::take();
         use ah_config_types::secret_shielding::{
             SecretShieldMode, SecretShieldingConfig, SecretSource,
         };
@@ -5897,6 +5951,7 @@ mod tests {
     #[test]
     #[serial_test::serial(env)]
     fn recording_notification_socket_prefers_existing_notification_socket() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let socket = std::env::temp_dir().join("agent-harbor-existing-events.sock");
         let socket = socket.to_string_lossy().to_string();
         let _socket = EnvGuard::set("AH_NOTIFICATION_SOCKET", &socket);
@@ -5911,6 +5966,7 @@ mod tests {
     #[test]
     #[serial_test::serial(env)]
     fn request_capture_wrapper_uses_short_default_notification_socket() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let _capture = EnvGuard::set("AH_REQUEST_CAPTURE", "required");
         let _active = EnvGuard::unset("AH_REQUEST_CAPTURE_ACTIVE");
         let existing_file = existing_test_file();
@@ -5963,6 +6019,7 @@ mod tests {
     #[test]
     #[serial_test::serial(env)]
     fn request_capture_wrapper_uses_agent_specific_ca_injection() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let _capture = EnvGuard::set("AH_REQUEST_CAPTURE", "required");
         let _active = EnvGuard::unset("AH_REQUEST_CAPTURE_ACTIVE");
         let existing_file = existing_test_file();
@@ -5997,6 +6054,7 @@ mod tests {
     #[test]
     #[serial_test::serial(env)]
     fn request_capture_wrapper_uses_node_connect_shim_for_node_agents() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let _capture = EnvGuard::set("AH_REQUEST_CAPTURE", "required");
         let _active = EnvGuard::unset("AH_REQUEST_CAPTURE_ACTIVE");
         let existing_file = existing_test_file();
@@ -6038,6 +6096,7 @@ mod tests {
     #[test]
     #[serial_test::serial(env)]
     fn request_capture_wrapper_applies_cursor_transport_to_acp_nested_agent() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let _capture = EnvGuard::set("AH_REQUEST_CAPTURE", "required");
         let _active = EnvGuard::unset("AH_REQUEST_CAPTURE_ACTIVE");
         let existing_file = existing_test_file();
@@ -6087,6 +6146,7 @@ mod tests {
     #[test]
     #[serial_test::serial(env)]
     fn request_capture_wrapper_uses_grok_native_redirect_and_curl_ca() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let _capture = EnvGuard::set("AH_REQUEST_CAPTURE", "required");
         let _active = EnvGuard::unset("AH_REQUEST_CAPTURE_ACTIVE");
         let existing_file = existing_test_file();
@@ -6164,6 +6224,7 @@ mod tests {
     #[test]
     #[serial_test::serial(env)]
     fn request_capture_wrapper_routes_antigravity_through_connect_proxy() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let _capture = EnvGuard::set("AH_REQUEST_CAPTURE", "required");
         let _active = EnvGuard::unset("AH_REQUEST_CAPTURE_ACTIVE");
         let existing_file = existing_test_file();
@@ -6237,6 +6298,7 @@ mod tests {
     #[test]
     #[serial_test::serial(env)]
     fn request_capture_wrapper_keeps_native_redirect_for_claude_wrapper_chain() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let _capture = EnvGuard::set("AH_REQUEST_CAPTURE", "required");
         let _active = EnvGuard::unset("AH_REQUEST_CAPTURE_ACTIVE");
         let existing_file = existing_test_file();
@@ -6281,6 +6343,7 @@ mod tests {
     #[test]
     #[serial_test::serial(env)]
     fn request_capture_wrapper_injects_codex_specific_ca_env() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let _capture = EnvGuard::set("AH_REQUEST_CAPTURE", "required");
         let _active = EnvGuard::unset("AH_REQUEST_CAPTURE_ACTIVE");
         let existing_file = existing_test_file();
@@ -6315,6 +6378,7 @@ mod tests {
     #[test]
     #[serial_test::serial(env)]
     fn request_capture_wrapper_passes_custom_upstream_ca_when_configured() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let temp = tempfile::NamedTempFile::new().expect("temp upstream ca");
         let upstream_ca = temp.path().to_string_lossy().to_string();
         let _capture = EnvGuard::set("AH_REQUEST_CAPTURE", "required");
@@ -6382,6 +6446,7 @@ mod tests {
     #[test]
     #[serial_test::serial(env)]
     fn secret_shielding_effective_config_activates_from_layered_config() {
+        let _env = crate::test_env::EnvSnapshot::take();
         use ah_config_types::secret_shielding::SecretShieldMode;
 
         let (_home, _home_guard) = isolated_config_home();
@@ -6437,6 +6502,7 @@ from-files = [".env"]
     #[test]
     #[serial_test::serial(env)]
     fn secret_shielding_cli_override_wins_scalar_and_accumulates_sources() {
+        let _env = crate::test_env::EnvSnapshot::take();
         use ah_config_types::secret_shielding::{
             SecretShieldMode, SecretShieldingConfig, SecretSource,
         };
@@ -6504,6 +6570,7 @@ values = ["from-config"]
     #[test]
     #[serial_test::serial(env)]
     fn secret_shielding_agent_start_path_exports_from_config() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let (_home, _home_guard) = isolated_config_home();
         let repo = write_repo_secret_shielding(
             r#"

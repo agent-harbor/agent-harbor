@@ -606,6 +606,7 @@ mod tests {
     /// "Unit tests for round-robin selection: cycles through N accounts in order,
     /// wraps around, skips inactive accounts."
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_round_robin_cycles_through_accounts() {
         let temp_dir = TempDir::new().unwrap();
         setup_storage(&temp_dir).await;
@@ -649,6 +650,7 @@ mod tests {
     /// Note: Inactive accounts should be filtered out BEFORE calling select_credential.
     /// This test verifies that the selection works correctly with pre-filtered accounts.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_round_robin_uses_only_active_accounts() {
         let temp_dir = TempDir::new().unwrap();
         setup_storage(&temp_dir).await;
@@ -680,6 +682,7 @@ mod tests {
 
     /// Test: Single account is used directly without rotation.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_single_account_no_rotation() {
         let temp_dir = TempDir::new().unwrap();
         setup_storage(&temp_dir).await;
@@ -706,6 +709,7 @@ mod tests {
     /// Verifies M9 Verification Requirement 3:
     /// "Unit tests for highest-limit selection: picks account with most remaining quota"
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_highest_limit_picks_highest_remaining() {
         let temp_dir = TempDir::new().unwrap();
         setup_storage(&temp_dir).await;
@@ -736,6 +740,7 @@ mod tests {
     /// "Unit tests for tie-breaking in highest-limit: equal quotas resolved by
     /// least-recently-used."
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_highest_limit_tie_breaking_by_lru() {
         let temp_dir = TempDir::new().unwrap();
         setup_storage(&temp_dir).await;
@@ -769,6 +774,7 @@ mod tests {
     /// "Unit tests for highest-limit selection: ... falls back to round-robin
     /// when no limit data available."
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_highest_limit_fallback_to_round_robin() {
         let temp_dir = TempDir::new().unwrap();
         setup_storage(&temp_dir).await;
@@ -809,6 +815,7 @@ mod tests {
 
     /// Test: Accounts with limit data preferred over those without.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_highest_limit_prefers_accounts_with_data() {
         let temp_dir = TempDir::new().unwrap();
         setup_storage(&temp_dir).await;
@@ -835,6 +842,7 @@ mod tests {
 
     /// Test: Default strategy uses most recently used.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_default_strategy_uses_most_recent() {
         let temp_dir = TempDir::new().unwrap();
         setup_storage(&temp_dir).await;
@@ -873,6 +881,7 @@ mod tests {
 
     /// Test: Empty accounts returns error.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_empty_accounts_error() {
         let temp_dir = TempDir::new().unwrap();
         setup_storage(&temp_dir).await;
@@ -887,6 +896,7 @@ mod tests {
 
     /// Test: peek_round_robin_selection doesn't advance state.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_peek_does_not_advance() {
         let temp_dir = TempDir::new().unwrap();
         setup_storage(&temp_dir).await;
@@ -920,6 +930,7 @@ mod tests {
     /// telemetry differentiates them (the no-adapter-yet case that's
     /// realistic today).
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_auto_picks_an_active_account_with_no_telemetry() {
         let temp_dir = TempDir::new().unwrap();
         setup_storage(&temp_dir).await;
@@ -963,6 +974,7 @@ mod tests {
     /// `score_account` unit test for the same property at the integration
     /// (whole-selector) layer.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_auto_prefers_high_headroom_account_when_telemetry_present() {
         let temp_dir = TempDir::new().unwrap();
         setup_storage(&temp_dir).await;
@@ -1002,6 +1014,7 @@ mod tests {
     /// window). Surfaces the dedicated `PolicyFallbackMostRecentlyUsed`
     /// reason so operators can tell the failure mode at a glance.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_auto_falls_back_to_mru_when_policy_excludes_every_candidate() {
         let temp_dir = TempDir::new().unwrap();
         setup_storage(&temp_dir).await;
@@ -1034,6 +1047,7 @@ mod tests {
     /// returned reason is `OnlyAccount` regardless of strategy. Pins
     /// that Auto doesn't change the single-account fast path.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_auto_short_circuits_single_account_to_only_account_reason() {
         let temp_dir = TempDir::new().unwrap();
         setup_storage(&temp_dir).await;
@@ -1199,6 +1213,7 @@ mod tests {
         /// and the `PolicyFallbackMostRecentlyUsed` fallback, and honour
         /// `preferred-accounts`.
         #[tokio::test]
+        #[serial_test::parallel(env)]
         async fn test_selection_respects_repo_policy_across_only_account_and_mru_fallback() {
             let log = TestLog::new(
                 "test_selection_respects_repo_policy_across_only_account_and_mru_fallback",

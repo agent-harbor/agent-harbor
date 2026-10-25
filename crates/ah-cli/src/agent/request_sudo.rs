@@ -75,7 +75,9 @@ mod tests {
     use super::*;
 
     #[test]
+    #[serial_test::serial(env)]
     fn unset_socket_denies_nonzero() {
+        let _env = crate::test_env::EnvSnapshot::take();
         // With no broker socket, request_sudo must fail closed (non-zero).
         let prev = std::env::var("AH_SUDO_SOCKET").ok();
         std::env::remove_var("AH_SUDO_SOCKET");

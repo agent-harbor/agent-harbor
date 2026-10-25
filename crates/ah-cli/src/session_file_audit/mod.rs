@@ -271,6 +271,7 @@ mod tests {
     /// process (nextest), so changing this process's crash handling is
     /// contained.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn audit_parent_keeps_crash_dumps_away_and_still_reports_errors() {
         #[cfg(windows)]
         {

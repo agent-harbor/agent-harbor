@@ -1600,6 +1600,7 @@ mod tests {
     /// reference that reaches the unfenced path all fail with
     /// `credentials_refused` and never run the agent without its credentials.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn a_credential_reference_is_redeemed_before_the_agent_runs_or_the_run_is_refused() {
         let log = create_test_log("credential-reference-redemption");
         let db = ah_local_db::Database::open_in_memory().await.expect("in-memory db");
@@ -1752,6 +1753,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn dispatch_get_session_diff_returns_fixture() {
         let svc = MockBranchService::new();
         svc.install_session_diff(
@@ -1783,6 +1785,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn dispatch_read_session_file_returns_fixture() {
         let svc = MockBranchService::new();
         svc.install_session_file(
@@ -1816,6 +1819,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn dispatch_unknown_session_returns_not_found() {
         let svc = MockBranchService::new();
         let resp = dispatch(
@@ -1832,6 +1836,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn dispatch_stream_session_events_returns_not_implemented() {
         let svc = MockBranchService::new();
         let resp = dispatch(
@@ -1850,6 +1855,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn dispatch_heartbeat_records_call() {
         let svc = MockBranchService::new();
         let resp = dispatch(
@@ -1864,6 +1870,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn dispatch_goodbye_records_call() {
         let svc = MockBranchService::new();
         let resp = dispatch(
@@ -1883,6 +1890,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn dispatch_write_branch_file_round_trips_bytes() {
         let svc = MockBranchService::new();
         use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
@@ -1908,6 +1916,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn dispatch_execute_agent_preserves_host_session_id() {
         let svc = MockBranchService::new();
         let resp = dispatch(
@@ -1944,6 +1953,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn dispatch_until_peer_open_cancels_execute_agent_on_peer_close() {
         let log_path = create_test_log("dispatch-cancels-execute-agent-on-peer-close");
         let svc = BlockingExecuteAgentService::default();
@@ -1985,6 +1995,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn pull_rpc_activity_stays_active_until_execute_agent_finishes() {
         let log_path = create_test_log("pull-rpc-activity-execute-agent");
         let activity = Arc::new(Mutex::new(EnrollmentActivity::default()));

@@ -76,6 +76,7 @@ mod tests {
     use ah_manager_agent::decision::{ConsentBoundary, consent_boundary_from_categories};
 
     #[test]
+    #[serial_test::parallel(env)]
     fn explicit_set_wins_over_engine_default() {
         // An explicit CLI/env/config set is used verbatim regardless of engine.
         let explicit = Some(vec![AutoAnswerCategory::Questions]);
@@ -90,6 +91,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn explicit_none_is_honored_not_overridden() {
         // `--auto-answer none` (an explicit empty-set shorthand) must not fall
         // through to the engine default even under agent-harbor.
@@ -101,6 +103,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn engine_default_all_for_orchestrated_none_for_native() {
         assert_eq!(
             resolve_auto_answer(None, TaskExecutorEngine::AgentHarbor),
@@ -117,6 +120,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn resolved_default_compiles_to_expected_boundary() {
         // agent-harbor default → all → every gated flag on.
         let ah = resolve_auto_answer(None, TaskExecutorEngine::AgentHarbor);
