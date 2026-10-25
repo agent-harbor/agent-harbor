@@ -10,7 +10,6 @@
 use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 use tokio::process::Command;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -462,78 +461,63 @@ where
     best.map(|(_, index)| index)
 }
 
-/// How long to wait for a binary to answer `--version` before giving up on it.
-/// A version probe is only a best-effort hint for choosing among installed
-/// binaries, so a binary that does not answer quickly must not stall a launch.
-const VERSION_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long a candidate's `--version` may take while choosing among several
+/// installed binaries. The version only ranks candidates, so a slow one is not
+/// waited on for long: a native build answers in milliseconds and an npm shim
+/// in a second or two on a cold cache.
+const RESOLUTION_VERSION_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
 fn read_semver_triplet(binary_path: &Path) -> Option<(u64, u64, u64)> {
-    let version_output = probe_version_output(binary_path)?;
+    read_semver_triplet_within(binary_path, RESOLUTION_VERSION_PROBE_TIMEOUT)
+}
+
+/// The `X.Y.Z` a candidate's `--version` reports, or `None` when its version is
+/// unknown.
+///
+/// The probe is bounded by `timeout` and killed, with its process group, when
+/// it does not answer ([`ah_proc_contain::bounded_output::output_within`]):
+/// an unbounded probe of a binary whose `--version` never returns (observed
+/// with a Homebrew `codex`) hung every launch that resolved it. A candidate
+/// whose probe fails or times out is ranked as "version unknown" — resolution
+/// does not stop on it — and a warning names the binary and the reason, so
+/// the hung install is visible rather than silently skipped.
+fn read_semver_triplet_within(
+    binary_path: &Path,
+    timeout: std::time::Duration,
+) -> Option<(u64, u64, u64)> {
+    let mut command = std::process::Command::new(binary_path);
+    command.arg("--version");
+    let output = match ah_proc_contain::bounded_output::output_within(command, timeout) {
+        Ok(output) => output,
+        Err(error) => {
+            tracing::warn!(
+                component = "ah-agents",
+                operation = "binary_resolution_version_probe",
+                binary = %binary_path.display(),
+                timeout_secs = timeout.as_secs_f64(),
+                "`{} --version` gave no answer ({error}); ranking the candidate as version unknown",
+                binary_path.display()
+            );
+            return None;
+        }
+    };
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let version_output = if !stdout.trim().is_empty() {
+        stdout.as_ref()
+    } else {
+        stderr.as_ref()
+    };
 
     let version_regex = regex::Regex::new(r"(\d+)\.(\d+)\.(\d+)").ok()?;
-    let captures = version_regex.captures(&version_output)?;
+    let captures = version_regex.captures(version_output)?;
 
     let major = captures.get(1)?.as_str().parse().ok()?;
     let minor = captures.get(2)?.as_str().parse().ok()?;
     let patch = captures.get(3)?.as_str().parse().ok()?;
 
     Some((major, minor, patch))
-}
-
-/// Run `<binary> --version` with a bounded wait and return its version text
-/// (stdout, falling back to stderr). Returns `None` — "version unknown" — when
-/// the binary cannot be spawned or does not answer within
-/// [`VERSION_PROBE_TIMEOUT`].
-///
-/// The bound matters: `std::process::Command::output()` waits forever, so a
-/// binary that never answers `--version` (observed in the wild: a Homebrew
-/// `codex` that hangs on `--version`) would otherwise hang every launch that
-/// resolves that binary — and, under test, held a `serial` lock for over half
-/// an hour and stalled the whole suite. A probe that times out is killed and
-/// reaped and treated as unknown, exactly as if the binary reported no version.
-/// See
-/// `issues/2026-10-25-a-hung-agent-version-probe-hangs-every-launch-that-resolves-the-binary.org`.
-fn probe_version_output(binary_path: &Path) -> Option<String> {
-    probe_version_output_within(binary_path, VERSION_PROBE_TIMEOUT)
-}
-
-/// [`probe_version_output`] with an explicit bound, so the timeout behaviour is
-/// testable without waiting the full production timeout.
-fn probe_version_output_within(binary_path: &Path, timeout: Duration) -> Option<String> {
-    use wait_timeout::ChildExt;
-
-    let mut child = std::process::Command::new(binary_path)
-        .arg("--version")
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .ok()?;
-
-    match child.wait_timeout(timeout) {
-        Ok(Some(_status)) => {}
-        // Timed out, or the wait itself failed: kill, reap, and report unknown
-        // rather than blocking the caller.
-        other => {
-            let _ = child.kill();
-            let _ = child.wait();
-            if matches!(other, Ok(None)) {
-                tracing::warn!(
-                    binary = %binary_path.display(),
-                    timeout_secs = timeout.as_secs(),
-                    "agent --version probe timed out; treating the version as unknown"
-                );
-            }
-            return None;
-        }
-    }
-
-    let output = child.wait_with_output().ok()?;
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    if !stdout.trim().is_empty() {
-        return Some(stdout.into_owned());
-    }
-    Some(String::from_utf8_lossy(&output.stderr).into_owned())
 }
 
 fn preferred_user_bin_dirs(home: &Path) -> Vec<PathBuf> {
@@ -625,14 +609,14 @@ mod tests {
         let dir = TempDir::new().expect("tempdir");
         let bin = write_probe_script(dir.path(), "hang", "#!/bin/sh\nexec sleep 30\n");
         let start = std::time::Instant::now();
-        let result = probe_version_output_within(&bin, Duration::from_millis(200));
+        let result = read_semver_triplet_within(&bin, std::time::Duration::from_millis(200));
         let elapsed = start.elapsed();
         assert_eq!(
             result, None,
             "a hanging probe must be treated as version-unknown"
         );
         assert!(
-            elapsed < Duration::from_secs(5),
+            elapsed < std::time::Duration::from_secs(5),
             "the probe must return soon after its timeout, took {elapsed:?}"
         );
     }
@@ -642,7 +626,7 @@ mod tests {
     #[serial_test::parallel(env)]
     fn version_probe_reports_unknown_for_a_missing_binary() {
         assert_eq!(
-            probe_version_output(Path::new("/nonexistent/ah-no-such-binary")),
+            read_semver_triplet(Path::new("/nonexistent/ah-no-such-binary")),
             None
         );
     }
@@ -1147,5 +1131,130 @@ exec node  "$basedir/../{package}/{entry}" "$@"
         std::fs::write(&dangling, "\"%dp0%\\..\\gone\\missing.js\" %*\r\n")
             .expect("write dangling shim");
         assert!(node_wrap_target(&dangling).is_none());
+    }
+
+    /// A `--version` stand-in that never answers: it starts a payload (as an
+    /// npm shim would), records the payload's PID in `pid_file` and waits on
+    /// it. Any other invocation exits at once.
+    #[cfg(unix)]
+    fn write_hung_version_executable(path: &Path, pid_file: &Path) {
+        use std::os::unix::fs::PermissionsExt;
+
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).expect("create parent dir");
+        }
+        let script = format!(
+            "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then\n  sleep 600 &\n  echo $! > '{}'\n  wait\nfi\nexit 0\n",
+            pid_file.display()
+        );
+        std::fs::write(path, script).expect("write hung stub");
+        let mut perms = std::fs::metadata(path).expect("stat").permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(path, perms).expect("chmod");
+        // Run it once, so the first-exec cost of a new file (macOS scans it
+        // before it runs, which can outlast a short probe limit) is not
+        // charged to the probe under test.
+        let status = std::process::Command::new(path)
+            .arg("warm-up")
+            .stdin(std::process::Stdio::null())
+            .status()
+            .expect("run the stand-in once");
+        assert!(
+            status.success(),
+            "the stand-in's warm-up run failed: {status}"
+        );
+    }
+
+    #[cfg(unix)]
+    fn wait_for_pid_file(pid_file: &Path) -> i32 {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            if let Some(pid) = std::fs::read_to_string(pid_file)
+                .ok()
+                .and_then(|text| text.trim().parse::<i32>().ok())
+            {
+                return pid;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the stand-in never started its payload"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+
+    #[cfg(unix)]
+    fn assert_process_gone(pid: i32) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        // SAFETY: signal 0 only checks for the process's existence.
+        while unsafe { libc::kill(pid, 0) } == 0 && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        // SAFETY: as above.
+        assert!(
+            unsafe { libc::kill(pid, 0) } != 0,
+            "the hung probe's payload {pid} outlived the probe"
+        );
+    }
+
+    /// A candidate whose `--version` never answers (a Homebrew `codex` was
+    /// observed doing so) must not hang resolution: its probe is killed with
+    /// its payload, its version is unknown, and the candidate whose version is
+    /// known is chosen.
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::parallel(env)]
+    fn codex_resolution_is_bounded_when_a_candidates_version_probe_hangs() {
+        let home = TempDir::new().expect("temp home");
+        let hung_dir = TempDir::new().expect("hung path dir");
+        let pid_file = hung_dir.path().join("payload.pid");
+        let hung_codex = hung_dir.path().join("bin").join("codex");
+        write_hung_version_executable(&hung_codex, &pid_file);
+        let good_dir = TempDir::new().expect("good path dir");
+        let good_codex = good_dir.path().join("codex");
+        write_codex_executable(&good_codex, "0.98.0");
+
+        let joined = std::env::join_paths([hung_codex.parent().expect("bin dir"), good_dir.path()])
+            .expect("join PATH");
+        let lookup = BinaryLookup {
+            override_value: None,
+            home: Some(home.path().to_path_buf()),
+            path: Some(joined),
+        };
+
+        let started = std::time::Instant::now();
+        let resolved = resolve_preferred_binary_in("codex", &lookup);
+        let elapsed = started.elapsed();
+
+        assert!(
+            elapsed < RESOLUTION_VERSION_PROBE_TIMEOUT + std::time::Duration::from_secs(10),
+            "resolution took {elapsed:?} with a hung candidate"
+        );
+        assert_eq!(resolved.path, good_codex.to_string_lossy());
+        assert_eq!(resolved.source, ResolvedBinarySource::Path);
+        assert_process_gone(wait_for_pid_file(&pid_file));
+    }
+
+    /// The probe itself returns "version unknown" at its limit and kills the
+    /// stand-in's payload.
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::parallel(env)]
+    fn a_hung_version_probe_is_unknown_at_its_limit() {
+        let dir = TempDir::new().expect("tempdir");
+        let pid_file = dir.path().join("payload.pid");
+        let hung = dir.path().join("codex");
+        write_hung_version_executable(&hung, &pid_file);
+
+        let started = std::time::Instant::now();
+        let version = read_semver_triplet_within(&hung, std::time::Duration::from_millis(500));
+        let elapsed = started.elapsed();
+
+        assert_eq!(version, None);
+        assert!(
+            elapsed < std::time::Duration::from_secs(10),
+            "the probe took {elapsed:?}"
+        );
+        assert_process_gone(wait_for_pid_file(&pid_file));
     }
 }

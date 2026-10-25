@@ -286,14 +286,15 @@ impl AcpAgent {
     ) -> AgentResult<AgentVersion> {
         let resolved_binary = self.resolve_binary_path(&launch.binary)?;
 
-        let output = Command::new(&resolved_binary)
-            .args(&launch.args)
-            .arg("--version")
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .output()
-            .await
-            .map_err(|e| AgentError::VersionDetectionFailed(format!("{}", e)))?;
+        // Bounded, with the probe's process group killed on timeout
+        // (`crate::installed_version::detect_version_output`).
+        let mut command = Command::new(&resolved_binary);
+        command.args(&launch.args).arg("--version");
+        let output = crate::installed_version::detect_version_output(
+            command,
+            &resolved_binary.to_string_lossy(),
+        )
+        .await?;
 
         if !output.status.success() {
             return Err(AgentError::VersionDetectionFailed(format!(
