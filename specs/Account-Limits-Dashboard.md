@@ -558,6 +558,35 @@ it with `source = credential_metadata`:
   verification (`success` is `signed_in`, `invalid` is `invalid`,
   `expired` is `signed_out`); an account whose registry status is
   `expired` is `signed_out`; else `unknown`.
+- **Later evidence overrides a verdict (AL-INVALID-FIX).** A _verdict_ is
+  an `invalid` or `signed_out` state that rests on an answer at a known
+  time: a failed `invalid` or `expired` verification
+  (`last_verified_at_ms`), or a refresh collector's `invalid` or
+  `signed_out` outcome (AL10, the collector's `last_attempt_at_ms`). When a
+  window of the account was observed from a provider response that accepted
+  the credential (`source` `proxy_header`, `proxy_body` or `provider_api`)
+  strictly after the latest verdict, the credential has served the provider
+  since, and the served `signed_in` is `signed_in`
+  (`ah_account_limits::signed_in_given_evidence`). Such rows prove
+  acceptance because the proxy records no window from a response that
+  refused the credential (401 or 403), parses a usage body only from a 2xx,
+  and a collector records windows only on success; a 429 does count, since
+  the provider had to know the account to report its limits. The override
+  never applies to a state with no verdict time (no stored credential, a
+  lapsed expiry) or to a credential whose stated refresh, issued-token or
+  session expiry has passed. It is applied when the REST server reads the
+  rows, so the list, the SSE events (a change of the served state sends
+  `credentials_updated`), the credential summary and the CLI's offline
+  reading agree; the stored row is not rewritten.
+- **Verifying a Claude setup token (AL-INVALID-FIX).** A setup token
+  (`CLAUDE_CODE_OAUTH_TOKEN`) is granted only `user:inference`, so
+  `ah credentials verify` never sends it: it can make no metadata call, and
+  an inference call would spend quota (AL-AREQ11). Verify checks it
+  structurally and by the `expires_at` the stored payload states: a past
+  expiry is `expired`, otherwise `success` with `api_verified` null (no
+  provider request). Before this rule the payload fell through to "missing
+  required credential fields" and verify recorded `invalid` and registry
+  status `error` for a token that served inference.
 - `refresh_urgency` is `compute_refresh_urgency` over that re-login expiry,
   with a 30-minute lead and a failed `invalid` verification as the reactive
   trigger; NULL when the kind is unknown.
@@ -664,6 +693,20 @@ its budget.
 - `state = now` otherwise. `stale = true` when every window of the account
   is stale (the account was not limited when last seen, but nobody has
   looked since), with `reason = stale`.
+- **An `overage` window is never a limit to wait for (AL-INVALID-FIX).**
+  Extra usage is an alternative to the plan windows: a `rejected`
+  `-overage-status` says only that extra usage does not cover a request, and a
+  successful response to an account without extra usage carries it with no
+  reset (observed live, 2026-10-24). So an `overage` row is left out of the
+  held and `limited_reset_unknown` rules above and of
+  `latest_held_window` (the proxy's reset fallback and the selection
+  snapshot read it), though it still counts for staleness. The fault
+  classifier counts an `overage` as exhausted only when no plan window is.
+  A `limited` overage is shown as "extra usage: not available" (CLI) and an
+  "Extra usage" meter reading "not available" with no bar (WebUI), never as
+  a limit. Whether an `allowed` overage beside a spent plan window makes
+  the account available now is open
+  (`issues/2026-10-21-a-rejected-unified-overage-window-is-read-as-an-exhausted-limit.org`).
 
 "Sort by soonest availability" orders accounts in four groups:
 
@@ -2287,7 +2330,10 @@ a table that names things plainly. Its rules, specified in full in
   `setup token · 355d left`, `OAuth access · 6h left`,
   `OAuth refresh · 30d left`, `OAuth · refresh not stated`,
   `session · 9d left`, `API key · no expiry`, `setup token · expired`. The
-  kind is the summary's (below).
+  kind is the summary's (below). The signed-in state never replaces the
+  badge (AL-INVALID-FIX): `signed out` or `invalid` is shown under
+  AVAILABLE and on the single-account view's "Signed in" line, so a refused
+  credential still says what it is and when it expires.
 - **Countdown horizon.** No expiry more than 365 days ahead is counted down
   (a Claude setup token, the longest-lived credential named here, lasts a
   year; a browser cookie at most 400 days, RFC 6265bis § 5.6.1). Beyond it

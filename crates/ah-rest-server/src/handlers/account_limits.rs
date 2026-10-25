@@ -54,9 +54,10 @@ use std::pin::Pin;
 use std::time::Duration;
 
 use ah_account_limits::{
-    Availability, AvailabilityEntry, AvailabilityReason, AvailabilityState, CredentialFacts,
-    Freshness, LimitProvider, SignedInState, WindowValues, availability, availability_order,
-    limit_provider_for, peak_used_percent, view_window,
+    Availability, AvailabilityEntry, AvailabilityReason, AvailabilityState, CollectorOutcome,
+    CredentialFacts, Freshness, LimitProvider, SignedInState, WindowValues, availability,
+    availability_order, limit_provider_for, peak_used_percent, signed_in_given_evidence,
+    view_window,
 };
 use ah_local_db::{
     AccountLimitChange, AccountLimitStore, CollectorStateRow, LatestWindowRow, TenantContext,
@@ -205,7 +206,42 @@ async fn read_accounts_from(
             entry.collectors.push(row);
         }
     }
+    let now = now_ms();
+    for rows in accounts.values_mut() {
+        rows.weigh_later_evidence(now);
+    }
     Ok(accounts)
+}
+
+impl AccountRows {
+    /// Replace each device's stored `signed_in` with what the account's
+    /// later provider evidence makes of it
+    /// ([`ah_account_limits::signed_in_given_evidence`]; AL-INVALID-FIX): a
+    /// turn the proxy relayed after an `invalid` verification or a refused
+    /// collector shows the credential works. Applied once, here, so the
+    /// list, the SSE events, the credential summary and the CLI's offline
+    /// reading all serve the same state; the stored rows are not changed.
+    fn weigh_later_evidence(&mut self, now_ms: i64) {
+        // The latest attempt of a collector that was refused (AL10). It
+        // stays the verdict's time until a collector succeeds or the
+        // credential changes, which AL6's recomputation already applies.
+        let collector_verdict_at_ms = self
+            .collectors
+            .iter()
+            .filter(|row| {
+                matches!(
+                    row.last_outcome,
+                    Some(CollectorOutcome::SignedOut | CollectorOutcome::Invalid)
+                )
+            })
+            .filter_map(|row| row.last_attempt_at_ms)
+            .max();
+        let windows = self.window_values();
+        for facts in &mut self.facts {
+            facts.signed_in =
+                signed_in_given_evidence(facts, collector_verdict_at_ms, &windows, now_ms);
+        }
+    }
 }
 
 /// The rows of `account_id`. An account with no registry entry is added when
@@ -659,7 +695,7 @@ type RowVersion = (String, i64, i64);
 #[derive(Debug, Default, PartialEq)]
 struct Sent {
     windows: BTreeMap<WindowKey, RowVersion>,
-    facts: BTreeMap<String, Vec<(String, String, i64)>>,
+    facts: BTreeMap<String, Vec<FactsVersion>>,
 }
 
 impl Sent {
@@ -691,7 +727,13 @@ fn row_version(row: &LatestWindowRow) -> RowVersion {
     )
 }
 
-fn facts_version(rows: &AccountRows) -> Vec<(String, String, i64)> {
+/// A device's facts as last sent: its device, observation, observation time
+/// and served `signed_in`, which later evidence can change while the stored
+/// row stays the same (AL-INVALID-FIX), so the change is sent as a
+/// `credentials_updated` event.
+type FactsVersion = (String, String, i64, &'static str);
+
+fn facts_version(rows: &AccountRows) -> Vec<FactsVersion> {
     rows.facts
         .iter()
         .map(|facts| {
@@ -699,6 +741,7 @@ fn facts_version(rows: &AccountRows) -> Vec<(String, String, i64)> {
                 facts.device_id.clone(),
                 facts.observation_id.as_str().to_string(),
                 facts.observed_at_ms,
+                facts.signed_in.as_str(),
             )
         })
         .collect()
@@ -847,6 +890,132 @@ impl Feed {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// AL-INVALID-FIX: the rows of a setup-token account whose verify
+    /// recorded `invalid` an hour before a turn the proxy relayed three
+    /// minutes ago (invented names). Reading them weighs the turn: the served
+    /// facts, the account's `signed_in` and its availability say the
+    /// credential works, the SSE change key moves with the served state, and
+    /// a collector refused after the turn keeps the verdict.
+    #[test]
+    fn later_evidence_is_weighed_when_the_rows_are_read() {
+        use ah_account_limits::{
+            CredentialKindFact, LimitSource, ObservationId, VerifyResultFact, WindowKind,
+            WindowStatus,
+        };
+        const MINUTE_MS: i64 = 60_000;
+        let now = 1_800_000_000_000_i64;
+        let account = "claude:invented-setup";
+        let window = |kind, status, used_percent, reset_at_ms| LatestWindowRow {
+            values: WindowValues {
+                account_id: account.into(),
+                agent: "claude".into(),
+                limit_provider: LimitProvider::Anthropic,
+                window_kind: kind,
+                scope: String::new(),
+                label: None,
+                used_percent,
+                used: None,
+                limit_value: None,
+                unit: None,
+                status,
+                reset_at_ms,
+                window_seconds: None,
+                observed_at_ms: now - 3 * MINUTE_MS,
+                source: LimitSource::ProxyHeader,
+                source_detail: Some("anthropic-ratelimit-unified".into()),
+                device_id: "dev-invented".into(),
+                observation_id: ObservationId::derived(now, b"window"),
+            },
+            updated_at_ms: now - 3 * MINUTE_MS,
+        };
+        let verified_at = now - 60 * MINUTE_MS;
+        let facts = CredentialFacts {
+            account_id: account.into(),
+            device_id: "dev-invented".into(),
+            signed_in: SignedInState::Invalid,
+            credential_kind: Some(CredentialKindFact::LongLivedIssuedToken),
+            access_expires_at_ms: None,
+            refresh_expires_at_ms: None,
+            issued_token_expires_at_ms: Some(now + 352 * 24 * 60 * MINUTE_MS),
+            session_expires_at_ms: None,
+            plan_tier: None,
+            last_verified_at_ms: Some(verified_at),
+            last_verify_result: Some(VerifyResultFact::Invalid),
+            refresh_urgency: None,
+            factors: Vec::new(),
+            observed_at_ms: verified_at,
+            source: LimitSource::CredentialMetadata,
+            observation_id: ObservationId::derived(verified_at, b"facts"),
+        };
+        let stored = AccountRows {
+            agent: "claude".into(),
+            name: "invented-setup".into(),
+            registry_provider: Some(LimitProvider::Anthropic),
+            windows: vec![
+                window(
+                    WindowKind::Rolling5h,
+                    WindowStatus::Ok,
+                    Some(13.0),
+                    Some(now + 7_200_000),
+                ),
+                window(
+                    WindowKind::Weekly,
+                    WindowStatus::Ok,
+                    Some(4.0),
+                    Some(now + 259_200_000),
+                ),
+                window(WindowKind::Overage, WindowStatus::Limited, None, None),
+            ],
+            facts: vec![facts],
+            collectors: Vec::new(),
+        };
+        let before = facts_version(&stored);
+        assert_eq!(stored.signed_in(), SignedInState::Invalid, "as stored");
+
+        let mut rows = AccountRows {
+            facts: stored.facts.clone(),
+            windows: stored.windows.clone(),
+            ..AccountRows::default()
+        };
+        rows.agent = stored.agent.clone();
+        rows.name = stored.name.clone();
+        rows.registry_provider = stored.registry_provider;
+        rows.weigh_later_evidence(now);
+        assert_eq!(rows.signed_in(), SignedInState::SignedIn);
+        let view = account_view(account, &rows, now);
+        assert_eq!(view.signed_in, "signed_in");
+        assert_eq!(view.availability.state, "now");
+        assert_eq!(view.credentials[0].signed_in, "signed_in");
+        assert_ne!(
+            facts_version(&rows),
+            before,
+            "the served state change is sent"
+        );
+
+        // A collector refused after the turn: the verdict stands.
+        let mut refused = AccountRows {
+            facts: stored.facts.clone(),
+            windows: stored.windows.clone(),
+            collectors: vec![CollectorStateRow {
+                account_id: account.into(),
+                collector: "anthropic.oauth_usage".into(),
+                next_due_at_ms: None,
+                last_attempt_at_ms: Some(now - MINUTE_MS),
+                last_success_at_ms: None,
+                consecutive_failures: 1,
+                backoff_until_ms: None,
+                last_outcome: Some(CollectorOutcome::Invalid),
+                last_error_code: None,
+                refused_requests: Vec::new(),
+                last_variant: None,
+                updated_at_ms: now - MINUTE_MS,
+            }],
+            ..AccountRows::default()
+        };
+        refused.weigh_later_evidence(now);
+        assert_eq!(refused.signed_in(), SignedInState::Invalid);
+    }
 
     #[test]
     fn an_unregistered_account_id_splits_into_agent_and_name() {

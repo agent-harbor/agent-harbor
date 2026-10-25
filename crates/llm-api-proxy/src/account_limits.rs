@@ -6,7 +6,9 @@
 //! `milestones/2026-10-21-Account-Limits-Dashboard.milestones.org`).
 //!
 //! Every provider response the proxy relays, successful or not, carries the
-//! account's limit state in its headers at no extra request cost. An
+//! account's limit state in its headers at no extra request cost. A response
+//! that refused the credential (401 or 403) is not recorded
+//! ([`response_refuses_credential`]; AL-INVALID-FIX). An
 //! [`AccountLimitRecorder`] reads them with the shared header table
 //! ([`ah_account_limits::parse_limit_headers`]), attributes the windows to the
 //! account the proxy injected for that request, and hands them to an
@@ -673,6 +675,18 @@ impl AccountLimitRecorder {
     }
 }
 
+/// Whether an upstream response of HTTP `status` refused the credential it
+/// carried (401 or 403). Its limit headers are not recorded: whatever they
+/// say, no row may suggest that the provider accepted a refused credential,
+/// because a `proxy_header` row newer than an `invalid` verdict is read as
+/// proof that the credential works
+/// (`ah_account_limits::signed_in_given_evidence`; AL-INVALID-FIX). Every
+/// other status is recorded, a 429 included: the provider authenticated the
+/// account to report its limits.
+pub fn response_refuses_credential(status: u16) -> bool {
+    status == 401 || status == 403
+}
+
 /// The read side of a proxy session's account limits store: the cached reset
 /// fallback of the wait-out, when a limit response carries no reset time
 /// (milestone AL9; `specs/Credentials-Management.md` § Extracting the Limit
@@ -828,6 +842,18 @@ mod tests {
 
     fn recorder(agent: AgentSoftware) -> AccountLimitRecorder {
         AccountLimitRecorder::new(Arc::new(MemorySink::default()), agent, "device-a".into())
+    }
+
+    /// AL-INVALID-FIX: only an authentication refusal is left unrecorded;
+    /// a 2xx and a 429 (the provider knew the account) are recorded.
+    #[test]
+    fn only_a_refused_credential_is_left_unrecorded() {
+        for status in [401, 403] {
+            assert!(response_refuses_credential(status), "{status}");
+        }
+        for status in [200, 201, 400, 404, 429, 500, 529] {
+            assert!(!response_refuses_credential(status), "{status}");
+        }
     }
 
     #[test]

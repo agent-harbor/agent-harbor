@@ -588,7 +588,9 @@ OUTPUT
   no_limit_source.
 
   AVAILABLE is "now", "in 22m" (a held limit), "signed out", "invalid",
-  "limited" (limited with no reset time), "no data yet" or "unknown".
+  "limited" (limited with no reset time), "no data yet" or "unknown". An
+  overage window is never a limit: one the provider rejected reads "extra
+  usage: not available" under OTHER and leaves AVAILABLE as it is.
 
   CREDENTIAL is the coding agent's credential on the newest device: its kind,
   then the expiry that decides whether it still works, rounded down to one
@@ -607,7 +609,9 @@ OUTPUT
     OAuth access · expiry implausible
                                   an access token "expiring" more than 365 days
                                   ahead (see below)
-    signed out, invalid           the signed-in state, when nothing has expired
+  The signed-in state never replaces the badge: "signed out" or "invalid"
+  is shown under AVAILABLE and on the single-account view's "Signed in"
+  line, so a refused credential still says what it is and when it expires.
   OAuth covers both refresh-token kinds (rotating, and Google's reusable
   logins). No expiry more than 365 days ahead is counted down: a Claude
   setup token, the longest-lived credential named here, lasts a year and a
@@ -768,6 +772,12 @@ DESCRIPTION
   reports are recorded in the account limits store of the daemon database
   (`source = provider_api`); `--json` prints the account's usage window from that store
   (its weekly window, else its 5-hour window, else the API-key requests window) as `usage`.
+
+  A Claude setup token (`CLAUDE_CODE_OAUTH_TOKEN`, scope `user:inference` only) is never
+  sent: it can make no metadata call, and an inference call would spend quota. It is
+  checked structurally and by its stated expiry: past it the status is `expired`, otherwise
+  `active` with `api_verified` null (Account-Limits-Dashboard.md § `account_credential_facts`,
+  "Verifying a Claude setup token").
 ```
 
 ### ah credentials reauth / refresh

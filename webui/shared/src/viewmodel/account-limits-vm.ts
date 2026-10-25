@@ -202,6 +202,16 @@ export function windowStatusAt(window: AccountLimitWindow, nowMs: number): strin
   return windowFreshnessAt(window, nowMs) === 'rolled_over' ? 'unknown' : window.status;
 }
 
+/**
+ * Whether the window is an `overage` that says extra usage is not available:
+ * served `limited` (the provider's `rejected`). It is never a limit the
+ * account waits for (`ah_account_limits::is_extra_usage_unavailable`;
+ * AL-INVALID-FIX), so the card says so instead of drawing a limited meter.
+ */
+export function isExtraUsageUnavailable(window: AccountLimitWindow): boolean {
+  return window.window_kind === 'overage' && window.status === 'limited';
+}
+
 /** Whether the window is a balance (`credits`) rather than a share of a limit. */
 export function isBalanceWindow(window: AccountLimitWindow): boolean {
   return window.window_kind === 'credits';
@@ -438,7 +448,7 @@ const WINDOW_KIND_LABELS: Record<string, string> = {
   monthly: 'Monthly',
   per_minute: 'Per minute',
   credits: 'Credits',
-  overage: 'Overage',
+  overage: 'Extra usage',
   other: 'Other',
 };
 
@@ -689,6 +699,24 @@ export function toWindowMeterModel(
   let percentLabel = '—';
   if (rolledOver) percentLabel = '0% (presumed)';
   else if (used !== null) percentLabel = `${Math.round(used)}%`;
+
+  // An overage the provider rejected: extra usage is not available, which
+  // is no limit to wait for (AL-INVALID-FIX).
+  if (!rolledOver && isExtraUsageUnavailable(window)) {
+    return {
+      key: `${window.window_kind}:${window.scope}`,
+      label: windowLabel(window),
+      display: 'meter',
+      freshness,
+      tone: 'unknown',
+      barPercent: null,
+      percentLabel: 'not available',
+      usedLabel: null,
+      balanceLabel: null,
+      resetLabel: null,
+      resetClock: null,
+    };
+  }
 
   let usedLabel: string | null = null;
   if (!balance && !rolledOver && window.used !== null && window.limit_value !== null) {
