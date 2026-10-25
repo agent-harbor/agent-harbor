@@ -2577,9 +2577,18 @@ impl DatabaseSessionStore {
             };
             persisted
         };
-        let refreshed =
-            Self::merge_cached_session_with_persisted(cached_session, persisted_session);
-        self.sessions.write().await.insert(session_id.to_string(), refreshed.clone());
+        // Merge over the entry the cache holds NOW, not over `cached_session`:
+        // that copy was read before the database load above, and an
+        // `update_session` that landed meanwhile (an executor recording the
+        // workspace mount path, say) must not be undone by writing the older
+        // copy back. The cache-only fields (the workspace among them) would be
+        // lost for good, since the durable row does not carry them. Readers
+        // that refresh concurrently with writers are routine: the cache-warmth
+        // tracker reads each session on its first live event.
+        let mut sessions = self.sessions.write().await;
+        let current = sessions.get(session_id).cloned().unwrap_or(cached_session);
+        let refreshed = Self::merge_cached_session_with_persisted(current, persisted_session);
+        sessions.insert(session_id.to_string(), refreshed.clone());
         Ok(refreshed)
     }
 
@@ -5810,6 +5819,43 @@ mod tests {
             )),
             "the late update appended a status event to a deleted session's history; see {}",
             log.path.display()
+        );
+        Ok(())
+    }
+
+    /// A read that refreshes the cache while a writer updates the session
+    /// keeps the writer's cache-only fields. The interleaving is the one a
+    /// concurrent `get_session` hits: it copies the cached entry, an
+    /// `update_session` lands (here, the workspace mount path, which the
+    /// durable row does not carry), and only then does the read write its
+    /// merged copy back. Driven step by step through the store's own refresh,
+    /// so the race is reproduced deterministically; real in-memory database.
+    #[tokio::test]
+    async fn database_store_refresh_keeps_a_concurrent_update() -> anyhow::Result<()> {
+        let db = Arc::new(Database::open_in_memory().await?);
+        let store = DatabaseSessionStore::new(Arc::clone(&db));
+        let session_id =
+            store.create_session(&test_request(None)).await?.pop().expect("session id");
+
+        // The reader's copy, taken before the update.
+        let reader_copy = store.sessions.read().await.get(&session_id).cloned().expect("cached");
+        let tenant =
+            store.tenant_context_for_session_record(&session_id, Some(&reader_copy)).await?;
+
+        let mut updated = store.get_session(&session_id).await?.expect("the created session");
+        updated.session.workspace.mount_path = "/workspaces/updated".to_string();
+        store.update_session(&session_id, &updated).await?;
+
+        let refreshed =
+            store.refresh_cached_session_from_db(&session_id, reader_copy, &tenant).await?;
+        assert_eq!(
+            refreshed.session.workspace.mount_path,
+            "/workspaces/updated"
+        );
+        let read_back = store.get_session(&session_id).await?.expect("the session");
+        assert_eq!(
+            read_back.session.workspace.mount_path, "/workspaces/updated",
+            "a refresh that raced the update wrote its older copy back"
         );
         Ok(())
     }
