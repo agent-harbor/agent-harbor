@@ -641,6 +641,48 @@ mod tests {
     }
 
     #[test]
+    fn the_limiter_bounds_all_kinds_together() {
+        // 30 distinct events (five surfaces, six classes), each offered three
+        // times: no kind reaches its own bound, so only the hourly total
+        // stops them.
+        let mut events = Vec::new();
+        for surface in [
+            "anthropic.oauth_usage",
+            "openai_chatgpt.wham_usage",
+            "google_code_assist.retrieve_user_quota",
+            "github_copilot.copilot_internal_user",
+            "openrouter.key",
+        ] {
+            for class in [
+                ErrorClass::Http401,
+                ErrorClass::Http403,
+                ErrorClass::Http404,
+                ErrorClass::Http410,
+                ErrorClass::Http429,
+                ErrorClass::Http5xx,
+            ] {
+                events.push(
+                    Breakage::Http { surface, class }
+                        .event(LimitSource::ProviderApi, None)
+                        .expect("valid"),
+                );
+            }
+        }
+        let mut limiter = ReportLimiter::new();
+        let hour = 3_600_000;
+        let mut admitted = 0;
+        for _ in 0..3 {
+            for event in &events {
+                if limiter.admit(event, hour) {
+                    admitted += 1;
+                }
+            }
+        }
+        assert_eq!(admitted, MAX_EVENTS_PER_HOUR as usize);
+        assert_eq!(limiter.refused(), (3 * events.len() - admitted) as u64);
+    }
+
+    #[test]
     fn anchored_details_name_the_anchor_only_when_the_parser_names_nothing() {
         let anchor = FieldPath::root().push_key("usage_meter");
         let missing = VariantError::Parse {

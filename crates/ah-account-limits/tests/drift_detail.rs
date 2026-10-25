@@ -456,6 +456,7 @@ proptest! {
         endpoint_index in 0usize..5,
         kind in any::<u8>(),
         part in "[A-Za-z0-9]{12,24}",
+        word in "[a-z]{6,14}",
         number in 1_000_000.0f64..9_000_000.0,
         picks in proptest::collection::vec(any::<prop::sample::Index>(), 1..4),
     ) {
@@ -472,6 +473,14 @@ proptest! {
         }
         let member = format!("member_{part}");
         body.as_object_mut().expect("object").insert(member.clone(), json!({"value": secret}));
+        // A member whose name the provider chooses and the parser reads (a
+        // `seven_day_<x>` of the Anthropic body): its name is a seeded word,
+        // readable so that `FieldPath` would not collapse it on its own, and
+        // its drift must name it `*`, never by the seeded name.
+        let provider_named = format!("seven_day_{word}");
+        body.as_object_mut()
+            .expect("object")
+            .insert(provider_named.clone(), json!({"utilization": secret}));
         let bytes = serde_json::to_vec(&body).expect("serialize");
 
         let mut events = Vec::new();
@@ -504,7 +513,13 @@ proptest! {
             let wire = event.to_json_bytes().expect("wire");
             prop_assert!(BreakageEvent::from_json_bytes(&wire).is_ok());
             let text = String::from_utf8(wire).expect("utf-8");
-            for seed in [secret.as_str(), part.as_str(), member.as_str(), number_text.as_str()] {
+            for seed in [
+                secret.as_str(),
+                part.as_str(),
+                member.as_str(),
+                provider_named.as_str(),
+                number_text.as_str(),
+            ] {
                 prop_assert!(!text.contains(seed), "a seeded value reached an event: {text}");
             }
             for marker in MARKERS {
