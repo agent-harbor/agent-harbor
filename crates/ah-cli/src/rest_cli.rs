@@ -422,6 +422,56 @@ impl RestTarget {
         self.handle_json_response(response).await
     }
 
+    /// `POST path` with a raw body of `content_type` and the extra `headers`,
+    /// decoding a JSON answer; for the binary recording upload
+    /// (`recording/append`, `application/vnd.ah.ahr-frames`).
+    pub async fn post_bytes_json<T: DeserializeOwned>(
+        &self,
+        path: &str,
+        bytes: Vec<u8>,
+        content_type: &str,
+        headers: &[(&str, String)],
+    ) -> Result<T> {
+        let url = self.url(path)?;
+        let response = self
+            .send_authorized(|auth| {
+                let mut request = self
+                    .http
+                    .post(url.clone())
+                    .headers(auth)
+                    .header(CONTENT_TYPE, content_type)
+                    .body(bytes.clone());
+                for (name, value) in headers {
+                    request = request.header(*name, value.as_str());
+                }
+                request
+            })
+            .await?;
+        self.handle_json_response(response).await
+    }
+
+    /// `GET path` returning the status and body whatever the status: the
+    /// [`Self::send_json_status`] of a binary download. An `Err` means no
+    /// HTTP answer was obtained.
+    pub async fn get_raw_with_status(&self, path: &str) -> Result<RawDocument> {
+        let url = self.url(path)?;
+        let response = self
+            .send_authorized(|headers| self.http.get(url.clone()).headers(headers))
+            .await?;
+        let status = response.status();
+        let content_type = response
+            .headers()
+            .get(CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .map(ToOwned::to_owned);
+        let bytes = response.bytes().await.context("failed to read REST response")?.to_vec();
+        Ok(RawDocument {
+            bytes,
+            status,
+            content_type,
+        })
+    }
+
     pub async fn get_raw(&self, path: &str) -> Result<RawDocument> {
         let url = self.url(path)?;
         let response = self

@@ -116,6 +116,16 @@ const COMMANDS: &[DocumentedCommand] = &[
         heading: "ah session migrate",
         argv: &["session", "migrate"],
     },
+    // Fleet-Session-Archive FSA7: resuming an archived session, from the
+    // server (`--agent`) and from a local AHR.
+    DocumentedCommand {
+        heading: "ah session resume",
+        argv: &["session", "resume"],
+    },
+    DocumentedCommand {
+        heading: "ah session resume-ahr",
+        argv: &["session", "resume-ahr"],
+    },
     DocumentedCommand {
         heading: "ah server autostart / ah server remote-tasks",
         argv: &["server", "autostart"],

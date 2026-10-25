@@ -1663,6 +1663,13 @@ impl Server {
                 "/sessions/import",
                 post(handlers::session_import::import_session),
             )
+            // Fleet-Session-Archive FSA7 — register the continuation of a
+            // session resumed from its archived recording; the recording
+            // uploads through the two routes below.
+            .route(
+                "/sessions/:id/continuations",
+                post(handlers::session_continuation::register_continuation),
+            )
             // M10 — AHR upstream streaming
             .route(
                 "/sessions/:id/recording/append",

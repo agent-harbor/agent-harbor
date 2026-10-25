@@ -16982,6 +16982,13 @@
             ],
             "format": "double"
           },
+          "format": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`ahr` answers with the session's `events.ahr` exactly as the server\nstores it ([`SESSION_RECORDING_AHR_CONTENT_TYPE`]), the input an AHR\nimport resumes from (Fleet-Session-Archive.md §5). Absent: the JSON\nplayback document. `startTime` and `endTime` do not apply to `ahr`."
+          },
           "startTime": {
             "type": [
               "number",
