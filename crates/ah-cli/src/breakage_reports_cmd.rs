@@ -883,12 +883,14 @@ mod tests {
     use super::*;
 
     #[test]
+    #[serial_test::parallel(env)]
     fn the_example_is_a_valid_report() {
         let bytes = example_report().expect("valid");
         assert!(bytes.starts_with(b"{\"schema_version\":1,"));
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn report_lines_are_the_exact_bytes() {
         let body = r#"{"schema_version":1,"subsystem":"account-limits"}"#;
         let mut out = Vec::new();
@@ -897,6 +899,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn every_off_reason_has_a_sentence() {
         for reason in [
             "kill_switch",

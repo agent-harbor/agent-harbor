@@ -141,7 +141,9 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(env)]
     fn grok_auth_path_prefers_grok_home() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let home = tempfile::tempdir().expect("tempdir");
         let _guard = EnvGuard::set("GROK_HOME", home.path());
 

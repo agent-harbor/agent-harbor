@@ -272,6 +272,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn an_api_key_is_imported_anywhere() {
         let path = std::path::Path::new("/fake/secrets.json");
         let payload = import_payload_from(
@@ -288,6 +289,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn an_oauth_login_is_imported_only_on_the_proxy_store() {
         let path = std::path::Path::new("/fake/secrets.json");
         let error =
@@ -346,6 +348,7 @@ mod tests {
     /// custody retires anything): the proxy never serves it, so the user
     /// would lose a working login.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn an_oauth_login_of_another_server_is_refused_before_custody() {
         let path = std::path::Path::new("/fake/secrets.json");
         let secrets = json!({
@@ -376,6 +379,7 @@ mod tests {
     /// The `oauth-config` answer names where the refresh token is sent, so
     /// it is never read over plain HTTP.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn the_oauth_config_is_fetched_over_tls_only() {
         let error = fetch_oauth_config("http://127.0.0.1:9/".into())
             .await
@@ -387,6 +391,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn secrets_are_read_from_the_first_file_that_exists() {
         let temp = tempfile::tempdir().expect("tempdir");
         let missing = temp.path().join("missing/secrets.json");

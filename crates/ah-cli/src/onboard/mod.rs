@@ -390,6 +390,7 @@ mod tests {
     /// wizard's default, because the "is it set?" check is re-made on the file
     /// as it is at commit time.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_onboard_writes_keep_comments_and_a_concurrent_remote_server() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("config.toml");
@@ -430,6 +431,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_onboard_does_not_overwrite_existing_remote_server() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("config.toml");
@@ -484,6 +486,7 @@ mod tests {
     /// registration. A string here would break the feature silently — nothing
     /// errors, the machine just quietly stops starting at login.
     #[test]
+    #[serial_test::parallel(env)]
     fn the_autostart_intent_is_written_as_a_boolean_not_a_string() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("config.toml");
@@ -510,6 +513,7 @@ mod tests {
 
     /// Ensure the header function doesn't panic (smoke test).
     #[test]
+    #[serial_test::parallel(env)]
     fn test_print_header_does_not_panic() {
         // Captures stdout in tests; just verifying no crash.
         print_header();

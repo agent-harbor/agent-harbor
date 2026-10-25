@@ -2189,6 +2189,7 @@ mod tests {
     /// unread conversations make it `partial`, rate-limited ones `throttled`
     /// (a 403 counts once a 429 was seen), and an ending failure wins.
     #[test]
+    #[serial_test::parallel(env)]
     fn final_sweep_outcome_from_failures() {
         assert_eq!(
             final_sweep_outcome(None, &[], OutcomeSignals::default()),
@@ -2234,6 +2235,7 @@ mod tests {
     /// `partial`; a throttle stop makes it `throttled` even with no failure
     /// (and its 403 counts as throttled), and `throttled` beats `partial`.
     #[test]
+    #[serial_test::parallel(env)]
     fn final_sweep_outcome_reports_degraded_and_stopped_sweeps() {
         let only = |signals| final_sweep_outcome(None, &[], signals);
         let scraped = OutcomeSignals {
@@ -2272,6 +2274,7 @@ mod tests {
     /// have had and the failed write first, then any error of its own, and
     /// its text line shows that reason rather than the throttle window.
     #[test]
+    #[serial_test::parallel(env)]
     fn unrecorded_state_error_keeps_the_original_outcome_visible() {
         assert_eq!(
             unrecorded_state_error(SweepOutcome::Throttled, None, "invented cause"),
@@ -2323,6 +2326,7 @@ mod tests {
     /// A stop's window is its `Retry-After`, or 900 s without one, and only a
     /// window still in the future keeps a sweep from starting.
     #[test]
+    #[serial_test::parallel(env)]
     fn throttle_windows() {
         let at = DateTime::parse_from_rfc3339("2026-10-20T08:00:00Z")
             .expect("valid time")
@@ -2435,6 +2439,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn provider_conversation_times_are_used_and_canonicalized() {
         let t = thread(
             Some("2025-06-01T10:00:00.123456Z"),
@@ -2449,6 +2454,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn turn_times_widen_the_conversation_range() {
         // Only per-turn times (as sent under the `timestamp` key).
         let t = thread(
@@ -2479,6 +2485,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn only_one_provider_time_fills_both_fields() {
         let t = thread(None, Some("2025-05-05T05:05:05Z"), &[], None);
         let times = resolve_session_times(&t, None, now());
@@ -2491,6 +2498,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn inverted_provider_times_are_clamped() {
         let t = thread(
             Some("2025-05-06T00:00:00Z"),
@@ -2504,6 +2512,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn missing_times_keep_the_stored_row_and_new_rows_use_backfill_time() {
         let t = thread(None, None, &[None], None);
         let stored = existing("2024-01-01T00:00:00Z", "2024-02-01T00:00:00Z");
@@ -2523,6 +2532,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn approximate_sidebar_times_never_overwrite_a_stored_row() {
         let t = thread(
             None,
@@ -2541,6 +2551,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn turn_timestamp_key_deserializes_and_reaches_chat_turns() {
         let raw = r#"{
             "id": "abc",
@@ -2564,6 +2575,7 @@ mod tests {
     /// The Electron side sends per-turn citations and models and the raw
     /// provider payload; all of them must reach what is stored.
     #[test]
+    #[serial_test::parallel(env)]
     fn citations_models_and_source_capture_deserialize() {
         let raw = r#"{
             "id": "conv-9",
@@ -2603,6 +2615,7 @@ mod tests {
     /// `--browser-profile all` sweeps every valid directory and names every
     /// other one with its reason; plain files are not profiles at all.
     #[test]
+    #[serial_test::parallel(env)]
     fn scan_profiles_dir_reports_every_invalid_directory() {
         let base = tempfile::tempdir().expect("tempdir");
         for dir in ["work", "default", "alice@example.test", "Bad Name", "-dash"] {
@@ -2659,6 +2672,7 @@ mod tests {
 
     /// A missing profiles dir is no profiles, not an error.
     #[test]
+    #[serial_test::parallel(env)]
     fn scan_profiles_dir_without_base_dir_is_empty() {
         let base = tempfile::tempdir().expect("tempdir");
         let resolved = scan_profiles_dir(&base.path().join("absent")).expect("scan");

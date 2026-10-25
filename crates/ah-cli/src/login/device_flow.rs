@@ -289,6 +289,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn device_token_error_redacts_unparseable_response_body() {
         let (base_url, handle) = start_bad_device_token_server().await;
         let client = RestClient::from_url(&base_url, AuthConfig::default()).unwrap();

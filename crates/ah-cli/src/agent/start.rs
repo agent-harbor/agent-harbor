@@ -487,6 +487,17 @@ pub(crate) async fn probe_agent_version(
 }
 
 /// The capability-record agent type of `agent`, for the agents that have one.
+/// Whether a built launch configuration is one-shot: not interactive, or
+/// [`ah_agents::one_shot::is_one_shot_launch`] for its arguments after `--`.
+pub(crate) fn launch_config_is_one_shot(agent: AgentSoftware, config: &AgentLaunchConfig) -> bool {
+    !config.interactive
+        || ah_agents::one_shot::is_one_shot_launch(
+            agent,
+            config.output_config.non_interactive,
+            &config.passthrough_args,
+        )
+}
+
 pub(crate) fn notification_agent_type(agent: AgentSoftware) -> Option<ah_core::AgentType> {
     use ah_core::AgentType;
     Some(match agent {
@@ -4311,6 +4322,17 @@ impl AgentStartArgs {
     /// gap and reached OpenAI as a 401 in the first fleet matrix (HL11); a
     /// one-shot launch with nothing is refused before it starts instead
     /// ([`Self::one_shot_prelaunch_checks`]).
+    /// Whether this launch is one-shot
+    /// ([`ah_agents::one_shot::is_one_shot_launch`]): `--non-interactive`, or
+    /// arguments after `--` that select the agent's one-shot mode.
+    pub(crate) fn launch_is_one_shot(&self, agent_software: AgentSoftware) -> bool {
+        ah_agents::one_shot::is_one_shot_launch(
+            agent_software,
+            self.non_interactive,
+            &self.passthrough_args,
+        )
+    }
+
     /// The checks a one-shot launch gets before its agent starts
     /// (`specs/CLI/direct-launchers.md` § "One-shot launches fail fast"). They
     /// run here, at the one point every local launch passes through, only for
@@ -4326,13 +4348,7 @@ impl AgentStartArgs {
         agent_software: AgentSoftware,
         config: &AgentLaunchConfig,
     ) -> anyhow::Result<()> {
-        let one_shot = !config.interactive
-            || ah_agents::one_shot::is_one_shot_launch(
-                agent_software,
-                config.output_config.non_interactive,
-                &config.passthrough_args,
-            );
-        if !one_shot {
+        if !launch_config_is_one_shot(agent_software, config) {
             return Ok(());
         }
         // A hermetic test's scenario key is the test's own capture route.
@@ -4354,8 +4370,26 @@ impl AgentStartArgs {
             && !config.uses_isolated_home()
             && config.api_server.is_none()
         {
-            use ah_agents::antigravity::{AgyCredentialResolver, AgyLoginPresence};
-            match AgyCredentialResolver::system().login_presence().await {
+            use ah_agents::antigravity::{
+                AgyCredentialLocations, AgyCredentialResolver, AgyLoginPresence,
+            };
+            // A projected stored account gives agy a HOME of its own, kept off
+            // the keyring: its token files there are the whole login.
+            let projected_home = config
+                .env_vars
+                .iter()
+                .rev()
+                .find(|(key, _)| key == "HOME")
+                .map(|(_, home)| PathBuf::from(home));
+            let presence = match projected_home {
+                Some(home) => {
+                    AgyCredentialResolver::new(None, AgyCredentialLocations::under_home(&home))
+                        .login_presence()
+                        .await
+                }
+                None => AgyCredentialResolver::system().login_presence().await,
+            };
+            match presence {
                 AgyLoginPresence::Absent(not_found) => {
                     anyhow::bail!(ah_agents::antigravity::one_shot_no_login_refusal(
                         &not_found
@@ -8147,12 +8181,32 @@ impl AgentStartArgs {
         let proxied = self.remote_llm_proxy.is_none()
             && (self.llm_api_proxy_url.is_some()
                 || self.request_capture_should_wrap_agent(agent_software));
+        // A one-shot launch (`claude -p`, `codex exec`, `--non-interactive`,
+        // ...) takes one turn and exits, and its output is its caller's
+        // result. Nothing may give it another turn or add Agent Harbor text to
+        // its answer (`specs/CLI/direct-launchers.md` § "One-shot launches
+        // end after the answer"): the monitor bootstrap leaves a watch running
+        // whose expiry and events Claude Code's print mode answers with more
+        // turns (the second fleet matrix measured 77 s of them after "hi"), the
+        // proxy note appends to the answer, and TUI injection types a new
+        // turn. Only the notification hook, which adds context to a tool call
+        // of the running turn, stays.
+        let one_shot = self.launch_is_one_shot(agent_software);
+        let turn_delivery = proxied && !one_shot;
+        if one_shot && proxied {
+            tracing::info!(
+                component = "ah-cli",
+                operation = "one_shot_delivery",
+                agent = agent.name(),
+                "a one-shot launch gets no monitor bootstrap, proxy note or TUI injection"
+            );
+        }
         self.monitor_bootstrap = match monitor_bootstrap_for_launch(
             agent_software,
             agent.as_ref(),
             std::env::current_exe().ok(),
             session_binding.as_ref(),
-            proxied,
+            turn_delivery,
             config.notification_hook.as_ref().map(|hook| hook.agent_version.clone()),
         )
         .await
@@ -8170,7 +8224,7 @@ impl AgentStartArgs {
             agent_software,
             agent.as_ref(),
             session_binding.as_ref(),
-            proxied,
+            turn_delivery,
             config
                 .notification_hook
                 .as_ref()
@@ -8193,7 +8247,7 @@ impl AgentStartArgs {
             agent.as_ref(),
             session_binding.as_ref(),
             proxied || std::env::var("AH_REQUEST_CAPTURE_ACTIVE").ok().as_deref() == Some("1"),
-            !self.non_interactive,
+            !one_shot,
             config.uses_isolated_home(),
             config.notification_hook.as_ref().map(|hook| hook.agent_version.clone()),
         )
@@ -12262,6 +12316,13 @@ impl AgentStartArgs {
             );
         }
         let projected = self.project_account_for_host_home(account).await?;
+        if account.agent == AgentSoftware::AntiGravity {
+            // agy reads its login only from `$HOME/.gemini` and the OS
+            // keyring, so it runs with a HOME of its own that mirrors the
+            // caller's (`host_home_projection::mirror_host_home_for_agy`).
+            host_home_projection::mirror_host_home_for_agy(&projected.home, &config.home_dir)
+                .await?;
+        }
         tracing::info!(
             account = %account.name,
             agent = ?account.agent,
@@ -12442,6 +12503,20 @@ impl AgentStartArgs {
                         serde_json::Value::Object(content).to_string(),
                     );
                 }
+            }
+            AgentSoftware::AntiGravity => {
+                // agy's HOME is the projection's mirror of the caller's
+                // (`host_home_projection::mirror_host_home_for_agy`): the
+                // caller's files through links, the account's login and the
+                // keyring markers its own. The adapter applies these after
+                // its own `HOME`.
+                let agy_home = host_home_projection::agy_launch_home(home);
+                let agy_home = agy_home.to_string_lossy().to_string();
+                config =
+                    config.env("HOME", agy_home.clone()).env("USERPROFILE", agy_home.clone()).env(
+                        "GEMINI_DIR",
+                        Path::new(&agy_home).join(".gemini").to_string_lossy().to_string(),
+                    );
             }
             _ => {}
         }

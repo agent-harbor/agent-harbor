@@ -1641,6 +1641,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(env)]
     fn resolves_development_loop_driver_cli_from_repo_root() {
         let _lock = loop_driver_resolution_lock();
         let _guard = EnvCwdGuard::capture();
@@ -1664,6 +1665,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(env)]
     fn missing_explicit_loop_driver_override_returns_config_error() {
         let _lock = loop_driver_resolution_lock();
         let _guard = EnvCwdGuard::capture();

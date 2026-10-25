@@ -463,6 +463,7 @@ mod tests {
 
     /// Verifies empty report is generated correctly.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_empty_report() {
         let report = CredentialHealthReport::empty();
         assert!(!report.storage_accessible);
@@ -472,6 +473,7 @@ mod tests {
 
     /// Verifies error report contains the error message.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_error_report() {
         let report = CredentialHealthReport::with_error("Test error".to_string());
         assert!(!report.storage_accessible);
@@ -481,6 +483,7 @@ mod tests {
 
     /// Verifies status level based on errors.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_status_level_error() {
         let report = CredentialHealthReport::with_error("Test".to_string());
         assert_eq!(
@@ -491,6 +494,7 @@ mod tests {
 
     /// Verifies status level based on recommendations.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_status_level_warning() {
         let mut report = CredentialHealthReport::empty();
         report.storage_accessible = true;
@@ -530,6 +534,7 @@ mod tests {
     /// line, because the leaked decoder diagnostic is multi-line and places the
     /// offending source on a continuation line.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn health_report_classifies_a_bad_registry_without_echoing_it() {
         let storage = tempfile::TempDir::new().expect("credentials storage");
         let config = fixture_config(&storage);
@@ -614,6 +619,7 @@ mod tests {
 
     /// Verifies OK status level when no issues.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_status_level_ok() {
         let mut report = CredentialHealthReport::empty();
         report.storage_accessible = true;

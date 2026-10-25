@@ -680,7 +680,16 @@ impl ProductionResumeMachinery {
         session_id: &str,
         resume_generation: &str,
     ) -> RunningAgentResult<(SessionForker, Arc<Mutex<Option<ZfsResumeOwnership>>>)> {
-        let provider = (self.provider_factory)(workspace)?;
+        let provider = (self.provider_factory)(workspace).map_err(|error| {
+            // A resume whose workspace path is absent is most often an AH ZFS
+            // branch clone that survived but was left unmounted (cleared /tmp
+            // or a reboot). Turn the opaque "no snapshot provider" dead-end
+            // into a one-command recovery rather than stranding the session.
+            match unmounted_clone_remediation(workspace, &read_zfs_list_rows()) {
+                Some(hint) => RunningAgentError::Transport(format!("{error}: {hint}")),
+                None => error,
+            }
+        })?;
         let ownership = Arc::new(Mutex::new(None));
         let mut forker = SessionForker::new(provider.clone());
         if provider.kind() == SnapshotProviderKind::Zfs {
@@ -1040,6 +1049,76 @@ pub(crate) fn zfs_resume_branch_id(session_id: &str, resume_generation: &str) ->
     )
 }
 
+/// One row of `zfs list -H -o name,mountpoint,mounted`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ZfsListRow {
+    name: String,
+    mountpoint: String,
+    mounted: bool,
+}
+
+/// Parse a tab-separated `zfs list -H -o name,mountpoint,mounted` row.
+fn parse_zfs_list_row(line: &str) -> Option<ZfsListRow> {
+    let mut columns = line.split('\t');
+    let name = columns.next()?.trim().to_string();
+    let mountpoint = columns.next()?.trim().to_string();
+    let mounted = columns.next()?.trim() == "yes";
+    if name.is_empty() {
+        return None;
+    }
+    Some(ZfsListRow {
+        name,
+        mountpoint,
+        mounted,
+    })
+}
+
+/// Read the host's ZFS datasets. Returns an empty list on any failure so the
+/// diagnostic below never turns a probe error into a hard failure.
+fn read_zfs_list_rows() -> Vec<ZfsListRow> {
+    let output = std::process::Command::new("zfs")
+        .args(["list", "-H", "-o", "name,mountpoint,mounted"])
+        .stderr(std::process::Stdio::null())
+        .output();
+    match output {
+        Ok(output) if output.status.success() => String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .filter_map(parse_zfs_list_row)
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// When a resume fails to resolve a snapshot provider for its workspace,
+/// explain the common cause: the workspace is backed by an AH ZFS branch clone
+/// whose dataset still exists but is not mounted (clones mount under `/tmp`, so
+/// the mount is lost on reboot or a cleared `/tmp` while the dataset — and the
+/// session's work — survives). Returns a remediation message naming the
+/// dataset and the one command that recovers it, or `None` when the path is
+/// present or no such dormant clone backs it. Pure over `rows` so the matching
+/// is unit-testable without a pool. See
+/// `issues/2026-10-25-a-surviving-but-unmounted-zfs-clone-makes-dormant-resume-fail.org`.
+fn unmounted_clone_remediation(workspace: &Path, rows: &[ZfsListRow]) -> Option<String> {
+    // A mounted clone resolves fine; only an absent path needs explaining.
+    if workspace.exists() {
+        return None;
+    }
+    let row = rows.iter().find(|row| {
+        row.name.contains("-ah_branch_")
+            && !row.mounted
+            && !row.mountpoint.is_empty()
+            && !matches!(row.mountpoint.as_str(), "-" | "none" | "legacy")
+            && workspace.starts_with(&row.mountpoint)
+    })?;
+    Some(format!(
+        "its ZFS clone dataset '{}' exists but is not mounted (mountpoint '{}'), so the \
+         workspace path is absent. The clone — and the session's work — still exists; mount it \
+         with `zfs mount {}` (or restart the agent-harbor fs-snapshots daemon) and resume again. \
+         Branch clones mount under /tmp, so the mount is lost on reboot while the dataset survives.",
+        row.name, row.mountpoint, row.name
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1049,6 +1128,73 @@ mod tests {
     use std::fs::File;
     use std::io::Write as _;
     use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[test]
+    fn zfs_list_row_parses_and_skips_malformed() {
+        assert_eq!(
+            parse_zfs_list_row("pool/home-ah_branch_branch-abc\t/tmp/ah-zfs-clones/x\tno"),
+            Some(ZfsListRow {
+                name: "pool/home-ah_branch_branch-abc".into(),
+                mountpoint: "/tmp/ah-zfs-clones/x".into(),
+                mounted: false,
+            })
+        );
+        assert_eq!(
+            parse_zfs_list_row("pool/x\t/mnt\tyes").map(|row| row.mounted),
+            Some(true)
+        );
+        assert_eq!(parse_zfs_list_row("only-one-column"), None);
+        assert_eq!(parse_zfs_list_row("\t/mnt\tyes"), None);
+    }
+
+    #[test]
+    fn unmounted_clone_remediation_targets_the_dormant_clone() {
+        let rows = vec![
+            ZfsListRow {
+                name: "zfs_root/root/home-ah_branch_branch-49c5".into(),
+                mountpoint: "/tmp/ah-zfs-clones/clone-49c5".into(),
+                mounted: false,
+            },
+            ZfsListRow {
+                name: "zfs_root/root/home-ah_branch_branch-e99a".into(),
+                mountpoint: "/tmp/ah-zfs-clones/clone-e99a".into(),
+                mounted: true,
+            },
+        ];
+        // A missing workspace under the unmounted clone's mountpoint gets a
+        // remediation naming that dataset and the `zfs mount` command.
+        let missing = Path::new("/tmp/ah-zfs-clones/clone-49c5/does/not/exist");
+        let hint = unmounted_clone_remediation(missing, &rows)
+            .expect("an unmounted backing clone must be diagnosed");
+        assert!(
+            hint.contains("zfs_root/root/home-ah_branch_branch-49c5"),
+            "{hint}"
+        );
+        assert!(
+            hint.contains("zfs mount zfs_root/root/home-ah_branch_branch-49c5"),
+            "{hint}"
+        );
+
+        // A path under the *mounted* clone is not matched (it would resolve).
+        let under_mounted = Path::new("/tmp/ah-zfs-clones/clone-e99a/x");
+        assert!(unmounted_clone_remediation(under_mounted, &rows).is_none());
+        // A path under no known clone is not matched.
+        assert!(
+            unmounted_clone_remediation(Path::new("/tmp/ah-zfs-clones/other/x"), &rows).is_none()
+        );
+    }
+
+    #[test]
+    fn unmounted_clone_remediation_is_silent_when_the_path_exists() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        // Even if a row would match by prefix, an existing path needs no hint.
+        let rows = vec![ZfsListRow {
+            name: "pool/home-ah_branch_branch-abc".into(),
+            mountpoint: dir.path().to_string_lossy().into_owned(),
+            mounted: false,
+        }];
+        assert!(unmounted_clone_remediation(dir.path(), &rows).is_none());
+    }
 
     struct TestLog {
         path: PathBuf,

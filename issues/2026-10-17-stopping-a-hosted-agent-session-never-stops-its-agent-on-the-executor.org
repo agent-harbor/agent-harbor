@@ -1,0 +1,81 @@
+#+TITLE: Stopping or cancelling a hosted agent session never stops its agent on the organization's executor
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-17
+  :observed_in: agent-harbor @ 01d0758ea (origin/agents)
+  :area: crates/ah-rest-server/src/handlers/sessions.rs, crates/ah-rest-server/src/hosted_placement.rs, crates/ah-executor-control-proto/src/lib.rs
+  :END:
+
+* Observed
+
+  A hosted deployment runs every session on one of the organization's own
+  executors (=specs/Hosted-Tenant-Isolation.md= § "Hosted session
+  placement"): the session's =ExecuteAgent= is a durable command the gateway
+  delivers, and the executor runs the agent until it exits. Nothing ever
+  tells the executor to stop it.
+
+  - =POST /api/v1/sessions/{id}/stop= (=stop_session=) and
+    =DELETE /api/v1/sessions/{id}= (=delete_session=) stop the agent only
+    through =state.task_controller=, the server's own executor. A hosted
+    server has none, so =stop_session= just writes =stopped= and
+    =delete_session= records =cancelled= and deletes the row. The only
+    executor-side teardown they call, =teardown_active_vm_session_launch=,
+    covers managed-VM launches (=active_vm_session_launches=), not sessions
+    placed on a BYO organization executor.
+  - =hosted_placement::recover_jobs= cancels the command of a session that
+    ended =cancelled= / =stopped=, but only on a replica restart, and
+    =CommandStore::cancel= applies only to a command still =queued= or
+    =claimed=: a command already =sent= (the agent is running) is not
+    touched.
+  - The executor protocol has no verb to stop an agent: =PullRpcRequest= on
+    origin/agents carries =ExecuteAgent= and =AwaitAgentResult= but no
+    stop/cancel of an agent run. (Graph-Workflows GW2 hosted executions add
+    =CancelOperation= for an operation's program only; it does not apply to
+    agents.)
+
+  So a user who stops or cancels a hosted session sees it stopped while its
+  agent keeps running — and spending the organization's model credentials
+  and executor capacity — until the agent exits by itself.
+
+* Expected
+
+  - =specs/REST-Service/API.md= § sessions: "=POST /api/v1/sessions/{id}/stop=
+    → graceful stop (agent asked to wrap up)"; "=DELETE /api/v1/sessions/{id}=
+    → force terminate and cleanup. The session is deleted only once its
+    cancellation (stopping the agent, releasing its workspace) has
+    succeeded"; and =POST /api/v1/tasks/{id}/stop= fans out to every active
+    session's stop.
+  - =specs/Executor-Enrollment.md= § "StopSession" / "CancelSession" and the
+    command mapping table: =ah session stop= / =POST /sessions/{id}/stop= maps
+    to =StopSession=, =ah session cancel= / =DELETE /sessions/{id}= to
+    =CancelSession= (with =cancellation_mode=), both delivered to the
+    executor running the session.
+
+* Evidence
+
+  Measured from source at the commit above: the =task_controller= guards in
+  =stop_session= and =delete_session=, the =queued=/=claimed= predicate of
+  =CommandStore::cancel= (crates/ah-local-db/src/commands.rs), the
+  recovery-only cancellation in =recover_jobs=, and the variants of
+  =PullRpcRequest=. Found while reviewing Graph-Workflows GW2 hosted
+  executions, whose =CancelOperation= stops an operation's program but has no
+  agent counterpart.
+
+* Suggested direction
+
+  Add the executor-side stop for a placed agent run (=StopSession= /
+  =CancelSession= of Executor-Enrollment, or an agent cancel verb in the pull
+  RPC protocol), journaled and capability-negotiated like =CancelOperation=;
+  have =stop_session=, =delete_session= and task stop/cancel on a hosted
+  deployment enqueue it for the session's assigned executor, cancel the
+  command when it is not yet delivered, and record the session's terminal
+  status only once the executor acknowledged (or the stop is known
+  undeliverable). Regression test on the real hosted boot with a real
+  executor: stopping a running hosted session ends its agent process on the
+  executor.
+
+* Related
+
+  [[file:../milestones/2026-10-06-Graph-Workflows-and-Triggers.milestones.org][Graph-Workflows and Triggers]] GW2 (hosted executions, =CancelOperation=).

@@ -6482,6 +6482,7 @@ mod bundle_lock_contention_tests {
     /// decodes to `Uncategorized`, so a `WouldBlock`-only guard makes the first
     /// contended bundle-cache acquisition a hard error instead of a retry.
     #[test]
+    #[serial_test::parallel(env)]
     fn contended_bundle_lock_is_classified_as_contention_not_failure() {
         let directory = tempfile::tempdir().expect("create bundle lock directory");
         let lock_path = directory.path().join("starting-point-bundle.lock");
@@ -7734,6 +7735,7 @@ printf 'layer3=%s\n' "$(git -C "$build_root" rev-parse HEAD)" > "$build_root/.m6
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn discover_recipe_finds_local_file() {
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path();
@@ -7743,6 +7745,7 @@ printf 'layer3=%s\n' "$(git -C "$build_root" rev-parse HEAD)" > "$build_root/.m6
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn discover_recipe_walks_up_to_repo_root() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
@@ -7757,6 +7760,7 @@ printf 'layer3=%s\n' "$(git -C "$build_root" rev-parse HEAD)" > "$build_root/.m6
     #[tokio::test]
     #[serial_test::serial(env)]
     async fn open_starting_point_database_uses_explicit_db_url() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let tmp = tempfile::tempdir().unwrap();
         let ah_home = tempfile::tempdir().unwrap();
         let explicit_db_path = tmp.path().join("rest-bridge.sqlite");
@@ -7781,8 +7785,9 @@ printf 'layer3=%s\n' "$(git -C "$build_root" rev-parse HEAD)" > "$build_root/.m6
     }
 
     #[test]
-    #[serial_test::serial(vm_recipe_cache_env)]
+    #[serial_test::serial(env, vm_recipe_cache_env)]
     fn run_vm_build_against_mock_succeeds() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
         let _cache_env = EnvVarGuard::set_path("XDG_CACHE_HOME", &root.join("cache"));
@@ -7812,8 +7817,9 @@ printf 'layer3=%s\n' "$(git -C "$build_root" rev-parse HEAD)" > "$build_root/.m6
     }
 
     #[test]
-    #[serial_test::serial(vm_recipe_cache_env)]
+    #[serial_test::serial(env, vm_recipe_cache_env)]
     fn run_vm_build_json_reports_image_cache_key_and_stages() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
         let _cache_env = EnvVarGuard::set_path("XDG_CACHE_HOME", &root.join("cache"));
@@ -7849,6 +7855,7 @@ printf 'layer3=%s\n' "$(git -C "$build_root" rev-parse HEAD)" > "$build_root/.m6
     #[tokio::test]
     #[serial_test::serial(env)]
     async fn run_vm_build_records_layer3_artifact_in_starting_point_store() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
         let ah_home = tempfile::tempdir().unwrap();
@@ -7937,6 +7944,7 @@ printf 'layer3=%s\n' "$(git -C "$build_root" rev-parse HEAD)" > "$build_root/.m6
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn run_vm_starting_point_dry_run_json_is_structured() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
@@ -8027,6 +8035,7 @@ printf 'layer3=%s\n' "$(git -C "$build_root" rev-parse HEAD)" > "$build_root/.m6
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn starting_point_materialization_key_changes_with_stage_helper_content() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
@@ -8090,6 +8099,7 @@ printf 'layer3=%s\n' "$(git -C "$build_root" rev-parse HEAD)" > "$build_root/.m6
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn starting_point_materialization_key_hashes_planned_marker_without_cache_file() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
@@ -8171,6 +8181,7 @@ printf 'layer3=%s\n' "$(git -C "$build_root" rev-parse HEAD)" > "$build_root/.m6
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn starting_point_git_bundle_advances_cached_checkout_to_resolved_commit() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().join("repo");
@@ -8261,6 +8272,7 @@ printf 'layer3=%s\n' "$(git -C "$build_root" rev-parse HEAD)" > "$build_root/.m6
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn production_derived_starting_point_recipe_carries_checkout_marker() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
@@ -8330,6 +8342,7 @@ printf 'layer3=%s\n' "$(git -C "$build_root" rev-parse HEAD)" > "$build_root/.m6
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn starting_point_git_source_identity_separates_commits_and_gitlinks() {
         let log_path = write_m66_log(
             "starting_point_git_source_identity_separates_commits_and_gitlinks",
@@ -8376,6 +8389,7 @@ printf 'layer3=%s\n' "$(git -C "$build_root" rev-parse HEAD)" > "$build_root/.m6
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn starting_point_git_bundle_plan_rejects_reserved_marker_in_index_or_commit() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
@@ -8421,6 +8435,7 @@ printf 'layer3=%s\n' "$(git -C "$build_root" rev-parse HEAD)" > "$build_root/.m6
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn layer3_lineage_identity_rejects_missing_records_cycles_and_selector_mismatches() {
         let artifact_kind = StartingPointArtifactKind::LocalVmImage;
         let environment = StartingPointExecutionEnvironment {
@@ -8561,6 +8576,7 @@ printf 'layer3=%s\n' "$(git -C "$build_root" rev-parse HEAD)" > "$build_root/.m6
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn starting_point_git_bundle_plan_hashes_colliding_sanitized_submodule_names() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
@@ -8637,6 +8653,7 @@ printf 'layer3=%s\n' "$(git -C "$build_root" rev-parse HEAD)" > "$build_root/.m6
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn starting_point_git_bundle_plan_rejects_plumbing_created_path_escape() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
@@ -8708,6 +8725,7 @@ printf 'layer3=%s\n' "$(git -C "$build_root" rev-parse HEAD)" > "$build_root/.m6
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn starting_point_git_bundle_cache_rebuilds_corrupt_and_missing_carriers() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().join("repo");
@@ -8804,6 +8822,7 @@ printf 'layer3=%s\n' "$(git -C "$build_root" rev-parse HEAD)" > "$build_root/.m6
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn starting_point_git_bundle_verification_is_host_independent_for_sha256() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().join("sha256-repo");
@@ -8848,6 +8867,7 @@ printf 'layer3=%s\n' "$(git -C "$build_root" rev-parse HEAD)" > "$build_root/.m6
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     #[cfg(unix)]
     fn starting_point_git_bundle_cache_rejects_symlink_and_file_type_attacks() {
         use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _, symlink};
@@ -9079,7 +9099,7 @@ printf 'layer3=%s\n' "$(git -C "$build_root" rev-parse HEAD)" > "$build_root/.m6
     }
 
     #[test]
-    #[serial_test::serial(starting_point_bundle_cache)]
+    #[serial_test::serial(env, starting_point_bundle_cache)]
     fn starting_point_git_bundle_preparation_is_concurrent_safe() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().join("repo");
@@ -9179,6 +9199,7 @@ printf 'layer3=%s\n' "$(git -C "$build_root" rev-parse HEAD)" > "$build_root/.m6
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn derived_starting_point_stage_env_propagates_project_build_command() {
         let recipe = Recipe::from_str(
             r#"
@@ -9233,6 +9254,7 @@ tags = ["latest"]
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn derived_starting_point_stage_uses_recipe_relative_host_files() {
         let recipe = Recipe::from_str(
             r#"
@@ -9274,6 +9296,7 @@ tags = ["latest"]
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn derived_explicit_layer4_uses_recipe_stage_without_project_specific_name() {
         let log_path = write_m66_log(
             "derived_explicit_layer4_uses_recipe_stage_without_project_specific_name",
@@ -9482,6 +9505,7 @@ tags = ["latest"]
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn production_derived_layer4_dockerfile_obeys_starting_point_layer_budget() {
         const EXPECTED_LAYER2_MAX_LAYERS: u64 = 48;
         const EXPECTED_DOWNSTREAM_RESERVE: u64 = 77;
@@ -9577,8 +9601,19 @@ in
 }}
 "#
             );
+            // The expression reads the flake (`builtins.getFlake`) through
+            // `nix eval`: enable both features here rather than depend on the
+            // host's `nix.conf` having them on.
             let nix_output = std::process::Command::new("nix")
-                .args(["eval", "--json", "--impure", "--expr", &nix_expression])
+                .args([
+                    "--extra-experimental-features",
+                    "nix-command flakes",
+                    "eval",
+                    "--json",
+                    "--impure",
+                    "--expr",
+                    &nix_expression,
+                ])
                 .current_dir(&root)
                 .output()
                 .context("evaluate production Layer-2 budget")?;
@@ -9950,8 +9985,9 @@ in
     }
 
     #[test]
-    #[serial_test::serial(vm_recipe_cache_env)]
+    #[serial_test::serial(env, vm_recipe_cache_env)]
     fn run_vm_starting_point_dirty_linux_vm_recipe_runs_delta_stage() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
         let _cache_env = EnvVarGuard::set_path("XDG_CACHE_HOME", &root.join("cache"));
@@ -10024,6 +10060,7 @@ in
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn starting_point_dirty_payload_content_keys_exact_cache_identity() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
@@ -10219,6 +10256,7 @@ in
     #[tokio::test]
     #[serial_test::serial(env)]
     async fn e2e_dirty_starting_point_reuses_only_identical_materialization() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
         let ah_home = tempfile::tempdir().unwrap();
@@ -10394,8 +10432,9 @@ in
     }
 
     #[test]
-    #[serial_test::serial(vm_recipe_cache_env)]
+    #[serial_test::serial(env, vm_recipe_cache_env)]
     fn run_vm_starting_point_clean_linux_vm_recipe_runs_derived_stage() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
         let _cache_env = EnvVarGuard::set_path("XDG_CACHE_HOME", &root.join("cache"));
@@ -10492,6 +10531,7 @@ in
     #[tokio::test]
     #[serial_test::serial(env)]
     async fn e2e_image_backed_starting_points_qemu() {
+        let _env = crate::test_env::EnvSnapshot::take();
         use ah_domain_types::starting_point::{
             StartingPointArtifactKind, StartingPointExecutionEnvironment,
             StartingPointExecutionEnvironmentKind,
@@ -10726,6 +10766,7 @@ in
     #[test]
     #[serial_test::serial(env)]
     fn live_qemu_layer3_layer4_build_reuse_launch_and_cleanup() -> Result<()> {
+        let _env = crate::test_env::EnvSnapshot::take();
         let tmp = tempfile::tempdir().expect("create live QEMU starting-point fixture dir");
         let root = tmp.path();
         let ah_home = tempfile::tempdir().expect("create isolated AH_HOME");
@@ -10939,6 +10980,7 @@ in
     #[tokio::test]
     #[serial_test::serial(env)]
     async fn run_vm_starting_point_same_commit_stale_layer4_key_rebuilds() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
         let ah_home = tempfile::tempdir().unwrap();
@@ -11061,6 +11103,7 @@ in
     #[serial_test::serial(env)]
     async fn run_vm_starting_point_descendant_rebuilds_changed_layer3_before_layer4_and_exact_hits()
     {
+        let _env = crate::test_env::EnvSnapshot::take();
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
         let ah_home = tempfile::tempdir().unwrap();
@@ -11259,6 +11302,7 @@ optional = false
     #[tokio::test]
     #[serial_test::serial(env)]
     async fn run_vm_starting_point_exact_clean_hit_rejects_changed_base_image_digest() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
         let ah_home = tempfile::tempdir().unwrap();
@@ -11340,6 +11384,7 @@ optional = false
     #[tokio::test]
     #[serial_test::serial(env)]
     async fn run_vm_starting_point_artifact_store_query_failure_fails_closed() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
         let ah_home = tempfile::tempdir().unwrap();
@@ -11403,6 +11448,7 @@ optional = false
     #[tokio::test]
     #[serial_test::serial(env)]
     async fn run_vm_starting_point_reuses_existing_layer3_project_image_before_building() {
+        let _env = crate::test_env::EnvSnapshot::take();
         use ah_domain_types::starting_point::{
             StartingPointArchitecture, StartingPointArtifactKind,
             StartingPointExecutionEnvironment, StartingPointExecutionEnvironmentKind,
@@ -11550,6 +11596,7 @@ optional = false
     #[tokio::test]
     #[serial_test::serial(env)]
     async fn dependency_layer3_selection_rejects_historical_mutable_records() {
+        let _env = crate::test_env::EnvSnapshot::take();
         use ah_domain_types::starting_point::{
             StartingPointArchitecture, StartingPointArtifactKind,
             StartingPointExecutionEnvironment, StartingPointExecutionEnvironmentKind,
@@ -11758,6 +11805,7 @@ optional = false
     #[tokio::test]
     #[serial_test::serial(env)]
     async fn run_vm_starting_point_stale_layer4_ancestor_falls_back_to_layer3() {
+        let _env = crate::test_env::EnvSnapshot::take();
         use ah_domain_types::starting_point::{
             StartingPointArchitecture, StartingPointArtifactKind,
             StartingPointExecutionEnvironment, StartingPointExecutionEnvironmentKind,
@@ -11926,6 +11974,7 @@ optional = false
     #[tokio::test]
     #[serial_test::serial(env)]
     async fn run_vm_starting_point_prefers_canonical_repo_artifact_over_legacy_dot_alias() {
+        let _env = crate::test_env::EnvSnapshot::take();
         use ah_domain_types::starting_point::{
             StartingPointArchitecture, StartingPointArtifactKind,
             StartingPointExecutionEnvironment, StartingPointExecutionEnvironmentKind,
@@ -12129,6 +12178,7 @@ optional = false
     #[tokio::test]
     #[serial_test::serial(env)]
     async fn e2e_image_backed_starting_points_devcontainer() {
+        let _env = crate::test_env::EnvSnapshot::take();
         use ah_domain_types::starting_point::{
             ProviderNativeArtifactRef, StartingPointArtifactKind,
             StartingPointExecutionEnvironment, StartingPointExecutionEnvironmentKind,
@@ -12333,6 +12383,7 @@ optional = false
     #[tokio::test]
     #[serial_test::serial(env)]
     async fn test_layer4_builder_uses_existing_ancestor_for_incremental_build() {
+        let _env = crate::test_env::EnvSnapshot::take();
         use ah_domain_types::starting_point::{
             StartingPointArchitecture, StartingPointArtifactKind,
             StartingPointExecutionEnvironment, StartingPointExecutionEnvironmentKind,
@@ -12530,6 +12581,7 @@ optional = false
     #[tokio::test]
     #[serial_test::serial(env)]
     async fn test_layer4_builder_rebuild_forces_layer3_parent_selection() {
+        let _env = crate::test_env::EnvSnapshot::take();
         use ah_domain_types::starting_point::{
             StartingPointArchitecture, StartingPointArtifactKind,
             StartingPointExecutionEnvironment, StartingPointExecutionEnvironmentKind,
@@ -12680,6 +12732,7 @@ optional = false
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn run_vm_starting_point_clean_macos_vm_recipe_still_fails_closed() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
@@ -12706,6 +12759,7 @@ optional = false
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn auto_backend_dispatches_by_family() {
         assert_eq!(auto_backend("macos-tahoe"), "tart");
         // Linux backend depends on host
@@ -12714,6 +12768,7 @@ optional = false
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn self_digest_returns_hex_or_unknown() {
         let digest = self_digest().unwrap();
         assert!(
@@ -12724,6 +12779,7 @@ optional = false
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn layer3_cache_key_uses_stable_ah_source_identity_across_rebuilds() {
         struct SyntheticAhBuild<'a> {
             executable_bytes: &'a [u8],
@@ -13074,8 +13130,9 @@ mod tests { fn actual_test() {} }
     }
 
     #[test]
-    #[serial_test::serial(vm_recipe_cache_env)]
+    #[serial_test::serial(env, vm_recipe_cache_env)]
     fn vm_recipe_work_dir_uses_xdg_cache_home() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let tmp = tempfile::tempdir().unwrap();
         let xdg = tmp.path().join("xdg-cache");
         let _xdg = EnvVarGuard::set_path("XDG_CACHE_HOME", &xdg);
@@ -13088,8 +13145,9 @@ mod tests { fn actual_test() {} }
     }
 
     #[test]
-    #[serial_test::serial(vm_recipe_cache_env)]
+    #[serial_test::serial(env, vm_recipe_cache_env)]
     fn vm_recipe_work_dir_falls_back_to_home_cache() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let tmp = tempfile::tempdir().unwrap();
         let home = tmp.path().join("home");
         let _xdg = EnvVarGuard::remove("XDG_CACHE_HOME");
@@ -13109,6 +13167,7 @@ mod tests { fn actual_test() {} }
     /// `ah vm promote <image> --to <tag>` calls the orchestrator's
     /// `tag_image` and surfaces a success line referencing both names.
     #[test]
+    #[serial_test::parallel(env)]
     fn run_vm_promote_calls_tag_image_on_matching_orchestrator() {
         use ah_vm::mock::MockVmOrchestrator;
         let mock = MockVmOrchestrator::new().with_image("ah-demo:build-1");
@@ -13127,6 +13186,7 @@ mod tests { fn actual_test() {} }
 
     /// `ah vm promote` against a missing image bails with NotFound.
     #[test]
+    #[serial_test::parallel(env)]
     fn run_vm_promote_errors_on_missing_image() {
         use ah_vm::mock::MockVmOrchestrator;
         let mock = MockVmOrchestrator::new();
@@ -13144,6 +13204,7 @@ mod tests { fn actual_test() {} }
     // -----------------------------------------------------------------
 
     #[test]
+    #[serial_test::parallel(env)]
     fn ephemeral_shell_name_normalises_image_ref() {
         let name = ephemeral_shell_name("ghcr.io/example/ah:tagged@sha256:abc");
         assert!(name.starts_with("ah-shell-"), "got: {name}");
@@ -13155,6 +13216,7 @@ mod tests { fn actual_test() {} }
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn vm_shell_create_options_provision_requested_user() {
         let opts = vm_shell_create_options(
             "ah-linux-nixos-project-startingpoint",
@@ -13172,6 +13234,7 @@ mod tests { fn actual_test() {} }
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn vm_shell_ssh_args_use_ephemeral_identity() {
         let endpoint = ah_vm::SshEndpoint {
             host: "127.0.0.1".to_string(),
@@ -13212,7 +13275,9 @@ mod tests { fn actual_test() {} }
     }
 
     #[test]
+    #[serial_test::serial(env)]
     fn run_vm_shell_uses_container_exec_for_docker_backend() {
+        let _env = crate::test_env::EnvSnapshot::take();
         use ah_vm::{
             ExecOptions, ExecResult, SshEndpoint, VmCreateOptions, VmError, VmId, VmInfo,
             VmOrchestrator, VmState,
@@ -13384,6 +13449,7 @@ mod tests { fn actual_test() {} }
     // -----------------------------------------------------------------
 
     #[test]
+    #[serial_test::parallel(env)]
     fn run_vm_import_rejects_missing_artifact() {
         use ah_vm::mock::MockVmOrchestrator;
         let log_path = write_m66_log("vm-import-missing-source", "test started\n");
@@ -13404,6 +13470,7 @@ mod tests { fn actual_test() {} }
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn run_vm_import_uses_backend_import_hook() {
         use ah_vm::mock::MockVmOrchestrator;
         let log_path = write_m66_log("vm-import-create-only-dispatch", "test started\n");
@@ -13445,6 +13512,7 @@ mod tests { fn actual_test() {} }
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn vm_import_clap_defaults_to_refusal_and_parses_replace() {
         use clap::{CommandFactory as _, Parser as _};
 
@@ -13484,6 +13552,7 @@ mod tests { fn actual_test() {} }
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn run_vm_import_refuses_existing_alias_without_replace() {
         use ah_vm::mock::MockVmOrchestrator;
         let log_path = write_m66_log("vm-import-default-refusal", "test started\n");
@@ -13515,6 +13584,7 @@ mod tests { fn actual_test() {} }
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn run_vm_import_replace_dispatches_and_formats_json_and_human_output() {
         use ah_vm::mock::MockVmOrchestrator;
         let log_path = write_m66_log("vm-import-replace-dispatch", "test started\n");
@@ -13559,6 +13629,7 @@ mod tests { fn actual_test() {} }
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn run_vm_import_replace_reports_precise_unsupported_guidance() {
         use ah_vm::mock::MockVmOrchestrator;
         let log_path = write_m66_log("vm-import-replace-unsupported", "test started\n");
@@ -13593,6 +13664,7 @@ mod tests { fn actual_test() {} }
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn run_vm_import_replace_reports_post_publication_durability_failure() {
         use ah_vm::mock::MockVmOrchestrator;
 
@@ -13638,6 +13710,7 @@ mod tests { fn actual_test() {} }
     // -----------------------------------------------------------------
 
     #[test]
+    #[serial_test::parallel(env)]
     fn parse_human_duration_supports_common_units() {
         use chrono::Duration;
         assert_eq!(parse_human_duration("30s").unwrap(), Duration::seconds(30));
@@ -13726,6 +13799,7 @@ mod tests { fn actual_test() {} }
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn vm_gc_metadata_residue_dry_run_is_nonmutating_and_preserves_existing_images() {
         let log = VmGcTestLog::new("vm-gc-metadata-residue-dry-run");
         let (_temp, database, tenant, registry) = vm_gc_registry_fixture().await;
@@ -13837,6 +13911,7 @@ mod tests { fn actual_test() {} }
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn vm_gc_metadata_residue_apply_is_idempotent() {
         let log = VmGcTestLog::new("vm-gc-metadata-residue-idempotence");
         let (_temp, database, tenant, registry) = vm_gc_registry_fixture().await;
@@ -13923,6 +13998,7 @@ mod tests { fn actual_test() {} }
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn vm_gc_metadata_residue_restores_claim_when_image_reappears() {
         let log = VmGcTestLog::new("vm-gc-metadata-reappears-after-claim");
         let (_temp, database, tenant, registry) = vm_gc_registry_fixture().await;
@@ -13982,6 +14058,7 @@ mod tests { fn actual_test() {} }
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn vm_gc_metadata_residue_scopes_provider_backend_and_excludes_cloud() {
         let log = VmGcTestLog::new("vm-gc-metadata-provider-scope");
         let (_temp, database, tenant, registry) = vm_gc_registry_fixture().await;
@@ -14104,6 +14181,7 @@ mod tests { fn actual_test() {} }
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn vm_gc_malformed_image_ownership_blocks_native_deletion() {
         let log = VmGcTestLog::new("vm-gc-malformed-ownership-fails-closed");
         let (_temp, database, tenant, registry) = vm_gc_registry_fixture().await;
@@ -14187,6 +14265,7 @@ mod tests { fn actual_test() {} }
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn vm_gc_surviving_ownership_projection_fences_only_its_selected_backend() {
         struct CorruptionCase {
             name: &'static str,
@@ -14414,6 +14493,7 @@ mod tests { fn actual_test() {} }
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn vm_gc_unselected_ownership_projections_do_not_fence_selected_backend() {
         let log = VmGcTestLog::new("vm-gc-unselected-ownership-does-not-fence");
         let (_temp, database, tenant, registry) = vm_gc_registry_fixture().await;
@@ -14492,6 +14572,7 @@ mod tests { fn actual_test() {} }
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn vm_gc_conflicting_ownership_fences_every_named_backend() {
         let log = VmGcTestLog::new("vm-gc-conflicting-ownership-fails-closed");
         let (_temp, database, tenant, registry) = vm_gc_registry_fixture().await;
@@ -14585,6 +14666,7 @@ mod tests { fn actual_test() {} }
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn vm_gc_metadata_residue_fails_closed_on_inventory_and_probe_errors() {
         let log = VmGcTestLog::new("vm-gc-metadata-inventory-probe-failures");
         let (_temp, database, tenant, registry) = vm_gc_registry_fixture().await;
@@ -14676,6 +14758,7 @@ mod tests { fn actual_test() {} }
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn vm_gc_native_delete_failure_restores_persisted_metadata() {
         let log = VmGcTestLog::new("vm-gc-native-delete-failure-ordering");
         let (_temp, database, tenant, registry) = vm_gc_registry_fixture().await;
@@ -14730,6 +14813,7 @@ mod tests { fn actual_test() {} }
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn vm_gc_successful_native_delete_removes_persisted_metadata() {
         let log = VmGcTestLog::new("vm-gc-native-delete-metadata-cleanup");
         let (_temp, database, tenant, registry) = vm_gc_registry_fixture().await;
@@ -14798,6 +14882,7 @@ mod tests { fn actual_test() {} }
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn vm_gc_native_candidate_disappearing_after_claim_finalizes_metadata_only() {
         let log = VmGcTestLog::new("vm-gc-native-disappears-after-claim");
         let (_temp, database, tenant, registry) = vm_gc_registry_fixture().await;
@@ -14857,6 +14942,7 @@ mod tests { fn actual_test() {} }
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn vm_gc_preserves_native_image_and_metadata_used_by_active_session() {
         let log = VmGcTestLog::new("vm-gc-active-session-protection");
         let (_temp, database, tenant, registry) = vm_gc_registry_fixture().await;
@@ -14943,6 +15029,7 @@ mod tests { fn actual_test() {} }
     /// only images older than the cutoff. Mock images use
     /// `with_image_at` so the test is deterministic.
     #[test]
+    #[serial_test::parallel(env)]
     fn run_vm_gc_older_than_filters_by_age() {
         use ah_vm::mock::MockVmOrchestrator;
         let old_ts = chrono::Utc::now() - chrono::Duration::days(10);
@@ -14969,6 +15056,7 @@ mod tests { fn actual_test() {} }
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn run_vm_gc_dry_run_json_is_structured() {
         use ah_vm::mock::MockVmOrchestrator;
         let old_ts = chrono::Utc::now() - chrono::Duration::days(10);
@@ -15009,6 +15097,7 @@ mod tests { fn actual_test() {} }
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn run_vm_gc_reconciles_backend_owned_image_store_residue() {
         use ah_vm::mock::MockVmOrchestrator;
 
@@ -15120,6 +15209,7 @@ mod tests { fn actual_test() {} }
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn run_vm_gc_rejects_invalid_age_before_reconciling_image_store() {
         use ah_vm::mock::MockVmOrchestrator;
 
@@ -15187,6 +15277,7 @@ mod tests { fn actual_test() {} }
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn run_vm_gc_deletes_images_not_vms() {
         use ah_vm::VmOrchestrator as _;
         use ah_vm::mock::MockVmOrchestrator;
@@ -15241,6 +15332,7 @@ mod tests { fn actual_test() {} }
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn starting_point_image_prefix_handles_vm_filenames_and_oci_tags() {
         let log_path = write_m66_log(
             "starting-point-image-prefix-reference-variants",
@@ -15274,6 +15366,7 @@ mod tests { fn actual_test() {} }
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn starting_point_retention_prunes_only_old_layer4_images_for_current_recipe() {
         use ah_vm::VmOrchestrator as _;
         use ah_vm::mock::MockVmOrchestrator;
@@ -15370,6 +15463,7 @@ mod tests { fn actual_test() {} }
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn starting_point_retention_count_includes_current_in_total_after_exact_deduplication() {
         use ah_vm::VmOrchestrator as _;
         use ah_vm::mock::MockVmOrchestrator;
@@ -15456,6 +15550,7 @@ mod tests { fn actual_test() {} }
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn starting_point_retention_current_equivalent_references_share_one_revision_slot() {
         use ah_vm::VmOrchestrator as _;
         use ah_vm::mock::MockVmOrchestrator;
@@ -15539,6 +15634,7 @@ mod tests { fn actual_test() {} }
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn starting_point_retention_zero_count_preserves_only_current_safety_floor() {
         use ah_vm::VmOrchestrator as _;
         use ah_vm::mock::MockVmOrchestrator;
@@ -15604,6 +15700,7 @@ mod tests { fn actual_test() {} }
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn starting_point_retention_combines_count_and_age_permissively_with_current_counted() {
         use ah_vm::VmOrchestrator as _;
         use ah_vm::mock::MockVmOrchestrator;
@@ -15669,6 +15766,7 @@ mod tests { fn actual_test() {} }
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn starting_point_retention_age_only_protects_unknown_timestamps() {
         use ah_vm::VmOrchestrator as _;
         use ah_vm::mock::MockVmOrchestrator;
@@ -15752,6 +15850,7 @@ mod tests { fn actual_test() {} }
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn starting_point_retention_prunes_only_stopped_owned_resources_for_expired_image() {
         use ah_vm::mock::MockVmOrchestrator;
         use ah_vm::{VmCreateOptions, VmOrchestrator as _, VmState};
@@ -16010,6 +16109,7 @@ mod tests { fn actual_test() {} }
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn starting_point_retention_isolates_container_inventory_failures_to_docker() {
         use ah_vm::mock::MockVmOrchestrator;
 
@@ -16113,6 +16213,7 @@ mod tests { fn actual_test() {} }
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn run_vm_gc_prunes_only_stopped_devcontainer_executors_when_requested() {
         use ah_vm::mock::MockVmOrchestrator;
         use ah_vm::{VmCreateOptions, VmOrchestrator as _};

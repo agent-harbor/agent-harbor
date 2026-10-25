@@ -580,6 +580,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn codex_placeholder_home_links_the_prepared_home_but_never_its_login() {
         let temp = tempfile::tempdir().expect("tempdir");
         let managed = temp.path().join("managed/.codex");
@@ -631,6 +632,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn grok_placeholder_home_defaults_to_home_and_skips_the_lock() {
         let temp = tempfile::tempdir().expect("tempdir");
         let home_dir = temp.path().join("home");
@@ -670,6 +672,7 @@ mod tests {
     /// links, holds the placeholder in both token files and fresh keyring
     /// markers, and never writes or links the managed home's own login.
     #[test]
+    #[serial_test::parallel(env)]
     fn agy_placeholder_home_mirrors_the_managed_home_but_never_its_login() {
         let temp = tempfile::tempdir().expect("tempdir");
         let managed = temp.path().join("managed");
@@ -747,6 +750,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn stale_session_directories_are_removed_without_following_their_links() {
         let temp = tempfile::tempdir().expect("tempdir");
         let home_dir = temp.path().join("home");
@@ -803,6 +807,7 @@ mod tests {
     /// accumulates there, the stale sweep leaves it alone, and another shape
     /// gets a directory of its own.
     #[test]
+    #[serial_test::parallel(env)]
     fn claude_secure_storage_directory_is_stable_per_placeholder_shape() {
         let temp = tempfile::tempdir().expect("tempdir");
         let home_dir = temp.path().join("home");
@@ -882,6 +887,7 @@ mod tests {
     /// The shared directory is never written through a symbolic link, and a
     /// directory another user could reach is narrowed to its owner.
     #[test]
+    #[serial_test::parallel(env)]
     fn claude_secure_storage_directory_refuses_a_link_and_narrows_its_mode() {
         let temp = tempfile::tempdir().expect("tempdir");
         let home_dir = temp.path().join("home");
@@ -927,6 +933,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn a_descriptor_for_another_agent_is_refused_before_anything_is_written() {
         let temp = tempfile::tempdir().expect("tempdir");
         let prepared = std::process::Command::new("grok");
@@ -946,6 +953,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn the_test_lifetime_override_can_only_shorten_the_placeholder() {
         assert_eq!(
             parse_placeholder_lifetime_override(" 120 "),
@@ -969,6 +977,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn held_login_config_drops_every_api_key() {
         let config = AgentLaunchConfig::new(std::path::Path::new("/nonexistent-home"))
             .placeholder_api_key("ah-proxy-managed");
@@ -993,6 +1002,7 @@ mod tests {
     /// G5: OpenCode receives its placeholder in `OPENCODE_AUTH_CONTENT`, in
     /// its own `auth.json` layout; an agy descriptor is refused for it.
     #[test]
+    #[serial_test::parallel(env)]
     fn opencode_placeholder_is_delivered_in_opencode_auth_content() {
         let descriptor = PlaceholderDescriptor::CodexChatgpt {
             account_id: Some("workspace-1".into()),

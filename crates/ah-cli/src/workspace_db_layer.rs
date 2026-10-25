@@ -695,6 +695,7 @@ mod tests {
     /// A server that is down or overloaded is unavailable, so a kept answer
     /// may stand in for it; a server that refuses the caller is not.
     #[test]
+    #[serial_test::parallel(env)]
     fn only_failures_to_reach_the_server_are_unavailable() {
         for status in [500, 502, 503, 504] {
             assert!(
@@ -724,6 +725,7 @@ mod tests {
     /// A refused connection is a real transport error of the client this
     /// module builds, and it is classified as unavailable, with its cause.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn a_refused_connection_is_unavailable() {
         // A port that was just free: bind, learn it, release it.
         let port = std::net::TcpListener::bind("127.0.0.1:0")
@@ -754,6 +756,7 @@ mod tests {
     /// bound. Negative control: the same answer, record and time otherwise
     /// stand in.
     #[test]
+    #[serial_test::parallel(env)]
     fn a_kept_answer_stands_in_only_for_an_enrollment_in_force() {
         use ah_local_db::EnrollmentState;
         use layer_cache::{KeptAnswer, MAX_STALENESS};
@@ -796,6 +799,7 @@ mod tests {
 
     /// A stale layer names itself as such wherever it is reported.
     #[test]
+    #[serial_test::parallel(env)]
     fn a_stale_layer_reports_itself() {
         let layer = DbWorkspaceLayer {
             workspace_id: "ws_01J9Z3K7Q8M2N4P6R8S0T2V4W6".to_string(),

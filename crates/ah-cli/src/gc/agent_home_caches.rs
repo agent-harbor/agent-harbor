@@ -443,6 +443,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn reports_managed_home_caches_largest_first_and_suggests_only_dot_cache() {
         let root = tempfile::tempdir().expect("tempdir");
         let agents = root.path().join("agents");
@@ -507,6 +508,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn only_allow_listed_build_caches_are_suggested_for_removal() {
         let root = tempfile::tempdir().expect("tempdir");
         let agents = root.path().join("agents");
@@ -552,6 +554,7 @@ mod tests {
     /// measured as a leaf, as it is when it cannot be listed) is never
     /// suggested: removing it would take Agent Harbor's state with it.
     #[test]
+    #[serial_test::parallel(env)]
     fn an_ancestor_of_a_build_cache_is_never_suggested() {
         let root = tempfile::tempdir().expect("tempdir");
         let agents = root.path().join("agents");
@@ -570,12 +573,14 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn suggested_paths_are_quoted_as_one_shell_word() {
         assert_eq!(shell_quote("/a/b"), "'/a/b'");
         assert_eq!(shell_quote("/it's"), "'/it'\\''s'");
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn hard_links_are_counted_once() {
         let root = tempfile::tempdir().expect("tempdir");
         let agents = root.path().join("agents");
@@ -588,6 +593,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn a_missing_agents_root_is_an_empty_report() {
         let root = tempfile::tempdir().expect("tempdir");
         let report = inventory(&root.path().join("agents"), 5).expect("inventory");

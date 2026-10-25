@@ -953,6 +953,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[serial_test::parallel(env)]
     fn domain_qualified_names_match_bare_ones() {
         assert!(same_account(r"CONTOSO\alice", "alice"));
         assert!(same_account("alice", r"CONTOSO\Alice"));
@@ -963,6 +964,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn environment_block_round_trips() {
         let entries = vec![
             ("USERPROFILE".to_string(), r"C:\Users\alice".to_string()),
@@ -974,6 +976,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn an_empty_environment_block_is_still_terminated() {
         let block = render_environment_block(&[]);
         assert_eq!(block, vec![0u16]);
@@ -984,6 +987,7 @@ mod tests {
     /// and must replace case-insensitively (Windows env var names are
     /// case-insensitive, so a merged `Path` and `PATH` would be a bug).
     #[test]
+    #[serial_test::parallel(env)]
     fn caller_env_overrides_replace_case_insensitively() {
         let mut entries = vec![
             ("Path".to_string(), r"C:\Windows".to_string()),
@@ -1004,6 +1008,7 @@ mod tests {
     /// set — the MITM proxy endpoints above all — and dropping it would
     /// silently disconnect the agent from its mocked provider.
     #[test]
+    #[serial_test::parallel(env)]
     fn only_home_and_identity_variables_come_from_the_profile() {
         for owned in [
             "USERPROFILE",
@@ -1039,6 +1044,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn command_line_quoting_matches_the_service_image_path_rules() {
         assert_eq!(
             render_command_line(&["claude".into(), "--print".into()]),
@@ -1053,6 +1059,7 @@ mod tests {
     /// The wrapper argv must end with `--` so `trailing_var_arg` picks
     /// up the agent's own flags rather than clap eating them.
     #[test]
+    #[serial_test::parallel(env)]
     fn wrapper_argv_ends_with_the_trailing_separator() {
         let args = run_as_user_command_args(
             Path::new(r"C:\ah\ah.exe"),
@@ -1071,6 +1078,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn wrapper_argv_omits_optional_paths_when_absent() {
         let args = run_as_user_command_args(
             Path::new(r"C:\ah\ah.exe"),
@@ -1086,6 +1094,7 @@ mod tests {
 
     /// The wrapper parses its own argv the way the recorder builds it.
     #[test]
+    #[serial_test::parallel(env)]
     fn wrapper_argv_parses_back_through_clap() {
         use clap::Parser;
 
@@ -1123,6 +1132,7 @@ mod tests {
     /// creates — it is the production input to identity source 3, so a
     /// silent `None` would turn every remote request into a refusal.
     #[test]
+    #[serial_test::parallel(env)]
     fn workspace_owner_resolves_for_a_path_this_process_created() {
         let dir = tempfile::tempdir().expect("tempdir");
         let owner = path_owner_account(dir.path());
@@ -1139,6 +1149,7 @@ mod tests {
     /// it, so this must fail — and it must fail with the message that
     /// tells an operator why, not with a generic error.
     #[test]
+    #[serial_test::parallel(env)]
     fn obtaining_a_token_without_se_tcb_name_fails_with_a_useful_message() {
         let Some(me) = active_console_user() else {
             ci_skip_tracker::record_skipped_test(
@@ -1163,6 +1174,7 @@ mod tests {
     /// A user with no logon session must fail closed, and the message
     /// must say the wrapper is refusing rather than degrading.
     #[test]
+    #[serial_test::parallel(env)]
     fn an_unknown_user_fails_closed() {
         let reason = primary_token_for_user("ah-m13-no-such-user-12345")
             .expect_err("a nonexistent user has no logon session");

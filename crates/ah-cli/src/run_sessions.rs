@@ -1197,6 +1197,7 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn selected_model_metadata_survives_database_reopen() {
         let directory = tempfile::tempdir().unwrap();
         let log = std::env::temp_dir().join(format!(
@@ -1227,6 +1228,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn launch_metadata_records_git_origin_branch_and_commit() {
         let log_path = std::env::temp_dir().join(format!(
             "launch_metadata_records_git_origin_branch_and_commit-{}.log",
@@ -1321,6 +1323,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn a_child_id_names_its_run_and_its_role() {
         let id =
             reviewer_child_session_id("6f1e5b0e-0000-4000-8000-000000000001", "security-injection");
@@ -1336,6 +1339,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn a_child_id_is_a_valid_report_id() {
         // The same character class `ah session report` admits, so a child id is
         // usable everywhere the parent id is.
@@ -1345,6 +1349,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn every_terminal_outcome_round_trips_through_the_status_column() {
         for outcome in [
             TerminalOutcome::Succeeded,
@@ -1362,6 +1367,7 @@ mod tests {
 
     // Real SQLite and Git: terminal capture must use the persisted session tenant.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn terminal_capture_uses_session_tenant() {
         let directory = tempfile::tempdir().unwrap();
         let workspace = directory.path().join("workspace");
@@ -1436,6 +1442,7 @@ mod tests {
     /// @tag ah-cli
     /// @spec specs/Task-Orchestration-SDK.md
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_the_review_registrar_delegates_to_the_shared_spawn_path() {
         let run_id = "6f1e5b0e-0000-4000-8000-000000000002";
         let directory = tempfile::tempdir().expect("a temp dir for the session database");
@@ -1539,6 +1546,7 @@ mod tests {
     /// @tag unit
     /// @spec specs/Task-Resource-Management.md
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn a_run_cannot_go_terminal_over_a_reviewer_still_claiming_to_run() {
         let run_id = "6f1e5b0e-0000-4000-8000-000000000003";
         let directory = tempfile::tempdir().expect("a temp dir for the session database");
@@ -1623,6 +1631,7 @@ mod tests {
     /// @tag ah-cli
     /// @spec specs/Communication-Channels.md
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn a_cli_run_records_the_cli_as_its_task_origin() {
         let run_id = "6f1e5b0e-0000-4000-8000-000000000006";
         let directory = tempfile::tempdir().expect("a temp dir for the session database");
@@ -1665,6 +1674,7 @@ mod tests {
     /// @tag unit
     /// @spec specs/Task-Resource-Management.md
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn settling_the_children_does_not_overwrite_a_verdict_a_reviewer_reported() {
         let run_id = "6f1e5b0e-0000-4000-8000-000000000004";
         let directory = tempfile::tempdir().expect("a temp dir for the session database");
@@ -1761,6 +1771,7 @@ mod tests {
     /// @spec specs/Agent-Session-Supervision.md
     /// @spec specs/Task-Resource-Management.md
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_finish_reviewer_transitions_each_child_independently() {
         let run_id = "6f1e5b0e-0000-4000-8000-000000000005";
         let directory = tempfile::tempdir().expect("a temp dir for the session database");
@@ -1908,6 +1919,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn the_task_prompt_states_the_scope_without_quoting_the_material() {
         let prompt = review_task_prompt(
             "Codebase review over all tracked files\nTracked files: 4212",
@@ -1930,6 +1942,7 @@ mod tests {
     /// @spec specs/CLI/server.md#signals-and-exit-status
     /// @spec specs/Task-Resource-Management.md
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_stop_run_stops_the_run_after_its_children() {
         let run_id = "6f1e5b0e-0000-4000-8000-0000000000b1";
         let directory = tempfile::tempdir().expect("a temp dir for the session database");

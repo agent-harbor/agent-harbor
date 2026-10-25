@@ -190,6 +190,7 @@ mod tests {
 
     /// Missing PID file is reported as not-running.
     #[test]
+    #[serial_test::parallel(env)]
     fn status_handles_missing_file() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("does-not-exist.pid");
@@ -202,6 +203,7 @@ mod tests {
 
     /// Unparseable PID file is reported as not-running.
     #[test]
+    #[serial_test::parallel(env)]
     fn status_handles_garbage_file() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("garbage.pid");
@@ -218,6 +220,7 @@ mod tests {
     /// Live PID file produces a `running` payload.
     #[cfg(unix)]
     #[test]
+    #[serial_test::parallel(env)]
     fn status_running_payload_for_self_pid() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("alive.pid");

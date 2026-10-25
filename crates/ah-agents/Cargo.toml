@@ -116,6 +116,7 @@ ureq = "2.9"
 url = { workspace = true }
 uuid = { workspace = true }
 vt100 = { workspace = true }
+wait-timeout = { workspace = true }
 which = "6.0"
 # Zed stores its agent threads zstd-compressed (`zed_session`,
 # `threads/threads.db` rows with `data_type = 'zstd'`).

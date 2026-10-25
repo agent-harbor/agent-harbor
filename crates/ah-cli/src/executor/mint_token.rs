@@ -157,6 +157,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[serial_test::parallel(env)]
     fn parse_ttl_accepts_seconds_and_suffixes() {
         assert_eq!(parse_ttl_seconds("600").unwrap(), 600);
         assert_eq!(parse_ttl_seconds("600s").unwrap(), 600);
@@ -166,6 +167,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn parse_ttl_rejects_garbage() {
         assert!(parse_ttl_seconds("").is_err());
         assert!(parse_ttl_seconds("abc").is_err());
@@ -173,6 +175,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn default_executor_id_is_a_legal_id() {
         let id = default_executor_id();
         assert!(!id.is_empty() && id.len() <= 96);

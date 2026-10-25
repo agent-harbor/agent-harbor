@@ -1004,6 +1004,20 @@ impl ZfsProvider {
         let mut partial_cleanup =
             PartialZfsCleanup::new_exact(&self.daemon_client, branch, lease_id);
         if let Some(snapshot) = &plan.private_snapshot {
+            // Opt-in free-space guard: refuse a *new* branch snapshot when the
+            // dataset is below the operator-configured floor. Only fresh
+            // branches carry a `private_snapshot`; a re-clone from an existing
+            // snapshot (resume) has none and is never blocked here. The guard
+            // fails open on any probe error so it never spuriously blocks.
+            if let Some(floor) = configured_min_free_bytes() {
+                if let Some(available) = dataset_available_bytes(&plan.source_dataset) {
+                    if let Some(message) =
+                        insufficient_free_space_refusal(&plan.source_dataset, available, floor)
+                    {
+                        return Err(ah_fs_snapshots_traits::Error::provider(message));
+                    }
+                }
+            }
             partial_cleanup.track_snapshot(snapshot.clone());
             timed_zfs_operation("zfs_snapshot_create", snapshot, || {
                 self.daemon_client.snapshot_zfs_owned(
@@ -3167,6 +3181,99 @@ fn refreservation_snapshot_hint(
     ))
 }
 
+/// Environment variable naming an opt-in minimum free-space floor, below which
+/// [`ZfsProvider::allocate_workspace_plan`] refuses to take a new branch
+/// snapshot (`issues/2026-10-18-zfs-branch-snapshots-...`, "No free-space
+/// check before snapshotting"). A branch snapshot of a whole dataset is cheap
+/// when taken but pins everything deleted from the dataset for as long as the
+/// branch lives, so on a nearly full pool it is what finally fills it and
+/// drives agents into `ENOSPC`. The guard is **off unless this is set**: it
+/// encodes an operator policy (the floor) with host-wide blast radius, so it
+/// changes nothing by default and an operator opts in per host.
+///
+/// The value is a byte count, optionally suffixed with a single binary unit
+/// `K`/`M`/`G`/`T` (1024-based), e.g. `AH_ZFS_MIN_FREE_BYTES=20G`.
+const MIN_FREE_ENV: &str = "AH_ZFS_MIN_FREE_BYTES";
+
+/// Parse a [`MIN_FREE_ENV`] value: a plain byte count, or an integer followed
+/// by a single binary-unit suffix `K`/`M`/`G`/`T` (case-insensitive, 1024
+/// based). Returns `None` for an empty or unparseable value. Pure so the floor
+/// grammar is unit-testable without the environment.
+fn parse_min_free_bytes(raw: &str) -> Option<u64> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let (digits, multiplier) = match raw.chars().next_back() {
+        Some(unit) if unit.is_ascii_alphabetic() => {
+            let multiplier = match unit.to_ascii_uppercase() {
+                'K' => 1u64 << 10,
+                'M' => 1u64 << 20,
+                'G' => 1u64 << 30,
+                'T' => 1u64 << 40,
+                _ => return None,
+            };
+            (raw[..raw.len() - unit.len_utf8()].trim(), multiplier)
+        }
+        _ => (raw, 1),
+    };
+    digits.parse::<u64>().ok()?.checked_mul(multiplier)
+}
+
+/// The configured floor, or `None` when the guard is disabled (unset or empty).
+/// A set-but-unparseable value is treated as disabled and warned about, so a
+/// typo never silently blocks every branch create.
+fn configured_min_free_bytes() -> Option<u64> {
+    let raw = std::env::var(MIN_FREE_ENV).ok()?;
+    if raw.trim().is_empty() {
+        return None;
+    }
+    match parse_min_free_bytes(&raw) {
+        floor @ Some(_) => floor,
+        None => {
+            tracing::warn!(
+                env = MIN_FREE_ENV,
+                value = %raw,
+                "ignoring an unparseable ZFS minimum-free-space floor; expected a byte count \
+                 optionally suffixed with K/M/G/T"
+            );
+            None
+        }
+    }
+}
+
+/// Read the dataset's currently available bytes with an unprivileged
+/// `zfs get`. `None` when the read fails, so the guard fails open (a probe
+/// error must not block a branch create).
+fn dataset_available_bytes(dataset: &str) -> Option<u64> {
+    let output = std::process::Command::new("zfs")
+        .args(["get", "-Hp", "-o", "value", "available", dataset])
+        .stderr(std::process::Stdio::null())
+        .output()
+        .ok()
+        .filter(|output| output.status.success())?;
+    String::from_utf8_lossy(&output.stdout).trim().parse::<u64>().ok()
+}
+
+/// The refusal message when `available` is below `floor`, or `None` when there
+/// is enough space. Pure so the threshold decision and its remediation text
+/// are unit-testable without a pool.
+fn insufficient_free_space_refusal(dataset: &str, available: u64, floor: u64) -> Option<String> {
+    if available >= floor {
+        return None;
+    }
+    let gib = |bytes: u64| format!("{:.2} GiB", bytes as f64 / f64::from(1u32 << 30));
+    Some(format!(
+        "refusing to take a branch snapshot of dataset '{dataset}': only {} is free, below the \
+         configured floor of {} ({MIN_FREE_ENV}). A branch snapshot pins everything later \
+         deleted from the dataset, so taking one now risks filling the pool. Free space first — \
+         `ah branch rm <id>` for unused branches, or `ah gc zfs-snapshots` — or lower/unset \
+         {MIN_FREE_ENV}.",
+        gib(available),
+        gib(floor),
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3175,6 +3282,47 @@ mod tests {
     use std::path::Path;
     use std::sync::Mutex;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn min_free_floor_parses_bytes_and_binary_suffixes() {
+        assert_eq!(parse_min_free_bytes("1073741824"), Some(1u64 << 30));
+        assert_eq!(parse_min_free_bytes("20G"), Some(20u64 << 30));
+        assert_eq!(parse_min_free_bytes("512m"), Some(512u64 << 20));
+        assert_eq!(parse_min_free_bytes("4k"), Some(4u64 << 10));
+        assert_eq!(parse_min_free_bytes("2T"), Some(2u64 << 40));
+        // Surrounding whitespace and whitespace before the unit are tolerated.
+        assert_eq!(parse_min_free_bytes("  8 G "), Some(8u64 << 30));
+    }
+
+    #[test]
+    fn min_free_floor_rejects_empty_and_malformed_values() {
+        assert_eq!(parse_min_free_bytes(""), None);
+        assert_eq!(parse_min_free_bytes("   "), None);
+        assert_eq!(parse_min_free_bytes("lots"), None);
+        // An unrecognised unit (bytes "B" included) is rejected rather than
+        // silently treated as bytes.
+        assert_eq!(parse_min_free_bytes("5GiB"), None);
+        assert_eq!(parse_min_free_bytes("5B"), None);
+        assert_eq!(parse_min_free_bytes("-1"), None);
+        // Overflow is rejected, not wrapped.
+        assert_eq!(parse_min_free_bytes("999999999999T"), None);
+    }
+
+    #[test]
+    fn free_space_refusal_fires_only_below_the_floor() {
+        let floor = 20u64 << 30;
+        // At or above the floor: no refusal.
+        assert!(insufficient_free_space_refusal("pool/home", floor, floor).is_none());
+        assert!(insufficient_free_space_refusal("pool/home", floor + 1, floor).is_none());
+        // Below the floor: a refusal that names the dataset, the floor knob and
+        // the remediation commands an operator needs.
+        let message = insufficient_free_space_refusal("pool/home", 1u64 << 30, floor)
+            .expect("below the floor must refuse");
+        assert!(message.contains("pool/home"), "{message}");
+        assert!(message.contains(MIN_FREE_ENV), "{message}");
+        assert!(message.contains("ah branch rm"), "{message}");
+        assert!(message.contains("ah gc zfs-snapshots"), "{message}");
+    }
 
     #[derive(Default)]
     struct RecordingZfsCleanupExecutor {

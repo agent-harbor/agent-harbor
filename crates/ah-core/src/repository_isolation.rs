@@ -665,6 +665,8 @@ mod tests {
 
     /// W6f replaces per-repository binds with a declared workspace boundary.
     #[test]
+    // Reads `HOME`, which the `serial(env)` tests redirect.
+    #[serial_test::parallel(env)]
     fn workspace_markers_win_over_member_and_nested_git_roots() {
         let fixture = tempfile::Builder::new()
             .prefix("w6f-unit-")
@@ -696,6 +698,8 @@ mod tests {
     /// A Git pointer is never a reason to widen a writable boundary, even
     /// when it names a perfectly usable separate Git directory.
     #[test]
+    // Reads `HOME`, which the `serial(env)` tests redirect.
+    #[serial_test::parallel(env)]
     fn external_git_metadata_does_not_widen_the_workspace() {
         let fixture = tempfile::Builder::new()
             .prefix("w6f-unit-")

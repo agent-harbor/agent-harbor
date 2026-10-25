@@ -2279,6 +2279,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_region_valid() {
         let (x, y, w, h) = parse_region("100,200,500,600").unwrap();
         assert_eq!(x, 100);
@@ -2288,6 +2289,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_region_with_spaces() {
         let (x, y, w, h) = parse_region(" 0 , 0 , 1920 , 1080 ").unwrap();
         assert_eq!(x, 0);
@@ -2297,6 +2299,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_region_invalid() {
         assert!(parse_region("100,200").is_err());
         assert!(parse_region("a,b,c,d").is_err());
@@ -2304,12 +2307,14 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_resolve_output_user_supplied() {
         let p = resolve_output(&Some("/tmp/test.png".into()), "screenshot", "png");
         assert_eq!(p, std::path::PathBuf::from("/tmp/test.png"));
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_resolve_output_generated() {
         let p = resolve_output(&None, "screenshot", "png");
         let name = p.file_name().unwrap().to_string_lossy();
@@ -2318,6 +2323,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_default_filename_format() {
         let name = default_filename("recording", "mp4");
         assert!(name.starts_with("recording-"));
@@ -2327,6 +2333,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_build_screenshot_artifact_fields() {
         // Create a temporary file so metadata works.
         let dir = tempfile::tempdir().unwrap();
@@ -2343,6 +2350,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_build_video_artifact_fields() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("test.mp4");
@@ -2359,6 +2367,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_single_artifact_manifest_validates() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("test.png");
@@ -2373,6 +2382,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     #[cfg(target_os = "linux")]
     fn test_capture_backend_falls_back_to_ffmpeg_when_grim_fails() {
         let log_path = test_log_path("test_capture_backend_falls_back_to_ffmpeg_when_grim_fails");
@@ -2401,6 +2411,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     #[cfg(target_os = "linux")]
     fn test_capture_backend_reports_grim_failure_when_no_fallback_exists() {
         let log_path =
@@ -2419,6 +2430,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     #[cfg(target_os = "linux")]
     fn test_ffmpeg_refuses_wayland_only_session_metadata() {
         let log_path = test_log_path("test_ffmpeg_refuses_wayland_only_session_metadata");
@@ -2654,6 +2666,7 @@ mod tests {
     /// @spec specs/Computer-Use/Skills/Desktop-Automation.md
     /// @spec specs/Design-First-Product-Development.md
     #[test]
+    #[serial_test::parallel(env)]
     fn test_a_capture_records_the_navigation_route_that_reached_it() {
         let log_path = test_log_path("test_a_capture_records_the_navigation_route_that_reached_it");
         let content = tempfile::tempdir().unwrap();
@@ -2807,6 +2820,7 @@ mod tests {
     /// @spec specs/Computer-Use/Skills/Desktop-Automation.md
     /// @spec specs/Design-First-Product-Development.md
     #[test]
+    #[serial_test::parallel(env)]
     fn test_a_capture_lands_in_the_feedback_content_directory_layout() {
         use ah_rest_api_contract::{
             CreateFeedbackRequest, FEEDBACK_CAPTURE_MANIFEST_PATH, FEEDBACK_CAPTURES_DIR,
@@ -2910,6 +2924,7 @@ mod tests {
     /// @tag computer-use
     /// @spec specs/Computer-Use/Skills/Desktop-Automation.md
     #[test]
+    #[serial_test::parallel(env)]
     fn test_an_unusable_display_is_an_error_rather_than_a_blank_image() {
         use super::super::session::{DisplayLiveness, SessionDisplay};
         let log_path =
@@ -3134,6 +3149,7 @@ mod tests {
     /// The step vocabulary maps onto the `ah desktop` verbs an agent would
     /// call, with the session pinned and positional text guarded by `--`.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_capture_steps_drive_the_desktop_verbs() {
         let session = Some("d-1");
         assert_eq!(
@@ -3206,6 +3222,7 @@ mod tests {
     /// The focused window, its title and its bounds are read from sway's tree;
     /// a focused workspace with no window is not a screen.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_the_focused_window_is_read_from_the_sway_tree() {
         let tree = serde_json::json!({
             "type": "root", "focused": false, "nodes": [{

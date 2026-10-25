@@ -1351,6 +1351,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn remote_mode_follows_q5_and_refuses_unsupported_agents() {
         let config = section("https://proxy.example.com:18443");
         let Resolution::Remote(launch) =
@@ -1410,6 +1411,7 @@ mod tests {
     /// mode refuses (the ACP client) launch directly, with the line naming
     /// the agent, the key and the proxy.
     #[test]
+    #[serial_test::parallel(env)]
     fn direct_agents_launch_directly_before_any_remote_refusal() {
         let mut config = section("https://proxy.example.com:18443");
         config.direct_agents = vec!["agy".into(), "acp".into()];
@@ -1434,6 +1436,7 @@ mod tests {
     /// names the repair command. Other agents and other platforms are not
     /// checked, and the check never changes the trust.
     #[test]
+    #[serial_test::parallel(env)]
     fn agy_on_macos_requires_the_system_trust_of_the_proxy_ca() {
         use crate::health::proxy_trust::system_trust::{SystemTrust, TrustState};
 
@@ -1491,6 +1494,7 @@ mod tests {
     /// Decision Q31: of every refusal a capture-session request can meet,
     /// only `remote_proxy_no_account` falls back to a direct launch.
     #[test]
+    #[serial_test::parallel(env)]
     fn only_an_unserved_agent_falls_back() {
         use crate::llm_proxy_client::{RemoteProxyClientError, TokenRefusal};
         let refused = |code: &str| RemoteProxyClientError::ProxyRefused {
@@ -1548,6 +1552,7 @@ mod tests {
     /// Google's token endpoint and identity host; every other session
     /// tunnels them from the device.
     #[test]
+    #[serial_test::parallel(env)]
     fn only_a_google_placeholder_routes_the_google_hosts() {
         assert!(session_scoped_hosts(None).is_empty());
         let codex = PlaceholderDescriptor::CodexChatgpt {
@@ -1561,6 +1566,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn launch_config_sets_the_placeholder_and_copies_no_device_credential() {
         let base = AgentLaunchConfig::new(std::env::temp_dir())
             .api_key("sk-ant-api03-fake-device-key")
@@ -1575,6 +1581,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn llm_proxy_mentions_are_detected_in_every_spelling() {
         assert!(mentions_llm_proxy(
             "[llm-proxy]\nurl = \"https://proxy.example.com\"\n"
@@ -1587,6 +1594,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn environment_overrides_scrub_every_credential_and_set_the_placeholder() {
         let overrides = agent_environment_overrides(AgentSoftware::Claude);
         for name in AGENT_CREDENTIAL_ENV_VARS {
@@ -1675,6 +1683,7 @@ mod tests {
     /// on a relaunch.
     #[cfg(unix)]
     #[test]
+    #[serial_test::parallel(env)]
     fn cursor_session_config_dir_forces_http1_and_keeps_the_agent_configuration() {
         let temp = tempfile::tempdir().expect("tempdir");
         let source = temp.path().join("home/.config/cursor");
@@ -1744,6 +1753,7 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    #[serial_test::parallel(env)]
     fn linux_sandbox_route_admits_only_the_proxy() {
         use ah_config_types::llm_proxy::LlmProxyUrl;
         let remote = LlmProxyUrl::parse("https://proxy.example.com:18443").expect("url");
@@ -1778,6 +1788,7 @@ mod tests {
     /// policy is no longer refused); blank names and a policy that restricts
     /// nothing are not sent, and none of it is an account the device holds.
     #[test]
+    #[serial_test::parallel(env)]
     fn capture_session_requests_carry_the_policy_and_the_affinity_hint() {
         use ah_credentials::remote_policy::{PortableRepoConstraint, PortableRepoLlmPolicy};
         let governed = PortableRepoLlmPolicy {

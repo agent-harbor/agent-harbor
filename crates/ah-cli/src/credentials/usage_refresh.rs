@@ -383,6 +383,7 @@ mod tests {
     /// and the command that reads its quota, never sent to the retired
     /// cookie `GET` (`browser_usage_runtime.js` refuses the service too).
     #[test]
+    #[serial_test::parallel(env)]
     fn gemini_accounts_have_no_browser_usage_source() {
         assert_eq!(
             usage_service_for_agent(&AgentSoftware::Claude),
@@ -404,6 +405,7 @@ mod tests {
     /// refuses the service before any request, with a typed error, and no
     /// longer names the quota path at all.
     #[test]
+    #[serial_test::parallel(env)]
     fn the_browser_usage_runtime_makes_no_gemini_quota_request() {
         let runtime = include_str!("../browser_usage_runtime.js");
         assert!(

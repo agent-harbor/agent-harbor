@@ -10,6 +10,7 @@
 use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 use tokio::process::Command;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -461,25 +462,78 @@ where
     best.map(|(_, index)| index)
 }
 
-fn read_semver_triplet(binary_path: &Path) -> Option<(u64, u64, u64)> {
-    let output = std::process::Command::new(binary_path).arg("--version").output().ok()?;
+/// How long to wait for a binary to answer `--version` before giving up on it.
+/// A version probe is only a best-effort hint for choosing among installed
+/// binaries, so a binary that does not answer quickly must not stall a launch.
+const VERSION_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    let version_output = if !stdout.trim().is_empty() {
-        stdout.as_ref()
-    } else {
-        stderr.as_ref()
-    };
+fn read_semver_triplet(binary_path: &Path) -> Option<(u64, u64, u64)> {
+    let version_output = probe_version_output(binary_path)?;
 
     let version_regex = regex::Regex::new(r"(\d+)\.(\d+)\.(\d+)").ok()?;
-    let captures = version_regex.captures(version_output)?;
+    let captures = version_regex.captures(&version_output)?;
 
     let major = captures.get(1)?.as_str().parse().ok()?;
     let minor = captures.get(2)?.as_str().parse().ok()?;
     let patch = captures.get(3)?.as_str().parse().ok()?;
 
     Some((major, minor, patch))
+}
+
+/// Run `<binary> --version` with a bounded wait and return its version text
+/// (stdout, falling back to stderr). Returns `None` — "version unknown" — when
+/// the binary cannot be spawned or does not answer within
+/// [`VERSION_PROBE_TIMEOUT`].
+///
+/// The bound matters: `std::process::Command::output()` waits forever, so a
+/// binary that never answers `--version` (observed in the wild: a Homebrew
+/// `codex` that hangs on `--version`) would otherwise hang every launch that
+/// resolves that binary — and, under test, held a `serial` lock for over half
+/// an hour and stalled the whole suite. A probe that times out is killed and
+/// reaped and treated as unknown, exactly as if the binary reported no version.
+/// See
+/// `issues/2026-10-25-a-hung-agent-version-probe-hangs-every-launch-that-resolves-the-binary.org`.
+fn probe_version_output(binary_path: &Path) -> Option<String> {
+    probe_version_output_within(binary_path, VERSION_PROBE_TIMEOUT)
+}
+
+/// [`probe_version_output`] with an explicit bound, so the timeout behaviour is
+/// testable without waiting the full production timeout.
+fn probe_version_output_within(binary_path: &Path, timeout: Duration) -> Option<String> {
+    use wait_timeout::ChildExt;
+
+    let mut child = std::process::Command::new(binary_path)
+        .arg("--version")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .ok()?;
+
+    match child.wait_timeout(timeout) {
+        Ok(Some(_status)) => {}
+        // Timed out, or the wait itself failed: kill, reap, and report unknown
+        // rather than blocking the caller.
+        other => {
+            let _ = child.kill();
+            let _ = child.wait();
+            if matches!(other, Ok(None)) {
+                tracing::warn!(
+                    binary = %binary_path.display(),
+                    timeout_secs = timeout.as_secs(),
+                    "agent --version probe timed out; treating the version as unknown"
+                );
+            }
+            return None;
+        }
+    }
+
+    let output = child.wait_with_output().ok()?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    if !stdout.trim().is_empty() {
+        return Some(stdout.into_owned());
+    }
+    Some(String::from_utf8_lossy(&output.stderr).into_owned())
 }
 
 fn preferred_user_bin_dirs(home: &Path) -> Vec<PathBuf> {
@@ -538,6 +592,57 @@ mod tests {
     use std::io::Write;
     use std::time::SystemTime;
     use tempfile::TempDir;
+
+    #[cfg(unix)]
+    fn write_probe_script(dir: &Path, name: &str, body: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let path = dir.join(name);
+        std::fs::write(&path, body).expect("write script");
+        let mut perms = std::fs::metadata(&path).expect("metadata").permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&path, perms).expect("chmod");
+        path
+    }
+
+    /// A binary that answers `--version` is read normally.
+    #[cfg(unix)]
+    #[test]
+    fn version_probe_reads_a_responsive_binary() {
+        let dir = TempDir::new().expect("tempdir");
+        let bin = write_probe_script(dir.path(), "mytool", "#!/bin/sh\necho 'mytool 4.5.6'\n");
+        assert_eq!(read_semver_triplet(&bin), Some((4, 5, 6)));
+    }
+
+    /// Regression: a binary that hangs on `--version` must not hang the probe.
+    /// It is killed at the timeout and treated as "version unknown", and the
+    /// probe returns promptly rather than waiting forever. Uses `exec` so the
+    /// killed child is the `sleep` itself, leaving no orphan.
+    #[cfg(unix)]
+    #[test]
+    fn version_probe_times_out_on_a_hanging_binary_instead_of_blocking() {
+        let dir = TempDir::new().expect("tempdir");
+        let bin = write_probe_script(dir.path(), "hang", "#!/bin/sh\nexec sleep 30\n");
+        let start = std::time::Instant::now();
+        let result = probe_version_output_within(&bin, Duration::from_millis(200));
+        let elapsed = start.elapsed();
+        assert_eq!(
+            result, None,
+            "a hanging probe must be treated as version-unknown"
+        );
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "the probe must return soon after its timeout, took {elapsed:?}"
+        );
+    }
+
+    /// A binary that cannot be spawned is simply "version unknown", not a panic.
+    #[test]
+    fn version_probe_reports_unknown_for_a_missing_binary() {
+        assert_eq!(
+            probe_version_output(Path::new("/nonexistent/ah-no-such-binary")),
+            None
+        );
+    }
 
     fn create_test_log(test_name: &str) -> (std::fs::File, PathBuf) {
         let mut dir = std::env::temp_dir();

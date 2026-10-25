@@ -1131,6 +1131,7 @@ mod tests {
     /// Grok's transcript records no time; the `summary.json` beside it does,
     /// and a session without one has none.
     #[test]
+    #[serial_test::parallel(env)]
     fn grok_sessions_take_their_times_from_the_summary_beside_them() {
         let dir = tempfile::tempdir().expect("temp dir");
         let transcript = dir.path().join("chat_history.jsonl");
@@ -1172,6 +1173,7 @@ mod tests {
     /// anywhere outside the session directory.
     #[cfg(unix)]
     #[test]
+    #[serial_test::parallel(env)]
     fn a_symlinked_grok_summary_is_not_read() {
         let dir = tempfile::tempdir().expect("temp dir");
         let transcript = dir.path().join("chat_history.jsonl");
@@ -1186,6 +1188,7 @@ mod tests {
 
     /// A SQLite store session's times come with its job, from its row.
     #[test]
+    #[serial_test::parallel(env)]
     fn store_sessions_take_their_times_from_the_job() {
         let dir = tempfile::tempdir().expect("temp dir");
         let store = dir.path().join("sessions.db");
@@ -1209,6 +1212,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn every_line_lands_in_exactly_one_kind() {
         let user = r#"{"type":"user","content":"a"}"#;
         let lost = r#"{"type":"lost_kind","content":"s"}"#;
@@ -1280,6 +1284,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn a_line_with_any_converted_event_is_converted() {
         let line = r#"{"type":"assistant","content":"a","tool_calls":[]}"#;
         let structure = scan_jsonl(SessionFileAgent::Grok, format!("{line}\n").as_bytes())
@@ -1309,6 +1314,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn without_lines_each_event_is_a_record() {
         let session = session(
             vec![
@@ -1339,6 +1345,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn lost_records_under_a_missing_parent_are_marked_broken() {
         let lines = [
             r#"{"type":"user","uuid":"a","parentUuid":null}"#,
@@ -1383,6 +1390,7 @@ mod tests {
     /// skipped inside a record that converted to another call, and both from
     /// a duplicate result whose call converted and took the first one.
     #[test]
+    #[serial_test::parallel(env)]
     fn orphan_tool_results_say_where_their_call_is() {
         let lines = [
             r#"{"type":"user","uuid":"r1","parentUuid":"in-the-parent-file","id":"toolu_gone"}"#,
@@ -1446,6 +1454,7 @@ mod tests {
     /// orphan, and the audit counts orphans apart; ranking the record as
     /// converted would hide the orphan.
     #[test]
+    #[serial_test::parallel(env)]
     fn a_record_with_a_paired_and_an_orphan_result_counts_as_an_orphan() {
         let lines = [
             r#"{"type":"assistant","uuid":"a1","parentUuid":null,"ids":["toolu_seen"]}"#,
@@ -1488,6 +1497,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn records_lost_after_the_last_read_one_are_marked_as_the_tail() {
         let lines = [
             r#"{"type":"user","content":"a"}"#,
@@ -1521,6 +1531,7 @@ mod tests {
     /// (`event_msg/user_message`) says whether the response item before it
     /// converted the prompt. `paired=no` would be a lost prompt.
     #[test]
+    #[serial_test::parallel(env)]
     fn codex_records_skipped_by_design_carry_the_converters_reason() {
         let prompt = r#"{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"a"}]}}"#;
         let copied = r#"{"type":"event_msg","payload":{"type":"user_message","message":"a"}}"#;
@@ -1595,6 +1606,7 @@ mod tests {
     /// subtype or an attachment kind the reader does not know stays
     /// `unknown`. A Codex turn marker carried as `Unknown` is `ignored` too.
     #[test]
+    #[serial_test::parallel(env)]
     fn class10_records_not_converted_by_design_are_ignored_not_unknown() {
         let unknown = |raw: &str| {
             event(
@@ -1654,6 +1666,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn a_refused_session_reports_its_records_as_unread() {
         let input = "{\"type\":\"summary\"}\nnot json\n";
         let structure = scan_jsonl(SessionFileAgent::ClaudeCode, input.as_bytes()).expect("scan");
@@ -1668,6 +1681,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn error_classes_never_carry_messages() {
         let error = anyhow::Error::new(std::io::Error::new(
             std::io::ErrorKind::PermissionDenied,

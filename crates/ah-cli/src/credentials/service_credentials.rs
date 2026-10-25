@@ -227,6 +227,7 @@ mod tests {
     /// retrieves it byte-identically, rotates it, and removes it — exercising the
     /// add/list/remove plumbing against a real vault.
     #[test]
+    #[serial_test::parallel(env)]
     fn service_credential_cli_add_list_open_rotate_remove() {
         let temp_dir = tempfile::TempDir::new().expect("temp dir");
         let config = test_credentials_config(&temp_dir);

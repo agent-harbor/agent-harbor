@@ -578,6 +578,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn ffmpeg_formats_parser_requires_input_demuxer_token() {
         let formats = "\
  D  x11grab         X11 screen capture\n\
@@ -597,6 +598,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn appium_driver_parser_requires_linux_driver_key() {
         assert!(appium_driver_list_has_linux_driver(
             r#"{"linux":{"pkgName":"selenium-webdriver-at-spi"}}"#
@@ -609,6 +611,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn tree_dependencies_report_linux_atspi_runtime_name() {
         let entry = build_entry(
             "tree.read",
@@ -633,6 +636,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn build_entry_reports_all_missing_dependencies() {
         let entry = build_entry(
             "screenshot",
@@ -648,6 +652,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn build_entry_reports_stopped_appium_server_as_service_not_running() {
         let entry = build_entry(
             "tree.read",
@@ -666,8 +671,9 @@ mod tests {
     }
 
     #[test]
-    #[serial_test::serial(desktop_doctor_env)]
+    #[serial_test::serial(env, desktop_doctor_env)]
     fn managed_desktop_session_satisfies_appium_server_probe() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let log = write_test_log(
             "managed-desktop-session-appium-probe",
             "verifies ah desktop doctor treats a live managed WebDriver endpoint as tree service availability\n",
@@ -722,8 +728,9 @@ mod tests {
     }
 
     #[test]
-    #[serial_test::serial(desktop_doctor_env)]
+    #[serial_test::serial(env, desktop_doctor_env)]
     fn managed_desktop_session_without_seat0_degrades_tree_write() {
+        let _env = crate::test_env::EnvSnapshot::take();
         use std::os::unix::fs::PermissionsExt;
 
         let log = write_test_log(

@@ -671,6 +671,20 @@ impl LocalServices for RetainingLocalServices {
         self.inner.on_goodbye(executor_id, reason).await;
     }
 
+    async fn execute_operation(
+        &self,
+        request: ah_executor_control_proto::OperationExecutionRequest,
+    ) -> Result<ah_executor_control_proto::OperationExitPayload, PullRpcError> {
+        // An operation's program runs in a task of its own on the executor
+        // (`crate::server::operation_runner`), and its journaled result is
+        // what a redelivery returns: no retention of its own is needed.
+        self.inner.execute_operation(request).await
+    }
+
+    async fn cancel_operation(&self, session_id: &str) -> Result<(), PullRpcError> {
+        self.inner.cancel_operation(session_id).await
+    }
+
     async fn execute_agent(
         &self,
         request: ExecuteAgentRequest<'_>,
@@ -864,6 +878,7 @@ mod tests {
     /// afterwards through `AwaitAgentResult` — exit code, both streams and the
     /// collected output files.
     #[tokio::test(flavor = "multi_thread")]
+    #[serial_test::parallel(env)]
     async fn a_cancelled_dispatch_still_yields_the_agents_full_result_on_reattach() {
         let log = create_test_log("cancelled-dispatch-still-yields-full-result");
         let service = Arc::new(CountingAgentService::new());
@@ -941,6 +956,7 @@ mod tests {
     /// Reattach must never start a second agent, even if a caller re-sends the
     /// `ExecuteAgent` request itself rather than the fetch verb.
     #[tokio::test(flavor = "multi_thread")]
+    #[serial_test::parallel(env)]
     async fn a_redelivered_execute_agent_joins_the_running_agent_instead_of_starting_another() {
         let log = create_test_log("redelivered-execute-agent-joins-the-running-agent");
         let service = Arc::new(CountingAgentService::new());
@@ -1004,6 +1020,7 @@ mod tests {
     /// wants, and a session this executor is not holding a result for is
     /// refused — it never falls back to "whatever result I happen to have".
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn a_fetch_for_another_session_is_refused_and_leaks_no_result() {
         let log = create_test_log("fetch-for-another-session-is-refused");
         let service = Arc::new(CountingAgentService::new());
@@ -1090,6 +1107,7 @@ mod tests {
     /// Bounded lifetime: after the retention window expires the fetch fails
     /// clearly and promptly rather than hanging.
     #[tokio::test(flavor = "multi_thread")]
+    #[serial_test::parallel(env)]
     async fn a_result_is_no_longer_fetchable_after_its_retention_window() {
         let log = create_test_log("result-not-fetchable-after-retention-window");
         let service = Arc::new(CountingAgentService::new());
@@ -1186,6 +1204,7 @@ mod tests {
     /// Bounded size: a payload above the per-entry cap is reported as such on
     /// reattach instead of being buffered (or silently lost).
     #[tokio::test(flavor = "multi_thread")]
+    #[serial_test::parallel(env)]
     async fn an_oversized_result_is_reported_rather_than_buffered() {
         let log = create_test_log("oversized-result-is-reported");
         let service = Arc::new(CountingAgentService::new());
@@ -1256,6 +1275,7 @@ mod tests {
     /// retention amounts to — answers the fetch with a structured
     /// `not_implemented` rather than hanging or panicking.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn an_executor_without_retention_refuses_the_fetch_structurally() {
         let log = create_test_log("executor-without-retention-refuses-fetch");
         let service = CountingAgentService::new();

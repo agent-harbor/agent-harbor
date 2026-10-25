@@ -22,14 +22,59 @@ use ah_domain_types::AgentSoftware;
 
 use crate::passthrough_args::{OptionSpelling, contains_option};
 
-/// How long a one-shot launch may print nothing before the recorder reports
-/// it once (`specs/CLI/direct-launchers.md` § "One-shot launches fail fast").
+/// How long a one-shot launch may print nothing before the recorder acts on
+/// it, once (`specs/CLI/direct-launchers.md` § "One-shot launches fail fast").
 ///
-/// Only a diagnostic: Agent Harbor keeps the agent running, because a long
-/// silent turn is legitimate and stopping it would need a new setting, which
-/// the launcher does not have. Two minutes is well past an ordinary one-word
-/// answer (seconds) and short of the 300 s timeout the fleet matrix used.
+/// What it does depends on the agent ([`silence_stops_agent`]): an agent whose
+/// one-shot mode prints each step as it completes is stopped and the launch
+/// fails; for any other agent a long silent turn is legitimate, so it is only
+/// reported. A fixed constant, not a setting. Two minutes is well past an
+/// ordinary one-word answer (seconds) and short of the 300 s timeout the fleet
+/// matrix used.
 pub const NO_OUTPUT_DIAGNOSTIC_AFTER: Duration = Duration::from_secs(120);
+
+/// The agents whose one-shot mode streams its output, so that
+/// [`NO_OUTPUT_DIAGNOSTIC_AFTER`] without any is a failure, with what each was
+/// waiting on for the message.
+///
+/// `opencode run` prints every part of its turn as the part completes (each
+/// tool call, each text part), so two minutes without a byte means no step of
+/// the turn completed: the model provider never answered (the second fleet
+/// matrix measured opencode printing nothing until the caller's 300 s
+/// timeout). The other one-shot modes print the answer only at the end of the
+/// turn (`claude -p`, `codex exec`'s final message, `agy -p`, `amp -x`,
+/// `grok -p`), so a long turn of theirs is silent while it works and is never
+/// stopped on silence alone.
+const SILENCE_STOPS: &[(AgentSoftware, &str)] = &[(
+    AgentSoftware::Opencode,
+    "its model provider's first response (`opencode run` prints each step of \
+     the turn as it completes, and none completed)",
+)];
+
+/// Whether a one-shot launch of `agent` that prints nothing for
+/// [`NO_OUTPUT_DIAGNOSTIC_AFTER`] is stopped (`true`) or only reported.
+pub fn silence_stops_agent(agent: AgentSoftware) -> bool {
+    SILENCE_STOPS.iter().any(|(stops, _)| *stops == agent)
+}
+
+/// What a one-shot launch's long silence calls for
+/// ([`OneShotOutputWatch::silence`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OneShotSilence {
+    /// Say so once and keep the agent running.
+    Report(String),
+    /// Stop the agent and fail the launch with this message.
+    Stop(String),
+}
+
+impl OneShotSilence {
+    /// The message, whatever the verdict.
+    pub fn message(&self) -> &str {
+        match self {
+            Self::Report(message) | Self::Stop(message) => message,
+        }
+    }
+}
 
 /// The arguments after `--` that put each agent CLI into its one-shot mode.
 struct OneShotArgs {
@@ -240,20 +285,32 @@ impl OneShotOutputWatch {
         None
     }
 
-    /// The silence diagnostic, once, when nothing visible has been printed for
-    /// the threshold by `now`.
-    pub fn silence(&mut self, now: Instant) -> Option<String> {
+    /// The silence verdict, once, when nothing visible has been printed for
+    /// the threshold by `now`: [`OneShotSilence::Stop`] for an agent whose
+    /// one-shot mode streams its output ([`silence_stops_agent`]),
+    /// [`OneShotSilence::Report`] for any other.
+    pub fn silence(&mut self, now: Instant) -> Option<OneShotSilence> {
         if self.silence_reported || now.duration_since(self.last_output) < self.no_output_after {
             return None;
         }
         self.silence_reported = true;
-        Some(format!(
-            "ah: {} has printed nothing for {} s in a one-shot launch; it may be waiting on \
-             the network, a login or input it cannot get. Agent Harbor keeps it running; stop \
-             it with Ctrl-C or a signal to `ah`.",
-            self.agent.cli_arg(),
-            self.no_output_after.as_secs()
-        ))
+        let agent = self.agent.cli_arg();
+        let seconds = self.no_output_after.as_secs();
+        Some(
+            match SILENCE_STOPS.iter().find(|(stops, _)| *stops == self.agent) {
+                Some((_, waiting_on)) => OneShotSilence::Stop(format!(
+                    "ah: {agent} printed nothing for {seconds} s in a one-shot launch; it was \
+                     waiting on {waiting_on}. Agent Harbor stopped it. Check the network and \
+                     the provider's status, or the provider credential it uses."
+                )),
+                None => OneShotSilence::Report(format!(
+                    "ah: {agent} has printed nothing for {seconds} s in a one-shot launch; it \
+                     may be waiting on the network, a login or input it cannot get. Agent \
+                     Harbor keeps it running (its one-shot mode prints the answer only at the \
+                     end of the turn); stop it with Ctrl-C or a signal to `ah`."
+                )),
+            },
+        )
     }
 }
 
@@ -396,13 +453,50 @@ mod tests {
             watch.observe(b"\x1b[?25l", start + Duration::from_secs(18)),
             None
         );
-        let diagnostic = watch
+        let verdict = watch
             .silence(start + Duration::from_secs(19))
-            .expect("ten silent seconds are reported");
-        assert!(
-            diagnostic.starts_with("ah: opencode has printed nothing for 10 s"),
-            "{diagnostic}"
-        );
+            .expect("ten silent seconds are acted on");
         assert_eq!(watch.silence(start + Duration::from_secs(60)), None);
+        assert!(
+            matches!(&verdict, OneShotSilence::Stop(message)
+                if message.starts_with("ah: opencode printed nothing for 10 s")
+                    && message.contains("waiting on its model provider's first response")),
+            "{verdict:?}"
+        );
+    }
+
+    /// A long silence stops only an agent whose one-shot mode streams its
+    /// output (OpenCode); `claude -p`, `codex exec` and the other modes that
+    /// print only at the end of the turn are reported and kept running.
+    #[test]
+    fn long_silence_stops_only_a_streaming_one_shot_agent() {
+        let start = Instant::now();
+        let threshold = Duration::from_secs(10);
+        let silent = start + Duration::from_secs(11);
+        for agent in [
+            AgentSoftware::Claude,
+            AgentSoftware::Codex,
+            AgentSoftware::AntiGravity,
+            AgentSoftware::Amp,
+            AgentSoftware::Grok,
+        ] {
+            let mut watch = OneShotOutputWatch::new(agent, start).with_no_output_after(threshold);
+            let verdict = watch.silence(silent).expect("silence is reported");
+            assert!(
+                matches!(&verdict, OneShotSilence::Report(message)
+                    if message.contains("Agent Harbor keeps it running")),
+                "{agent:?} is only reported: {verdict:?}"
+            );
+            assert!(!silence_stops_agent(agent), "{agent:?}");
+        }
+        assert!(silence_stops_agent(AgentSoftware::Opencode));
+        // An OpenCode launch that keeps printing is never stopped.
+        let mut working =
+            OneShotOutputWatch::new(AgentSoftware::Opencode, start).with_no_output_after(threshold);
+        for second in (5..=60).step_by(5) {
+            let now = start + Duration::from_secs(second);
+            assert_eq!(working.observe(b"| Read src/main.rs\n", now), None);
+            assert_eq!(working.silence(now), None, "printing at {second} s");
+        }
     }
 }

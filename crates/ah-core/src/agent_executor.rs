@@ -1352,6 +1352,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    #[serial_test::serial(env)]
     fn get_agent_command_preserves_openai_effort_suffixes() {
         use std::fs;
         use std::os::unix::fs::PermissionsExt;
@@ -1642,6 +1643,7 @@ else:
     }
     #[cfg(unix)]
     #[tokio::test(flavor = "current_thread")]
+    #[serial_test::serial(env)]
     async fn spawned_agent_failure_captures_stdout_and_stderr_tails() {
         use std::os::unix::fs::PermissionsExt;
 
@@ -1706,6 +1708,7 @@ else:
 
     #[cfg(unix)]
     #[test]
+    #[serial_test::serial(env)]
     fn in_place_snapshot_launch_passes_prompt_instead_of_from_snapshot() {
         let _env_guard = ENV_LOCK.blocking_lock();
         let temp = tempfile::TempDir::new().expect("tempdir");
@@ -1753,6 +1756,7 @@ else:
     }
 
     #[test]
+    #[serial_test::serial(env)]
     fn acp_launch_passes_prompt_as_flag_before_bridge_command() {
         use crate::task_manager::TaskLaunchParams;
         use ah_domain_types::{
@@ -1900,6 +1904,7 @@ else:
     }
 
     #[test]
+    #[serial_test::serial(env)]
     fn recording_command_includes_session_socket_once_for_native_agents() {
         let _env_guard = ENV_LOCK.blocking_lock();
         let temp = tempfile::TempDir::new().expect("tempdir");
@@ -1954,6 +1959,7 @@ else:
     }
 
     #[test]
+    #[serial_test::serial(env)]
     fn recording_command_disables_inner_recorder_for_direct_launchers() {
         let _env_guard = ENV_LOCK.blocking_lock();
         let temp = tempfile::TempDir::new().expect("tempdir");
@@ -2015,6 +2021,7 @@ else:
     /// `get_agent_command` adds by default (i.e. the sandbox is *not* enabled),
     /// so `ah implement --no-sandbox` is honored end-to-end.
     #[test]
+    #[serial_test::serial(env)]
     fn launcher_agent_without_sandbox_profile_keeps_no_sandbox_flag() {
         use crate::task_manager::TaskLaunchParams;
         use ah_domain_types::{AgentChoice, AgentSoftware, AgentSoftwareBuild};
@@ -2087,6 +2094,7 @@ else:
     }
 
     #[test]
+    #[serial_test::serial(env)]
     fn grok_launcher_command_uses_direct_launcher_shape() {
         let _env_guard = ENV_LOCK.blocking_lock();
         let temp = tempfile::TempDir::new().expect("tempdir");
@@ -2137,6 +2145,7 @@ else:
     }
 
     #[test]
+    #[serial_test::serial(env)]
     fn empty_model_omits_model_flag() {
         let _env_guard = ENV_LOCK.blocking_lock();
         let temp = tempfile::TempDir::new().expect("tempdir");
@@ -2177,6 +2186,7 @@ else:
     /// left out, so it neither counts as a prompt nor conflicts with a
     /// `--prompt-file` the caller appends.
     #[test]
+    #[serial_test::serial(env)]
     fn an_empty_prompt_is_not_a_direct_launcher_positional() {
         let _env_guard = ENV_LOCK.blocking_lock();
         let temp = tempfile::TempDir::new().expect("tempdir");
@@ -2222,6 +2232,7 @@ else:
     }
 
     #[test]
+    #[serial_test::serial(env)]
     fn recording_command_disables_inner_recorder_for_grok_launcher() {
         let _env_guard = ENV_LOCK.blocking_lock();
         let temp = tempfile::TempDir::new().expect("tempdir");
@@ -2274,6 +2285,7 @@ else:
     }
 
     #[test]
+    #[serial_test::serial(env)]
     fn recorded_command_passes_recorder_metadata_before_separator_from_launch_env() {
         let _env_guard = ENV_LOCK.blocking_lock();
         let temp = tempfile::TempDir::new().expect("tempdir");
@@ -2391,6 +2403,7 @@ else:
     }
 
     #[test]
+    #[serial_test::serial(env)]
     fn recording_command_includes_session_socket_once_for_acp_agents() {
         let _env_guard = ENV_LOCK.blocking_lock();
         let temp = tempfile::TempDir::new().expect("tempdir");
@@ -2429,6 +2442,7 @@ else:
 
     #[cfg(unix)]
     #[tokio::test(flavor = "current_thread")]
+    #[serial_test::serial(env)]
     async fn aborting_spawned_agent_handle_kills_grandchildren() {
         use std::os::unix::fs::PermissionsExt;
 
@@ -2508,6 +2522,7 @@ else:
 
     #[cfg(unix)]
     #[tokio::test(flavor = "current_thread")]
+    #[serial_test::serial(env)]
     async fn aborting_output_drain_after_launcher_exit_kills_grandchildren() {
         use std::os::unix::fs::PermissionsExt;
 

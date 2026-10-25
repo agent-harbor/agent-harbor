@@ -565,6 +565,7 @@ directory that holds only the auth file the agent reads:
 | grok     | API key or login         | `GROK_HOME` naming a directory holding the account's `auth.json`; an API key also travels as `XAI_API_KEY`                               |
 | opencode | provider API keys        | `OPENCODE_AUTH_CONTENT`: the account as OpenCode's `auth.json` content, which OpenCode reads instead of its `auth.json`                  |
 | amp      | access token             | `AMP_API_KEY`                                                                                                                            |
+| agy      | Google login             | `HOME` (and `GEMINI_DIR`) naming a mirror of the caller's HOME whose `.gemini` holds the account's two token files and keyring markers   |
 
 Claude Code keeps the caller's HOME and configuration. Codex and Grok run with
 the projected config directory, so for that launch they do not see the
@@ -574,6 +575,29 @@ custom endpoint (`--llm-api`, `--llm-api-proxy-url`) keeps the adapter's own
 API-key home instead, and the account travels as the key or through the
 proxy. OpenCode and Amp keep the caller's HOME and configuration; only the
 credential is the account's.
+
+agy reads its login only under `$HOME/.gemini` (its CLI stack's
+`antigravity-cli/antigravity-oauth-token` and its login and language-server
+stack's `jetski-standalone-oauth-token`; neither follows `GEMINI_DIR`, and
+agy 1.3.5 has no other variable or flag for them, checked by running it) and
+from the OS keyring (service `gemini`, account `antigravity`), which it
+prefers to both files. So a host-home agy launch with a stored account runs
+with a `HOME` of its own, `home/` inside the account's projection directory,
+that mirrors the caller's: every entry of the caller's HOME is a symbolic
+link to it, except `.gemini`, which is a real directory linking every entry
+of the caller's `~/.gemini` (and of its `cache`, `antigravity-cli` and
+`antigravity-cli/cache`) except the two token files, which hold the account
+(0600), and agy's two keyring-unavailable markers, which are fresh, so agy
+neither reads nor writes the keyring. The launcher refreshes the markers
+every ten minutes while it waits for agy. agy and the commands it runs see
+the caller's files through the links. Nothing is written to the caller's agy
+login: its token files and its keyring entry. When the last launch using the
+directory ends, what agy created in the mirror's real directories (new
+entries of HOME, of `~/.gemini` and of `~/.gemini/antigravity-cli`, such as
+conversation state; not caches) is moved into the caller's HOME, where an
+agy without an account would have written it, and an entry the caller's
+HOME has gained meanwhile is kept as the caller's. A token agy rotated is
+re-imported like any other.
 
 What each agent reads, verified against the installed CLIs (2026-10-23):
 OpenCode 1.19.0's `Auth.all` returns `JSON.parse(OPENCODE_AUTH_CONTENT)` when
@@ -598,20 +622,14 @@ that names the agent and the reason:
   change, so a host-home launch of an account holding an `oauth` entry is
   refused; use `--home-isolation isolated`, where that file is the managed
   home's.
-- **AntiGravity (agy).** Its CLI stack reads
-  `<GEMINI_DIR>/antigravity-cli/antigravity-oauth-token`, but its login and
-  language-server stack reads `$HOME/.gemini/jetski-standalone-oauth-token`
-  whatever `GEMINI_DIR` says, and agy 1.4.x prefers the OS keyring (service
-  `gemini`, account `antigravity`) to a token file. Keeping it off the keyring
-  takes marker files under `$HOME/.gemini`. No environment or config-directory
-  carrier reaches both stacks without writing the real HOME, so an explicit
-  `--account` with `--home-isolation host` is refused for agy.
 - **Every other agent** without a carrier in the table (Gemini CLI among
   them) is refused the same way.
 
 Without `--account`, an agent or an account that cannot be projected keeps
-the host login: agy is never auto-selected, and an OpenCode OAuth account the
-launch chose itself is skipped (logged) for the host login. A sandboxed launch
+the host login: an OpenCode OAuth account the launch chose itself is skipped
+(logged) for the host login. (Before HL12 agy had no carrier and was never
+auto-selected; a one-shot agy launch on a host without its own agy login
+then failed with "no login found" although the registry held an account.) A sandboxed launch
 with `--account` is refused too, because the projection directory is released
 only by a launcher that waits for its agent.
 

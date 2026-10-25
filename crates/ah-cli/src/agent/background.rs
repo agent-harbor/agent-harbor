@@ -511,6 +511,7 @@ mod tests {
 
     /// The spec's four examples render exactly the bytes they describe.
     #[test]
+    #[serial_test::parallel(env)]
     fn the_documented_send_keys_examples_render_their_bytes() {
         assert_eq!(send_keys(Some("y"), &[]).to_bytes(), b"y");
         assert_eq!(send_keys(Some("y"), &["--enter"]).to_bytes(), b"y\r");
@@ -521,6 +522,7 @@ mod tests {
     /// Every key flag the spec documents reaches the wire, in flag order
     /// after the text and Enter.
     #[test]
+    #[serial_test::parallel(env)]
     fn every_key_flag_renders() {
         let all = send_keys(
             Some("x"),
@@ -534,6 +536,7 @@ mod tests {
     /// A `send-keys` that would write nothing is a usage error, not a silent
     /// no-op that refreshes the process's auto-termination timer.
     #[test]
+    #[serial_test::parallel(env)]
     fn send_keys_with_nothing_to_send_is_refused() {
         let args = AgentSendKeysArgs {
             id: "cmd-1".to_string(),
@@ -551,6 +554,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn a_snapshot_line_is_cut_to_the_requested_width() {
         assert_eq!(truncate("abcdef", 3), "abc");
         assert_eq!(truncate("ab", 10), "ab");

@@ -4114,6 +4114,7 @@ mod tests {
     /// configured Agent Harbor home, never the default one (AL19 review: a
     /// test run used to open, and migrate, the developer's own database).
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn verify_usage_uses_the_configured_home_database() -> Result<()> {
         let temp_dir = tempfile::TempDir::new().expect("temp credentials dir");
         let config = test_credentials_config(&temp_dir);
@@ -4184,6 +4185,7 @@ mod tests {
     /// retired copy's holder (`specs/Remote-LLM-Proxy-Held-Logins.md` § Failure
     /// behaviour of held logins).
     #[test]
+    #[serial_test::parallel(env)]
     fn list_labels_show_held_and_retired_accounts() {
         let mut account = Account::new("work".into(), AgentSoftware::Codex);
         assert_eq!(list_status_label(&account, true), "active");
@@ -4207,6 +4209,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn remove_by_alias_deletes_exact_same_name_agent_account() -> Result<()> {
         let log_path = ah_credentials::test_utils::setup_test_logging(
             "credentials_remove_exact_same_name_agent",
@@ -4276,6 +4279,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn verify_by_alias_updates_exact_same_name_agent_account() -> Result<()> {
         let log_path = ah_credentials::test_utils::setup_test_logging(
             "credentials_verify_exact_same_name_agent",
@@ -4373,6 +4377,7 @@ mod tests {
     /// Agent Harbor never modifies, so custody of it is refused there, naming
     /// why; elsewhere, and for the other agents, custody proceeds.
     #[test]
+    #[serial_test::parallel(env)]
     fn claude_custody_is_refused_on_macos_only() {
         let error = refuse_keychain_custody_on(true, AgentSoftware::Claude, "imported")
             .expect_err("refused on macOS");
@@ -4409,6 +4414,7 @@ mod unlock_method_show_tests {
     /// operator-private — which is the exact claim the
     /// `local_native_operator_private` consent copy rests on.
     #[test]
+    #[serial_test::parallel(env)]
     fn unlock_method_show_reports_operator_privacy_defects() {
         let config = UnlockConfig {
             entries: vec![

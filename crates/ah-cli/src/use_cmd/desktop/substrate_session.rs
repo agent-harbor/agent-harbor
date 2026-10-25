@@ -1112,6 +1112,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn record_stop_takes_the_sessions_only_recording_in_progress() {
         let recordings = vec![
             recording("rec-a", "d-one", RecordingState::Stopped),
@@ -1153,6 +1154,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn only_records_of_dead_owners_are_orphans() {
         let dir = tempfile::tempdir().unwrap();
         let me = super::super::session::self_process_ref().unwrap();
@@ -1210,6 +1212,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn only_loopback_vnc_endpoints_are_accepted() {
         for host in [
             "127.0.0.1",
@@ -1227,6 +1230,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn the_display_handle_is_an_absolute_wayland_socket_or_the_x_display() {
         let mut session: Session = serde_json::from_value(json!({
             "id": "d-0123456789ab", "name": "d-0123456789ab", "kind": "headless",
@@ -1251,6 +1255,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn an_error_session_is_dead_and_never_running() {
         let base: Session = serde_json::from_value(json!({
             "id": "d-1", "name": "d-1", "kind": "headless", "backend": "fixture",
@@ -1273,6 +1278,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn the_agent_gets_session_env_minus_env_unset_and_agent_harbors_targeting() {
         let session: Session = serde_json::from_value(json!({
             "id": "d-agentowned01", "name": "d-agentowned01", "kind": "headless",

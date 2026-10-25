@@ -588,6 +588,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[serial_test::parallel(env)]
     fn url_carries_binary_framing_and_the_viewport() {
         let url = AttachRequest {
             server: "http://example.test:8080/".into(),
@@ -610,6 +611,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn https_becomes_wss_rather_than_silently_downgrading() {
         let url = AttachRequest {
             server: "https://fleet.example".into(),
@@ -630,6 +632,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn a_server_without_a_scheme_is_refused_rather_than_guessed() {
         let err = AttachRequest {
             server: "fleet.example".into(),
@@ -654,6 +657,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn a_frame_split_across_reads_is_reassembled() {
         // This is the case the whole carry-over buffer exists for: a duplex
         // hands over whatever bytes are available, which is routinely half a
@@ -673,6 +677,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn several_frames_in_one_read_come_out_one_at_a_time() {
         let mut pending = framed(b"one");
         pending.extend_from_slice(&framed(b"two"));
@@ -691,6 +696,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn a_frame_is_handed_over_body_and_all() {
         // The prefix is read; the body is not touched. A body containing what
         // looks like another length prefix must not be re-split.
@@ -700,6 +706,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn an_absurd_length_ends_the_stream_rather_than_allocating_it() {
         // A prefix this large means the stream is already desynchronized.
         // Draining it would send garbage into somebody's live agent.
@@ -713,6 +720,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn reconnect_backoff_doubles_and_is_capped() {
         let mut delay = BASE_RECONNECT_DELAY;
         let mut seen = Vec::new();
@@ -827,6 +835,7 @@ mod tests {
     /// with nothing in it. Started before the server listens, it now
     /// connects once the server is up.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn an_attach_started_before_the_server_listens_connects_once_it_does() {
         let port = unused_port().await;
         let answered = serve_later(port, Duration::from_millis(1500), vec![Reply::Upgrade]);
@@ -841,6 +850,7 @@ mod tests {
 
     /// A server that is starting (`503`) is asked again until it accepts.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn an_attach_answered_503_while_the_server_starts_connects_when_it_is_ready() {
         let port = unused_port().await;
         let answered = serve_later(
@@ -861,6 +871,7 @@ mod tests {
     /// `401` fail at the first answer, however long the budget, and a `401`
     /// still says how to authenticate.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn a_refused_attach_fails_at_once() {
         for status in [404u16, 403, 401] {
             let port = unused_port().await;
@@ -888,6 +899,7 @@ mod tests {
     /// A server that never comes up ends the attach once the budget is
     /// spent, naming the last failure and the flag that sets the budget.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn an_attach_to_a_server_that_never_listens_gives_up_at_its_deadline() {
         let port = unused_port().await;
         let started = std::time::Instant::now();
@@ -908,6 +920,7 @@ mod tests {
     /// down, then starting (`503`), is asked until it answers; its `404`
     /// ("no such session") is final, and a `401` fails naming `ah login`.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn the_session_lookup_retries_transient_failures_and_not_refusals() {
         let lookup = |port: u16| async move {
             let target = crate::rest_cli::RestTarget::from_base_url(
@@ -955,6 +968,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn connect_timeouts_parse_with_units() {
         assert_eq!(parse_connect_timeout("30s"), Ok(Duration::from_secs(30)));
         assert_eq!(parse_connect_timeout("2m"), Ok(Duration::from_secs(120)));
@@ -969,6 +983,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn transient_failures_are_told_from_answers() {
         use std::io::{Error, ErrorKind};
         use tokio_tungstenite::tungstenite::Error as WsError;
@@ -1000,6 +1015,7 @@ mod tests {
     /// The backoff never sleeps past its deadline, and a zero budget allows
     /// no retry at all.
     #[tokio::test(start_paused = true)]
+    #[serial_test::parallel(env)]
     async fn the_first_connect_backoff_stops_at_its_deadline() {
         assert!(!FirstConnectBackoff::new(Duration::ZERO).pause().await);
         let started = tokio::time::Instant::now();

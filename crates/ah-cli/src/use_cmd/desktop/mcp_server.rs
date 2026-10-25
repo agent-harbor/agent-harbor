@@ -224,6 +224,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[serial_test::parallel(env)]
     fn the_documented_invocation_parses() {
         // `ah desktop mcp-server --stdio` is how every caller spells it,
         // including tests/computer-use/e2e_linux_mcp_roundtrip_matches_cli_tree_output.sh.
@@ -238,6 +239,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_json_rpc_error_format() {
         let err = json_rpc_error(Some(serde_json::json!(1)), -32601, "Method not found");
         let parsed: serde_json::Value = serde_json::from_str(&err).unwrap();
@@ -248,6 +250,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_json_rpc_error_null_id() {
         let err = json_rpc_error(None, -32700, "Parse error");
         let parsed: serde_json::Value = serde_json::from_str(&err).unwrap();
@@ -255,6 +258,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_handle_initialize() {
         let args = McpServerArgs {
             session: None,
@@ -278,6 +282,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_handle_tools_list() {
         let args = McpServerArgs {
             session: None,
@@ -303,6 +308,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_handle_tools_call() {
         // The native describe-only answer (GuiAssert, the Linux default,
         // runs the tool instead).
@@ -333,6 +339,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_handle_notification_no_response() {
         let args = McpServerArgs {
             session: None,
@@ -349,6 +356,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_handle_unknown_method() {
         let args = McpServerArgs {
             session: None,
@@ -366,6 +374,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_handle_unknown_notification_no_response() {
         let args = McpServerArgs {
             session: None,
@@ -393,6 +402,7 @@ mod tests {
     /// That Fix Current Bugs" #3 retired, and it would be invisible at the
     /// mapping layer.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn a_remote_view_tools_call_without_a_session_is_refused() {
         let args = McpServerArgs {
             session: Some("d-the-servers-own".to_string()),
@@ -433,6 +443,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_handle_tools_call_invalid_tool() {
         let args = McpServerArgs {
             session: None,

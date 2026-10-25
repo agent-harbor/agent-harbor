@@ -391,6 +391,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[serial_test::parallel(env)]
     fn schedule_spec_cron_round_trip() {
         let v = schedule_spec_from_cli("0 * * * *", "UTC", 0).unwrap();
         assert_eq!(v["trigger"]["kind"], "cron");
@@ -400,6 +401,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn schedule_spec_interval_round_trip() {
         let v = schedule_spec_from_cli("every:300", "Europe/Berlin", 30).unwrap();
         assert_eq!(v["trigger"]["kind"], "interval");
@@ -409,6 +411,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn schedule_spec_rrule_round_trip() {
         let v = schedule_spec_from_cli("rrule:FREQ=DAILY;BYHOUR=9", "America/New_York", 0).unwrap();
         assert_eq!(v["trigger"]["kind"], "rrule");
@@ -416,12 +419,14 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn misfire_policy_runonce_round_trip() {
         let v = misfire_policy_from_cli("runonce").unwrap();
         assert_eq!(v["kind"], "run_once");
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn misfire_policy_runall_with_window() {
         let v = misfire_policy_from_cli("runall:7200").unwrap();
         assert_eq!(v["kind"], "run_all");
@@ -429,12 +434,14 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn misfire_policy_invalid_rejected() {
         assert!(misfire_policy_from_cli("nope").is_err());
         assert!(misfire_policy_from_cli("runall:abc").is_err());
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn build_scheduled_task_create_body_basic() {
         let schedule = schedule_spec_from_cli("0 * * * *", "UTC", 0).unwrap();
         let payload = json!({ "prompt": "hello", "workspace_id": "ws-1" });

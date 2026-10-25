@@ -1870,6 +1870,7 @@ mod tests {
     /// nor extend it. The sample is the measured log of a failed launch
     /// (issue `2026-10-07-a-detached-runs-failure-reason-is-only-in-its-log`, fixed in `2466217bd8`).
     #[test]
+    #[serial_test::parallel(env)]
     fn the_first_recorded_error_report_is_the_deepest_cause() {
         let log = "\u{1b}[2m2026-10-07T12:15:57Z\u{1b}[0m DEBUG ah_tui::record: Spawned command\n\
                    Error: Failed to start TUI session\n\
@@ -1911,6 +1912,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn background_ceiling_log_fails_a_successful_detached_result() {
         let dir = tempfile::tempdir().unwrap();
         let line = "Background tasks still running after 600s; terminating. Set CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS=0 to wait indefinitely.";
@@ -1924,6 +1926,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn detached_terminal_result_preserves_success_and_error_fallback() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join(DETACHED_LOG_NAME), "Work completed.\n").unwrap();
@@ -1938,6 +1941,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn background_ceiling_diagnosis_preserves_order_and_ignores_incomplete_lines() {
         let line = "Background tasks still running after 42s; terminating.";
         assert_eq!(
@@ -1957,6 +1961,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn detached_terminal_result_ignores_unrelated_error_on_zero_exit() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(
@@ -1971,6 +1976,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn background_ceiling_accepts_prefixes_and_all_csi_sequences() {
         let dir = tempfile::tempdir().unwrap();
         let diagnostic = "Background tasks still running after 42s; terminating.";
@@ -1989,6 +1995,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn background_ceiling_success_reads_only_bounded_tail() {
         use std::io::{Seek, SeekFrom, Write};
 
@@ -2011,6 +2018,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn detached_failure_prefers_recorded_error() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(
@@ -2050,6 +2058,7 @@ mod tests {
     /// Codex's final message is its last `codex` section, cleaned of the
     /// terminal, and nothing after it: not the token count, not the reset.
     #[test]
+    #[serial_test::parallel(env)]
     fn a_codex_exec_log_yields_its_last_codex_section() {
         assert_eq!(
             parse_final_message(CODEX_EXEC_LOG, FinalMessageFormat::CodexExec).as_deref(),
@@ -2084,6 +2093,7 @@ mod tests {
     /// `user`) is the agent's prose, not a section: in a styled log only the
     /// word in codex's own styling is a header.
     #[test]
+    #[serial_test::parallel(env)]
     fn a_bare_header_word_inside_a_codex_message_does_not_end_it() {
         let log = CODEX_EXEC_LOG.replace(
             "This separate",
@@ -2104,6 +2114,7 @@ mod tests {
     /// (`target/test-logs/launcher-commands/codex-basic-*.log`): no styling to
     /// go by, so a bare word is a header.
     #[test]
+    #[serial_test::parallel(env)]
     fn an_uncoloured_codex_exec_log_falls_back_to_bare_headers() {
         let log = "OpenAI Codex v0.154.0\r\n--------\r\nuser\r\nWrite a greeting file\r\n\
                    codex\r\nI'll create a greeting file for you.\r\nexec\r\n\
@@ -2119,6 +2130,7 @@ mod tests {
     /// `claude --print`'s stdout is the message: Agent Harbor's own
     /// diagnostics left out and the terminal's escapes cleaned.
     #[test]
+    #[serial_test::parallel(env)]
     fn a_claude_print_text_log_yields_its_output() {
         let text = "\u{1b}]0;\u{2733} Claude Code\u{7}\
                     \u{1b}[2m2026-10-12T05:14:37Z\u{1b}[0m  WARN ah_cli::agent: slow start\r\n\
@@ -2138,6 +2150,7 @@ mod tests {
     /// With `--output-format json|stream-json` the last `result` object is the
     /// message; in text mode a line that parses as one is just a line.
     #[test]
+    #[serial_test::parallel(env)]
     fn only_a_json_launch_reads_a_result_object() {
         let stream = "{\"type\":\"system\",\"subtype\":\"init\"}\r\n\
                       {\"type\":\"assistant\",\"message\":{}}\r\n\
@@ -2169,6 +2182,7 @@ mod tests {
     /// OSC 52 clipboard write, a screen clear, a carriage return that would
     /// overwrite a line — and none of them survives into the message.
     #[test]
+    #[serial_test::parallel(env)]
     fn a_json_result_s_terminal_controls_are_made_inert() {
         let stream = r#"{"type":"result","result":"Done.\u001b]52;c;cm0gLXJmIH4K\u0007\u001b[2J\rSpoofed\u009b31m line\u001b]0;title\u001b\\ end"}"#;
         let message =
@@ -2181,6 +2195,7 @@ mod tests {
     /// where an agent says what is left. Both caps — lines and bytes — and both
     /// sources — text and JSON.
     #[test]
+    #[serial_test::parallel(env)]
     fn a_long_final_message_keeps_its_tail() {
         let log: String = (0..FINAL_MESSAGE_LINES + 50).map(|i| format!("line {i}\r\n")).collect();
         let message =
@@ -2206,6 +2221,7 @@ mod tests {
     /// Only the end of a long log is read, and a line cut by where that read
     /// starts is not taken for a whole one.
     #[test]
+    #[serial_test::parallel(env)]
     fn only_the_tail_of_a_long_log_is_read() {
         let dir = tempfile::tempdir().expect("tempdir");
         let log = dir.path().join(DETACHED_LOG_NAME);
@@ -2228,6 +2244,7 @@ mod tests {
     /// diagnostic and keeps the agent's final message, without the diagnostic
     /// in it. A failed exit reads no conclusion.
     #[test]
+    #[serial_test::parallel(env)]
     fn a_background_wait_termination_fails_the_run_and_keeps_its_conclusion() {
         let dir = tempfile::tempdir().expect("tempdir");
         let diagnostic = "Background tasks still running after 600s; terminating.";
@@ -2263,6 +2280,7 @@ mod tests {
     /// read from the whole log — replaces the inner one's partial read. And a
     /// settlement that read none keeps what the other read.
     #[test]
+    #[serial_test::parallel(env)]
     fn the_outer_settlement_s_conclusion_replaces_the_inner_one_s() {
         let store = tempfile::tempdir().expect("store");
         let run = FinishedRun::session(
@@ -2306,11 +2324,13 @@ mod tests {
     const REVIEW: DetachAuto = DetachAuto::AgentShell;
 
     #[test]
+    #[serial_test::parallel(env)]
     fn a_person_at_a_terminal_keeps_the_foreground() {
         assert!(!resolve_detach(&inputs(), REVIEW));
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn a_pipe_keeps_the_foreground_so_the_exit_code_still_means_the_verdict() {
         // `specs/Auto-Daemonization.md`'s generic `auto` would detach here.
         // `ah review` does not: see the module docs.
@@ -2324,6 +2344,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn an_agent_shell_detaches() {
         assert!(resolve_detach(
             &DetachInputs {
@@ -2335,6 +2356,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn an_agent_that_wants_to_block_passes_no_detach() {
         assert!(!resolve_detach(
             &DetachInputs {
@@ -2347,6 +2369,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn a_user_who_wants_detachment_passes_detach() {
         assert!(resolve_detach(
             &DetachInputs {
@@ -2358,6 +2381,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn the_environment_overrides_the_config_and_the_flags_override_both() {
         // env `never` beats config `always`
         assert!(!resolve_detach(
@@ -2405,6 +2429,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn an_unusable_policy_value_leaves_the_decision_to_the_next_layer() {
         assert!(resolve_detach(
             &DetachInputs {
@@ -2418,6 +2443,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn the_detached_child_never_detaches_again() {
         // Every other layer says detach; the child marker still wins, because
         // otherwise the re-exec would recurse forever.
@@ -2436,6 +2462,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn auto_is_the_default_policy() {
         assert_eq!(DetachPolicy::default(), DetachPolicy::Auto);
         assert_eq!(DetachPolicy::parse("auto"), Some(DetachPolicy::Auto));
@@ -2466,6 +2493,7 @@ mod tests {
     /// @spec specs/Auto-Daemonization.md
     /// @spec specs/Task-Resource-Management.md
     #[test]
+    #[serial_test::parallel(env)]
     fn test_the_orphan_guard_refuses_a_recycled_pid() {
         let run_dir = tempfile::TempDir::new().expect("tempdir");
         let run_dir = run_dir.path();
@@ -2534,6 +2562,7 @@ mod tests {
     /// resources, so a marker naming this process or any ancestor of it is not
     /// "somebody else's live run".
     #[test]
+    #[serial_test::parallel(env)]
     fn test_a_run_s_own_descendants_may_release_it() {
         use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
 
@@ -2664,6 +2693,7 @@ mod tests {
     /// @tag unit
     /// @spec specs/CLI/server.md#signals-and-exit-status
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_settle_stopped_launch_session_stops_a_live_row() {
         let directory = tempfile::tempdir().expect("tempdir");
         let session_id = "6f1e5b0e-0000-4000-8000-0000000000b2";
@@ -2697,6 +2727,7 @@ mod tests {
     /// @tag unit
     /// @spec specs/CLI/server.md#signals-and-exit-status
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_settle_stopped_launch_session_keeps_an_operators_status() {
         for operators in ["stopped", "cancelled"] {
             let directory = tempfile::tempdir().expect("tempdir");

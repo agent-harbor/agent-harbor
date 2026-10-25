@@ -1596,6 +1596,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[serial_test::parallel(env)]
     fn the_default_is_per_platform_and_guiassert_on_linux() {
         // The platform default: GuiAssert on Linux (GA5a), native elsewhere
         // until GS12 (macOS) and GS14 (Windows).
@@ -1641,12 +1642,14 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn an_unknown_environment_value_is_an_error_not_native() {
         let err = resolve(None, Some("gosti".into())).unwrap_err();
         assert!(err.to_string().contains(SUBSTRATE_ENV), "{err}");
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn launch_json_carries_the_native_fields() {
         let launched: ah_desktop_guiassert::contract::AppLaunchData =
             serde_json::from_value(serde_json::json!({
@@ -1681,6 +1684,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn native_fields_sit_beside_the_guiassert_report() {
         let data = with_native_fields(
             serde_json::json!({"x": 1.0, "y": 2.0}),
@@ -1699,6 +1703,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn double_click_is_a_left_click_counted_twice() {
         let request = click_request(
             10.4,
@@ -1731,6 +1736,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn doctor_reports_agent_harbors_feature_keys_derived_from_guiassert() {
         use super::super::doctor::{CapabilityEntry, CapabilityState};
         use ah_desktop_guiassert::contract::FeatureState as G;
@@ -1804,6 +1810,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn a_degraded_source_degrades_the_derived_feature() {
         use super::super::doctor::CapabilityState;
         use ah_desktop_guiassert::contract::FeatureState as G;
@@ -1846,6 +1853,7 @@ mod tests {
     /// them, against GuiAssert's built-in fixture form (a `Name` text field,
     /// a protected `Password` field, a `Submit` button).
     #[test]
+    #[serial_test::parallel(env)]
     fn mcp_find_matches_agent_harbors_role_names() {
         let Some((ga, _state)) = fixture_binding("mcp_find_matches_agent_harbors_role_names")
         else {

@@ -173,6 +173,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[serial_test::parallel(env)]
     fn parse_response_maps_status_and_body_fail_closed() {
         assert_eq!(
             parse_entitlement_response(200, r#"{"sku":"x","entitled":true,"reason":null}"#),
@@ -206,6 +207,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn unconfigured_source_is_unknown_fail_closed() {
         let source = PlatformEntitlementSource::new(None, None);
         assert!(matches!(

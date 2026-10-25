@@ -344,6 +344,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn an_oss_session_is_renewed_through_the_refresh_token_grant() {
         let server = oss_server().await;
         for kind in [Some(SessionKind::OssApiKey), None] {
@@ -371,6 +372,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn a_refused_refresh_names_ah_login_and_keeps_the_session() {
         let server = oss_server().await;
         let dir = tempfile::tempdir().unwrap();
@@ -401,6 +403,7 @@ mod tests {
     /// the grant from the refresh token's `token_use` marker, and must never
     /// present that token to the platform endpoint.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn a_legacy_oss_session_is_renewed_through_the_grant_by_its_token_marker() {
         use base64::Engine as _;
         let encode = |value: serde_json::Value| {
@@ -462,6 +465,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn no_stored_session_names_ah_login() {
         let dir = tempfile::tempdir().unwrap();
         let renewal = StoredSessionRenewal::new(

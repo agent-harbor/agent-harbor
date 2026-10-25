@@ -123,7 +123,9 @@ mod tests {
     /// Health reports the same locations the importer resolves:
     /// `GEMINI_DIR` relocates the CLI token file only.
     #[test]
+    #[serial_test::serial(env)]
     fn agy_auth_locations_honour_gemini_dir() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let gemini_dir = tempfile::tempdir().expect("tempdir");
         let _guard = EnvGuard::set("GEMINI_DIR", gemini_dir.path());
 
@@ -142,6 +144,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn agy_auth_report_names_the_location() {
         let found = Ok(AgyCredentialLocation::Keyring);
         let (authenticated, method, source) = agy_auth_report(&found);

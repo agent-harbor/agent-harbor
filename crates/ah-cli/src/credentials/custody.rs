@@ -806,6 +806,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn held_accounts_of_another_vault_are_never_matched() {
         let reg = registration("aa", "dev-proxy");
         let same = ProxyCustody::from_registration(&reg, Some("aa"), Some("dev-me"), |_| true);

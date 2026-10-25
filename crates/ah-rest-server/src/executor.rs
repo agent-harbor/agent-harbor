@@ -4459,7 +4459,7 @@ impl TaskExecutor {
         let command = build_command(
             &execution_plan,
             &files,
-            &target,
+            &target.identity(),
             Some(&cwd),
             sandbox.as_ref(),
         );
