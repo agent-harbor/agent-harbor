@@ -514,6 +514,25 @@
           }
         }
       },
+      "AccountLimitObservationsConflict": {
+        "type": "object",
+        "description": "Body of the `409` answer to `POST /account-limits/observations:batch`\nwhen the server already stores a *different* observation of the sending\ndevice under a `local_seq` the batch uses (milestone AL16 review). That\nhappens when the device lost its database (or restored an older copy)\nand numbers its observations from 1 again. A replay of the same\nobservation is not a conflict: it is acknowledged and stored once.\n\nNothing of the batch is stored. The device renumbers its unacknowledged\nobservations above `resume_after_seq` and posts them again; without the\nanswer every later batch would fail on the same numbers, for good.",
+        "required": [
+          "reason",
+          "resume_after_seq"
+        ],
+        "properties": {
+          "reason": {
+            "type": "string",
+            "description": "[`ACCOUNT_LIMIT_LOCAL_SEQ_CONFLICT`]."
+          },
+          "resume_after_seq": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The highest `local_seq` of this device the server holds or has\nacknowledged; the device numbers its observations above it."
+          }
+        }
+      },
       "AccountLimitRefusedRequest": {
         "type": "object",
         "description": "One request a collection refused locally (spec § Collectors, \"Rank 3,\nactive: the agents' own usage screens\").",

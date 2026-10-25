@@ -1317,6 +1317,7 @@ const MAX_INGEST_USED_PERCENT: f64 = 10_000.0;
         (status = 400, description = "More than 500 observations, `local_seq` not increasing, or a malformed observation"),
         (status = 401, description = "No session, proxy or device credential"),
         (status = 403, description = "A UI credential; a service token without `account-limits:write`; a credential that names no device; or a session token writing an account its session has not served"),
+        (status = 409, description = "Another observation of this device is stored under one of the batch's `local_seq` numbers (the device lost or restored its database); nothing is stored, and the device renumbers above `resume_after_seq`", body = ah_rest_api_contract::AccountLimitObservationsConflict),
         (status = 503, description = "This daemon has no device id")
     ),
     tag = "account-limits"
@@ -1331,7 +1332,8 @@ pub async fn post_account_limits_item(
     Path(segment): Path<String>,
     headers: axum::http::HeaderMap,
     body: axum::body::Bytes,
-) -> ServerResult<Json<ah_rest_api_contract::AccountLimitObservationsAck>> {
+) -> ServerResult<axum::response::Response> {
+    use axum::response::IntoResponse as _;
     if segment != OBSERVATIONS_BATCH_SEGMENT {
         return Err(ServerError::NotFound(
             "no such account limits route".to_string(),
@@ -1349,9 +1351,14 @@ pub async fn post_account_limits_item(
             ServerError::BadRequest(format!("malformed observations batch: {error}"))
         })?;
     let tenant = tenant.map(|Extension(tenant)| tenant);
-    ingest_observations(&state, caller, tenant.as_ref(), &headers, batch)
-        .await
-        .map(Json)
+    Ok(
+        match ingest_observations(&state, caller, tenant.as_ref(), &headers, batch).await? {
+            Ok(ack) => Json(ack).into_response(),
+            // Milestone AL16 review: the device renumbers above the server's
+            // sequence and posts again (see `AccountLimitObservationsConflict`).
+            Err(conflict) => (axum::http::StatusCode::CONFLICT, Json(conflict)).into_response(),
+        },
+    )
 }
 
 /// Where an admitted batch goes: the organization, the observing device,
@@ -1376,7 +1383,12 @@ async fn ingest_observations(
     tenant: Option<&TenantContext>,
     headers: &axum::http::HeaderMap,
     batch: ah_rest_api_contract::AccountLimitObservationsBatch,
-) -> ServerResult<ah_rest_api_contract::AccountLimitObservationsAck> {
+) -> ServerResult<
+    Result<
+        ah_rest_api_contract::AccountLimitObservationsAck,
+        ah_rest_api_contract::AccountLimitObservationsConflict,
+    >,
+> {
     let count = batch.observations.len();
     if count > ah_rest_api_contract::ACCOUNT_LIMIT_OBSERVATIONS_MAX_BATCH {
         return Err(ServerError::BadRequest(format!(
@@ -1436,6 +1448,38 @@ async fn ingest_observations(
         let local_seq = (!target.own_device).then_some(upload.local_seq);
         observations.push((observation, local_seq));
     }
+    // Milestone AL16 review: a different observation of this device already
+    // stored under one of the batch's numbers means the device numbers from
+    // where an older copy of its database stopped (a lost or restored
+    // database). Storing would hit the unique `(org_id, device_id,
+    // local_seq)` on every attempt and the device would never get past this
+    // batch; it is told where to resume instead. Only a remote device numbers
+    // its own observations.
+    if !target.own_device && !batch.observations.is_empty() {
+        let uploads: Vec<(i64, &str)> = batch
+            .observations
+            .iter()
+            .map(|upload| (upload.local_seq, upload.observation_id.as_str()))
+            .collect();
+        if let Some(resume_after_seq) =
+            store.local_seq_conflict(&target.org_id, &target.device_id, &uploads).await?
+        {
+            tracing::warn!(
+                target: "ah_audit",
+                event = "account_limits_ingest_local_seq_conflict",
+                device_id = %target.device_id,
+                resume_after_seq,
+                "refused limit observations numbered like stored ones of the same device; \
+                 the device renumbers above the server's sequence"
+            );
+            return Ok(Err(
+                ah_rest_api_contract::AccountLimitObservationsConflict {
+                    reason: ah_rest_api_contract::ACCOUNT_LIMIT_LOCAL_SEQ_CONFLICT.to_string(),
+                    resume_after_seq,
+                },
+            ));
+        }
+    }
     let acked_through_seq = last_seq.unwrap_or(0);
     let progress =
         (!target.own_device && last_seq.is_some()).then(|| ah_local_db::DeviceIngestProgress {
@@ -1462,10 +1506,10 @@ async fn ingest_observations(
         clock_skew_ms,
         "account limits: ingested a batch"
     );
-    Ok(ah_rest_api_contract::AccountLimitObservationsAck {
+    Ok(Ok(ah_rest_api_contract::AccountLimitObservationsAck {
         acked_through_seq,
         clock_skew_ms,
-    })
+    }))
 }
 
 /// Resolve the caller's organization, device and writable accounts

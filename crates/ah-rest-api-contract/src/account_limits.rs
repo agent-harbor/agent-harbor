@@ -1117,6 +1117,31 @@ pub struct AccountLimitObservationsAck {
     pub clock_skew_ms: i64,
 }
 
+/// [`AccountLimitObservationsConflict::reason`] of a batch refused because
+/// the server already holds another observation of this device under one of
+/// its `local_seq` numbers.
+pub const ACCOUNT_LIMIT_LOCAL_SEQ_CONFLICT: &str = "local_seq_conflict";
+
+/// Body of the `409` answer to `POST /account-limits/observations:batch`
+/// when the server already stores a *different* observation of the sending
+/// device under a `local_seq` the batch uses (milestone AL16 review). That
+/// happens when the device lost its database (or restored an older copy)
+/// and numbers its observations from 1 again. A replay of the same
+/// observation is not a conflict: it is acknowledged and stored once.
+///
+/// Nothing of the batch is stored. The device renumbers its unacknowledged
+/// observations above `resume_after_seq` and posts them again; without the
+/// answer every later batch would fail on the same numbers, for good.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct AccountLimitObservationsConflict {
+    /// [`ACCOUNT_LIMIT_LOCAL_SEQ_CONFLICT`].
+    pub reason: String,
+    /// The highest `local_seq` of this device the server holds or has
+    /// acknowledged; the device numbers its observations above it.
+    pub resume_after_seq: i64,
+}
+
 /// Environment variable carrying the session listener's `…/api/v1` base URL
 /// to a sandboxed capture wrapper's limit recorder (sink (b), milestone
 /// AL2c). The wrapper removes it from its agent's environment.

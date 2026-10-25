@@ -1845,6 +1845,160 @@ async fn test_device_sync_skew_pull_and_binding_on_both_backends() {
     exercise_device_sync(&mut log, &postgres).await;
 }
 
+/// Milestone AL16 review: the server's check of a batch whose numbers a lost
+/// database reuses, and the device's renumbering, on one backend.
+async fn exercise_local_seq_conflict(log: &mut TestLog, db: &Database) {
+    let store = AccountLimitStore::new(db.pool());
+    let org = fresh("org-al16-seq");
+    let device = "a16000000000000000000000000000f3";
+    let reading = |used: f64, observed: i64| {
+        let mut reading = observation(
+            "claude:work-a",
+            WindowKind::Rolling5h,
+            WindowStatus::Ok,
+            Some(used),
+            Some(NOW + 3 * HOUR_MS),
+            observed,
+        );
+        reading.values.device_id = device.to_string();
+        reading
+    };
+    // The server: the device's first life, numbers 1 and 2.
+    let first = [reading(10.0, NOW - 3_000), reading(20.0, NOW - 2_000)];
+    let batch: Vec<_> = first.iter().cloned().zip([Some(1), Some(2)]).collect();
+    let progress = ah_local_db::DeviceIngestProgress {
+        device_id: device.to_string(),
+        last_ingested_local_seq: 2,
+        clock_skew_ms: 0,
+        last_seen_at_ms: Some(NOW),
+    };
+    store
+        .record_batch(&org, &batch, Some(&progress), NOW)
+        .await
+        .expect("store the batch");
+    let ids = |observations: &[WindowObservation]| -> Vec<String> {
+        observations
+            .iter()
+            .map(|observation| observation.values.observation_id.as_str().to_string())
+            .collect()
+    };
+    let first_ids = ids(&first);
+    // A replay is no conflict, nor a number the server has not used.
+    assert_eq!(
+        store
+            .local_seq_conflict(&org, device, &[(1, &first_ids[0]), (2, &first_ids[1])])
+            .await
+            .expect("check"),
+        None
+    );
+    assert_eq!(
+        store.local_seq_conflict(&org, device, &[(3, "unused")]).await.expect("check"),
+        None
+    );
+    // A new observation under number 2: the server's highest is 2.
+    let reborn = reading(30.0, NOW - 1_000);
+    let reborn_id = reborn.values.observation_id.as_str().to_string();
+    assert_eq!(
+        store
+            .local_seq_conflict(&org, device, &[(2, &reborn_id), (3, "another")])
+            .await
+            .expect("check"),
+        Some(2)
+    );
+    // Another device's numbers are its own.
+    assert_eq!(
+        store
+            .local_seq_conflict(&org, "a16000000000000000000000000000f4", &[(1, &reborn_id)])
+            .await
+            .expect("check"),
+        None
+    );
+
+    // The device: its new database numbered 1 and 2, the first acknowledged
+    // by nobody; the server says it holds up to 5.
+    let device_org = fresh("org-al16-seq-device");
+    let second = [reading(40.0, NOW - 500), reading(50.0, NOW - 400)];
+    for observation in &second {
+        store
+            .record_observation(&device_org, observation, None, NOW)
+            .await
+            .expect("record");
+    }
+    let numbers = |rows: Vec<ah_local_db::LimitObservationRow>| -> Vec<(i64, String)> {
+        let mut numbers: Vec<_> = rows
+            .into_iter()
+            .map(|row| {
+                (
+                    row.local_seq,
+                    row.observation.values.observation_id.as_str().to_string(),
+                )
+            })
+            .collect();
+        numbers.sort();
+        numbers
+    };
+    let own = || async {
+        numbers(
+            store
+                .history(
+                    &device_org,
+                    window_key("claude:work-a", WindowKind::Rolling5h),
+                    None,
+                    100,
+                )
+                .await
+                .expect("history"),
+        )
+    };
+    let second_ids = ids(&second);
+    assert_eq!(
+        own().await,
+        vec![(1, second_ids[0].clone()), (2, second_ids[1].clone())]
+    );
+    let moved = store
+        .renumber_own_observations(&device_org, device, 0, 5)
+        .await
+        .expect("renumber");
+    assert_eq!(moved, 2);
+    let renumbered = own().await;
+    assert!(
+        renumbered.iter().all(|(seq, _)| *seq > 5),
+        "above the server's: {renumbered:?}"
+    );
+    assert_eq!(
+        renumbered.iter().map(|(_, id)| id.clone()).collect::<Vec<_>>(),
+        second_ids,
+        "in order"
+    );
+    // The next observation is numbered after them; acknowledged rows stay.
+    let third = reading(60.0, NOW - 300);
+    store.record_observation(&device_org, &third, None, NOW).await.expect("record");
+    let after = own().await;
+    assert_eq!(after.len(), 3);
+    assert!(after[2].0 > renumbered[1].0);
+    let acknowledged = after[2].0;
+    assert_eq!(
+        store
+            .renumber_own_observations(&device_org, device, acknowledged, 100)
+            .await
+            .expect("renumber nothing"),
+        0,
+        "nothing above the acknowledged number"
+    );
+    assert_eq!(own().await, after);
+    log.record("local_seq conflicts and the device's renumbering");
+}
+
+#[tokio::test]
+async fn test_local_seq_conflict_and_renumbering_on_both_backends() {
+    let mut log = TestLog::new("account-limits-local-seq-conflict");
+    let dir = tempfile::tempdir().expect("tempdir");
+    let sqlite = open_sqlite(&dir.path().join("daemon.sqlite")).await;
+    exercise_local_seq_conflict(&mut log, &sqlite).await;
+    let postgres = open_postgres().await;
+    exercise_local_seq_conflict(&mut log, &postgres).await;
+}
+
 /// Milestone AL13: the browser collector's shared throttle accessor works on
 /// a daemon database where the chat-history store was never opened. The
 /// read finds no table and no window; an extension creates the table (the

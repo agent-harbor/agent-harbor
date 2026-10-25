@@ -30,6 +30,14 @@
 //!    less [`PULL_OVERLAP_MS`]: a row the server stamped before its read and
 //!    committed after it is served again, and merging it twice is a no-op.
 //!
+//! A device that lost its database, or restored an older copy, numbers its
+//! observations again from where that copy stopped, under numbers the server
+//! already stores with other observations. The server refuses such a batch
+//! with `409 local_seq_conflict` and its highest number for the device, and
+//! the round renumbers the device's unacknowledged observations above it
+//! (`renumber_own_observations`) and posts them again, so the device is never
+//! stuck on a batch the server can never store.
+//!
 //! A failed round leaves the cursors where the last acknowledgement put them,
 //! so the next one pushes from `last_acked_local_seq + 1` again and nothing is
 //! lost or duplicated (a replayed observation id is stored once). Rounds run
@@ -115,7 +123,22 @@ pub enum SyncError {
     NotConfigured,
     /// This device's database failed; the round stops where it was.
     Local(String),
+    /// The server already stores other observations of this device under
+    /// the batch's `local_seq` numbers (`409 local_seq_conflict`: this
+    /// device lost or restored its database). The round renumbers the
+    /// device's unacknowledged observations above `resume_after_seq` and
+    /// posts them again.
+    SequenceTaken {
+        /// The server's highest `local_seq` of this device.
+        resume_after_seq: i64,
+    },
 }
+
+/// How often one round renumbers before it gives up: once is always enough
+/// against a server that answers as specified (every new number is above
+/// the server's), so a second conflict means a server this device does not
+/// understand.
+const MAX_RENUMBERS_PER_ROUND: usize = 2;
 
 impl SyncError {
     /// The reason code served in [`AccountLimitsSyncStatus::reason`].
@@ -126,7 +149,7 @@ impl SyncError {
                 device_identity: true,
                 ..
             } => "device_identity_required",
-            SyncError::Refused { .. } => "refused",
+            SyncError::Refused { .. } | SyncError::SequenceTaken { .. } => "refused",
             SyncError::NotConfigured => "not_configured",
             SyncError::Local(_) => "local_store",
         }
@@ -419,6 +442,7 @@ impl SyncWorker {
                 });
         let mut report = RoundReport::default();
         let batch_size = i64::try_from(ACCOUNT_LIMIT_OBSERVATIONS_MAX_BATCH).unwrap_or(500);
+        let mut renumbered = 0;
         loop {
             let rows = store
                 .pending_uploads(
@@ -436,7 +460,37 @@ impl SyncWorker {
                 sent_at_ms: self.now(),
                 observations: rows.iter().map(upload_of).collect(),
             };
-            let ack = target.transport.post_batch(&deps.device_id, &batch).await?;
+            let ack = match target.transport.post_batch(&deps.device_id, &batch).await {
+                // This device numbers from where an older copy of its
+                // database stopped, and the server holds other observations
+                // under those numbers: move the unacknowledged ones above
+                // the server's and post again. Nothing of the batch was
+                // stored, and an observation the server already holds under
+                // an older number is recognized by its id and stored once.
+                Err(SyncError::SequenceTaken { resume_after_seq })
+                    if renumbered < MAX_RENUMBERS_PER_ROUND =>
+                {
+                    renumbered += 1;
+                    let moved = store
+                        .renumber_own_observations(
+                            &deps.org_id,
+                            &deps.device_id,
+                            cursor.last_acked_local_seq,
+                            resume_after_seq,
+                        )
+                        .await?;
+                    tracing::warn!(
+                        server = %target.server_id,
+                        resume_after_seq,
+                        moved,
+                        "account limits sync: the server holds other observations under this \
+                         device's numbers (a lost or restored database); renumbered the \
+                         unacknowledged ones above the server's"
+                    );
+                    continue;
+                }
+                result => result?,
+            };
             if ack.acked_through_seq < last_seq {
                 // The server acknowledges a whole batch or refuses it; a short
                 // acknowledgement is a server this device does not

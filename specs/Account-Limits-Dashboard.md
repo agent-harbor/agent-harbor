@@ -2264,6 +2264,21 @@ Serves: AL-AREQ5.
     the cursor where the last acknowledgement put it, so the next one pushes
     from `last_acked_local_seq + 1` again; a replayed observation id is
     stored once.
+  - **A device that lost its database** (or restored an older copy)
+    numbers its observations again from where that copy stopped, under
+    numbers the server already stores with other observations of the
+    device. The server checks each batch: when a `local_seq` it uses is
+    stored with a _different_ `observation_id` (a replay of the same
+    observation is no conflict), it stores nothing and answers
+    `409 {reason: "local_seq_conflict", resume_after_seq}`, its highest
+    number for the device (stored or acknowledged). The device moves every
+    unacknowledged observation by one offset, at least both its own highest
+    number and `resume_after_seq`, so the order is kept and no two rows
+    ever share a number, and posts them again in the same round; its later
+    observations are numbered after them. An observation the server already
+    holds under an older number is recognized by its id and stored once.
+    Without the answer the unique `(org_id, device_id, local_seq)` would
+    refuse every batch of the new database, for good (AL16 review).
   - **The pull** reads the server's _stored_ latest rows written after the
     cursor, with each observation's `local_seq` in the server's history
     (`AccountLimitSyncWindow`). The list route cannot serve it:
@@ -2511,7 +2526,7 @@ server alike:
 | `GET /account-limits/events`                | SSE. First a `snapshot` event (the list), then `window_updated`, `credentials_updated`, `refresh_started` (`{refresh_id, account_id, now_ms}`), `refresh_finished` (`{refresh_id, account_id, outcome, collector?, windows, until_ms?, detail?, now_ms}`), `sync_status`. Keep-alive every 15 s, as in `handlers/metrics.rs` `tokens_stream`. AL3 (snapshot, `window_updated`, `credentials_updated`); AL11 adds the refresh events and AL16 `sync_status`                                                                                                                                                                                  |
 | `POST /account-limits/{account_id}/refresh` | Manual refresh. Body `{collectors?: [...], allow_browser?: bool}` (optional; `allow_browser` reserved until AL13). Answers `202 {refresh_id, accounts}`, or `409 {reason, until_ms, detail?}` with `reason` one of `backoff`, `host_cap`, `signed_out`, `invalid`, `no_collector`, `credential_unavailable`, `settings_invalid`; `no_collector` carries `detail: collectors_disabled` when a collector would serve the account but `credentials.account-limits.collectors` leaves its class out; `404` for an account not in the registry, `503` on a server (no scheduler). AL11                                                           |
 | `POST /account-limits/refresh`              | Manual refresh of all accounts, under the same pacing. Always `202 {refresh_id, accounts, skipped: [{account_id, reason, until_ms?, detail?}]}`. AL11                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
-| `POST /account-limits/observations:batch`   | Ingest from devices and proxies (see Multi-device). Answers `{acked_through_seq, clock_skew_ms}`. AL15                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
+| `POST /account-limits/observations:batch`   | Ingest from devices and proxies (see Multi-device). Answers `{acked_through_seq, clock_skew_ms}`, or `409 {reason: local_seq_conflict, resume_after_seq}` when another observation of the device holds one of the batch's numbers. AL15, AL16                                                                                                                                                                                                                                                                                                                                                                                               |
 | `GET /account-limits/sync/windows`          | The stored latest rows written after `changed_since` (the server's Unix ms), with each observation's `local_seq`: `{now_ms, windows: [AccountLimitSyncWindow]}`. What a synchronizing device pulls (see Multi-device, "As implemented"). A data endpoint of the `account-limits` source. AL16                                                                                                                                                                                                                                                                                                                                               |
 
 A fallback's row of `collectors[]` also carries its exercise (AL23, see

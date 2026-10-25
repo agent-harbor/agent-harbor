@@ -1024,3 +1024,147 @@ async fn e2e_daemon_shows_local_and_last_pulled_state_offline() {
         "{note}"
     );
 }
+
+/// Milestone AL16 review: a daemon whose database was lost (or restored from
+/// an older copy) numbers its observations from 1 again, under numbers the
+/// server already holds with its earlier observations. The server answers
+/// `409 local_seq_conflict` and the daemon renumbers above the server's
+/// sequence, so its new observations still arrive, each once, and the old
+/// ones stay. As first implemented every batch of the new database hit the
+/// server's unique `(device, local_seq)` and failed, for good.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_a_daemon_that_lost_its_database_resumes_above_the_servers_sequence() {
+    let hub = Hub::start().await;
+    let mut a = workstation("al16-w-", &hub, KEY_A, DEVICE_A, 0).await;
+    let start = now_ms() - 20 * MINUTE_MS;
+    let observe = |index: i64, seed: &str| {
+        reading(
+            DEVICE_A,
+            "claude:work-a",
+            WindowKind::Rolling5h,
+            (index as f64) * 5.0,
+            start + index * MINUTE_MS,
+            start + 4 * HOUR_MS,
+            ResetBasis::Absolute,
+            seed,
+        )
+    };
+    let first_life = [observe(1, "life-1-a"), observe(2, "life-1-b")];
+    for observation in &first_life {
+        record(&a, observation, now_ms()).await;
+    }
+    let db_s = hub.node.database().await;
+    let history = |database: Database| async move {
+        AccountLimitStore::new(database.pool())
+            .history(
+                DEFAULT_TENANT_ID,
+                WindowKey {
+                    account_id: "claude:work-a",
+                    window_kind: WindowKind::Rolling5h,
+                    scope: "",
+                },
+                None,
+                100,
+            )
+            .await
+            .expect("read the history")
+            .into_iter()
+            .filter(|row| row.observation.values.device_id == DEVICE_A)
+            .map(|row| {
+                (
+                    row.local_seq,
+                    row.observation.values.observation_id.as_str().to_string(),
+                )
+            })
+            .collect::<BTreeMap<i64, String>>()
+    };
+    wait_until(
+        "the first database's observations reached the server",
+        &[&hub.node, &a],
+        || {
+            let db = db_s.clone();
+            async move { history(db).await.len() == 2 }
+        },
+    )
+    .await;
+
+    // The database is lost: a fresh one, numbering from 1 again.
+    a.stop();
+    for suffix in ["", "-wal", "-shm"] {
+        let _ = std::fs::remove_file(a.home().join(format!("daemon.sqlite{suffix}")));
+    }
+    drop(
+        Database::open_sqlite_path(&a.home().join("daemon.sqlite"), &PoolConfig::default())
+            .await
+            .expect("create the new database"),
+    );
+    // Recorded before the daemon is back, so no round renumbers them before
+    // the numbering is checked.
+    let second_life = [observe(3, "life-2-a"), observe(4, "life-2-b")];
+    for observation in &second_life {
+        record(&a, observation, now_ms()).await;
+    }
+    let db_a = a.database().await;
+    let own_numbers = history(db_a.clone()).await;
+    assert_eq!(
+        own_numbers.keys().copied().collect::<Vec<_>>(),
+        vec![1, 2],
+        "the new database numbers from 1 again"
+    );
+    a.spawn().await;
+
+    wait_until(
+        "the new database's observations reached the server",
+        &[&hub.node, &a],
+        || {
+            let db = db_s.clone();
+            async move { history(db).await.len() == 4 }
+        },
+    )
+    .await;
+    let server = history(db_s.clone()).await;
+    let id =
+        |observation: &WindowObservation| observation.values.observation_id.as_str().to_string();
+    assert_eq!(
+        server.get(&1),
+        Some(&id(&first_life[0])),
+        "the old ones stay"
+    );
+    assert_eq!(server.get(&2), Some(&id(&first_life[1])));
+    let renumbered: Vec<(i64, String)> = server
+        .iter()
+        .filter(|(seq, _)| **seq > 2)
+        .map(|(seq, id)| (*seq, id.clone()))
+        .collect();
+    assert_eq!(
+        renumbered.iter().map(|(_, id)| id.clone()).collect::<Vec<_>>(),
+        vec![id(&second_life[0]), id(&second_life[1])],
+        "the new ones above the server's sequence, in order, once each"
+    );
+    // The daemon holds them under the numbers the server does.
+    let own = history(db_a.clone()).await;
+    assert_eq!(own.into_iter().collect::<Vec<_>>(), renumbered);
+    // Its next observation is numbered after them, and arrives too.
+    let third = observe(5, "life-2-c");
+    record(&a, &third, now_ms()).await;
+    wait_until(
+        "the next observation reached the server",
+        &[&hub.node, &a],
+        || {
+            let db = db_s.clone();
+            async move { history(db).await.len() == 5 }
+        },
+    )
+    .await;
+    let server = history(db_s.clone()).await;
+    let (last_seq, last_id) = server.iter().next_back().expect("a row");
+    assert_eq!(*last_id, id(&third));
+    assert!(*last_seq > renumbered.last().expect("renumbered").0);
+    let list = a.list().await;
+    assert_eq!(
+        status_of(&list).state,
+        "connected",
+        "{:?}",
+        list.sync_status
+    );
+}

@@ -708,6 +708,115 @@ impl<'a> AccountLimitStore<'a> {
         .transpose()
     }
 
+    /// Whether this database already holds a *different* observation of
+    /// `device_id` under one of the `local_seq` numbers of `uploads` (each a
+    /// `(local_seq, observation_id)` of an incoming batch), and if so the
+    /// highest `local_seq` of the device it holds or has acknowledged
+    /// (milestone AL16 review). A device that lost its database, or restored
+    /// an older copy, numbers its observations from where that copy stopped,
+    /// and its numbers collide with the ones this server already stores; the
+    /// unique `(org_id, device_id, local_seq)` would refuse such a batch on
+    /// every attempt. A replay (the same observation under the same number)
+    /// is not a conflict.
+    pub async fn local_seq_conflict(
+        &self,
+        org_id: &str,
+        device_id: &str,
+        uploads: &[(i64, &str)],
+    ) -> Result<Option<i64>> {
+        let (Some(low), Some(high)) = (
+            uploads.iter().map(|(seq, _)| *seq).min(),
+            uploads.iter().map(|(seq, _)| *seq).max(),
+        ) else {
+            return Ok(None);
+        };
+        let sql = portable(
+            self.pool,
+            "SELECT local_seq, observation_id FROM account_limit_observations \
+             WHERE org_id = ? AND device_id = ? AND local_seq >= ? AND local_seq <= ?",
+        )
+        .await?;
+        let stored: std::collections::HashMap<i64, String> = sqlx::query(&sql)
+            .bind(org_id)
+            .bind(device_id)
+            .bind(low)
+            .bind(high)
+            .fetch_all(self.pool)
+            .await?
+            .iter()
+            .map(|row| Ok((row.try_get("local_seq")?, row.try_get("observation_id")?)))
+            .collect::<Result<_>>()?;
+        let collides = uploads.iter().any(|(seq, observation_id)| {
+            stored.get(seq).is_some_and(|stored| stored != observation_id)
+        });
+        if !collides {
+            return Ok(None);
+        }
+        let head_sql = portable(
+            self.pool,
+            "SELECT MAX(local_seq) AS head FROM account_limit_observations \
+             WHERE org_id = ? AND device_id = ?",
+        )
+        .await?;
+        let head: Option<i64> = sqlx::query(&head_sql)
+            .bind(org_id)
+            .bind(device_id)
+            .fetch_one(self.pool)
+            .await?
+            .try_get("head")?;
+        let acknowledged = self
+            .device_ingest_progress(org_id, device_id)
+            .await?
+            .map_or(0, |progress| progress.last_ingested_local_seq);
+        Ok(Some(head.unwrap_or(0).max(acknowledged)))
+    }
+
+    /// Renumber this device's unacknowledged observations: move every history
+    /// row of `device_id` numbered after `after_local_seq` (the server's last
+    /// acknowledgement) above `resume_after_seq`, keeping their order
+    /// (milestone AL16 review, a device's answer to a `local_seq_conflict`).
+    /// Each row moves by the same offset, at least the device's own highest
+    /// number, so every new number is above every number the device holds
+    /// and no two rows ever share one, whatever order the database updates
+    /// them in. The device's later observations are numbered after them.
+    /// Returns the rows moved.
+    pub async fn renumber_own_observations(
+        &self,
+        org_id: &str,
+        device_id: &str,
+        after_local_seq: i64,
+        resume_after_seq: i64,
+    ) -> Result<u64> {
+        let mut tx = self.pool.begin().await?;
+        let head_sql = portable_conn(
+            tx.as_mut(),
+            "SELECT MAX(local_seq) AS head FROM account_limit_observations \
+             WHERE org_id = ? AND device_id = ?",
+        );
+        let head: Option<i64> = sqlx::query(&head_sql)
+            .bind(org_id)
+            .bind(device_id)
+            .fetch_one(tx.as_mut())
+            .await?
+            .try_get("head")?;
+        let offset = head.unwrap_or(0).max(resume_after_seq).max(0);
+        let shift = portable_conn(
+            tx.as_mut(),
+            "UPDATE account_limit_observations SET local_seq = local_seq + ? \
+             WHERE org_id = ? AND device_id = ? AND local_seq > ?",
+        );
+        let moved = sqlx::query(&shift)
+            .bind(offset)
+            .bind(org_id)
+            .bind(device_id)
+            .bind(after_local_seq.max(0))
+            .execute(tx.as_mut())
+            .await?
+            .rows_affected();
+        tx.commit().await?;
+        Ok(moved)
+    }
+
     /// Bind `device_id` of `org_id` to the client `client_name` (a named
     /// per-client API key) on the device's first batch, or check the binding
     /// a previous batch made (milestone AL16: the device identity of a REST

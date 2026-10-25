@@ -31,9 +31,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use ah_rest_api_contract::{
-    ACCOUNT_LIMIT_OBSERVATIONS_BATCH_PATH, ACCOUNT_LIMITS_DEVICE_ID_HEADER,
-    ACCOUNT_LIMITS_SYNC_WINDOWS_PATH, AccountLimitObservationsAck, AccountLimitObservationsBatch,
-    AccountLimitsSyncWindows,
+    ACCOUNT_LIMIT_LOCAL_SEQ_CONFLICT, ACCOUNT_LIMIT_OBSERVATIONS_BATCH_PATH,
+    ACCOUNT_LIMITS_DEVICE_ID_HEADER, ACCOUNT_LIMITS_SYNC_WINDOWS_PATH, AccountLimitObservationsAck,
+    AccountLimitObservationsBatch, AccountLimitObservationsConflict, AccountLimitsSyncWindows,
 };
 use ah_rest_client::{RestClient, RestClientError};
 use ah_rest_server::account_limits::sync::{
@@ -216,11 +216,19 @@ struct RestSyncTransport {
 fn sync_error(error: RestClientError) -> SyncError {
     match error {
         RestClientError::Http(_) | RestClientError::Timeout => SyncError::Unreachable,
-        RestClientError::ServerError { status, details } => SyncError::Refused {
-            status: status.as_u16(),
-            device_identity: details.detail.contains("device_identity_required")
-                || details.detail.contains("device_bound_elsewhere"),
-        },
+        // The batch's numbers are taken (`AccountLimitObservationsConflict`).
+        // Its body is no problem document, so the client keeps it whole as
+        // the detail.
+        RestClientError::ServerError { status, details } => {
+            match sequence_conflict(status, &details.detail) {
+                Some(resume_after_seq) => SyncError::SequenceTaken { resume_after_seq },
+                None => SyncError::Refused {
+                    status: status.as_u16(),
+                    device_identity: details.detail.contains("device_identity_required")
+                        || details.detail.contains("device_bound_elsewhere"),
+                },
+            }
+        }
         RestClientError::Auth(_) => SyncError::Refused {
             status: 401,
             device_identity: false,
@@ -230,6 +238,18 @@ fn sync_error(error: RestClientError) -> SyncError {
             device_identity: false,
         },
     }
+}
+
+/// The server's highest `local_seq` of this device, when `status` and
+/// `body` are a `409 local_seq_conflict` (`AccountLimitObservationsConflict`).
+fn sequence_conflict(status: reqwest::StatusCode, body: &str) -> Option<i64> {
+    if status != reqwest::StatusCode::CONFLICT {
+        return None;
+    }
+    serde_json::from_str::<AccountLimitObservationsConflict>(body)
+        .ok()
+        .filter(|conflict| conflict.reason == ACCOUNT_LIMIT_LOCAL_SEQ_CONFLICT)
+        .map(|conflict| conflict.resume_after_seq)
 }
 
 async fn bounded<T>(
@@ -294,6 +314,32 @@ mod tests {
         let path = dir.path().join("config.toml");
         std::fs::write(&path, text).expect("write");
         (dir, path)
+    }
+
+    /// Only a `409` whose body is a `local_seq_conflict` asks for renumbering;
+    /// any other refusal stays a refusal.
+    #[test]
+    fn only_a_local_seq_conflict_asks_for_renumbering() {
+        let conflict = r#"{"reason":"local_seq_conflict","resume_after_seq":41}"#;
+        assert_eq!(
+            sequence_conflict(reqwest::StatusCode::CONFLICT, conflict),
+            Some(41)
+        );
+        assert_eq!(
+            sequence_conflict(reqwest::StatusCode::BAD_REQUEST, conflict),
+            None
+        );
+        assert_eq!(
+            sequence_conflict(
+                reqwest::StatusCode::CONFLICT,
+                r#"{"reason":"backoff","resume_after_seq":41}"#
+            ),
+            None
+        );
+        assert_eq!(
+            sequence_conflict(reqwest::StatusCode::CONFLICT, "conflict"),
+            None
+        );
     }
 
     /// The sync server is a catalog name from the user configuration: unset,

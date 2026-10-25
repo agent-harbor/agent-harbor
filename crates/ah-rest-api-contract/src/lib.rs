@@ -620,6 +620,7 @@ pub fn openapi_schema() -> utoipa::openapi::OpenApi {
             account_limits::AccountLimitObservationsBatch,
             account_limits::AccountLimitObservationUpload,
             account_limits::AccountLimitObservationsAck,
+            account_limits::AccountLimitObservationsConflict,
             account_limits::AccountLimitsSyncStatus,
             account_limits::AccountLimitsSyncWindowsQuery,
             account_limits::AccountLimitSyncWindow,

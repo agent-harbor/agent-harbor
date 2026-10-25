@@ -8370,3 +8370,14 @@ export interface AccountLimitObservationsAck {
   acked_through_seq: number;
   clock_skew_ms: number;
 }
+
+/**
+ * `409` answer to `POST /api/v1/account-limits/observations:batch`: another
+ * observation of the device is stored under one of the batch's `local_seq`
+ * numbers (the device lost or restored its database). The device renumbers
+ * its unacknowledged observations above `resume_after_seq` (AL16 review).
+ */
+export interface AccountLimitObservationsConflict {
+  reason: 'local_seq_conflict';
+  resume_after_seq: number;
+}

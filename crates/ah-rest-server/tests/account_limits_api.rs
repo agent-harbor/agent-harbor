@@ -2471,6 +2471,102 @@ async fn e2e_a_named_key_binds_its_device_and_no_other_client_posts_as_it() {
     assert_eq!(status, StatusCode::OK, "{body}");
 }
 
+/// Milestone AL16 review: a device that lost its database numbers its
+/// observations from 1 again. A batch reusing a number the server holds with
+/// another observation is `409 local_seq_conflict` with the server's highest
+/// number for the device, and stores nothing; a replay of the same
+/// observation under its number is acknowledged, not a conflict; the batch
+/// renumbered above the answer is stored. As first implemented the reused
+/// number hit the unique `(org_id, device_id, local_seq)` on every attempt
+/// (500), so the device could never push again.
+#[tokio::test]
+#[serial_test::parallel(env)]
+async fn e2e_a_reused_local_seq_is_a_conflict_and_a_replay_is_not() {
+    const KEY: &str = "al16-invented-named-key-seq-5a1e";
+    const DEVICE: &str = "a16000000000000000000000000000cc";
+    let keys =
+        ah_rest_server::auth::NamedApiKeys::new([("workstation-seq".to_string(), KEY.to_string())])
+            .expect("named keys");
+    let server = start_server_full(Some(API_KEY), None, None, Some(keys)).await;
+    let now = now_ms();
+    let post = |body: ah_rest_api_contract::AccountLimitObservationsBatch| {
+        let request = client()
+            .post(server.url("/observations:batch"))
+            .header(header::AUTHORIZATION, format!("ApiKey {KEY}"))
+            .header(
+                ah_rest_api_contract::ACCOUNT_LIMITS_DEVICE_ID_HEADER,
+                DEVICE,
+            )
+            .json(&body);
+        async move { read(request.send().await.expect("post a batch")).await }
+    };
+
+    // The device's first life: numbers 1 and 2.
+    let first = upload("claude:work-a", 1, now - 3_000, 21.0);
+    let second = upload("claude:work-a", 2, now - 2_000, 22.0);
+    let (status, body, _) = post(batch(now, vec![first.clone(), second.clone()])).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(ack(&body).acked_through_seq, 2);
+
+    // A replay of the same observations is acknowledged again.
+    let (status, body, _) = post(batch(now, vec![first.clone(), second.clone()])).await;
+    assert_eq!(status, StatusCode::OK, "a replay is no conflict: {body}");
+
+    // The device lost its database: a new observation numbered 1.
+    let reborn = upload("claude:work-a", 1, now - 1_000, 23.0);
+    let (status, body, _) = post(batch(now, vec![reborn.clone()])).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    let conflict: ah_rest_api_contract::AccountLimitObservationsConflict =
+        serde_json::from_str(&body).expect("the conflict body");
+    assert_eq!(
+        conflict.reason,
+        ah_rest_api_contract::ACCOUNT_LIMIT_LOCAL_SEQ_CONFLICT
+    );
+    assert_eq!(conflict.resume_after_seq, 2, "the server's highest number");
+    let store = AccountLimitStore::new(server.proxy_db.pool());
+    let key = ah_local_db::WindowKey {
+        account_id: "claude:work-a",
+        window_kind: WindowKind::Rolling5h,
+        scope: "",
+    };
+    let stored_ids = |rows: Vec<ah_local_db::LimitObservationRow>| {
+        rows.into_iter()
+            .filter(|row| row.observation.values.device_id == DEVICE)
+            .map(|row| {
+                (
+                    row.local_seq,
+                    row.observation.values.observation_id.as_str().to_string(),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    let history =
+        stored_ids(store.history(DEFAULT_TENANT_ID, key, None, 100).await.expect("history"));
+    assert!(
+        history.iter().all(|(_, id)| *id != reborn.observation_id),
+        "nothing of the refused batch is stored: {history:?}"
+    );
+
+    // Renumbered above the answer, it is stored.
+    let mut renumbered = reborn.clone();
+    renumbered.local_seq = conflict.resume_after_seq + 1;
+    let (status, body, _) = post(batch(now, vec![renumbered])).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(ack(&body).acked_through_seq, 3);
+    let mut history =
+        stored_ids(store.history(DEFAULT_TENANT_ID, key, None, 100).await.expect("history"));
+    history.sort();
+    assert_eq!(
+        history,
+        vec![
+            (1, first.observation_id.clone()),
+            (2, second.observation_id.clone()),
+            (3, reborn.observation_id.clone()),
+        ],
+        "each observation once, under its own number"
+    );
+}
+
 /// Milestone AL16: `GET /account-limits/sync/windows` serves the stored latest
 /// rows (not the rendered ones) with each observation's `local_seq` in the
 /// server's history, and `changed_since` leaves out rows written before it.
