@@ -2951,6 +2951,12 @@ a `test-support` build of the daemon whose base-URL override names no
 loopback fixture calls `http://127.0.0.1:9` (the discard port, where every
 call fails to connect) instead of the provider's origin
 (`ah_account_limits::api_collectors::TEST_SUPPORT_UNREACHABLE_BASE_URL`).
+The gate is compile-time and only a test build has it: `cargo test -p ah-cli`
+gets it from that package's dev-dependencies, and the `ah` the test recipes
+build for every other package's tests (`just build-rust-test-binaries`) is
+built with ah-cli's `account-limits-test-support` feature (AL25 review), so
+a harness daemon there never sees the real origins. A release or Nix build
+never enables it and calls the providers' origins.
 
 The agent-screen collector (AL19) has two kinds of fixture. **Screen
 fixtures** are terminal snapshots (the emulator's text grid) of each known
