@@ -563,21 +563,35 @@ it with `source = credential_metadata`:
   time: a failed `invalid` or `expired` verification
   (`last_verified_at_ms`), or a refresh collector's `invalid` or
   `signed_out` outcome (AL10, the collector's `last_attempt_at_ms`). When a
-  window of the account was observed from a provider response that accepted
-  the credential (`source` `proxy_header`, `proxy_body` or `provider_api`)
-  strictly after the latest verdict, the credential has served the provider
-  since, and the served `signed_in` is `signed_in`
-  (`ah_account_limits::signed_in_given_evidence`). Such rows prove
-  acceptance because the proxy records no window from a response that
-  refused the credential (401 or 403), parses a usage body only from a 2xx,
-  and a collector records windows only on success; a 429 does count, since
-  the provider had to know the account to report its limits. The override
-  never applies to a state with no verdict time (no stored credential, a
-  lapsed expiry) or to a credential whose stated refresh, issued-token or
-  session expiry has passed. It is applied when the REST server reads the
-  rows, so the list, the SSE events (a change of the served state sends
-  `credentials_updated`), the credential summary and the CLI's offline
-  reading agree; the stored row is not rewritten.
+  window of the account, observed on the same device as the facts row, was
+  observed from a provider response that accepted the credential (`source`
+  `proxy_header`, `proxy_body` or `provider_api`) strictly after the latest
+  verdict, the credential has served the provider since, and the served
+  `signed_in` is `signed_in`
+  (`ah_account_limits::signed_in_given_evidence`). Only the same device
+  counts: a verdict is about that device's stored copy, and another
+  device's success says nothing about it (a rotated refresh token works on
+  one device only). Such rows prove acceptance because the proxy records
+  no window from a response that refused the credential (401 or 403),
+  parses a usage body only from a 2xx, and a collector records windows
+  only on success. A 429 does count: Anthropic and OpenAI authenticate a
+  request before they rate-limit it (an unknown or revoked credential is
+  answered 401 `authentication_error`), and the per-account headers a 429
+  carries (`anthropic-ratelimit-unified-*`, `x-codex-*`) name the account's
+  own windows, which the provider can report only for a credential it
+  identified; a 429 without such headers (an edge or per-IP limit) records
+  no window and is no evidence. The override never applies to a state
+  with no verdict time (no stored credential, a lapsed expiry) or to a
+  credential whose stated refresh, issued-token or session expiry has
+  passed. It is the served state only: it is applied when the REST server
+  reads the rows, so the list, the SSE events (a change of the served
+  state sends `credentials_updated`), the credential summary and the CLI's
+  offline reading agree, but the stored row and `accounts.toml` are not
+  rewritten, and selection, which reads the registry status, still
+  excludes an account a failed verify left `error` until a successful
+  `ah credentials verify` makes it `active` again. Whether the proxy's
+  evidence should also clear such a stale registry status is Open
+  Question 13.
 - **Verifying a Claude setup token (AL-INVALID-FIX).** A setup token
   (`CLAUDE_CODE_OAUTH_TOKEN`) is granted only `user:inference`, so
   `ah credentials verify` never sends it: it can make no metadata call, and
@@ -852,13 +866,20 @@ account it injected:
 - `UpstreamCredential::account_name()` in remote mode
   (`src/remote/injection.rs`).
 
-**Headers.** On **every** response, successful or not, the proxy runs
+**Headers.** On **every** response, successful or not, except one that
+refused the credential (a `401` or `403`, AL-INVALID-FIX), the proxy runs
 `ah_account_limits::headers::parse_limit_headers(provider, headers, now_ms)`
 (`now_ms` anchors the relative resets). It calls this after
 `capture_response_headers` (`proxy.rs`) in base-URL mode, and in the MITM
 paths of `mitm.rs` (`handle_http11_request` and `handle_h2_request`, where
-`response.headers()` is read, and the WebSocket upgrade response). The
-parser handles these header families:
+`response.headers()` is read, and the WebSocket upgrade response). A
+refused response is skipped because a `proxy_header` row is read as proof
+that the provider accepted the credential (§ `account_credential_facts`,
+"Later evidence overrides a verdict"); nothing else needs its headers: a
+`403` permission error to a valid credential (a model or an endpoint its
+plan does not include) loses at most one reading, and the next accepted
+response carries the same account windows. The parser handles these
+header families:
 
 - **Anthropic unified (subscription):**
   - `anthropic-ratelimit-unified-5h-utilization` and `-5h-reset` map to
@@ -2790,6 +2811,24 @@ token>`. The collector sends the stored GitHub token as `Bearer`,
       facts so the server needs no credential to decide.
     - Option B: keep the provider-level flag; the CLI's "no refresh source"
       line explains the per-account gap, as today.
+
+13. **Decision Needed (AL-INVALID-FIX): later evidence and a stale
+    registry status.** A failed verify sets the registry status to `error`,
+    and selection (`selection::score_account`) takes only `active` accounts.
+    Later accepted proxy observations override the served `signed_in`
+    (§ `account_credential_facts`, "Later evidence overrides a verdict"),
+    but not that status, so an account an older build's verify marked
+    `error` is shown signed in yet never selected until it is verified
+    again.
+    - Option A (proposed, current): nothing but `ah credentials verify`
+      (and the commands that already write it) changes the registry
+      status; the served state and the selection inputs differ until then,
+      and the operator re-runs verify.
+    - Option B: the daemon resets `error` to `active` when an accepted
+      observation newer than the failed verification arrives. That makes
+      the proxy a registry writer, needs the registry lock on the
+      recording path, and a mis-attributed observation would re-enable a
+      refused credential for selection.
 
 ## Planned Changes
 

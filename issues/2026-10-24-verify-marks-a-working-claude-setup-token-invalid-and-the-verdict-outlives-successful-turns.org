@@ -89,15 +89,17 @@
 * Suggested direction
 
   As fixed by AL-INVALID-FIX: verify checks a setup token structurally and
-  by its stated expiry, with no request; a provider observation that
-  accepted the credential (=proxy_header=, =proxy_body=, =provider_api=)
-  newer than an =invalid= or =signed_out= verdict makes the served
-  =signed_in= =signed_in=; the proxy records no window from a 401/403; the
+  by its stated expiry, with no request, and says "not probed (setup
+  token)"; a provider observation of the same device that accepted the
+  credential (=proxy_header=, =proxy_body=, =provider_api=) newer than an
+  =invalid= or =signed_out= verdict makes the served =signed_in=
+  =signed_in= (served state only; selection still reads the registry
+  status); the proxy records no window from a 401/403; the
   CLI badge keeps the credential description; an =overage= window never
   makes an account limited. Open: whether selection should also ignore a
   stale =status = error= that an older build's verify left in
   =accounts.toml= (selection excludes it until the next verify); recorded
-  in the milestone.
+  in the milestone and as spec Open Question 13. Remedy: re-run =ah credentials verify <account>= with this build (it resets =active= and clears the backoff). The issue stays =in_progress= until the operator's live check passes.
 
 * Related
 
