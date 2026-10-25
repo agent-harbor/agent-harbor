@@ -460,6 +460,22 @@ agentic` sits inside.
 - **Definition**: A storage optimization where filesystem snapshots share unchanged data with their parent. Only modified blocks/files are physically copied. Enables cheap, fast snapshots.
 - **Notes**: Implementation varies by platform: APFS clones on macOS, btrfs/ZFS snapshots on Linux, or file-level CoW via AgentHarborFS.
 
+**Build Channel**
+
+- **Definition**: A compile-time constant of every AH binary, `release` (packaged from a committed tree) or `dev` (everything else, including CI and test builds). It selects the state roots and runtime endpoints the build uses, so builds of different channels never share local state by default.
+- **Not**: a release _stage_ (alpha, beta), a run-time setting, or the "release build" of [Versioning-Strategy.md](Versioning-Strategy.md#build-identification) (a clean tree at an exact tag): a Nix package of an untagged `agents` commit is a `release`-channel build. `AH_DEV_MODE` does not select it.
+- **Notes**: See [Local-State-Isolation.md § Build channels](Local-State-Isolation.md#build-channels).
+
+**Foreign Store**
+
+- **Definition**: A local database whose migration history the opening build does not recognise: a missing, modified or back-dated migration, or an identity stamp of another channel or epoch. The build that owns it moves it to quarantine and rebuilds it rather than refusing to start; a build of another channel only reads it.
+- **Notes**: See [Local-State-Isolation.md § Store identity and classification](Local-State-Isolation.md#store-identity-and-classification).
+
+**Schema Epoch**
+
+- **Definition**: A run of local-database migrations that are each backward compatible with every earlier release of the same epoch, stored in its own database files. A breaking schema change starts a new epoch and a new file, imported from the previous one.
+- **Notes**: See [Local-State-Isolation.md § Schema epochs](Local-State-Isolation.md#schema-epochs).
+
 ## Credential Vault & Crypto
 
 Canonical source: `Platform-Login-and-Credential-Sync.md` §"Key hierarchy" / "AEAD
