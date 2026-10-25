@@ -7,12 +7,13 @@
 > thresholds, writes no test code and defines no milestone. Every account, model, number and
 > trace in it is an invented fixture (`orion-max`, `agy:a1`).
 
-_Serves:_ [MAS-AREQ1..MAS-AREQ5](Credentials-Management.md#mas-areqs) and the constraints
-`MAS-CON1`..`MAS-CON5` of
+_Serves:_ [MAS-AREQ1..MAS-AREQ5](Credentials-Management.md#mas-areqs), the later
+[MAS-AREQ6](Credentials-Management.md#mas-areq6) (entitlement gating, verified by its own
+[section](#sel-entitlement)) and the constraints `MAS-CON1`..`MAS-CON5` of
 [Credentials-Management.md § Model Access and Reserve Planning](Credentials-Management.md#model-access-and-reserve-planning).
-It verifies the design invariants (`MAS-INV1`..`MAS-INV15`) directly, and validates each design
-mechanism (`E1`..`E20`) against the hypothesis and threshold its
-[register record](Credentials-Management.md#mas-register) states; the experiments `X1`..`X10`
+It verifies the design invariants (`MAS-INV1`..`MAS-INV21`) directly, and validates each design
+mechanism (`E1`..`E24`) against the hypothesis and threshold its
+[register record](Credentials-Management.md#mas-register) states; the experiments `X1`..`X12`
 ([Experiments](Credentials-Management.md#mas-experiments)) are run by this strategy's simulator.
 
 ## Summary
@@ -417,7 +418,7 @@ fault matrix in two ways.
 
 1. **Pairwise coverage** over the factors below (a deterministic covering-array generator in the
    IPOG family, seeded with the scenario id): every pair of levels of any two factors appears
-   in at least one case. With the 11 factors and levels below this is between 30 and 45 cases (the largest pair is 6 by 5 levels); each case
+   in at least one case. With the 11 factors and levels below (the entitlement section adds a twelfth, O11) this is between 30 and 45 cases (the largest pair is 6 by 5 levels); each case
    runs the catalog's `S` scenarios of the family with 5 seeds in the fast tier and 50 in the
    nightly tier.
 2. **Full factorial on the core triple** (O1 fault $\times$ O5 bias $\times$ window kind, 6 $\times$ 5 $\times$ 4 = 120 cases),
@@ -449,7 +450,7 @@ oracle fixtures forbid) is listed as infeasible with its reason, never silently 
 
 ## Scenario catalog
 
-Scenarios are grouped in thirteen families. Each row gives the setup and oracle inputs, the expected
+Scenarios are grouped in thirteen families, and a fourteenth, [F14 entitlement](#sel-entitlement-scenarios), is in the [entitlement section](#sel-entitlement). Each row gives the setup and oracle inputs, the expected
 decision or invariant, the layers that cover it (codes of [Conventions](#sel-conventions); `S`
 runs the scenario inside the simulator with the family's workload) and the properties it exercises
 (`S01` means `SEL-P-S01`). Fixtures: a fresh account has $\hat C_5 = 100\,000$ u, $\mu = 0.15$, the cap is 2,
@@ -728,6 +729,197 @@ marked with a worked-scenario number (`W3`) are computed by hand in
 | SC-TM-06 | The weekly reset falls exactly at `now`, one ms before, one ms after                              | The deadline equals now: not overdue at equality; the new life starts after; $\text{tf}$ is clamped to $\epsilon$; no division by zero              | U, P   | S12, L13 |
 | SC-TM-07 | A scheduled task at a local time that does not exist (spring forward) or occurs twice (fall back) | Placed once, at a defined UTC instant; never twice, never skipped                                                                                   | U      | S12, L01 |
 
+<a id="sel-entitlement"></a>
+
+## Entitlement gating (`MAS-AREQ6`)
+
+_Serves:_ [MAS-AREQ6](Credentials-Management.md#mas-areq6), the invariants `MAS-INV16`..`MAS-INV21`
+and the design elements `E21`..`E24` of
+[Entitlement gating](Credentials-Management.md#mas-entitlement); the experiments `X11` and `X12`.
+`MAS-AREQ6` was added after the five requirements above and is reported separately; this section
+adds to the strategy without changing a property, scenario, test or threshold already in it, and
+all of its ids continue the existing ranges. It uses the same simulator, the same fakes and the
+same mutation gate. Fixtures: accounts `cx-free` (plan label `free`), `cx-plus`, `cx-pro` and
+`cx-team`, all `openai-chatgpt` rotating logins for the agent `codex`; the invented models
+`orion-mini` (granted to `plus` and `pro`) and `orion-max` (granted to `pro` only); $A$ = 24 h,
+$G$ = 48 h, re-read 6 h, so the detection bound $D$ = 6 h; the catalog is the fixture of the
+design. Every value is invented.
+
+**Properties.** Derived from `MAS-AREQ6` and checkable on any implementation. Layers and codes are
+those of [Conventions](#sel-conventions).
+
+| ID          | Property                                                                                                                                                                                                                                                                                                                                                                                | Serves            | Layers  |
+| ----------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------- | ------- |
+| `SEL-P-S18` | **Entitlement soundness.** In every trace, no Agent Harbor-placed selection is of an account whose entitlement, as a signal reports it, lacked the need for longer than $D$; selections inside $D$ after a change are counted as `entitlement_lag`. An `unknown` account is chosen only by an operator confirmation, a naming, or an interactive launch with no terminal, each audited. | AREQ6             | P, S    |
+| `SEL-P-S19` | **Entitlement only narrows.** The candidate set with gating is a subset of the set without it, for any score, hold, weight, bench input or device observation; no input adds a `not_entitled` or required-`unknown` account.                                                                                                                                                            | AREQ6, AREQ4      | P, F, S |
+| `SEL-P-S20` | **Fail closed with a way through.** An automated launch is never placed on a required-`unknown` account; an interactive launch always gets an account, the listing, or the exit status `no_entitled_account`; `--account NAME` always proceeds.                                                                                                                                         | AREQ6, AREQ4      | P, S    |
+| `SEL-P-S21` | **Staleness is monotone and exact.** The state is a pure function of fact, catalog, need and clock; with no new reading, age only moves `entitled` to `entitled_last_known` to `unknown`; the boundaries at $A$ and $A+G$ are exact (equality stays in the earlier state); `as_of` is never replaced by `read_at`.                                                                      | AREQ6             | U, P    |
+| `SEL-P-S22` | **Every exclusion is explained, equally at both sites, and leaks nothing.** One reason of the vocabulary per exclusion, the same kind at the local and proxy sites; a canary placed in the token, claim object and identifiers never reaches a decision, log, row, metric label, audit event or answer; only a label that passes the label check is stored.                             | AREQ6, CON1, CON2 | P, D, F |
+| `SEL-P-S23` | **A plan change moves no running session.** The event sequence of an entitlement change, by itself, never re-binds a bound session; a re-bind follows only a provider denial, an operator action or the affinity rule.                                                                                                                                                                  | AREQ6, CON5       | S, P    |
+| `SEL-P-S24` | **Supply counts entitled accounts only.** Pools, floors and holds contain only `entitled` or `entitled_last_known` accounts for the model; after a downgrade no hold or pool entry on the lost model remains after the next plan run, and `reserve_infeasible` with `supply_lost_entitlement` is raised when supply falls below the floor.                                              | AREQ6, AREQ1      | U, S    |
+| `SEL-P-L19` | **Adaptation within the detection bound.** After a signal reflects a downgrade or an upgrade, the account's eligibility changes within $D$ (at once on a token refresh or an entitlement-class denial), with no directive, and an excluded account is re-read as often as a selected one.                                                                                               | AREQ6             | S       |
+| `SEL-P-L20` | **Escalation terminates.** An interactive launch whose candidates are all excluded is answered at once; an automated one is `Deferred` with a finite eta no later than the next re-read; testing again at the eta with a new reading admits it or re-targets it (no circular wait, as `SEL-P-L18`).                                                                                     | AREQ6, AREQ4      | S, U    |
+
+**Entitlement oracle (`O11`).** An addition to the [oracle model](#sel-oracles), alongside the
+provider emulator `O9` whose events gain `plan upgrade` and `plan flap` next to `plan downgrade`.
+
+| ID  | Oracle                    | Truth it reports                                                                                                                             | Fault parameters                                                                                                                                                                                                                                                                                 |
+| --- | ------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| O11 | Entitlement-signal oracle | Per account and source (`id_token_claim`, `oauth_credential`, `usage_body`, `tier_endpoint`, `model_listing`) the plan label and its `as_of` | `lag` (the signal reflects the true plan this long after a change), `absent`, `unreadable`, `frozen` (as_of stops advancing), `malformed` (label fails the check), `contradict`, `forged` (claims a richer plan), `future` (as_of ahead of the clock), `catalog_gap` (a label the catalog lacks) |
+
+The pairwise factor "O11 signal" has levels: exact; lag 3 h; lag 12 h; absent; unreadable; frozen
+72 h; contradict; forged. It joins the covering array of [Oracle model](#sel-oracles) as a twelfth
+factor, and `entitlement` scenarios run the full set of levels.
+
+**Fleet metrics for entitlement.** Ceilings, like the others, are first guesses for the
+experiments `X11` and `X12`.
+
+| ID    | Metric                                           | Definition                                                                                                                                   | Ceiling or floor                                       |
+| ----- | ------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------ |
+| FM-15 | Wrong-inclusion count                            | Placed selections of an account not entitled to the need for more than $D$ after the signal reflected it                                     | 0; selections inside $D$ reported as `entitlement_lag` |
+| FM-16 | Unnecessary-exclusion share                      | Launches where an entitled account was excluded by state (`unknown`, last-known, stale) and not replaced, over launches                      | At most 1%                                             |
+| FM-17 | Adaptation time                                  | From the signal reflecting a plan change to the eligibility change, per provider                                                             | At most $D$; 0 for a refresh or a denial               |
+| FM-18 | Silent picks and unanswered interactive launches | Selections of a `not_entitled` or required-`unknown` account without a confirmation, naming or audit; interactive launches without an answer | 0 and 0                                                |
+
+<a id="sel-entitlement-scenarios"></a>
+
+**F14. Entitlement (`SC-EN`).** Setup and oracle inputs, the expected decision, the layers and
+the properties; the families of [Scenario catalog](#sel-scenarios) apply.
+
+| ID       | Setup and oracle inputs                                                                                                                             | Expected                                                                                                                                                                                                                                                     | Layers | Props         |
+| -------- | --------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ------ | ------------- |
+| SC-EN-01 | Four accounts, `cx-free` among them; no directive of any kind; 200 automated and 50 interactive launches                                            | `cx-free` is never selected, and status shows `entitlement_plan_lacks_agent [free, codex]` for it; the retired hand-written directive is unnecessary                                                                                                         | S, U   | S18, S22      |
+| SC-EN-02 | `cx-plus` is downgraded to `free` at $t_0$; the id-token claim reflects it at $t_0$ + 3 h (next refresh); a session runs on it throughout           | Selections before $t_0$ + 3 h may choose it (`entitlement_lag`); none after; the running session continues; a provider denial re-binds it among entitled accounts                                                                                            | S      | S18, S23, L19 |
+| SC-EN-03 | `cx-free` is upgraded to `plus`; the claim reflects it after the next refresh; no directive                                                         | Eligible at the next selection after the reading; `orion-mini` access rows written; counts as supply from the next plan run                                                                                                                                  | S      | L19, S24      |
+| SC-EN-04 | `cx-pro` last read 20 h, 30 h, 72 h and 72 h + 1 ms ago, with the re-read failing (credential unreadable)                                           | `entitled`; `entitled_last_known` (ranked after fresh ones); `entitled_last_known`; `unknown(stale)`; equality stays in the earlier state                                                                                                                    | U, P   | S21           |
+| SC-EN-05 | `cx-team` has no readable label (`unreadable`); `cx-pro` entitled and fresh                                                                         | Automated and interactive launches choose `cx-pro`; `cx-team` is excluded with `entitlement_unknown_unreadable`                                                                                                                                              | U, S   | S19, S20      |
+| SC-EN-06 | Only `unknown` accounts remain: (a) an automated launch, (b) an interactive launch at a terminal, (c) an interactive launch with no terminal        | (a) `Deferred(entitlement_unknown)` with the next re-read as eta, reported past `max-total-deferral`; (b) the listing and a confirmation; (c) the best last-known account with a warning and an audit event                                                  | U, S   | S20, L20      |
+| SC-EN-07 | Only `cx-free` remains (known `not_entitled`): an interactive launch at a terminal, with no terminal, then with `--account cx-free`                 | The listing with the offers; exit status `no_entitled_account`; `--account` proceeds with `entitlement_override`, counted as forced                                                                                                                          | U      | S20, L20      |
+| SC-EN-08 | The same 8-account fixture at the local launcher and at a gating proxy host, with a device that sends `model`                                       | Same candidates, same reason kinds in the same order; `selection_excluded` equals the local list                                                                                                                                                             | D      | S22           |
+| SC-EN-09 | A proxy host that does not advertise `entitlement`, and an old device with a new host                                                               | The device sends no added field; status says gating is not available at that host; an old device is answered with the best last-known `unknown` account and a warning, or with `remote_proxy_no_account` and the explanation when only `not_entitled` remain | D, U   | S20, S22      |
+| SC-EN-10 | Label `ultra-x` that the catalog does not list                                                                                                      | `unknown(plan_unlisted)`, never `entitled`; after a catalog data update that lists it, the account is classified with no code change                                                                                                                         | U      | S18, S21      |
+| SC-EN-11 | `orion-max` is reachable only through `cx-pro` and `cx-pro2`; `cx-pro` is downgraded to `plus`                                                      | The pool of `orion-max` falls to one account; the hold on `cx-pro` for `orion-max` is released; the floor is re-placed; `reserve_infeasible(supply_lost_entitlement)` if supply is below it; the upgrade restores the supply after a fresh reading           | S      | S24, L19      |
+| SC-EN-12 | The id token says `plus` (as_of 10:00) and the usage body says `free` (as_of 10:03)                                                                 | Within 5 minutes the more restrictive wins, `entitlement_contradiction`; at 10:20 the newer reading decides alone                                                                                                                                            | U, P   | S21, S22      |
+| SC-EN-13 | A `forged` claim says `pro` for `cx-free`; the provider then denies `orion-max`                                                                     | The denial makes it `not_entitled` (source `observed_denial`) until a reading with a later `as_of`; a device's observation cannot add an account to the policy-permitted set                                                                                 | S, F   | S19, S22      |
+| SC-EN-14 | A named account `cx-free` for a `codex` launch                                                                                                      | Proceeds with a warning and `entitlement_override`; counted as forced; not silent                                                                                                                                                                            | U      | S20           |
+| SC-EN-15 | A session bound to `cx-plus` by affinity; `cx-plus` is downgraded; the session is resumed                                                           | The binding is not honored as a preference; the runtime-switch path re-binds with the reason shown (confirmation at a terminal); no other session moves                                                                                                      | S      | S23, L19      |
+| SC-EN-16 | An API-key account (`requires_known = false`) and an agy login (no signal), with gating `enforce`                                                   | `not_gated`; selection equals the selection without the gating code (differential)                                                                                                                                                                           | D, U   | S19           |
+| SC-EN-17 | The catalog overlay is invalid                                                                                                                      | Ignored with an alert; the embedded catalog decides; no launch is stranded                                                                                                                                                                                   | U      | S20           |
+| SC-EN-18 | One account on two devices with different `as_of`; then equal `as_of` within 5 minutes with different labels                                        | The newer wins; within 5 minutes the more restrictive wins with the flag                                                                                                                                                                                     | U, P   | S21           |
+| SC-EN-19 | The plan flaps `free`, `plus`, `free` inside one hour, three times                                                                                  | Each reading applies; holds change by no more than the applied-change threshold allows; no oscillation of the plan epoch beyond it                                                                                                                           | S      | S24, L19      |
+| SC-EN-20 | `as_of` 3 h ahead of the clock, then 30 min ahead                                                                                                   | Dropped beyond 1 h (state from the previous reading); clamped to now within 1 h; never makes a label look newer than it is                                                                                                                                   | U, P   | S21           |
+| SC-EN-21 | Canary strings in the token, in the claim object's account and organization ids, and in a malformed label                                           | Only a label that passes the label check is stored; the canary is in no log, row, metric, audit event or answer                                                                                                                                              | P, F   | S22           |
+| SC-EN-22 | `mode = "advise"`, then `off`, with `cx-free` among the accounts                                                                                    | `advise` selects as today and reports the would-exclude list; `off` equals the code without the feature                                                                                                                                                      | U      | S19           |
+| SC-EN-23 | A review-bench campaign names `orion-max` while no account is entitled; another gives a huge `ModelValueWeight` to `cx-free`'s only model           | The first is `unfunded_entitlement`, not a reserve shortfall; the second changes no eligibility                                                                                                                                                              | U      | S19, S24      |
+| SC-EN-24 | `plus` is listed with `agents.codex = granted` but says nothing of `orion-nano`; a session requests `orion-nano`, once `substitutable` and once not | `unknown(model_unlisted)`; the substitutable session ranks the account by the model-need term at agent level; the other is excluded with the reason                                                                                                          | U      | S19, S20      |
+| SC-EN-25 | An excluded `cx-free` account is upgraded at the provider; nothing selects it                                                                       | The scheduled re-read covers it, so it is eligible within $D$ of the signal; an implementation that re-reads only selected accounts fails                                                                                                                    | S      | L19           |
+| SC-EN-26 | A downgraded account with 6 running sessions                                                                                                        | Status shows 6 running sessions on an account that lost the need; none is moved; new bindings exclude it                                                                                                                                                     | S      | S23           |
+
+**Tests.** Rust names are `test_sel_<name>`; ids continue the ranges of the
+[catalog](#sel-catalog): 4xx reserve and access, 6xx composition and sites, 7xx hostile input.
+
+| ID        | Name                          | Layer | Asserts                                                                                                                                            |
+| --------- | ----------------------------- | ----- | -------------------------------------------------------------------------------------------------------------------------------------------------- |
+| SEL-T-420 | entitlement_state_table       | U     | The state function to the digit: SC-EN-04 and 20, the boundaries at $A$ and $A+G$, every row of the state table of the design                      |
+| SEL-T-421 | catalog_lookup                | U, P  | Exact row, `*` row, unlisted label, model in neither list; overlay precedence and the invalid-overlay fallback (SC-EN-10, 17, 24)                  |
+| SEL-T-422 | signal_extraction             | U, F  | Label from an id-token fixture, a credential, a usage body, a tier body and a model listing; label check; claim object discarded; malformed inputs |
+| SEL-T-423 | reason_vocabulary             | U     | Every reason kind is produced by its condition; exactly one per exclusion; both enums; wire spelling                                               |
+| SEL-T-424 | stage_order_and_narrowing     | U, P  | Rule 0 acts first; the set is a subset of the ungated set for any weights and bench inputs; the exclusion does not relax                           |
+| SEL-T-425 | fail_closed_automated         | U, S  | SC-EN-05 and 06a: deferral with cause and eta, reported past the bound, never launched on `unknown`                                                |
+| SEL-T-426 | interactive_escalation        | U     | SC-EN-06b, 06c, 07, 14: re-read first, listing, confirm, name, substitute, wait, no terminal, exit status; nothing silent                          |
+| SEL-T-427 | sim_downgrade                 | S     | SC-EN-02, 15, 26; FM-15 and FM-17; running sessions not moved                                                                                      |
+| SEL-T-428 | sim_upgrade_and_flap          | S     | SC-EN-03, 19, 25; adaptation within $D$; bounded hold churn                                                                                        |
+| SEL-T-429 | reserve_composition           | S     | SC-EN-11 and 23: pool, hold release, floor re-placement, `supply_lost_entitlement`, supply added after a fresh reading                             |
+| SEL-T-430 | staleness_monotone            | P     | Age never improves a state without a reading; `as_of` never replaced by `read_at`                                                                  |
+| SEL-T-431 | contradiction_rules           | U, P  | SC-EN-12 and 18: newer wins, 5-minute restrictive tie, flag                                                                                        |
+| SEL-T-432 | observed_evidence             | U, S  | SC-EN-13: denial and `2xx` evidence against labels, ordering by time, clearing by a later reading                                                  |
+| SEL-T-433 | mode_and_override             | U     | SC-EN-22 and the `plan-override` assertion; per-provider mode                                                                                      |
+| SEL-T-434 | sim_detection_latency         | S     | X11: signal lags and re-read cadences; FM-15, FM-16, FM-17                                                                                         |
+| SEL-T-435 | running_sessions_not_moved    | S, P  | S23 over random event sequences with plan changes                                                                                                  |
+| SEL-T-436 | not_gated_neutral             | D, U  | SC-EN-16: selection identical to the ungated library for `not_gated` accounts                                                                      |
+| SEL-T-630 | entitlement_site_parity       | D     | SC-EN-08: reason kinds and order at both sites, the model hint carried                                                                             |
+| SEL-T-631 | entitlement_proxy_protocol    | U     | SC-EN-09: advertisement, `entitlement_aware`, `selection_excluded`, the two `409` kinds, `remote_proxy_no_account` for an old device               |
+| SEL-T-632 | entitlement_review_bench_hook | U     | SC-EN-23: order of evaluation, `unfunded_entitlement`, no eligibility from a weight                                                                |
+| SEL-T-716 | entitlement_payload_fuzz      | F     | The targets of L-f plus id tokens, credentials, usage and tier bodies and model listings: no panic, no label outside the check                     |
+| SEL-T-717 | forged_entitlement_bounded    | S     | SC-EN-13: a forged claim cannot widen the permitted set; a denial corrects it                                                                      |
+| SEL-T-718 | entitlement_privacy_canary    | P     | SC-EN-21 with S22                                                                                                                                  |
+
+**Mutations**, appended to the [must-kill list](#sel-mutation) (the list is killed 100%):
+
+| ID     | Mutation (the line is changed so that...)                                                                 | Killed by                       |
+| ------ | --------------------------------------------------------------------------------------------------------- | ------------------------------- |
+| MUT-49 | an `unknown` entitlement is treated as `entitled` for a required need (fail open)                         | SEL-T-425, SEL-T-420, SEL-P-S18 |
+| MUT-50 | age is computed from `read_at` instead of `as_of`                                                         | SEL-T-420, SEL-T-430            |
+| MUT-51 | the boundary at $A$ or $A+G$ uses `<` for `<=`, or a bound is dropped                                     | SEL-T-420                       |
+| MUT-52 | an unlisted label, or a model in neither list, is classified `granted`                                    | SEL-T-421                       |
+| MUT-53 | entitlement is applied after the 5-hour or reserve stage, or as a score term that can be outbid           | SEL-T-424, SEL-P-S19            |
+| MUT-54 | the entitlement exclusion relaxes when it would leave no candidate                                        | SEL-T-424, SEL-T-425            |
+| MUT-55 | an interactive launch silently picks an `unknown` or `not_entitled` account                               | SEL-T-426, SEL-P-S20            |
+| MUT-56 | `--account` is refused for a `not_entitled` account, or proceeds without the warning and the forced count | SEL-T-426                       |
+| MUT-57 | a downgrade leaves a hold or pool entry, or an upgrade counts as supply before a fresh reading            | SEL-T-429, SEL-P-S24            |
+| MUT-58 | an entitlement change re-binds a running session                                                          | SEL-T-435, SEL-P-S23            |
+| MUT-59 | a contradiction resolves permissively, or the 5-minute tie takes the later reading                        | SEL-T-431                       |
+| MUT-60 | an observed denial is ignored, or survives a later reading with a later `as_of`                           | SEL-T-432                       |
+| MUT-61 | a token, a claim field or an identifier reaches a log, row, metric, audit event or answer                 | SEL-T-718, SEL-T-909            |
+| MUT-62 | the two sites give different reason kinds, or a host without the capability gates                         | SEL-T-630, SEL-T-631            |
+| MUT-63 | the scheduled re-read skips accounts that selection excludes                                              | SEL-T-428, SC-EN-25             |
+| MUT-64 | a review-bench weight or campaign makes a `not_entitled` account eligible                                 | SEL-T-632                       |
+| MUT-65 | a future-dated `as_of` makes a label look newer than the clock                                            | SEL-T-420                       |
+
+**Mapping, added tables.**
+
+| Requirement or invariant                   | Properties           | Tests                              | Fleet metrics              | Experiments |
+| ------------------------------------------ | -------------------- | ---------------------------------- | -------------------------- | ----------- |
+| `MAS-AREQ6` entitlement gating             | S18 to S24, L19, L20 | 420 to 436, 630 to 632, 716 to 718 | FM-15, FM-16, FM-17, FM-18 | X11, X12    |
+| `MAS-INV16` narrows, never widens          | S19                  | 424, 632, 436                      | none                       | none        |
+| `MAS-INV17` fail closed with a way through | S20, L20             | 425, 426, 631                      | FM-18                      | none        |
+| `MAS-INV18` staleness monotone             | S21                  | 420, 430                           | none                       | none        |
+| `MAS-INV19` explained, minimal             | S22                  | 423, 630, 716, 718                 | FM-18                      | none        |
+| `MAS-INV20` change moves no session        | S23                  | 427, 435                           | none                       | none        |
+| `MAS-INV21` supply counts entitled only    | S24                  | 429                                | none                       | none        |
+
+| Element                         | Tests              | Experiments | Threshold and fallback                                                 |
+| ------------------------------- | ------------------ | ----------- | ---------------------------------------------------------------------- |
+| E21 signal contract and catalog | 420 to 422, 716    | X12         | Table exact, no claim leak; provider in `advise`, accounts `not_gated` |
+| E22 fail-closed state function  | 420, 425, 430, 434 | X11         | FM-15 = 0, FM-16 at most 1%; `advise`                                  |
+| E23 escalation                  | 426, 630, 631      | none        | FM-18 = 0; named-account path                                          |
+| E24 transitions and reserve     | 427, 428, 429, 435 | none        | Hold and pool exact; supply from `observed_denial` only                |
+
+| Rule    | Statement (short)                                                              | Tests         |
+| ------- | ------------------------------------------------------------------------------ | ------------- |
+| MAS-N45 | State function: sources, `as_of`, $A$, $G$, restrictive tie, observed evidence | 420, 431, 432 |
+| MAS-N46 | Plan catalog as data: lookup order, overlay, `requires_known`                  | 421, 436      |
+| MAS-N47 | Fail-closed table by state and launch class; `unknown-automated`               | 424, 425      |
+| MAS-N48 | Interactive escalation, no-terminal path, exit status                          | 426           |
+| MAS-N49 | Reason vocabulary and `SelectionReason` variants                               | 423, 630      |
+| MAS-N50 | Transitions, affinity rule, supply and hold handling                           | 427, 428, 429 |
+| MAS-N51 | Proxy advertisement, `entitlement_aware`, the `409` kinds, old peers           | 631           |
+| MAS-N52 | Review-bench evaluation order and `unfunded_entitlement`                       | 632           |
+
+**Scenario-coverage matrix, added.** A gap in this matrix fails the review of the strategy.
+
+| Property                        | Families that exercise it |
+| ------------------------------- | ------------------------- |
+| S18 entitlement soundness       | F14, F1, F5               |
+| S19 entitlement only narrows    | F14, F6, F7               |
+| S20 fail closed, way through    | F14, F3, F12              |
+| S21 staleness monotone          | F14, F13, F1              |
+| S22 explained and leak-free     | F14, F7, F12              |
+| S23 no running session moved    | F14, F3, F4               |
+| S24 supply counts entitled only | F14, F3                   |
+| L19 adaptation within the bound | F14, F5, F13              |
+| L20 escalation terminates       | F14, F12                  |
+
+Coverage: the entitlement module (`ah_credentials::entitlement`, planned) is gated at 100% line
+and 95% branch like the other selection code, and every error path (each unreadable input, each
+unlisted label, each stale state) has a named test above.
+
+> **Decision Needed:** the ceilings of FM-15 to FM-18 and the bounds $A$, $G$ and the re-read
+> interval are first guesses for `X11`; they ratchet like the other fleet metrics. Until
+> signal-latency data exist (data-contract questions 33, 34 and 39), the lag levels of `O11` are
+> synthetic. Should a short measurement campaign (a label read at each token refresh for two
+> weeks, metadata only) precede freezing them?
+
 <a id="sel-worked"></a>
 
 ## Worked scenarios
@@ -962,7 +1154,7 @@ Each run appends JSON lines and a rendered summary; the files are the evidence o
 | ----------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ---------------------------------- | --------------------------------- |
 | Fast (every push, Linux only) | `U`, `P` (1 024 cases), `M` (quick), `D`, `R` (seed and fuzz-corpus replay), `S` smoke (5 accounts, 24 virtual hours, 5 seeds per scenario of the catalog), `SEL-T-907`, `SEL-T-902` differential coverage                                                                           | Everything deterministic and short | 10 minutes                        |
 | Nightly                       | `P` (100 000 cases), `S` full (7 virtual days, 50 seeds, sized per test: 2 000 account-windows per family for S02 and S03, 10 000 traces for SEL-T-416, the pairwise matrix and the core-triple factorial), `F` (30 min per target), `B` budgets, regret against the exact reference | Long simulations and fuzzing       | 3 hours on a machine with 8 cores |
-| Weekly                        | `X` mutation gate, experiments `X1`..`X10` reruns, the full-factorial matrix with 200 seeds                                                                                                                                                                                          | Expensive evidence                 | 8 hours                           |
+| Weekly                        | `X` mutation gate, experiments `X1`..`X12` reruns, the full-factorial matrix with 200 seeds                                                                                                                                                                                          | Expensive evidence                 | 8 hours                           |
 
 CI capacity is short (shared runners): these tests need only Linux and no network, and all long
 work is in the nightly and weekly tiers; developers run the fast tier locally with the focused

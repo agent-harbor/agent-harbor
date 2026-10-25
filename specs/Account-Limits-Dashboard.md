@@ -198,6 +198,14 @@ window and its age, and the horizon terms the `weekly` window. Its open question
 (per-session burn labels, window-open semantics, denied attempts, announced resets, planned-work
 and backlog inputs) are listed there under "Data contract questions for account-limits".
 
+🚧 Proposed, not part of this initiative: entitlement gating (`MAS-AREQ6`,
+[Credentials-Management.md § Entitlement gating](Credentials-Management.md#mas-entitlement)) asks this
+store to keep, per account, the plan label with its `as_of_ms`, `read_at_ms` and `source`, to re-read
+it on every token refresh and on a schedule (also for accounts that are never selected), and to show
+the exclusion reason in `ah credentials status` and the WebUI. It extends the `plan_tier` below and
+changes no existing field; questions 33 to 47 of the data contract list what it needs. Selection
+behavior stays outside AL-AREQ8.
+
 The operator added the next three goals on 2026-10-23, when the follow-ups
 of the Claude manual-refresh path were scheduled. None of them delays the
 first visible limits (AL1-AL12).

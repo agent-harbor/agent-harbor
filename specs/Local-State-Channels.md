@@ -14,7 +14,7 @@ last_updated: 2026-10-25
 
 ## Build channels
 
-Serves: DBISO-AREQ1, DBISO-AREQ2, DBISO-AREQ11, DBISO-AREQ13, DBISO-AREQ19.
+Serves: DBISO-AREQ1, DBISO-AREQ2, DBISO-AREQ11, DBISO-AREQ13.
 
 A **build channel** is a compile-time constant of every AH binary
 (`ah_domain_types::BUILD_CHANNEL`), set from the build-time variable
@@ -69,38 +69,24 @@ gate).
 
 ### Release refs
 
-Serves: DBISO-AREQ1, DBISO-AREQ10, DBISO-AREQ16, DBISO-AREQ19.
+Serves: DBISO-AREQ1, DBISO-AREQ10.
 
 The **release refs** are the branches whose commits may be released. They are
 listed once, in the tracked file `release-refs.toml`, which the release
 workflows, the migration hooks and the promotion gate read:
 
-| Phase                             | Release refs              | Frozen migrations ([the freeze set](Database-Promotion-Gates.md#the-freeze-set))          | Where tags and fleet pins come from     |
-| --------------------------------- | ------------------------- | ----------------------------------------------------------------------------------------- | --------------------------------------- |
-| **Interim** (now, DBISO-AREQ19)   | `agents`, `dev`, `stable` | those in a release or fleet-pin tag on `agents` (DBISO-AREQ16; operator decision pending) | `agents`; fleets pin `fleet-pin/*` tags |
-| **Steady state** (after the exit) | `dev`, `stable`           | those at the tip of `origin/dev` (DBISO-AREQ9)                                            | `dev` and `stable`                      |
+| Phase                            | Release refs              | Frozen migrations ([the freeze set](Database-Promotion-Gates.md#the-freeze-set))                                                                                                                                                  | Where tags and fleet pins come from                     |
+| -------------------------------- | ------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------- |
+| **Interim** (now, see the plan)  | `agents`, `dev`, `stable` | those at the tip of `origin/dev`; none on `agents`, where a rewrite that affects a released build ships with a flatten ([§ Release refs outside the `dev` gates](Database-Promotion-Gates.md#release-refs-outside-the-dev-gates)) | `agents`; fleets pin `ah-release` of an `agents` commit |
+| **Steady state** (after it ends) | `dev`, `stable`           | those at the tip of `origin/dev` (DBISO-AREQ9)                                                                                                                                                                                    | `dev` and `stable`                                      |
 
-Facts checked 2026-10-25: `origin/dev` (tip `2db5ad456`, 2026-10-15) is fully
-contained in `origin/agents` (2172 commits ahead, none behind), so `dev` has
-not diverged; `v0.6.2` to `v0.6.16` were tagged on `agents` and are not on
-`dev`, whose newest tag is `v0.6.1`. The branching
-policy's "Release tags should point at commits reachable from `stable`" is
-suspended for this repository during the interim by the operator's decision.
-
-**Exit.** The operator declares the interim over, and the declaration is
-recorded here with its date, once all of these hold:
-
-1. a promotion of `agents` to `dev` that includes the
-   [flatten](Database-Promotion-Gates.md#the-flatten) has landed through the
-   `dev` gates, including the fixture tests;
-2. every migration of the interim's freeze set is on `dev`'s tip, unchanged
-   (nothing released from `agents` is left outside the new freeze);
-3. fleets pin `ah-release` of a `dev` commit.
-
-The exit commit removes `agents` from `release-refs.toml`. From then on
-`agents` may rewrite migrations that are not on `dev` again (DBISO-AREQ9), and
-a packaged build of an `agents` commit, if anyone makes one, must use the
-default output, which is `dev`.
+The interim is a constraint of the current campaign: the operator's
+decision, the facts it rests on and the conditions for ending it are in the
+[milestone plan](../milestones/2026-10-24-Local-State-Isolation.milestones.org).
+The commit that ends it removes `agents` from `release-refs.toml`. From then
+on no `agents` build is released, so a rewrite of a migration that is not on
+`dev` needs no flatten (DBISO-AREQ9), and a packaged build of an `agents`
+commit, if anyone makes one, must use the default output, which is `dev`.
 
 ### Rollout order
 
@@ -116,8 +102,7 @@ one is complete:
    compiled in and printed by `--version`, but no resolver reads it yet:
    both outputs still use the release roots.
 2. **Every fleet switches its pin to `ah-release`** of a step-1 commit or
-   later (a `fleet-pin/*` tag under [the freeze set](Database-Promotion-Gates.md#the-freeze-set)'s
-   option B). The step is complete when `ah --version` reports
+   later. The step is complete when `ah --version` reports
    `channel release` on every host, recorded in the milestone file.
 3. **DBISO-M2 lands.** Dev builds move to their own roots. A host that missed
    step 2 now runs a packaged dev build: it prints the
@@ -160,7 +145,7 @@ build still never reaches release state, because the channel is compiled in.
 
 ## State roots
 
-Serves: DBISO-AREQ2, DBISO-AREQ4, DBISO-AREQ5, DBISO-AREQ18.
+Serves: DBISO-AREQ2, DBISO-AREQ4, DBISO-AREQ5.
 
 One resolver (`ah_domain_types::state_layout`) computes every AH-written
 location from three inputs: the channel, the checkout id and an environment
@@ -200,7 +185,7 @@ the application directory name (`agent-harbor`, `.agent-harbor`,
 The dev roots are siblings, not children, of the release roots: deleting
 `agent-harbor-dev` never touches release state, and the release roots never
 contain dev state. Each database has one location per channel: `daemon.sqlite`
-in the data root and `state.db` in the state root (DBISO-AREQ18), or the
+in the data root and `state.db` in the state root, or the
 location an [explicit override](#explicit-overrides) names. A build never
 creates, opens for use, or falls back to any other file for that store.
 

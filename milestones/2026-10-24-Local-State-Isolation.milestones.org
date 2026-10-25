@@ -2,10 +2,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Operator decision on the interim freeze set (Local-State-Isolation.md open question 2: release and fleet-pin tags, proposed, or the whole agents tip); operator review of the proposed areqs (DBISO-AREQ2..8, 10..13, 16, 20), the unconfirmed parts of DBISO-AREQ9, DBISO-AREQ14 and DBISO-AREQ17, the new surface still pending (release-refs.toml, the pre-push range check, fleet-pin tags and their workflow, AH_BUILD_CHANNEL, AH_TEST_ISOLATION, AH_SHARE_RELEASE_STATE, the ah-release output, the ah db flags, the fixture repository), and the open questions in both specs. DBISO-M11 (a process step) can run now. Then DBISO-M1, and the fleet switch to ah-release before DBISO-M2 lands.
+  :next_steps: DBISO-M11 (a process step) can run now. Then DBISO-M1, and the fleet switch to ah-release before DBISO-M2 lands. The operator accepted every areq, open question and new surface on 2026-10-25; the fixture repository's owner, LFS use and deploy key are confirmed when it is created (DBISO-M8).
   :last_updated: 2026-10-25
   :current_milestone: DBISO-M1
-  :executive_summary: Implement [[file:../specs/Local-State-Isolation.md][Local-State-Isolation.md]] and [[file:../specs/Database-Promotion-Gates.md][Database-Promotion-Gates.md]]: release builds always open their own state (DBISO-AREQ1) through two build channels with their own roots, one more migration flatten whose retired-lineage databases are reset loudly with quarantine and import, a loud refusal and explicit ah db repair for unrecognized histories, migrations frozen once released (released agents commits during the interim, dev afterwards) with fixture-based upgrade and rollback gates at dev. Not started.
+  :executive_summary: Implement [[file:../specs/Local-State-Isolation.md][Local-State-Isolation.md]] and [[file:../specs/Database-Promotion-Gates.md][Database-Promotion-Gates.md]]: release builds always open their own state (DBISO-AREQ1) through two build channels with their own roots, one more migration flatten whose retired-lineage databases are reset loudly with quarantine and import, a loud refusal and explicit ah db repair for unrecognized histories, migrations frozen at dev (during the interim, an agents rewrite that affects a released build ships with another flatten) with fixture-based upgrade and rollback gates at dev. Not started.
   :END:
 
 * Introduction
@@ -16,19 +16,99 @@
 
   The specs define the behaviour; each milestone below says what has to exist
   and how it is proven. Where this file and a spec disagree, the spec wins.
-  New surface needs operator approval before the milestone that introduces it
-  starts: =AH_BUILD_CHANNEL=, =release-refs.toml= and the =ah-release= Nix
-  output in DBISO-M1, =AH_TEST_ISOLATION= in DBISO-M2,
-  =AH_SHARE_RELEASE_STATE= in DBISO-M3, the =pre-push= range check, the
-  fleet-pin tags, =just fleet-pin= and =fleet-pin.yml= in DBISO-M5, the flags of =ah db= in DBISO-M6 (the =ah db repair= and
-  =ah db import= commands were approved on 2026-10-25), the fixture
-  repository, its lock file and the =just db-fixtures-*= recipes in DBISO-M8.
+  The new surface was approved by the operator on 2026-10-25 ("OK, sounds
+  good. I think I don't have objections to the other open items as well"):
+  =AH_BUILD_CHANNEL=, =release-refs.toml= and the =ah-release= Nix output in
+  DBISO-M1, =AH_TEST_ISOLATION= in DBISO-M2, =AH_SHARE_RELEASE_STATE= in
+  DBISO-M3, the =pre-push= release-tag warning and
+  =migration-promotion-gate.yml= (a required status check of =dev= and
+  =stable=) in DBISO-M5, the =ah db repair= and =ah db import= commands and
+  their flags in DBISO-M6, and the fixture repository
+  =agent-harbor-db-fixtures=, its lock file, =db-fixtures.yml= and the
+  =just db-fixtures-*= recipes in DBISO-M8. The same message accepted the
+  proposed areqs, the restated wording of DBISO-AREQ9, DBISO-AREQ14 and
+  DBISO-AREQ17, and the recommended answer to every open question.
 
   Background: the 2026-10-24 root-cause investigation (fleet pin refused
   =daemon.sqlite= and =state.db= after development builds migrated them),
   =issues/2026-10-12-a-newer-ah-migrates-the-shared-database-and-locks-out-the-installed-release.org=,
   =issues/2026-10-24-account-selection-runs-blind-when-the-daemon-database-cannot-be-opened.org=,
   and the operator's reviews of 2026-10-25.
+
+  Campaign constraint (operator, 2026-10-25): this campaign keeps the current
+  database file names, =daemon.sqlite= and =state.db=, at every location, and
+  resolves the tangled migration histories with the flatten and its lineage
+  reset ([[file:../specs/Database-Promotion-Gates.md][Database-Promotion-Gates.md § The flatten]],
+  DBISO-AREQ17) instead of renaming the files. Operator, verbatim: "We can
+  then keep the current DB names." Rationale: with the reset, a file-name
+  break buys nothing, and the existing names are what operators, scripts and
+  backups know. It binds this campaign only: it was DBISO-AREQ18 until the
+  operator ruled on 2026-10-25 that it is campaign-scoped ("It's a
+  requirement for the current campaign, so it must be just captured in a
+  milestones plan"). DBISO-M2 delivers it and
+  =state_roots_match_spec_table_on_every_platform= proves it.
+
+  Campaign constraint, the interim (operator, 2026-10-25): until =dev= is
+  stabilised, releases are cut from =agents= and fleets pin =ah-release= of
+  an =agents= commit, so =release-refs.toml= lists =agents=, =dev= and
+  =stable=. Operator, verbatim: "I think we need to keep pinning agents until
+  we manage to stabilize dev. We can also keep cutting releases from agents
+  until this happens." Rationale: the promotion to =dev= is blocked (the open
+  promotion branch, pull request #658, was 798 commits behind =agents=, with
+  32 failing checks, on 2026-10-25), and fleets cannot wait for it. Facts
+  checked 2026-10-25: =origin/dev= (tip =2db5ad456=, 2026-10-15) is fully
+  contained in =origin/agents= (2172 commits ahead, none behind), so =dev=
+  has not diverged; =v0.6.2= to =v0.6.16= were tagged on =agents= and are not
+  on =dev=, whose newest tag is =v0.6.1=. The branching policy's "Release
+  tags should point at commits reachable from =stable=" is suspended for this
+  repository during the interim by the same decision. It binds this campaign
+  only: it was DBISO-AREQ19 until 2026-10-25, when the operator accepted the
+  recommendation to move it here as DBISO-AREQ18 was; the specs state the
+  lasting behaviour, that releases come only from commits on a release ref
+  ([[file:../specs/Local-State-Channels.md][Local-State-Channels.md § Release refs]]).
+  The operator declares the interim over, recorded here with its date, once
+  all of these hold: (1) a promotion of =agents= to =dev= that includes the
+  flatten has landed through the =dev= gates, including the fixture tests;
+  (2) the genesis and every migration of the newest release tag on =agents=
+  and of every fleet pin are on =dev='s tip, unchanged (no released =agents=
+  build is left with a history that =dev= does not have); (3) fleets pin
+  =ah-release= of a =dev= commit. The exit commit removes =agents= from
+  =release-refs.toml=. DBISO-M1 delivers the release refs and
+  =release_workflow_checks_ancestry_against_release_refs= proves them.
+
+  Campaign process (operator, 2026-10-25): during the interim,
+  migrations on =agents= are not frozen and may
+  be rewritten freely. Operator, verbatim: "OK, until we stabilize things
+  onto dev, we'll keep nuking the databases and flatted the migrations". The
+  rule every =agents= change follows during the interim: a change that
+  renumbers, edits beyond comments or deletes a migration contained in a
+  release tag (=v*=) or a fleet pin on =agents=, or adds a migration below
+  such a build's newest version, ships in the same push with a registered
+  flatten (a genesis bump), and its commit message cites this decision and
+  names the affected builds; the fleet then goes through the loud reset and
+  import of DBISO-AREQ17. A rewrite that touches only unreleased migrations
+  needs nothing. No CI runs on =agents=; the one aid is the =pre-push=
+  release-tag check (DBISO-M5), which warns and never blocks, and cannot see
+  an untagged fleet pin, so whoever rewrites checks the current fleet pins
+  by hand. A change that misses the rule leaves the fleet's databases
+  =unrecognized=: refused loudly and repaired with =ah db repair= on each
+  host, or reset by a flatten pushed afterwards. Until the lineage reset is
+  on =agents= (rollout order step 4, the DBISO-M10 push), no flatten can
+  ship, so a rewrite that affects a released build waits for or joins that
+  push. The
+  mechanism is specified in [[file:../specs/Database-Promotion-Gates.md][Database-Promotion-Gates.md § Release refs outside the dev gates]];
+  the steady state is unchanged: once releases come from =dev=, migrations
+  freeze at =dev= (DBISO-AREQ9) behind the =dev= gates (DBISO-AREQ14). This
+  replaces DBISO-AREQ16 and the proposed interim freeze set, both retired.
+
+  Campaign work, the affected fleet hosts (split from DBISO-AREQ12 on
+  2026-10-25): fleet hosts whose databases carry dev-lineage migrations, or
+  whose operator moved a database aside by hand, as the 2026-10-24
+  investigation found, reach a working release with their session history.
+  Their pre-flatten databases are reset and imported automatically on the
+  first post-flatten pin (DBISO-AREQ17); each moved-aside database is
+  imported with =ah db import=, its =-wal= included (DBISO-AREQ12). This is
+  a process step of DBISO-M10.
 
 * Milestones
 
@@ -40,7 +120,7 @@
    :END:
 
 *** Goal
-    DBISO-AREQ1, DBISO-AREQ2, DBISO-AREQ11, DBISO-AREQ19, per [[file:../specs/Local-State-Channels.md][Local-State-Channels.md § Build channels]] and [[file:../specs/Local-State-Channels.md][§ Release refs]].
+    DBISO-AREQ1, DBISO-AREQ2, DBISO-AREQ11 and the interim release constraint (Introduction), per [[file:../specs/Local-State-Channels.md][Local-State-Channels.md § Build channels]] and [[file:../specs/Local-State-Channels.md][§ Release refs]].
 
 *** Deliverables
     - [ ] =BUILD_CHANNEL= (=release=, =dev=) and the checkout id compiled into every binary; default =dev=.
@@ -77,7 +157,7 @@
    :END:
 
 *** Goal
-    DBISO-AREQ2, DBISO-AREQ4, DBISO-AREQ5, DBISO-AREQ18, per [[file:../specs/Local-State-Channels.md][Local-State-Channels.md § State roots]] and [[file:../specs/Local-State-Channels.md][§ Test processes]].
+    DBISO-AREQ2, DBISO-AREQ4, DBISO-AREQ5 and the campaign constraint on database file names (Introduction), per [[file:../specs/Local-State-Channels.md][Local-State-Channels.md § State roots]] and [[file:../specs/Local-State-Channels.md][§ Test processes]].
 
 *** Deliverables
     - [ ] =ah_domain_types::state_layout= with the spec's path and quarantine tables, including the credential store, behind every resolver the spec's Implementation section lists; file names unchanged.
@@ -211,13 +291,12 @@
    :END:
 
 *** Goal
-    DBISO-AREQ9, DBISO-AREQ10, DBISO-AREQ16, DBISO-AREQ8, per [[file:../specs/Database-Promotion-Gates.md][Database-Promotion-Gates.md § Rules]], [[file:../specs/Database-Promotion-Gates.md][§ The freeze set]], [[file:../specs/Database-Promotion-Gates.md][§ Gates by branch]], [[file:../specs/Database-Promotion-Gates.md][§ The range check]] and [[file:../specs/Database-Promotion-Gates.md][§ The flatten]]. Needs the operator's decision on the interim freeze set (Local-State-Isolation.md open question 2); both options are one setting in =release-refs.toml=.
+    DBISO-AREQ9, DBISO-AREQ10, DBISO-AREQ8 and the interim campaign process (Introduction), per [[file:../specs/Database-Promotion-Gates.md][Database-Promotion-Gates.md § Rules]], [[file:../specs/Database-Promotion-Gates.md][§ The freeze set]], [[file:../specs/Database-Promotion-Gates.md][§ Release refs outside the dev gates]], [[file:../specs/Database-Promotion-Gates.md][§ Gates by branch]], [[file:../specs/Database-Promotion-Gates.md][§ The range check]] and [[file:../specs/Database-Promotion-Gates.md][§ The flatten]]. The operator decided on 2026-10-25 that =agents= has no freeze set during the interim, so =release-refs.toml= has no freeze setting.
 
 *** Deliverables
-    - [ ] The freeze set computed from =release-refs.toml= (=interim_freeze=) for both interim options and the steady state; the commit hook's static checks against the locally known freeze set.
-    - [ ] =--range= / =--target= mode comparing trees against the target's frozen trees, including manifest lines, the statement allow-list and flatten registration; ignores =SKIP=.
-    - [ ] The =pre-push= stage running the range check against the freeze set computed from the remote, for pushes to a release ref.
-    - [ ] The range check of each tag against the freeze set of its parent in =release.yml= and in =.github/workflows/fleet-pin.yml=; =just fleet-pin=.
+    - [ ] The freeze set (the tip of =origin/dev=); the commit hook's static checks against the locally known freeze set.
+    - [ ] =--range= / =--target= mode comparing trees against the target's frozen tree, including manifest lines, the statement allow-list and flatten registration; ignores =SKIP=.
+    - [ ] =--release-tags= mode: reports each rewrite, deletion or back-dated addition against a release tag of the current lineage reachable from the ref, unless the tree is a registered flatten; the =pre-push= stage runs it for pushes to a release ref, against the remote's ref values and tags, and only warns.
     - [ ] The required gate job in =.github/workflows/migration-promotion-gate.yml= on pull requests into =dev= and =stable= and in the merge queue; for =stable=, the check that every migration file is on =dev='s tip.
 
 *** Verification
@@ -227,18 +306,19 @@
       negative_control: A comment-only edit of a frozen file, a renumber of a file that only a feature branch has, and a properly ordered addition pass
       falsifying_mutation: Make the range check read =SKIP=; the =SKIP=-set case must still fail
       status: pending
-    - test_name: freeze_set_follows_interim_option
+    - test_name: release_tag_check_warns_on_rewrite_without_flatten
       file: scripts/test_check_migrations_append_only.py
-      description: Synthetic repository with =v*= and =fleet-pin/*= tags on =agents= and a newer untagged migration at the tip: with =interim_freeze = "released"=, editing a tagged migration is refused and renumbering the untagged one passes; with ="tip"= both are refused; tags of a retired genesis are not frozen trees
-      vacuity_guard: Asserts the synthetic freeze set is non-empty under both options
+      description: Synthetic repository with =v*= tags on =agents= and a newer untagged migration at the tip: editing, renumbering or deleting a tagged migration, or adding one below the newest tag's version, is reported with the tag and the file; the same rewrite inside a registered flatten, and a renumber of the untagged migration, report nothing; tags of a retired genesis are ignored; the exit status is 0 in every case
+      negative_control: A comment-only edit of a tagged migration reports nothing
+      vacuity_guard: Asserts the synthetic repository has at least one qualifying tag
       status: pending
-    - test_name: push_hook_checks_against_remote_freeze_set
+    - test_name: push_hook_warns_against_remote_release_tags
       file: scripts/test_check_migrations_append_only.py
-      description: With a stale local =origin/agents= and no local tags, the =pre-push= stage refuses a push that edits a migration frozen only by the remote's tip or tags, using the remote value passed on stdin and the fetched tags
+      description: With a stale local =origin/agents= and no local tags, the =pre-push= stage warns about a push that edits a migration contained only in a release tag of the remote, using the remote value passed on stdin and the fetched tags, and the push proceeds
       status: pending
-    - test_name: tag_workflows_refuse_tag_that_rewrites_earlier_release
+    - test_name: release_workflow_has_no_migration_range_step
       file: tests/release_channel_ancestry_contract.py
-      description: A =v*= tag and a =fleet-pin/*= tag whose tree edits a migration of an earlier tag fail the range step of =release.yml= (before any build job) and of =fleet-pin.yml=; neither workflow triggers on branch pushes
+      description: =release.yml= runs the ancestry and clean-checkout check and no migration range check; no workflow triggers on pushes to =agents=
       status: pending
 
 ** DBISO-M6: =ah db repair=, =ah db import=, =ah health= local state
@@ -292,9 +372,10 @@
    :END:
 
 *** Goal
-    DBISO-AREQ14, DBISO-AREQ8, DBISO-AREQ17, DBISO-AREQ20, per [[file:../specs/Database-Promotion-Gates.md][Database-Promotion-Gates.md § Fixture tests]]. Needs the operator's answer on the fixture repository (its open question 1) before it starts.
+    DBISO-AREQ14, DBISO-AREQ8, DBISO-AREQ17, DBISO-AREQ20, per [[file:../specs/Database-Promotion-Gates.md][Database-Promotion-Gates.md § Fixture tests]]. The fixture repository is =agent-harbor-db-fixtures= (operator, 2026-10-25, accepted recommendation); its setup is the first deliverable.
 
 *** Deliverables
+    - [ ] Setup task (operator): create =agent-harbor-db-fixtures= and confirm its owner, whether files go through Git LFS, and who holds the deploy key =db-fixtures.yml= pushes with; recorded here. Nothing is created before then.
     - [ ] Seeding workload, =readback.toml=, coverage and content checks; =just db-fixtures-generate=.
     - [ ] =fixtures.lock.toml=, =just db-fixtures-lock=, the fetch-and-verify step.
     - [ ] Upgrade and rollback tests, same-genesis and across the flatten, run by =just test-db-fixtures= in the required =dev= gate.
@@ -383,13 +464,14 @@
    :END:
 
 *** Goal
-    DBISO-AREQ17, DBISO-AREQ9, DBISO-AREQ16, DBISO-AREQ20, per [[file:../specs/Database-Promotion-Gates.md][Database-Promotion-Gates.md § The flatten]] and [[file:../specs/Local-State-Channels.md][Local-State-Channels.md § Release refs]].
+    DBISO-AREQ17, DBISO-AREQ9, DBISO-AREQ20, DBISO-AREQ12, the interim campaign process and the affected fleet hosts (Introduction), per [[file:../specs/Database-Promotion-Gates.md][Database-Promotion-Gates.md § The flatten]] and [[file:../specs/Local-State-Channels.md][Local-State-Channels.md § Release refs]].
 
 *** Deliverables
     - [ ] The new genesis for =crates/ah-local-db/migrations= and =crates/ah-local-db/migrations/postgres=, the lineage snapshots of genesis =20260921000001=, =retired_geneses.toml=, the rewritten manifest; =ah-notification-routing= and the platform crates untouched.
     - [ ] Landed on =agents= in one push with DBISO-M3 and DBISO-M4.
-    - [ ] Process step (operator or the stabilising agent): fleets move to the first post-flatten pin of the =ah-release= output (a =fleet-pin/*= tag under option B of the freeze set), all images of a fleet together.
-    - [ ] Process step: the next =agents-to-dev-<date>= promotion carries the flatten through the =dev= gates; the exit from the interim is recorded in the spec when its preconditions hold.
+    - [ ] Process step (operator or the stabilising agent): fleets move to the first post-flatten pin of the =ah-release= output, all images of a fleet together.
+    - [ ] Process step (operator or the stabilising agent): on each fleet host found in the 2026-10-24 state, the first post-flatten pin resets and imports the pre-flatten databases, and every database moved aside by hand is imported with =ah db import=, its =-wal= included; the number of hosts recovered per fleet is recorded here, without host names.
+    - [ ] Process step: the next =agents-to-dev-<date>= promotion carries the flatten through the =dev= gates; the end of the interim is recorded in the Introduction when its exit conditions hold.
 
 *** Verification
     - test_name: new_genesis_is_equivalent_to_retired_chain
@@ -404,6 +486,10 @@
       file: crates/ah-db-migrations/tests/runner.rs
       description: A database created by the post-flatten runner has =ah_schema_migrations= and no =_sqlx_migrations=; the pre-flatten runner's classification of it is its current generation, not legacy
       status: pending
+    - test_name: affected fleet hosts recovered their session history
+      file: none (fleet check, process step)
+      description: On every fleet host found in the 2026-10-24 state, =ah health= reports =ok= for both stores after the post-flatten pin, its =ah_store_imports= records the reset or the import, and the session list includes the sessions of the quarantined or moved-aside database; the number of hosts checked per fleet is recorded here, without host names
+      status: pending
 
 ** DBISO-M11: Reconcile the stalled promotion branch
    :PROPERTIES:
@@ -413,7 +499,7 @@
    :END:
 
 *** Goal
-    DBISO-AREQ19 (the interim begins with nothing stranded on a promotion branch). A process step under the Metacraft branching policy, carried out by the operator or the agent stabilising =agents=; no spec change.
+    The interim release constraint (Introduction): the interim begins with nothing stranded on a promotion branch. A process step under the Metacraft branching policy, carried out by the operator or the agent stabilising =agents=; no spec change.
 
 *** Deliverables
     - [ ] Merge =agents-to-dev-2026-10-14= into =agents= (a merge, not a cherry-pick), so its four commits that =agents= lacks (CI and test fixes) are not lost.
