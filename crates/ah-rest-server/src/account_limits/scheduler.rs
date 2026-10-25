@@ -1559,7 +1559,10 @@ impl AccountLimitsScheduler {
     /// Compare an exercised fallback's `collected` reading with the
     /// `primary`'s and record the outcome in the fallback's `row` (milestone
     /// AL23). A disagreement is logged at warn level with the window kind,
-    /// the scope and the field name only, never a value.
+    /// the scope and the field name (and the two collectors) only: never a
+    /// value, and never the account id, which is the operator's own name for
+    /// a login (the fallback's row, which `ah credentials status` shows, says
+    /// which account it was).
     fn note_exercise(
         &self,
         row: &mut CollectorStateRow,
@@ -1582,7 +1585,6 @@ impl AccountLimitsScheduler {
             ExerciseOutcome::Agree => {
                 row.exercise.consecutive_disagreements = 0;
                 debug!(
-                    account_id = %account.account_id,
                     collector = %collector.id(),
                     primary = primary.collector,
                     compared = comparison.compared,
@@ -1595,7 +1597,6 @@ impl AccountLimitsScheduler {
                     row.exercise.consecutive_disagreements.saturating_add(1);
                 for difference in &comparison.differences {
                     warn!(
-                        account_id = %account.account_id,
                         collector = %collector.id(),
                         primary = primary.collector,
                         window_kind = difference.window_kind.as_str(),

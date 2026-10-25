@@ -3372,3 +3372,82 @@ async fn test_fallback_exercise_max_per_day_holds_across_concurrent_accounts() {
     harness.advance(24 * HOUR);
     assert_eq!(scheduler.tick().await.exercises, 1);
 }
+
+/// Captures every log line of the current thread (the scheduler's ticks
+/// run on the test's single-threaded runtime).
+#[derive(Clone, Default)]
+struct CapturedLog(Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for CapturedLog {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().expect("log").extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for CapturedLog {
+    type Writer = CapturedLog;
+    fn make_writer(&'a self) -> Self::Writer {
+        self.clone()
+    }
+}
+
+/// Review of milestone AL23 (spec § Collector health, "Fallback exercise":
+/// "a disagreement is logged at warn level with the window kind, the scope
+/// and the name of the field that differed, never the values"): the warn
+/// line names the window kind, the scope, the field and the two collectors,
+/// and carries neither the readings' values nor the account's id. As
+/// implemented, it carried the account id (`claude:work-a`, the operator's
+/// own name for a login).
+#[tokio::test]
+async fn test_fallback_exercise_disagreement_log_names_no_value_or_account() {
+    let log = CapturedLog::default();
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(log.clone())
+        .with_max_level(tracing::Level::DEBUG)
+        .with_ansi(false)
+        // No timestamp: its digits could hold a value the line must not.
+        .without_time()
+        .finish();
+    let _default = tracing::subscriber::set_default(subscriber);
+
+    let fallback = Arc::new(ScriptedFallback::new(
+        "agent_screen",
+        CollectorRank::AgentScreen,
+        ACCOUNT,
+        disagreeing_screen(),
+    ));
+    let world =
+        ExerciseWorld::new(exercise_settings(1.0, 100, false), vec![fallback.clone()]).await;
+    assert_eq!(world.scheduler.tick().await.exercises, 1);
+    assert_eq!(
+        world.exercise_state("agent_screen").await.last_outcome,
+        Some(ExerciseOutcome::Disagree)
+    );
+
+    let text = String::from_utf8(log.0.lock().expect("log").clone()).expect("UTF-8 log");
+    let exercise_lines: Vec<&str> =
+        text.lines().filter(|line| line.contains("exercised fallback")).collect();
+    assert_eq!(exercise_lines.len(), 1, "one differing field:\n{text}");
+    let line = exercise_lines[0];
+    assert!(line.contains("WARN"), "{line}");
+    for (key, value) in [
+        ("window_kind", "rolling_5h"),
+        ("field", "used_percent"),
+        ("collector", "agent_screen"),
+        ("primary", "anthropic.oauth_usage"),
+    ] {
+        assert!(
+            line.contains(&format!("{key}=")) && line.contains(value),
+            "{key}={value} in {line}"
+        );
+    }
+    // Neither the account nor a value: 62 (the primary's share), 80 (the
+    // fallback's) and 55 (the weekly share both read).
+    for unwanted in ["work-a", "claude:", "62", "80", "55"] {
+        assert!(!line.contains(unwanted), "{unwanted} in {line}");
+    }
+}
