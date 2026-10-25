@@ -4791,9 +4791,11 @@
        =anthropic-ratelimit-unified= family.
     2. The probe's request is the minting probe's
        (=cdp_mint::probe_organization=: =claude-haiku-4-5=, =max_tokens= 1,
-       "ping", =anthropic-beta: oauth-2025-04-20=). Whether the API asks a
-       setup token for Claude Code's client headers is U; the live step
-       settles it.
+       "ping") with the client identity the proxy's subscription mode sends
+       with a subscription token (Claude Code's system prompt,
+       =anthropic-beta: oauth-2025-04-20,claude-code-20250219=, its
+       =user-agent= and =x-app: cli=; added by the review). Which of it the
+       API requires on the smallest model is U; the live step settles it.
     3. The daily count lives in memory (a restart starts it over);
        =min-interval= is the stored =last_attempt_at_ms= and survives it.
     4. A probe failure is not reported through AL22 (no registered surface);

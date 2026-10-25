@@ -1778,13 +1778,20 @@ API is free) or an API key. One collection is one request:
 - `POST https://api.anthropic.com/v1/messages`, with the account-bound
   `authorization: Bearer <setup token>` header that `provider_headers` builds
   and the fixed headers `anthropic-version: 2023-06-01`, `anthropic-beta:
-oauth-2025-04-20` and `content-type: application/json`;
-- the body `{"model": "claude-haiku-4-5", "max_tokens": 1, "messages":
-[{"role": "user", "content": "ping"}]}`: the smallest request there is, the
-  one `ah_credentials::cdp_mint::probe_organization` already sends to check a
-  freshly minted setup token. Whether the API also asks a setup token for
-  Claude Code's own client headers is **U** (that probe sends none); the live
-  step confirms it.
+oauth-2025-04-20,claude-code-20250219`, `user-agent: claude-cli/2.1.300
+(external, cli)`, `x-app: cli` and `content-type: application/json`;
+- the body `{"model": "claude-haiku-4-5", "max_tokens": 1, "system": "You are
+Claude Code, Anthropic's official CLI for Claude.", "messages": [{"role":
+"user", "content": "ping"}]}`: the smallest request there is (the model and
+  prompt of `ah_credentials::cdp_mint::probe_organization`), carrying the
+  client identity a Claude subscription credential is served with: Claude
+  Code's system prompt, its betas and its agent string, as the proxy's
+  subscription mode (`llm_api_proxy::subscription_mode`) sends them with a
+  subscription token. (AL25 review: the first build sent only the OAuth beta,
+  as the minting probe does, which no live run has confirmed; a request
+  without Claude Code's identity is reported to be refused for such a
+  credential.) Which of that identity the API requires on the smallest model
+  is **U**; the live step confirms the request is served.
 - The answer's headers go through the proxy capture's own path: the header
   table `ah_account_limits::headers::read_limit_headers` and
   `HeaderWindow::into_observation`, so the windows are `proxy_header`

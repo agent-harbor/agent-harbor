@@ -26,9 +26,10 @@
 //!   Claude OAuth login (whose usage API is free) or an API key;
 //! * the request is the smallest there is, and fixed
 //!   ([`PROBE_REQUEST_BODY`]): `max_tokens` 1, one message with a fixed
-//!   trivial prompt. It is the request
-//!   `ah_credentials::cdp_mint::probe_organization` sends to check a freshly
-//!   minted setup token;
+//!   trivial prompt, the model `ah_credentials::cdp_mint::probe_organization`
+//!   uses, and the client identity a Claude subscription credential is
+//!   served with (Claude Code's system prompt, betas and agent string, as
+//!   the proxy's subscription mode sends them; [`PROBE_CLIENT_HEADERS`]);
 //! * its rank is [`CollectorRank::QuotaProbe`], which no
 //!   `credentials.account-limits.collectors` entry names: the scheduler runs
 //!   it only within the bounds of `[credentials.account-limits.probe]`;
@@ -36,17 +37,17 @@
 //!   discarded unread, and no error carries a header value, a body or the
 //!   token ([`CollectError`] holds typed values only).
 //!
-//! Whether the Messages API also asks a setup token for Claude Code's own
-//! client headers is unconfirmed (the minting probe sends none); the
-//! milestone's live step settles it, and a refusal shows as a transport
-//! error with its status class, never as an invalid credential.
+//! Which of that client identity the Messages API requires of a setup token
+//! on the smallest model is unconfirmed; the milestone's live step settles
+//! it, and a refusal shows as a transport error with its status class,
+//! never as an invalid credential.
 
 use std::time::Duration;
 
 use async_trait::async_trait;
 
 use crate::api_collectors::{
-    ANTHROPIC_API_BASE_URL, ANTHROPIC_BASE_URL_OVERRIDE_ENV, ANTHROPIC_OAUTH_BETA, daemon_base_url,
+    ANTHROPIC_API_BASE_URL, ANTHROPIC_BASE_URL_OVERRIDE_ENV, daemon_base_url,
 };
 use crate::collector::{
     AccountLimitCollector, AccountRef, CollectContext, CollectError, CollectedLimits, CollectorId,
@@ -69,26 +70,51 @@ pub const PROBE_MODEL: &str = "claude-haiku-4-5";
 /// The probe's fixed, trivial prompt.
 pub const PROBE_PROMPT: &str = "ping";
 
+/// The system prompt Claude Code opens every Messages request with: the
+/// identity under which the API serves a Claude subscription credential
+/// (a setup token is one) to a client other than Claude Code. A request
+/// without it is reported to be refused for such a credential; whether
+/// the smallest model needs it is unconfirmed (**U**, settled by the
+/// milestone's live step), and it costs a handful of input tokens.
+pub const PROBE_SYSTEM: &str = "You are Claude Code, Anthropic's official CLI for Claude.";
+
 /// The most output the probe may cause: one token.
 pub const PROBE_MAX_TOKENS: u32 = 1;
 
 /// The fixed request body: the smallest Messages API request
-/// (<https://docs.anthropic.com/en/api/messages>), with [`PROBE_MODEL`],
-/// [`PROBE_MAX_TOKENS`] and [`PROBE_PROMPT`].
-pub const PROBE_REQUEST_BODY: &str =
-    r#"{"model":"claude-haiku-4-5","max_tokens":1,"messages":[{"role":"user","content":"ping"}]}"#;
+/// (<https://docs.anthropic.com/en/api/messages>) a Claude subscription
+/// credential is served with, [`PROBE_MODEL`], [`PROBE_MAX_TOKENS`],
+/// [`PROBE_SYSTEM`] and [`PROBE_PROMPT`].
+pub const PROBE_REQUEST_BODY: &str = r#"{"model":"claude-haiku-4-5","max_tokens":1,"system":"You are Claude Code, Anthropic's official CLI for Claude.","messages":[{"role":"user","content":"ping"}]}"#;
 
 /// The Anthropic API version every Messages request names
 /// (<https://docs.anthropic.com/en/api/versioning>).
 pub const ANTHROPIC_VERSION: &str = "2023-06-01";
 
-/// The fixed, non-secret headers of the probe: the API version, the OAuth
-/// beta that admits a subscription bearer on the Messages API (Claude Code's
-/// `oauth-2025-04-20`, [`ANTHROPIC_OAUTH_BETA`]) and the body's type. The
-/// bearer is the [`AccountRef`]'s.
+/// The `anthropic-beta` features of the probe: the OAuth beta that admits a
+/// subscription bearer on the Messages API
+/// ([`crate::api_collectors::ANTHROPIC_OAUTH_BETA`]) and
+/// Claude Code's own `claude-code-20250219`, the pair the proxy's
+/// subscription mode sends with a Claude subscription token
+/// (`llm_api_proxy::subscription_mode::ANTHROPIC_BETA_FEATURES`, whose other
+/// features concern tool use and thinking, which the probe does not use).
+pub const PROBE_ANTHROPIC_BETA: &str = "oauth-2025-04-20,claude-code-20250219";
+
+/// The `User-Agent` of the probe: Claude Code's (`claude-cli/<version>
+/// (external, cli)`, the version whose client the Account Limits collectors
+/// were read from), as the proxy's subscription mode sends a Claude CLI
+/// agent string with a subscription token.
+pub const PROBE_USER_AGENT: &str = "claude-cli/2.1.300 (external, cli)";
+
+/// The fixed, non-secret headers of the probe: the API version, the betas
+/// and client identity a Claude subscription credential is served with
+/// ([`PROBE_ANTHROPIC_BETA`], [`PROBE_USER_AGENT`], Claude Code's `x-app:
+/// cli`) and the body's type. The bearer is the [`AccountRef`]'s.
 pub const PROBE_CLIENT_HEADERS: &[(&str, &str)] = &[
     ("anthropic-version", ANTHROPIC_VERSION),
-    ("anthropic-beta", ANTHROPIC_OAUTH_BETA),
+    ("anthropic-beta", PROBE_ANTHROPIC_BETA),
+    ("user-agent", PROBE_USER_AGENT),
+    ("x-app", "cli"),
     ("content-type", "application/json"),
     ("accept", "application/json"),
 ];
@@ -302,6 +328,21 @@ mod tests {
         assert_eq!(body["model"], PROBE_MODEL);
         assert_eq!(body["messages"].as_array().map(Vec::len), Some(1));
         assert_eq!(body["messages"][0]["content"], PROBE_PROMPT);
-        assert_eq!(body.as_object().map(|object| object.len()), Some(3));
+        assert_eq!(body["system"], PROBE_SYSTEM);
+        assert_eq!(body.as_object().map(|object| object.len()), Some(4));
+    }
+
+    /// The probe names the OAuth beta the usage collector sends, and Claude
+    /// Code's own beta, as the proxy's subscription mode does.
+    #[test]
+    fn the_probe_betas_are_the_subscription_pair() {
+        let betas: Vec<&str> = PROBE_ANTHROPIC_BETA.split(',').collect();
+        assert_eq!(
+            betas,
+            [
+                crate::api_collectors::ANTHROPIC_OAUTH_BETA,
+                "claude-code-20250219"
+            ]
+        );
     }
 }

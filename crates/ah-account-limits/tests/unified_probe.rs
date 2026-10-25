@@ -159,12 +159,22 @@ async fn test_unified_probe_sends_one_minimal_request_and_records_the_unified_wi
     assert_eq!(request.model.as_deref(), Some("claude-haiku-4-5"));
     assert_eq!(request.anthropic_version.as_deref(), Some("2023-06-01"));
     assert!(
-        request
-            .anthropic_beta
-            .as_deref()
-            .is_some_and(|beta| beta.contains("oauth-2025-04-20")),
+        request.anthropic_beta.as_deref().is_some_and(
+            |beta| beta.contains("oauth-2025-04-20") && beta.contains("claude-code-20250219")
+        ),
         "{request:?}"
     );
+    // The client identity a Claude subscription credential is served with,
+    // as the proxy's subscription mode sends it.
+    assert!(
+        request
+            .user_agent
+            .as_deref()
+            .is_some_and(|agent| agent.starts_with("claude-cli/")),
+        "{request:?}"
+    );
+    assert_eq!(request.x_app.as_deref(), Some("cli"));
+    assert!(request.claude_code_system, "{request:?}");
 
     // Not served: no request is made.
     let mut no_bearer = setup_token();

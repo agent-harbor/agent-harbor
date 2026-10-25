@@ -114,6 +114,13 @@ pub struct MessagesRequestShape {
     pub anthropic_beta: Option<String>,
     /// The `anthropic-version` header.
     pub anthropic_version: Option<String>,
+    /// The `user-agent` header.
+    pub user_agent: Option<String>,
+    /// The `x-app` header.
+    pub x_app: Option<String>,
+    /// Whether the body's `system` prompt opens with Claude Code's identity
+    /// (a fixed, non-secret string; the prompt itself is not kept).
+    pub claude_code_system: bool,
 }
 
 /// One Anthropic unified window of [`unified_headers`].
@@ -252,6 +259,14 @@ pub(crate) async fn anthropic_messages(
         messages: parsed.as_ref().and_then(|body| body.get("messages")?.as_array().map(Vec::len)),
         anthropic_beta: header("anthropic-beta"),
         anthropic_version: header("anthropic-version"),
+        user_agent: header("user-agent"),
+        x_app: header("x-app"),
+        claude_code_system: parsed
+            .as_ref()
+            .and_then(|body| body.get("system")?.as_str().map(str::to_string))
+            .is_some_and(|system| {
+                system.starts_with("You are Claude Code, Anthropic's official CLI")
+            }),
     };
     state.with_inference(|inference| inference.messages_requests.push(shape));
     // A token issued by the consent page (`crate::consent`) is answered with the
