@@ -1221,9 +1221,14 @@ fn missing_agent(reason: &str) -> bool {
     true
 }
 
+/// An inference's token generation as the simulator records it
+/// (`InferenceRecord::generation`): the access token's generation within its
+/// family and the family's newest generation when the request arrived.
+type TokenGeneration = Option<(usize, usize)>;
+
 /// The model requests (`POST .../responses`) the simulator received from
 /// index `from` on, as `(status, generation)`.
-fn model_requests(sim: &RotatingProviderSim, from: usize) -> Vec<(u16, Option<(usize, usize)>)> {
+fn model_requests(sim: &RotatingProviderSim, from: usize) -> Vec<(u16, TokenGeneration)> {
     sim.inferences()
         .into_iter()
         .skip(from)
@@ -2692,7 +2697,7 @@ const CLAUDE_ROUTING_ENV: &[(&str, &str)] = &[
 fn claude_model_requests(
     sim: &RotatingProviderSim,
     from: usize,
-) -> Vec<(u16, Option<(usize, usize)>, String)> {
+) -> Vec<(u16, TokenGeneration, String)> {
     sim.inferences()
         .into_iter()
         .skip(from)

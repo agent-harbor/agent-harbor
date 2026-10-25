@@ -935,7 +935,7 @@ impl RemoteProxyClient {
                 proxy_url: self.proxy.url.origin().to_string(),
                 ca,
                 token: stored.token,
-                capture_session,
+                capture_session: *capture_session,
             }),
             CaptureOutcome::TokenRejected if fresh => Err(RemoteProxyClientError::TokenRefused(
                 TokenRefusal::RejectedNewlyIssued,
@@ -1145,7 +1145,7 @@ impl RemoteProxyClient {
             .map_err(|detail| self.proxy_invalid(detail))?;
         match status {
             StatusCode::CREATED => serde_json::from_slice::<CaptureSessionIssued>(&body)
-                .map(CaptureOutcome::Issued)
+                .map(|issued| CaptureOutcome::Issued(Box::new(issued)))
                 .map_err(|error| self.proxy_invalid(format!("capture session response: {error}"))),
             // 401: the proxy's verifier rejected the token (unknown, revoked,
             // expired); 407 would mean the header never arrived.
@@ -1209,9 +1209,11 @@ pub fn allow_plain_http(config: &crate::config::ConfigResult) -> bool {
     config.config.llm_proxy().is_some_and(|section| section.allow_plain_http)
 }
 
-/// The capture-session step's two non-error outcomes.
+/// The capture-session step's two non-error outcomes. The issued session is
+/// boxed: it is far larger than the empty rejection (it carries the held
+/// login's placeholder descriptor), and the enum is returned by value.
 enum CaptureOutcome {
-    Issued(CaptureSessionIssued),
+    Issued(Box<CaptureSessionIssued>),
     TokenRejected,
 }
 
