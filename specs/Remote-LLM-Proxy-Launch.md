@@ -123,7 +123,10 @@ diagnostic, the launches it cannot route: devcontainer and VM executors
 [§ Devcontainer and VM guests](#-devcontainer-and-vm-guests)), the ACP
 client, browser-automation agents and the Cursor GUI, whose window belongs to
 the running Cursor application (Q47,
-[Remote-LLM-Proxy-Cursor.md § The Cursor GUI](Remote-LLM-Proxy-Cursor.md#the-cursor-gui-decision-q47)). A Go-based agent on macOS (agy, Q11 as
+[Remote-LLM-Proxy-Cursor.md § The Cursor GUI](Remote-LLM-Proxy-Cursor.md#the-cursor-gui-decision-q47)),
+and the Antigravity GUI, whose launch attaches to the running Antigravity
+application (Q56,
+[Remote-LLM-Proxy-Goose-Qwen-Copilot.md § The Antigravity GUI](Remote-LLM-Proxy-Goose-Qwen-Copilot.md#the-antigravity-gui-decision-q56)). A Go-based agent on macOS (agy, Q11 as
 amended by RLP-AREQ2) is launched only when the system trust settings trust
 the verified proxy CA, which installation sets up; otherwise the launch fails
 naming `ah health fix-proxy-trust`, and never changes the trust itself (🚧

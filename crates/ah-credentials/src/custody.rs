@@ -132,6 +132,9 @@ pub fn refresh_token_sha256(agent: AgentSoftware, payload: &Value) -> Option<Str
 /// `auth.json` (`$XDG_DATA_HOME/opencode`, `~/.local/share/opencode`;
 /// [`crate::opencode_login::native_auth_files`]) is then another native copy
 /// of it, so it is listed for both agents too.
+/// Goose's `chatgpt_codex/tokens.json` and `xai_oauth/tokens.json` are
+/// copies of the same logins too (decision Q57,
+/// [`crate::goose_login::native_token_files`]).
 ///
 /// Amp keeps its logins in `secrets.json` (`$XDG_DATA_HOME/amp`,
 /// `~/.local/share/amp`; [`crate::amp_login::native_secret_files`]), one
@@ -172,6 +175,8 @@ pub fn native_login_files(agent: AgentSoftware, home: Option<&Path>) -> Vec<Path
         files.push(home.join(dir).join("auth.json"));
     }
     files.extend(crate::opencode_login::native_auth_files(home));
+    // Goose's ChatGPT and SuperGrok logins (decision Q57).
+    files.extend(crate::goose_login::native_token_files(agent, home));
     files
 }
 
@@ -227,6 +232,16 @@ fn entries_holding(agent: AgentSoftware, payload: &Value, sha: &str) -> Option<V
             .then(|| vec![CLAUDE_LOGIN_ENTRY.to_string()]);
     }
     if refresh_token_sha256(agent, payload).as_deref() == Some(sha) {
+        return Some(Vec::new());
+    }
+    // Goose's `chatgpt_codex` / `xai_oauth` `tokens.json` (decision Q57):
+    // the whole file is the login, its refresh token at the top level.
+    if matches!(agent, AgentSoftware::Codex | AgentSoftware::Grok)
+        && payload
+            .get("refresh_token")
+            .and_then(Value::as_str)
+            .is_some_and(|refresh| sha256_hex(refresh) == sha)
+    {
         return Some(Vec::new());
     }
     let mut entries: Vec<String> = crate::opencode_login::rotating_entries(payload)
@@ -592,6 +607,69 @@ mod tests {
         assert_ne!(
             moved, moved_again,
             "an existing retired name is never overwritten"
+        );
+    }
+
+    /// Decision Q57: Goose's `chatgpt_codex` and `xai_oauth` `tokens.json`
+    /// are copies of a held Codex or grok login (the whole file), found by
+    /// the refresh token's hash at the top level and listed among the native
+    /// files.
+    #[test]
+    fn goose_token_files_are_copies_of_held_logins() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join(".config/goose");
+        let chatgpt = crate::goose_login::tokens_file(&config, "chatgpt_codex");
+        let xai = crate::goose_login::tokens_file(&config, "xai_oauth");
+        for (file, refresh) in [(&chatgpt, "fake-goose-rt-1"), (&xai, "fake-goose-rt-2")] {
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(
+                file,
+                json!({
+                    "access_token": "a",
+                    "refresh_token": refresh,
+                    "expires_at": "2026-10-25T10:00:00Z",
+                })
+                .to_string(),
+            )
+            .unwrap();
+        }
+        let candidates = vec![
+            (chatgpt.clone(), CopyOwner::Native),
+            (xai.clone(), CopyOwner::Native),
+        ];
+        assert_eq!(
+            find_copies(
+                AgentSoftware::Codex,
+                &sha256_hex("fake-goose-rt-1"),
+                &candidates
+            ),
+            vec![LoginCopy::whole_file(chatgpt.clone(), CopyOwner::Native)]
+        );
+        assert_eq!(
+            find_copies(
+                AgentSoftware::Grok,
+                &sha256_hex("fake-goose-rt-2"),
+                &candidates
+            ),
+            vec![LoginCopy::whole_file(xai.clone(), CopyOwner::Native)]
+        );
+        // Another agent's login is never matched by a top-level token.
+        assert!(
+            find_copies(
+                AgentSoftware::Claude,
+                &sha256_hex("fake-goose-rt-1"),
+                &candidates
+            )
+            .is_empty()
+        );
+        assert!(
+            crate::goose_login::native_token_files(AgentSoftware::Codex, Some(dir.path()))
+                .iter()
+                .any(|file| file.ends_with(".config/goose/chatgpt_codex/tokens.json"))
+        );
+        assert!(
+            crate::goose_login::native_token_files(AgentSoftware::Claude, Some(dir.path()))
+                .is_empty()
         );
     }
 

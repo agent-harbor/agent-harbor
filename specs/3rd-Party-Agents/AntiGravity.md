@@ -51,6 +51,11 @@ Antigravity operates as a single-instance Electron application. Multiple workspa
 - The workspace directory is mapped inside `~/.gemini/projects.json`.
 - Prompt delivery is routed specifically to the isolated project ID.
 
+In remote LLM proxy mode an `antigravity` launch is refused (decision Q56,
+[Remote-LLM-Proxy-Goose-Qwen-Copilot.md § The Antigravity GUI](../Remote-LLM-Proxy-Goose-Qwen-Copilot.md#the-antigravity-gui-decision-q56)):
+the launch attaches to the running application, whose language server holds the
+login and makes the model calls outside the relay; `agy` is served instead.
+
 ### Session continuation (conversation resume)
 
 Surfaced conversations list historical turns in the side panel of the GUI. Standard TUI/CLI resume commands (`ah session prompt`) target the specific conversation UUID dynamically via the local HTTP `/_agentapi/` service.

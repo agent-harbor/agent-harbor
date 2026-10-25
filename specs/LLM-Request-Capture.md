@@ -1132,9 +1132,24 @@ llm-api-proxy serve-remote rotate-ca --state-dir DIR --public-name NAME...
     - Observed: `POST /zen/v1/responses`.
     - Refused: the console's device login and token endpoints
       (`/console/auth/device/...`) and its account API (`/console/api/...`).
-  - `api.githubcopilot.com` (OpenCode's Copilot login):
-    - Allowed: `GET /models`; `POST /chat/completions`, `/responses` and
-      `/v1/messages`.
+  - `api.githubcopilot.com` (OpenCode's Copilot login; Copilot CLI 1.0.40,
+    decision Q55):
+    - Allowed: `GET /models`; `POST /models/session`, `/chat/completions`,
+      `/responses`, `/v1/messages` and `/embeddings`.
+    - Not allowed: the GitHub MCP server (`/mcp`, `/mcp/readonly`) and the
+      remote agent sessions (`/agents/...`).
+  - `openrouter.ai` (Goose 1.50.1's OpenRouter provider, decision Q53):
+    - Allowed: `POST /api/v1/chat/completions`; `GET /api/v1/models` and
+      `/api/v1/models/**`.
+    - Not allowed: the key-management API (`/api/v1/keys`), credits and
+      account endpoints.
+  - `dashscope.aliyuncs.com`, `dashscope-intl.aliyuncs.com`,
+    `dashscope-us.aliyuncs.com` (Qwen Code 0.23.4, decision Q54):
+    - Allowed: `POST /compatible-mode/v1/chat/completions`, `/responses` and
+      `/embeddings`; `GET /compatible-mode/v1/models`.
+    - Not allowed: DashScope's native API (`/api/v1/...`).
+  - `coding.dashscope.aliyuncs.com`, `coding-intl.dashscope.aliyuncs.com`
+    (the Qwen Coding Plan, decision Q54): the same under `/v1`.
   - `ampcode.com` (Amp 0.0.1792022479):
     - Allowed: `POST /api/internal`, `/api/telemetry`, `/api/thread-actors`,
       `/api/thread-actors/*` and `/api/user-actor-credentials`;

@@ -48,12 +48,12 @@ pub fn validate_alias(alias: &str) -> Result<()> {
     validate_account_name(alias)
 }
 
-/// Agents whose credential may be sealed as a kind-scoped vault object even
-/// though the account registry cannot hold their accounts (they have no
-/// launcher-side credential acquisition): GitHub Copilot CLI, whose credential
-/// is a fine-grained personal access token minted once through the browser
-/// (`COPILOT_GITHUB_TOKEN`, M2). Widening the registry's own list is a
-/// separate decision (`AgentSoftware::supports_credentials`).
+/// Agents whose credential may be sealed as a kind-scoped vault object by
+/// `ah credentials login` without a registry account: GitHub Copilot CLI,
+/// whose credential is a fine-grained personal access token minted once
+/// through the browser (`COPILOT_GITHUB_TOKEN`, M2). Since G9 (decision Q55)
+/// the registry holds Copilot accounts as well (`ah credentials add copilot`),
+/// so the entry is kept for the minted objects only.
 const VAULT_OBJECT_ONLY_AGENTS: &[AgentSoftware] = &[AgentSoftware::Copilot];
 
 /// Validate that `agent` may have a kind-scoped vault object
@@ -253,7 +253,7 @@ mod tests {
 
     /// The vault-object allowlist is exactly the registry list plus Copilot: it
     /// must not become a way to seal a credential for any other agent that the
-    /// registry refuses, and it must not make the registry accept Copilot.
+    /// registry refuses.
     #[test]
     fn vault_object_allowlist_adds_only_copilot_and_leaves_the_registry_strict() {
         for agent in AgentSoftware::credential_capable_variants() {
@@ -273,8 +273,10 @@ mod tests {
                 "{agent:?} must not be sealable as a vault object"
             );
         }
-        // The account registry itself still refuses Copilot.
-        assert!(validate_agent_type(&AgentSoftware::Copilot).is_err());
+        // Since G9 (decision Q55) the registry holds Copilot accounts too; the
+        // allowlist keeps naming Copilot for the vault objects `login
+        // copilot` seals.
+        assert!(validate_agent_type(&AgentSoftware::Copilot).is_ok());
         assert_eq!(VAULT_OBJECT_ONLY_AGENTS, [AgentSoftware::Copilot]);
     }
 }
