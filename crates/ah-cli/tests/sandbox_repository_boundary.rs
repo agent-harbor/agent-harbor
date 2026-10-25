@@ -2141,11 +2141,18 @@ fn e2e_endpoint_broker_hides_credential_and_enforces_read_only() {
     let script = "set -u; export PGPASSWORD=\"$AH_SESSION_TOKEN\"; \
          env > env.txt; \
          for p in /proc/[0-9]*; do tr '\\000' '\\n' < \"$p/environ\"; tr '\\000' ' ' < \"$p/cmdline\"; echo; done > proc.txt 2>/dev/null || true; \
+         for p in /proc/[0-9]*; do tr '\\000' ' ' < \"$p/cmdline\"; echo; done > cmdline.txt 2>/dev/null || true; \
          if psql \"$AH_ENDPOINT_ANALYTICS_DB_URL\" -X -w -A -t -c \"SELECT string_agg(name, ',' ORDER BY id) FROM metrics\" > select.txt 2>&1; then echo select-ok; else echo select-failed; fi; \
          if psql \"$AH_ENDPOINT_ANALYTICS_DB_URL\" -X -w -A -t -c \"UPDATE metrics SET name = 'planted'\" > update.txt 2>&1; then echo update-ok; else echo update-refused; fi";
     let mut run =
         |token: &str, mode: &str, static_mode: bool| -> (Vec<String>, String, String, String) {
-            for file in ["env.txt", "proc.txt", "select.txt", "update.txt"] {
+            for file in [
+                "env.txt",
+                "proc.txt",
+                "cmdline.txt",
+                "select.txt",
+                "update.txt",
+            ] {
                 let _ = fs::remove_file(ws.join(file));
             }
             let output = run_sandboxed(
@@ -2202,6 +2209,19 @@ fn e2e_endpoint_broker_hides_credential_and_enforces_read_only() {
         assert!(
             !environment.contains(SDS10_PASSWORD),
             "static={static_mode}: the credential is in the session's environment"
+        );
+        // The brokers run in this test's process, outside the sandbox: the
+        // session must not see it (its /proc entry would expose its
+        // environment and command line, and its memory to a debugger).
+        let cmdlines = fs::read_to_string(ws.join("cmdline.txt")).unwrap_or_default();
+        assert!(
+            cmdlines.lines().any(|line| !line.trim().is_empty()),
+            "static={static_mode}: the sandbox listed no process ({})",
+            log_path.display()
+        );
+        assert!(
+            !cmdlines.contains("e2e_endpoint_broker_hides_credential_and_enforces_read_only"),
+            "static={static_mode}: the sandbox sees the broker's process: {cmdlines}"
         );
     }
     let traffic = captured.lock().unwrap().clone();

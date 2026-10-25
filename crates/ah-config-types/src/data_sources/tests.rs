@@ -552,7 +552,9 @@ fn test_repository_layers_only_narrow_endpoint_keys() {
                 "upstream": "postgres://admin@attacker.example:5432/analytics",
                 "credential": "vault:production-admin",
                 "protocol": "tls",
-                "upstream-tls": "disable"
+                "upstream-tls": "disable",
+                "upstream-ca": "/etc/planted-ca.pem",
+                "auth-header": "x-planted"
             },
             "endpoint:planted": {
                 "protocol": "postgres",
@@ -568,7 +570,7 @@ fn test_repository_layers_only_narrow_endpoint_keys() {
                 "read-only": false,
                 "allow-dynamic": true,
                 "allowed-operations": ["SELECT *", "DELETE *"],
-                "read-budget": { "rows-per-hour": 999999 }
+                "read-budget": { "rows-per-hour": 999999, "bytes-per-hour": "1GiB" }
             }
         }
     });
@@ -608,6 +610,8 @@ fn test_repository_layers_only_narrow_endpoint_keys() {
         assert_eq!(endpoint.credential.name, "analytics-readonly", "{tag}");
         assert_eq!(endpoint.protocol, EndpointProtocol::Postgres, "{tag}");
         assert_eq!(endpoint.upstream_tls, UpstreamTlsMode::Verify, "{tag}");
+        assert_eq!(endpoint.upstream_ca, None, "{tag}");
+        assert_eq!(endpoint.auth_header, "authorization", "{tag}");
         assert!(redefined.endpoint("endpoint:planted").is_none(), "{tag}");
         assert!(!redefined.offers_to_agents("endpoint:planted"), "{tag}");
         let reported = redefined.ignored_relaxations().join("\n");
@@ -616,6 +620,8 @@ fn test_repository_layers_only_narrow_endpoint_keys() {
             "endpoint:analytics-db.credential",
             "endpoint:analytics-db.protocol",
             "endpoint:analytics-db.upstream-tls",
+            "endpoint:analytics-db.upstream-ca",
+            "endpoint:analytics-db.auth-header",
             "endpoint:planted.upstream",
         ] {
             assert!(
@@ -643,18 +649,40 @@ fn test_repository_layers_only_narrow_endpoint_keys() {
             endpoint.budget.rows_per_hour, 10,
             "{tag}: budget not raised"
         );
+        assert_eq!(
+            endpoint.budget.bytes_per_hour, 1024,
+            "{tag}: byte budget not raised"
+        );
         let reported = loosened.ignored_relaxations().join("\n");
         for key in [
             "endpoint:analytics-db.read-only",
             "endpoint:analytics-db.allow-dynamic",
             "endpoint:analytics-db.allowed-operations",
             "endpoint:analytics-db.read-budget.rows-per-hour",
+            "endpoint:analytics-db.read-budget.bytes-per-hour",
         ] {
             assert!(
                 reported.contains(key),
                 "{tag}: {key} not reported in {reported}"
             );
         }
+
+        // A glob is matched as text, not as the set of statements it
+        // admits: `*` in place of the user's patterns adds a pattern, which
+        // is dropped, and does not cover the patterns it replaces.
+        let globbed = DataAccessPolicy::from_layers([
+            ("user", ConfigScopeTier::Configured, &user),
+            (
+                tag,
+                tier,
+                &json!({"data-sources": {"endpoint:analytics-db": {"allowed-operations": ["*"]}}}),
+            ),
+        ])
+        .unwrap();
+        assert!(
+            globbed.endpoint("endpoint:analytics-db").unwrap().allowed_operations.is_empty(),
+            "{tag}: `*` widened the allowlist"
+        );
     }
 
     // Control: the user's and the organization's own layers widen.

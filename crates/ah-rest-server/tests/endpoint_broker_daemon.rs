@@ -66,6 +66,8 @@ impl ChatHistoryKeySource for FixedKeys {
 
 struct Daemon {
     base: String,
+    /// The daemon's session listener (the token-only port sandboxes reach).
+    session_base: String,
     ui_auth: Arc<UiAuth>,
     db: Arc<ah_local_db::Database>,
     session_store: Arc<dyn ah_rest_server::models::SessionStore>,
@@ -180,6 +182,14 @@ async fn start_daemon(credential: &str, approval_timeout: Duration) -> Daemon {
     let server = Server::with_state(config, state).await.expect("server");
     let bound = server.bind().await.expect("bind");
     let base = format!("http://{}", bound.local_addr());
+    let session_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind the session listener");
+    let session_base = format!(
+        "http://{}",
+        session_listener.local_addr().expect("session listener addr")
+    );
+    let bound = bound.with_session_listener(session_listener);
     let handle = tokio::spawn(async move {
         let _ = bound.serve().await;
     });
@@ -199,6 +209,7 @@ async fn start_daemon(credential: &str, approval_timeout: Duration) -> Daemon {
     }
     Daemon {
         base,
+        session_base,
         ui_auth,
         db,
         session_store,
@@ -545,8 +556,12 @@ async fn test_an_endpoint_outside_the_sessions_accounts_fails_closed() {
 }
 
 /// An operation outside the allowlist parks on the Approval Bus; a human
-/// UI lists and approves it (and only a human UI can); an unanswered one is
-/// refused when the timeout passes.
+/// UI lists and approves it (and only a human UI can: the session's own
+/// token is refused on the daemon's port and on its session listener, for
+/// listing and for answering, its own pending request included, and the
+/// WebUI cookie answers only from the WebUI's own page); a write on the
+/// read-only endpoint is refused without asking anyone; an unanswered
+/// request is refused when the timeout passes.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_endpoint_dynamic_operations_go_through_the_approval_bus() {
     let daemon = start_daemon("vault:analytics-readonly", Duration::from_secs(2)).await;
@@ -577,6 +592,81 @@ async fn test_endpoint_dynamic_operations_go_through_the_approval_bus() {
     );
     let response = http.get(&approvals).send().await.unwrap();
     assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "no credential");
+    // Nor answer one, on the daemon's port or on the token-only session
+    // listener its sandbox reaches; refused before any route (a route would
+    // answer 404 for an unknown request).
+    let on_listener = format!(
+        "{}/api/v1/sessions/{session}/endpoint-approvals",
+        daemon.session_base
+    );
+    for base in [&approvals, &on_listener] {
+        let listed = http
+            .get(base.as_str())
+            .header(header::AUTHORIZATION, format!("AhSessionToken {token}"))
+            .send()
+            .await
+            .unwrap();
+        let answered = http
+            .post(format!("{base}/1/decision"))
+            .header(header::AUTHORIZATION, format!("AhSessionToken {token}"))
+            .json(&json!({"decision": {"action": "allow"}}))
+            .send()
+            .await
+            .unwrap();
+        for (what, status) in [("list", listed.status()), ("answer", answered.status())] {
+            assert!(
+                matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN),
+                "{base}: the session token could {what}: {status}"
+            );
+        }
+    }
+    // The WebUI cookie answers only from the WebUI's own page (SDS5's
+    // Sec-Fetch-Site rule for state-changing requests).
+    let code = daemon.ui_auth.mint(UiCredentialKind::LoginCode).expect("login code");
+    let cookie = format!(
+        "ah_ui_session={}",
+        daemon
+            .ui_auth
+            .exchange_login_code(&code)
+            .expect("exchange")
+            .expect("a WebUI session")
+    );
+    for (site, expected) in [
+        (None, StatusCode::UNAUTHORIZED),
+        (Some("cross-site"), StatusCode::UNAUTHORIZED),
+        (Some("same-site"), StatusCode::UNAUTHORIZED),
+        // Past authentication: no such request.
+        (Some("same-origin"), StatusCode::NOT_FOUND),
+    ] {
+        let mut request = http
+            .post(format!("{approvals}/1/decision"))
+            .header(header::COOKIE, &cookie)
+            .json(&json!({"decision": {"action": "allow"}}));
+        if let Some(site) = site {
+            request = request.header("sec-fetch-site", site);
+        }
+        let status = request.send().await.unwrap().status();
+        assert_eq!(status, expected, "cookie with sec-fetch-site {site:?}");
+    }
+
+    // A write on this read-only endpoint is refused at once: no approval
+    // can lift read-only, so no human is asked.
+    let write = psql(&url, &token, "UPDATE metrics SET name = 'planted'").await;
+    assert!(!write.status);
+    assert!(write.stderr.contains("read-only"), "{}", write.stderr);
+    let list: Value = http
+        .get(&approvals)
+        .header(
+            header::AUTHORIZATION,
+            format!("AhUiToken {}", daemon.ui_token()),
+        )
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(list["items"], json!([]), "a write was parked for approval");
 
     // A pending request, approved by a human.
     let query = {
@@ -608,6 +698,33 @@ async fn test_endpoint_dynamic_operations_go_through_the_approval_bus() {
     assert_eq!(pending["source"], ENDPOINT);
     assert_eq!(pending["readOnly"], true);
     let id = pending["id"].as_u64().unwrap();
+    // The session's own token cannot answer its pending request; it stays
+    // pending for the human.
+    let self_approved = http
+        .post(format!("{approvals}/{id}/decision"))
+        .header(header::AUTHORIZATION, format!("AhSessionToken {token}"))
+        .json(&json!({"decision": {"action": "allow-for-session"}}))
+        .send()
+        .await
+        .unwrap();
+    assert!(
+        matches!(
+            self_approved.status(),
+            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
+        ),
+        "{}",
+        self_approved.status()
+    );
+    let still: Value = http
+        .get(&approvals)
+        .header(header::AUTHORIZATION, format!("AhUiToken {ui}"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(still["items"][0]["id"], pending["id"], "{still}");
     let decided = http
         .post(format!("{approvals}/{id}/decision"))
         .header(header::AUTHORIZATION, format!("AhUiToken {ui}"))
