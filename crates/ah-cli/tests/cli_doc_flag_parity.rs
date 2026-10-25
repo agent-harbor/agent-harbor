@@ -515,6 +515,11 @@ const DOCUMENTED_BUT_UNIMPLEMENTED: &[&str] = &[
     // specs/CLI/chat-history.md and Chat-History-Sync-State.md §6.5 as
     // Planned (milestone HBR7, f1df01b517) and not implemented yet.
     "ah chat-history reattribute",
+    // Local-database maintenance, specified in specs/CLI/db.md (approved
+    // 2026-10-25, Local-State-Isolation.md) and not implemented yet; the
+    // Local-State-Isolation milestones build it.
+    "ah db repair",
+    "ah db import",
 ];
 
 /// Every command the CLI specs give a heading to must exist.
