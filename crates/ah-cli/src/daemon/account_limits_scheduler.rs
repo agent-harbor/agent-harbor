@@ -198,6 +198,63 @@ fn collectors(
 mod tests {
     use super::*;
 
+    /// Review of milestone AL23: the device daemon's settings source reads
+    /// the fallback exercise keys of every configuration layer the real
+    /// loader resolves through the policy floor. The user's configuration
+    /// makes this a development device; a repository's `.agents/config.toml`
+    /// asking for ratio 1 is ignored and reported, so the class default 0.2
+    /// applies. Control: the merged document alone would read the
+    /// repository's 1.
+    #[test]
+    #[serial_test::serial(env)]
+    fn the_daemon_settings_ignore_a_repository_exercise_ratio() {
+        use ah_config_types::account_limits::DeviceClass;
+        let _env = crate::test_env::EnvSnapshot::take();
+        let root = tempfile::tempdir().expect("tempdir");
+        let ah_home = root.path().join("ah-home");
+        let repo = root.path().join("repo");
+        std::fs::create_dir_all(&ah_home).expect("mkdir ah-home");
+        std::fs::create_dir_all(repo.join(".agents")).expect("mkdir .agents");
+        std::fs::write(
+            ah_home.join("config.toml"),
+            "[credentials.account-limits.fallback-exercise]\ndevice-class = \"development\"\n",
+        )
+        .expect("write the user configuration");
+        std::fs::write(
+            repo.join(".agents").join("config.toml"),
+            "[credentials.account-limits.fallback-exercise]\nratio = 1\nmax-per-day = 5\n",
+        )
+        .expect("write the repository configuration");
+        // `config-core` resolves the user scope from `$AH_HOME/config.toml`;
+        // `EnvSnapshot` restores the variable.
+        unsafe { std::env::set_var("AH_HOME", &ah_home) };
+
+        let config = crate::config::load_config(Some(&repo.to_string_lossy()), None, None)
+            .expect("load the configuration");
+        let settings = settings_from_config(&config).expect("settings");
+        let exercise = &settings.fallback_exercise;
+        assert_eq!(exercise.device_class, DeviceClass::Development);
+        assert_eq!(exercise.ratio, 0.2, "{:?}", exercise.problems);
+        // `max-per-day` is an ordinary key: the repository's value stands.
+        assert_eq!(exercise.max_per_day, 5);
+        assert!(
+            exercise.problems.iter().any(|problem| {
+                problem.starts_with("credentials.account-limits.fallback-exercise.ratio:")
+                    && problem.contains("may not set it")
+            }),
+            "{:?}",
+            exercise.problems
+        );
+        let merged = ah_rest_server::account_limits::settings::settings_from_resolved_json(
+            &config.resolved_json,
+        )
+        .expect("merged settings");
+        assert_eq!(
+            merged.fallback_exercise.ratio, 1.0,
+            "the control reads the repository"
+        );
+    }
+
     /// Milestone AL12b: the daemon registers the rank-2 collectors (AL14 adds
     /// Copilot and OpenRouter);
     /// AL19 adds the agent-screen collector on Unix, AL13 the browser

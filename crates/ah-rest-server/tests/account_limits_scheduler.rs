@@ -3115,14 +3115,22 @@ async fn windows_and_history(
 /// hold only the primary's rows, and the fallback's collector state holds
 /// `last_outcome = ok`, its `last_variant` and `last_exercise_outcome =
 /// disagree`.
+///
+/// The fallback reads its screen a minute after the primary's call, as a
+/// real agent run takes a while, so its observations are the newer ones: had
+/// they been recorded, the merge rule would have put them in the latest
+/// windows, and the windows assertion (not only the history's) is red.
 #[tokio::test]
 async fn test_fallback_exercise_never_writes_windows_or_history() {
-    let fallback = Arc::new(ScriptedFallback::new(
-        "agent_screen",
-        CollectorRank::AgentScreen,
-        ACCOUNT,
-        disagreeing_screen(),
-    ));
+    let fallback = Arc::new(
+        ScriptedFallback::new(
+            "agent_screen",
+            CollectorRank::AgentScreen,
+            ACCOUNT,
+            disagreeing_screen(),
+        )
+        .observed_after(MINUTE),
+    );
     let world =
         ExerciseWorld::new(exercise_settings(1.0, 100, false), vec![fallback.clone()]).await;
     let report = world.scheduler.tick().await;

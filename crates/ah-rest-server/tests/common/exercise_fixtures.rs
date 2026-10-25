@@ -67,6 +67,7 @@ pub struct ScriptedFallback {
     rank: CollectorRank,
     account_id: String,
     spacing: Option<Duration>,
+    observed_after_ms: i64,
     run_time: Duration,
     screen: Mutex<FallbackScreen>,
     launches: AtomicUsize,
@@ -86,6 +87,7 @@ impl ScriptedFallback {
             rank,
             account_id: account_id.to_string(),
             spacing: None,
+            observed_after_ms: 0,
             run_time: Duration::ZERO,
             screen: Mutex::new(screen),
             launches: AtomicUsize::new(0),
@@ -95,6 +97,15 @@ impl ScriptedFallback {
     /// With its own pacing (the real fallbacks wait 15 minutes per account).
     pub fn paced(mut self, spacing: Duration) -> Self {
         self.spacing = Some(spacing);
+        self
+    }
+
+    /// Reading its screen `by_ms` after the run starts, as a real agent or
+    /// browser run takes a while: its observations are then newer than the
+    /// primary's of the same tick, so the store's merge rule would put them
+    /// in the latest windows if they were ever recorded.
+    pub fn observed_after(mut self, by_ms: i64) -> Self {
+        self.observed_after_ms = by_ms;
         self
     }
 
@@ -180,10 +191,11 @@ impl AccountLimitCollector for ScriptedFallback {
             tokio::time::sleep(self.run_time).await;
         }
         let screen = *self.screen.lock().expect("screen");
+        let observed_at_ms = ctx.now_ms.saturating_add(self.observed_after_ms);
         let route = ScreenRoute::ClaudePrintUsage;
         let read = read_screen(
             route,
-            &ScreenInput::new(screen_text(screen), ScreenClock::utc(ctx.now_ms)),
+            &ScreenInput::new(screen_text(screen), ScreenClock::utc(observed_at_ms)),
         )
         .map_err(|error| CollectError::drift(route.surface().id(), drift_detail(&error)))?;
         let ScreenState::Reading { windows, .. } = read.state else {
@@ -196,7 +208,7 @@ impl AccountLimitCollector for ScriptedFallback {
                     window.into_observation(
                         &account.observed_account(),
                         &ctx.device_id,
-                        ctx.now_ms,
+                        observed_at_ms,
                         route,
                     )
                 })
