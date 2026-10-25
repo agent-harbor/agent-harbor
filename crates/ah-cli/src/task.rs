@@ -5704,10 +5704,6 @@ kind = "fixture"
     #[tokio::test]
     #[serial_test::parallel(env)]
     async fn test_get_prompt_content_from_prompt_option() {
-        let temp_dir = TempDir::new().unwrap();
-        let original_dir = std::env::current_dir().unwrap();
-        std::env::set_current_dir(&temp_dir).unwrap();
-
         let args = TaskCreateArgs {
             branch: Some("test-branch".to_string()),
             prompt: Some("Test task content".to_string()),
@@ -5717,8 +5713,6 @@ kind = "fixture"
 
         let content = args.get_prompt_content().await.unwrap();
         assert_eq!(content, Some("Test task content".to_string()));
-
-        std::env::set_current_dir(original_dir).unwrap();
     }
 
     /// Tests get_prompt_content reads content from --prompt-file.
@@ -5767,8 +5761,6 @@ kind = "fixture"
     #[serial_test::parallel(env)]
     async fn test_get_prompt_content_file_not_found() {
         let temp_dir = TempDir::new().unwrap();
-        let original_dir = std::env::current_dir().unwrap();
-        std::env::set_current_dir(&temp_dir).unwrap();
 
         let args = TaskCreateArgs {
             branch: Some("test-branch".to_string()),
@@ -5781,8 +5773,6 @@ kind = "fixture"
         let content = args.get_prompt_content().await;
         assert!(content.is_err());
         assert!(content.unwrap_err().to_string().contains("Failed to read prompt file"));
-
-        std::env::set_current_dir(original_dir).unwrap();
     }
 
     /// Verifies empty task content is detected as invalid.
@@ -5904,8 +5894,6 @@ kind = "fixture"
     #[serial_test::parallel(env)]
     async fn test_devshell_validation_no_flake() {
         let temp_dir = TempDir::new().unwrap();
-        let original_dir = std::env::current_dir().unwrap();
-        std::env::set_current_dir(&temp_dir).unwrap();
 
         // Create a mock VcsRepo-like structure for testing
         // Since we can't easily mock the full VcsRepo, we'll test the logic indirectly
@@ -5925,8 +5913,6 @@ kind = "fixture"
 
         // Verify flake.nix doesn't exist
         assert!(!temp_dir.path().join("flake.nix").exists());
-
-        std::env::set_current_dir(original_dir).unwrap();
     }
 
     /// Tests devshell validation parses shells from flake.nix.
@@ -6351,10 +6337,6 @@ Ensure MFA is enforced
             priority: None,
         };
 
-        // Change to repo directory
-        let original_dir = std::env::current_dir()?;
-        std::env::set_current_dir(repo_path)?;
-
         // This should not panic - the tilde expansion should work
         // We can't actually run the full task creation in a unit test,
         // but we can verify the path expansion logic works by checking
@@ -6376,9 +6358,6 @@ Ensure MFA is enforced
             expanded_path
         );
         assert_eq!(expanded_path, test_file);
-
-        // Restore original directory
-        std::env::set_current_dir(original_dir)?;
 
         // Clean up
         fs::remove_file(&test_file).ok();
@@ -6516,10 +6495,6 @@ Ensure MFA is enforced
             priority: None,
         };
 
-        // Change to repo directory
-        let original_dir = std::env::current_dir()?;
-        std::env::set_current_dir(repo_path)?;
-
         // Verify the absolute path doesn't need expansion
         let path_str = args.mcp_config.as_ref().unwrap().to_string_lossy();
         let expanded_path = if let Some(stripped) = path_str.strip_prefix("~/") {
@@ -6538,9 +6513,6 @@ Ensure MFA is enforced
             expanded_path
         );
         assert_eq!(expanded_path, config_path);
-
-        // Restore original directory
-        std::env::set_current_dir(original_dir)?;
 
         Ok(())
     }
@@ -7679,10 +7651,6 @@ exit {}
         let ah_home_dir = reset_ah_home()?; // Set up isolated AH_HOME for this test
         let (_temp_home, repo_dir, remote_dir) = setup_git_repo_integration()?;
 
-        // Change to the repo directory so that prepare_workspace_with_fallback uses the correct path
-        let original_cwd = std::env::current_dir()?;
-        std::env::set_current_dir(repo_dir.path())?;
-
         let (status, output, _editor_called) = run_ah_task_create_integration(
             repo_dir.path(),
             "sandbox-test",
@@ -7710,9 +7678,6 @@ exit {}
             "sandbox-test",
             false,
         )?;
-
-        // Restore original working directory
-        std::env::set_current_dir(original_cwd)?;
 
         Ok(())
     }
@@ -7828,17 +7793,16 @@ exit {}
             "tcp://127.0.0.1:5555".to_string(),
         ];
 
-        // Change to the repository directory for the test
-        let original_cwd = std::env::current_dir()?;
-        std::env::set_current_dir(repo_dir.path())?;
-
         // Build the path to the ah binary
         let binary_path = get_ah_binary_path();
 
         // Note: TUI_TESTING_URI is now passed explicitly in agent_flags to avoid global state issues
 
         // Use tui-testing framework to run the ah agent start command with mock agent demo
+        // Run in the repository directory (the `--working-copy in-place`
+        // workspace), set on the child rather than on this test process.
         let mut runner = TestedTerminalProgram::new(binary_path.to_string_lossy().to_string())
+            .current_dir(repo_dir.path())
             .args([
                 "agent",
                 "start",
@@ -7870,9 +7834,6 @@ exit {}
 
         // Wait for the agent to complete
         runner.wait().await?;
-
-        // Restore original working directory
-        std::env::set_current_dir(original_cwd)?;
 
         // Get the captured screenshots
         let screenshots = runner.get_screenshots().await;
