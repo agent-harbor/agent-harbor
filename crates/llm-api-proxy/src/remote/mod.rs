@@ -16,6 +16,8 @@
 //!   per-session request logs.
 //! - [`selection`]: proxy-side account selection, the limit book and the
 //!   selection settings (`specs/Remote-LLM-Proxy-Account-Selection.md`).
+//! - [`path_policy`]: the requests of an injected host that may carry the
+//!   proxy's credential (the per-host allowlists, decision Q42).
 //! - [`injection`]: upstream credential injection from the proxy host's own
 //!   credential registry ([`injection::UpstreamCredentialSource`]).
 //! - [`server`]: the TLS-first `serve-remote` listener.
@@ -33,6 +35,7 @@ pub mod ca;
 pub mod capture;
 pub mod custody;
 pub mod injection;
+pub mod path_policy;
 pub mod relay;
 pub mod selection;
 pub mod server;

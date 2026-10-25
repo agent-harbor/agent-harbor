@@ -257,6 +257,11 @@ path = "tests/codetracer_contract_m0.rs"
 harness = true
 
 [[test]]
+name = "rest_cache_warmth"
+path = "tests/rest_cache_warmth.rs"
+harness = true
+
+[[test]]
 name = "rest_harness_real_agent"
 path = "tests/rest_harness_real_agent.rs"
 harness = true

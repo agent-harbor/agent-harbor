@@ -460,6 +460,34 @@ agentic` sits inside.
 - **Definition**: A storage optimization where filesystem snapshots share unchanged data with their parent. Only modified blocks/files are physically copied. Enables cheap, fast snapshots.
 - **Notes**: Implementation varies by platform: APFS clones on macOS, btrfs/ZFS snapshots on Linux, or file-level CoW via AgentHarborFS.
 
+**Build Channel**
+
+- **Definition**: A compile-time constant of every AH binary: `release` (built from a commit on `dev` or `stable`, release tags included), `integration` (a packaged commit not established to be on `dev`, such as a Nix package of an `agents` commit) or `dev` (everything else, including CI and test builds). It selects the state roots and runtime endpoints the build uses, so builds of different channels never share local state by default.
+- **Not**: a release _stage_ (alpha, beta), a run-time setting, or the "release build" of [Versioning-Strategy.md](Versioning-Strategy.md#build-identification) (a clean tree at an exact tag): every packaged commit on `dev` is a `release`-channel build, and a package of an `agents` commit is not. `AH_DEV_MODE` does not select it.
+- **Notes**: See [Local-State-Isolation.md § Build channels](Local-State-Isolation.md#build-channels).
+
+**Fixture Set**
+
+- **Definition**: The populated daemon and state databases one release wrote through a scripted, synthetic workload, with what its own read paths returned for them. The promotion gate into `dev` upgrades every fixture set with the candidate and rolls the newest back with their own releases.
+- **Not**: a unit-test fixture in this repository; fixture sets live in a separate repository pinned by commit and hashes.
+- **Notes**: See [Database-Promotion-Gates.md § Fixture tests](Database-Promotion-Gates.md#fixture-tests).
+
+**Legacy Database File**
+
+- **Definition**: `daemon.sqlite` or `state.db` at the release roots, or in `$AH_HOME` when it is set: the files every build that predates channel isolation uses, in any channel (schema epoch 1). Builds that implement channel isolation never write them and never use them as their store; release and integration builds at their default roots, and every build under `AH_HOME`, copy-import from them once, when their own store does not exist yet.
+- **Notes**: See [Local-State-Recovery.md § Rollout](Local-State-Recovery.md#rollout-the-first-release-with-channel-isolation).
+
+**Schema Epoch**
+
+- **Definition**: A run of local-database migrations that are each backward compatible with every earlier release of the same epoch, stored in database files named after the epoch (`daemon.e2.sqlite`). Epoch 1 is the legacy files; epoch 2 starts with channel isolation and changes no schema; a breaking schema change starts the next epoch and a new file, imported from the previous one.
+- **Notes**: See [Local-State-Isolation.md § Schema epochs](Local-State-Isolation.md#schema-epochs).
+
+**Unrecognized Store**
+
+- **Definition**: A local database at a build's own location whose migration history the build does not recognize: a missing, modified or back-dated migration, or an identity stamp of another channel, checkout, store or epoch. The build writes nothing to it and uses no other database in its place; it reports the store as unavailable on every command until the operator runs `ah state repair`.
+- **Not**: a store that is merely `behind` (migrated on open) or `ahead` (written by a newer release of the same epoch, used read-write). Do not call it a "foreign store".
+- **Notes**: See [Local-State-Isolation.md § Store identity and classification](Local-State-Isolation.md#store-identity-and-classification).
+
 ## Credential Vault & Crypto
 
 Canonical source: `Platform-Login-and-Credential-Sync.md` §"Key hierarchy" / "AEAD

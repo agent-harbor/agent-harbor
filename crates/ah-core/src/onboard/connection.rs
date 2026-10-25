@@ -212,6 +212,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[serial_test::parallel(env)]
     fn a_signed_out_machine_reports_no_fleet_line() {
         let status = PlatformConnectionStatus::signed_out("agent-harbor.com", "test-mac");
         assert_eq!(status.fleet_summary(), None);
@@ -219,6 +220,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn a_denied_enrollment_is_reported_plainly_and_is_not_a_failure() {
         let mut status = PlatformConnectionStatus::signed_out("agent-harbor.com", "test-mac");
         status.signed_in = true;
@@ -237,6 +239,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn the_fleet_line_counts_the_other_machines_not_this_one() {
         let mut status = PlatformConnectionStatus::signed_out("agent-harbor.com", "test-mac");
         status.signed_in = true;
@@ -261,6 +264,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn enrollment_states_round_trip_through_the_wire_spelling() {
         // M6's REST surface serializes these; the spec fixes the strings.
         for (state, wire) in [

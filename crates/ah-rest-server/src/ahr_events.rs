@@ -453,6 +453,38 @@ impl AhrEventWriterRegistry {
         }
     }
 
+    /// Empty a session's `events.ahr` so its recording can be uploaded again
+    /// from the first frame (Fleet-Session-Archive.md §3, "The key": a
+    /// re-import truncates the recording).
+    ///
+    /// Under the session's events lock, the cached writer is dropped first
+    /// (its buffered records are flushed into the file about to go, never
+    /// into the new one), then the file is removed; the next append opens a
+    /// fresh writer on a new file. Not gated on the storage policy, like
+    /// [`Self::write_raw_record`], which the upload writes through. A missing
+    /// file is not an error.
+    pub fn truncate_session(&self, session_id: &str) -> Result<()> {
+        let _file_lock = self.lock_session_events(session_id)?;
+        let removed = self
+            .writers
+            .lock()
+            .map_err(|e| anyhow::anyhow!("AHR writer registry lock poisoned: {}", e))?
+            .remove(session_id);
+        drop(removed);
+        let events_path = events_ahr_path(&self.recordings_dir, session_id);
+        match std::fs::remove_file(&events_path) {
+            Ok(()) => {
+                debug!(session_id = %session_id, "Truncated AHR events for a re-import");
+                Ok(())
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(anyhow::Error::new(error).context(format!(
+                "removing {} for a re-import",
+                events_path.display()
+            ))),
+        }
+    }
+
     /// Remove and finalize the writer for a session (e.g., when session completes).
     pub fn finalize_session(&self, session_id: &str) {
         if !self.policy.writes_to_ahr() {
@@ -792,6 +824,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn strict_delivery_projection_is_idempotent_and_rejects_index_conflicts() {
         let mut log = FailureLog::new("strict-delivery-idempotence");
         let tmp = TempDir::new().expect("create AHR tempdir");
@@ -826,6 +859,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn strict_delivery_projection_serializes_independent_registries() {
         let mut log = FailureLog::new("strict-delivery-cross-registry-lock");
         let tmp = TempDir::new().expect("create cross-registry AHR tempdir");
@@ -890,6 +924,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn strict_delivery_projection_rejects_preexisting_duplicate_index() {
         let mut log = FailureLog::new("strict-delivery-duplicate-index");
         let tmp = TempDir::new().expect("create duplicate-index tempdir");
@@ -921,6 +956,7 @@ mod tests {
     /// recovery retried every 5 s forever. The projection must land once, at
     /// the next free index, and replay idempotently.
     #[test]
+    #[serial_test::parallel(env)]
     fn indexed_delivery_projection_into_a_recorder_owned_file_lands_once() {
         let mut log = FailureLog::new("indexed-delivery-into-recorder-file");
         let tmp = TempDir::new().expect("tempdir");
@@ -954,6 +990,7 @@ mod tests {
     /// The guard that remains: under the indexed policy, a different delivery
     /// already at the delivery's own index is a real disagreement.
     #[test]
+    #[serial_test::parallel(env)]
     fn indexed_delivery_projection_refuses_an_index_held_by_another_delivery() {
         let tmp = TempDir::new().expect("tempdir");
         let rest = AhrEventWriterRegistry::new(
@@ -973,6 +1010,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn ahr_only_delivery_projection_uses_stable_identity_after_index_collision() {
         let mut log = FailureLog::new("ahr-only-delivery-index-collision");
         let tmp = TempDir::new().expect("create AHR-only projection tempdir");
@@ -1029,6 +1067,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_roundtrip_status_event() {
         let tmp = TempDir::new().unwrap();
         let registry =
@@ -1047,6 +1086,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_roundtrip_multiple_events() {
         let tmp = TempDir::new().unwrap();
         let registry = AhrEventWriterRegistry::new(
@@ -1080,6 +1120,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn count_agent_events_does_not_decode_payloads() {
         let tmp = TempDir::new().unwrap();
         let path = tmp.path().join("events.ahr");
@@ -1122,6 +1163,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_missing_file_returns_empty() {
         let path = PathBuf::from("/nonexistent/events.ahr");
         let events = reconstruct_session_events(&path).unwrap();
@@ -1142,6 +1184,7 @@ mod tests {
     /// 2. `AhrEventWriterRegistry::get_or_create_writer` refuses unsafe
     ///    IDs outright, so no file is opened in append mode.
     #[test]
+    #[serial_test::parallel(env)]
     fn events_ahr_path_blocks_traversal() {
         let tmp = TempDir::new().unwrap();
         let recordings = tmp.path();
@@ -1196,6 +1239,7 @@ mod tests {
     /// traversal attack chain is closed at the writer boundary even
     /// when an upstream caller forgets to validate.
     #[test]
+    #[serial_test::parallel(env)]
     fn registry_refuses_unsafe_session_id() {
         let tmp = TempDir::new().unwrap();
         let registry =
@@ -1225,6 +1269,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn is_safe_session_id_component_classifies_inputs() {
         // Real-world session ids — UUIDs and mux refs — must pass.
         assert!(is_safe_session_id_component(
@@ -1247,6 +1292,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_event_kind_tags() {
         // Verify that we assign reasonable tags
         let thought = SessionEvent::thought("test".into(), None, 0);

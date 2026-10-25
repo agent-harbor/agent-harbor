@@ -322,6 +322,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn discover_milestone_files_skips_dependency_and_build_dirs() {
         let tmp = tempfile::tempdir().expect("create temp workspace");
         write_milestone_file(&tmp.path().join("specs/Feature.milestones.org"));
@@ -350,6 +351,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn milestone_path_hints_from_prompt_extracts_referenced_files() {
         let hints = milestone_path_hints_from_prompt(
             "Read `/repo/specs/Feature.milestones.org` and also \
@@ -366,6 +368,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn filter_milestone_files_for_prompt_allows_top_level_files_without_explicit_reference() {
         let tmp = tempfile::tempdir().expect("create temp workspace");
         let feature = tmp.path().join("Feature.milestones.org");
@@ -381,6 +384,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn filter_milestone_files_for_prompt_hides_nested_catalog_without_explicit_reference() {
         let tmp = tempfile::tempdir().expect("create temp workspace");
         let feature = tmp.path().join("specs/Feature.milestones.org");
@@ -396,6 +400,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn filter_milestone_files_for_prompt_selects_referenced_file_only() {
         let tmp = tempfile::tempdir().expect("create temp workspace");
         let feature = tmp.path().join("specs/Feature.milestones.org");

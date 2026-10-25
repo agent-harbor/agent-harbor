@@ -159,7 +159,11 @@ launch:
   `~/.codex/auth.json`, `$GROK_HOME/auth.json`, `~/.grok/auth.json`;
   OpenCode's `auth.json` for a ChatGPT or SuperGrok login, decision Q39;
   Amp's `secrets.json` for an Amp OAuth login, G6 of
-  [Remote-LLM-Proxy-Coverage.md](Remote-LLM-Proxy-Coverage.md)): these
+  [Remote-LLM-Proxy-Coverage.md](Remote-LLM-Proxy-Coverage.md); Claude Code's
+  `.credentials.json` in `$CLAUDE_SECURESTORAGE_CONFIG_DIR`,
+  `$CLAUDE_CONFIG_DIR`, `~/.claude` or `~/.config/claude` for its claude.ai
+  login, decision Q40; on macOS that login is in the login Keychain, which is
+  never modified, so custody of it is refused there): these
   are source-only for Agent Harbor
   ([Credentials-Management.md](Credentials-Management.md) § AH-Managed Agent
   Homes rule 4), so a native copy is retired only on the operator's
@@ -169,7 +173,8 @@ launch:
   `<file>.retired-by-agent-harbor-<UTC timestamp>`. A file that holds other
   logins besides the held one (OpenCode's `auth.json`: `openai`, `xai`
   beside Zen, Go, Copilot and provider keys; Amp's `secrets.json`: one pair
-  of entries per server) is not moved whole: the original is kept under
+  of entries per server; Claude Code's `.credentials.json`: `claudeAiOauth`
+  beside its MCP servers' `mcpOAuth`) is not moved whole: the original is kept under
   that name, unchanged, and the file is atomically rewritten (a private
   temporary file renamed over it, mode `0600`) without the held login's
   entries, so the agent keeps its other logins; a file left with no other

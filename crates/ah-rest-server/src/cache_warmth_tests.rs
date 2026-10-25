@@ -1,0 +1,442 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Unit tests of the cache-warmth tracker (`crate::cache_warmth`).
+//!
+//! Stand-ins, and why each is needed:
+//! - The clock. [`ManualWarmthClock`] is the tracker's injectable clock, so
+//!   lifetimes of minutes pass instantly. [`UnwakingClock`] is a clock whose
+//!   sleeps never end: it isolates the recompute TRIGGERS under test (an
+//!   `LlmRequest` event, a status change, a plan-state change) from the
+//!   timer, which would otherwise publish the same transition on its own.
+//! - The account's auth mode comes from [`FixedAuthModes`] and its plan
+//!   state from [`SnapshotPlanStates`] over ah-credentials' real
+//!   `InMemoryLimitSnapshots` per-window source, instead of a credential
+//!   registry on disk and the daemon database's limit windows; the
+//!   usage-credits rule itself is ah-credentials' own
+//!   (`LimitSnapshotSource::draws_on_usage_credits`).
+//! - Events are handed to the tracker as the session store would
+//!   ([`SessionEventObserver::observe`]); everything after that is the real
+//!   tracker, catalog, price table and `ah_llm_cost::warmth`.
+
+use std::sync::Mutex as StdMutex;
+
+use ah_credentials::account_limits::WindowKind;
+use ah_credentials::{InMemoryLimitSnapshots, RateLimitInfo};
+use ah_domain_types::{AgentChoice, AgentSoftware, AgentSoftwareBuild};
+use ah_rest_api_contract::{
+    LlmApiStyle, LlmProviderConfig, RuntimeConfig, RuntimeType, SessionLinks,
+    SessionLlmRequestCapture, SessionLlmRequestEvent, SessionStatus, TaskInfo, TokenUsage, VcsInfo,
+    WorkspaceInfo,
+};
+
+use super::*;
+
+/// 2027-01-15T08:00:00Z, the anchor of every case.
+const T0: i64 = 1_800_000_000;
+
+fn at(secs: i64) -> DateTime<Utc> {
+    DateTime::from_timestamp(T0 + secs, 0).expect("valid time")
+}
+
+/// A clock whose sleeps never end (module docs).
+#[derive(Debug)]
+struct UnwakingClock(StdMutex<DateTime<Utc>>);
+
+impl UnwakingClock {
+    fn set(&self, now: DateTime<Utc>) {
+        *self.0.lock().unwrap() = now;
+    }
+}
+
+impl WarmthClock for UnwakingClock {
+    fn now(&self) -> DateTime<Utc> {
+        *self.0.lock().unwrap()
+    }
+
+    fn sleep_until(&self, _at: DateTime<Utc>) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+        Box::pin(std::future::pending())
+    }
+}
+
+/// A Claude Code session on `claude-sonnet-4-5`; `api_endpoint` gives it its
+/// own Anthropic endpoint and key (`llmProvider`).
+fn claude_session(id: &str, api_endpoint: bool) -> Session {
+    Session {
+        id: id.to_string(),
+        org_id: None,
+        project_id: None,
+        task: TaskInfo {
+            prompt: "warmth".to_string(),
+            attachments: HashMap::new(),
+            labels: HashMap::new(),
+        },
+        agent: AgentChoice {
+            agent: AgentSoftwareBuild {
+                software: AgentSoftware::Claude,
+                version: "2.1.300".to_string(),
+            },
+            model: "claude-sonnet-4-5".to_string(),
+            count: 1,
+            settings: HashMap::new(),
+            display_name: None,
+            acp_stdio_launch_command: None,
+            tier: None,
+        },
+        runtime: RuntimeConfig {
+            runtime_type: RuntimeType::Local,
+            devcontainer_path: None,
+            resources: None,
+        },
+        workspace: WorkspaceInfo {
+            snapshot_provider: "in_place".to_string(),
+            snapshot_preference: Vec::new(),
+            mount_path: "/tmp/warmth".to_string(),
+            host: None,
+            devcontainer_details: None,
+        },
+        vcs: VcsInfo {
+            repo_url: None,
+            branch: None,
+            commit: None,
+        },
+        sandbox: None,
+        llm_provider: api_endpoint.then(|| LlmProviderConfig {
+            api_style: LlmApiStyle::Anthropic,
+            base_url: "https://api.anthropic.com".parse().unwrap(),
+            api_key: "test-key".to_string(),
+            api_key_is_placeholder: true,
+            model: None,
+        }),
+        status: SessionStatus::Running,
+        created_at: at(-60),
+        updated_at: at(-60),
+        started_at: Some(at(-60)),
+        ended_at: None,
+        parent_session_ids: Vec::new(),
+        continues_from: None,
+        forked_from: None,
+        agentharborfs_branch_id: None,
+        base_snapshot: None,
+        starting_point_selection: None,
+        starting_point_fallback_reason: None,
+        head_snapshot: None,
+        activity: Default::default(),
+        links: SessionLinks {
+            self_link: format!("/api/v1/sessions/{id}"),
+            events: format!("/api/v1/sessions/{id}/events"),
+            logs: format!("/api/v1/sessions/{id}/logs"),
+        },
+        priority: Default::default(),
+    }
+}
+
+/// A session-tied captured request at `secs` that wrote (or read) a
+/// 50,000-token prefix, served by the account `account`.
+fn llm_request(secs: i64, read: bool, account: Option<&str>) -> SessionEvent {
+    let usage = TokenUsage {
+        source: ah_rest_api_contract::TokenUsageSource::ProxyResponse,
+        input_tokens: Some(100),
+        output_tokens: Some(200),
+        cache_read_input_tokens: Some(if read { 50_000 } else { 0 }),
+        cache_creation_input_tokens: Some(if read { 0 } else { 50_000 }),
+        ..TokenUsage::default()
+    };
+    SessionEvent::LlmRequest(SessionLlmRequestEvent {
+        model: b"claude-sonnet-4-5".to_vec(),
+        message_count: 2,
+        response_summary: Vec::new(),
+        has_tool_calls: false,
+        usage: Some(Arc::new(usage)),
+        serving_credential_account: account.map(|name| name.as_bytes().to_vec()),
+        is_session_tied: true,
+        timestamp: u64::try_from((T0 + secs) * 1000).unwrap(),
+        capture: Some(Arc::new(SessionLlmRequestCapture {
+            session_id: None,
+            task_id: None,
+            provider_host: Some(b"api.anthropic.com".to_vec()),
+            cache_observation: None,
+        })),
+    })
+}
+
+/// The account's windows while it draws on usage credits: the 5-hour plan
+/// window spent with its reset ahead, the overage window still allowing.
+fn usage_credit_windows(now: DateTime<Utc>) -> InMemoryLimitSnapshots {
+    let window = |percent: u8| RateLimitInfo {
+        usage_percent: Some(percent),
+        reset_at: Some(now + ChronoDuration::hours(2)),
+        observed_at: now,
+        ..RateLimitInfo::default()
+    };
+    InMemoryLimitSnapshots::new()
+        .with_window(
+            AgentSoftware::Claude,
+            "sub",
+            WindowKind::Rolling5h,
+            window(100),
+        )
+        .with_window(
+            AgentSoftware::Claude,
+            "sub",
+            WindowKind::Overage,
+            window(10),
+        )
+}
+
+/// The next update, waiting for it (the timer publishes on its own task).
+async fn next_update(
+    updates: &mut broadcast::Receiver<SessionCacheWarmthEvent>,
+) -> SessionCacheWarmthEvent {
+    tokio::time::timeout(std::time::Duration::from_secs(10), updates.recv())
+        .await
+        .expect("a cache_warmth update within 10 s")
+        .expect("the update channel is open")
+}
+
+/// The only update broadcast since the last call, failing on none or more.
+fn only_update(
+    updates: &mut broadcast::Receiver<SessionCacheWarmthEvent>,
+) -> SessionCacheWarmthEvent {
+    let first = updates.try_recv().expect("exactly one cache_warmth update, got none");
+    if let Ok(second) = updates.try_recv() {
+        panic!("exactly one cache_warmth update, got also {second:?} after {first:?}");
+    }
+    first
+}
+
+fn no_update(updates: &mut broadcast::Receiver<SessionCacheWarmthEvent>) {
+    if let Ok(update) = updates.try_recv() {
+        panic!("no cache_warmth update expected, got {update:?}");
+    }
+}
+
+/// The per-session store recomputes its estimate on an `LlmRequest` event, a
+/// status change and a plan-state change, and keeps exactly one wake-up per
+/// session, at its next timed transition: the end of the reach margin while
+/// warm, then the deadline.
+///
+/// @tag inbox-prioritization
+/// @spec specs/Inbox-Prioritization.md#where-it-lives
+#[tokio::test]
+async fn test_warmth_store_recomputes_on_llm_request_and_status() {
+    // --- The triggers, with a clock whose timer never fires.
+    let clock = Arc::new(UnwakingClock(StdMutex::new(at(0))));
+    let plan_states = Arc::new(SnapshotPlanStates::new(InMemoryLimitSnapshots::new()));
+    let tracker = CacheWarmthTracker::builder()
+        .clock(clock.clone())
+        .auth_modes(Arc::new(FixedAuthModes(HashMap::from([(
+            "claude:sub".to_string(),
+            AuthMode::Subscription,
+        )]))))
+        .plan_states(plan_states.clone(), None)
+        .build();
+    let mut updates = tracker.subscribe();
+    let session = claude_session("s-sub", false);
+    // A session with nothing to estimate from has no estimate.
+    assert_eq!(
+        tracker.session_warmth(&session, || async { Vec::new() }).await,
+        None
+    );
+
+    // An LlmRequest: a subscription within plan, the catalog's 1-hour default.
+    tracker.observe("s-sub", &llm_request(0, false, Some("sub")));
+    tracker.settled().await;
+    let warm = only_update(&mut updates);
+    assert_eq!(warm.session_id, "s-sub");
+    assert_eq!(warm.cache_warmth.state, CacheWarmthState::Warm);
+    assert_eq!(warm.cache_warmth.deadline, Some(at(3600)));
+    assert_eq!(warm.cache_warmth.anchor, Some(at(0)));
+    assert_eq!(
+        warm.cache_warmth.surface.as_deref(),
+        Some("claude-code-subscription")
+    );
+    assert_eq!(warm.cache_warmth.source, Some(CacheWarmthSource::Capture));
+    // Exactly one wake-up: where the 3-minute reach margin of a 1-hour cache
+    // begins.
+    let margin_end = |deadline: DateTime<Utc>, margin: i64| {
+        deadline - ChronoDuration::seconds(margin) + ChronoDuration::milliseconds(1)
+    };
+    assert_eq!(
+        tracker.scheduled_wake_ups(),
+        vec![("s-sub".to_string(), margin_end(at(3600), 180))]
+    );
+    // The list/detail read agrees with what was broadcast.
+    assert_eq!(
+        tracker.session_warmth(&session, || async { Vec::new() }).await,
+        Some(warm.cache_warmth.clone())
+    );
+
+    // A plan-state change: the account now draws on usage credits, which
+    // drops Claude Code's main conversation to five minutes.
+    clock.set(at(10));
+    plan_states.replace(usage_credit_windows(at(10)));
+    tracker.plan_state_changed(None, Some("claude:sub"));
+    tracker.settled().await;
+    let credits = only_update(&mut updates);
+    assert_eq!(credits.cache_warmth.state, CacheWarmthState::Warm);
+    assert_eq!(credits.cache_warmth.deadline, Some(at(300)));
+    assert_eq!(
+        credits.cache_warmth.surface.as_deref(),
+        Some("claude-code-short")
+    );
+    assert_eq!(
+        tracker.scheduled_wake_ups(),
+        vec![("s-sub".to_string(), margin_end(at(300), 60))]
+    );
+    // A plan-state "change" of another account recomputes nothing here.
+    tracker.plan_state_changed(None, Some("claude:other"));
+    tracker.settled().await;
+    no_update(&mut updates);
+
+    // Time passes the deadline, but this clock's timer never fires: nothing
+    // is published until something makes the store recompute.
+    clock.set(at(400));
+    tracker.settled().await;
+    no_update(&mut updates);
+    // A status change does.
+    tracker.observe(
+        "s-sub",
+        &SessionEvent::status(
+            SessionStatus::Completed,
+            u64::try_from((T0 + 400) * 1000).unwrap(),
+        ),
+    );
+    tracker.settled().await;
+    let cold = only_update(&mut updates);
+    assert_eq!(cold.cache_warmth.state, CacheWarmthState::Cold);
+    assert_eq!(cold.cache_warmth.deadline, Some(at(300)));
+    assert_eq!(tracker.scheduled_wake_ups(), Vec::new());
+
+    // The next turn's request reads the prefix again: warm, from it.
+    tracker.observe("s-sub", &llm_request(450, true, Some("sub")));
+    tracker.settled().await;
+    let rewarmed = only_update(&mut updates);
+    assert_eq!(rewarmed.cache_warmth.state, CacheWarmthState::Warm);
+    assert_eq!(rewarmed.cache_warmth.anchor, Some(at(450)));
+    assert_eq!(rewarmed.cache_warmth.deadline, Some(at(750)));
+
+    // --- The timer, on the injectable clock.
+    let clock = Arc::new(ManualWarmthClock::new(at(0)));
+    let tracker = CacheWarmthTracker::builder().clock(clock.clone()).build();
+    let mut updates = tracker.subscribe();
+    let session = claude_session("s-key", true);
+    assert_eq!(
+        tracker.session_warmth(&session, || async { Vec::new() }).await,
+        None
+    );
+    tracker.observe("s-key", &llm_request(0, false, None));
+    tracker.settled().await;
+    let warm = only_update(&mut updates);
+    // An API key: the 5-minute default.
+    assert_eq!(
+        (warm.cache_warmth.state, warm.cache_warmth.deadline),
+        (CacheWarmthState::Warm, Some(at(300)))
+    );
+    assert_eq!(
+        tracker.scheduled_wake_ups(),
+        vec![("s-key".to_string(), margin_end(at(300), 60))]
+    );
+    // Short of the wake-up nothing happens.
+    clock.set(at(240));
+    tracker.settled().await;
+    no_update(&mut updates);
+    // Past it, the store publishes `expiring` and moves its one wake-up to
+    // the deadline.
+    clock.set(at(241));
+    let expiring = next_update(&mut updates).await;
+    tracker.settled().await;
+    no_update(&mut updates);
+    assert_eq!(
+        (expiring.cache_warmth.state, expiring.cache_warmth.deadline),
+        (CacheWarmthState::Expiring, Some(at(300)))
+    );
+    assert_eq!(
+        tracker.scheduled_wake_ups(),
+        vec![("s-key".to_string(), at(300))]
+    );
+    // At the deadline: `cold`, once, and nothing left to wake for.
+    clock.set(at(300));
+    let cold = next_update(&mut updates).await;
+    tracker.settled().await;
+    no_update(&mut updates);
+    assert_eq!(
+        (cold.cache_warmth.state, cold.cache_warmth.deadline),
+        (CacheWarmthState::Cold, Some(at(300)))
+    );
+    assert_eq!(tracker.scheduled_wake_ups(), Vec::new());
+    clock.set(at(3_600));
+    tracker.settled().await;
+    no_update(&mut updates);
+}
+
+/// A tracker that has seen no event of a session installs it from the
+/// history a read hands it, and records the learned-lifetime samples that
+/// history holds once, however often it is replayed.
+///
+/// @tag inbox-prioritization
+/// @spec specs/Inbox-Prioritization.md#sources-in-order-of-precedence
+#[tokio::test]
+async fn test_warmth_store_learns_gap_samples_from_history_once() {
+    let db = Arc::new(ah_local_db::Database::open_in_memory().await.expect("database"));
+    let clock = Arc::new(ManualWarmthClock::new(at(2_000)));
+    let samples = Arc::new(DatabaseGapSamples::new(Arc::clone(&db)));
+    let tracker = CacheWarmthTracker::builder()
+        .clock(clock.clone())
+        .gap_samples(samples.clone())
+        .build();
+    // xAI's API is a `learned` surface.
+    let mut session = claude_session("s-xai", true);
+    session.agent.agent.software = AgentSoftware::Grok;
+    session.agent.model = "grok-4".to_string();
+    if let Some(provider) = session.llm_provider.as_mut() {
+        provider.base_url = "https://api.x.ai".parse().unwrap();
+        provider.api_style = LlmApiStyle::OpenAi;
+    }
+    let xai = |secs: i64, read: bool| {
+        let SessionEvent::LlmRequest(mut request) = llm_request(secs, read, None) else {
+            unreachable!()
+        };
+        request.model = b"grok-4".to_vec();
+        Arc::make_mut(request.capture.as_mut().unwrap()).provider_host = Some(b"api.x.ai".to_vec());
+        // OpenAI-style usage: cached tokens are part of the input.
+        request.usage = Some(Arc::new(TokenUsage {
+            source: ah_rest_api_contract::TokenUsageSource::ProxyResponse,
+            input_tokens: Some(50_100),
+            output_tokens: Some(200),
+            input_cached_tokens: Some(if read { 50_000 } else { 0 }),
+            ..TokenUsage::default()
+        }));
+        SessionEvent::LlmRequest(request)
+    };
+    // A write, a hit 60 s later, a miss 900 s after that.
+    let history = vec![xai(0, false), xai(60, true), xai(960, false)];
+    let estimate = tracker.session_warmth(&session, || async { history.clone() }).await;
+    let estimate = estimate.expect("an estimate");
+    assert_eq!(estimate.surface.as_deref(), Some("xai"));
+    assert_eq!(estimate.confidence, CacheWarmthConfidence::Learned);
+    tracker.settled().await;
+    // Persisting runs in the background.
+    let mut stored = Vec::new();
+    for _ in 0..200 {
+        stored = samples.recent(ah_local_db::DEFAULT_TENANT_ID, 10).await.unwrap();
+        if stored.len() >= 2 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    let pairs: Vec<(u64, bool)> = stored.iter().map(|row| (row.gap_secs, row.hit)).collect();
+    // Newest first; the write before the first request has no gap.
+    assert_eq!(pairs, vec![(900, false), (60, true)]);
+
+    // A second tracker over the same database replays the same history:
+    // the samples stay two.
+    let replay = CacheWarmthTracker::builder().clock(clock).gap_samples(samples.clone()).build();
+    replay.session_warmth(&session, || async { history.clone() }).await;
+    replay.settled().await;
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    assert_eq!(
+        samples.recent(ah_local_db::DEFAULT_TENANT_ID, 10).await.unwrap().len(),
+        2
+    );
+}

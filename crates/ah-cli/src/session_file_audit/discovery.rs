@@ -972,6 +972,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn root_mode_reads_only_the_given_home() {
         let home = Path::new("/synthetic/home");
         let dirs = locations(home).store_dirs(SessionFileAgent::Codex);
@@ -1034,6 +1035,7 @@ mod tests {
     /// honored, `XDG_DATA_HOME` comes first and the default is still read.
     /// Before the fix the audit read `<home>/.local/share/opencode` alone.
     #[test]
+    #[serial_test::parallel(env)]
     fn opencode_store_dirs_follow_where_opencode_keeps_its_data() {
         let home = rooted("synthetic/home");
         let root_mode = locations(&home).store_dirs(SessionFileAgent::Opencode);
@@ -1068,6 +1070,7 @@ mod tests {
     /// host a junction, or `XDG_DATA_HOME` naming `%LOCALAPPDATA%` in another
     /// letter case) is read once, and a missing one not at all.
     #[test]
+    #[serial_test::parallel(env)]
     fn a_store_directory_reached_twice_is_read_once() {
         let home = tempfile::tempdir().expect("tempdir");
         let store = home.path().join(".local/share/opencode");
@@ -1086,6 +1089,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn recent_files_are_skipped_as_active_and_old_ones_planned() {
         let home = tempfile::tempdir().expect("tempdir");
         let file = home
@@ -1232,6 +1236,7 @@ mod tests {
     /// the store, and counts the JSON copy as a duplicate; a session only the
     /// JSON storage holds is still read from it.
     #[test]
+    #[serial_test::parallel(env)]
     fn opencode_session_in_json_storage_and_store_is_audited_once() {
         let home = tempfile::tempdir().expect("tempdir");
         opencode_json_session(home.path(), "ses_A", 2);
@@ -1269,6 +1274,7 @@ mod tests {
 
     /// Two release channels' stores holding one session: it is audited once.
     #[test]
+    #[serial_test::parallel(env)]
     fn opencode_session_in_two_stores_is_audited_once() {
         let home = tempfile::tempdir().expect("tempdir");
         opencode_store(home.path(), "opencode.db", &[("ses_A", 1)]);
@@ -1301,6 +1307,7 @@ mod tests {
     /// with its version, the way a store session with no messages is, not a
     /// job its converter refuses.
     #[test]
+    #[serial_test::parallel(env)]
     fn opencode_json_session_without_messages_is_empty() {
         let home = tempfile::tempdir().expect("tempdir");
         let session = opencode_json_session(home.path(), "ses_B", 0);
@@ -1328,6 +1335,7 @@ mod tests {
     /// planned; the journal is counted as `not-a-session:workflow-journal`
     /// (it used to be a job, refused as `read:no-events`).
     #[test]
+    #[serial_test::parallel(env)]
     fn class9_claude_workflow_journal_is_counted_not_planned() {
         let home = tempfile::tempdir().expect("tempdir");
         let project = home.path().join(".claude/projects/-w");
@@ -1401,6 +1409,7 @@ mod tests {
     /// dropped. `session_search.sqlite` is Grok's search index, counted as
     /// no session. The old discovery saw only the transcript.
     #[test]
+    #[serial_test::parallel(env)]
     fn class11_grok_summary_only_sessions_are_classified() {
         let home = tempfile::tempdir().expect("tempdir");
         let sessions = home.path().join(".grok/sessions");
@@ -1507,6 +1516,7 @@ mod tests {
     /// A Grok summary-only session written to within the quiet period is
     /// left out as `active`, as a transcript would be.
     #[test]
+    #[serial_test::parallel(env)]
     fn grok_summary_only_session_being_written_is_active() {
         let home = tempfile::tempdir().expect("tempdir");
         write(
@@ -1537,6 +1547,7 @@ mod tests {
     /// counted as no session; a project directory with only the marker
     /// yields no job and no failure; a chat beside a marker is still a job.
     #[test]
+    #[serial_test::parallel(env)]
     fn class11_gemini_project_root_marker_is_counted_not_planned() {
         let home = tempfile::tempdir().expect("tempdir");
         let tmp = home.path().join(".gemini/tmp");
@@ -1565,6 +1576,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn opencode_message_and_part_files_are_not_sessions() {
         let home = tempfile::tempdir().expect("tempdir");
         let base = home.path().join(".local/share/opencode/storage");

@@ -403,6 +403,9 @@ async fn serve_remote_server_verifier_refuses_revoked_token_before_upstream_and_
             // The key stays in ca-key.pem (debug builds only): a test never
             // touches the login Keychain or the Secret Service (RLP-AREQ3).
             .env(ah_proxy_ca_custody::TEST_KEY_IN_FILE_ENV, "1")
+            // Nothing the proxy calls itself may reach a real provider: a host
+            // not routed to a simulator is refused (ah_credentials::outbound_guard).
+            .env(ah_credentials::outbound_guard::LOOPBACK_ONLY_ENV, "1")
             .args([
                 "--listen",
                 "127.0.0.1:0",

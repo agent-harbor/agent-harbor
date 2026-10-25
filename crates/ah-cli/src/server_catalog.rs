@@ -531,6 +531,7 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     #[test]
+    #[serial_test::parallel(env)]
     fn servers_list_json_omits_credentials() {
         let log = ah_credentials::test_utils::TestLog::new(&format!(
             "servers_list_json_omits_credentials-{}",
@@ -571,6 +572,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn catalog_edit_errors_omit_secret_source_text() {
         let log = ah_credentials::test_utils::TestLog::new(&format!(
             "catalog_edit_errors_omit_secret_source_text-{}",
@@ -618,6 +620,7 @@ mod tests {
     /// window is kept, the entry is re-applied on top of it, and comments and
     /// unrelated keys survive both writes.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_servers_add_remove_keep_a_concurrent_edit_and_comments() {
         let log = ah_credentials::test_utils::TestLog::new(&format!(
             "servers_add_remove_keep_concurrent_edit-{}",
@@ -680,6 +683,7 @@ mod tests {
     /// exposes a torn/partial file even under a concurrent reader hammering the
     /// path across many rewrites.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_servers_add_persists_server_entry_atomically() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.toml");
@@ -766,6 +770,7 @@ mod tests {
 
     /// `ah servers list` surfaces every configured entry.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_servers_list_displays_all_entries() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.toml");
@@ -810,6 +815,7 @@ mod tests {
 
     /// `ah servers remove` drops exactly the named entry and leaves the rest.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_servers_remove_drops_entry() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.toml");
@@ -844,6 +850,7 @@ mod tests {
     /// A catalog mutation signals the local daemon via
     /// `POST /api/v1/config/reload {"subsystems":["servers"]}`.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_servers_mutations_signal_daemon_reload() {
         use axum::{Json, Router, extract::State, routing::post};
 
@@ -917,6 +924,7 @@ mod tests {
     /// `ah servers add --api-key-file <path>` records the reference (no inline
     /// key), and the entry resolves the key from the file.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn add_with_api_key_file_records_the_reference() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.toml");
@@ -951,6 +959,7 @@ mod tests {
 
     /// A key file that does not exist (or is empty) is rejected at add time.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn add_with_missing_or_empty_api_key_file_fails() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.toml");
@@ -984,6 +993,7 @@ mod tests {
     /// target records `api_key_file` and never the secret, and the link stays.
     #[cfg(unix)]
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn add_inline_key_into_symlinked_config_stores_a_key_file() {
         let dir = tempfile::tempdir().unwrap();
         let dotfiles = dir.path().join("dotfiles");
@@ -1040,6 +1050,7 @@ mod tests {
 
     /// A plain (non-symlink) config keeps today's inline behaviour.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn add_inline_key_into_plain_config_stays_inline() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.toml");
@@ -1062,6 +1073,7 @@ mod tests {
     /// would put `keys/` into the checkout: refused, nothing written.
     #[cfg(unix)]
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn add_inline_key_into_folded_config_dir_is_refused() {
         let dir = tempfile::tempdir().unwrap();
         let checkout = dir.path().join("dotfiles/agent-harbor");
@@ -1091,6 +1103,7 @@ mod tests {
     /// inline secret is written (then narrowed to 0600).
     #[cfg(unix)]
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn catalog_writes_keep_mode_unless_inlining_a_secret() {
         use std::os::unix::fs::PermissionsExt as _;
         let dir = tempfile::tempdir().unwrap();

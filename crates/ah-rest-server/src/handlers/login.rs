@@ -1127,6 +1127,7 @@ mod login_capabilities_tests {
     use super::*;
 
     #[test]
+    #[serial_test::parallel(env)]
     fn claude_recommends_setup_token_and_email_channel() {
         let caps = login_capabilities_for("claude");
         assert!(caps.issued_token.available);
@@ -1139,6 +1140,7 @@ mod login_capabilities_tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn chatgpt_offers_totp_not_passkey() {
         // Passkey is withheld until per-provider soft-passkey acceptance is
         // confirmed (M15); TOTP is the confirmed unattended factor (Discovery D2).
@@ -1150,6 +1152,7 @@ mod login_capabilities_tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn no_provider_offers_passkey_until_confirmed() {
         for p in ["chatgpt", "claude", "cursor", "grok", "gemini"] {
             let caps = login_capabilities_for(p);
@@ -1161,6 +1164,7 @@ mod login_capabilities_tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn gemini_is_escalation_first_with_a_notice() {
         let caps = login_capabilities_for("gemini");
         assert!(!caps.keep_signed_in.available);
@@ -1169,6 +1173,7 @@ mod login_capabilities_tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn provider_aliases_normalize() {
         assert_eq!(login_capabilities_for("openai").provider, "chatgpt");
         assert_eq!(login_capabilities_for("anthropic").provider, "claude");
@@ -1177,6 +1182,7 @@ mod login_capabilities_tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn unknown_provider_is_human_always() {
         let caps = login_capabilities_for("some-new-service");
         assert!(!caps.keep_signed_in.available);
@@ -1292,6 +1298,7 @@ mod auto_provision_tests {
     /// request id and scoped to the request's authenticated `--owner` (the tenant
     /// the `/novnc/` proxy later enforces), driving a real Chromium.
     #[test]
+    #[serial_test::parallel(env)]
     fn login_session_args_are_keyed_by_request_id_owner_and_provider() {
         let args = build_login_session_args(
             "42",
@@ -1437,7 +1444,9 @@ mod surface_teardown_tests {
     }
 
     #[tokio::test]
+    #[serial_test::serial(env, login_surface_registry)]
     async fn idle_reap_terminates_the_whole_login_session_tree() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let registry = tempfile::tempdir().expect("registry dir");
         let _registry = EnvGuard::set("AH_LOGIN_SURFACE_REGISTRY_DIR", registry.path());
         // A 1 ms grace makes the spawn-time heartbeat stale almost at once.
@@ -1494,7 +1503,9 @@ mod surface_teardown_tests {
     }
 
     #[tokio::test]
+    #[serial_test::serial(env, login_surface_registry)]
     async fn exited_login_session_reads_as_not_alive_so_heartbeat_respawns_it() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let registry = tempfile::tempdir().expect("registry dir");
         let _registry = EnvGuard::set("AH_LOGIN_SURFACE_REGISTRY_DIR", registry.path());
         let id = "9100002";

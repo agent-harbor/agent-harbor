@@ -319,6 +319,7 @@ mod tests {
     /// skips lock and temporary files, does not follow a symbolic-link cycle
     /// and stops at the depth bound; a rewrite changes the fingerprint.
     #[test]
+    #[serial_test::parallel(env)]
     fn watched_paths_are_bounded_and_skip_links_and_temporary_files() {
         let dir = tempfile::tempdir().expect("tempdir");
         let registry = CredentialsConfig {
@@ -384,6 +385,7 @@ mod tests {
     /// A collector's signed-out verdict holds until the credential files
     /// change or a collector succeeds after it.
     #[test]
+    #[serial_test::parallel(env)]
     fn collector_verdict_holds_until_the_credential_changes() {
         use ah_account_limits::{CollectorOutcome, SignedInState};
         let dir = tempfile::tempdir().expect("tempdir");

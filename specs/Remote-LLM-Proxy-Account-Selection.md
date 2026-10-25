@@ -73,6 +73,10 @@ In order; the first that applies wins:
      proxy host's `[credentials] default-accounts` entry for the agent (a
      preference, never a pin), then the rest;
    - the reason is `only_account` when one candidate is left, else `policy`.
+   - 🚧 Proposed: the proxy host also applies the model-access map and reserve plan of
+     [Credentials-Management.md § Model Access and Reserve Planning](Credentials-Management.md#model-access-and-reserve-planning)
+     (`MAS-AREQ1`) here, through the same planner library; it changes new bindings only, and the
+     opening request may carry a `model` hint for it. Step 5 ignores holds.
 5. **Load fallback.** When every permitted candidate is at the cap, backed
    off or limited, the least-loaded permitted active account is bound
    (ties: preference tier, then name), reason `load_fallback`. Load never

@@ -70,6 +70,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[serial_test::parallel(env)]
     fn every_subscriber_observes_a_published_event_once() {
         let hub = WorkspaceEvents::default();
         let mut first = hub.subscribe();

@@ -155,6 +155,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[serial_test::parallel(env)]
     fn the_socket_comes_from_the_recorders_environment() {
         let env = |pairs: &'static [(&'static str, &'static str)]| {
             move |name: &str| {

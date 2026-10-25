@@ -696,8 +696,9 @@ mod tests {
     /// request owner, and admits the owner (per-request authorization,
     /// Interactive-Login-Requests M2).
     #[test]
-    #[serial_test::serial(login_surface_registry)]
+    #[serial_test::serial(env, login_surface_registry)]
     fn scoped_proxy_rejects_non_owner_and_admits_owner() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let guard = RegistryDirGuard::new();
         guard.write(&owned_wayvnc_entry("42", "tenant-a"));
 
@@ -731,8 +732,9 @@ mod tests {
     /// the tenant middleware resolves (`tenant_ctx.org_id()`), which is the
     /// same value the M5 create handler binds as the request `owner`.
     #[test]
-    #[serial_test::serial(login_surface_registry)]
+    #[serial_test::serial(env, login_surface_registry)]
     fn test_login_surface_authorized_to_request_owner_only() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let guard = RegistryDirGuard::new();
         // The owner is a concrete tenant id (what the authenticated principal
         // resolves to), bound at raise time by the create handler.
@@ -765,8 +767,9 @@ mod tests {
     /// Concurrent requests each resolve to their own surface — a caller scoped to
     /// one request id never reaches another request's surface.
     #[test]
-    #[serial_test::serial(login_surface_registry)]
+    #[serial_test::serial(env, login_surface_registry)]
     fn scoped_proxy_isolates_surfaces_by_request_id() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let guard = RegistryDirGuard::new();
         guard.write(&owned_wayvnc_entry("100", "tenant-a"));
         guard.write(&owned_wayvnc_entry("200", "tenant-b"));
@@ -790,8 +793,9 @@ mod tests {
     /// A surface whose host PID is dead resolves as unavailable even for the
     /// owner — the surface's liveness is honoured.
     #[test]
-    #[serial_test::serial(login_surface_registry)]
+    #[serial_test::serial(env, login_surface_registry)]
     fn scoped_proxy_reports_unavailable_when_host_pid_dead() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let guard = RegistryDirGuard::new();
         let mut entry = owned_wayvnc_entry("7", "tenant-a");
         // A very-high PID that is overwhelmingly unlikely to be live.
@@ -808,6 +812,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn split_leading_segment_extracts_request_id_prefix() {
         assert_eq!(split_leading_segment("42/vnc.html"), ("42", "vnc.html"));
         assert_eq!(split_leading_segment("42/websockify"), ("42", "websockify"));
@@ -817,6 +822,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn accepts_loopback_and_unspecified_authorities() {
         assert!(is_local_authority("127.0.0.1:6080"));
         assert!(is_local_authority("127.1.2.3:6080"));
@@ -830,6 +836,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn rejects_non_loopback_authorities() {
         // Public IPs.
         assert!(!is_local_authority("1.2.3.4:80"));
@@ -855,6 +862,7 @@ mod tests {
     /// `web_client_url` in the remote-view state file would otherwise ride
     /// that path.
     #[test]
+    #[serial_test::parallel(env)]
     fn rejects_userinfo_smuggling_bypass() {
         // Canonical bypass: loopback-looking host, real destination hidden
         // in what looks like a port.

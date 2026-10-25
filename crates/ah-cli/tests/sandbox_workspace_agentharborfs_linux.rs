@@ -1379,7 +1379,9 @@ fn linux_sandbox_agentharborfs_interpose_can_execute_overlay_created_binary() {
 
 /// A freestanding static program (no dynamic loader, so the interpose shim
 /// is never loaded into it) that creates `static-made.txt` in its working
-/// directory with raw syscalls and exits 0.
+/// directory with raw syscalls and exits 0. x86-64 assembly, so only the
+/// x86-64 test below builds it.
+#[cfg(target_arch = "x86_64")]
 const STATIC_WRITER: &str = r#"
 /* SPDX-License-Identifier: AGPL-3.0-only */
 static long sys3(long n, long a, long b, long c) {
@@ -1407,6 +1409,7 @@ __asm__(".globl _start\n.type _start,@function\n_start:\n"
         "  xor %rbp,%rbp\n  and $-16,%rsp\n  call start_main\n");
 "#;
 
+#[cfg(target_arch = "x86_64")]
 fn build_static_writer(dir: &Path) -> Option<PathBuf> {
     let src = dir.join("static_writer.c");
     let bin = dir.join("static-writer");

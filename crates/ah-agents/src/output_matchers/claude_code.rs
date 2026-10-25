@@ -338,6 +338,7 @@ mod tests {
 
     /// Verifies tool start detection with various Claude Code patterns.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_claude_code_output_matcher_tool_start() {
         let matcher = ClaudeCodeOutputMatcher::new();
 
@@ -384,6 +385,7 @@ mod tests {
 
     /// Verifies tool end detection with Claude Code patterns.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_claude_code_output_matcher_tool_end() {
         let matcher = ClaudeCodeOutputMatcher::new();
 
@@ -405,6 +407,7 @@ mod tests {
 
     /// Verifies indicator position finding with terminal state.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_claude_code_output_matcher_indicator_position() {
         let matcher = ClaudeCodeOutputMatcher::new();
         let mut terminal = TerminalState::new(24, 80);
@@ -455,6 +458,7 @@ mod tests {
 
     /// Verifies indicator falls back when no empty line is found.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_claude_code_output_matcher_indicator_fallback() {
         let matcher = ClaudeCodeOutputMatcher::with_max_search_lines(2);
         let mut terminal = TerminalState::new(24, 80);
@@ -477,6 +481,7 @@ mod tests {
 
     /// Verifies status line detection.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_claude_code_is_status_line() {
         assert!(ClaudeCodeOutputMatcher::is_status_line("⏺ Processing"));
         assert!(ClaudeCodeOutputMatcher::is_status_line("✓ Done"));
@@ -490,6 +495,7 @@ mod tests {
 
     /// Verifies agent type is correctly returned.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_claude_code_output_matcher_agent_type() {
         let matcher = ClaudeCodeOutputMatcher::new();
         assert_eq!(matcher.agent_type(), AgentType::ClaudeCode);
@@ -501,6 +507,7 @@ mod tests {
 
     /// Verifies agent message detection with activity indicator.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_claude_code_is_agent_message() {
         let matcher = ClaudeCodeOutputMatcher::new();
 
@@ -529,6 +536,7 @@ mod tests {
 
     /// Verifies agent message detection with ANSI codes.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_claude_code_is_agent_message_with_ansi() {
         let matcher = ClaudeCodeOutputMatcher::new();
 
@@ -541,6 +549,7 @@ mod tests {
 
     /// Verifies message content extraction.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_claude_code_extract_message_content() {
         let matcher = ClaudeCodeOutputMatcher::new();
 
@@ -564,6 +573,7 @@ mod tests {
 
     /// Verifies tool output detection.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_claude_code_is_tool_output() {
         let matcher = ClaudeCodeOutputMatcher::new();
 
@@ -585,6 +595,7 @@ mod tests {
 
     /// Verifies activity message detection helper.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_claude_code_is_activity_message() {
         assert!(ClaudeCodeOutputMatcher::is_activity_message("⏺ Processing"));
         assert!(ClaudeCodeOutputMatcher::is_activity_message(
@@ -603,6 +614,7 @@ mod tests {
 
     /// Verifies activity content extraction helper.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_claude_code_extract_activity_content() {
         assert_eq!(
             ClaudeCodeOutputMatcher::extract_activity_content("⏺ Hello world"),
@@ -631,6 +643,7 @@ mod tests {
 
     /// Verifies indented output detection helper.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_claude_code_is_indented_output() {
         // 2+ spaces counts as indented
         assert!(ClaudeCodeOutputMatcher::is_indented_output("  Two spaces"));
@@ -649,6 +662,7 @@ mod tests {
 
     /// Test message detection with unicode content.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_claude_code_message_detection_unicode() {
         let matcher = ClaudeCodeOutputMatcher::new();
 

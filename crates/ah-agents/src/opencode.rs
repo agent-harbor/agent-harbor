@@ -117,6 +117,73 @@ pub fn provider_env_keys(provider: &str) -> &'static [&'static str] {
     }
 }
 
+/// The warning a one-shot OpenCode launch with no provider credential prints
+/// (`specs/CLI/direct-launchers.md` § "One-shot launches fail fast"). Not a
+/// refusal: with none, OpenCode 1.19 uses the OpenCode Zen free models, which
+/// is a valid setup, but a slow network turn then prints nothing for a long
+/// time, which the first fleet matrix measured as "no output in 300 s".
+pub const NO_PROVIDER_CREDENTIAL_WARNING: &str = "ah: warning: opencode has no provider \
+     credential (checked OPENCODE_AUTH_CONTENT, OpenCode's auth.json and the provider API-key \
+     variables); it will use OpenCode Zen free models over the network";
+
+/// Whether an OpenCode launch built from `config` has a provider credential
+/// or a provider of its own: `OPENCODE_AUTH_CONTENT` (a projected stored
+/// account), an `auth.json` with an entry in the data directory OpenCode
+/// reads, a non-placeholder key in one of the providers' key variables
+/// ([`provider_env_keys`]), or a configured endpoint (`--llm-api`,
+/// `OPENCODE_CONFIG_CONTENT`).
+///
+/// Provider settings in OpenCode's `opencode.json` files are not inspected,
+/// so a configuration that names a provider key there still gets the warning
+/// this feeds; it says what was checked.
+pub fn launch_has_provider_credential(config: &AgentLaunchConfig) -> bool {
+    let launch_env = |key: &str| {
+        config
+            .env_vars
+            .iter()
+            .rev()
+            .find(|(name, _)| name == key)
+            .map(|(_, value)| value.clone())
+            .or_else(|| std::env::var(key).ok())
+            .filter(|value| !value.trim().is_empty())
+    };
+    if config.api_server.is_some()
+        || launch_env(AUTH_CONTENT_ENV).is_some()
+        || launch_env("OPENCODE_CONFIG_CONTENT").is_some()
+    {
+        return true;
+    }
+    let has_key = [
+        "openai",
+        "anthropic",
+        "google",
+        "xai",
+        "openrouter",
+        "opencode",
+    ]
+    .iter()
+    .flat_map(|provider| provider_env_keys(provider).iter())
+    .any(|key| {
+        config.credential_for_var("opencode", key).is_some()
+            || launch_env(key)
+                .is_some_and(|value| !crate::llm_credentials::is_known_placeholder_api_key(&value))
+    });
+    if has_key {
+        return true;
+    }
+    let data_dir = match launch_env("XDG_DATA_HOME") {
+        Some(data_home) if !config.uses_isolated_home() => {
+            ah_core::agent_paths::opencode_data_dir_under_data_home(Path::new(&data_home))
+        }
+        _ => config.home_dir.join(ah_core::agent_paths::opencode_data_dir_relative()),
+    };
+    std::fs::read_to_string(data_dir.join("auth.json"))
+        .ok()
+        .and_then(|content| serde_json::from_str::<serde_json::Value>(&content).ok())
+        .and_then(|value| value.as_object().map(|entries| !entries.is_empty()))
+        .unwrap_or(false)
+}
+
 /// Whether `entry` is one `auth.json` entry as OpenCode decodes it: an `api`
 /// key, an `oauth` login or a `wellknown` token.
 fn is_native_auth_entry(entry: &serde_json::Value) -> bool {
@@ -605,21 +672,12 @@ impl AgentExecutor for OpenCode {
     async fn detect_version(&self) -> AgentResult<AgentVersion> {
         debug!("Detecting OpenCode version");
 
-        let output = crate::binary_resolver::agent_command(&self.binary_path)
-            .arg("--version")
-            .kill_on_drop(true)
-            .output()
-            .await
-            .map_err(|e| {
-                if e.kind() == std::io::ErrorKind::NotFound {
-                    AgentError::AgentNotFound(self.binary_path.clone())
-                } else {
-                    AgentError::VersionDetectionFailed(format!(
-                        "Failed to execute version command: {}",
-                        e
-                    ))
-                }
-            })?;
+        // Bounded, with the probe's process group killed on timeout
+        // (`crate::installed_version::detect_version_output`).
+        let mut command = crate::binary_resolver::agent_command(&self.binary_path);
+        command.arg("--version");
+        let output =
+            crate::installed_version::detect_version_output(command, &self.binary_path).await?;
 
         let stdout = String::from_utf8_lossy(&output.stdout);
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -838,14 +896,20 @@ impl AgentExecutor for OpenCode {
         }
 
         // Configure stdio - inherit from parent for interactive mode (PTY),
-        // pipe for non-interactive scripting
+        // pipe the output for non-interactive scripting.
+        //
+        // Stdin is never a pipe nobody closes: `opencode run` reads stdin to
+        // its end whenever it is not a terminal (OpenCode 1.19.0's bundled
+        // `run`: `process.stdin.isTTY ? void 0 : await Bun.stdin.text()`), and
+        // appends it to the message. A pipe a caller holds open would stall the
+        // launch before its first request (HL11). The prompt travels in argv.
         use std::process::Stdio;
         if config.interactive {
             cmd.stdin(Stdio::inherit());
             cmd.stdout(Stdio::inherit());
             cmd.stderr(Stdio::inherit());
         } else {
-            cmd.stdin(Stdio::piped());
+            cmd.stdin(Stdio::null());
             cmd.stdout(Stdio::piped());
             cmd.stderr(Stdio::piped());
         }
@@ -1045,6 +1109,7 @@ mod tests {
             monitor_bootstrap: None,
             passthrough_args: Vec::new(),
             resumed_session_file: None,
+            credential_helpers_disabled: false,
         }
     }
 
@@ -1054,6 +1119,7 @@ mod tests {
 
     /// Verifies credential_paths includes opencode auth.json.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_credential_paths() {
         let paths = credential_paths();
         assert!(paths.contains(&PathBuf::from(".local/share/opencode/auth.json")));
@@ -1061,6 +1127,7 @@ mod tests {
 
     /// Verifies config_paths includes both opencode config file variants.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_config_paths() {
         let paths = config_paths();
         assert!(paths.contains(&PathBuf::from(".config/opencode/.opencode.json")));
@@ -1069,6 +1136,7 @@ mod tests {
 
     /// Verifies state_paths includes OpenCode's model selection state.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_state_paths() {
         let paths = state_paths();
         assert!(paths.contains(&PathBuf::from(".local/state/opencode/model.json")));
@@ -1076,6 +1144,7 @@ mod tests {
 
     /// Verifies opencode data directory created in session home.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_prepare_session_opencode_home_creates_directory() {
         let temp = TempDir::new().unwrap();
         let session_home = temp.path();
@@ -1091,6 +1160,7 @@ mod tests {
 
     /// Verifies agent name returns "opencode".
     #[test]
+    #[serial_test::parallel(env)]
     fn test_opencode_name() {
         let agent = OpenCode::new();
         assert_eq!(agent.name(), "opencode");
@@ -1156,6 +1226,132 @@ mod tests {
             Some(&work_dir),
             "the TUI keeps its project directory: {args:?}"
         );
+    }
+
+    /// HL11: a non-interactive `opencode run` never waits on its stdin. The
+    /// stand-in reads stdin to its end, as `opencode run` does when stdin is
+    /// not a terminal, while this test keeps every handle it was given; the
+    /// stand-in must still finish at once. Fails with `Stdio::piped()`
+    /// restored for stdin: the read blocks until the timeout.
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn non_interactive_run_gets_a_closed_stdin() {
+        use std::os::unix::fs::PermissionsExt as _;
+        use tokio::io::AsyncReadExt as _;
+
+        let home = TempDir::new().unwrap();
+        let work = TempDir::new().unwrap();
+        let stand_in = home.path().join("opencode");
+        std::fs::write(
+            &stand_in,
+            "#!/bin/sh\ncat >/dev/null\necho stdin-reached-eof\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&stand_in, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let agent = OpenCode {
+            binary_path: stand_in.to_string_lossy().into_owned(),
+        };
+        let mut cmd = agent.prepare_launch(test_config(home.path(), work.path())).await.unwrap();
+        assert!(
+            command_args(&cmd).first().is_some_and(|arg| arg == "run"),
+            "a non-interactive launch runs `opencode run`"
+        );
+        let mut child = cmd.kill_on_drop(true).spawn().expect("spawn the stand-in");
+        let _held_stdin = child.stdin.take();
+        let mut stdout = child.stdout.take().expect("stdout is piped");
+        let mut output = String::new();
+        let read = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            stdout.read_to_string(&mut output),
+        )
+        .await;
+        assert!(
+            read.is_ok() && output.contains("stdin-reached-eof"),
+            "`opencode run` must see the end of its stdin at once (read finished: {}, output \
+             {output:?})",
+            read.is_ok()
+        );
+    }
+
+    /// HL11: the one-shot warning's condition. A launch with nothing (or only
+    /// a placeholder key) has no provider credential; a projected account, an
+    /// `auth.json` entry, a provider key or an endpoint of its own does.
+    #[tokio::test]
+    #[serial_test::serial(env)]
+    async fn provider_credential_is_found_where_opencode_reads_it() {
+        use crate::test_support::EnvVarGuard;
+
+        let home = TempDir::new().unwrap();
+        let work = TempDir::new().unwrap();
+        let mut guards = vec![
+            EnvVarGuard::remove(AUTH_CONTENT_ENV),
+            EnvVarGuard::remove("OPENCODE_CONFIG_CONTENT"),
+            EnvVarGuard::remove("XDG_DATA_HOME"),
+        ];
+        for provider in [
+            "openai",
+            "anthropic",
+            "google",
+            "xai",
+            "openrouter",
+            "opencode",
+        ] {
+            for key in provider_env_keys(provider) {
+                guards.push(EnvVarGuard::remove(*key));
+            }
+        }
+        let bare = || {
+            let mut config = test_config(home.path(), work.path());
+            config.api_server = None;
+            config.api_key = None;
+            config.model = None;
+            config
+        };
+        assert!(!launch_has_provider_credential(&bare()), "nothing at all");
+
+        let mut placeholder = bare();
+        placeholder.env_vars.push(("OPENAI_API_KEY".into(), "test-api-key".into()));
+        assert!(
+            !launch_has_provider_credential(&placeholder),
+            "a placeholder is no credential"
+        );
+
+        let mut key = bare();
+        key.env_vars.push(("ANTHROPIC_API_KEY".into(), "fixture-anthropic-key".into()));
+        assert!(launch_has_provider_credential(&key), "a provider key");
+
+        let mut projected = bare();
+        projected.env_vars.push((
+            AUTH_CONTENT_ENV.into(),
+            r#"{"openai":{"type":"api","key":"fixture"}}"#.into(),
+        ));
+        assert!(
+            launch_has_provider_credential(&projected),
+            "a projected account"
+        );
+
+        let mut endpoint = bare();
+        endpoint.api_server = Some("http://127.0.0.1:9/v1".into());
+        assert!(launch_has_provider_credential(&endpoint), "--llm-api");
+
+        let auth = home.path().join(ah_core::agent_paths::opencode_data_dir_relative());
+        std::fs::create_dir_all(&auth).unwrap();
+        std::fs::write(auth.join("auth.json"), "{}").unwrap();
+        assert!(
+            !launch_has_provider_credential(&bare()),
+            "an empty auth.json"
+        );
+        std::fs::write(
+            auth.join("auth.json"),
+            r#"{"openai":{"type":"api","key":"fixture"}}"#,
+        )
+        .unwrap();
+        assert!(
+            launch_has_provider_credential(&bare()),
+            "an auth.json entry"
+        );
+        drop(guards);
     }
 
     /// A custom `--llm-api` endpoint serving a bare model name (no `provider/`
@@ -1327,6 +1523,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_opencode_snapshot_plugin_uses_structured_spawn_with_label() {
         let work = TempDir::new().unwrap();
         let agent = OpenCode {
@@ -1363,6 +1560,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_opencode_snapshot_command_argv_removes_stderr_redirection() {
         let (command, args) = snapshot_command_argv(
             "ah agent fs snapshot --recorder-socket /tmp/recorder.sock 2>/dev/null",
@@ -1384,6 +1582,7 @@ mod tests {
 
     /// Verifies config directory is ~/.config/opencode under home.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_opencode_config_dir() {
         let agent = OpenCode::new();
         let home = PathBuf::from("/home/user");
@@ -1393,6 +1592,7 @@ mod tests {
 
     /// Verifies state directory is ~/.local/share/opencode under home.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_opencode_state_dir() {
         let agent = OpenCode::new();
         let home = PathBuf::from("/home/user");
@@ -1402,6 +1602,7 @@ mod tests {
 
     /// Verifies version parsing from "opencode X.Y.Z" format.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_opencode_parse_version() {
         let output = "opencode 0.6.3";
         let result = OpenCode::parse_version(output);
@@ -1412,6 +1613,7 @@ mod tests {
 
     /// Verifies version parsing from bare version number string.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_opencode_parse_version_simple() {
         let output = "0.6.3";
         let result = OpenCode::parse_version(output);
@@ -1422,6 +1624,7 @@ mod tests {
 
     /// Verifies version parsing from "vX.Y.Z" format.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_opencode_parse_version_with_v_prefix() {
         let output = "v0.6.3";
         let result = OpenCode::parse_version(output);
@@ -1432,6 +1635,7 @@ mod tests {
 
     /// Verifies version parsing fails gracefully on invalid output.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_opencode_parse_version_invalid() {
         let output = "invalid version output";
         let result = OpenCode::parse_version(output);
@@ -1440,6 +1644,7 @@ mod tests {
 
     /// Verifies credential_paths returns expected paths via trait method.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_opencode_credential_paths_trait() {
         let agent = OpenCode::new();
         let paths = agent.credential_paths();
@@ -1448,6 +1653,7 @@ mod tests {
 
     /// Verifies API key extraction from auth.json with direct api_key.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_extract_api_key_direct() {
         let auth_json = r#"{"api_key": "test-api-key-12345"}"#;
         let result = OpenCode::extract_api_key_from_auth(auth_json);
@@ -1457,6 +1663,7 @@ mod tests {
 
     /// Verifies API key extraction from auth.json with provider-specific key.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_extract_api_key_provider_specific() {
         let auth_json = r#"{"anthropic": {"api_key": "sk-ant-test-key"}}"#;
         let result = OpenCode::extract_api_key_from_auth(auth_json);
@@ -1466,6 +1673,7 @@ mod tests {
 
     /// Verifies None returned when no API key found in auth.json.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_extract_api_key_missing() {
         let auth_json = r#"{"some_other_field": "value"}"#;
         let result = OpenCode::extract_api_key_from_auth(auth_json);
@@ -1475,6 +1683,7 @@ mod tests {
 
     /// Verifies error returned for invalid JSON.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_extract_api_key_invalid_json() {
         let auth_json = "not valid json";
         let result = OpenCode::extract_api_key_from_auth(auth_json);

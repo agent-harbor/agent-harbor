@@ -378,7 +378,8 @@ DESCRIPTION
 
   On the remote LLM proxy's credential store (a store whose `llm-proxy-store.json`, written
   by `llm-api-proxy serve-remote`, names this host's vault device), `add` and `import` of a
-  Codex ChatGPT login or a `grok login` OIDC login take the login into custody instead of
+  Codex ChatGPT login, a `grok login` OIDC login, an Amp OAuth login or Claude Code's
+  claude.ai login (`claudeAiOauth`; decision Q40) take the login into custody instead of
   sealing it: they retire the other local copies (a native file such as `~/.codex/auth.json`
   only after a per-file confirmation on the terminal; without a terminal nothing is stored
   and the command exits non-zero listing the files), write a holder record into the account
@@ -388,6 +389,11 @@ DESCRIPTION
   `--json`, the output adds `"held": true`. Never retire a Codex copy with `codex logout`:
   it revokes the login at the provider
   ([Remote-LLM-Proxy-Held-Login-Custody.md § How a login reaches the proxy host](../Remote-LLM-Proxy-Held-Login-Custody.md#how-a-login-reaches-the-proxy-host)).
+  For Claude Code the copy retired is the `claudeAiOauth` entry of its `.credentials.json`
+  (`$CLAUDE_SECURESTORAGE_CONFIG_DIR`, `$CLAUDE_CONFIG_DIR`, `~/.claude`, `~/.config/claude`),
+  whose other logins (`mcpOAuth`) stay; on a macOS proxy host custody of it is refused, because
+  Claude Code keeps the login in the login Keychain, which Agent Harbor never modifies. A Claude
+  API key or setup token is stored as before.
 
   `import opencode` reads OpenCode's logins as OpenCode does: `OPENCODE_AUTH_CONTENT` when it
   holds JSON, else `$XDG_DATA_HOME/opencode/auth.json` (default
@@ -426,6 +432,14 @@ DESCRIPTION
   Console login (`opencode console login`) is not imported: it serves organisation
   configuration, not inference, and stays on the device.
 
+  `add cursor` with `CURSOR_API_KEY` set stores that Cursor user API key (`{"CURSOR_API_KEY":
+  …, "token_kind": "issued-token"}`, static and shareable, sealed like any static key) and runs
+  no login; the remote LLM proxy's placeholder is refused. Without it, `add cursor` acquires
+  the Cursor login as before. On the remote LLM proxy host a Cursor key is exchanged for its
+  access token by the proxy itself, and a Cursor login (`import cursor`) is served without
+  custody until its access token expires
+  ([Remote-LLM-Proxy-Cursor.md](../Remote-LLM-Proxy-Cursor.md), decisions Q45-Q46).
+
   `add amp` stores an Amp API key (`sgamp_user_…`, `sgamp_sa_…`): from `AMP_API_KEY`, else
   typed on a terminal without echo; another shape and the remote proxy's placeholder are
   refused. An API key is static and shareable, the recommended fleet credential: it is sealed
@@ -437,7 +451,10 @@ DESCRIPTION
   `~/.local/share/amp/secrets.json`): `apiKey@<server>` and `oauth-refresh-token@<server>`.
   An API key is stored as `add amp` stores it. An OAuth login (`amp login`, WorkOS) rotates
   its refresh token, so, like OpenCode's ChatGPT login, it is imported only on the remote LLM
-  proxy's credential store, which takes it into custody with the WorkOS client id and API URL
+  proxy's credential store, and only for `https://ampcode.com/`: an OAuth login of another
+  server is refused everywhere before anything is fetched or retired, naming why (the proxy
+  serves `ampcode.com` alone, so custody would retire Amp's working copy for a login no session
+  could use). That store takes it into custody with the WorkOS client id and API URL
   the server's `GET <server>/api/auth/oauth-config` names (fetched trusting
   `NODE_EXTRA_CA_CERTS`, else `SSL_CERT_FILE`, as Amp does; over TLS only). The API URL
   receives the refresh token at every refresh, so it must be an `https` origin on the server's
@@ -459,6 +476,7 @@ EXAMPLES
   ah credentials add codex "work-codex"
   XAI_API_KEY=xai-... ah credentials add grok "metered-xai"
   ah credentials add cursor --encrypted --passphrase "s3cr3t"
+  CURSOR_API_KEY=key_... ah credentials add cursor fleet-cursor
   ah credentials import claude work-claude
   ah credentials import grok work-grok
   ah credentials import opencode work

@@ -134,6 +134,7 @@ mod tests {
 
     /// Verifies stdio transport requires command field.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_validate_stdio_requires_command() {
         let server = McpServerConfig {
             name: "test".to_string(),
@@ -152,6 +153,7 @@ mod tests {
 
     /// Verifies HTTP transport requires url field.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_validate_http_requires_url() {
         let server = McpServerConfig {
             name: "test".to_string(),
@@ -170,6 +172,7 @@ mod tests {
 
     /// Verifies stdio transport rejects url field.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_validate_stdio_no_url() {
         let server = McpServerConfig {
             name: "test".to_string(),
@@ -188,6 +191,7 @@ mod tests {
 
     /// Verifies HTTP transport rejects command field.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_validate_http_no_command() {
         let server = McpServerConfig {
             name: "test".to_string(),
@@ -206,6 +210,7 @@ mod tests {
 
     /// Verifies MCP config file load and write operations.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_load_and_write_config_file() {
         // Create a config file
         let mut temp_file = NamedTempFile::new().unwrap();
@@ -258,6 +263,7 @@ mod tests {
 
     /// Verifies config preserves all fields through save/load cycle.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_config_roundtrip() {
         let servers = vec![
             McpServerConfig {
@@ -310,6 +316,7 @@ mod tests {
 
     /// Verifies "local" transport type works like stdio for Copilot CLI.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_local_transport_type() {
         // Test that "local" transport type (Copilot CLI naming) works like "stdio"
         let server = McpServerConfig {
@@ -335,6 +342,7 @@ mod tests {
 
     /// Verifies tools field preserved through serialization.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_tools_field_preserved() {
         // Test that the tools field (GitHub Copilot CLI extension) is preserved
         let mut temp_file = NamedTempFile::new().unwrap();
@@ -383,6 +391,7 @@ mod tests {
 
     /// Verifies merge_and_write_mcp_config preserves existing and adds new servers.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_merge_and_write_config_file() {
         let temp_file = NamedTempFile::new().unwrap();
         let config_json = r#"{

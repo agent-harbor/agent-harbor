@@ -368,6 +368,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn drag_waypoints_drop_the_endpoints_repeats_and_stay_on_the_desktop() {
         let path = vec![
             point(10.0, 10.0, 0),
@@ -382,6 +383,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn drag_waypoints_are_thinned_to_guiassert_s_limit() {
         let path: Vec<PathPoint> =
             (0..3000).map(|i| point(i as f32 % 1280.0, (i / 1280) as f32, i)).collect();
@@ -391,6 +393,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn a_typo_is_another_character_of_the_same_class() {
         let mut rng = rand::rngs::StdRng::seed_from_u64(7);
         for intended in ['a', 'Q', '5'] {
@@ -404,6 +407,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn the_cadence_backend_hint_decides_on_the_cli_transport() {
         let cli = GuiAssert::new(ah_desktop_guiassert::GuiAssertConfig::new(
             "guiassert",
@@ -433,7 +437,9 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(env)]
     fn the_pointer_is_remembered_per_plain_session_name_only() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let dir = tempfile::tempdir().unwrap();
         // SAFETY: nextest runs each test in its own process, so nothing
         // else reads the environment concurrently; the metadata directory is
@@ -459,7 +465,9 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    #[serial_test::serial(env)]
     fn a_pointer_directory_open_to_others_is_not_used() {
+        let _env = crate::test_env::EnvSnapshot::take();
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         // SAFETY: this test process's only environment mutation (nextest

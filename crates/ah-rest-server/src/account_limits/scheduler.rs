@@ -1950,6 +1950,7 @@ mod tests {
     /// interval schedules reset + 30 s; an idle account below 50 % gets
     /// 2 hours, and its freshness budget becomes 4 hours.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_scheduler_shortens_interval_near_limit_and_targets_reset() {
         let far = Some(NOW + 3 * 24 * HOUR);
         let reset = NOW + 20 * MINUTE;

@@ -175,6 +175,7 @@ fn from(name: &str, argv: &[&str], sp: StartingPointRequest) -> CreateSandboxJob
 }
 
 #[tokio::test]
+#[serial_test::parallel(env)]
 async fn job_runs_in_a_private_branch_and_never_writes_the_starting_point() {
     let fx = Fixture::new();
     let points = tempfile::tempdir().unwrap();
@@ -258,6 +259,7 @@ async fn job_runs_in_a_private_branch_and_never_writes_the_starting_point() {
 }
 
 #[tokio::test]
+#[serial_test::parallel(env)]
 async fn destroy_ttl_and_restart_reconcile_drop_the_branch_and_keep_the_starting_point() {
     let fx = Fixture::new();
     let points = tempfile::tempdir().unwrap();
@@ -330,6 +332,7 @@ async fn destroy_ttl_and_restart_reconcile_drop_the_branch_and_keep_the_starting
 }
 
 #[tokio::test]
+#[serial_test::parallel(env)]
 async fn cleanup_token_alone_drops_the_branch() {
     let fx = Fixture::new();
     let points = tempfile::tempdir().unwrap();
@@ -378,6 +381,7 @@ async fn cleanup_token_alone_drops_the_branch() {
 }
 
 #[tokio::test]
+#[serial_test::parallel(env)]
 async fn unresolvable_starting_points_are_rejected_without_a_ledger_entry() {
     let fx = Fixture::new();
     let points = tempfile::tempdir().unwrap();
@@ -445,6 +449,7 @@ async fn unresolvable_starting_points_are_rejected_without_a_ledger_entry() {
 }
 
 #[tokio::test]
+#[serial_test::parallel(env)]
 async fn without_a_branching_provider_starting_points_are_refused_and_not_advertised() {
     let fx = Fixture::new();
     let m = manager_with(

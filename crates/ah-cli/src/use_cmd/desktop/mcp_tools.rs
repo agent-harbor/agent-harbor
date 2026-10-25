@@ -864,6 +864,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_all_spec_tools_have_definitions() {
         let tools = desktop_mcp_tools();
         let expected = [
@@ -918,6 +919,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_tool_definitions_have_valid_schemas() {
         let tools = desktop_mcp_tools();
         for tool in &tools {
@@ -941,6 +943,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_mcp_input_to_request_get_tree() {
         let input = serde_json::json!({"app": "Firefox", "max_depth": 5});
         let req = mcp_input_to_request("desktop_get_tree", &input).unwrap();
@@ -954,6 +957,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_mcp_input_to_request_click() {
         let input = serde_json::json!({"x": 100, "y": 200, "button": "right"});
         let req = mcp_input_to_request("desktop_click", &input).unwrap();
@@ -970,6 +974,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_mcp_input_to_request_missing_required() {
         let input = serde_json::json!({});
         assert!(mcp_input_to_request("desktop_get_element", &input).is_err());
@@ -978,12 +983,14 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_mcp_input_to_request_unknown_tool() {
         let input = serde_json::json!({});
         assert!(mcp_input_to_request("unknown_tool", &input).is_err());
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_mcp_input_to_request_list_apps() {
         let input = serde_json::json!({});
         let req = mcp_input_to_request("desktop_list_apps", &input).unwrap();
@@ -991,6 +998,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_mcp_input_to_request_launch() {
         let input = serde_json::json!({"command": "firefox", "args": ["--new-window"]});
         let req = mcp_input_to_request("desktop_launch", &input).unwrap();
@@ -1004,6 +1012,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_mcp_input_to_request_drag() {
         let input = serde_json::json!({"from": [10, 20], "to": [300, 400]});
         let req = mcp_input_to_request("desktop_drag", &input).unwrap();
@@ -1025,6 +1034,7 @@ mod tests {
     /// however well the execution path works — and it has to declare all three
     /// filters, or a client can only ask for the unfiltered listing.
     #[test]
+    #[serial_test::parallel(env)]
     fn desktop_windows_is_declared_with_every_cli_filter() {
         let tool = desktop_mcp_tools()
             .into_iter()
@@ -1052,6 +1062,7 @@ mod tests {
     /// that advertises `--workspace` while the mapping drops it is worse than
     /// not offering it: the client's filter silently does nothing.
     #[test]
+    #[serial_test::parallel(env)]
     fn desktop_windows_forwards_every_cli_filter() {
         let input = serde_json::json!({
             "app": "Fixture",
@@ -1072,6 +1083,7 @@ mod tests {
     /// The unfiltered call is the common one, and `focused` must default to
     /// *false* rather than to "whatever `as_bool` did with a missing key".
     #[test]
+    #[serial_test::parallel(env)]
     fn desktop_windows_defaults_to_the_unfiltered_listing() {
         let req = mcp_input_to_tool_request("desktop_windows", &serde_json::json!({})).unwrap();
         assert_eq!(
@@ -1089,6 +1101,7 @@ mod tests {
     /// an error — otherwise a typo'd tool name would arrive at the executor as
     /// some plausible request.
     #[test]
+    #[serial_test::parallel(env)]
     fn the_tool_request_seam_still_rejects_an_unknown_tool() {
         let err = mcp_input_to_tool_request("desktop_teleport", &serde_json::json!({}))
             .expect_err("an unknown tool must not map to a request");
@@ -1102,6 +1115,7 @@ mod tests {
     /// [`mcp_input_to_request`] unchanged, so the seam adds a tool rather than
     /// forking the mapping.
     #[test]
+    #[serial_test::parallel(env)]
     fn the_tool_request_seam_delegates_the_shared_vocabulary() {
         let input = serde_json::json!({"app": "firefox", "max_depth": 3});
         assert_eq!(
@@ -1115,6 +1129,7 @@ mod tests {
     /// every other request has — an untagged blob would read as a different
     /// kind of object in the one place both appear.
     #[test]
+    #[serial_test::parallel(env)]
     fn the_windows_request_serializes_with_a_command_tag() {
         let req = mcp_input_to_tool_request(
             "desktop_windows",
@@ -1130,6 +1145,7 @@ mod tests {
     /// Roundtrip: for each tool definition, build a sample MCP input,
     /// convert to DesktopRequest, and verify the tool name matches.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_mcp_roundtrip_tool_names() {
         let tools = desktop_mcp_tools();
         let sample_inputs: Vec<(&str, serde_json::Value)> = vec![
@@ -1189,6 +1205,7 @@ mod tests {
     // -----------------------------------------------------------------
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_mcp_input_to_request_type_with_cadence() {
         use ah_domain_types::desktop_cadence::{TypingBackend, TypingPreset};
 
@@ -1216,6 +1233,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_mcp_input_to_request_type_without_cadence_stays_none() {
         // Backward compatibility: a `desktop_type` call without the
         // `cadence` field must continue to work and produce
@@ -1229,6 +1247,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_mcp_input_to_request_type_invalid_cadence_errors() {
         // Garbage in the cadence field must produce an error, not a
         // silent fallback — the spec is explicit that the cadence
@@ -1239,6 +1258,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_mcp_input_to_request_click_with_motion() {
         use ah_domain_types::desktop_cadence::MousePreset;
 
@@ -1263,6 +1283,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_mcp_input_to_request_drag_with_motion() {
         use ah_domain_types::desktop_cadence::MouseCurve;
 
@@ -1287,6 +1308,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_mcp_input_to_request_click_invalid_motion_errors() {
         let input = serde_json::json!({"x": 0, "y": 0, "motion": "garbage"});
         let res = mcp_input_to_request("desktop_click", &input);
@@ -1318,6 +1340,7 @@ mod tests {
     /// tools exist, with the count checked first: a filter that matched nothing
     /// would otherwise satisfy "every one of them requires a session".
     #[test]
+    #[serial_test::parallel(env)]
     fn every_remote_view_tool_requires_a_session() {
         let tools = declared_remote_view_tools();
         assert!(
@@ -1363,6 +1386,7 @@ mod tests {
     /// client is told it must name a session and the server acts as if it had
     /// not.
     #[test]
+    #[serial_test::parallel(env)]
     fn a_remote_view_call_without_a_session_is_refused() {
         // `start` is given every *other* required field, so what is being
         // measured is the missing session and not the missing endpoint.
@@ -1393,6 +1417,7 @@ mod tests {
     /// `a_remote_view_call_without_a_session_is_refused` green and turns this
     /// one red.
     #[test]
+    #[serial_test::parallel(env)]
     fn a_blank_remote_view_session_is_refused_rather_than_defaulted() {
         for blank in ["", "   ", "\t\n"] {
             for tool in declared_remote_view_tools() {
@@ -1424,6 +1449,7 @@ mod tests {
     /// mapping. A schema that advertises `--provider` while the mapping drops it
     /// silently starts RustDesk for a caller who asked for wayvnc.
     #[test]
+    #[serial_test::parallel(env)]
     fn remote_view_start_forwards_every_cli_flag() {
         use ah_domain_types::remote_view::RemoteViewProvider;
 
@@ -1449,6 +1475,7 @@ mod tests {
     /// An unknown provider is an error at the boundary rather than a silent
     /// fallback to RustDesk — the same discipline the cadence/motion fields get.
     #[test]
+    #[serial_test::parallel(env)]
     fn remote_view_start_refuses_an_unknown_provider() {
         let input = serde_json::json!({
             "session": "d-abc",
@@ -1463,6 +1490,7 @@ mod tests {
     /// The tool name each request reports is the tool that produced it, so the
     /// `mcp_exec` refusal arm names the verb rather than "this request".
     #[test]
+    #[serial_test::parallel(env)]
     fn the_remote_view_requests_report_their_own_tool_names() {
         for tool in ["desktop_remote_view_stop", "desktop_remote_view_status"] {
             let req = mcp_input_to_request(tool, &serde_json::json!({"session": "d-1"})).unwrap();

@@ -1732,6 +1732,7 @@ mod tests {
     /// reconcile/reaper behaviour is covered by the M3 verification suite in
     /// `crates/ah-cli/tests/reconciler_m3.rs`.
     #[test]
+    #[serial_test::parallel(env)]
     fn age_since_parses_schema_timestamps() {
         let now = ah_local_db::instance_leases::now_iso8601_pub();
         let age = age_since(&now).expect("parse");
@@ -1768,6 +1769,7 @@ mod tests {
     /// A's instance from being reaped. A single-user deployment has one
     /// organization and reads the id's only row whatever label it carries.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn presence_liveness_reads_only_the_lease_orgs_row() {
         use ah_rest_server::config::DeploymentMode;
         use ah_rest_server::executor_presence::{
@@ -1798,6 +1800,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial_test::parallel(env)]
     async fn resolves_nomad_orchestrator_from_tokio_runtime() {
         static IDS: &[&str] = &["nomad-job"];
 

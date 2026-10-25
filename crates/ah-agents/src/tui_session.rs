@@ -448,6 +448,7 @@ mod tests {
 
     /// Verifies default config has expected PTY size and protocol.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_config_default() {
         let config = TuiSessionConfig::default();
         assert_eq!(config.pty_cols, 120);
@@ -458,6 +459,7 @@ mod tests {
 
     /// Verifies builder pattern configures all TUI session options.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_config_builder() {
         let command = AcpLaunchCommand::from_command_string("opencode").unwrap();
         let config = TuiSessionConfig::builder()
@@ -479,6 +481,7 @@ mod tests {
 
     /// Verifies TUI session creation with ID and initial state.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_session_creation() {
         let config = TuiSessionConfig::default();
         let session = TuiAcpSession::new("tui-test".to_string(), config);
@@ -492,6 +495,7 @@ mod tests {
 
     /// Verifies TUI config converts to ACP session config correctly.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_config_to_acp_session_config() {
         let command = AcpLaunchCommand::from_command_string("opencode").unwrap();
         let tui_config = TuiSessionConfig::builder()
@@ -517,6 +521,7 @@ mod tests {
 
     /// Verifies builder defaults match TuiSessionConfig::default().
     #[test]
+    #[serial_test::parallel(env)]
     fn test_builder_defaults() {
         let config = TuiSessionConfig::builder().build();
         let defaults = TuiSessionConfig::default();

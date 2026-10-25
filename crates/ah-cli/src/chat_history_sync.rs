@@ -1305,6 +1305,7 @@ mod tests {
     /// reason comes from the code or the error's type; a message that names
     /// another reason changes nothing.
     #[test]
+    #[serial_test::parallel(env)]
     fn reasons_follow_codes_and_types_not_messages() {
         use HostRequest::{Listing, Read};
         let mimic = "Not authenticated: timed out; browser unavailable; AuthenticationFailed";
@@ -1381,11 +1382,13 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn watermark_margin_is_ten_minutes() {
         assert_eq!(WATERMARK_MARGIN.num_seconds(), 600);
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn open_windows() {
         let now = Utc::now();
         let state = |until: Option<String>| BackfillSweepState {

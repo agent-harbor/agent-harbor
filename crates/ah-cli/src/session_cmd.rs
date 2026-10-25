@@ -4745,6 +4745,7 @@ mod tests {
     use clap::FromArgMatches as _;
 
     #[test]
+    #[serial_test::parallel(env)]
     fn session_model_preserves_configured_override_and_ignores_default_sentinel() {
         let log =
             std::env::temp_dir().join(format!("session-model-config-{}.log", uuid::Uuid::new_v4()));
@@ -4788,6 +4789,7 @@ mod tests {
     /// @tag cli
     /// @tag unit
     #[test]
+    #[serial_test::parallel(env)]
     fn test_session_new_resolves_the_agent_from_configuration() {
         let nested = serde_json::json!({
             "default-agents": [
@@ -4915,6 +4917,7 @@ mod tests {
     /// @tag cli
     /// @tag unit
     #[test]
+    #[serial_test::parallel(env)]
     fn a_configured_spelling_is_read_as_a_files_spelling_and_not_the_command_lines() {
         let everything = |_: AgentSoftware| true;
 
@@ -4990,6 +4993,7 @@ mod tests {
     /// @tag cli
     /// @tag unit
     #[test]
+    #[serial_test::parallel(env)]
     fn test_session_new_shares_the_launcher_flag_surface() {
         let longs = |command: clap::Command| -> BTreeSet<String> {
             command
@@ -5051,6 +5055,7 @@ mod tests {
     /// @tag cli
     /// @tag unit
     #[test]
+    #[serial_test::parallel(env)]
     fn test_session_prompt_takes_the_message_as_a_positional_or_a_flag() {
         let parse = |argv: &[&str]| -> std::result::Result<SessionPromptArgs, clap::Error> {
             let matches = SessionPromptArgs::augment_args(clap::Command::new("probe"))
@@ -5104,6 +5109,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn session_list_filters_default_to_bounded_first_page() {
         let args = sample_list_args();
         let filters = session_list_filters(&args);
@@ -5118,6 +5124,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn session_list_filters_all_requests_unbounded_per_page_zero() {
         let mut args = sample_list_args();
         args.all = true;
@@ -5201,6 +5208,7 @@ mod tests {
     /// (`specs/Sub-Session-Reporting.md` § "How the result reaches the
     /// parent"); a session with none shows no outcome column.
     #[test]
+    #[serial_test::parallel(env)]
     fn session_list_rows_carry_the_reported_outcome() {
         let mut session = sample_session();
         assert!(
@@ -5219,6 +5227,7 @@ mod tests {
     /// `ah session show` surfaces a restore by prompt replay with its
     /// warning (`specs/Agent-Time-Travel.md`); a resumed session shows none.
     #[test]
+    #[serial_test::parallel(env)]
     fn session_detail_surfaces_a_replay_reconstruction() {
         let mut session = sample_session();
         assert!(!format_session_detail(&session).contains("Context:"));
@@ -5235,6 +5244,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn format_session_detail_surfaces_every_user_visible_field() {
         let session = sample_session();
         let rendered = format_session_detail(&session);
@@ -5275,6 +5285,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn session_owner_rest_base_url_reads_structured_task_label() {
         let mut session = sample_session();
         assert_eq!(session_owner_rest_base_url(&session), None);
@@ -5296,6 +5307,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn owner_rest_base_url_ignores_qemu_guest_gateway_from_host_loopback() {
         let current = url::Url::parse("http://127.0.0.1:36355/").unwrap();
         let owner = url::Url::parse("http://10.0.2.2:36355/").unwrap();
@@ -5306,6 +5318,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn owner_rest_base_url_allows_qemu_gateway_when_current_target_is_guest_gateway() {
         let current = url::Url::parse("http://10.0.2.2:36355/").unwrap();
         let owner = url::Url::parse("http://10.0.2.2:36355/").unwrap();
@@ -5316,6 +5329,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn owner_rest_base_url_allows_normal_remote_owner_from_host_loopback() {
         let current = url::Url::parse("http://127.0.0.1:36355/").unwrap();
         let owner = url::Url::parse("http://192.0.2.10:36355/").unwrap();
@@ -5326,6 +5340,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn format_session_logs_prints_each_entry_with_timestamp_and_level() {
         let response = SessionLogsResponse {
             items: vec![
@@ -5362,6 +5377,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn format_session_logs_is_empty_for_empty_response() {
         let response = SessionLogsResponse {
             items: vec![],
@@ -5371,6 +5387,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn format_session_timeline_surfaces_moments_and_snapshots() {
         let response = SessionTimelineResponse {
             session_id: "demo-repo/feature".to_string(),
@@ -5477,6 +5494,7 @@ mod tests {
     /// another asserted field. The list is checked against the leaf
     /// JSON-pointer path AND the leaf value to keep the policy explicit.
     #[test]
+    #[serial_test::parallel(env)]
     fn format_session_detail_surfaces_every_rest_leaf_value() {
         let session = sample_session();
         let json = serde_json::to_value(&session).expect("Session serializes");
@@ -5647,6 +5665,7 @@ mod tests {
     /// @tag unit
     /// @spec specs/CLI/session.md
     #[test]
+    #[serial_test::parallel(env)]
     fn test_the_children_projection_reads_parentage_not_the_branch_dag() {
         let sessions = vec![
             child_of("run", &[], SessionStatus::Running),
@@ -5704,6 +5723,7 @@ mod tests {
     /// @tag unit
     /// @spec specs/CLI/session.md
     #[test]
+    #[serial_test::parallel(env)]
     fn test_session_tree_terminates_on_a_cycle() {
         // root -> a -> b -> a. Reachable only by the recursive walk, which is
         // the walk that could run forever.
@@ -5768,6 +5788,7 @@ mod tests {
     /// @tag unit
     /// @spec specs/CLI/session.md
     #[test]
+    #[serial_test::parallel(env)]
     fn a_child_count_that_could_not_be_computed_is_not_zero() {
         assert!(format_session_child_count("run", Some(0)).contains("Children:  0"));
         assert!(format_session_child_count("run", Some(3)).contains("Children:  3"));

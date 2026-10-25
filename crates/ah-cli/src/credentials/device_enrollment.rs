@@ -562,6 +562,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[serial_test::parallel(env)]
     fn fingerprint_prefixes_match_case_and_separator_insensitively() {
         let request = new_enrollment_request(&generate_device(), "d");
         let fp = request.computed_fingerprint();
@@ -574,6 +575,7 @@ mod tests {
     /// A pin too short or not hexadecimal is refused before any request is posted
     /// (the transport points at a closed port: reaching it would be a different error).
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn a_vault_pin_that_is_too_short_is_refused_before_the_network() {
         let dir = tempfile::tempdir().unwrap();
         let mut vault = Vault::open(dir.path().join("credentials"));
@@ -599,6 +601,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn a_short_or_wrong_fingerprint_matches_nothing() {
         let fp = new_enrollment_request(&generate_device(), "d").computed_fingerprint();
         let other = new_enrollment_request(&generate_device(), "e").computed_fingerprint();

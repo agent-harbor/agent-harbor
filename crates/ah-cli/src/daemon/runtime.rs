@@ -3182,8 +3182,9 @@ mod tests {
     /// `QemuKvmOrchestrator`, so hosts without libvirt/cloud-init are
     /// unaffected. An unrelated value is treated as "not gosti".
     #[test]
-    #[serial_test::serial(sandbox_vm_orchestrator_env)]
+    #[serial_test::serial(env, sandbox_vm_orchestrator_env)]
     fn sandbox_vm_orchestrator_selects_gosti_only_on_explicit_opt_in() {
+        let _env = crate::test_env::EnvSnapshot::take();
         for (value, expected) in [
             (Some("gosti"), true),
             (Some("GOSTI"), true),
@@ -3214,6 +3215,7 @@ mod tests {
     /// Packaging.md §_Installed Services vs. Activated Modes_ forbids of an
     /// installer and what the onboarding checkbox exists to obtain.
     #[test]
+    #[serial_test::parallel(env)]
     fn autostart_self_heal_acts_only_on_an_existing_stale_registration() {
         let log =
             create_test_log("autostart_self_heal_acts_only_on_an_existing_stale_registration");
@@ -3282,6 +3284,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn webui_shim_defaults_next_to_configured_pid_file() {
         let dir = tempfile::tempdir().expect("tmpdir");
         let pid_file = dir.path().join("isolated-ah-home").join("daemon.pid");
@@ -3298,6 +3301,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn unified_server_future_remains_send() {
         let log = create_test_log("unified-server-future-remains-send");
         let dir = tempfile::tempdir().expect("tmpdir");
@@ -3354,6 +3358,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn rest_join_result_treats_clean_rest_exit_as_fatal() {
         let log = create_test_log("rest-join-result-treats-clean-rest-exit-as-fatal");
         let handle = tokio::spawn(async { Ok::<(), anyhow::Error>(()) });
@@ -3368,6 +3373,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn executor_presence_tick_loop_reaps_stale_executor() {
         let log = create_test_log("executor-presence-tick-loop-reaps-stale-executor");
         let presence = Arc::new(
@@ -3401,6 +3407,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn rest_join_result_preserves_rest_server_error() {
         let log = create_test_log("rest-join-result-preserves-rest-server-error");
         let handle = tokio::spawn(async {
@@ -3423,6 +3430,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn daemon_pid_cleanup_preserves_successor_pid_file() {
         let log = create_test_log("daemon-pid-cleanup-preserves-successor-pid-file");
         let dir = tempfile::tempdir().expect("tmpdir");
@@ -3452,6 +3460,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn webui_pid_cleanup_preserves_successor_shim() {
         let log = create_test_log("webui-pid-cleanup-preserves-successor-shim");
         let dir = tempfile::tempdir().expect("tmpdir");
@@ -3487,6 +3496,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn resolve_daemon_remote_server_activates_when_configured_and_logged_in() {
         let dir = tempfile::tempdir().expect("tmpdir");
         let config_dir = dir.path().join("config");

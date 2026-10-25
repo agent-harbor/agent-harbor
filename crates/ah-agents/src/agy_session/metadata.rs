@@ -317,6 +317,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn workspace_uris_come_from_fields_1_and_7_only() {
         let blob = encode(&["file:///a/one"], &["file:///a/one", "file:///b/two"]);
         assert_eq!(
@@ -329,6 +330,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn a_blob_that_is_not_the_message_is_a_decode_error() {
         // Field 1 with wire type 0 (varint) where a message is declared.
         assert!(decode_workspace_uris(&[0x08, 0x01]).is_err());
@@ -343,6 +345,7 @@ mod tests {
     /// `/c:/w/p` for a Windows URI on a POSIX host and nothing for a POSIX URI
     /// on Windows.
     #[test]
+    #[serial_test::parallel(env)]
     fn workspace_uris_keep_the_path_form_they_were_written_in() {
         let workspaces = unique_workspaces(vec![
             "file:///c:/w/My%20Project".to_string(),
@@ -393,6 +396,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    #[serial_test::parallel(env)]
     fn database_metadata_is_read_and_deduplicated_by_path() {
         let temp = tempfile::tempdir().unwrap();
         let db = temp.path().join("c.db");
@@ -425,6 +429,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn missing_blob_and_ambiguous_cascade_ids_yield_nothing() {
         let temp = tempfile::tempdir().unwrap();
         let db = temp.path().join("c.db");
@@ -436,6 +441,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn a_corrupt_blob_is_reported_not_ignored() {
         let temp = tempfile::tempdir().unwrap();
         let db = temp.path().join("c.db");
@@ -445,6 +451,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn a_file_that_is_not_a_database_is_an_error() {
         let temp = tempfile::tempdir().unwrap();
         let db = temp.path().join("c.db");

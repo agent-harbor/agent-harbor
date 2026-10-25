@@ -715,6 +715,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn plans_resolve_profile_address_and_channel() {
         let plan = plan_claude_login(
             &claude_account(),
@@ -743,6 +744,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn plans_refuse_before_anything_opens() {
         let refused = |account: Account, args: ClaudeLoginArgs, imap: bool| {
             plan_claude_login(&account, &args, &context(imap)).unwrap_err().to_string()
@@ -840,6 +842,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn a_signed_in_profile_records_the_origin_and_the_expectation() {
         let dir = tempfile::tempdir().expect("tempdir");
         ProfileMetadata {

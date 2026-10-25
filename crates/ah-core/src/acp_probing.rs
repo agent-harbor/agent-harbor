@@ -323,6 +323,7 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    #[serial_test::parallel(env)]
     fn extracts_models_from_standard_acp_model_state() {
         let result = json!({
             "models": {
@@ -352,6 +353,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn extracts_models_from_opencode_config_options() {
         let result = json!({
             "sessionId": "ses_test",

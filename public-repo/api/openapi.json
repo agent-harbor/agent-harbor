@@ -3126,6 +3126,37 @@
           "usd"
         ]
       },
+      "CacheWarmthConfidence": {
+        "type": "string",
+        "description": "How far a warmth estimate's deadline can be trusted.",
+        "enum": [
+          "exact",
+          "estimated",
+          "learned"
+        ]
+      },
+      "CacheWarmthSource": {
+        "type": "string",
+        "description": "Where a warmth estimate's deadline came from, in the spec's order of\nprecedence.",
+        "enum": [
+          "agent",
+          "provider",
+          "capture",
+          "learned",
+          "activity"
+        ]
+      },
+      "CacheWarmthState": {
+        "type": "string",
+        "description": "The state of a session's prompt-cache warmth estimate.",
+        "enum": [
+          "warm",
+          "expiring",
+          "cold",
+          "neutral",
+          "unknown"
+        ]
+      },
       "CapabilityName": {
         "type": "string",
         "description": "Registry version 1 capability names. Read and write are unrelated authorities.",
@@ -13065,6 +13096,17 @@
             ],
             "description": "Explicit hook/request identity or a clearly labelled heuristic."
           },
+          "cacheWarmth": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/SessionCacheWarmth",
+                "description": "The session's prompt-cache warmth estimate\n(`specs/Inbox-Prioritization.md` § \"Cache Warmth\"), present once the\nserver has observed anything to estimate it from. Clients count down\nfrom its `deadline` locally; the server publishes a `cache_warmth` SSE\nevent when its state or deadline changes."
+              }
+            ]
+          },
           "contextReconstruction": {
             "type": [
               "string",
@@ -13570,6 +13612,90 @@
           "total": {
             "type": "integer",
             "minimum": 0
+          }
+        }
+      },
+      "SessionCacheWarmth": {
+        "type": "object",
+        "description": "A session's prompt-cache warmth estimate as clients see it\n(`specs/Inbox-Prioritization.md` § \"What is estimated\").\n\nThe estimate's stake (what expiry adds to the next turn) is an internal\nranking weight and is deliberately not part of this shape: the UI never\nshows money or anything a price could be derived from.",
+        "required": [
+          "state",
+          "confidence"
+        ],
+        "properties": {
+          "anchor": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "The start of the last session-tied request (or, from activity alone,\nthe last activity event)."
+          },
+          "confidence": {
+            "$ref": "#/components/schemas/CacheWarmthConfidence"
+          },
+          "deadline": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "When the cached prefix is expected to expire (or was invalidated)."
+          },
+          "prefixTokens": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "The anchor request's whole prompt, in tokens.",
+            "minimum": 0
+          },
+          "source": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/CacheWarmthSource",
+                "description": "Absent when there is nothing to estimate from."
+              }
+            ]
+          },
+          "state": {
+            "$ref": "#/components/schemas/CacheWarmthState"
+          },
+          "surface": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The surface catalog row (`crates/ah-llm-cost/data/cache-surfaces.toml`);\nabsent when no row describes the session."
+          },
+          "ttlSecs": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "The cache lifetime the deadline was computed with, in seconds.",
+            "minimum": 0
+          }
+        }
+      },
+      "SessionCacheWarmthEvent": {
+        "type": "object",
+        "description": "The payload of a session-events SSE frame of event type `cache_warmth`:\nthe session's warmth estimate changed state or deadline, including the\ntimed transitions to `expiring` and `cold`\n(`specs/Inbox-Prioritization.md` § \"Where it lives\").\n\nA separate SSE event type rather than a [`SessionEvent`] variant: the\nestimate is derived server state, not a timeline event, so it is never\npersisted or replayed, and clients that only decode `session` frames\nskip it.",
+        "required": [
+          "sessionId",
+          "cacheWarmth"
+        ],
+        "properties": {
+          "cacheWarmth": {
+            "$ref": "#/components/schemas/SessionCacheWarmth"
+          },
+          "sessionId": {
+            "type": "string"
           }
         }
       },

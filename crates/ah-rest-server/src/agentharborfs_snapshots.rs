@@ -5884,6 +5884,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[serial_test::parallel(env)]
     fn import_url_rejects_host_id_without_rendezvous_config() {
         let err = parse_import_url(
             "agent-harbor://fs/branch/branch-1?host=acme.ah.example.com",
@@ -5898,6 +5899,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn import_url_query_tokens_are_policy_controlled() {
         let url = "agent-harbor://fs/branch/branch-1?host=http://127.0.0.1:3000&token=url-token";
         let hardened = parse_import_url(url, None, false)
@@ -5916,6 +5918,7 @@ mod tests {
     /// root: a snapshot taken by one service instance is deleted from the
     /// store by the next one, so nothing accumulates across restarts.
     #[test]
+    #[serial_test::parallel(env)]
     fn a_restarted_service_deletes_snapshots_from_the_persistent_store() {
         let workspace = tempfile::tempdir().expect("workspace tempdir");
         let storage = tempfile::tempdir().expect("storage tempdir");
@@ -5965,6 +5968,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn deleting_branch_revokes_share_tokens_for_deleted_branch() {
         let workspace = tempfile::tempdir().expect("workspace tempdir");
         fs::write(workspace.path().join("secret.txt"), b"tenant secret\n")
@@ -6016,6 +6020,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn deleting_import_revokes_share_tokens_for_imported_branch() {
         let service = AgentHarborFsSnapshotService::new();
         let import_root = tempfile::tempdir().expect("import tempdir");
@@ -6206,6 +6211,7 @@ mod tests {
     /// content, which org B never had; the blob store holds those bytes (org A
     /// stored them), and no route may hand them, or their presence, to org B.
     #[test]
+    #[serial_test::parallel(env)]
     fn an_uploaded_ahr_manifest_reads_only_the_blobs_its_upload_carried() {
         let storage = tempfile::tempdir().expect("storage tempdir");
         let service =
@@ -6362,6 +6368,7 @@ mod tests {
     /// entry is refused before anything is materialized. Writing `link/x`
     /// through `link -> <dir>` would follow the link out of the import's mount.
     #[test]
+    #[serial_test::parallel(env)]
     fn an_import_manifest_entry_under_a_symlink_entry_is_refused() {
         let storage = tempfile::tempdir().expect("storage tempdir");
         let service =
@@ -6447,6 +6454,7 @@ mod tests {
     /// there.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
+    #[serial_test::parallel(env)]
     fn static_import_materialization_never_writes_through_a_symlink() {
         let storage = tempfile::tempdir().expect("storage tempdir");
         let service =
@@ -6494,6 +6502,7 @@ mod tests {
     /// `a/x`.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
+    #[serial_test::parallel(env)]
     fn static_import_materialization_never_follows_a_link_on_disk() {
         let storage = tempfile::tempdir().expect("storage tempdir");
         let service =
@@ -6544,6 +6553,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn deleting_snapshot_revokes_share_tokens_for_deleted_snapshot() {
         let workspace = tempfile::tempdir().expect("workspace tempdir");
         fs::write(workspace.path().join("secret.txt"), b"tenant secret\n")
@@ -6586,6 +6596,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn rendezvous_directory_proxy_response_selects_proxy_endpoint_and_headers() {
         let resolved = resolved_import_host_from_directory(
             "acme.ah.example.com",
@@ -6617,6 +6628,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn rendezvous_directory_direct_response_selects_endpoint_and_token() {
         let resolved = resolved_import_host_from_directory(
             "acme.ah.example.com",
@@ -6640,6 +6652,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn import_fetch_request_applies_auth_and_proxy_headers_for_ahr_fetches() {
         let client = reqwest::blocking::Client::new();
         let request = import_fetch_request(
@@ -6670,6 +6683,7 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     #[test]
+    #[serial_test::parallel(env)]
     fn macos_macfuse_loaded_detection_matches_extension_names() {
         assert!(macos_loaded_extensions_include_macfuse(
             "com.github.osxfuse.filesystems.osxfuse 4.8.3"

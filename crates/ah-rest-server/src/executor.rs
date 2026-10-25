@@ -4459,7 +4459,7 @@ impl TaskExecutor {
         let command = build_command(
             &execution_plan,
             &files,
-            &target,
+            &target.identity(),
             Some(&cwd),
             sandbox.as_ref(),
         );
@@ -11335,6 +11335,7 @@ mod tests {
     /// overrides so an override naming the same variables cannot substitute
     /// another token; an executor built without capabilities adds nothing.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn the_launch_environment_carries_the_sessions_own_capability_token() -> anyhow::Result<()>
     {
         let db = Arc::new(Database::open_in_memory().await?);

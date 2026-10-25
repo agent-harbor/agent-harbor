@@ -176,6 +176,7 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn a_withdrawal_reaches_only_a_launch_in_progress() {
         let fences = Arc::new(LaunchFences::default());
         assert!(
@@ -198,6 +199,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn a_withdrawal_waits_for_a_held_fence() {
         let fences = Arc::new(LaunchFences::default());
         let fence = fences.open("s");
@@ -216,6 +218,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn closing_an_old_fence_leaves_a_newer_launch_open() {
         let fences = Arc::new(LaunchFences::default());
         let old = fences.open("s");

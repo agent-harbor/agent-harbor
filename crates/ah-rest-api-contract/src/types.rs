@@ -3146,7 +3146,119 @@ pub struct SessionActivity {
         skip_serializing_if = "Option::is_none"
     )]
     pub context_reconstruction_warning: Option<String>,
+    /// The session's prompt-cache warmth estimate
+    /// (`specs/Inbox-Prioritization.md` § "Cache Warmth"), present once the
+    /// server has observed anything to estimate it from. Clients count down
+    /// from its `deadline` locally; the server publishes a `cache_warmth` SSE
+    /// event when its state or deadline changes.
+    #[serde(
+        default,
+        rename = "cacheWarmth",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub cache_warmth: Option<SessionCacheWarmth>,
 }
+
+/// The state of a session's prompt-cache warmth estimate.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "kebab-case")]
+pub enum CacheWarmthState {
+    /// The deadline is ahead by more than the reach margin.
+    Warm,
+    /// The deadline is ahead by less than the reach margin.
+    Expiring,
+    /// The deadline has passed, or an event invalidated the cached prefix.
+    Cold,
+    /// The surface does not bill by token: timing changes nothing paid.
+    Neutral,
+    /// The surface or the anchor cannot be determined.
+    Unknown,
+}
+
+/// How far a warmth estimate's deadline can be trusted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "kebab-case")]
+pub enum CacheWarmthConfidence {
+    Exact,
+    Estimated,
+    /// Fitted from observed lifetimes: clients show "likely warm" without a
+    /// countdown.
+    Learned,
+}
+
+/// Where a warmth estimate's deadline came from, in the spec's order of
+/// precedence.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "kebab-case")]
+pub enum CacheWarmthSource {
+    /// The agent reported its cache (Claude Code's status line).
+    Agent,
+    /// The provider reported the expiry (Gemini `expireTime`).
+    Provider,
+    /// The captured LLM requests.
+    Capture,
+    /// A lifetime fitted from observed (idle gap, hit) pairs.
+    Learned,
+    /// Only the session's activity events (no capture).
+    Activity,
+}
+
+/// A session's prompt-cache warmth estimate as clients see it
+/// (`specs/Inbox-Prioritization.md` § "What is estimated").
+///
+/// The estimate's stake (what expiry adds to the next turn) is an internal
+/// ranking weight and is deliberately not part of this shape: the UI never
+/// shows money or anything a price could be derived from.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct SessionCacheWarmth {
+    pub state: CacheWarmthState,
+    /// When the cached prefix is expected to expire (or was invalidated).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deadline: Option<DateTime<Utc>>,
+    pub confidence: CacheWarmthConfidence,
+    /// The surface catalog row (`crates/ah-llm-cost/data/cache-surfaces.toml`);
+    /// absent when no row describes the session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub surface: Option<String>,
+    /// The cache lifetime the deadline was computed with, in seconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ttl_secs: Option<u64>,
+    /// The start of the last session-tied request (or, from activity alone,
+    /// the last activity event).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub anchor: Option<DateTime<Utc>>,
+    /// The anchor request's whole prompt, in tokens.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefix_tokens: Option<u64>,
+    /// Absent when there is nothing to estimate from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<CacheWarmthSource>,
+}
+
+/// The payload of a session-events SSE frame of event type `cache_warmth`:
+/// the session's warmth estimate changed state or deadline, including the
+/// timed transitions to `expiring` and `cold`
+/// (`specs/Inbox-Prioritization.md` § "Where it lives").
+///
+/// A separate SSE event type rather than a [`SessionEvent`] variant: the
+/// estimate is derived server state, not a timeline event, so it is never
+/// persisted or replayed, and clients that only decode `session` frames
+/// skip it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct SessionCacheWarmthEvent {
+    pub session_id: String,
+    pub cache_warmth: SessionCacheWarmth,
+}
+
+/// The SSE event type of a [`SessionCacheWarmthEvent`] frame.
+pub const CACHE_WARMTH_SSE_EVENT: &str = "cache_warmth";
 
 /// Body of `PATCH /api/v1/sessions/{id}`: the session fields a client may
 /// change. Today that is only the priority.

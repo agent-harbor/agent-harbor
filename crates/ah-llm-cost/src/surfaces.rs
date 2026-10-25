@@ -34,6 +34,15 @@ pub const BUILTIN_SURFACE_CATALOG: &str = include_str!("../data/cache-surfaces.t
 /// The only `schema_version` this code reads.
 pub const SURFACE_CATALOG_SCHEMA_VERSION: u32 = 1;
 
+/// The `activity_margin_secs` a catalog that states none gets.
+///
+/// An activity-only estimate anchors on the session's last activity event,
+/// which trails the true anchor (the start of the turn's last request) by
+/// that request's generation time; the margin moves the deadline earlier by
+/// about that much (`specs/Inbox-Prioritization.md` § "Sources, in order of
+/// precedence", item 5).
+pub const DEFAULT_ACTIVITY_MARGIN_SECS: u64 = 60;
+
 /// The `retention` values a match rule may name: OpenAI's two
 /// `prompt_cache_retention` values and `none` for a request without one.
 const RETENTION_VALUES: &[&str] = &["none", "in_memory", "24h"];
@@ -547,6 +556,9 @@ pub struct SurfaceRow {
 pub struct SurfaceCatalog {
     pub schema_version: u32,
     pub version: String,
+    /// How much earlier than `last activity + lifetime` an activity-only
+    /// estimate puts the deadline ([`DEFAULT_ACTIVITY_MARGIN_SECS`]).
+    pub activity_margin_secs: u64,
     rows: Vec<SurfaceRow>,
 }
 
@@ -555,6 +567,10 @@ pub struct SurfaceCatalog {
 pub struct IdentifiedSurface<'a> {
     pub row: &'a SurfaceRow,
     pub rule: &'a MatchRule,
+}
+
+fn default_activity_margin_secs() -> u64 {
+    DEFAULT_ACTIVITY_MARGIN_SECS
 }
 
 // ---------------------------------------------------------------------------
@@ -567,6 +583,8 @@ pub struct IdentifiedSurface<'a> {
 struct RawCatalog {
     schema_version: u32,
     version: String,
+    #[serde(default = "default_activity_margin_secs")]
+    activity_margin_secs: u64,
     #[serde(default, rename = "surface")]
     surfaces: Vec<RawRow>,
 }
@@ -881,6 +899,7 @@ impl SurfaceCatalog {
         Ok(Self {
             schema_version: raw.schema_version,
             version: raw.version,
+            activity_margin_secs: raw.activity_margin_secs,
             rows,
         })
     }

@@ -427,20 +427,12 @@ impl AgentExecutor for AmpAgent {
     async fn detect_version(&self) -> AgentResult<AgentVersion> {
         debug!("Detecting Amp CLI version");
 
-        let output = crate::binary_resolver::agent_command(&self.binary_path)
-            .arg("--version")
-            .output()
-            .await
-            .map_err(|e| {
-                if e.kind() == std::io::ErrorKind::NotFound {
-                    AgentError::AgentNotFound(self.binary_path.clone())
-                } else {
-                    AgentError::VersionDetectionFailed(format!(
-                        "Failed to execute version command: {}",
-                        e
-                    ))
-                }
-            })?;
+        // Bounded, with the probe's process group killed on timeout
+        // (`crate::installed_version::detect_version_output`).
+        let mut command = crate::binary_resolver::agent_command(&self.binary_path);
+        command.arg("--version");
+        let output =
+            crate::installed_version::detect_version_output(command, &self.binary_path).await?;
 
         let stdout = String::from_utf8_lossy(&output.stdout);
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -931,6 +923,7 @@ mod tests {
             monitor_bootstrap: None,
             passthrough_args: Vec::new(),
             resumed_session_file: None,
+            credential_helpers_disabled: false,
         }
     }
 
@@ -945,6 +938,7 @@ mod tests {
 
     /// Verifies version parsing from "amp vX.Y.Z" format.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_version() {
         let output = "amp v0.0.1770366910";
         let result = AmpAgent::parse_version(output);
@@ -957,6 +951,7 @@ mod tests {
 
     /// Verifies version parsing with git commit hash.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_version_with_commit() {
         let output = "0.0.1770366910-g1852ef";
         let result = AmpAgent::parse_version(output);
@@ -968,6 +963,7 @@ mod tests {
 
     /// Verifies version parsing with uppercase commit hash.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_version_with_uppercase_commit() {
         let output = "1.2.3-gABCDEF";
         let result = AmpAgent::parse_version(output);
@@ -979,6 +975,7 @@ mod tests {
 
     /// Verifies version parsing from bare version number.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_version_simple() {
         let output = "0.0.1760534862";
         let result = AmpAgent::parse_version(output);
@@ -990,6 +987,7 @@ mod tests {
 
     /// Verifies version parsing fails gracefully for invalid input.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_version_invalid_format() {
         let test_cases = [
             "",            // Empty string
@@ -1020,6 +1018,7 @@ mod tests {
 
     /// Verifies version parsing with surrounding whitespace and text.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_version_with_extra_text() {
         let test_cases = [
             ("  1.2.3  ", "1.2.3", None),
@@ -1044,6 +1043,7 @@ mod tests {
 
     /// Verifies agent name returns "amp".
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_agent_name() {
         let agent = AmpAgent::new();
         assert_eq!(agent.name(), "amp");
@@ -1051,6 +1051,7 @@ mod tests {
 
     /// Verifies Default trait implementation.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_agent_default() {
         let agent = AmpAgent::default();
         assert_eq!(agent.name(), "amp");
@@ -1058,6 +1059,7 @@ mod tests {
 
     /// Verifies config directory is ~/.config/amp under home.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_config_dir() {
         let agent = AmpAgent::new();
         let home = PathBuf::from("/home/user");
@@ -1067,6 +1069,7 @@ mod tests {
 
     /// Verifies config_dir handles various path formats.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_config_dir_various_paths() {
         let agent = AmpAgent::new();
 
@@ -1085,6 +1088,7 @@ mod tests {
 
     /// Verifies state directory is ~/.local/share/amp under home.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_state_dir() {
         let agent = AmpAgent::new();
         let home = PathBuf::from("/home/user");
@@ -1094,6 +1098,7 @@ mod tests {
 
     /// Verifies credential_paths includes secrets.json path.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_credential_paths() {
         let agent = AmpAgent::new();
         let paths = agent.credential_paths();
@@ -1103,6 +1108,7 @@ mod tests {
 
     /// Verifies module-level credential_paths function.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_module_credential_paths() {
         let paths = credential_paths();
         assert_eq!(paths.len(), 1);
@@ -1113,6 +1119,7 @@ mod tests {
 
     /// Verifies prepare_session_amp_home creates necessary directories.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_prepare_session_amp_home_creates_directories() {
         let temp_home = tempfile::TempDir::new().unwrap();
 
@@ -1129,6 +1136,7 @@ mod tests {
 
     /// Verifies prepare_session_amp_home is idempotent.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_prepare_session_amp_home_idempotent() {
         let temp_home = tempfile::TempDir::new().unwrap();
 
@@ -1143,6 +1151,7 @@ mod tests {
 
     /// Verifies read_secrets_from_home returns None when file doesn't exist.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_read_secrets_from_home_not_found() {
         let temp_home = tempfile::TempDir::new().unwrap();
 
@@ -1153,6 +1162,7 @@ mod tests {
 
     /// Verifies read_secrets_from_home reads existing file.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_read_secrets_from_home_exists() {
         let temp_home = tempfile::TempDir::new().unwrap();
         let secrets_dir = temp_home.path().join(".local/share/amp");
@@ -1462,6 +1472,7 @@ mod tests {
 
     /// Verifies MCP config JSON generation for stdio server.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_build_mcp_config_json_stdio() {
         use crate::mcp_config::McpServerConfig;
         use ah_domain_types::McpTransportType;
@@ -1501,6 +1512,7 @@ mod tests {
 
     /// Verifies MCP config JSON includes environment variables.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_build_mcp_config_json_stdio_with_env() {
         use crate::mcp_config::McpServerConfig;
         use ah_domain_types::McpTransportType;
@@ -1536,6 +1548,7 @@ mod tests {
 
     /// Verifies MCP config JSON generation for Local transport (same as Stdio).
     #[test]
+    #[serial_test::parallel(env)]
     fn test_build_mcp_config_json_local() {
         use crate::mcp_config::McpServerConfig;
         use ah_domain_types::McpTransportType;
@@ -1565,6 +1578,7 @@ mod tests {
 
     /// Verifies MCP config JSON generation for HTTP server.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_build_mcp_config_json_http() {
         use crate::mcp_config::McpServerConfig;
         use ah_domain_types::McpTransportType;
@@ -1596,6 +1610,7 @@ mod tests {
 
     /// Verifies MCP config JSON generation for SSE transport.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_build_mcp_config_json_sse() {
         use crate::mcp_config::McpServerConfig;
         use ah_domain_types::McpTransportType;
@@ -1624,6 +1639,7 @@ mod tests {
 
     /// Verifies MCP config JSON includes headers for HTTP/SSE.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_build_mcp_config_json_http_with_headers() {
         use crate::mcp_config::McpServerConfig;
         use ah_domain_types::McpTransportType;
@@ -1665,6 +1681,7 @@ mod tests {
 
     /// Verifies None returned when no MCP servers configured.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_build_mcp_config_json_empty() {
         let temp_home = tempfile::TempDir::new().unwrap();
         let temp_work = tempfile::TempDir::new().unwrap();
@@ -1676,6 +1693,7 @@ mod tests {
 
     /// Verifies MCP config JSON with multiple servers.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_build_mcp_config_json_multiple_servers() {
         use crate::mcp_config::McpServerConfig;
         use ah_domain_types::McpTransportType;
@@ -2212,6 +2230,7 @@ mod tests {
 
     /// Verifies output parsing for streaming JSON assistant events.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_output_streaming_json() {
         let agent = AmpAgent::new();
 
@@ -2239,6 +2258,7 @@ mod tests {
 
     /// Verifies output parsing for system events.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_output_system_event() {
         let agent = AmpAgent::new();
 
@@ -2258,6 +2278,7 @@ mod tests {
 
     /// Verifies output parsing handles result without session_id.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_output_result_without_session_id() {
         let agent = AmpAgent::new();
 
@@ -2276,6 +2297,7 @@ mod tests {
 
     /// Verifies output parsing for unknown JSON event types.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_output_unknown_json_type() {
         let agent = AmpAgent::new();
 
@@ -2294,6 +2316,7 @@ mod tests {
 
     /// Verifies output parsing for plain text.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_output_plain_text() {
         let agent = AmpAgent::new();
 
@@ -2319,6 +2342,7 @@ mod tests {
 
     /// Verifies error lines detected in output (case insensitive).
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_output_error() {
         let agent = AmpAgent::new();
 
@@ -2347,6 +2371,7 @@ mod tests {
 
     /// Verifies empty output returns empty events.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_output_empty() {
         let agent = AmpAgent::new();
 
@@ -2359,6 +2384,7 @@ mod tests {
 
     /// Verifies mixed JSON and plain text parsing.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_output_mixed() {
         let agent = AmpAgent::new();
 
@@ -2391,6 +2417,7 @@ Done!"#;
 
     /// Verifies parsing handles multi-content blocks in assistant message.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_output_multi_content_blocks() {
         let agent = AmpAgent::new();
 
@@ -2411,6 +2438,7 @@ Done!"#;
 
     /// Verifies parsing handles invalid JSON gracefully (treats as plain text).
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_output_invalid_json() {
         let agent = AmpAgent::new();
 
@@ -2429,6 +2457,7 @@ Done!"#;
 
     /// Verifies parsing handles UTF-8 content.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_output_utf8() {
         let agent = AmpAgent::new();
 

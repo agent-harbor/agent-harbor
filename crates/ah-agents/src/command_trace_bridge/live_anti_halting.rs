@@ -3776,6 +3776,7 @@ mod exit_watch {
 
         /// The conversion lands on the documented epoch offset.
         #[test]
+        #[serial_test::parallel(env)]
         fn filetimes_convert_from_their_1601_epoch() {
             assert_eq!(
                 filetime_to_system_time(116_444_736_000_000_000),
@@ -3798,6 +3799,7 @@ mod exit_watch {
         /// ended by the exit of a process that is not it.
         #[cfg(windows)]
         #[test]
+        #[serial_test::parallel(env)]
         fn a_watch_follows_only_the_process_monitoring_started_on() {
             // The child exits with a known code; `child` keeps its handle
             // open, so its process object (and id) stay reserved for it.
@@ -3852,6 +3854,7 @@ mod tests {
     /// command string (a server, a script file, a script given its own `-c`,
     /// an interactive shell) is not.
     #[test]
+    #[serial_test::parallel(env)]
     fn shell_command_invocations_are_the_monitored_unit() {
         for (executable, argv) in [
             ("/bin/zsh", &["/bin/zsh", "-c", "-l", "npm test"][..]),
@@ -3971,6 +3974,7 @@ mod tests {
     /// The first standard-output message of a stdio MCP or language server
     /// shows what it is; a command's ordinary output does not.
     #[test]
+    #[serial_test::parallel(env)]
     fn protocol_peers_show_themselves_in_their_first_message() {
         let first = |text: &str, complete: bool| speaks_protocol(text.as_bytes(), complete);
         assert_eq!(
@@ -4009,6 +4013,7 @@ mod tests {
     /// every launch shape the recorder sees: the agent's own executable, an
     /// `ah` launcher's subcommand or `--agent`, the recording's agent tag.
     #[test]
+    #[serial_test::parallel(env)]
     fn shim_incompatible_agents_are_recognised() {
         let blocked = |command: &str, argv: &[&str], tag: Option<&str>| {
             agent_shim_incompatibility(command, &args(argv), tag).is_some()
@@ -4054,6 +4059,7 @@ mod tests {
 
     /// Agent Harbor's own `ah agent monitor`, however it is spelled.
     #[test]
+    #[serial_test::parallel(env)]
     fn the_notification_monitor_is_recognised() {
         assert!(is_agent_harbor_monitor(
             "/usr/local/bin/ah",
@@ -4127,6 +4133,7 @@ mod tests {
     /// Which reported processes become monitored commands — shells on a
     /// command string that the agent starts — and how processes join them.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_live_command_selection_and_attribution() {
         let mut live = scripted(
             Some(HOST),
@@ -4319,6 +4326,7 @@ mod tests {
     /// wrapper marks the agent — and the agent's own shells are. Without the
     /// markers the agent's commands would be members of the wrapper's tree.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_agent_launch_plumbing_is_never_a_command() {
         let processes = [
             (LAUNCHER, HOST),
@@ -4462,6 +4470,7 @@ mod tests {
     /// Grok. The tool shells next to them, which the agents tag as theirs,
     /// are commands.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_the_agents_internal_shells_are_never_commands() {
         use crate::notification_capability::{HookFormat, NotificationHookLaunch};
         let processes: Vec<(u32, u32)> = std::iter::once((AGENT, HOST))
@@ -4638,6 +4647,7 @@ mod tests {
     /// package runner's script is plumbing, and the helper it starts runs
     /// commands like any agent-side process.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_the_agents_runtime_starts_its_commands_whatever_its_shape() {
         let mut live = {
             let backend = ah_hang_diag::engine::mock::MockBackend::new()
@@ -4834,6 +4844,7 @@ mod tests {
     /// a reported end before refusing a new one, so a long session's agent
     /// keeps being recognised.
     #[test]
+    #[serial_test::parallel(env)]
     fn a_full_agent_side_table_forgets_departed_processes() {
         let mut live = scripted(Some(HOST), 8, &[(AGENT, HOST), (9_901, AGENT)]);
         start(&mut live, AGENT, HOST, &["/usr/local/bin/node", "agent.js"]);
@@ -4860,6 +4871,7 @@ mod tests {
     /// agent-side, so the agent's commands are monitored. A helper the agent
     /// itself starts through `npx` is plumbing in the same way.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_an_agent_started_through_npx_runs_monitored_commands() {
         const NPX: u32 = 7_101;
         const SCRIPT: u32 = 7_102;
@@ -4953,6 +4965,7 @@ mod tests {
     /// JSON-RPC message), or that runs Agent Harbor's `ah agent monitor`, is
     /// released; a command's ordinary output keeps it monitored.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_servers_and_the_notification_monitor_are_released() {
         let mut live = scripted(
             Some(HOST),
@@ -5024,6 +5037,7 @@ mod tests {
     /// Without an agent host (a synthetic feed) every command-string shell is
     /// a command.
     #[test]
+    #[serial_test::parallel(env)]
     fn without_a_host_every_command_string_shell_is_a_command() {
         let mut live = scripted(None, 8, &[(9_101, 1), (9_102, 9_101)]);
         start(&mut live, 9_101, 1, &["/usr/local/bin/npx", "server"]);
@@ -5082,6 +5096,7 @@ mod tests {
     /// check and stops being monitored.
     #[cfg(unix)]
     #[test]
+    #[serial_test::parallel(env)]
     fn test_live_command_without_a_reported_end_is_noticed_gone() {
         let mut live = commands(None, 4);
         let command = Shell::spawn();
@@ -5120,6 +5135,7 @@ mod tests {
     /// reported only once its call **succeeded** and named a path, and a
     /// human's message is a fresh start for both detectors.
     #[test]
+    #[serial_test::parallel(env)]
     fn agent_activity_is_tool_calls_successful_reads_and_the_humans_turns() {
         use crate::session_watchers::SessionEntryType;
         let use_of =
@@ -5233,6 +5249,7 @@ mod tests {
     /// count every Goose edit as a read — and turn the read-before-edit
     /// shape into a `read_loop`, the very false positive B1 fixes.
     #[test]
+    #[serial_test::parallel(env)]
     fn the_read_tool_spellings_are_the_ones_the_watchers_emit() {
         // Claude Code and Codex (`session_watchers/{claude_code,codex}.rs`).
         assert!(reads_files("Read"));
@@ -5309,6 +5326,7 @@ mod tests {
     /// Where a read-tool call keeps its path, in the spellings the agents
     /// use, and what it means when there is none.
     #[test]
+    #[serial_test::parallel(env)]
     fn a_reads_path_is_taken_from_the_argument_the_agent_used() {
         for key in [
             "file_path",
@@ -5347,6 +5365,7 @@ mod tests {
     /// to be in a program position, so `echo cargo test` is not one while
     /// `bash -c 'cargo test'` is.
     #[test]
+    #[serial_test::parallel(env)]
     fn a_test_run_is_recognised_by_the_commands_own_words() {
         for command in [
             "cargo test -p auth",
@@ -5379,6 +5398,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn agent_file_writes_are_successful_file_writing_tool_calls() {
         use crate::session_watchers::SessionEntryType;
         let use_of = |tool: &str, id: &str, args: serde_json::Value| SessionEntryType::ToolUse {
@@ -5455,6 +5475,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn descriptions_are_quoted_and_bounded() {
         assert_eq!(
             describe("/bin/sh", &args(&["sh", "-c", "sleep 600; :"])),
@@ -5476,6 +5497,7 @@ mod tests {
     /// read only in that agent's results, so it names nothing quoted in
     /// another agent's, or in an agent whose wording was not read at all.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_agent_background_launches_are_read_from_tool_results() {
         use crate::session_watchers::SessionEntryType;
         use ah_core::AgentType;
@@ -5619,6 +5641,7 @@ mod tests {
     /// running them (`AI_AGENT=claude-code_<version with dashes>_agent`);
     /// anything else reports nothing.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_a_command_reports_its_agent_and_version() {
         let env = |entries: &[&str]| -> Vec<Vec<u8>> {
             entries.iter().map(|entry| entry.as_bytes().to_vec()).collect()
@@ -5685,6 +5708,7 @@ mod tests {
     /// every command then gets its backoff reminder, replacing its line, and
     /// session end retracts them.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_live_monitor_resolves_each_commands_delivery_and_reminds() {
         use ah_command_trace_server::anti_halting::{
             ManualClock, ProcessTimeoutMode, ProcessTimeoutSettings,
@@ -5966,6 +5990,7 @@ mod tests {
     ///  * its summary names the closed-vocabulary pattern and the count, and
     ///    carries none of the text the agent assembled.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_loop_and_stall_detectors_publish_interventions_in_live_session() {
         use ah_hang_diag::EngineConfig;
         use ah_notification_routing::{
@@ -6762,6 +6787,7 @@ mod tests {
     /// published on the queue — and session end terminates the taken-over tree.
     #[cfg(unix)]
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_in_band_takeover_adopts_the_tree_and_session_end_reaps_it() {
         use ah_notification_routing::STALL_CONCLUDED;
         use ah_test_process_tree::ProcessTree;
@@ -6844,6 +6870,7 @@ mod tests {
     /// timeout` is terminated while the session is still running.
     #[cfg(unix)]
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_a_taken_over_tree_is_auto_terminated_by_the_monitors_tick() {
         use ah_test_process_tree::ProcessTree;
 
@@ -6900,6 +6927,7 @@ mod tests {
     /// queue and the command is left alone.
     #[cfg(unix)]
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_in_band_takeover_is_not_attempted_when_the_manager_would_refuse() {
         use ah_notification_routing::STALL_CONCLUDED;
 
@@ -6957,6 +6985,7 @@ mod tests {
     /// published on the queue instead, so the agent's call never hangs.
     #[cfg(unix)]
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_in_band_without_a_transport_degrades_to_the_queue() {
         use ah_notification_routing::STALL_CONCLUDED;
 
@@ -6997,6 +7026,7 @@ mod tests {
     /// queue just like no transport at all.
     #[cfg(unix)]
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_in_band_takeover_failure_degrades_to_the_queue() {
         use ah_notification_routing::STALL_CONCLUDED;
 
@@ -7049,6 +7079,7 @@ mod tests {
     /// terminates it.
     #[cfg(unix)]
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_the_relay_transport_detaches_a_blocked_command_and_the_manager_drives_it() {
         use ah_background_proc::KeySequence;
         use ah_notification_routing::STALL_CONCLUDED;
@@ -7196,6 +7227,7 @@ mod tests {
     /// rather than a blank screen (`terminal_of`, `TerminalSession::new`).
     #[cfg(unix)]
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_a_takeover_on_a_terminal_starts_the_screen_where_the_agent_s_view_ended() {
         use ah_background_proc::KeySequence;
         use std::io::Read as _;
@@ -7340,6 +7372,7 @@ mod tests {
     ///   queue.
     #[cfg(unix)]
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_process_timeouts_mode_selects_monitor_vs_auto_background() {
         use ah_command_trace_server::anti_halting::ProcessTimeoutMode;
         use ah_notification_routing::STALL_CONCLUDED;
@@ -7524,6 +7557,7 @@ mod tests {
     ///   detached command can be left with no owner.
     #[cfg(unix)]
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_the_transport_reserves_ownership_before_it_releases_the_call() {
         let mut log = TakeoverLog::new("transport_reserves_before_release");
         let mut tree = ah_test_process_tree::ProcessTree::new("live_reserve_order");
@@ -7653,6 +7687,7 @@ mod tests {
     /// manager has room, and terminated when it does not — never simply left.
     #[cfg(unix)]
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_a_transport_that_skips_the_reservation_never_leaves_a_command_unowned() {
         use ah_test_process_tree::ProcessTree;
 
@@ -7741,6 +7776,7 @@ mod tests {
     /// stall is delivered on the queue and the relay keeps relaying it.
     #[cfg(unix)]
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_the_relay_transport_is_not_asked_for_a_backgrounded_command() {
         use ah_notification_routing::STALL_CONCLUDED;
 
@@ -7808,6 +7844,7 @@ mod tests {
     /// agent's call untouched and degrades to the queue.
     #[cfg(unix)]
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_a_real_transport_refusal_leaves_the_call_and_degrades_to_the_queue() {
         use ah_notification_routing::STALL_CONCLUDED;
 

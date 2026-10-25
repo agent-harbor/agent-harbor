@@ -15,7 +15,11 @@
 //!   the remote LLM proxy's credential store, which takes it into custody
 //!   (the caller's generic custody path) with the WorkOS client id and API
 //!   URL the server's `GET /api/auth/oauth-config` names; elsewhere it is
-//!   refused with the reason, as OpenCode's ChatGPT login is.
+//!   refused with the reason, as OpenCode's ChatGPT login is. An OAuth
+//!   login of any server but production (`https://ampcode.com/`) is refused
+//!   everywhere before anything is fetched or retired: the proxy serves
+//!   `ampcode.com` only, so custody would leave the user without a working
+//!   login.
 //!
 //! Nothing here prints a token.
 
@@ -157,6 +161,19 @@ where
              host holds the real login",
             source.display()
         ),
+        // The proxy intercepts and serves `ampcode.com` only
+        // (`amp_login::is_production_server`): another server's login taken
+        // into custody would retire Amp's working copy for a held login no
+        // session can use. Refused before anything is fetched, stored or
+        // retired.
+        AmpLogin::Workos { .. } if !amp_login::is_production_server(server) => bail!(
+            "the Amp OAuth login in {} is for {server}, not Amp's production server ({}): the \
+             remote LLM proxy serves only that server (it intercepts its host alone), so taking \
+             this login into custody would retire Amp's working copy for a login no session \
+             could use. Keep using it with Amp directly; nothing was changed",
+            source.display(),
+            amp_login::DEFAULT_SERVER_URL,
+        ),
         AmpLogin::Workos { .. } if !proxy_store => bail!(
             "the Amp OAuth login in {} rotates its refresh token, so it is imported only on the \
              remote LLM proxy host, which takes it into custody and retires Amp's copy; a second \
@@ -255,6 +272,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn an_api_key_is_imported_anywhere() {
         let path = std::path::Path::new("/fake/secrets.json");
         let payload = import_payload_from(
@@ -271,6 +289,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn an_oauth_login_is_imported_only_on_the_proxy_store() {
         let path = std::path::Path::new("/fake/secrets.json");
         let error =
@@ -324,9 +343,43 @@ mod tests {
         );
     }
 
+    /// Regression (G6 review): a self-hosted server's OAuth login is refused
+    /// on the proxy's store too, before its client is fetched (so before
+    /// custody retires anything): the proxy never serves it, so the user
+    /// would lose a working login.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn an_oauth_login_of_another_server_is_refused_before_custody() {
+        let path = std::path::Path::new("/fake/secrets.json");
+        let secrets = json!({
+            "apiKey@https://amp.example.test/": "fake-access-jwt",
+            "oauth-refresh-token@https://amp.example.test/": "fake-refresh",
+        });
+        for proxy_store in [true, false] {
+            let error = import_payload_from(
+                path,
+                &secrets,
+                "https://amp.example.test/",
+                proxy_store,
+                |_| async { panic!("no client is fetched for a login the proxy cannot serve") },
+            )
+            .await
+            .expect_err("refused");
+            let message = format!("{error:#}");
+            assert!(
+                message.contains("https://amp.example.test/")
+                    && message.contains("production server")
+                    && message.contains("nothing was changed"),
+                "{message}"
+            );
+            assert!(!message.contains("fake-"), "{message}");
+        }
+    }
+
     /// The `oauth-config` answer names where the refresh token is sent, so
     /// it is never read over plain HTTP.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn the_oauth_config_is_fetched_over_tls_only() {
         let error = fetch_oauth_config("http://127.0.0.1:9/".into())
             .await
@@ -338,6 +391,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn secrets_are_read_from_the_first_file_that_exists() {
         let temp = tempfile::tempdir().expect("tempdir");
         let missing = temp.path().join("missing/secrets.json");

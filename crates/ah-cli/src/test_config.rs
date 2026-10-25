@@ -296,6 +296,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn zfs_delegation_preflight_propagates_incomplete_environment() {
         let temp = tempfile::tempdir().expect("create temporary checker directory");
         let checker = temp.path().join("checker.sh");
@@ -338,6 +339,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn zfs_delegation_preflight_preserves_one_literal_dataset_argument() {
         let temp = tempfile::tempdir().expect("create temporary checker directory");
         let checker = temp.path().join("checker with spaces.sh");
@@ -365,6 +367,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn zfs_delegation_preflight_preserves_inconclusive_checker_status() {
         let temp = tempfile::tempdir().expect("create temporary checker directory");
         let checker = temp.path().join("checker.sh");
@@ -404,6 +407,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn zfs_mounted_property_command_failure_is_not_treated_as_mounted() {
         let output = std::process::Command::new("bash")
             .args(["-c", "printf 'permission denied' >&2; exit 17"])

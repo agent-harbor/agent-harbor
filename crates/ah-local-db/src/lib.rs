@@ -12,6 +12,7 @@ pub mod active_team;
 pub mod admission;
 pub mod binding_budgets;
 pub mod branch_workspaces;
+pub mod cache_gap_samples;
 pub mod chat_history;
 pub mod chat_history_keys;
 pub mod command_journal;
@@ -39,6 +40,7 @@ pub mod fork_sessions;
 pub mod hook_consent;
 pub mod hosted_executor_assignments;
 pub mod image_gc_reconciliation;
+pub mod imported_sessions;
 pub mod inbound_email_nonces;
 pub mod inbound_login_mailbox_owners;
 pub mod inbound_login_mailboxes;
@@ -188,6 +190,11 @@ pub use account_limits::{
     AccountLimitStore, CollectorStateRow, DeviceIngestProgress, ImportReport, LatestChange,
     LatestWindowRow, LimitObservationRow, RecordOutcome, WindowKey,
 };
+/// Learned prompt-cache lifetime samples: the idle gap before a session-tied
+/// request on a `learned` cache surface and whether it read the cache, from
+/// which the cache-warmth estimate fits a surface's lifetime
+/// (specs/Inbox-Prioritization.md).
+pub use cache_gap_samples::{CacheGapSampleRow, CacheGapSampleStore};
 
 /// The remote LLM proxy's tokens, device revocations and fingerprint report
 /// (specs/Remote-LLM-Proxy.md).
@@ -280,6 +287,10 @@ pub use execution_profiles::{
 /// hooks (M17): a repo/repo-user hook is consent-gated, the consent is durable
 /// so it is not re-prompted, and a changed command text re-prompts.
 pub use hook_consent::{HookConsentRecord, HookConsentStore, hash_command_text};
+pub use imported_sessions::{
+    IMPORT_PARENT_RELATIONS, ImportKey, ImportProvenanceFields, ImportedSessionRecord,
+    ImportedSessions, NativeFileState, NewImportedSession,
+};
 pub use session_delivery_operations::{
     NewSessionDelivery, SessionDeliveryAuditEvent, SessionDeliveryClaim, SessionDeliveryCompletion,
     SessionDeliveryEvent, SessionDeliveryFinalization, SessionDeliveryOperation,

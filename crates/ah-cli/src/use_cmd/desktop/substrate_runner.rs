@@ -564,6 +564,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[serial_test::parallel(env)]
     fn script_screenshots_stay_inside_the_artifact_directory() {
         assert_eq!(artifact_file_name("shot.png").unwrap(), "shot.png");
         for bad in [
@@ -580,6 +581,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn the_wrapper_quotes_its_paths_as_json() {
         let wrapper = guiassert_desktop_wrapper(
             Path::new("/tmp/ah-desktop-script-x/desktop.sock"),

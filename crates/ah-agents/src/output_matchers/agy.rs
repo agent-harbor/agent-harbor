@@ -215,6 +215,7 @@ mod tests {
     /// M9: agent prose must be distinguishable from shell and tool output, or
     /// the native-TUI harness records command echoes as assistant messages.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_agy_is_agent_message() {
         // agy marks assistant turns with a leading bullet.
         assert!(AntiGravityOutputMatcher::is_message_line(
@@ -235,6 +236,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_antigravity_output_matcher_tool_starts() {
         let matcher = AntiGravityOutputMatcher::new();
 
@@ -263,6 +265,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_antigravity_output_matcher_messages() {
         let matcher = AntiGravityOutputMatcher::new();
 
@@ -277,6 +280,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_antigravity_output_matcher_tool_end() {
         let matcher = AntiGravityOutputMatcher::new();
 

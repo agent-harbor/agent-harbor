@@ -247,7 +247,10 @@ fn device_fingerprint(org_id: &str, device_id: &ah_device_id::DeviceId) -> Strin
 ///
 /// It routes through [`tenant_scoped_executor_id`] so the operator flow and the
 /// self-enroll flow share one tenant-namespacing rule.
-fn device_scoped_executor_id(org_id: &str, device_id: &ah_device_id::DeviceId) -> String {
+pub(crate) fn device_scoped_executor_id(
+    org_id: &str,
+    device_id: &ah_device_id::DeviceId,
+) -> String {
     tenant_scoped_executor_id(org_id, &device_fingerprint(org_id, device_id))
 }
 
@@ -2361,6 +2364,7 @@ mod byo_tests {
     use crate::{config::ServerConfig, mock_dependencies::MockServerDependencies};
 
     #[test]
+    #[serial_test::parallel(env)]
     fn byo_executor_ids_are_stable_and_tenant_namespaced() {
         let a = tenant_scoped_executor_id("tenant-a", "workstation");
         let a_again = tenant_scoped_executor_id("tenant-a", "workstation");
@@ -2373,6 +2377,7 @@ mod byo_tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn mint_uses_authenticated_tenant_and_returns_gateway_contract() {
         let mut config = ServerConfig::default();
         config.platform.byo_executor_enabled = true;
@@ -2433,6 +2438,7 @@ mod byo_tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn revoke_is_role_and_tenant_scoped_and_persists() {
         let mut config = ServerConfig::default();
         config.platform.byo_executor_enabled = true;
@@ -2539,6 +2545,7 @@ mod byo_tests {
     /// heartbeat under an id org B's executor holds must neither refresh org
     /// B's row (keeping it alive) nor report org B's presence to org A.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn rest_heartbeat_touches_only_the_callers_org_row() {
         use crate::executor_presence::{EnrollmentProvenance, PresenceScope};
         use axum::response::IntoResponse;

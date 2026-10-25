@@ -264,13 +264,22 @@ enrollment, the SVID its fleet connection to the hub is authenticated with
    recording routes of the session the token names, and the handlers re-check
    at use time that the session is still placed on the executor the token was
    issued to. Any other route, any other session, or a session placed
-   elsewhere since, is refused. The hosted platform does not accept the
-   scheme.
+   elsewhere since, is refused. The hosted platform does not accept this
+   scope (the `session_import` scope below is accepted in both modes).
 4. When the hub refuses an expired token (or after a hub restart), the
    uploader asks for a new one over the enrollment's connection that is live
    then, and retries once. A refused request is terminal for that session's
    upload, so a hub that cannot issue tokens costs one round trip, not the
    shutdown flush's deadline.
+
+The same token has a second scope, `session_import`, for importing the
+executor's native agent sessions as recorded sessions
+([Fleet-Session-Archive.md §3](Fleet-Session-Archive.md#3-import-flow),
+"Authentication"). The executor asks for it with `IssueSessionImportToken`
+(no fields); it names no session and carries the SVID's `owner_user_id`. Single-user
+and multi-tenant servers accept it on `POST /api/v1/sessions/import` and on
+the recording routes of the sessions that executor imported, and nowhere
+else.
 
 So the credential can append to and finalize the recordings of sessions
 placed on that executor and nothing else, it lives at most an hour, and no

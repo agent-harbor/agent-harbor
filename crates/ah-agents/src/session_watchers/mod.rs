@@ -1535,6 +1535,7 @@ mod tests {
     /// `c2_live_watcher_converts_a_partly_written_multi_block_record_once_whole`
     /// failure; this pins the decision itself, without the timing.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn a_file_that_grew_after_the_eof_read_is_not_reopened() {
         use tokio::io::AsyncReadExt as _;
         let dir = tempfile::TempDir::new().expect("temp dir");
@@ -1569,6 +1570,7 @@ mod tests {
     /// the old one (an empty placeholder atomically replaced), and a
     /// truncated file is reopened at its new end.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn a_replaced_or_truncated_file_is_reopened() {
         let dir = tempfile::TempDir::new().expect("temp dir");
         let path = dir.path().join("replaced.jsonl");
@@ -1599,6 +1601,7 @@ mod tests {
     // ========================================================================
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_infer_agent_type_claude_code() {
         let paths = [
             "/home/user/.claude/projects/-home-user-project/abc123.jsonl",
@@ -1613,6 +1616,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_infer_agent_type_codex() {
         let paths = [
             "/home/user/.codex/sessions/2025/01/15/session-id.rollout.jsonl",
@@ -1626,6 +1630,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_infer_agent_type_goose() {
         let paths = [
             "/home/user/.local/share/goose/sessions/20250115_143022.jsonl",
@@ -1639,6 +1644,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_infer_agent_type_opencode() {
         let paths = [
             "/home/user/.local/share/opencode/opencode.db",
@@ -1668,6 +1674,7 @@ mod tests {
     /// another machine), and look-alikes that are not an OpenCode data
     /// directory stay unknown.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_infer_agent_type_opencode_outside_the_xdg_default() {
         let log_path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../../target/test-logs/session-watchers")
@@ -1718,6 +1725,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_infer_agent_type_grok() {
         let paths = [
             "/home/user/.grok/sessions/%2Fhome%2Fuser%2Fproject/019f139d-fb6a-7000-9a7e-c72159670611/chat_history.jsonl",
@@ -1734,6 +1742,7 @@ mod tests {
     /// journal beside the sub-agent transcripts it starts. The transcripts
     /// are Claude Code sessions; the journal is none.
     #[test]
+    #[serial_test::parallel(env)]
     fn class9_claude_workflow_journal_is_not_inferred_as_a_claude_session() {
         let workflow = "/home/user/.claude/projects/-home-user-project/\
                         0b0e2f8e-0000-4000-8000-000000000001/subagents/workflows/wf_0b0e2f8e-001";
@@ -1748,6 +1757,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_infer_agent_type_qwen() {
         let paths = [
             "/home/user/.qwen/projects/-home-user-project/chats/d9ba2ef0-c85a-42c5-a352-9b5f15ac946c.jsonl",
@@ -1765,6 +1775,7 @@ mod tests {
     /// root, and any other `--app_data_dir` name; so do the trajectory
     /// stores under an `antigravity*` root.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_infer_agent_type_antigravity_roots_and_transcripts() {
         for path in [
             "/home/user/.gemini/antigravity-cli/brain/c875e7a8-ca15-4b83-9e96-6498b7d3e0db/.system_generated/logs/transcript.jsonl",
@@ -1804,6 +1815,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_entry_parse_failures_count_whether_quiet_or_not() {
         let failures = EntryParseFailures::new();
         failures.record("Test", Some(3), &"bad line");
@@ -1815,6 +1827,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_infer_agent_type_unknown() {
         let paths = [
             "/tmp/random.jsonl",
@@ -1837,6 +1850,7 @@ mod tests {
     // ========================================================================
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_incremental_parser_complete_lines() {
         let mut parser = IncrementalJsonlParser::new(0);
 
@@ -1853,6 +1867,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_incremental_parser_partial_line() {
         let mut parser = IncrementalJsonlParser::new(0);
 
@@ -1874,6 +1889,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_incremental_parser_preserves_multibyte_utf8_across_reads() {
         let mut parser = IncrementalJsonlParser::new(0);
         let line = "{\"content\":\"truncate…without corruption\"}\n";
@@ -1900,6 +1916,7 @@ mod tests {
     /// the unset ones: OpenCode's `time_created` comes before its
     /// `time_updated` whichever order a reader passes them in.
     #[test]
+    #[serial_test::parallel(env)]
     fn recorded_time_spans_are_ordered_and_skip_unset_times() {
         assert_eq!(recorded_time_span_ms([Some(50), Some(5)]), vec![5, 50]);
         assert_eq!(recorded_time_span_ms([Some(7), Some(7)]), vec![7]);
@@ -1915,6 +1932,7 @@ mod tests {
     /// It is not part of the first record, but its three bytes still count
     /// toward every offset; a BOM anywhere else is the record's own text.
     #[test]
+    #[serial_test::parallel(env)]
     fn a_utf8_bom_is_dropped_only_at_the_start_of_the_file() {
         let content = "\u{feff}{\"a\":1}\n{\"b\":2}\n\u{feff}{\"c\":3}\n";
         let expected = vec![
@@ -1951,6 +1969,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_incremental_parser_batched_writes() {
         let mut parser = IncrementalJsonlParser::new(0);
 
@@ -1962,6 +1981,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_incremental_parser_empty_lines() {
         let mut parser = IncrementalJsonlParser::new(0);
 
@@ -1973,6 +1993,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_incremental_parser_reset() {
         let mut parser = IncrementalJsonlParser::new(0);
 
@@ -2054,6 +2075,7 @@ mod tests {
     /// whole-buffer read, leave the parser in the same state, and search each
     /// byte at most once.
     #[test]
+    #[serial_test::parallel(env)]
     fn jsonl_framing_is_the_same_for_every_read_size_and_scans_each_byte_once() {
         let log = framing_test_log("every-read-size");
         let input = framing_edge_case_stream();
@@ -2129,6 +2151,7 @@ mod tests {
     /// Read boundaries right at, just before and just after a newline, and a
     /// read that consumes the buffer and leaves a remainder for the next one.
     #[test]
+    #[serial_test::parallel(env)]
     fn jsonl_framing_handles_reads_that_end_at_or_around_a_newline() {
         let log = framing_test_log("newline-boundaries");
         let mut parser = IncrementalJsonlParser::new(0);
@@ -2190,6 +2213,7 @@ mod tests {
     /// reset in the middle of a long record frames what follows exactly as
     /// a fresh parser at that offset does, and searches it once.
     #[test]
+    #[serial_test::parallel(env)]
     fn jsonl_framing_after_a_reset_matches_a_fresh_parser() {
         let log = framing_test_log("reset");
         let input = framing_edge_case_stream();
@@ -2246,6 +2270,7 @@ mod tests {
     // ========================================================================
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_content_hash_identical() {
         let hash1 = content_hash("Hello, world!");
         let hash2 = content_hash("Hello, world!");
@@ -2253,6 +2278,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_content_hash_whitespace_normalization() {
         let hash1 = content_hash("Hello,  world!");
         let hash2 = content_hash("Hello, world!");
@@ -2264,6 +2290,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_content_hash_different_content() {
         let hash1 = content_hash("Hello, world!");
         let hash2 = content_hash("Goodbye, world!");
@@ -2275,6 +2302,7 @@ mod tests {
     // ========================================================================
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_session_file_event_creation() {
         let event = SessionFileEvent::new(
             "event-001".to_string(),
@@ -2295,6 +2323,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_session_file_event_with_raw_json() {
         let event = SessionFileEvent::new(
             "event-001".to_string(),
@@ -2312,6 +2341,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_session_file_event_thinking_message() {
         let event = SessionFileEvent::new(
             "event-001".to_string(),
@@ -2328,6 +2358,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_session_file_event_tool_use() {
         let event = SessionFileEvent::new(
             "event-001".to_string(),
@@ -2349,6 +2380,7 @@ mod tests {
     // ========================================================================
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_session_entry_type_serialization() {
         let entries = vec![
             SessionEntryType::AgentMessage {
@@ -2391,6 +2423,7 @@ mod tests {
     // ========================================================================
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_agent_message_converts_to_observed_event() {
         use ah_core::observed_events::ObservedEventKind;
 
@@ -2413,6 +2446,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_thinking_message_converts_to_observed_event() {
         use ah_core::observed_events::ObservedEventKind;
 
@@ -2430,6 +2464,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_user_message_converts_to_observed_event() {
         use ah_core::observed_events::ObservedEventKind;
 
@@ -2446,6 +2481,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_tool_use_converts_to_observed_event() {
         use ah_core::observed_events::ObservedEventKind;
 
@@ -2474,6 +2510,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_tool_result_returns_none() {
         let entry = SessionEntryType::ToolResult {
             tool_id: "toolu_123".to_string(),
@@ -2484,6 +2521,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_session_header_converts_to_observed_event() {
         use ah_core::observed_events::ObservedEventKind;
 
@@ -2509,6 +2547,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_unknown_returns_none() {
         let entry = SessionEntryType::Unknown {
             description: "Unrecognized entry".to_string(),
@@ -2517,6 +2556,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_all_convertible_entry_types_produce_events() {
         // Verify that every SessionEntryType except ToolResult and Unknown
         // produces a valid ObservedEventKind

@@ -176,6 +176,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn unarmed_session_lists_none_and_resolve_errs() {
         let bridge = SudoApprovalBridge::new();
         assert!(!bridge.is_armed("sess"));
@@ -188,6 +189,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn decision_and_scope_mapping_is_total() {
         assert_eq!(
             contract_decision_to_broker(&SudoDecision::Allow),
@@ -227,6 +229,7 @@ mod tests {
     /// bridge and unblocked when the bridge resolves it — proving the bridge
     /// drives the real M2 seam end-to-end.
     #[test]
+    #[serial_test::parallel(env)]
     fn bridge_lists_and_resolves_through_real_registry() {
         let bridge = SudoApprovalBridge::new();
         let registry = PendingRegistry::new();

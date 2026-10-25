@@ -1,4 +1,4 @@
-<!-- cspell:ignore claudeai gpgsign signingkey -->
+<!-- cspell:ignore claudeai gpgsign signingkey Theil winsorize winsorized lognormal backtest backtested newsvendor -->
 
 # Credentials Management
 
@@ -176,6 +176,14 @@ XAI_API_KEY=xai-... ah credentials add grok metered-xai
   that server's entries of `secrets.json`. Amp's linked subscriptions (ChatGPT, SuperGrok,
   Claude, Cursor) live on Amp's servers and ride on the Amp account. See
   [Remote-LLM-Proxy-Coverage.md](Remote-LLM-Proxy-Coverage.md) G6.
+- **Claude on the remote LLM proxy host** (decision Q40): `ah credentials import claude` (and
+  `add claude`) on the proxy's credential store takes Claude Code's claude.ai login
+  (`claudeAiOauth`, rotating) into custody and retires only that entry of Claude Code's
+  `.credentials.json` (`$CLAUDE_SECURESTORAGE_CONFIG_DIR`, `$CLAUDE_CONFIG_DIR`, `~/.claude`,
+  `~/.config/claude`), keeping its MCP logins, after the per-file confirmation. On a macOS proxy
+  host it is refused: Claude Code keeps the login in the login Keychain, which Agent Harbor never
+  modifies. API keys and setup tokens are imported as before, without custody. See
+  [Remote-LLM-Proxy-Coverage.md](Remote-LLM-Proxy-Coverage.md) G2.
 
 ### `ah credentials list`
 
@@ -557,6 +565,7 @@ directory that holds only the auth file the agent reads:
 | grok     | API key or login         | `GROK_HOME` naming a directory holding the account's `auth.json`; an API key also travels as `XAI_API_KEY`                               |
 | opencode | provider API keys        | `OPENCODE_AUTH_CONTENT`: the account as OpenCode's `auth.json` content, which OpenCode reads instead of its `auth.json`                  |
 | amp      | access token             | `AMP_API_KEY`                                                                                                                            |
+| agy      | Google login             | `HOME` (and `GEMINI_DIR`) naming a mirror of the caller's HOME whose `.gemini` holds the account's two token files and keyring markers   |
 
 Claude Code keeps the caller's HOME and configuration. Codex and Grok run with
 the projected config directory, so for that launch they do not see the
@@ -566,6 +575,29 @@ custom endpoint (`--llm-api`, `--llm-api-proxy-url`) keeps the adapter's own
 API-key home instead, and the account travels as the key or through the
 proxy. OpenCode and Amp keep the caller's HOME and configuration; only the
 credential is the account's.
+
+agy reads its login only under `$HOME/.gemini` (its CLI stack's
+`antigravity-cli/antigravity-oauth-token` and its login and language-server
+stack's `jetski-standalone-oauth-token`; neither follows `GEMINI_DIR`, and
+agy 1.3.5 has no other variable or flag for them, checked by running it) and
+from the OS keyring (service `gemini`, account `antigravity`), which it
+prefers to both files. So a host-home agy launch with a stored account runs
+with a `HOME` of its own, `home/` inside the account's projection directory,
+that mirrors the caller's: every entry of the caller's HOME is a symbolic
+link to it, except `.gemini`, which is a real directory linking every entry
+of the caller's `~/.gemini` (and of its `cache`, `antigravity-cli` and
+`antigravity-cli/cache`) except the two token files, which hold the account
+(0600), and agy's two keyring-unavailable markers, which are fresh, so agy
+neither reads nor writes the keyring. The launcher refreshes the markers
+every ten minutes while it waits for agy. agy and the commands it runs see
+the caller's files through the links. Nothing is written to the caller's agy
+login: its token files and its keyring entry. When the last launch using the
+directory ends, what agy created in the mirror's real directories (new
+entries of HOME, of `~/.gemini` and of `~/.gemini/antigravity-cli`, such as
+conversation state; not caches) is moved into the caller's HOME, where an
+agy without an account would have written it, and an entry the caller's
+HOME has gained meanwhile is kept as the caller's. A token agy rotated is
+re-imported like any other.
 
 What each agent reads, verified against the installed CLIs (2026-10-23):
 OpenCode 1.19.0's `Auth.all` returns `JSON.parse(OPENCODE_AUTH_CONTENT)` when
@@ -590,20 +622,14 @@ that names the agent and the reason:
   change, so a host-home launch of an account holding an `oauth` entry is
   refused; use `--home-isolation isolated`, where that file is the managed
   home's.
-- **AntiGravity (agy).** Its CLI stack reads
-  `<GEMINI_DIR>/antigravity-cli/antigravity-oauth-token`, but its login and
-  language-server stack reads `$HOME/.gemini/jetski-standalone-oauth-token`
-  whatever `GEMINI_DIR` says, and agy 1.4.x prefers the OS keyring (service
-  `gemini`, account `antigravity`) to a token file. Keeping it off the keyring
-  takes marker files under `$HOME/.gemini`. No environment or config-directory
-  carrier reaches both stacks without writing the real HOME, so an explicit
-  `--account` with `--home-isolation host` is refused for agy.
 - **Every other agent** without a carrier in the table (Gemini CLI among
   them) is refused the same way.
 
 Without `--account`, an agent or an account that cannot be projected keeps
-the host login: agy is never auto-selected, and an OpenCode OAuth account the
-launch chose itself is skipped (logged) for the host login. A sandboxed launch
+the host login: an OpenCode OAuth account the launch chose itself is skipped
+(logged) for the host login. (Before HL12 agy had no carrier and was never
+auto-selected; a one-shot agy launch on a host without its own agy login
+then failed with "no login found" although the registry held an account.) A sandboxed launch
 with `--account` is refused too, because the projection directory is released
 only by a launcher that waits for its agent.
 
@@ -698,7 +724,7 @@ precedence above therefore changes in remote mode:
    token family. The check reads the declared credential kind and also
    searches the stored payload for refresh tokens and cookies
    (`CredentialKind::rotates_on_use`). It refuses every OAuth login that
-   carries a refresh token, except the two kinds below. A Gemini CLI Google
+   carries a refresh token, except the kinds below. A Gemini CLI Google
    login is still refused, although its refresh token does not rotate.
 
    ✓ **agy's Google login.** An agy `consumer` login is served without
@@ -710,8 +736,23 @@ push` syncs it by default
    ([Remote-LLM-Proxy-Google-Logins.md § Google OAuth logins (agy)](Remote-LLM-Proxy-Google-Logins.md),
    decision Q32).
 
-   ✓ **Held logins.** A Codex ChatGPT, `grok login` OIDC or Amp OAuth
-   (WorkOS) login that the proxy host has taken into custody (`ah credentials add` or `import`
+   ✓ **Cursor accounts.** A `cursor-cli` account is served without custody
+   whatever kind it records: a user API key (`CURSOR_API_KEY=… ah credentials
+   add cursor`, or `ah credentials login --provider cursor`) is exchanged for
+   an access token **on the proxy host**, kept in memory and exchanged again
+   when due; a Cursor login (`ah credentials import cursor`) has its stored
+   access token presented until it expires, and its refresh token is never
+   presented (`cursor-agent` never sends a refresh grant). The device's
+   `cursor-agent` runs with the placeholder key in an in-memory credential
+   store, and the proxy answers its exchange of the placeholder itself with a
+   placeholder token, so no Cursor credential reaches the device
+   ([Remote-LLM-Proxy-Cursor.md](Remote-LLM-Proxy-Cursor.md), decisions
+   Q45-Q47). The Cursor GUI is not routed: remote mode refuses a `cursor-gui`
+   launch.
+
+   ✓ **Held logins.** A Codex ChatGPT, `grok login` OIDC, Amp OAuth
+   (WorkOS) or Claude Code claude.ai (`claudeAiOauth`, decision Q40) login
+   that the proxy host has taken into custody (`ah credentials add` or `import`
    on the proxy's credential store, or `pull` of a login another device
    handed over with `push`) carries
    a **holder record** in its `accounts.toml` entry
@@ -737,7 +778,11 @@ push` syncs it by default
    to both. OpenCode's own key belongs to `opencode.ai` only, and an Amp
    account's key or OAuth access token to `ampcode.com` only. A request to
    an intercepted host that no storable account's credential belongs to is
-   refused with `remote_proxy_no_injection_rule`.
+   refused with `remote_proxy_no_injection_rule`. On its own hosts it is presented
+   only for the requests on the host's allowlist (inference and the normal
+   operation of a session); a credential-minting or account endpoint, and
+   any other request, is refused with `remote_proxy_path_refused` (decision
+   Q42).
 
 The mapping from a stored account to provider headers is the one a local
 launch uses (`ah_credentials::provider_headers`), so an account is presented
@@ -923,6 +968,13 @@ credential. This is the one agent family where the "carry the native credential 
 re-import fresher tokens" rule is replaced by strict isolation, because its token cannot be shared
 without harming the source.
 
+The remote LLM proxy is the one place where the interactive login is shared, and it is shared by
+having a **single holder** (decision Q40,
+[Remote-LLM-Proxy-Held-Logins.md § Decisions](Remote-LLM-Proxy-Held-Logins.md#decisions)): the
+proxy host takes the login into custody, retires Claude Code's own copy (the `claudeAiOauth` entry
+of `.credentials.json`), and refreshes it alone; each device's Claude Code runs on a placeholder
+whose refresh the proxy answers. The isolation rule above still holds for local launches.
+
 ### Git Identity In An AH-Managed Home
 
 The managed home is scoped at _credentials_ — it exists so third-party agents refresh their own
@@ -1060,7 +1112,11 @@ policy must balance four competing objectives:
    provider exposes. Agent Harbor must implement provider-specific telemetry adapters
    gradually. The selection policy must therefore work usefully with _zero_ telemetry (just
    round-robin + a sane concurrency cap), get better as each adapter lands, and never fail
-   closed because one signal is missing.
+   closed because one signal is missing. A daemon database that is unavailable is not a
+   missing signal: a launch that would choose among several accounts then fails with an
+   error naming the database and its repair command
+   ([Local-State-Isolation.md § Unavailable stores](Local-State-Isolation.md#unavailable-stores),
+   DBISO-AREQ7, proposed).
 
 These goals interact and sometimes conflict. A naive "highest remaining quota" would over-use
 fresh-window accounts at the expense of accounts about to expire. A naive "round-robin" wastes
@@ -1200,9 +1256,619 @@ default; alternative planners (demand-aware, reserve-holding) plug into the same
 surfaced in the WebUI Credentials page as available-resets + expiries + the planner's
 recommendation.
 
+<a id="model-access-and-reserve-planning"></a>
+
+### Model Access and Reserve Planning (🚧 proposed, awaiting operator approval)
+
+_Status:_ 🚧 Design only. Nothing here is implemented, and nothing in it changes the shipped
+`SelectionStrategy::Auto` until the operator approves it. It extends the capacity planner of
+[Weekly-Limit Resets and Capacity Planning](#weekly-limit-resets-and-capacity-planning-provider-gated),
+which names "demand-aware, reserve-holding" planners as plug-ins, and reads the account limits
+store ([Account-Limits-Dashboard.md](Account-Limits-Dashboard.md)). Every account, model and
+number in this section is an invented fixture (`orion-max` is not a real model).
+
+#### Problem
+
+Some models are reachable only through some accounts: a plan tier, a provider, or a per-model
+quota decides it. When the last account that reaches a scarce model is depleted, the model is cut
+off until a limit window resets, even though other accounts of the same agent are idle. The
+depletion goal ("leave no quota on the table") pushes the selector toward exactly that outcome:
+the account closest to its reset is the one it drains hardest. The selector therefore needs two
+inputs it lacks today: which accounts reach which model, and how much of each model the fleet will
+want before the window that restores access.
+
+<a id="mas-areq1"></a>
+
+#### Authoritative Requirement (`MAS-AREQ1`)
+
+`MAS` is "Multi-Account Selection"; a grep of `specs/` found no existing `MAS-` identifier.
+
+- **`MAS-AREQ1` — Model access is kept through the model's limit window**:
+  - _Outcome_: The fleet keeps access to each model it needs throughout that model's limit window,
+    based on a forecast of the model's demand: for each scarce model and planning epoch, with
+    probability at least the service quantile $q$ (0.9 unless the operator sets it or the planner
+    derives it from the model's value), the demand that cannot move to another model is served
+    from quota already held, so at least one eligible account can serve the model at every
+    instant until the window that restores access, and quota that the forecast says the model will
+    not need is still depleted before its reset. When the pool cannot fund the reserve at all, the
+    plan says so (`reserve_infeasible`) instead of claiming the outcome.
+  - _Rationale_: A model that is reachable through a single account is lost for the rest of a
+    window by one over-eager draw-down, whereas holding exactly the forecast need costs little.
+  - _Observation_: Verified by the simulation, estimator, selection and parity tests of
+    [Verification strategy](#mas-verification) (`test_mas_*`).
+
+<a id="mas-access-map"></a>
+
+#### Model-access map
+
+Serves: MAS-AREQ1.
+
+The **access map** answers "which `(account, model)` pairs can be served, under which window, at
+what plan". One row per `(org_id, account_id, model_id)` in a new `account_model_access` table of
+the daemon database (written in the pattern of the AL tables: `org_id`, Unix-millisecond times,
+`CHECK`ed enumerations):
+
+- `access`: `granted`, `denied` or `unknown`;
+- `window_scope`: the `account_limit_windows.scope` that binds the model, or `''` when the model
+  shares the account-wide window (a shared window couples the model to every other model the
+  account serves);
+- `source`: `operator`, `observed_denial`, `limit_scope`, `observed_use`, `plan_entitlement`;
+- `plan_tier`, `observed_at_ms`, `expires_at_ms` (denials expire after 7 days so that a
+  re-subscribed account is rediscovered without a probe).
+
+Sources, strongest first (the first that applies decides `access`):
+
+1. **Operator**: `models` / `exclude-models` on the account in `accounts.toml`.
+2. **Observed denial**: a model-not-available response through the account (provider error class,
+   never a rate limit), recorded by the proxy and the launchers. Metadata only. A later `2xx` for
+   the model through the account, or a plan-tier change, clears it before its expiry.
+3. **Limit scope**: a per-model window in `account_limit_windows`: Claude `weekly/opus`,
+   `weekly/sonnet`, a Gemini `<modelId>/<tokenType>` bucket, a Codex `additional_rate_limits[]`
+   limit. Its presence grants the model and names `window_scope`.
+4. **Observed use**: a request for the model served `2xx` through the account within 30 days.
+5. **Plan entitlement**: `plan_tier` (from `account_credential_facts` / the AL12 collectors: Codex
+   `plan_type`, Gemini `paidTier.id`, the Claude tier) looked up in a versioned plan-to-model
+   catalog shipped with Agent Harbor. A catalog entry is a hint (`unknown` when the plan is not
+   listed), never a denial.
+
+The map is maintained by the daemon next to the limit collectors: it is updated when an
+observation, a plan tier or a served request changes it, and discovery never spends model quota
+([AL-AREQ11](Account-Limits-Dashboard.md#al-areq11-collecting-limits-spends-no-model-quota)).
+
+**Model identity.** `model_id` is a canonical, provider-qualified id (for example
+`anthropic/orion-max`); aliases (`opus`, dated snapshots, a Gemini `modelId`) resolve to it through
+one versioned alias table kept with the plan-entitlement catalog. An unresolvable name is kept
+verbatim as its own id and never merged with another, so a wrong alias costs forecast quality, not
+access. A model that two agents can launch is one `model_id`, and its pool then spans the accounts
+of both agents.
+
+**Eligible pool.** $\text{Pool}(M)$ is the set of accounts with `access = granted` that pass the
+hard exclusions of `Auto` and the repository policy of the session being planned
+(RAR-AREQ1/2: the plan is computed per policy class, see [Placement](#mas-placement)).
+
+**Scarce model.** $M$ is _scarce_ when $|\text{Pool}(M)| \le k$ (`scarce-pool-max`, default 2) or
+when the planner's floor $F_M(\text{now}) > 0$. The first test is a cheap pre-filter that decides
+which models get a forecast; the second is the definition that matters. A model whose floor is
+zero imposes nothing.
+
+**Partial information never fails closed.** `unknown` is never an exclusion and never counted as
+supply: it keeps today's behavior for the account, and the reserve is computed on `granted`
+accounts only (conservative for the model, neutral for the others). A model with no `granted`
+account, no calibrated capacity ([Capacity units](#mas-forecast)) or no usable forecast has no
+plan, and selection is exactly the current `Auto`, with the `model_access_unknown` audit note.
+
+<a id="mas-forecast"></a>
+
+#### Per-model demand forecast
+
+Serves: MAS-AREQ1.
+
+**Inputs** (metadata only, no prompt, response or repository content is read or stored):
+
+- **Session history**: per session, `(model_id, account_id, started/ended, request count, input
+and output token counts, origin)` where `origin` is `interactive`, `scheduled:<campaign>` or
+  `automated`. This is the demand signal. A session with several models contributes to each.
+- **Account limits capture**: AL2 limit headers and AL8 usage bodies, stored in
+  `account_limit_observations`. They give the _supply side_ and the conversion between units:
+  `used_percent`, `used`, `limit_value`, `unit`, `reset_at_ms`, `window_seconds`, per `scope`.
+- **Proxy-observed model field** of each served request (the `model` value only), which fills in
+  attribution where session history has no model.
+
+**Capacity units.** The planner works in one demand unit per model, $u_M$: requests when the
+provider counts requests, otherwise tokens weighted by a fixed per-provider input/output ratio from
+the catalog (an inexact ratio widens $\sigma_L$ below instead of failing). An account's capacity
+for $M$ is $c_a = \min_w\, \text{remaining}_w \cdot \hat L_w$ over the windows $w$ that bind $M$:
+its per-model window when it has one, and the account-wide windows of 24 hours or more (the
+5-hour rolling window stays with `five_hour_risk` and the wait-out rule; it limits the rate, not
+the stock). $\text{remaining}_w$ is the window's unused share (the `Window inputs` rule above) and
+$\hat L_w$ its limit in $u_M$: `limit_value` when counts are reported, otherwise
+$\Delta u / (\Delta \text{used\_percent}/100)$ estimated by a robust (Theil-Sen) regression of the
+account's served units against its `used_percent` movement over at least 5 increments, with the
+fit's spread kept as $\sigma_L$ (added to $\sigma_b$ for that account). `used_percent` also moves
+for usage outside Agent Harbor (the provider's own apps, another org). That residual is a
+background drain the hold cannot stop, so its recent quantile rate enters the safety margin $m$
+([Concurrency](#mas-placement)), and intervals where it dominates are dropped from the
+calibration. No calibration means "capacity unknown", and the model has no plan.
+
+**Shared windows.** Models that share one window share its capacity. Their holds on that account
+add, and when the sum exceeds $c_a$ it is scaled down in proportion to $v_M$ and
+`reserve_infeasible` is raised for the models cut.
+
+**Estimator.** Hourly buckets $d_M(h)$ per model, 168 hour-of-week bins $b(h)$:
+
+1. _Clean._ Winsorize each bucket at the p99 of the model's pooled hourly series of the last 8
+   weeks (a per-bin p99 would be the maximum of at most a dozen samples and clip nothing), so a
+   one-off burst cannot inflate the level, and remove `scheduled:*` sessions from the baseline;
+   they re-enter as known future demand ([Extension point](#mas-extension)).
+2. _Level and shape._ Multiplicative seasonality in the Holt-Winters form: the shape $s_M(b)$ is
+   the per-bin weekly factor, weighted across weeks with half-life 3 weeks, normalized to mean 1
+   over the week, and shrunk toward 1 with $s = (n\,\hat s + \kappa)/(n + \kappa)$, $\kappa = 2$
+   weeks, $n$ the weeks seen. Level $\ell_M$ is the exponentially weighted mean of the last 7 days
+   of cleaned demand divided by that shape (half-life 2 days), so seasonality is not counted
+   twice. The point forecast is $\hat d_M(h) = \ell_M\, s_M(b(h))$ and
+   $\hat D_M(t_0, t_1) = \sum_h \hat d_M(h)$ over the interval.
+3. _Quantile._ Cumulative demand over an interval of $n$ days is lognormal and mean-preserving:
+   $\sigma^2(n) = \sigma_d^2/n + \sigma_b^2$ ($n$ in days, at least 1/24),
+   $Q_q = \hat D \exp(z_q \sigma - \sigma^2/2)$. $\sigma_d$ (daily noise) and $\sigma_b$ (bias)
+   default to 0.6 and 0.25 and are **replaced by backtest values**: each planner run scores the
+   forecasts of the last 8 weeks against the demand that followed, from daily origins and for
+   horizons of 1, 2, 3, 5 and 7 days (many overlapping origins, so a weekly window still gets a
+   usable fit), fits $\sigma$ to the realized log-ratios, and shrinks it toward the defaults when
+   fewer than 20 origins exist; coverage is reported (Observability). The lognormal form assumes
+   demand that is positive most hours. A model with more than half of its hourly buckets at zero
+   (intermittent demand) uses an empirical quantile of whole-day block resamples of the last 8
+   weeks instead, scaled by the level ratio, so that a rare heavy day is not averaged away.
+4. _Horizon._ Each query names its own interval: from now to a checkpoint of the model's pool
+   ([Reserve planning](#mas-reserve)), never a fixed span. A 5-hour window gives an hours-long
+   interval and a weekly window a days-long one, from the same hourly series.
+
+**Cold start and confidence.** `confidence` is $\min(1, \text{weeks of history}/4)$ times the
+share of the last 7 days with data. With 3 to 28 days of history the shape is flat ($s \equiv 1$)
+and $\sigma_d = 0.9$. With less than 3 days the level is the pool's observed consumption rate of
+the last 24 hours attributed to $M$, with the same $\sigma_d$. With no data there is no forecast.
+A plan below `min-confidence` (default 0.3) is advisory ([Operator controls](#mas-controls)). A
+forecast of zero protects nothing: a model the operator needs but that has no history is protected
+only by an explicit `min-hold` or `pin-hold` ([Operator controls](#mas-controls)).
+
+**Retention.** Hourly buckets for 90 days, then dropped; no per-request rows are kept for the
+planner. The stored row is `(org_id, model_id, hour_ms, units, requests, origin)`: a count, never
+content, keyed by model and not by account, so a viewer of a model's forecast learns nothing about
+one account. Calibration of $\hat L$ reads the per-account served units from the session history
+and the limit store, not from these buckets.
+
+<a id="mas-reserve"></a>
+
+#### Reserve planning
+
+Serves: MAS-AREQ1.
+
+**Floor.** For a scarce $M$ at time $t$, let the _checkpoints_ be the reset instants $r_a > t$ of
+the accounts of $\text{Pool}(M)$ (plus a banked reset when its trigger is confirmed, at its
+expected spend time). $\text{Arr}(t,s)$ is the capacity that arrives strictly before $s$ from the
+resets in $(t, s)$: $\sum_{a:\,r_a<s} \hat L_a$ (the full window of $M$ on that account). An
+account whose window _rolls_ instead of resetting at an instant contributes no checkpoint; it
+returns capacity continuously, $(s-t)\,\hat L_a/W_a$ for a window of length $W_a$, to
+$\text{Arr}(t,s)$. An account with no reliable reset time contributes neither (its capacity is
+counted as in hand only), which is the conservative direction. The **pool floor** is
+
+$$F_M(t) = \max\left(0,\ \max_{s \in \text{checkpoints}} \left[\,Q_q(t,s) - \text{Arr}(t,s)\,\right]\right),$$
+
+where $Q_q$ is the quantile forecast of $M$ demand ([Forecast](#mas-forecast)) times
+$\theta_M$, the share of it that cannot move to another model (observed from sessions that kept
+$M$ after a switch was possible; default 1). The floor is the demand that must be served by quota
+already in hand: for the first checkpoint, all of its demand; for a later one, its demand minus
+what earlier resets bring. Because $Q_q(t,s)$ is the cumulative demand up to $s$, which only grows
+with the instant, covering the endpoint covers every earlier instant. After the last reset of
+the pool everything is restored and the floor is 0. The floor needs the plan to be re-run at each
+reset (an event trigger, [Placement](#mas-placement)): $\text{Arr}$ assumes the fresh window is
+still intact when it arrives, and the post-reset hold is what keeps it so.
+
+_Probability._ Each checkpoint is covered with probability about $q$ on its own. The model is
+cut off if _any_ checkpoint's demand exceeds the hold, so the joint guarantee lies between
+$1 - K(1-q)$ for $K$ checkpoints (union bound, the worst case) and $q$ (the demands at later
+checkpoints contain the earlier ones, so the events are strongly nested and positively
+correlated). The simulation measures the real figure
+([Verification strategy](#mas-verification)), and the claim of `MAS-AREQ1` is made per binding
+checkpoint, which is the one that sets $F$.
+
+**Where the floor is held.** The floor is a pool-level quantity, placed on accounts by filling in
+order of _latest reset first_ (ties: least-substitutable first, meaning the account whose loss
+shrinks $\text{Pool}(M)$ most; then lowest score). Quota left unspent at a reset is forfeited, so
+the quota worth holding is the one that is forfeited last: holding on the latest-reset account
+leaves the earlier-resetting accounts free to be depleted before their resets, whereas a hold on
+an early-resetting account would idle quota that expires soonest. $h_a(t)$ is the amount placed
+on $a$ ($0 \le h_a \le c_a$). A hold on an account that resets at $r_a$ counts toward a checkpoint
+$s > r_a$ only up to $Q_q(t, r_a)$, the demand that can actually arrive before it expires, so the
+filling spills to the next account instead of counting idle quota twice. If the filling cannot
+fund some checkpoint, or the total would exceed `max-hold-fraction` of $\sum_a c_a$, the hold is
+capped, the shortfall is recorded, and the plan carries `reserve_infeasible`, which is shown and
+audited ([Observability](#mas-integration)); selection still follows rules 1 to 4 on the capped
+hold.
+
+**Draw-down stop schedule.** Traffic is split in two:
+
+- _M-pinned_ traffic (the session needs $M$) may draw the whole of $c_a$;
+- _other_ traffic (it does not need $M$, or can use another model) may draw $a$ only while
+  $c_a - x \ge h_a(t)$.
+
+The stop is therefore a path, not a constant. $F_M(t)$ is recomputed every planner run, and it falls
+as the window closes, because $Q_q(t,s)$ shrinks with the remaining interval. The _cover_ of a
+holder is $N_a(t) = h_a(t)/\lambda_q(t)$ days, where $\lambda_q$ is the quantile demand rate: how
+many days of quantile demand its hold serves. Other traffic stops drawing $a$ at the instant
+$c_a(t) \le h_a(t)$. A holder with a surplus therefore spends the surplus first and then stays at
+the hold while the hold shrinks, so the stop falls in the last days before the checkpoint as the
+remaining demand shrinks with it. At the last checkpoint the hold is 0 and the remainder is free for
+the depletion goal. The hold is continuous in time except where a checkpoint passes (the floor
+then re-targets the next checkpoint, as in the worked example); the planner applies a hold change
+only when it differs from the applied one by more than 5% of $c_a$, so the 10-minute cadence does
+not make routing flap.
+
+**Release rules**, each recomputed on the next run or immediately on the event:
+
+- the checkpoint passes (a window reset): the hold on that account is dropped and recomputed;
+- the forecast drops (lower $Q_q$ or higher confidence): the floor falls;
+- another pool account gains capacity (a reset spent, a plan upgrade): the floor falls;
+- the operator releases it (`ah credentials reserve --release`);
+- the account becomes unusable (`!= Active`, expired): the hold moves to the next account in the
+  placement order, and the pool is re-evaluated.
+
+**Conflict with the depletion goal.** Reserve holding dominates only on accounts of $\text{Pool}(M)$
+for a scarce $M$, and only up to $\min(c_a, F_M)$. Everything above the floor is _surplus_ and is
+depleted as before. The floor reaches 0 at the pool's last checkpoint, so end-of-window depletion is
+preserved: the planner changes _when_ quota is spent, not whether it is.
+For routing, `weekly_pressure` (and `new_window_bonus`, which stays as is) is computed for
+non-pinned slots on the **discretionary view**, $(c_a - h_a)/\hat L_a$ in place of the remaining
+fraction, so a holder looks as depleted to the pressure term as it is for those slots. Reserve and
+pressure do not count the same quota twice: the hold is subtracted once, in this view, and rule 2
+below acts only on the account whose discretionary quota cannot cover the slot's draw. $M$-pinned
+sessions use the full view and are never penalized by a hold, so they keep spending the
+earliest-expiring quota of the pool first (the ordinary `Auto` preference) and the hold is the last
+quota they touch.
+
+**Usage-reset tokens.** A banked reset on a pool account counts as an arrival at its expected
+spend time, once its headless trigger is confirmed (open item S6/D6 of
+[Credential-Automation.md](Credential-Automation.md)); until then it counts for 0. Concentrate-to-
+unlock may drive a holder below its hold only when the floor recomputed with the spend as an
+arrival is 0.
+
+**Objective.** The hold minimizes the expected cost
+$J(F) = c_u v_M\, E[(D - F)^+] + c_w \rho\, E[(F - D)^+]$: unmet demand, weighted by the model's
+value $v_M$, against held quota that is never used, weighted by the share $\rho$ of it that cannot
+be recovered (1 when the holder's window closes with the hold unspent; less when the holder keeps
+the quota into a new window, because it is then merely delayed). The minimizer is the newsvendor
+quantile, so the $q$ of the floor is not a free constant:
+
+$$q^\* = \frac{c_u v_M}{c_u v_M + c_w \rho}.$$
+
+Defaults: $c_u / c_w = 9$ gives $q^\* = 0.9$ for $v_M = 1$, $\rho = 1$; $v_M = 3$ gives
+$27/28 \approx 0.964$; a holder that keeps its quota past the checkpoint ($\rho = 0.2$) gives
+$9/(9+0.2) \approx 0.978$. `quantile` in configuration overrides the derived value, and
+$q = q^\*$ is capped at 0.99 because the estimator cannot support tails beyond that. $\rho$ depends
+on the placement, which depends on the floor; the planner breaks the circle by using the previous
+run's placement (the first run uses $\rho = 1$).
+
+**Worked example** (units: `orion-max` requests; the model is reachable only through `agy:a1` and
+`agy:a2`, so it is scarce):
+
+- $a_1$: 300 left, resets in 5 days, window 400. $a_2$: 120 left, resets in 2 days, window 400.
+- Estimator: $\hat D(0,2\text{d}) = 126$, $\sigma = \sqrt{0.36/2+0.0625} = 0.49$, so
+  $Q_{0.9} = 126\, e^{1.2816(0.49) - 0.12} \approx 210$; likewise $Q_{0.9}(0,5\text{d}) = 470$
+  and $Q_{0.9}(2\text{d},5\text{d}) \approx 297$.
+- Checkpoints: $s = 2$ d ($a_2$ resets): $\text{Arr} = 0$, so $210$. $s = 5$ d ($a_1$ resets):
+  $\text{Arr} = 400$ (the fresh $a_2$ window), so $470 - 400 = 70$. $F = \max(210, 70) = 210$.
+- Placement, latest reset first: $h_{a_1} = 210$, $h_{a_2} = 0$. Surplus is
+  $(300 + 120) - 210 = 210$: $a_2$ is drawn to 0 by other traffic (its quota is lost at day 2
+  otherwise), and $a_1$ gives up 90.
+- Without the plan, other traffic can leave both accounts empty on day 1 and `orion-max` is
+  unavailable until day 2. With it, the shortfall probability is about $1 - q = 10\%$, and the
+  held 210 on $a_1$ is not wasted: $a_1$ is not at its checkpoint, so $\rho$ is small and the
+  unused part stays available.
+- On day 1 the floor is $Q_{0.9}(1\text{d},2\text{d}) = 63\,e^{1.2816(0.65)-0.211} \approx 117$ (the
+  later checkpoint gives $385 - 400 < 0$), and the hold on $a_1$ falls with it. At day 2, $a_2$
+  has reset (its next reset is day 9, a 7-day window), so it now resets last; the floor
+  $\max(297,\ 642 - 400) \approx 297$ to $a_1$'s checkpoint is placed on $a_2$ (400 in hand),
+  and $a_1$ is free to be depleted.
+
+<a id="mas-integration"></a>
+
+#### Integration into selection
+
+Serves: MAS-AREQ1, RAR-AREQ4, RAR-AREQ6, RAR-AREQ8.
+
+**Inputs added to `select_assignments`.**
+
+- `ReservePlan`: per scarce model, the hold path per account (piecewise in time, see
+  [Staleness](#mas-placement)) and the floor; read-only. `select_assignments` in
+  `crates/ah-credentials/src/selection.rs` returns account names only (`AccountAssignment`), so
+  the reasons below are produced by its callers from the plan the library returns with the
+  ranking.
+- `ModelIntent { requested: Option<ModelId>, likely: Vec<(ModelId, f32)>, substitutable: bool }`,
+  per slot: `requested` from `--model`, a repository or agent default, or the session's current
+  model; `likely` from the agent's configured default and the session's history when none is
+  named; `substitutable` when the session accepts another model.
+
+**Rules**, added to `Auto` and evaluated in this order:
+
+1. _Access exclusion_ (narrow): an account the operator excludes for the `requested` model
+   (`exclude-models`) is a hard exclusion. An account whose map says `denied` from an observation
+   is excluded only while another candidate remains; otherwise the exclusion is ignored (audit
+   `model_access_unknown`) so that a stale denial can never leave a launch with no account.
+   `unknown` and `granted` are never excluded.
+2. _Reserve protection_: a slot is _expected to draw_ $d$ units (the median draw of a session of
+   that agent over 30 days, in $u_M$). For a slot that is not $M$-pinned, an account is a
+   **holder** when its discretionary quota $c_a - h_a$ is below $d$; it re-enters the ordinary pool
+   only when $c_a - h_a \ge 1.5\,d$ (a hysteresis band against flapping). A holder is a
+   **last-resort** candidate: ranked below every non-holder candidate, whatever the scores. An
+   account with a hold but enough discretionary quota is an ordinary candidate scored on the
+   discretionary view (rule 4). When only holders remain, the best-scoring holder is drawn anyway
+   and the reason is `ReserveBreached`: the reserve never refuses a launch (the same fail-open
+   rule as `PolicyFallbackMostRecentlyUsed` locally and `load_fallback` at the proxy).
+3. _Model need_: for an $M$-pinned slot, accounts without access are excluded by rule 1 and the
+   remaining pool is scored by the ordinary components on the full view. `w_model_need` adds a
+   bonus to pool accounts for a slot whose `likely` mass on $M$ is high but whose model is not
+   named, so that an unnamed session lands where its probable model is reachable.
+4. _Scoring_: `weekly_pressure` is computed on the discretionary view for non-pinned slots
+   ([Reserve planning](#mas-reserve)); all other components are unchanged.
+
+**New `PolicyWeights`**: `w_reserve` (the soft counterpart of rule 2, used for ordering among
+holders), `w_model_need` (rule 3); both default to values chosen with the simulation harness.
+Hard exclusions are unchanged: nothing here can add an account to a set the hard exclusions or
+the repository policy removed.
+
+**New `SelectionReason` variants** (additive). There are two enums today, and both change:
+`SelectionReason` in `crates/ah-cli/src/agent/credential_selection.rs` (the local launchers,
+`Display`-formatted) gains `ReserveProtected { model }` (a non-holder was preferred because a hold
+existed), `ModelAccess { model }` (chosen as the account that reaches the model),
+`ReserveBreached { model }` and `ModelAccessUnknown` (planning degraded, current `Auto`).
+`SelectionReason` in `crates/llm-api-proxy/src/remote/selection.rs` is `Copy` with a wire
+spelling (`as_str`/`parse`), so it gains payload-free variants `reserve_protected`,
+`model_access`, `reserve_breached` and `model_access_unknown`, and the model id travels in a
+separate optional `selection_model` field of the capture-session answer. The two enums stay
+distinct; the parity test compares the reason kind and model.
+
+**Mid-session model switches.** The selector is consulted when a session is bound and when the
+runtime switcher re-binds. A session on account $a$ that switches to a model $a$ cannot serve
+(`denied`) is re-bound by the same path as a rate-limit switch (RAR-AREQ4), subject to the
+repository policy, choosing among `Pool(M)` with rule 3; an `unknown` access is tried on the
+current account first. A session that switches to a scarce model counts as an $M$-pinned slot from
+then on.
+
+**Affinity and wait-out.** The hold constrains **new bindings only**: steps 4 and 5 of the proxy
+selection, local `select_assignments`, and a runtime switch's choice of target. A session already
+bound to a holder (RAR-AREQ6 affinity record, `associated_account`, a named `--account`) keeps
+running, and its draw is ordinary consumption of the account; the plan accounts for it in the next
+run. A long bound session can therefore drain a hold below the floor between runs. The next run
+re-places the floor on the remaining pool accounts, raises `reserve_underfunded` when it cannot,
+and never evicts a session; the effect is bounded by the in-flight margin $m$ per run, not
+silently absorbed. At the proxy, step 5 (load fallback) ignores holds, as it ignores the other soft
+terms, and keeps its reason. The wait-out rule (RAR-AREQ8) is unchanged: it compares the reset time to $N$ minutes and
+keeps the associated account. When it decides to _switch_, the alternates are ranked by rules 1 to 4
+above, so a switching non-pinned session avoids holders.
+
+**Observability.** `ah credentials status` and the WebUI Credentials page add, per scarce model:
+the pool, the hold per account and the floor, days to the next checkpoint, the cover $N_a$, the
+forecast $Q_{p50}/Q_{p90}$ against the demand so far this window, `confidence`, plan age, mode, and
+the last decisions (`ReserveProtected` and `ReserveBreached` counts), and `reserve_infeasible`
+or `reserve_underfunded` (holds drained below the floor by bound sessions) when raised. Metrics:
+forecast coverage and pinball loss per model, breaches per day, and `model_cut_off` events (the
+outcome that `MAS-AREQ1` forbids). Audit events `reserve_plan_computed`, `reserve_hold_applied`,
+`reserve_breached` and `reserve_infeasible` carry model id, account id, amounts and plan epoch,
+never content.
+
+<a id="mas-placement"></a>
+
+#### Placement: one planner library, two selection sites
+
+Serves: MAS-AREQ1, RLP-AREQ1 (gap G1).
+
+**One library.** A pure crate, `ah-capacity-planner` (no I/O; depends on `ah-account-limits` types),
+holds the access-map rules, the estimator, the floor and the placement. `ah-credentials` calls it
+from `select_assignments`; the proxy host calls the same entry points from its step 4 of
+[Remote-LLM-Proxy-Account-Selection.md](Remote-LLM-Proxy-Account-Selection.md#which-account-a-session-gets).
+There is no second implementation of any formula.
+
+**Model intent at the proxy.** The proxy binds an account when the capture session opens, before
+any request carries a model. The opening request therefore gains an optional `model` field (a
+`model_id` only, from `--model`, the repository or the agent default); absent, `likely` comes from
+the host's agent default and the history of the AH session id. A later request for a model the
+bound account denies is a model-not-available fault and re-binds through the runtime switch
+(RAR-AREQ4). This is an addition to the G1 protocol and is listed under the data-contract questions.
+
+**Who computes.** The component that owns the account limits store for the account set: the server
+when the org uses it (multi-device sync, AL17), otherwise the daemon of the device or proxy host
+that holds the accounts. Without a server, an account used from two sites (a device and a proxy
+host that both hold its credential) has two owners that cannot see each other's demand; each plans
+with its own demand and the outcome is claimed per site only. The operator can name the owner
+(`planner-owner`), and the plan then excludes the other site's accounts from its holds. It runs on a timer (every 10 minutes) and on events (a window reset, a
+`limited` observation, an access-map change). The result is a `reserve_plan` row set: `org_id`,
+`model_id`, `epoch`, `computed_at_ms`, `valid_until_ms`, `mode`, `confidence`, and per account the
+hold path `(from_ms, hold)` breakpoints derived from $F_M(t)$ and its placement.
+
+**How each site gets it.**
+
+- _Local launches_ (`ah agent start`, the direct launchers) read the plan from the local daemon
+  database, which is the synced copy when AL17 is on.
+- _The proxy host_ reads it from its own database. When the host is the AL17 server, or a sync
+  device of it, this is the same row set; a host that runs alone computes its own plan from its
+  own limit book and the demand of the devices that route through it.
+- _Demand_ for a model is observed where requests are served; when accounts are used both locally
+  and through the proxy and one owner exists (the server, or a named `planner-owner`), that owner
+  sums both, so the two sites never plan the same account separately.
+
+**Policy classes.** The pool is filtered by repository policy per session (RAR-AREQ1/2), so the
+plan is computed for the full pool and for each distinct policy class seen in the last 7 days
+(`allowed-accounts` sets, kept as opaque class ids, not repository names); a session uses the plan
+of its class, or the full-pool plan with holds restricted to permitted accounts.
+
+**Concurrency.** The hold is a floor in absolute units, not a lock. Two selectors drawing in
+parallel can overshoot by at most their in-flight draw over the staleness bound; the floor adds a
+safety margin $m = n_{\text{sel}} \cdot b_{\max} \cdot \tau$ (selectors, largest per-session burst
+rate, plan staleness bound). The proxy keeps serializing unnamed openings (its existing rule), so
+within one site the cap holds exactly.
+
+**Staleness and fail-open.** The plan carries its hold path, so a stale plan still decays with the
+clock. It is honored until `valid_until_ms` plus a grace of 6 hours, then ignored: selection is the
+current `Auto`, with the audit note `reserve_plan_stale`. A missing, unparsable or unauthorized
+plan is the same case.
+
+**Cross-tenant safety.** Plan rows, buckets and the access map are `org_id`-scoped like the limit
+store. The proxy answers a device with the bound account and `selection_reason` only, never the
+hold, the floor or another account's usage. A device sees holds only for accounts it may already
+see in the limit store.
+
+<a id="mas-extension"></a>
+
+#### Extension point: review-bench
+
+A future review-bench campaign is expected to publish per-model review value scores and review
+demand forecasts. The planner defines an optional input and **does not depend on it**:
+
+- `ModelValueWeight { model_id, v }`: multiplies $c_u$ in $q^\*$ (default $v = 1$).
+- `ExogenousDemand { model_id, from_ms, to_ms, units_p50, units_sigma, source }`: added to the
+  usage-based forecast, $\hat D = \hat D_{\text{usage}} + \hat D_{\text{exo}}$, variances summed.
+  Sessions tagged `scheduled:<campaign>` are removed from the baseline so the same demand is not
+  counted twice.
+
+Absent inputs mean $v = 1$ and $\hat D_{\text{exo}} = 0$, which is the behavior without them.
+A campaign registered by an operator (a scheduled `ah review codebase` run) uses the same record.
+
+<a id="mas-controls"></a>
+
+#### Operator controls and autonomy
+
+Serves: MAS-AREQ1.
+
+```toml
+[credentials.capacity-planner]
+# off: no plan. advise: compute and show "would hold", change nothing.
+# enforce: apply holds. Default: off, until the operator approves enforcement.
+mode = "off"
+quantile = 0.9            # overrides the derived q*; omit to derive it
+scarce-pool-max = 2
+min-confidence = 0.3      # below this a model is advisory even in enforce mode
+max-hold-fraction = 0.8   # total hold of a model never exceeds this share of the pool's capacity
+planner-owner = ""        # device or proxy host that plans, when there is no server
+plan-valid-for = "30m"
+stale-grace = "6h"
+
+[credentials.capacity-planner.models."orion-max"]
+value-weight = 1.0
+mode = "enforce"          # per-model override
+pin-hold = ["agy:a1"]     # operator-chosen holder, until released
+min-hold = 50             # floor in units when the forecast is zero or absent
+```
+
+`ah credentials reserve [--model M]` shows the plan; `--release M` drops it until the next
+checkpoint; `--hold ACCOUNT:UNITS --until TIME` sets a manual hold. Because the plan changes the
+spend pattern, `mode` rides the same autonomy dial as the reset planner
+([Credential-Automation.md](Credential-Automation.md)): off by default, `advise` shows the
+recommendation ("hold 210 on `agy:a1` for `orion-max`"), `enforce` is opt-in.
+
+<a id="mas-safety"></a>
+
+#### Threat and safety
+
+- Metadata only: counts, model ids, account ids, times. The planner reads no credential, no prompt
+  and no response body, and runs where the limit store already runs.
+- The plan cannot reveal per-account usage across tenants ([Cross-tenant safety](#mas-placement)).
+- It cannot widen a session's reach: holds only reorder or fall back inside the set the hard
+  exclusions and the repository policy leave (RAR-AREQ1-4).
+- Every decision names its reason (`SelectionReason`) and plan epoch and is logged as an audit
+  event, so a surprising routing can be explained after the fact.
+- A wrong forecast costs capacity, not correctness: the worst cases are an idle hold (bounded by
+  `max-hold-fraction`) and a breach that falls back to current behavior.
+
+<a id="mas-verification"></a>
+
+#### Verification strategy
+
+Test names are the contract for later milestones (none are written here).
+
+- **Simulation harness** (`test_mas_sim_*`): synthetic demand traces (weekly seasonal, bursty,
+  step change, scheduled campaign) against a simulated pool with resets.
+  `test_mas_sim_model_reachable_until_close` asserts the invariant over 10 000 traces per
+  scenario: no instant without a serving account before the restoring window, with probability
+  at least $q - 0.02$ per binding checkpoint, and the joint figure over all checkpoints is
+  reported against the union bound of Reserve planning. `test_mas_sim_surplus_still_depleted` asserts that end-of-window waste is
+  no worse than plain `Auto` plus the held share. `test_mas_sim_hold_decays_to_zero_at_close`.
+- **Estimator** (`test_mas_forecast_*`): recovers a known seasonal profile; flat shape and wider
+  $\sigma$ under 28 days; level-only under 3 days; no forecast with none; a single burst moves the
+  level by at most the winsorized amount; backtest coverage of $Q_{0.9}$ within 5 points of 0.9;
+  the exogenous term adds and the scheduled sessions are not counted twice; an intermittent
+  model uses the block-resample quantile; zero history gives no plan unless `min-hold` is set.
+- **Reserve invariants** (`test_mas_reserve_*`): the worked example reproduces to the unit; the
+  floor is monotone in $q$ and in the forecast; the hold is 0 after the last checkpoint; a rolling
+  window yields no checkpoint; a shared window sums holds and is capped at $c_a$; an infeasible
+  pool raises `reserve_infeasible` and never exceeds `max-hold-fraction`; a single-account model
+  is held only when the forecast demands it; no flapping (the number of holder/non-holder
+  transitions per account per window is bounded on a steady trace).
+- **Access map** (`test_mas_access_*`): precedence of the five sources; denial expiry; `unknown`
+  is not an exclusion and not supply; no `granted` account gives plain `Auto`.
+- **Selection** (`test_mas_select_*`): non-pinned slots avoid holders; breach when only holders
+  remain, with `ReserveBreached`; pinned slots draw holders; an affine session on a holder keeps
+  it; a mid-session switch to a scarce model re-binds inside the pool; hard exclusions and
+  repository policy still win; stale plan is ignored with the audit note.
+- **Parity** (`test_mas_parity_proxy_local`): one fixture of accounts, limits, plan and slots, run
+  through local `select_assignments` and the proxy's step 4, gives the same ranking and reason.
+- **Concurrency** (`test_mas_concurrent_overshoot_bounded`): two selectors on stale plans overshoot
+  the floor by no more than the margin $m$.
+
+<a id="data-contract-questions-for-account-limits"></a>
+
+#### Data contract questions for account-limits
+
+Open, to be answered by the account-limits campaign; this design assumes no answer.
+
+1. Per-model window granularity: which providers expose a per-model window (as `scope`) in
+   `account_limit_windows`, and which put every model in the account-wide window? For the second
+   kind, can the store record which models share the window?
+2. Do AL8 usage bodies carry a per-model breakdown (`model_breakdown`, `limits[].scope.model`, a
+   Gemini `buckets[]` `modelId`), and is it stored or dropped today?
+3. Is the unit of each window (requests, messages, tokens, credits) always known, and where a
+   window reports only `used_percent`, can the store keep the paired served units so that capacity
+   in units can be calibrated?
+4. Where does the plan/model entitlement come from for each provider: the usage body, a
+   plan-catalog lookup, or the first denial? Which `plan_tier` values are stable enough to key a
+   catalog on?
+5. How is a model-not-available response distinguished from a rate limit in the proxy's
+   recording, and can it be recorded as an observation?
+6. Does session history attribute model per request (and per mid-session switch), with token and
+   request counts, or only a session-level model?
+7. Retention: AL18 keeps 48 hours / 30 days / 180 days of observations. Are 90 days of hourly
+   per-model demand buckets acceptable as a separate table, and who owns pruning?
+8. Does an observation for a window reset carry a reliable `reset_at_ms` for every provider that
+   scarce models come from, including windows that roll rather than reset at a fixed instant?
+9. Can multi-device sync (AL17) carry derived rows (access map, `reserve_plan`) with the same
+   `org_id` scoping and skew handling as observations?
+10. Can the collectors tell that a banked reset (`available_resets`) is triggerable headlessly (S6/D6),
+    so that the planner may count it as an arrival?
+11. Model identity: what model string does each provider report in limit scopes, usage bodies and
+    error bodies (`weekly/opus`, a Gemini `modelId`, a Codex limit name), and can the store keep
+    the provider's raw string next to a canonical id so that the alias table can be audited?
+12. Can the store tell usage that did not pass through Agent Harbor (movement of `used_percent`
+    with no served request) from usage that did, per account, so that the background drain can be
+    estimated apart from the demand being forecast?
+13. Does any provider report a window that rolls continuously (no reset instant), and how does the
+    store record its length and its refill, given that `reset_at_ms` is then absent or moving?
+14. Is the capture-session opening request of the remote proxy allowed to carry a `model` hint
+    (G1 protocol addition), and does every launcher know the model at that point?
+
+<a id="mas-challenges"></a>
+
+#### Open design choices for review
+
+- Placing the floor on the latest-reset account first (cost argument above) against spreading it.
+- The lognormal quantile with backtested $\sigma$ against an empirical-quantile estimator.
+- Pool-level floor with a per-account placement, against a per-account floor.
+- Default `mode = "off"` rather than `advise`.
+
 <a id="known-gaps"></a>
 
 ### Known Gaps (work in progress)
+
+- **Model access and reserve planning (🚧 proposed, `MAS-AREQ1`)**: the selector does not know which
+  accounts reach which model and can deplete the last account for a scarce model; the design is
+  [Model Access and Reserve Planning](#model-access-and-reserve-planning).
 
 - **Explicit window-length telemetry (shipped in AH-Browser M6)**: `RateLimitInfo` carries
   `window_seconds` and `observed_at`, and `SelectionStrategy::Auto` consumes the explicit window

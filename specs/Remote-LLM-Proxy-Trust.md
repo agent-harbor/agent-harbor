@@ -294,7 +294,7 @@ installation; `ah health` keeps reporting it.
 ## Decisions
 
 Resolved open questions of this part. The index of every decision
-(Q1-Q32) is in [Remote-LLM-Proxy.md § Decisions](Remote-LLM-Proxy.md#decisions).
+(Q1-Q44) is in [Remote-LLM-Proxy.md § Decisions](Remote-LLM-Proxy.md#decisions).
 
 - **Go clients on macOS.** Go ignores `SSL_CERT_FILE` on macOS, so Go-based
   agents need the CA in the user's login keychain trust settings or an
@@ -312,6 +312,40 @@ Resolved open questions of this part. The index of every decision
   ([§ CA trust and key custody](#-ca-trust-and-key-custody)). 🚧
   Implemented: the Q11 refusal is lifted, and the launch checks the trust
   instead (macOS verification pending).
+
+- **Which agents need the system trust on macOS**
+  ([Remote-LLM-Proxy-Coverage.md](Remote-LLM-Proxy-Coverage.md) G3). Codex,
+  grok and Claude Code were not refused on macOS but had never run there,
+  and grok was trusted only through `SSL_CERT_FILE` / `CURL_CA_BUNDLE`,
+  which a native client need not honour.
+
+  _Research (each agent's own TLS stack):_
+  - **Claude Code** (2.1.300) is a Bun-compiled binary. Bun verifies against
+    its bundled roots plus `NODE_EXTRA_CA_CERTS` on every platform, so the
+    per-process variable the launch already sets suffices on macOS.
+  - **Codex** (codex-rs at `a9b0815167`, `http-client/src/custom_ca.rs`):
+    reqwest with rustls and `rustls-tls-native-roots`. It loads the platform
+    roots with `rustls-native-certs` (on macOS the Keychain's trusted
+    certificates; `SSL_CERT_FILE` replaces them when set) and **adds** the
+    PEM of `CODEX_CA_CERTIFICATE` (else `SSL_CERT_FILE`) to them, on every
+    platform. The launch sets `CODEX_CA_CERTIFICATE` to the CA and
+    `SSL_CERT_FILE` to the augmented bundle, so no system trust is needed.
+  - **grok** (1.0.52, read from the binary): rustls 0.23 under reqwest, with
+    its own extra-CA loader (`xai-grok-extra-ca`) that reads
+    `GROK_EXTRA_CA_BUNDLE` and `SSL_CERT_FILE` and adds their certificates
+    to its HTTP client as extra roots, beside the native roots, whatever the
+    platform verifier. Per-process trust therefore works on macOS.
+
+  _Resolved (Q41, 2026-10-24):_ none of the three needs the system trust on
+  macOS; `verifies_only_against_system_trust` stays `agy` alone (Q11). The
+  remote-mode launch keeps setting the per-process variables, and also sets
+  `GROK_EXTRA_CA_BUNDLE` to the verified proxy CA for grok, so a bundle the
+  operator exported for grok cannot take its place. A launch still never
+  modifies the trust settings. The real-binary checks of Codex, grok and
+  Claude Code have macOS counterparts (`e2e_macos_real_*` in
+  `crates/ah-cli/tests/held_login_remote_launch_e2e.rs`) that run with a
+  fresh CA the macOS trust settings have never seen, so a completed turn
+  there shows per-process trust.
 
 - **CA name constraints after an upgrade.**
 

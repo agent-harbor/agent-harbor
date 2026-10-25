@@ -1404,6 +1404,7 @@ mod tests {
     /// `any(target_os = "linux", test)`) from being dead code in non-Linux
     /// test builds.
     #[test]
+    #[serial_test::parallel(env)]
     fn only_an_unmapped_overflow_owner_counts_as_root() {
         // An Agent Harbor sandbox: only the caller's uid is mapped.
         assert!(owner_is_unmapped(
@@ -1433,6 +1434,7 @@ mod tests {
     /// and a sandboxed recorder could not allocate its endpoint).
     #[cfg(target_os = "linux")]
     #[test]
+    #[serial_test::parallel(env)]
     fn a_socket_base_validates_in_a_user_namespace_that_maps_only_this_user() {
         use std::os::unix::process::CommandExt as _;
         const CHILD: &str = "AH_TEST_SCOPED_SOCKET_BASE_IN_USER_NAMESPACE";
@@ -1529,6 +1531,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn stable_prompt_operation_and_ack_round_trip() {
         let mut log = WireFailureLog::new("stable-prompt-round-trip");
         let frames = [
@@ -1560,6 +1563,7 @@ mod tests {
     /// selector keeps its byte, so an older peer still decodes every frame it
     /// knew, and the new opener round-trips with and without a session socket.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn recorder_control_registration_is_appended_and_round_trips() {
         use ssz::Encode;
         let mut log = WireFailureLog::new("recorder-control-registration");
@@ -1627,6 +1631,7 @@ mod tests {
     /// it. A producer that only half-closed would be invisible to the task
     /// manager on Windows, where a named pipe's `poll_shutdown` is a flush.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn finishing_a_producer_stream_announces_the_drain_before_eof() {
         let mut log = WireFailureLog::new("finish-producer-stream");
         let (mut producer, mut consumer) = tokio::io::duplex(1024);
@@ -1663,6 +1668,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn declared_oversized_frame_is_rejected_before_payload_read() {
         let mut log = WireFailureLog::new("oversized-frame");
         let (mut writer, mut reader) = tokio::io::duplex(16);
@@ -1678,6 +1684,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn oversized_outbound_prompt_is_rejected_before_socket_write() {
         let mut log = WireFailureLog::new("oversized-outbound-prompt");
         let frame = TaskManagerMessage::SendPromptOperation(PromptOperationPayload {
@@ -1826,6 +1833,7 @@ mod tests {
 
     /// Verifies all TaskManagerMessage variants serialize and deserialize correctly.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn task_manager_message_round_trip() {
         use tokio::io::duplex;
 
@@ -1978,6 +1986,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    #[serial_test::serial(env)]
     fn socket_dir_tightens_existing_directory_permissions() {
         let _guard = ENV_LOCK.lock().expect("env lock");
         let prior = std::env::var_os("AH_SOCKET_DIR");
@@ -2006,6 +2015,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    #[serial_test::serial(env)]
     fn portable_socket_path_preserves_short_socket_dir() {
         let _guard = ENV_LOCK.lock().expect("env lock");
         let prior = std::env::var_os("AH_SOCKET_DIR");
@@ -2031,6 +2041,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    #[serial_test::serial(env)]
     fn portable_socket_path_relocates_long_socket_dir() {
         let _guard = ENV_LOCK.lock().expect("env lock");
         let prior = std::env::var_os("AH_SOCKET_DIR");
@@ -2081,6 +2092,7 @@ mod tests {
     /// @tag security
     #[cfg(unix)]
     #[test]
+    #[serial_test::serial(env)]
     fn portable_socket_path_rejects_precreated_fallback_symlink() {
         struct SymlinkCleanup(std::path::PathBuf);
 
@@ -2163,6 +2175,7 @@ mod tests {
     /// @tag security
     #[cfg(unix)]
     #[test]
+    #[serial_test::serial(env)]
     fn portable_socket_path_hardens_sticky_writable_fallback() {
         struct DirectoryCleanup(std::path::PathBuf);
 
@@ -2227,6 +2240,7 @@ mod tests {
     /// @tag security
     #[cfg(unix)]
     #[test]
+    #[serial_test::serial(env)]
     fn portable_socket_path_relocates_shared_sticky_preferred_base() {
         struct DirectoryCleanup(std::path::PathBuf);
 
@@ -2302,6 +2316,7 @@ mod tests {
     /// @tag security
     #[cfg(unix)]
     #[test]
+    #[serial_test::serial(env)]
     fn portable_socket_path_rejects_symlink_preferred_base() {
         let _guard = ENV_LOCK.lock().expect("env lock");
         let mut log = SocketTestLog::new("portable_socket_path_rejects_symlink_preferred_base");
@@ -2352,6 +2367,7 @@ mod tests {
     /// @tag security
     #[cfg(unix)]
     #[test]
+    #[serial_test::parallel(env)]
     fn portable_socket_path_rejects_invalid_components() {
         let mut log = SocketTestLog::new("portable_socket_path_rejects_invalid_components");
 
@@ -2381,6 +2397,7 @@ mod tests {
     /// @tag regression
     #[cfg(unix)]
     #[test]
+    #[serial_test::serial(env)]
     fn portable_socket_path_rejects_overlong_fallback() {
         let _guard = ENV_LOCK.lock().expect("env lock");
         let mut log = SocketTestLog::new("portable_socket_path_rejects_overlong_fallback");
@@ -2426,6 +2443,7 @@ mod tests {
     /// @tag regression
     #[cfg(unix)]
     #[test]
+    #[serial_test::serial(env)]
     fn portable_socket_path_budgets_relative_socket_dir_as_absolute() {
         let _guard = ENV_LOCK.lock().expect("env lock");
         let mut log =
@@ -2491,6 +2509,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    #[serial_test::serial(env)]
     fn scoped_socket_path_preserves_short_socket_dir_and_cleans_up() {
         let _guard = ENV_LOCK.lock().expect("env lock");
         let mut log =
@@ -2570,6 +2589,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    #[serial_test::parallel(env)]
     fn scoped_socket_path_rejects_invalid_components() {
         let mut log = SocketTestLog::new("scoped_socket_path_rejects_invalid_components");
         let invalid_components = [
@@ -2609,6 +2629,7 @@ mod tests {
     /// @tag security
     #[cfg(unix)]
     #[test]
+    #[serial_test::parallel(env)]
     fn scoped_socket_path_refuses_to_reuse_colliding_directory() {
         let mut log = SocketTestLog::new("scoped_socket_path_refuses_to_reuse_colliding_directory");
         let root = tempfile::Builder::new()
@@ -2647,6 +2668,7 @@ mod tests {
     /// @tag security
     #[cfg(unix)]
     #[test]
+    #[serial_test::serial(env)]
     fn scoped_socket_path_normalizes_current_directory_components() {
         let _guard = ENV_LOCK.lock().expect("env lock");
         let mut log =
@@ -2685,6 +2707,7 @@ mod tests {
     /// @tag security
     #[cfg(unix)]
     #[test]
+    #[serial_test::serial(env)]
     fn scoped_socket_path_rejects_parent_directory_components_without_side_effects() {
         let _guard = ENV_LOCK.lock().expect("env lock");
         let mut log = SocketTestLog::new(
@@ -2724,6 +2747,7 @@ mod tests {
     /// @tag regression
     #[cfg(unix)]
     #[test]
+    #[serial_test::serial(env)]
     fn scoped_socket_path_honors_exact_portable_boundary() {
         let _guard = ENV_LOCK.lock().expect("env lock");
         let mut log = SocketTestLog::new("scoped_socket_path_honors_exact_portable_boundary");
@@ -2786,6 +2810,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    #[serial_test::serial(env)]
     fn scoped_socket_path_relocates_near_limit_socket_dir_by_raw_bytes() {
         let _guard = ENV_LOCK.lock().expect("env lock");
         let mut log =
@@ -2848,6 +2873,7 @@ mod tests {
     /// @tag regression
     #[cfg(unix)]
     #[test]
+    #[serial_test::serial(env)]
     fn configured_socket_dir_preserves_non_utf8_path_bytes() {
         let _guard = ENV_LOCK.lock().expect("env lock");
         let mut log = SocketTestLog::new("configured_socket_dir_preserves_non_utf8_path_bytes");
@@ -2869,6 +2895,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    #[serial_test::serial(env)]
     fn scoped_socket_path_budgets_relative_socket_dir_as_absolute() {
         let _guard = ENV_LOCK.lock().expect("env lock");
         let mut log =
@@ -2936,6 +2963,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    #[serial_test::serial(env)]
     fn scoped_socket_path_does_not_use_predictable_shared_fallback() {
         struct SymlinkCleanup(std::path::PathBuf);
 
@@ -3014,6 +3042,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    #[serial_test::serial(env)]
     fn scoped_socket_path_rejects_symlink_socket_base() {
         let _guard = ENV_LOCK.lock().expect("env lock");
         let mut log = SocketTestLog::new("scoped_socket_path_rejects_symlink_socket_base");
@@ -3051,6 +3080,7 @@ mod tests {
     /// @tag security
     #[cfg(unix)]
     #[test]
+    #[serial_test::parallel(env)]
     fn scoped_socket_path_revalidates_already_exists_race_winner() {
         let mut log =
             SocketTestLog::new("scoped_socket_path_revalidates_already_exists_race_winner");
@@ -3094,6 +3124,7 @@ mod tests {
     /// @tag security
     #[cfg(unix)]
     #[test]
+    #[serial_test::serial(env)]
     fn scoped_socket_path_rejects_non_directory_ancestor() {
         let _guard = ENV_LOCK.lock().expect("env lock");
         let mut log = SocketTestLog::new("scoped_socket_path_rejects_non_directory_ancestor");
@@ -3128,6 +3159,7 @@ mod tests {
     /// @tag security
     #[cfg(unix)]
     #[test]
+    #[serial_test::serial(env)]
     fn scoped_socket_path_rejects_non_sticky_group_writable_ancestor() {
         let _guard = ENV_LOCK.lock().expect("env lock");
         let mut log =
@@ -3170,6 +3202,7 @@ mod tests {
     /// @tag security
     #[cfg(unix)]
     #[test]
+    #[serial_test::serial(env)]
     fn scoped_socket_path_rejects_non_sticky_world_writable_ancestor() {
         let _guard = ENV_LOCK.lock().expect("env lock");
         let mut log =
@@ -3226,6 +3259,7 @@ mod tests {
     /// clients discover. Only dev mode adds the worktree suffix.
     #[cfg(windows)]
     #[test]
+    #[serial_test::serial(env)]
     fn task_manager_socket_path_uses_windows_default_pipe() {
         let _guard = ENV_LOCK.lock().expect("env lock");
         std::env::remove_var("AH_TASK_MANAGER_PIPE");
@@ -3249,6 +3283,7 @@ mod tests {
     /// unconditional constant fails on any platform.
     #[cfg(windows)]
     #[test]
+    #[serial_test::serial(env)]
     fn task_manager_pipe_is_worktree_isolated_in_dev_mode() {
         let _guard = ENV_LOCK.lock().expect("env lock");
         std::env::remove_var("AH_TASK_MANAGER_PIPE");
@@ -3281,6 +3316,7 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
+    #[serial_test::serial(env)]
     fn task_manager_socket_path_honors_windows_override() {
         let _guard = ENV_LOCK.lock().expect("env lock");
         std::env::set_var("AH_TASK_MANAGER_PIPE", r"\\.\pipe\ah-custom-pipe");

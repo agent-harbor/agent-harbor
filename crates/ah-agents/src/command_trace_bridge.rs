@@ -703,6 +703,7 @@ mod tests {
 
     /// Verifies CommandStart conversion preserves all fields.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_convert_command_start() {
         let start = CommandStart {
             command_id: 12345,
@@ -740,6 +741,7 @@ mod tests {
 
     /// Verifies CommandChunk conversion preserves stdout/stderr flag.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_convert_command_chunk_stdout() {
         let chunk = CommandChunk {
             command_id: 12345,
@@ -769,6 +771,7 @@ mod tests {
 
     /// Verifies CommandChunk conversion handles stderr correctly.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_convert_command_chunk_stderr() {
         let chunk = CommandChunk {
             command_id: 12345,
@@ -790,6 +793,7 @@ mod tests {
 
     /// Verifies timestamp conversion from nanoseconds.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_convert_ns_to_datetime() {
         use chrono::Datelike;
 
@@ -804,6 +808,7 @@ mod tests {
 
     /// Verifies CommandStart with no parent PID (ppid=0) maps to None.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_convert_command_start_no_parent() {
         let start = CommandStart {
             command_id: 1,
@@ -831,6 +836,7 @@ mod tests {
 
     /// Verifies Handshake requests don't produce events.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_handshake_not_converted() {
         let handshake = Request::Handshake(ah_command_trace_proto::HandshakeMessage {
             version: b"1.0".to_vec(),
@@ -844,6 +850,7 @@ mod tests {
 
     /// Verifies CommandEnd conversion with exit code.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_convert_command_end_exit_code() {
         let end = CommandEnd {
             command_id: 12345,
@@ -871,6 +878,7 @@ mod tests {
 
     /// Verifies CommandEnd conversion with signal termination.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_convert_command_end_signal() {
         let end = CommandEnd {
             command_id: 12345,
@@ -898,6 +906,7 @@ mod tests {
 
     /// Verifies FileWrite conversion with file creation.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_convert_file_write_create() {
         let file_write = ah_command_trace_proto::FileWrite {
             command_id: 12345,
@@ -928,6 +937,7 @@ mod tests {
 
     /// Verifies FileWrite conversion with file modification.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_convert_file_write_modify() {
         let file_write = ah_command_trace_proto::FileWrite {
             command_id: 54321,
@@ -958,6 +968,7 @@ mod tests {
 
     /// Verifies FileWrite conversion with unattributed write (command_id=0).
     #[test]
+    #[serial_test::parallel(env)]
     fn test_convert_file_write_unattributed() {
         let file_write = ah_command_trace_proto::FileWrite {
             command_id: 0, // Unattributed write
@@ -988,6 +999,7 @@ mod tests {
 
     /// Verifies FileWrite request is correctly converted to SessionEvent.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_convert_request_file_write() {
         let file_write = ah_command_trace_proto::FileWrite {
             command_id: 99,
@@ -1010,6 +1022,7 @@ mod tests {
 
     /// Verifies CommandEnd request is correctly converted to SessionEvent.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_convert_request_command_end() {
         let end = CommandEnd {
             command_id: 100,
@@ -1327,6 +1340,7 @@ mod tests {
         /// @tag agent-notification-channel
         /// @tag integration
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        #[serial_test::parallel(env)]
         async fn test_command_trace_bridge_drives_monitor_and_emits_resume_confirmed() {
             let mut log =
                 TestLog::new("test_command_trace_bridge_drives_monitor_and_emits_resume_confirmed");
@@ -1504,6 +1518,7 @@ mod tests {
         /// @tag agent-notification-channel
         /// @tag integration
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        #[serial_test::parallel(env)]
         async fn test_live_monitor_conclusion_reaches_the_session_queue() {
             let mut log = TestLog::new("test_live_monitor_conclusion_reaches_the_session_queue");
             // The workspace `ah` binary (`ah agent monitor`, `ah agent
@@ -1626,6 +1641,7 @@ mod tests {
         /// @tag anti-halting
         /// @tag integration
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        #[serial_test::parallel(env)]
         async fn test_live_monitor_tracks_concurrent_commands_independently() {
             let mut log =
                 TestLog::new("test_live_monitor_tracks_concurrent_commands_independently");
@@ -1751,6 +1767,7 @@ mod tests {
         /// trace notification to it: the recorder's socket does not shadow
         /// the executor's.
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        #[serial_test::parallel(env)]
         async fn test_bridge_relays_notifications_to_an_upstream_bridge() {
             let log = TestLog::new("test_bridge_relays_notifications_to_an_upstream_bridge");
             let sockets = socket_dir();
@@ -1793,6 +1810,7 @@ mod tests {
         /// @tag anti-halting
         /// @tag integration
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        #[serial_test::parallel(env)]
         async fn test_live_monitor_disabled_by_configuration() {
             let mut log = TestLog::new("test_live_monitor_disabled_by_configuration");
             let database = SessionDatabase::new("ses_disabled").await;

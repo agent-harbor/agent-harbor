@@ -683,6 +683,7 @@ done
     /// `e2e_agent_fork_acp_capability_probe`).
     #[cfg(unix)]
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn opencode_reply_text_streamed_after_the_prompt_response_is_kept() -> Result<()> {
         // 1.14.31 is the version the dev shell pins.
         let (mut host, _dir) = scripted_host("OpenCode", "1.14.31", Tail::Delayed).await?;
@@ -706,6 +707,7 @@ done
     /// drains its queue.
     #[cfg(unix)]
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn a_conforming_agents_reply_ends_at_the_prompt_response() -> Result<()> {
         for (name, version) in [("goose", "1.9.0"), ("OpenCode", "1.18.14")] {
             let (host, _dir) = scripted_host(name, version, Tail::OnNextRequest).await?;
@@ -719,6 +721,7 @@ done
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn only_opencode_releases_before_the_ordering_fix_are_waited_for() {
         let waited = Some(OUT_OF_BAND_SETTLE_QUIET);
         for (name, version, expected) in [

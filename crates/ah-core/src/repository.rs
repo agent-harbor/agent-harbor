@@ -1305,6 +1305,7 @@ mod tests {
     use std::time::Duration;
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_repository_info_new() {
         let repo = RepositoryInfo::new(
             "test-id".to_string(),
@@ -1322,6 +1323,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_repository_info_touch() {
         let mut repo = RepositoryInfo::new(
             "test-id".to_string(),
@@ -1339,6 +1341,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_repository_info_metadata() {
         let mut repo = RepositoryInfo::new(
             "test-id".to_string(),
@@ -1353,6 +1356,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_repository_info_equality() {
         let repo1 = RepositoryInfo::new(
             "same-id".to_string(),
@@ -1383,6 +1387,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_repository_info_hash() {
         use std::collections::HashSet;
 
@@ -1409,6 +1414,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_repository_state_display() {
         assert_eq!(RepositoryState::Healthy.to_string(), "healthy");
         assert_eq!(RepositoryState::Inaccessible.to_string(), "inaccessible");
@@ -1417,6 +1423,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_repository_info_serialization() {
         let repo = RepositoryInfo::new(
             "test-id".to_string(),
@@ -1439,6 +1446,7 @@ mod tests {
     // ===== Registry Tests =====
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_registry_new() {
         let db = Database::open_in_memory().await.expect("Failed to create database");
         let registry =
@@ -1449,6 +1457,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_registry_add_and_get_by_id() {
         let db = Database::open_in_memory().await.expect("Failed to create database");
         let registry =
@@ -1479,6 +1488,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_registry_add_and_get_by_path() {
         let db = Database::open_in_memory().await.expect("Failed to create database");
         let registry =
@@ -1503,6 +1513,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_registry_add_and_get_by_name() {
         let db = Database::open_in_memory().await.expect("Failed to create database");
         let registry =
@@ -1539,6 +1550,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_registry_list_all() {
         let db = Database::open_in_memory().await.expect("Failed to create database");
         let registry =
@@ -1564,6 +1576,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_registry_update() {
         let db = Database::open_in_memory().await.expect("Failed to create database");
         let registry =
@@ -1597,6 +1610,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_registry_remove() {
         let db = Database::open_in_memory().await.expect("Failed to create database");
         let registry =
@@ -1627,6 +1641,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_registry_touch() {
         let db = Database::open_in_memory().await.expect("Failed to create database");
         let registry =
@@ -1662,6 +1677,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_registry_search() {
         let db = Database::open_in_memory().await.expect("Failed to create database");
         let registry =
@@ -1704,6 +1720,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_registry_cache_ttl_expiration() {
         let db = Database::open_in_memory().await.expect("Failed to create database");
         let config = RepositoryRegistryConfig {
@@ -1737,6 +1754,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_registry_lru_eviction() {
         let db = Database::open_in_memory().await.expect("Failed to create database");
         let config = RepositoryRegistryConfig {
@@ -1762,6 +1780,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_registry_invalidate_cache() {
         let db = Database::open_in_memory().await.expect("Failed to create database");
         let registry =
@@ -1793,6 +1812,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_registry_metadata_persistence() {
         let db = Database::open_in_memory().await.expect("Failed to create database");
         let registry =
@@ -1820,6 +1840,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_registry_concurrent_access() {
         let db = Database::open_in_memory().await.expect("Failed to create database");
         let registry = Arc::new(
@@ -1854,6 +1875,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_registry_remote_url_and_branch() {
         let db = Database::open_in_memory().await.expect("Failed to create database");
         let registry =
@@ -1885,12 +1907,14 @@ mod tests {
     // ===== BranchState Tests =====
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_branch_state_default() {
         let state = BranchState::default();
         assert_eq!(state, BranchState::Active);
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_branch_state_display() {
         assert_eq!(BranchState::Active.to_string(), "active");
         assert_eq!(BranchState::Merged.to_string(), "merged");
@@ -1899,6 +1923,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_branch_state_serialization() {
         let states = [
             BranchState::Active,
@@ -1916,6 +1941,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_branch_state_kebab_case() {
         // Verify kebab-case is used in serialization
         let json = serde_json::to_string(&BranchState::Active).expect("serialization failed");
@@ -1930,6 +1956,7 @@ mod tests {
     // ===== BranchInfo Tests =====
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_branch_info_new() {
         let branch = BranchInfo::new("feature/test".to_string());
 
@@ -1949,6 +1976,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_branch_info_new_current() {
         let branch = BranchInfo::new_current("main".to_string());
 
@@ -1958,6 +1986,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_branch_info_new_default() {
         let branch = BranchInfo::new_default("main".to_string());
 
@@ -1968,6 +1997,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_branch_info_new_remote() {
         let branch = BranchInfo::new_remote("main".to_string(), "origin".to_string());
 
@@ -1977,6 +2007,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_branch_info_with_tip_commit() {
         let commit_time = SystemTime::now();
         let branch = BranchInfo::new("feature/test".to_string()).with_tip_commit(
@@ -1994,6 +2025,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_branch_info_with_ahead_behind() {
         let branch = BranchInfo::new("feature/test".to_string()).with_ahead_behind(3, 2);
 
@@ -2002,6 +2034,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_branch_info_with_upstream() {
         let branch = BranchInfo::new("feature/test".to_string()).with_upstream(
             "origin/feature/test".to_string(),
@@ -2013,6 +2046,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_branch_info_with_protected() {
         let branch = BranchInfo::new("main".to_string()).with_protected(true);
         assert!(branch.is_protected);
@@ -2022,12 +2056,14 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_branch_info_with_state() {
         let branch = BranchInfo::new("old-feature".to_string()).with_state(BranchState::Stale);
         assert_eq!(branch.state, BranchState::Stale);
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_branch_info_has_unpushed_commits() {
         let no_counts = BranchInfo::new("test".to_string());
         assert!(!no_counts.has_unpushed_commits());
@@ -2040,6 +2076,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_branch_info_needs_pull() {
         let no_counts = BranchInfo::new("test".to_string());
         assert!(!no_counts.needs_pull());
@@ -2052,6 +2089,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_branch_info_ahead_behind_display() {
         let no_counts = BranchInfo::new("test".to_string());
         assert!(no_counts.ahead_behind_display().is_none());
@@ -2070,6 +2108,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_branch_info_equality() {
         let branch1 = BranchInfo::new("feature".to_string());
         let branch2 = BranchInfo::new("feature".to_string());
@@ -2091,6 +2130,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_branch_info_hash() {
         use std::collections::HashSet;
 
@@ -2113,6 +2153,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_branch_info_serialization() {
         let branch = BranchInfo::new("feature/test".to_string())
             .with_tip_commit(
@@ -2141,6 +2182,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_branch_info_serialization_with_none_values() {
         let branch = BranchInfo::new("simple".to_string());
 
@@ -2158,6 +2200,7 @@ mod tests {
     // ===== RepositoryInfo Branch Extension Tests =====
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_repository_info_set_default_branch() {
         let mut repo = RepositoryInfo::new(
             "test-id".to_string(),
@@ -2174,6 +2217,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_repository_info_set_branches() {
         let mut repo = RepositoryInfo::new(
             "test-id".to_string(),
@@ -2199,6 +2243,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_repository_info_current_branch_info() {
         let mut repo = RepositoryInfo::new(
             "test-id".to_string(),
@@ -2230,6 +2275,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_repository_info_default_branch_info() {
         let mut repo = RepositoryInfo::new(
             "test-id".to_string(),
@@ -2254,6 +2300,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_repository_info_branches_are_stale() {
         let mut repo = RepositoryInfo::new(
             "test-id".to_string(),
@@ -2275,6 +2322,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_repository_info_branch_serialization() {
         let mut repo = RepositoryInfo::new(
             "test-id".to_string(),

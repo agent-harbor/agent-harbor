@@ -42,7 +42,20 @@
     =grok-browser-session=. The registry also expects the existing names
     (=claude-setup-token=, =codex-consumer-lineage=, =cursor-api-key=,
     =cursor-browser-session=, =copilot-pat=, =grok-xai-key=, =gemini-session=
-    and the four =*-totp-seed= hard refs).
+    and the =*-totp-seed= hard refs of codex, cursor and grok).
+  - Tier 2b (2026-10-23) wires every provider to its production recovery path
+    and so needs hard refs the roster did not name before: =codex-password=,
+    =grok-password=, =cursor-password=, =copilot-password= (the first factor an
+    M2 adapter types) and =claude-email-channel= (the API credential of the
+    Claude account's login-mailbox server, M23); =claude-totp-seed= is no longer
+    a registry name. =gemini= has no hard ref by design.
+  - The live Tier-2b test also needs per-account runner variables that are not
+    configured anywhere: =AH_CRED_LIVE_<ID>_BASE_URL= and =_EMAIL= (every
+    provider), =_CLIENT_ID= / =_REDIRECT_URI= (grok, where the CLI's
+    own are not built in), and for claude =_SERVER_URL=, =_CONSENT_URL= (optional
+    =_PROBE_URL=, =_SIGN_IN_URL=). A present secret with a missing variable is a
+    hard failure of the test. The visible browser windows need a display on the
+    runner.
   - The live Tier-2a test needs one runner variable
     =AH_CRED_LIVE_<REF>_PROBE_URL= (optionally =..._PROBE_HEADER=) for each
     soft ref that =ah ask= does not verify. These variables are not configured

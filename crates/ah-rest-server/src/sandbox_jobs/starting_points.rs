@@ -357,6 +357,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn ref_resolution_picks_the_newest_matching_branchable_host_starting_point() {
         let zfs = SnapshotProviderKind::Zfs;
         let main = "refs/heads/main";
@@ -451,6 +452,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn echo_reports_requested_ref_commit_and_kind() {
         let s = with_ref(
             sp(
@@ -476,6 +478,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn only_cow_providers_can_branch() {
         for k in [
             SnapshotProviderKind::AgentHarborFs,

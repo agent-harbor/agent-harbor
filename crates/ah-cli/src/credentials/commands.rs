@@ -2662,6 +2662,12 @@ async fn add_account(
     let proxy_device = proxy_store_device_for(config, agent_software);
     refuse_encrypted_on_proxy_store(proxy_device.as_deref(), encrypted, agent_software)?;
 
+    // `add cursor` stores a user API key when `CURSOR_API_KEY` holds one.
+    let cursor_key = if matches!(agent, AgentKind::Cursor) {
+        cursor_api_key_from_env()?
+    } else {
+        None
+    };
     let acquisition = match agent {
         // OpenCode has no login flow Agent Harbor drives: its logins are made
         // with OpenCode's own `opencode auth login` and imported
@@ -2702,6 +2708,24 @@ async fn add_account(
                 config,
             )
             .await?
+        }
+        // A Cursor user API key from `CURSOR_API_KEY` is stored as supplied
+        // (static and shareable; the remote LLM proxy exchanges it itself,
+        // decision Q45). Without it, the Cursor login is acquired as before.
+        AgentKind::Cursor if cursor_key.is_some() => {
+            let key = cursor_key.unwrap_or_default();
+            crate::credentials::AcquisitionService::new(config.clone())
+                .store_supplied(
+                    &account_name,
+                    agent_software,
+                    serde_json::json!({
+                        ah_credentials::provider_login::CURSOR_API_KEY_ENV: key,
+                        "token_kind": "issued-token",
+                    }),
+                    encrypted,
+                    passphrase,
+                )
+                .await?
         }
         AgentKind::Cursor => {
             acquire(
@@ -2840,6 +2864,26 @@ async fn acquire_with_options<A: CredentialAcquirer>(
     // Cleanup stale temp dirs opportunistically
     let _ = cleanup_temp_dirs(config, 24 * 3600).await;
     Ok(stored)
+}
+
+/// The Cursor user API key `add cursor` stores, from `CURSOR_API_KEY`
+/// (`None` when unset or blank, so the login is acquired instead). The remote
+/// LLM proxy's placeholder is refused: the proxy host holds the real key
+/// (`specs/Remote-LLM-Proxy-Cursor.md`).
+fn cursor_api_key_from_env() -> anyhow::Result<Option<String>> {
+    use ah_credentials::cursor_login::PLACEHOLDER_API_KEY;
+    let key = std::env::var(ah_credentials::provider_login::CURSOR_API_KEY_ENV)
+        .ok()
+        .map(|key| key.trim().to_string())
+        .filter(|key| !key.is_empty());
+    if key.as_deref() == Some(PLACEHOLDER_API_KEY) {
+        anyhow::bail!(
+            "{} holds the remote LLM proxy's placeholder (`{PLACEHOLDER_API_KEY}`), not a Cursor \
+             API key: the proxy host holds the real one",
+            ah_credentials::provider_login::CURSOR_API_KEY_ENV
+        );
+    }
+    Ok(key)
 }
 
 /// Convert CLI AgentKind to AgentSoftware
@@ -4090,6 +4134,7 @@ mod tests {
     /// configured Agent Harbor home, never the default one (AL19 review: a
     /// test run used to open, and migrate, the developer's own database).
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn verify_usage_uses_the_configured_home_database() -> Result<()> {
         let temp_dir = tempfile::TempDir::new().expect("temp credentials dir");
         let config = test_credentials_config(&temp_dir);
@@ -4160,6 +4205,7 @@ mod tests {
     /// retired copy's holder (`specs/Remote-LLM-Proxy-Held-Logins.md` § Failure
     /// behaviour of held logins).
     #[test]
+    #[serial_test::parallel(env)]
     fn list_labels_show_held_and_retired_accounts() {
         let mut account = Account::new("work".into(), AgentSoftware::Codex);
         assert_eq!(list_status_label(&account, true), "active");
@@ -4183,6 +4229,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn remove_by_alias_deletes_exact_same_name_agent_account() -> Result<()> {
         let log_path = ah_credentials::test_utils::setup_test_logging(
             "credentials_remove_exact_same_name_agent",
@@ -4347,6 +4394,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn verify_by_alias_updates_exact_same_name_agent_account() -> Result<()> {
         let log_path = ah_credentials::test_utils::setup_test_logging(
             "credentials_verify_exact_same_name_agent",
@@ -4439,6 +4487,25 @@ mod tests {
 
         Ok(())
     }
+
+    /// G2 (Q40): on macOS Claude Code's login lives in the Keychain, which
+    /// Agent Harbor never modifies, so custody of it is refused there, naming
+    /// why; elsewhere, and for the other agents, custody proceeds.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn claude_custody_is_refused_on_macos_only() {
+        let error = refuse_keychain_custody_on(true, AgentSoftware::Claude, "imported")
+            .expect_err("refused on macOS");
+        let message = error.to_string();
+        assert!(
+            message.contains("Keychain") && message.contains("nothing was imported"),
+            "{message}"
+        );
+        refuse_keychain_custody_on(false, AgentSoftware::Claude, "imported")
+            .expect("Linux takes custody");
+        refuse_keychain_custody_on(true, AgentSoftware::Codex, "added")
+            .expect("Codex keeps its login in a file on macOS too");
+    }
 }
 
 #[cfg(test)]
@@ -4462,6 +4529,7 @@ mod unlock_method_show_tests {
     /// operator-private — which is the exact claim the
     /// `local_native_operator_private` consent copy rests on.
     #[test]
+    #[serial_test::parallel(env)]
     fn unlock_method_show_reports_operator_privacy_defects() {
         let config = UnlockConfig {
             entries: vec![
@@ -4618,6 +4686,32 @@ fn refuse_encrypted_on_proxy_store(
     Ok(())
 }
 
+/// Refuse custody of a Claude Code claude.ai login on macOS
+/// (`specs/Remote-LLM-Proxy-Coverage.md` G2, decision Q40). Claude Code on
+/// macOS keeps its login in the login Keychain (`Claude Code-credentials`),
+/// with `.credentials.json` only as a fallback, and Agent Harbor retires a
+/// copy by moving a file aside: it never modifies the Keychain. Taking
+/// custody there would leave Claude Code's own copy live, and the first
+/// refresh by either holder would revoke the other's.
+fn refuse_keychain_custody(agent: AgentSoftware, action: &str) -> Result<()> {
+    refuse_keychain_custody_on(cfg!(target_os = "macos"), agent, action)
+}
+
+/// [`refuse_keychain_custody`] for a host that is (`macos`) or is not macOS.
+fn refuse_keychain_custody_on(macos: bool, agent: AgentSoftware, action: &str) -> Result<()> {
+    if macos && agent == AgentSoftware::Claude {
+        anyhow::bail!(
+            "a Claude Code subscription login cannot be taken into custody on macOS: Claude Code \
+             keeps it in the login Keychain (`Claude Code-credentials`), which Agent Harbor never \
+             modifies, so Claude Code's own copy would stay live and the first refresh by either \
+             holder would revoke the other's. Take custody on a Linux proxy host, where the login \
+             is `~/.claude/.credentials.json`, or serve a setup token \
+             (`ah credentials mint claude`) or an API key (nothing was {action} as a held login)"
+        );
+    }
+    Ok(())
+}
+
 /// Take custody of `payload` as `account` on the proxy's store (`add` and
 /// `import`), confirming native copies first, and report it.
 async fn finish_with_custody(
@@ -4631,6 +4725,7 @@ async fn finish_with_custody(
 ) -> Result<()> {
     use crate::credentials::custody;
     use anyhow::Context as _;
+    refuse_keychain_custody(account.agent, action)?;
     // A held Codex or grok login also serves OpenCode sessions, which name
     // their account by name only: an account of another agent with this
     // name serving the same sessions would shadow it (or be shadowed), so

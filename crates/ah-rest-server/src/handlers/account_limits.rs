@@ -1018,6 +1018,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn an_unregistered_account_id_splits_into_agent_and_name() {
         assert_eq!(
             split_account_id("claude:work-a"),
@@ -1588,6 +1589,7 @@ mod ingest_tests {
     use super::*;
 
     #[test]
+    #[serial_test::parallel(env)]
     fn a_bare_ledger_name_matches_only_under_the_observations_agent() {
         let allowed = vec!["work-a".to_string(), "codex:work-b".to_string()];
         assert!(account_allowed(&allowed, "claude:work-a"));
@@ -1599,6 +1601,7 @@ mod ingest_tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn the_skew_estimate_starts_at_the_first_sample_and_moves_a_quarter_per_batch() {
         assert_eq!(smoothed_skew(None, 8_000), 8_000);
         assert_eq!(smoothed_skew(Some(8_000), 0), 6_000);

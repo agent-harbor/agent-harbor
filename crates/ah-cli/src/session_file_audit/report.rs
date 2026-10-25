@@ -784,6 +784,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn rows_aggregate_per_version_and_pollution_is_left_out() {
         let converted = SessionOutcome::Converted {
             events: 3,
@@ -827,6 +828,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn phase_failures_are_counted_and_classed() {
         let converted = SessionOutcome::Converted {
             events: 3,
@@ -852,6 +854,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn text_names_no_paths() {
         let sessions = vec![audited(
             "/home/u/SECRET-PROJECT/rollout.jsonl",
@@ -870,6 +873,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn bytes_are_humanized() {
         assert_eq!(human_bytes(12), "12 B");
         assert_eq!(human_bytes(1536), "1.5 KiB");

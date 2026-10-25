@@ -1323,3 +1323,104 @@ fn reach_margin_depends_on_the_lifetime() {
     assert_eq!(ReachMargin::Auto.secs_for(3_600), 180);
     assert_eq!(ReachMargin::Fixed(5).secs_for(3_600), 5);
 }
+
+/// Without a captured session-tied request the estimate falls back to the
+/// session's last activity: the row its configured host and model identify,
+/// that row's lifetime less the catalog's activity margin, confidence capped
+/// at `estimated`, source `activity`; a captured request always outranks it.
+///
+/// @tag inbox-prioritization
+/// @spec specs/Inbox-Prioritization.md#sources-in-order-of-precedence
+#[test]
+fn test_warmth_activity_only_fallback() {
+    let (catalog, prices) = (catalog(), prices());
+    assert_eq!(catalog.activity_margin_secs, 60);
+    let api = context(
+        "api.anthropic.com",
+        Some(AgentSoftware::Claude),
+        Some(AuthMode::ApiKey),
+        PlanState::Unknown,
+    );
+    let activity_only = SessionObservations {
+        context: api.clone(),
+        activity: Some(ActivityAnchor {
+            at: t(0),
+            model: "claude-sonnet-4-5".into(),
+        }),
+        ..SessionObservations::default()
+    };
+    // Claude Code on an API key: 300 s, an `exact` row, moved 60 s earlier.
+    let estimate = warmth(&activity_only, &catalog, &prices, t(10));
+    assert_eq!(
+        estimate.surface.as_ref().map(SurfaceId::as_str),
+        Some("claude-code-short")
+    );
+    assert_eq!(estimate.anchor, Some(t(0)));
+    assert_eq!(estimate.ttl_secs, Some(300));
+    assert_eq!(estimate.deadline, Some(t(240)));
+    assert_eq!(estimate.confidence, WarmthConfidence::Estimated);
+    assert_eq!(estimate.source, Some(WarmthSource::Activity));
+    assert_eq!(estimate.state, WarmthState::Warm);
+    // Nothing is known of the prefix, so nothing of the stake.
+    assert_eq!((estimate.prefix_tokens, estimate.stake), (None, None));
+    assert_eq!(
+        warmth(&activity_only, &catalog, &prices, t(181)).state,
+        WarmthState::Expiring
+    );
+    assert_eq!(
+        warmth(&activity_only, &catalog, &prices, t(240)).state,
+        WarmthState::Cold
+    );
+
+    // A model switch after the activity invalidates the prefix.
+    let mut switched = activity_only.clone();
+    switched.changes = vec![SessionChange {
+        at: t(30),
+        kind: SessionChangeKind::Model("claude-opus-4-5".into()),
+    }];
+    let estimate = warmth(&switched, &catalog, &prices, t(40));
+    assert_eq!(
+        (estimate.state, estimate.deadline),
+        (WarmthState::Cold, Some(t(30)))
+    );
+
+    // A `learned` row stays `learned`, below `estimated`.
+    let xai = SessionObservations {
+        context: context("api.x.ai", None, Some(AuthMode::ApiKey), PlanState::Unknown),
+        activity: Some(ActivityAnchor {
+            at: t(0),
+            model: "grok-4".into(),
+        }),
+        ..SessionObservations::default()
+    };
+    let estimate = warmth(&xai, &catalog, &prices, t(10));
+    assert_eq!(estimate.confidence, WarmthConfidence::Learned);
+    assert_eq!(estimate.deadline, Some(t(240)));
+
+    // No row for the configured host: unknown, anchored at the activity.
+    let mut elsewhere = activity_only.clone();
+    elsewhere.context.host = "127.0.0.1:4000".into();
+    let estimate = warmth(&elsewhere, &catalog, &prices, t(10));
+    assert_eq!(
+        (estimate.state, estimate.surface.clone()),
+        (WarmthState::Unknown, None)
+    );
+    assert_eq!(estimate.anchor, Some(t(0)));
+
+    // A captured session-tied request outranks the activity.
+    let mut encoder = ObservationEncoder::new("act");
+    let body = anthropic_body("claude-sonnet-4-5", "sys", None);
+    let mut both = activity_only.clone();
+    both.requests = vec![captured(
+        &mut encoder,
+        t(-100),
+        true,
+        UsageDialect::AnthropicMessages,
+        &body,
+        written(UsageDialect::AnthropicMessages, 300, PREFIX),
+    )];
+    let estimate = warmth(&both, &catalog, &prices, t(10));
+    assert_eq!(estimate.source, Some(WarmthSource::Capture));
+    assert_eq!(estimate.anchor, Some(t(-100)));
+    assert_eq!(estimate.deadline, Some(t(200)));
+}

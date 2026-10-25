@@ -716,7 +716,7 @@ credentials work for real agent and browser-chat sessions:
 3. **Cached soft-credential CI gate (Tier 2a):**
    - In CI (`M15`, `crates/ah-cred-test-server/test-accounts.toml`), cached soft credentials
      (`soft_secret_refs`: `LongLivedIssuedToken`, `StaticKey`, opt-in `RotatingToken`, and
-     `*-browser-session` `SessionBundle`s) are decoupled from `hard_secret_refs` (`*-totp-seed`,
+     `*-browser-session` `SessionBundle`s) are decoupled from `hard_secret_refs` (`*-password`, `*-totp-seed`,
      soft-passkeys, email magic-link channels).
    - The Tier-2a CI gate (`e2e_live_cached_soft_credentials_propagate_and_serve_ah_ask`) seals
      cached soft credentials on a source host/vault, pushes and pulls them through the blind relay to

@@ -58,35 +58,7 @@ impl AgentBinary {
         // non-zero exit (e.g. the binary ran but printed an error) is tolerated because
         // the binary is at least executable.
         let version = match agent_type {
-            AgentSoftware::Claude => {
-                match std::process::Command::new(&path).arg("--version").output() {
-                    Err(_) => {
-                        // Could not even spawn the process (missing executable, bad ELF, etc.)
-                        return None;
-                    }
-                    Ok(output) if output.status.code() == Some(127) => {
-                        // Exit 127 means the script interpreter (node, python, etc.) was not
-                        // found on PATH.  The file exists but cannot actually run here.
-                        return None;
-                    }
-                    Ok(output) => {
-                        let stdout = String::from_utf8_lossy(&output.stdout);
-                        let stderr = String::from_utf8_lossy(&output.stderr);
-                        let version_output = if !stdout.trim().is_empty() {
-                            stdout.to_string()
-                        } else {
-                            stderr.to_string()
-                        };
-                        // Extract version using regex (similar to ClaudeAgent::parse_version)
-                        regex::Regex::new(r"(\d+\.\d+\.\d+)")
-                            .unwrap()
-                            .captures(&version_output)
-                            .and_then(|caps| caps.get(1))
-                            .map(|m| m.as_str().to_string())
-                            .unwrap_or_else(|| "unknown".to_string())
-                    }
-                }
-            }
+            AgentSoftware::Claude => probe_runnable_version(&path, AGENT_VERSION_PROBE_TIMEOUT)?,
             _ => "unknown".to_string(), // Other agents don't have version detection yet
         };
 
@@ -118,6 +90,65 @@ impl AgentBinary {
             AgentSoftware::CloudCursor => "cloud-cursor",
             AgentSoftware::CloudJules => "cloud-jules",
             AgentSoftware::Cursor => "cursor",
+        }
+    }
+}
+
+/// How long `<agent> --version` may take while the catalog is built. A native
+/// binary answers in milliseconds and a Node-based CLI in a second or two on a
+/// cold cache.
+const AGENT_VERSION_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// The version `binary --version` reports, or `None` when the binary cannot
+/// actually run here (see [`AgentBinary::from_agent_type`]).
+///
+/// The probe is bounded by `timeout`: one that does not answer is killed, with
+/// its process group, and reaped
+/// ([`ah_proc_contain::bounded_output::output_within`]), and the binary — which
+/// does start — is listed with version `unknown` and a warning naming it,
+/// instead of hanging the catalog.
+fn probe_runnable_version(binary: &Path, timeout: std::time::Duration) -> Option<String> {
+    use ah_proc_contain::bounded_output::{BoundedOutputError, output_within};
+
+    let mut command = std::process::Command::new(binary);
+    command.arg("--version");
+    match output_within(command, timeout) {
+        Err(BoundedOutputError::TimedOut(limit)) => {
+            tracing::warn!(
+                binary = %binary.display(),
+                timeout_secs = limit.as_secs_f64(),
+                "`{} --version` did not answer within {}s and was killed; its version is unknown",
+                binary.display(),
+                limit.as_secs_f64()
+            );
+            Some("unknown".to_string())
+        }
+        Err(_) => {
+            // Could not even spawn the process (missing executable, bad ELF, etc.)
+            None
+        }
+        Ok(output) if output.status.code() == Some(127) => {
+            // Exit 127 means the script interpreter (node, python, etc.) was not
+            // found on PATH.  The file exists but cannot actually run here.
+            None
+        }
+        Ok(output) => {
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let version_output = if !stdout.trim().is_empty() {
+                stdout.to_string()
+            } else {
+                stderr.to_string()
+            };
+            // Extract version using regex (similar to ClaudeAgent::parse_version)
+            Some(
+                regex::Regex::new(r"(\d+\.\d+\.\d+)")
+                    .unwrap()
+                    .captures(&version_output)
+                    .and_then(|caps| caps.get(1))
+                    .map(|m| m.as_str().to_string())
+                    .unwrap_or_else(|| "unknown".to_string()),
+            )
         }
     }
 }
@@ -240,5 +271,92 @@ fn is_executable_candidate(path: &Path) -> bool {
     #[cfg(not(unix))]
     {
         true
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::{Duration, Instant};
+
+    fn write_script(path: &Path, body: &str) {
+        std::fs::write(path, format!("#!/bin/sh\n{body}")).expect("write stand-in");
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    }
+
+    /// A binary whose `--version` never answers is listed with an unknown
+    /// version at the probe's limit, and the probe's payload is killed.
+    #[serial_test::parallel(env)]
+    #[test]
+    fn a_hung_version_probe_is_bounded_and_killed() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let pid_file = dir.path().join("payload.pid");
+        let binary = dir.path().join("claude");
+        write_script(
+            &binary,
+            &format!(
+                "if [ \"$1\" = \"--version\" ]; then\n  sleep 600 &\n  echo $! > '{}'\n  wait\nfi\nexit 0\n",
+                pid_file.display()
+            ),
+        );
+        // Run it once, so the first-exec cost of a new file (macOS scans it
+        // before it runs, which can outlast the short limit below) is not
+        // charged to the probe.
+        let warm_up = std::process::Command::new(&binary)
+            .arg("warm-up")
+            .stdin(std::process::Stdio::null())
+            .status()
+            .expect("run the stand-in once");
+        assert!(
+            warm_up.success(),
+            "the stand-in's warm-up run failed: {warm_up}"
+        );
+
+        let started = Instant::now();
+        let version = probe_runnable_version(&binary, Duration::from_millis(500));
+        let elapsed = started.elapsed();
+
+        assert_eq!(version.as_deref(), Some("unknown"));
+        assert!(
+            elapsed < Duration::from_secs(10),
+            "the probe took {elapsed:?}"
+        );
+        let payload: i32 = std::fs::read_to_string(&pid_file)
+            .expect("the stand-in recorded its payload")
+            .trim()
+            .parse()
+            .expect("a pid");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        // SAFETY: signal 0 only checks for the process's existence.
+        while unsafe { libc::kill(payload, 0) } == 0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        // SAFETY: as above.
+        assert!(
+            unsafe { libc::kill(payload, 0) } != 0,
+            "the payload {payload} outlived the probe"
+        );
+    }
+
+    /// A prompt answer is parsed; exit 127 (interpreter missing) means the
+    /// binary cannot run here.
+    #[serial_test::parallel(env)]
+    #[test]
+    fn a_prompt_version_is_parsed_and_exit_127_is_not_runnable() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let answering = dir.path().join("answering");
+        write_script(&answering, "echo '2.1.5 (Claude Code)'\n");
+        assert_eq!(
+            probe_runnable_version(&answering, Duration::from_secs(30)).as_deref(),
+            Some("2.1.5")
+        );
+
+        let broken = dir.path().join("broken");
+        write_script(&broken, "exit 127\n");
+        assert_eq!(
+            probe_runnable_version(&broken, Duration::from_secs(30)),
+            None
+        );
     }
 }

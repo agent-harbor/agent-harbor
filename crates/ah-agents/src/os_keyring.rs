@@ -116,9 +116,58 @@ pub enum KeyringLookup<T> {
     Found(T),
     /// The keyring answered, and it has no such entry.
     NotFound,
-    /// The keyring could not be asked, or could not hand the entry over. The
-    /// reason is secret-free and fit for a user-facing message.
-    Unavailable(String),
+    /// The keyring could not be asked, or could not hand the entry over.
+    Unavailable(KeyringUnavailable),
+}
+
+/// Why a keyring lookup gave no answer.
+///
+/// The kind lets a caller tell "there is no keyring at all" from "the keyring
+/// exists but did not answer now": a one-shot `agy` launch is refused only for
+/// the first (`specs/CLI/direct-launchers.md` § "One-shot launches fail
+/// fast"), because a locked or slow keyring may still hold the agent's login.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeyringUnavailable {
+    /// What kind of failure it was.
+    pub kind: KeyringUnavailableKind,
+    /// A secret-free reason, fit for a user-facing message.
+    pub reason: String,
+}
+
+/// The kinds of [`KeyringUnavailable`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyringUnavailableKind {
+    /// Linux: no D-Bus session bus exists for this process, neither named by
+    /// `DBUS_SESSION_BUS_ADDRESS` nor at `$XDG_RUNTIME_DIR/bus`. No program
+    /// in the process tree can reach a Secret Service either.
+    NoSessionBus,
+    /// [`DISABLE_OS_KEYRING_ENV`] is set: Agent Harbor chose not to look. The
+    /// agent itself may still read its keyring.
+    Disabled,
+    /// The entry exists only in a locked collection.
+    Locked,
+    /// The keyring service did not answer in time.
+    Timeout,
+    /// This platform has no keyring backend in Agent Harbor.
+    Unsupported,
+    /// Any other failure (a backend error, an unreadable item).
+    Other,
+}
+
+impl KeyringUnavailable {
+    /// A failure of `kind` with a secret-free `reason`.
+    pub fn new(kind: KeyringUnavailableKind, reason: impl Into<String>) -> Self {
+        Self {
+            kind,
+            reason: reason.into(),
+        }
+    }
+}
+
+impl fmt::Display for KeyringUnavailable {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.reason)
+    }
 }
 
 /// Read-only access to the OS keyring.
@@ -162,7 +211,10 @@ impl KeyringReader for SystemKeyring {
         #[cfg(not(any(target_os = "macos", target_os = "linux")))]
         {
             let _ = entry;
-            KeyringLookup::Unavailable(UNSUPPORTED_PLATFORM.to_string())
+            KeyringLookup::Unavailable(KeyringUnavailable::new(
+                KeyringUnavailableKind::Unsupported,
+                UNSUPPORTED_PLATFORM,
+            ))
         }
     }
 
@@ -181,7 +233,10 @@ impl KeyringReader for SystemKeyring {
         #[cfg(not(any(target_os = "macos", target_os = "linux")))]
         {
             let _ = entry;
-            KeyringLookup::Unavailable(UNSUPPORTED_PLATFORM.to_string())
+            KeyringLookup::Unavailable(KeyringUnavailable::new(
+                KeyringUnavailableKind::Unsupported,
+                UNSUPPORTED_PLATFORM,
+            ))
         }
     }
 }
@@ -189,8 +244,13 @@ impl KeyringReader for SystemKeyring {
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
 const UNSUPPORTED_PLATFORM: &str = "reading the OS keyring is not supported on this platform";
 
-fn disabled_reason() -> Option<String> {
-    os_keyring_disabled().then(|| format!("keyring access is disabled by {DISABLE_OS_KEYRING_ENV}"))
+fn disabled_reason() -> Option<KeyringUnavailable> {
+    os_keyring_disabled().then(|| {
+        KeyringUnavailable::new(
+            KeyringUnavailableKind::Disabled,
+            format!("keyring access is disabled by {DISABLE_OS_KEYRING_ENV}"),
+        )
+    })
 }
 
 /// Prefix go-keyring adds on macOS when it stores a value as base64.
@@ -304,9 +364,9 @@ impl SecurityCli {
         let output = match cmd.output().await {
             Ok(output) => output,
             Err(error) => {
-                return KeyringLookup::Unavailable(format!(
-                    "cannot run {}: {error}",
-                    self.program.display()
+                return KeyringLookup::Unavailable(KeyringUnavailable::new(
+                    KeyringUnavailableKind::Other,
+                    format!("cannot run {}: {error}", self.program.display()),
                 ));
             }
         };
@@ -327,15 +387,18 @@ impl SecurityCli {
             return KeyringLookup::NotFound;
         }
         let first_line = stderr.lines().next().unwrap_or("").trim();
-        KeyringLookup::Unavailable(format!(
-            "{} exited with {}{}",
-            self.program.display(),
-            output.status,
-            if first_line.is_empty() {
-                String::new()
-            } else {
-                format!(": {first_line}")
-            }
+        KeyringLookup::Unavailable(KeyringUnavailable::new(
+            KeyringUnavailableKind::Other,
+            format!(
+                "{} exited with {}{}",
+                self.program.display(),
+                output.status,
+                if first_line.is_empty() {
+                    String::new()
+                } else {
+                    format!(": {first_line}")
+                }
+            ),
         ))
     }
 }
@@ -346,9 +409,10 @@ impl KeyringReader for SecurityCli {
     async fn read_secret(&self, entry: &KeyringEntry) -> KeyringLookup<KeyringSecret> {
         match self.find_generic_password(entry, true).await {
             KeyringLookup::Found(Some(secret)) => KeyringLookup::Found(secret),
-            KeyringLookup::Found(None) => {
-                KeyringLookup::Unavailable("security returned no value".to_string())
-            }
+            KeyringLookup::Found(None) => KeyringLookup::Unavailable(KeyringUnavailable::new(
+                KeyringUnavailableKind::Other,
+                "security returned no value",
+            )),
             KeyringLookup::NotFound => KeyringLookup::NotFound,
             KeyringLookup::Unavailable(reason) => KeyringLookup::Unavailable(reason),
         }
@@ -373,7 +437,10 @@ impl KeyringReader for SecurityCli {
 /// asks the user to unlock the keyring.
 #[cfg(target_os = "linux")]
 mod secret_service_backend {
-    use super::{KeyringEntry, KeyringLookup, KeyringSecret, SECRET_SERVICE_TIMEOUT};
+    use super::{
+        KeyringEntry, KeyringLookup, KeyringSecret, KeyringUnavailable, KeyringUnavailableKind,
+        SECRET_SERVICE_TIMEOUT,
+    };
     use secret_service::{EncryptionType, SecretService};
     use std::collections::HashMap;
 
@@ -387,13 +454,14 @@ mod secret_service_backend {
     pub(super) async fn read_secret(entry: &KeyringEntry) -> KeyringLookup<KeyringSecret> {
         match search(entry, true).await {
             Ok(Search::Unlocked(Some(secret))) => KeyringLookup::Found(secret),
-            Ok(Search::Unlocked(None)) => {
-                KeyringLookup::Unavailable("the Secret Service returned no value".to_string())
-            }
-            Ok(Search::LockedOnly) => KeyringLookup::Unavailable(
-                "the keyring entry is in a locked collection; unlock the login keyring and retry"
-                    .to_string(),
-            ),
+            Ok(Search::Unlocked(None)) => KeyringLookup::Unavailable(KeyringUnavailable::new(
+                KeyringUnavailableKind::Other,
+                "the Secret Service returned no value",
+            )),
+            Ok(Search::LockedOnly) => KeyringLookup::Unavailable(KeyringUnavailable::new(
+                KeyringUnavailableKind::Locked,
+                "the keyring entry is in a locked collection; unlock the login keyring and retry",
+            )),
             Ok(Search::None) => KeyringLookup::NotFound,
             Err(reason) => KeyringLookup::Unavailable(reason),
         }
@@ -407,20 +475,53 @@ mod secret_service_backend {
         }
     }
 
-    async fn search(entry: &KeyringEntry, reveal: bool) -> Result<Search, String> {
+    async fn search(entry: &KeyringEntry, reveal: bool) -> Result<Search, KeyringUnavailable> {
         // zbus would otherwise fall back to `$XDG_RUNTIME_DIR/bus` and to
         // D-Bus autolaunch. A process without a session bus address (CI,
         // ssh, a sandbox) has no keyring to offer. The same rule
         // `ah-browser-detect` applies.
         if std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_none() {
-            return Err("no D-Bus session bus (DBUS_SESSION_BUS_ADDRESS is unset)".to_string());
+            return Err(no_session_bus_address());
         }
         match tokio::time::timeout(SECRET_SERVICE_TIMEOUT, search_inner(entry, reveal)).await {
-            Ok(result) => result,
-            Err(_) => Err(format!(
-                "the Secret Service did not answer within {}s",
-                SECRET_SERVICE_TIMEOUT.as_secs()
+            Ok(result) => result
+                .map_err(|reason| KeyringUnavailable::new(KeyringUnavailableKind::Other, reason)),
+            Err(_) => Err(KeyringUnavailable::new(
+                KeyringUnavailableKind::Timeout,
+                format!(
+                    "the Secret Service did not answer within {}s",
+                    SECRET_SERVICE_TIMEOUT.as_secs()
+                ),
             )),
+        }
+    }
+
+    /// Why a process with no `DBUS_SESSION_BUS_ADDRESS` gets no answer.
+    ///
+    /// Agent Harbor then does not look, but the agents' own D-Bus clients
+    /// fall back to the conventional socket `$XDG_RUNTIME_DIR/bus` (godbus,
+    /// which go-keyring and so `agy` use, does). Only when that socket is
+    /// missing too is there no session bus for anyone
+    /// ([`KeyringUnavailableKind::NoSessionBus`]).
+    fn no_session_bus_address() -> KeyringUnavailable {
+        let runtime_bus = std::env::var_os("XDG_RUNTIME_DIR")
+            .filter(|dir| !dir.is_empty())
+            .map(|dir| std::path::PathBuf::from(dir).join("bus"))
+            .filter(|socket| socket.exists());
+        match runtime_bus {
+            None => KeyringUnavailable::new(
+                KeyringUnavailableKind::NoSessionBus,
+                "no D-Bus session bus (DBUS_SESSION_BUS_ADDRESS is unset and there is no \
+                 $XDG_RUNTIME_DIR/bus)",
+            ),
+            Some(socket) => KeyringUnavailable::new(
+                KeyringUnavailableKind::Other,
+                format!(
+                    "DBUS_SESSION_BUS_ADDRESS is unset; a session bus socket exists at {} but \
+                     Agent Harbor does not use it",
+                    socket.display()
+                ),
+            ),
         }
     }
 
@@ -476,7 +577,10 @@ pub(crate) mod test_support {
     //! trait the production resolvers consume, so the resolution logic under
     //! test is the production code.
 
-    use super::{KeyringEntry, KeyringLookup, KeyringReader, KeyringSecret};
+    use super::{
+        KeyringEntry, KeyringLookup, KeyringReader, KeyringSecret, KeyringUnavailable,
+        KeyringUnavailableKind,
+    };
     use async_trait::async_trait;
 
     /// A keyring holding at most one programmed answer for every entry.
@@ -498,8 +602,12 @@ pub(crate) mod test_support {
         }
 
         pub(crate) fn unavailable(reason: &str) -> Self {
+            Self::unavailable_as(KeyringUnavailableKind::Other, reason)
+        }
+
+        pub(crate) fn unavailable_as(kind: KeyringUnavailableKind, reason: &str) -> Self {
             Self {
-                answer: KeyringLookup::Unavailable(reason.to_string()),
+                answer: KeyringLookup::Unavailable(KeyringUnavailable::new(kind, reason)),
             }
         }
     }
@@ -530,6 +638,7 @@ mod tests {
     };
 
     #[test]
+    #[serial_test::parallel(env)]
     fn go_keyring_values_decode() {
         let plain = r#"{"token":{"access_token":"fixture"}}"#;
         assert_eq!(decode_go_keyring_value(plain).as_deref(), Ok(plain));
@@ -564,13 +673,51 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn keyring_secret_debug_is_redacted() {
         let secret = KeyringSecret::new("fixture-secret-value");
         let rendered = format!("{secret:?} {:?}", KeyringLookup::Found(secret.clone()));
         assert!(!rendered.contains("fixture-secret-value"), "{rendered}");
     }
 
+    /// HL11: "no session bus" is reported as its own kind only when no
+    /// program could reach one: no `DBUS_SESSION_BUS_ADDRESS` and no
+    /// `$XDG_RUNTIME_DIR/bus` socket, which agents' D-Bus clients fall back
+    /// to. A one-shot `agy` launch is refused only for that kind, so a socket
+    /// Agent Harbor does not use must not be mistaken for it.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    #[serial_test::serial(env)]
+    async fn no_session_bus_is_reported_only_when_no_bus_exists() {
+        use crate::test_support::EnvVarGuard;
+        let runtime = tempfile::tempdir().expect("tempdir");
+        let _disabled = EnvVarGuard::remove(DISABLE_OS_KEYRING_ENV);
+        let _address = EnvVarGuard::remove("DBUS_SESSION_BUS_ADDRESS");
+        let _runtime = EnvVarGuard::set("XDG_RUNTIME_DIR", runtime.path());
+
+        let kind = |lookup: KeyringLookup<()>| match lookup {
+            KeyringLookup::Unavailable(unavailable) => unavailable.kind,
+            other => panic!("expected Unavailable, got {other:?}"),
+        };
+        assert_eq!(
+            kind(SystemKeyring.contains(&ENTRY).await),
+            KeyringUnavailableKind::NoSessionBus
+        );
+        std::fs::write(runtime.path().join("bus"), "").expect("stand-in bus socket");
+        assert_eq!(
+            kind(SystemKeyring.contains(&ENTRY).await),
+            KeyringUnavailableKind::Other,
+            "a bus socket exists, so an agent may still reach its keyring"
+        );
+        let _disabled = EnvVarGuard::set(DISABLE_OS_KEYRING_ENV, "1");
+        assert_eq!(
+            kind(SystemKeyring.contains(&ENTRY).await),
+            KeyringUnavailableKind::Disabled
+        );
+    }
+
     #[test]
+    #[serial_test::parallel(env)]
     fn entry_display_names_service_and_account() {
         assert_eq!(
             ENTRY.to_string(),
@@ -584,6 +731,7 @@ mod tests {
     /// justified because the real `security` reads the user's login Keychain.
     #[cfg(unix)]
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn security_cli_backend_parses_found_missing_and_failure() {
         use std::os::unix::fs::PermissionsExt as _;
         let dir = tempfile::tempdir().expect("tempdir");
@@ -636,7 +784,8 @@ mod tests {
         let (read, _) = run("broken").await;
         match read {
             KeyringLookup::Unavailable(reason) => {
-                assert!(reason.contains("fixture failure"), "{reason}")
+                assert!(reason.reason.contains("fixture failure"), "{reason}");
+                assert_eq!(reason.kind, KeyringUnavailableKind::Other);
             }
             other => panic!("expected Unavailable, got {other:?}"),
         }

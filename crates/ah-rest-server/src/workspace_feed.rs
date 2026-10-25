@@ -1592,6 +1592,7 @@ mod tests {
     /// paths, `file://`, Windows drives, SSH, other schemes and remote helpers
     /// are refused; https, http and git URLs pass.
     #[test]
+    #[serial_test::parallel(env)]
     fn network_only_refuses_local_and_helper_urls() {
         for url in [
             "https://git.example.invalid/acme/app.git",
@@ -1628,6 +1629,7 @@ mod tests {
     /// multi-tenant server fetches without credentials, and anonymous SSH
     /// reaches nothing.
     #[test]
+    #[serial_test::parallel(env)]
     fn network_only_refuses_ssh_urls() {
         for url in [
             "ssh://git@git.example.invalid/acme/app.git",
@@ -1647,6 +1649,7 @@ mod tests {
     /// The declaration check applies the policy: a local URL is refused under
     /// `NetworkOnly` and accepted under `AnyUrl`.
     #[test]
+    #[serial_test::parallel(env)]
     fn declarations_follow_the_url_policy() {
         let home = tempfile::tempdir().expect("tempdir");
         let repository = TrackedRepository {
@@ -1686,6 +1689,7 @@ mod tests {
     /// `git://`, needs no pin for an IP literal, normalizes the host it pins
     /// and refuses redirects in every case; a non-global answer is refused.
     #[test]
+    #[serial_test::parallel(env)]
     fn vetted_remotes_pin_their_addresses_and_refuse_redirects() {
         let public = egress(&["140.82.112.3", "2606:50c0:8000::153"], &[]);
         let remote = vet_remote("https://GitHub.com/org/app.git", &public).expect("vetted");
@@ -1753,6 +1757,7 @@ mod tests {
     /// The pinning check reads Git's version, Apple's and Windows' spellings
     /// included, and refuses a Git older than 2.34.
     #[test]
+    #[serial_test::parallel(env)]
     fn pinning_needs_git_2_34() {
         let dir = tempfile::tempdir().expect("tempdir");
         let fake = |version: &str| {
@@ -1792,6 +1797,7 @@ mod tests {
     /// (which would otherwise override `protocol.allow`); under `AnyUrl` they
     /// carry neither, so an operator's own setting stays in force.
     #[test]
+    #[serial_test::parallel(env)]
     fn remote_commands_pin_the_transport_allow_list() {
         let cache = Path::new("/nonexistent-cache");
         let anonymous = GitRunner::anonymous("git", "/nonexistent-home");
@@ -1819,6 +1825,7 @@ mod tests {
     /// `NetworkOnly`, past the textual URL check (which a declaration
     /// normally meets first), and fetches the `file://` one under `AnyUrl`.
     #[test]
+    #[serial_test::parallel(env)]
     fn network_only_git_refuses_the_file_transport() {
         let dir = tempfile::tempdir().expect("tempdir");
         let home = tempfile::tempdir().expect("home");
@@ -1858,6 +1865,7 @@ mod tests {
     /// environment is applied (standing for one the server inherited) does
     /// not survive, and the isolation variables are set.
     #[test]
+    #[serial_test::parallel(env)]
     fn anonymous_environment_starts_from_a_clean_slate() {
         let home = Path::new("/nonexistent-anonymous-home");
         let mut command = Command::new("git");
@@ -1932,6 +1940,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn globs_match_like_refspec_patterns() {
         assert!(glob_matches("main", "main"));
         assert!(!glob_matches("main", "main2"));
@@ -1941,6 +1950,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn glossary_terms_are_bold_lines_and_third_level_headings() {
         let terms = glossary_terms(
             "# Glossary\n## Section\n**Session**\n- **Definition**: x\n### Team Key\n",
@@ -1952,6 +1962,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn a_modified_issue_and_a_deleted_milestone_file_derive_nothing() {
         let changes = vec![
             (PathChange::Modified, "issues/a.md".to_string()),

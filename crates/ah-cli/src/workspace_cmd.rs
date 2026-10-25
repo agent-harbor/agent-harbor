@@ -1336,6 +1336,7 @@ mod tests {
     /// survive, an edit an editor makes inside the race window is kept, and a
     /// dry run writes nothing.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_legacy_import_keeps_comments_and_a_concurrent_edit() {
         let dir = tempfile::tempdir().expect("tempdir");
         let target = dir.path().join(".agents").join("workspace.toml");
@@ -1443,6 +1444,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn apply_delta_file_to_workspace_applies_tracked_dirty_change() {
         let mut log = TestLog::new("tracked-dirty-change");
         let temp = tempfile::tempdir().expect("tempdir");
@@ -1502,6 +1504,7 @@ mod tests {
     /// enrollment commands refuse it and `ah workspace show` does not ask it;
     /// a server the user named (flag, user configuration) is not.
     #[test]
+    #[serial_test::parallel(env)]
     fn a_server_named_by_the_checkout_is_recognized() {
         let config: crate::config::Config =
             serde_json::from_value(serde_json::json!({"remote-server": "http://repo.example"}))

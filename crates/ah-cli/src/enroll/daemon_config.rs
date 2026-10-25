@@ -107,12 +107,14 @@ mod tests {
     use super::*;
 
     #[test]
+    #[serial_test::parallel(env)]
     fn parse_never() {
         assert_eq!(parse_idle_shutdown("never").unwrap(), IdleShutdown::Never);
         assert_eq!(parse_idle_shutdown("Never").unwrap(), IdleShutdown::Never);
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn parse_ms_s_m() {
         assert_eq!(
             parse_idle_shutdown("500ms").unwrap(),
@@ -129,6 +131,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn parse_bare_number_defaults_to_seconds() {
         assert_eq!(
             parse_idle_shutdown("7").unwrap(),
@@ -137,6 +140,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn parse_rejects_bad_unit() {
         assert!(parse_idle_shutdown("5h").is_err());
         assert!(parse_idle_shutdown("abc").is_err());

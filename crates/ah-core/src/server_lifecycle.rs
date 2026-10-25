@@ -904,6 +904,7 @@ mod tests {
 
     /// Tests PidFileContents serialization and deserialization.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_pid_file_contents_serde() {
         let contents = PidFileContents {
             pid: 12345,
@@ -920,6 +921,7 @@ mod tests {
 
     /// Tests PidFileContents pretty-print format.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_pid_file_json_format() {
         let contents = PidFileContents {
             pid: 12345,
@@ -933,6 +935,7 @@ mod tests {
 
     /// Tests pid_file_path returns a path ending with the expected file name.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_pid_file_path_format() {
         let path = pid_file_path();
         assert!(path.ends_with(PID_FILE_NAME));
@@ -941,6 +944,7 @@ mod tests {
 
     /// Tests is_process_running returns true for current process.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_is_process_running_self() {
         let pid = std::process::id();
         assert!(is_process_running(pid), "Current process should be running");
@@ -948,6 +952,7 @@ mod tests {
 
     /// Tests is_process_running returns false for non-existent PID.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_is_process_running_nonexistent() {
         // Use a very high PID that's unlikely to exist
         // On most systems, the maximum PID is around 32768 or 4194304
@@ -961,6 +966,7 @@ mod tests {
 
     /// Tests ServerLifecycle default values.
     #[test]
+    #[serial_test::serial(env)]
     fn test_server_lifecycle_defaults() {
         let _lock = ENV_LOCK.lock().expect("env lock");
         let _env = RestPortEnvGuard::set(None);
@@ -971,6 +977,7 @@ mod tests {
 
     /// Tests ServerLifecycle honors AH_REST_PORT when no explicit port is set.
     #[test]
+    #[serial_test::serial(env)]
     fn test_server_lifecycle_uses_rest_port_env() {
         let _lock = ENV_LOCK.lock().expect("env lock");
         let _env = RestPortEnvGuard::set(Some("3104"));
@@ -980,6 +987,7 @@ mod tests {
 
     /// Tests invalid AH_REST_PORT values fall back to the default port.
     #[test]
+    #[serial_test::serial(env)]
     fn test_server_lifecycle_ignores_invalid_rest_port_env() {
         let _lock = ENV_LOCK.lock().expect("env lock");
         let _env = RestPortEnvGuard::set(Some("not-a-port"));
@@ -989,6 +997,7 @@ mod tests {
 
     /// Tests ServerLifecycle with custom port.
     #[test]
+    #[serial_test::serial(env)]
     fn test_server_lifecycle_with_port() {
         let _lock = ENV_LOCK.lock().expect("env lock");
         let _env = RestPortEnvGuard::set(Some("3104"));
@@ -998,6 +1007,7 @@ mod tests {
 
     /// Tests ServerLifecycle with custom timeout.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_server_lifecycle_with_timeout() {
         let lifecycle = ServerLifecycle::new().with_startup_timeout(Duration::from_secs(60));
         assert_eq!(lifecycle.startup_timeout(), Duration::from_secs(60));
@@ -1005,6 +1015,7 @@ mod tests {
 
     /// Tests the lifecycle launcher uses the current `ah server start` CLI.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_server_start_args_use_current_server_cli() {
         assert_eq!(
             server_start_args(3104),
@@ -1022,6 +1033,7 @@ mod tests {
 
     /// Tests is_port_available with a port that should be available.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_is_port_available() {
         // Port 0 tells the OS to assign an available port
         // We can't easily test this without actually binding, so we
@@ -1034,6 +1046,7 @@ mod tests {
 
     /// Tests PID file write and read round-trip.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_pid_file_write_read_roundtrip() {
         let temp_dir = TempDir::new().unwrap();
         let pid_file = temp_dir.path().join("test.pid");
@@ -1056,6 +1069,7 @@ mod tests {
 
     /// Tests that reading a non-existent PID file returns None.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_read_nonexistent_pid_file() {
         let temp_dir = TempDir::new().unwrap();
         let pid_file = temp_dir.path().join("nonexistent.pid");
@@ -1066,6 +1080,7 @@ mod tests {
 
     /// Tests health check with a port that nothing is listening on.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_check_server_health_no_server() {
         // Use a port that nothing should be listening on
         let port = 59999;
@@ -1078,6 +1093,7 @@ mod tests {
 
     /// Tests detect_running_server when no PID file exists.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_detect_running_server_no_pid_file() {
         // This test relies on the fact that we're not running a real server
         // and the PID file (if it exists) likely points to a non-running process
@@ -1089,6 +1105,7 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[tokio::test(flavor = "current_thread")]
+    #[serial_test::serial(env)]
     async fn test_ensure_server_running_uses_healthy_requested_port_without_pid_file() {
         let _lock = ASYNC_ENV_LOCK.lock().await;
         let temp_dir = TempDir::new().unwrap();

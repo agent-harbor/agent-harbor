@@ -1151,6 +1151,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn mac2_source_normalizes_into_the_shared_read_node_contract() {
         let tree = fixture_tree();
 
@@ -1180,6 +1181,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn secure_text_field_is_the_contract_password_role() {
         let tree = fixture_tree();
         let password = &tree.children[0].children[3];
@@ -1195,6 +1197,7 @@ mod tests {
     /// because a later `"Sheet"` arm happened to catch it. Nothing covered
     /// either role, so the redundancy was invisible.
     #[test]
+    #[serial_test::parallel(env)]
     fn window_and_sheet_normalize_to_distinct_roles() {
         assert_eq!(normalize_role("XCUIElementTypeWindow"), "frame");
         assert_eq!(normalize_role("XCUIElementTypeSheet"), "dialog");
@@ -1208,6 +1211,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn disabled_controls_report_the_disabled_state() {
         let tree = fixture_tree();
         let window = &tree.children[0];
@@ -1219,6 +1223,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn golden_contract_required_roles_are_all_produced() {
         let roles = roles_in(&fixture_tree());
         for required in [
@@ -1237,6 +1242,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn element_paths_use_absolute_child_indices() {
         let tree = fixture_tree();
         let window = &tree.children[0];
@@ -1258,6 +1264,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn paths_convert_to_the_positional_xpath_mac2_evaluates() {
         // Mac2 resolves XPath with the application as the query root, so the
         // application segment contributes no step. Measured against the running
@@ -1273,6 +1280,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn application_only_and_malformed_paths_are_rejected() {
         assert!(path_to_xcui_xpath("/Agent_Harbor_Test_Fixture").is_err());
         assert!(path_to_xcui_xpath("").is_err());
@@ -1281,6 +1289,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn max_depth_truncates_the_tree() {
         let tree = parse_mac2_source(FIXTURE_SOURCE, 1).expect("parses");
         assert_eq!(tree.children.len(), 2);
@@ -1291,6 +1300,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn advertised_actions_are_the_ones_the_writer_dispatches() {
         let tree = fixture_tree();
         let window = &tree.children[0];
@@ -1303,6 +1313,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn roles_agree_with_the_axuielement_reader() {
         // The two macOS readers must not disagree about the shared vocabulary.
         for (xcui, ax) in [
@@ -1325,6 +1336,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn xml_entities_in_names_are_decoded() {
         let source = r#"<XCUIElementTypeApplication title="Bob&apos;s &quot;App&quot;" enabled="true" x="0" y="0" width="1" height="1">
             <XCUIElementTypeButton title="A &amp; B" enabled="true" x="0" y="0" width="1" height="1"/>

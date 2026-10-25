@@ -27,15 +27,31 @@ All behavior follows standard configuration layering (CLI flags > env > project�
 
 ## DB Locations
 
-- Local SQLite DB:
-  - Linux: `${XDG_STATE_HOME:-~/.local/state}/agent-harbor/state.db`
-  - macOS: `~/Library/Application Support/agent-harbor/state.db`
-  - Windows: `%LOCALAPPDATA%\agent-harbor\state.db`
-  - Custom (when `AH_HOME` is set): `$AH_HOME/state.db`
+- Local SQLite DB, for a `release`-channel build:
+  - Linux: `${XDG_STATE_HOME:-~/.local/state}/agent-harbor/state.e2.db`
+  - macOS: `~/Library/Application Support/agent-harbor/state.e2.db`
+  - Windows: `%LOCALAPPDATA%\agent-harbor\state.e2.db`
+  - Custom (when `AH_HOME` is set): `$AH_HOME/state.e2.db`
 
-SQLite is opened in WAL mode. The CLI manages `PRAGMA user_version` for migrations (see Schema Versioning).
+The `e2` is the [schema epoch](Local-State-Isolation.md#schema-epochs).
+Builds that predate channel isolation use `state.db` at the same places (the
+legacy file); newer builds never write it, and release and integration
+builds, and every build under `AH_HOME` (whose legacy file is
+`$AH_HOME/state.db`), copy-import from it once, when they create their own
+database. Integration, development, test and CI builds never use the release
+paths by default: each build has a compile-time **build channel**, and an
+`integration` or `dev` build resolves its own state root
+(`agent-harbor-integration/`, `agent-harbor-dev/<checkout>/` beside the
+release one), as do the daemon database, the PID file and the sockets. Test
+processes have no default at all. The full path table, the opt-in for sharing
+release state and the behaviour when a database carries another build's
+migrations are in [Local-State-Isolation.md](Local-State-Isolation.md)
+(DBISO-AREQ1 to DBISO-AREQ15).
 
-The `AH_HOME` environment variable can override the default database location. When set, the database file is located at `$AH_HOME/state.db` instead of the platform-specific default path (see [Configuration.md](Configuration.md)).
+SQLite is opened in WAL mode. Migrations are applied by the shared runner
+([Database-Migrations.md](../docs/Database-Migrations.md)).
+
+The `AH_HOME` environment variable can override the default database location. When set, the database file is located at `$AH_HOME/state.e2.db` instead of the platform-specific default path (see [Configuration.md](Configuration.md)).
 
 ## Relationship to Prior Drafts
 
@@ -58,6 +74,7 @@ migrations; the HA tables carry their own migration lineage in the HA spec.
 | `execution_contracts`                                                                                                                                                               | [Execution-Profiles.md](Execution-Profiles.md#admission) (immutable admitted execution contracts, persisted before dispatch)                                                                   |
 | `binding_budgets`                                                                                                                                                                   | [Execution-Profiles.md](Execution-Profiles.md#binding-budgets) (binding spend ceilings; spend is derived from the binding's tasks)                                                             |
 | `conversation_dispatches`                                                                                                                                                           | [External-Conversation-Routing.md](External-Conversation-Routing.md#conversation-dispatch) (inbound messages dispatched onto tasks: order, drafts, delivery receipts)                          |
+| `imported_sessions`                                                                                                                                                                 | [Fleet-Session-Archive.md](Fleet-Session-Archive.md#3-import-flow) (imported sessions: provenance, the unique key and the native-file check values)                                            |
 | `task_operations`                                                                                                                                                                   | [Graph-Workflows.md](Graph-Workflows.md#shared-operation-api) (durable task operations)                                                                                                        |
 | `workspace_feed_events`, `workspace_feed_checkpoints`, `workspace_feed_repositories`, `workspace_feed_refs`                                                                         | [Coordinator-Agent.md](Coordinator-Agent.md#what-it-is-fed) (workspace event feed, migration `20261014000001_workspace_feed`)                                                                  |
 | `task_wait_events`                                                                                                                                                                  | [Graph-Workflows.md](Graph-Workflows.md#shared-operation-api) (events buffered for `wait` operations)                                                                                          |
@@ -376,7 +393,7 @@ This dual-layer design ensures reliability (persistent data survives restarts) w
 
 ### Schema Versioning
 
-- The database uses `PRAGMA user_version` for migrations. Increment the version for any backwards‑incompatible change. A simple `migrations/` folder with `N__description.sql` files can be applied in order.
+- Migrations are versioned files applied by the shared runner and recorded in its tracking table, not `PRAGMA user_version`; the rules are in [Database-Migrations.md](../docs/Database-Migrations.md). What a build does when a database carries migrations it does not recognise (another channel's, another release's, renumbered or back-dated ones) is defined in [Local-State-Isolation.md § Store identity and classification](Local-State-Isolation.md#store-identity-and-classification).
 
 ### Concurrency and Locking
 

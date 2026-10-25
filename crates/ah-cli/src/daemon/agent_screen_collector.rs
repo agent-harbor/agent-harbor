@@ -1060,6 +1060,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[serial_test::parallel(env)]
     fn the_run_bounds_are_the_spec_s() {
         assert_eq!(RUN_BOUND, Duration::from_secs(60));
         assert_eq!(ACCOUNT_SPACING, Duration::from_secs(15 * 60));
@@ -1069,6 +1070,7 @@ mod tests {
 
     /// The projected files never carry a refresh token.
     #[test]
+    #[serial_test::parallel(env)]
     fn projections_drop_the_refresh_token() {
         let refresh = "invented-refresh-al19-marker";
         let claude = projected_files(

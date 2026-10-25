@@ -500,6 +500,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_workspace_single_repo() {
         let tmp = TempDir::new().unwrap();
         let repo = create_dir(tmp.path(), "my-repo");
@@ -511,6 +512,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_workspace_multi_repo() {
         let tmp = TempDir::new().unwrap();
         let parent = create_dir(tmp.path(), "workspace");
@@ -525,6 +527,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_workspace_explicit_marker() {
         let tmp = TempDir::new().unwrap();
         let ws_root = create_dir(tmp.path(), "my-workspace");
@@ -541,6 +544,7 @@ mod tests {
     /// is not promoted to a workspace root (regression for the 2026-10-09 issue
     /// in which a member's `.ah/` made it its own workspace).
     #[test]
+    #[serial_test::parallel(env)]
     fn test_ah_directory_is_not_a_workspace_marker() {
         let tmp = TempDir::new().unwrap();
         let project = create_dir(tmp.path(), "project");
@@ -560,6 +564,7 @@ mod tests {
     /// carrying its own `.ah/` and a nested repository: every working directory
     /// resolves to the workspace root.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_member_ah_directories_do_not_split_the_workspace() {
         let tmp = TempDir::new().unwrap();
         let root = create_dir(tmp.path(), "ws");
@@ -585,6 +590,7 @@ mod tests {
 
     /// A lone repository is not grouped by the ordinary directory it sits in.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_lone_repository_is_its_own_workspace() {
         let tmp = TempDir::new().unwrap();
         let parent = create_dir(tmp.path(), "projects");
@@ -596,6 +602,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_enrolled_id_comes_from_the_marker() {
         let tmp = TempDir::new().unwrap();
         let root = create_dir(tmp.path(), "ws");
@@ -615,6 +622,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_invalid_marker_is_reported_not_ignored() {
         let tmp = TempDir::new().unwrap();
         let root = create_dir(tmp.path(), "ws");
@@ -627,6 +635,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_workspace_uid_round_trip_and_validation() {
         let uid = WorkspaceUid::generate();
         assert!(uid.as_str().starts_with("ws_"));
@@ -646,6 +655,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_workspace_enumerate_repos() {
         let tmp = TempDir::new().unwrap();
         create_dir(tmp.path(), "repo-a/.git");
@@ -657,6 +667,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_workspace_id_stable() {
         let tmp = TempDir::new().unwrap();
         let id1 = workspace_id(tmp.path());
@@ -666,6 +677,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_no_workspace_in_empty_dir() {
         let tmp = TempDir::new().unwrap();
         let sub = create_dir(tmp.path(), "empty");

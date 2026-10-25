@@ -42,15 +42,16 @@ pub use prices::{CostBreakdown, PriceTable, ResolvedRates};
 pub use prompt::{CacheDirectives, CachePoint};
 pub use quota::{PlanQuota, QuotaStatus};
 pub use surfaces::{
-    AuthMode, Expiry, ForkKeepWarm, Mechanism, PlanState, RequestCaching, SurfaceCatalog,
-    SurfaceCatalogError, SurfaceCost, SurfaceId, SurfaceKey, SurfaceRow, TimerClass,
+    AuthMode, DEFAULT_ACTIVITY_MARGIN_SECS, Expiry, ForkKeepWarm, Mechanism, PlanState,
+    RequestCaching, SurfaceCatalog, SurfaceCatalogError, SurfaceCost, SurfaceId, SurfaceKey,
+    SurfaceRow, TimerClass,
 };
 pub use usage::{
     UsageBreakdown, UsageDialect, normalize_usage, normalize_usage_as_reported, response_usage,
     usage_object,
 };
 pub use warmth::{
-    CacheWarmth, GapSample, ObservedRequest, ReachMargin, RequestShape, SessionChange,
-    SessionChangeKind, SessionContext, SessionObservations, Stake, WarmthConfidence, WarmthSource,
-    WarmthState, fit_learned_lifetime, warmth,
+    ActivityAnchor, CacheWarmth, GapSample, ObservedRequest, ReachMargin, RequestShape,
+    SessionChange, SessionChangeKind, SessionContext, SessionObservations, Stake, WarmthConfidence,
+    WarmthSource, WarmthState, fit_learned_lifetime, warmth,
 };

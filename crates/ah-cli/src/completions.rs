@@ -178,7 +178,9 @@ mod tests {
     /// real: it fails loudly if the old resolver would already have agreed, on
     /// either platform family.
     #[test]
+    #[serial_test::serial(env)]
     fn default_completion_dir_stays_inside_an_isolated_home() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let isolated = tempfile::TempDir::new().expect("create isolated home");
         let decoy = tempfile::TempDir::new().expect("create decoy home");
 
@@ -226,6 +228,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_completions_generates_bash() {
         // Verify bash completion generation does not panic and produces output.
         let output = generated_completions(clap_complete::Shell::Bash);
@@ -237,6 +240,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_completions_generates_zsh() {
         let output = generated_completions(clap_complete::Shell::Zsh);
         assert!(
@@ -246,6 +250,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_completions_generates_fish() {
         let output = generated_completions(clap_complete::Shell::Fish);
         assert!(

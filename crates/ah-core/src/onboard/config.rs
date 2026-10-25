@@ -209,7 +209,9 @@ mod tests {
     use tempfile::TempDir;
 
     #[test]
+    #[serial_test::serial(env)]
     fn test_persist_creates_new_config() {
+        let _env = crate::test_env::EnvRestore::home();
         let dir = TempDir::new().unwrap();
         std::env::set_var("AH_HOME", dir.path());
 
@@ -233,7 +235,9 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(env)]
     fn test_persist_preserves_existing_keys() {
+        let _env = crate::test_env::EnvRestore::home();
         let dir = TempDir::new().unwrap();
         std::env::set_var("AH_HOME", dir.path());
 
@@ -271,7 +275,9 @@ mod tests {
     /// (also inside `[general]`), the header is not added to an existing file,
     /// and an edit an editor makes inside the race window is kept.
     #[test]
+    #[serial_test::serial(env)]
     fn test_persist_keeps_comments_and_a_concurrent_edit() {
+        let _env = crate::test_env::EnvRestore::home();
         let dir = TempDir::new().unwrap();
         std::env::set_var("AH_HOME", dir.path());
         let config_path = user_config_path();
@@ -313,7 +319,9 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(env)]
     fn test_read_existing_selections() {
+        let _env = crate::test_env::EnvRestore::home();
         let dir = TempDir::new().unwrap();
         std::env::set_var("AH_HOME", dir.path());
 
@@ -332,7 +340,9 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(env)]
     fn test_read_existing_selections_no_config() {
+        let _env = crate::test_env::EnvRestore::home();
         let dir = TempDir::new().unwrap();
         std::env::set_var("AH_HOME", dir.path());
 
@@ -354,7 +364,9 @@ mod tests {
     /// value as unset, which is the rule this function now shares with the
     /// credential vault and the Extras store instead of re-deriving it.
     #[test]
+    #[serial_test::serial(env)]
     fn user_config_path_rejects_an_empty_ah_home() {
+        let _env = crate::test_env::EnvRestore::home();
         let isolated = TempDir::new().unwrap();
         std::env::set_var("HOME", isolated.path());
         std::env::set_var("USERPROFILE", isolated.path());
@@ -389,7 +401,9 @@ mod tests {
     /// developer's real profile. On Linux `config_dir()` already composed on
     /// `$HOME`, so the old code passed there.
     #[test]
+    #[serial_test::serial(env)]
     fn user_config_path_stays_inside_an_isolated_home() {
+        let _env = crate::test_env::EnvRestore::home();
         let isolated = TempDir::new().unwrap();
         std::env::remove_var("AH_HOME");
         std::env::remove_var("XDG_CONFIG_HOME");
@@ -418,7 +432,9 @@ mod tests {
     /// replacing it with a regular file.
     #[cfg(unix)]
     #[test]
+    #[serial_test::serial(env)]
     fn test_persist_writes_through_a_symlinked_config() {
+        let _env = crate::test_env::EnvRestore::home();
         let dir = TempDir::new().unwrap();
         let source = dir.path().join("dotfiles-config.toml");
         std::fs::write(&source, "ui = \"tui\"\n").unwrap();
@@ -449,7 +465,9 @@ mod tests {
     /// `<config dir>/agent-harbor/config.toml` while every other onboarding
     /// key (and the loader) used the resolved file.
     #[test]
+    #[serial_test::serial(env)]
     fn user_config_path_follows_user_config_location() {
+        let _env = crate::test_env::EnvRestore::home();
         let isolated = TempDir::new().unwrap();
         let resolved = isolated.path().join("dotfiles").join("ah").join("config.toml");
         std::env::remove_var("AH_HOME");

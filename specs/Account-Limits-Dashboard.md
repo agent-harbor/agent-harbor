@@ -190,6 +190,12 @@ and `five_hour_risk` (`test_percent_only_windows_rank_accounts`). Most
 provider windows report only a percentage. The M11 planner's at-limit test
 decides when a reset is spent, so it still requires counts.
 
+🚧 Proposed, not part of this initiative: a model-aware reserve planner would read per-model
+windows, plan tiers and usage bodies from this store
+([Credentials-Management.md § Model Access and Reserve Planning](Credentials-Management.md#model-access-and-reserve-planning),
+`MAS-AREQ1`); its open questions for this campaign are listed there under "Data contract questions
+for account-limits".
+
 The operator added the next three goals on 2026-10-23, when the follow-ups
 of the Claude manual-refresh path were scheduled. None of them delays the
 first visible limits (AL1-AL12).

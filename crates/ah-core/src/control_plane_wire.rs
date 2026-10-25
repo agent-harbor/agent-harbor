@@ -641,6 +641,7 @@ mod tests {
     /// SDS5: the UI-credential exchange round-trips, and a reply's `Debug`
     /// rendering (used on unexpected-reply paths) never carries the secret.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn mint_ui_credential_round_trips_and_debug_redacts_the_secret() {
         round_trip_request(ControlRequest::MintUiCredential(MintUiCredentialRequest {
             request_id: 9,
@@ -664,6 +665,7 @@ mod tests {
     /// every earlier request unchanged), and a reply's `Debug` rendering never
     /// carries the token.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn mint_session_capability_round_trips_and_debug_redacts_the_token() {
         round_trip_request(ControlRequest::MintSessionCapability(
             MintSessionCapabilityRequest {
@@ -704,6 +706,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn launch_task_request_round_trip() {
         round_trip_request(ControlRequest::LaunchTask(LaunchTaskRequest {
             request_id: 42,
@@ -713,6 +716,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn launch_task_response_round_trip() {
         round_trip_response(ControlResponse::LaunchTask(LaunchTaskResponse {
             request_id: 42,
@@ -722,6 +726,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn get_initial_tasks_round_trip() {
         round_trip_request(ControlRequest::GetInitialTasks(GetInitialTasksRequest {
             request_id: 1,
@@ -736,6 +741,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn save_draft_round_trip() {
         round_trip_request(ControlRequest::SaveDraftTask(SaveDraftRequest {
             request_id: 7,
@@ -754,6 +760,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn stop_clear_round_trip() {
         round_trip_request(ControlRequest::StopTask(StopTaskRequest {
             request_id: 11,
@@ -778,6 +785,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn set_mcp_config_path_round_trip() {
         round_trip_request(ControlRequest::SetMcpConfigPath(SetMcpConfigPathRequest {
             request_id: 3,
@@ -798,6 +806,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn subscribe_and_event_round_trip() {
         round_trip_request(ControlRequest::SubscribeTaskEvents(
             SubscribeTaskEventsRequest {
@@ -821,12 +830,14 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn ping_pong_round_trip() {
         round_trip_request(ControlRequest::Ping(123)).await;
         round_trip_response(ControlResponse::Pong(123)).await;
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn send_prompt_round_trip() {
         round_trip_request(ControlRequest::SendPrompt(SendPromptRequest {
             request_id: 7,
@@ -842,6 +853,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn register_external_session_round_trip() {
         round_trip_request(ControlRequest::RegisterExternalSession(
             RegisterExternalSessionRequest {
@@ -873,6 +885,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn prepare_session_round_trip() {
         round_trip_request(ControlRequest::PrepareSession(PrepareSessionRequest {
             request_id: 401,
@@ -887,6 +900,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn cleanup_arena_workspace_round_trip() {
         round_trip_request(ControlRequest::CleanupArenaWorkspace(
             CleanupArenaWorkspaceRequest {
@@ -905,6 +919,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn launch_commands_round_trip() {
         round_trip_request(ControlRequest::LaunchCommands(LaunchCommandsRequest {
             request_id: 403,
@@ -919,6 +934,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn prepare_workspace_round_trip() {
         round_trip_request(ControlRequest::PrepareWorkspace(PrepareWorkspaceRequest {
             request_id: 501,
@@ -946,6 +962,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn cleanup_workspace_round_trip() {
         round_trip_request(ControlRequest::CleanupWorkspace(CleanupWorkspaceRequest {
             request_id: 601,
@@ -963,6 +980,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn open_session_socket_tunnel_round_trip() {
         round_trip_request(ControlRequest::OpenSessionSocketTunnel(
             OpenSessionSocketTunnelRequest {
@@ -991,6 +1009,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn error_round_trip() {
         round_trip_response(ControlResponse::Error(ErrorResponse {
             request_id: 5,

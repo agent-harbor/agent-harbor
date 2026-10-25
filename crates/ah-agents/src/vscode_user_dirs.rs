@@ -44,6 +44,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[serial_test::parallel(env)]
     fn user_dirs_cover_every_platform_and_honor_relocations() {
         let home = Path::new("/h");
         let none = |_: &str| None;

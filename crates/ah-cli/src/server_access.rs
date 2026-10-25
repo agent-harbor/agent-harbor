@@ -240,6 +240,7 @@ mod tests {
     const CATALOG: &str = "[servers.hub]\nurl = \"http://127.0.0.1:39999\"\nauth_mode = \"api_key\"\napi_key = \"catalog-key\"\n";
 
     #[test]
+    #[serial_test::parallel(env)]
     fn a_name_resolves_to_its_catalog_url_and_api_key() {
         let fx = fixture(CATALOG);
         let access = resolve_server_access("hub", &fx.ctx).expect("resolved");
@@ -251,6 +252,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn a_stored_session_is_preferred_and_renewed_when_expired() {
         let fx = fixture(CATALOG);
         let future = chrono::Utc::now().timestamp() + 3600;
@@ -269,6 +271,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn a_url_matches_its_catalog_entry_and_its_stored_session() {
         let fx = fixture(CATALOG);
         let access = resolve_server_access("http://127.0.0.1:39999/", &fx.ctx).expect("resolved");
@@ -281,6 +284,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn an_unknown_name_says_how_to_register_it() {
         let fx = fixture(CATALOG);
         let err = resolve_server_access("nope", &fx.ctx).expect_err("unknown");
@@ -291,6 +295,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn a_url_survives_an_unreadable_catalog() {
         let fx = fixture("this is [not toml");
         let access = resolve_server_access("http://127.0.0.1:40001", &fx.ctx).expect("resolved");

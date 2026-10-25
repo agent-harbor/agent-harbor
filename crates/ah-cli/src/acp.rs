@@ -347,6 +347,7 @@ mod tests {
     use tokio_tungstenite::tungstenite::Message;
 
     #[test]
+    #[serial_test::parallel(env)]
     fn acp_client_accepts_named_prompt_before_agent_command() {
         #[derive(clap::Parser, Debug)]
         struct Wrapper {
@@ -377,6 +378,7 @@ mod tests {
 
     /// Verifies default ACP transport auto-discovers Unix domain socket.
     #[test]
+    #[serial_test::parallel(env)]
     fn default_autodiscovers_uds() {
         let args = AcpServerArgs {
             endpoint: None,
@@ -397,6 +399,7 @@ mod tests {
 
     /// Verifies --ws flag takes precedence over other transport options.
     #[test]
+    #[serial_test::parallel(env)]
     fn ws_flag_wins() {
         let args = AcpServerArgs {
             endpoint: Some("wss://example.test/acp".into()),
@@ -417,6 +420,7 @@ mod tests {
 
     /// Verifies absolute path endpoint resolves to Unix domain socket.
     #[test]
+    #[serial_test::parallel(env)]
     fn uds_path_for_absolute_endpoint() {
         let args = AcpServerArgs {
             endpoint: Some("/tmp/custom-acp.sock".into()),
@@ -438,6 +442,7 @@ mod tests {
 
     /// Verifies HTTP/HTTPS endpoints route to REST bridge transport.
     #[test]
+    #[serial_test::parallel(env)]
     fn http_endpoint_routes_to_rest_bridge() {
         let args = AcpServerArgs {
             endpoint: Some("https://harbor.example".into()),
@@ -471,6 +476,7 @@ mod tests {
 
     /// Verifies config defaults apply when remote_server CLI arg is missing.
     #[test]
+    #[serial_test::parallel(env)]
     fn applies_remote_server_default_when_missing() {
         let defaults = AcpConfigDefaults {
             remote_server: Some("https://cfg.example".into()),
@@ -483,6 +489,7 @@ mod tests {
 
     /// Verifies CLI remote_server argument overrides config default.
     #[test]
+    #[serial_test::parallel(env)]
     fn cli_remote_server_wins_over_default() {
         let defaults = AcpConfigDefaults {
             remote_server: Some("https://cfg.example".into()),
@@ -500,6 +507,7 @@ mod tests {
 
     /// Verifies config daemonize mode overrides Auto default.
     #[test]
+    #[serial_test::parallel(env)]
     fn config_daemonize_overrides_auto_default() {
         let defaults = AcpConfigDefaults {
             daemonize: Some(DaemonizeMode::Never),
@@ -512,6 +520,7 @@ mod tests {
 
     /// Tests WebSocket forwarding sends and receives messages correctly.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn websocket_forwarding_round_trip() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let addr = listener.local_addr().unwrap();
@@ -557,6 +566,7 @@ mod tests {
     /// Tests Unix domain socket forwarding sends and receives messages correctly.
     #[cfg(unix)]
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn uds_forwarding_round_trip() {
         use tokio::net::UnixListener;
 
@@ -605,6 +615,7 @@ mod tests {
     /// behavior moved to `daemon::run_serve` in M6.
     #[cfg(unix)]
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn handle_daemon_connection_bridges_to_upstream_websocket() {
         use tokio::net::UnixListener;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
@@ -669,6 +680,7 @@ mod tests {
     /// daemon's per-connection helper directly.
     #[cfg(unix)]
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn ssh_style_port_forward_simulation() {
         use tokio::net::{TcpListener, TcpStream, UnixListener};
 
@@ -928,6 +940,7 @@ mod tests {
 
     /// Tests REST bridge handles session listing, prompts, and cancellation.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn rest_bridge_handles_basic_flows() {
         use tokio::io::AsyncWriteExt;
 

@@ -3348,6 +3348,65 @@ impl<'a> RecordingsIndexStore<'a> {
             .await?;
         Ok(())
     }
+
+    /// Reset a session's recording to empty: the high-water-mark back to 0
+    /// and the recording open again (Fleet-Session-Archive.md §3, "The key":
+    /// a re-import truncates the recording and accepts a full re-upload).
+    ///
+    /// A missing row is not an error: the first append creates it at 0. See
+    /// [`Self::truncate_on`] for the form the import registration uses.
+    pub async fn truncate(&self, session_id: &str) -> crate::Result<()> {
+        let mut conn = self.pool.acquire().await?;
+        Self::truncate_on(&mut conn, session_id).await
+    }
+
+    /// [`Self::truncate`] on a caller-owned connection, normally the
+    /// transaction that also stores the re-imported session's new native-file
+    /// values: the reset then commits or rolls back together with them. The
+    /// caller removes the recording's `events.ahr` (and drops its cached
+    /// writer) inside that transaction, so a crash before the commit leaves
+    /// the re-import's placeholder values, and the next registration repeats
+    /// the re-import.
+    pub async fn truncate_on(
+        conn: &mut sqlx::AnyConnection,
+        session_id: &str,
+    ) -> crate::Result<()> {
+        let sql = portable_conn(
+            conn,
+            r#"
+            UPDATE recordings_index
+            SET acknowledged_seq = 0,
+                finalized = 0,
+                final_event_seq = NULL,
+                finalized_at = NULL
+            WHERE session_id = ?
+            "#,
+        );
+        sqlx::query(&sql).bind(session_id).execute(&mut *conn).await?;
+        Ok(())
+    }
+
+    /// Reopen a finalized recording for further appends, keeping its
+    /// high-water-mark (Fleet-Session-Archive.md §3, "The key": an imported
+    /// session whose native file grew appends its new events, and finalizing
+    /// again re-indexes it). Only the import registration calls this; live
+    /// sessions keep the one-way finalize. A no-op on an open recording or a
+    /// missing row.
+    pub async fn reopen(&self, session_id: &str) -> crate::Result<()> {
+        let sql = portable(
+            self.pool,
+            r#"
+            UPDATE recordings_index
+            SET finalized = 0,
+                final_event_seq = NULL,
+                finalized_at = NULL
+            WHERE session_id = ? AND finalized <> 0
+            "#,
+        )
+        .await?;
+        sqlx::query(&sql).bind(session_id).execute(self.pool).await?;
+        Ok(())
+    }
 }
 
 /// Insert one launch-parameters row for `org_id` on `conn` (inside the

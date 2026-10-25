@@ -39,6 +39,12 @@
 //!    inference; none on neutral surfaces or for unpriced models. It is an
 //!    internal ranking weight and is never shown.
 //!
+//! Without a captured session-tied request the estimate falls back to the
+//! session's ACTIVITY ([`ActivityAnchor`]): anchored at its last activity
+//! event, on the row its configured host and model identify, the row's
+//! lifetime less the catalog's `activity_margin_secs`, confidence at most
+//! `estimated`, source `activity`.
+//!
 //! Prefix tracking reuses [`CacheClassifier`]: whether the anchor's prefix was
 //! stored at all is the classifier's answer (an explicit breakpoint the
 //! provider billed nothing for, or an implicit prompt below the provider's
@@ -282,10 +288,27 @@ impl ReachMargin {
     }
 }
 
+/// The activity-only source (`specs/Inbox-Prioritization.md` § "Sources, in
+/// order of precedence", item 5): what is known of a session whose LLM
+/// traffic was not captured.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActivityAnchor {
+    /// The timestamp of the session's last agent activity event before its
+    /// turn ended. Later than the true anchor (the start of the turn's last
+    /// request) by about that request's generation time, which the catalog's
+    /// `activity_margin_secs` takes back.
+    pub at: DateTime<Utc>,
+    /// The model the session runs, from its configuration (no request says).
+    pub model: String,
+}
+
 /// Everything known about one session that bears on its cache.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct SessionObservations {
     pub context: SessionContext,
+    /// Used only when no session-tied request was captured: captured traffic
+    /// always outranks activity.
+    pub activity: Option<ActivityAnchor>,
     /// The session's requests in the order they were made; auxiliary ones
     /// included (their observations are delta-encoding bases).
     pub requests: Vec<ObservedRequest>,
@@ -484,7 +507,10 @@ pub fn warmth(
     let Some(anchor_index) =
         observations.requests.iter().rposition(|request| request.is_session_tied)
     else {
-        return unknown;
+        return match &observations.activity {
+            Some(activity) => activity_warmth(observations, activity, catalog, now, unknown),
+            None => unknown,
+        };
     };
     let anchor = &observations.requests[anchor_index];
     let prefix_tokens = Some(anchor.usage.prompt()).filter(|tokens| *tokens > 0);
@@ -686,6 +712,144 @@ pub fn warmth(
         confidence,
         ttl_secs: Some(lifetime),
         stake: stake_for(Some(lifetime)),
+        source: Some(source),
+        ..base
+    }
+}
+
+/// The confidence an activity-only estimate may claim: at most `estimated`,
+/// because its anchor is not the request's ("at most estimated", spec item
+/// 5). `learned` is already below it.
+fn at_most_estimated(confidence: WarmthConfidence) -> WarmthConfidence {
+    match confidence {
+        WarmthConfidence::Exact => WarmthConfidence::Estimated,
+        other => other,
+    }
+}
+
+/// The estimate of a session whose traffic was not captured: anchored at its
+/// last activity event, on the surface its configured host, model, agent and
+/// account identify, with the row's lifetime (a learned fit where the row is
+/// `learned`), and the deadline moved earlier by the catalog's activity
+/// margin. Nothing is known of the prefix, so there is no stake, no prefix
+/// size and no idle-compaction adjustment; whether the provider stored the
+/// prefix at all cannot be checked either, so it is assumed stored.
+fn activity_warmth(
+    observations: &SessionObservations,
+    activity: &ActivityAnchor,
+    catalog: &SurfaceCatalog,
+    now: DateTime<Utc>,
+    unknown: CacheWarmth,
+) -> CacheWarmth {
+    let context = &observations.context;
+    let key = SurfaceKey {
+        host: context.host.clone(),
+        model: activity.model.clone(),
+        agent: context.agent,
+        agent_version: context.agent_version.clone(),
+        auth: context.auth,
+        plan: context.plan.clone(),
+        plan_state: context.plan_state,
+        // No request was seen, so nothing says what it asked of the cache.
+        request_caching: None,
+        retention: None,
+    };
+    let Some(identified) = catalog.identify(&key) else {
+        return CacheWarmth {
+            anchor: Some(activity.at),
+            ..unknown
+        };
+    };
+    let row = identified.row;
+    let base = CacheWarmth {
+        surface: Some(row.id.clone()),
+        anchor: Some(activity.at),
+        confidence: at_most_estimated(class_confidence(row.timer_class)),
+        source: Some(WarmthSource::Activity),
+        ..unknown
+    };
+    match row.timer_class {
+        TimerClass::Neutral => {
+            return CacheWarmth {
+                state: WarmthState::Neutral,
+                ..base
+            };
+        }
+        TimerClass::Capacity => {
+            let displaced =
+                observations.capacity_last_foreign_use.is_some_and(|used| used > activity.at);
+            return CacheWarmth {
+                state: if displaced {
+                    WarmthState::Unknown
+                } else {
+                    WarmthState::Warm
+                },
+                ..base
+            };
+        }
+        TimerClass::Exact | TimerClass::Estimated | TimerClass::Learned => {}
+    }
+
+    let learned = (row.timer_class == TimerClass::Learned)
+        .then(|| fit_learned_lifetime(&observations.gap_samples, &row.id, &activity.model))
+        .flatten();
+    let lifetime = learned.or(row.default_lifetime_secs).unwrap_or(0);
+    let lifetime = row.max_lifetime_secs.map_or(lifetime, |max| lifetime.min(max));
+    // The margin never puts the deadline before the anchor itself.
+    let margin = catalog.activity_margin_secs.min(lifetime);
+    let mut deadline = activity.at + seconds(lifetime - margin);
+    let (mut source, mut confidence) = (WarmthSource::Activity, base.confidence);
+    if let Some(expiry) = observations.provider_expiry {
+        // The provider's own expiry outranks every inferred deadline.
+        deadline = expiry;
+        source = WarmthSource::Provider;
+        confidence = WarmthConfidence::Exact;
+    }
+
+    // Without the anchor request's shape only the changes that do not need
+    // it can invalidate: a compaction, and a switch to another model.
+    let anchor_model = surface_model_id(&activity.model);
+    let mut model = anchor_model.clone();
+    let mut changed_at = None;
+    let mut later: Vec<&SessionChange> = observations
+        .changes
+        .iter()
+        .filter(|change| change.at > activity.at && change.at <= now)
+        .collect();
+    later.sort_by_key(|change| change.at);
+    let mut compacted_at = None;
+    for change in later {
+        match &change.kind {
+            SessionChangeKind::Compacted => {
+                compacted_at = Some(change.at);
+                break;
+            }
+            SessionChangeKind::Model(next) => {
+                model = surface_model_id(next);
+                changed_at = Some(change.at);
+            }
+            SessionChangeKind::Effort(_)
+            | SessionChangeKind::ToolSet(_)
+            | SessionChangeKind::AgentVersion(_) => {}
+        }
+    }
+    let invalidated = compacted_at.or(changed_at.filter(|_| model != anchor_model));
+    if let Some(at) = invalidated {
+        deadline = deadline.min(at);
+    }
+
+    let state = if invalidated.is_some() || now >= deadline {
+        WarmthState::Cold
+    } else if deadline - now < seconds(observations.reach_margin.secs_for(lifetime)) {
+        WarmthState::Expiring
+    } else {
+        WarmthState::Warm
+    };
+    CacheWarmth {
+        state,
+        deadline: Some(deadline),
+        confidence,
+        ttl_secs: Some(lifetime),
         source: Some(source),
         ..base
     }

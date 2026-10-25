@@ -172,6 +172,7 @@ mod tests {
     /// The responder a `/respond` names is the authenticated user, and is
     /// absent — not invented — when nothing authenticated the caller.
     #[test]
+    #[serial_test::parallel(env)]
     fn the_calling_user_is_the_authenticated_principal_or_nobody() {
         let authenticated = AuthenticatedTenantPrincipal {
             user_id: Some("alice@acme.dev".to_string()),

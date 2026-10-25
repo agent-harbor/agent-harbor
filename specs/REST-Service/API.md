@@ -1508,6 +1508,47 @@ Idempotent: a task that is already terminal keeps the status it reached and repo
 
 **Authorization.** Normal REST authentication, and deliberately **not** part of the SDK allowlist: a task-scoped SDK token must not be able to terminate its own task, or a prompt-injected loop could revoke its supervisor's credential and abandon the work while the run still reported success.
 
+#### Cache Warmth
+
+Every session object in `GET /api/v1/sessions` and `GET /api/v1/sessions/{id}`
+carries `cacheWarmth` once the server has observed anything to estimate it from
+(a captured LLM request or an agent activity event): its prompt-cache warmth
+estimate ([Inbox-Prioritization.md](../Inbox-Prioritization.md#cache-warmth)).
+
+```json
+"cacheWarmth": {
+  "state": "warm",
+  "deadline": "2026-10-24T09:05:00Z",
+  "confidence": "exact",
+  "surface": "claude-code-short",
+  "ttlSecs": 300,
+  "anchor": "2026-10-24T09:00:00Z",
+  "prefixTokens": 30032,
+  "source": "capture"
+}
+```
+
+`state` is `warm`, `expiring`, `cold`, `neutral` or `unknown`; `confidence` is
+`exact`, `estimated` or `learned`; `source` is `agent`, `provider`, `capture`,
+`learned` or `activity`. `deadline`, `surface`, `ttlSecs`, `anchor`,
+`prefixTokens` and `source` are omitted when not known. The estimate's stake is
+internal and is never part of the response. Clients count down from `deadline`
+themselves.
+
+When the estimate's state or deadline changes, including the timed transitions
+to `expiring` and `cold`, the session's SSE stream
+(`GET /api/v1/sessions/{id}/events`) carries a frame of event type
+`cache_warmth`:
+
+```text
+event: cache_warmth
+data: {"sessionId":"01HVZ6K9T1N8S6M3V3Q3F0X5B7","cacheWarmth":{"state":"cold","deadline":"2026-10-24T09:05:00Z",...}}
+```
+
+The frame has no `id`: the estimate is derived state, not a timeline event, so
+it is not replayed after a reconnect (read the session for the current one), and
+a client that decodes only `session` frames skips it.
+
 #### Send Prompt to Existing Session
 
 - `POST /api/v1/sessions/{id}/prompt`
@@ -1892,6 +1933,41 @@ them identically:
   ```
 
   The handler also flushes any registered AHR event writer for the session. Response `501 Not Implemented` if the server has no recordings directory configured.
+
+- `POST /api/v1/sessions/import`
+
+  Register an agent-native session that Agent Harbor never recorded, converted to AHR on the host that holds it, as an _imported_ session; its recording then uploads through the two routes above. The full contract — the key `(origin_node, agent, native_session_id)`, the native-file check and its actions, links between sessions and the credentials — is [Fleet-Session-Archive.md §3](../Fleet-Session-Archive.md#3-import-flow).
+
+  Request (abridged):
+
+  ```json
+  {
+    "agent": "claude-code",
+    "native_session_id": "0f5c…",
+    "device_id": "…",
+    "converter_version": 1,
+    "native_len": 48213,
+    "native_sha256": "9f86d0…",
+    "native_prefix": { "len": 40110, "sha256": "2c26b4…" },
+    "prefix_stable": true
+  }
+  ```
+
+  Response `200 OK`:
+
+  ```json
+  {
+    "session_id": "6c1e…",
+    "action": "append",
+    "acknowledged_seq": 812,
+    "converter_version": 1,
+    "native_len": 48213,
+    "native_sha256": "9f86d0…",
+    "origin_node": "byo-…"
+  }
+  ```
+
+  `action` is `created`, `verify`, `unchanged`, `append` or `reimport`. Response `409 Conflict` for an older `converter_version` than the stored one, or when a concurrent registration of the same session won; `400` for a malformed registration; `403` for a credential that may not register (a user's credential on a multi-tenant server, which accepts only the executor's `session_import` token); `501` without a recordings directory.
 
 #### Paginated Event History
 

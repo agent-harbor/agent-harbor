@@ -631,6 +631,7 @@ mod tests {
     /// a row whose references disagree is a conflict, and only agreeing rows
     /// are written.
     #[test]
+    #[serial_test::parallel(env)]
     fn every_family_maps_exactly_and_reports_the_rest() {
         let catalog = [
             workspace(1, "ws_A", None, "alpha"),
@@ -731,6 +732,7 @@ mod tests {
     /// Legacy integer keys of the DB workspace scope move to the identity,
     /// unless the identity already has that entry; other keys are reported.
     #[test]
+    #[serial_test::parallel(env)]
     fn configuration_keys_move_to_the_identity() {
         let catalog = [workspace(4, "ws_01J9Z3K7Q8M2N4P6R8S0T2V4W6", None, "alpha")];
         let key = |name: &str, scope_key: &str| ConfigKeyReference {
@@ -762,6 +764,7 @@ mod tests {
     /// identity. Negative control: the same resolver's identity that the
     /// catalog holds, enrolled or provisional, maps.
     #[test]
+    #[serial_test::parallel(env)]
     fn a_path_maps_only_to_an_identity_the_catalog_holds_in_force() {
         let mut provisional = workspace(2, "ws_P", None, "provisional");
         provisional.enrollment = ah_local_db::EnrollmentState::Provisional;

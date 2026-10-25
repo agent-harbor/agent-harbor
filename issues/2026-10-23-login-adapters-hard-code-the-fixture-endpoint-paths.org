@@ -45,3 +45,15 @@
   step with the operator. Until then =ah credentials login= is exercised only
   against the fixtures, and its first live use is expected to stop fail-closed at
   the first page.
+
+* Update (2026-10-23, M15 Tier 2b)
+
+  The Tier-2b live recovery harness
+  (=crates/ah-cli/tests/e2e_live_hard_recovery_m15.rs=,
+  =e2e_live_unattended_relogin_all_providers=) now drives these adapters through
+  =ah credentials login --provider …= for codex, grok, cursor and copilot, so
+  this issue is what its first live run is expected to hit: a request for a
+  fixture path at the real host, a timeout or a not-found at the first page. The
+  harness reports that as a failure (a hard failure, or a quarantine when the
+  message looks like a transient fault), never a pass. A real vendor needs the
+  contract change this issue asks for before any live recovery can succeed.

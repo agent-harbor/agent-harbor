@@ -145,6 +145,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn returns_empty_list_when_no_messages() {
         let (app, _db, _tenant) = router_with_state().await;
         let req = Request::builder().uri("/messages").body(Body::empty()).unwrap();
@@ -156,6 +157,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn returns_persisted_messages_oldest_first() {
         let (app, db, tenant) = router_with_state().await;
         let store = ChannelMessageStore::new(db.pool(), &tenant);
@@ -192,6 +194,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn filters_by_channel_and_conversation() {
         let (app, db, tenant) = router_with_state().await;
         let store = ChannelMessageStore::new(db.pool(), &tenant);

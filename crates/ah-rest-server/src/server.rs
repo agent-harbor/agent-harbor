@@ -1657,6 +1657,12 @@ impl Server {
                 "/sessions/:id/conversation",
                 get(handlers::sessions::export_conversation),
             )
+            // Fleet-Session-Archive FSA4 — register an imported session; its
+            // recording uploads through the two routes below.
+            .route(
+                "/sessions/import",
+                post(handlers::session_import::import_session),
+            )
             // M10 — AHR upstream streaming
             .route(
                 "/sessions/:id/recording/append",
@@ -3601,6 +3607,32 @@ fn validate_security_config(config: &ServerConfig) -> ServerResult<()> {
                 .join(", ")
         )));
     }
+    // `[operations.workflow-commands]` names programs on THIS server. A
+    // deployment that places sessions on the organizations' executors runs
+    // no tenant work here, and its registry would be the operator's, not an
+    // organization's: an organization registers workflow commands on its own
+    // executors, which advertise them (`handlers::operations::pin_execution`;
+    // specs/Graph-Workflows.md §"Operation executions on an organization's
+    // executor").
+    if crate::hosted_placement::session_execution(config)
+        != crate::hosted_placement::SessionExecution::Local
+        && !config.operations.workflow_commands.is_empty()
+    {
+        return Err(ServerError::Internal(format!(
+            "this deployment runs sessions on the organizations' own executors, so the \
+             configured [operations.workflow-commands] ({}) would name programs on the server, \
+             which runs no tenant work; an organization registers workflow commands in its \
+             executors' operations-config instead. Remove them from this deployment's \
+             configuration",
+            config
+                .operations
+                .workflow_commands
+                .keys()
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(", ")
+        )));
+    }
     if config.deployment_mode == crate::config::DeploymentMode::MultiTenant
         && config.platform.enabled
         && !config.platform.local_identity_fixtures_enabled
@@ -4553,6 +4585,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn bind_with_listener_preserves_prebound_socket() {
         let mut log = TestLog::new("bind_with_listener_preserves_prebound_socket");
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind dynamic test listener");
@@ -4575,6 +4608,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn bind_with_listener_rejects_configured_address_mismatch() {
         let mut log = TestLog::new("bind_with_listener_rejects_configured_address_mismatch");
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind dynamic test listener");
@@ -4603,6 +4637,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn server_new_owns_and_aborts_dependency_tasks_on_drop() {
         // A project materializer directory of the test's own, so the
         // workspace feed's commit sweep starts without reading this user's.
@@ -4640,6 +4675,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn refused_server_boot_aborts_dependency_tasks() {
         let state_config = ServerConfig::default();
         let deps = MockServerDependencies::new(state_config.clone())
@@ -4675,6 +4711,7 @@ mod tests {
 
     /// Verifies ACP gateway binds when enabled in config.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn acp_flag_enables_gateway() {
         let mut log = TestLog::new("acp_flag_enables_gateway");
 
@@ -4717,6 +4754,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn branch_maintenance_worker_is_owned_and_aborted_with_server() {
         // See `server_new_owns_and_aborts_dependency_tasks_on_drop`.
         let materializer_dir = tempfile::tempdir().expect("materializer dir");
@@ -4821,6 +4859,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn real_hosted_config_is_accepted() {
         validate_security_config(&valid_real_hosted_config())
             .expect("a complete real-hosted PG config must validate");
@@ -4834,6 +4873,7 @@ mod tests {
     /// deployment (real-hosted or not) refuses to start with any, while a
     /// single-tenant server keeps them.
     #[test]
+    #[serial_test::parallel(env)]
     fn multi_tenant_configs_refuse_an_integration_registry() {
         let temp = tempfile::tempdir().expect("tempdir");
         let path = temp.path().join("operations.toml");
@@ -4874,7 +4914,56 @@ mod tests {
             .expect("a single-tenant server keeps its integration registry");
     }
 
+    /// `[operations.workflow-commands]` names programs on the server: a
+    /// deployment that places sessions on the organizations' executors
+    /// (real-hosted, with or without its executor gateway) refuses to start
+    /// with one, while a deployment whose own executor runs executions —
+    /// single-tenant, or the hosted shape's local identity fixtures — keeps
+    /// it.
     #[test]
+    #[serial_test::parallel(env)]
+    fn hosted_configs_refuse_a_server_side_workflow_command_registry() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let path = temp.path().join("operations.toml");
+        std::fs::write(
+            &path,
+            "[operations.workflow-commands.lint-report]\nprogram = \"/opt/tools/lint.sh\"\n",
+        )
+        .expect("write registry");
+        let registry = ServerConfig::default()
+            .load_toml_file(&path.to_string_lossy())
+            .expect("load registry")
+            .operations;
+        assert_eq!(registry.workflow_commands.len(), 1);
+
+        for byo in [false, true] {
+            let mut hosted = valid_real_hosted_config();
+            hosted.platform.byo_executor_enabled = byo;
+            hosted.operations = registry.clone();
+            let error = validate_security_config(&hosted)
+                .expect_err("a hosted config with workflow commands must be refused")
+                .to_string();
+            assert!(
+                error.contains("operations-config") && error.contains("lint-report"),
+                "byo={byo}: {error}"
+            );
+        }
+
+        let mut fixtures = valid_real_hosted_config();
+        fixtures.platform.local_identity_fixtures_enabled = true;
+        fixtures.operations = registry.clone();
+        validate_security_config(&fixtures)
+            .expect("the hosted shape's local fixtures run executions on the server's executor");
+        let single = ServerConfig {
+            operations: registry,
+            ..ServerConfig::default()
+        };
+        validate_security_config(&single)
+            .expect("a single-tenant server keeps its workflow-command registry");
+    }
+
+    #[test]
+    #[serial_test::parallel(env)]
     fn real_hosted_disables_unported_global_supervisors_only_on_strict_topology() {
         assert!(
             !should_start_unported_global_supervisors(&valid_real_hosted_config()),
@@ -4890,6 +4979,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn unified_host_trusts_configured_front_door_origin_hosts() {
         let mut log = TestLog::new("unified-front-door-origin-hosts");
         let mut config = valid_real_hosted_config();
@@ -4939,6 +5029,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn sqlite_real_hosted_is_refused() {
         // Forced RLS is PostgreSQL-only; the hosted plane must refuse SQLite.
         let mut c = valid_real_hosted_config();
@@ -4961,6 +5052,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn missing_or_aliased_serving_configuration_is_refused() {
         let mut missing_request = valid_real_hosted_config();
         missing_request.platform.serving_database_url = None;
@@ -5000,6 +5092,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn missing_jwt_trust_is_refused() {
         let mut no_issuer = valid_real_hosted_config();
         no_issuer.jwt_issuers = None;
@@ -5029,6 +5122,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn missing_org_context_signer_is_refused_without_fallback() {
         let mut log = TestLog::new("missing_org_context_signer_is_refused_without_fallback");
         let mut config = valid_real_hosted_config();
@@ -5044,6 +5138,7 @@ mod tests {
     /// it refuses to start, naming the variable, rather than falling back to a
     /// key of its own.
     #[test]
+    #[serial_test::parallel(env)]
     fn missing_sdk_token_or_executor_credential_key_is_refused_without_fallback() {
         let mut log = TestLog::new(
             "missing_sdk_token_or_executor_credential_key_is_refused_without_fallback",
@@ -5064,6 +5159,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn missing_or_short_sso_kek_is_refused() {
         let mut no_kek = valid_real_hosted_config();
         no_kek.platform.sso_secrets_kek = None;
@@ -5082,6 +5178,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn hosted_byo_requires_separate_https_gateway_origin() {
         let mut config = valid_real_hosted_config();
         config.platform.byo_executor_enabled = true;
@@ -5112,6 +5209,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn hosted_byo_refuses_missing_shared_ca_identity() {
         let mut config = valid_real_hosted_config();
         config.platform.byo_executor_enabled = true;
@@ -5123,6 +5221,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn readiness_fixtures_path_skips_real_hosted_checks() {
         // The OSS / readiness fixtures path (local_identity_fixtures_enabled) is
         // NOT subject to the real-hosted invariants — it may run on SQLite without

@@ -1022,6 +1022,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[serial_test::parallel(env)]
     fn rest_launch_request_serializes_fs_snapshots() {
         let runtime_env = BTreeMap::from([("AH_NIX_DEVSHELL".to_string(), "ci".to_string())]);
         let request = VmSessionLaunchRestRequest {

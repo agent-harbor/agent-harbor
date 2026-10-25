@@ -460,6 +460,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn parse_host_port_defaults_and_explicit() {
         assert_eq!(
             parse_host_port("0.0.0.0:5900", 5900),
@@ -478,6 +479,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn wayvnc_args_bind_host_and_port() {
         assert_eq!(
             wayvnc_args("/run/user/1000/wayvnc-x.ctl", "0.0.0.0", 5900),
@@ -492,6 +494,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn control_socket_path_is_unique_per_host_and_sanitized() {
         // Distinct host ids (which embed the launching pid) yield distinct paths
         // so concurrent sessions never share a control socket.
@@ -512,6 +515,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn novnc_args_bridge_vnc_to_listen() {
         assert_eq!(
             novnc_args("127.0.0.1", 5900, "0.0.0.0", 6080),
@@ -520,6 +524,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn pick_free_vnc_port_avoids_taken_port() {
         // A port held open by a listener (mimicking a VM's VNC console) must not
         // be chosen; the picker returns a different, free port instead.
@@ -531,6 +536,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn new_provider_is_disconnected_with_wayvnc_identity() {
         let p = WayvncProvider::new();
         let s = p.status();
@@ -540,7 +546,9 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(env)]
     fn dry_run_start_stop_cycle() {
+        let _env = crate::test_env::EnvSnapshot::take();
         // SAFETY: single-threaded test; sets a process-scoped env var.
         unsafe { std::env::set_var("AH_REMOTE_VIEW_DRY_RUN", "1") };
         let mut p = WayvncProvider::new();

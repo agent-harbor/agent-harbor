@@ -1078,7 +1078,6 @@ mod tests {
     use super::*;
     use ah_logging::CliLogLevel;
     use config_core::load_all;
-    use serial_test::serial;
 
     fn logging_args() -> ah_logging::CliLoggingArgs {
         ah_logging::CliLoggingArgs::default()
@@ -1102,7 +1101,7 @@ mod tests {
 
     /// Tests Config struct deserializes from JSON with all fields.
     #[test]
-    #[serial]
+    #[serial_test::serial(env)]
     fn test_config_deserialization() {
         let json = serde_json::json!({
             "ui": "tui",
@@ -1145,7 +1144,7 @@ mod tests {
 
     /// Tests Config subsystem accessor methods return correct values.
     #[test]
-    #[serial]
+    #[serial_test::serial(env)]
     fn test_config_subsystem_access() {
         let config = Config {
             startup: StartupConfig {
@@ -1266,7 +1265,7 @@ mod tests {
 
     /// Tests TOML config loading with system/user/repo precedence order.
     #[test]
-    #[serial]
+    #[serial_test::serial(env)]
     fn test_config_toml_loading_and_precedence() {
         use std::fs;
         use tempfile::TempDir;
@@ -1354,7 +1353,7 @@ log-level = "debug"
 
     /// Tests admin-enforced config keys cannot be overridden by user.
     #[test]
-    #[serial]
+    #[serial_test::serial(env)]
     fn test_admin_enforcement() {
         use std::fs;
         use tempfile::TempDir;
@@ -1431,8 +1430,9 @@ multiplexer = "tmux"
 
     /// Tests provenance tracks which scope each config value came from.
     #[test]
-    #[serial]
+    #[serial_test::serial(env)]
     fn test_provenance_tracking() {
+        let _env = crate::test_env::EnvSnapshot::take();
         use std::fs;
         use tempfile::TempDir;
 
@@ -1537,7 +1537,7 @@ log-level = "debug"  # overrides system
 
     /// Tests CLI args serialize to JSON overrides when options provided.
     #[test]
-    #[serial]
+    #[serial_test::serial(env)]
     fn test_cli_serialization_with_provided_options() {
         use crate::{Cli, Commands};
 
@@ -1582,7 +1582,7 @@ log-level = "debug"  # overrides system
 
     /// Tests CLI args serialize to empty JSON when no options provided.
     #[test]
-    #[serial]
+    #[serial_test::serial(env)]
     fn test_cli_serialization_with_no_options() {
         use crate::{Cli, Commands};
 
@@ -1623,7 +1623,7 @@ log-level = "debug"  # overrides system
 
     /// Tests CLI args serialize only provided options, skips None values.
     #[test]
-    #[serial]
+    #[serial_test::serial(env)]
     fn test_cli_serialization_with_partial_options() {
         use crate::{Cli, Commands};
 
@@ -1667,7 +1667,7 @@ log-level = "debug"  # overrides system
 
     /// Tests CLI logging file options are serialized as config overrides.
     #[test]
-    #[serial]
+    #[serial_test::serial(env)]
     fn test_cli_serialization_with_logging_file_options() {
         use crate::{Cli, Commands};
 
@@ -1712,8 +1712,9 @@ log-level = "debug"  # overrides system
 
     /// Tests full config precedence: system < user < repo < env < CLI.
     #[test]
-    #[serial]
+    #[serial_test::serial(env)]
     fn test_multi_layer_config_precedence_with_cli() {
+        let _env = crate::test_env::EnvSnapshot::take();
         use std::fs;
         use tempfile::TempDir;
 
@@ -1789,8 +1790,9 @@ editor = "vim"
 
     /// Tests CLI overrides take precedence over environment variables.
     #[test]
-    #[serial]
+    #[serial_test::serial(env)]
     fn test_environment_variable_overrides_with_cli() {
+        let _env = crate::test_env::EnvSnapshot::take();
         use std::fs;
         use tempfile::TempDir;
 
@@ -1847,7 +1849,7 @@ fs-snapshots = "zfs"
     /// system only understood root-level keys — resulting in the configured
     /// multiplexer being silently ignored.
     #[test]
-    #[serial]
+    #[serial_test::serial(env)]
     fn test_general_section_multiplexer_loaded_into_tui_config() {
         use std::fs;
         use tempfile::TempDir;
@@ -1885,7 +1887,7 @@ multiplexer = "zellij"
     /// Verifies that a root-level `multiplexer` key takes precedence over one
     /// placed under `[general]` (in case both exist in the same file).
     #[test]
-    #[serial]
+    #[serial_test::serial(env)]
     fn test_root_multiplexer_overrides_general_section() {
         use std::fs;
         use tempfile::TempDir;
@@ -1921,7 +1923,7 @@ multiplexer = "zellij"
 
     /// Tests partial CLI overrides preserve non-overridden config values.
     #[test]
-    #[serial]
+    #[serial_test::serial(env)]
     fn test_cli_partial_override_behavior() {
         use std::fs;
         use tempfile::TempDir;
@@ -1967,7 +1969,7 @@ editor = "nano"
 
     /// Tests CLI override with empty array replaces existing array values.
     #[test]
-    #[serial]
+    #[serial_test::serial(env)]
     fn test_cli_override_with_empty_values() {
         use std::fs;
         use tempfile::TempDir;
@@ -2005,8 +2007,9 @@ experimental-features = ["codex", "claude"]
 
     /// Tests full CLI-to-config integration pipeline end-to-end.
     #[test]
-    #[serial]
+    #[serial_test::serial(env)]
     fn test_full_integration_cli_to_config() {
+        let _env = crate::test_env::EnvSnapshot::take();
         use crate::{Cli, Commands};
         use std::fs;
         use tempfile::TempDir;
@@ -2112,7 +2115,7 @@ editor = "vim"
 
     /// Tests subcommand overrides produce correct JSON structure.
     #[test]
-    #[serial]
+    #[serial_test::serial(env)]
     fn test_subcommand_override_structure() {
         use crate::{Cli, Commands};
 
@@ -2171,7 +2174,7 @@ editor = "vim"
 
     /// Tests TUI subcommand options serialize to nested JSON config.
     #[test]
-    #[serial]
+    #[serial_test::serial(env)]
     fn test_tui_subcommand_overrides() {
         use crate::tui::{TerminalMultiplexer, TuiArgs};
         use crate::{Cli, Commands};
@@ -2219,7 +2222,7 @@ editor = "vim"
 
     /// Tests health subcommand options serialize to nested JSON config.
     #[test]
-    #[serial]
+    #[serial_test::serial(env)]
     fn test_health_subcommand_overrides() {
         use crate::health::HealthArgs;
         use crate::{Cli, Commands};
@@ -2271,7 +2274,7 @@ editor = "vim"
 
     /// Tests subcommand with no options omits nested section from JSON.
     #[test]
-    #[serial]
+    #[serial_test::serial(env)]
     fn test_subcommand_with_no_config_options() {
         use crate::tui::TuiArgs;
         use crate::{Cli, Commands};
@@ -2318,7 +2321,7 @@ editor = "vim"
     /// engine-derived default (all for agent-harbor/manager-harness, none for
     /// native) applied AFTER engine resolution.
     #[test]
-    #[serial]
+    #[serial_test::serial(env)]
     fn test_auto_answer_precedence_and_engine_default() {
         use crate::auto_answer::resolve_auto_answer;
         use ah_domain_types::{AutoAnswerCategory as Cat, TaskExecutorEngine as Eng};
@@ -2399,8 +2402,9 @@ editor = "vim"
     /// `--log-level`). The unwrap-with-default at the call site is what `main.rs`
     /// exports as `AH_STATIC_SYSCALL_INTERCEPTION_METHOD`.
     #[test]
-    #[serial]
+    #[serial_test::serial(env)]
     fn test_static_syscall_interception_method_precedence_and_default() {
+        let _env = crate::test_env::EnvSnapshot::take();
         use ah_domain_types::{
             DEFAULT_STATIC_SYSCALL_INTERCEPTION_METHOD, StaticSyscallInterceptionMethod,
         };
@@ -2537,8 +2541,9 @@ editor = "vim"
     /// * `AH_AGENT_SESSION_USER` outranks both, and a blank value is not
     ///   mistaken for an explicit pin.
     #[test]
-    #[serial]
+    #[serial_test::serial(env)]
     fn test_agent_session_user_precedence_system_repo_and_env() {
+        let _env = crate::test_env::EnvSnapshot::take();
         use std::fs;
         use tempfile::TempDir;
 
@@ -2646,7 +2651,7 @@ editor = "vim"
     /// win over a user-scope `command-execution-shell` on Windows while leaving
     /// Linux on the user-scope value.
     #[test]
-    #[serial]
+    #[serial_test::serial(env)]
     fn test_command_execution_shell_layering_and_os_precedence() {
         use ah_config_types::command_execution::ShellSpec;
         use tempfile::TempDir;
@@ -2690,7 +2695,7 @@ editor = "vim"
     /// this check it is merged, ignored, and leaves the user debugging a build
     /// that still ran under `cmd.exe`.
     #[test]
-    #[serial]
+    #[serial_test::serial(env)]
     fn test_command_execution_shell_rejects_unknown_os_suffix() {
         use tempfile::TempDir;
 
@@ -2720,7 +2725,7 @@ editor = "vim"
     /// A document with none of the keys resolves to an empty family, which is
     /// what leaves the built-in platform default in place.
     #[test]
-    #[serial]
+    #[serial_test::serial(env)]
     fn test_command_execution_shell_absent_leaves_platform_default() {
         use tempfile::TempDir;
 
@@ -2736,8 +2741,9 @@ editor = "vim"
     /// it — once. A second load with the marker recorded stays quiet, and a
     /// load without a switch never prints it.
     #[test]
-    #[serial]
+    #[serial_test::serial(env)]
     fn test_user_config_location_notice_names_the_file_left_behind_once() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let dir = tempfile::tempdir().unwrap();
         let home = dir.path().join("home");
         let xdg = dir.path().join("xdg");

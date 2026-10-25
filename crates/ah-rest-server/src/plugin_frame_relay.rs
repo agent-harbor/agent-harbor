@@ -44,11 +44,13 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn disabled_flag_relays_nothing() {
         assert!(relay_plugin_web_frame(false, &sample()).is_none());
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn enabled_flag_relays_demuxable_sse_event() {
         let event: SseEvent = relay_plugin_web_frame(true, &sample()).expect("relayed");
         assert_eq!(event.event, WEB_FRAME_EVENT);

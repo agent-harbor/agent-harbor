@@ -1028,6 +1028,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn session_id_precedence_is_flag_then_metadata_then_path() {
         let (_temp, dir) = existing_dir();
         let src = source(Some(UUID_A), Some(UUID_B), &[&dir]);
@@ -1073,6 +1074,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn uuid_targets_replace_a_non_uuid_source_id_and_say_so() {
         let (_temp, dir) = existing_dir();
         let resolved = resolve_identity(
@@ -1123,6 +1125,7 @@ mod tests {
     /// opencode-format ID and reported; an opencode ID is kept; a misfit
     /// `--session-id` is an error, as for UUID targets.
     #[test]
+    #[serial_test::parallel(env)]
     fn opencode_target_needs_a_ses_id_and_replaces_a_uuid() {
         let (_temp, dir) = existing_dir();
         let opencode = TargetIdentityRules::for_agent(&AgentType::OpenCode);
@@ -1220,6 +1223,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn generic_stems_are_never_session_ids() {
         for stem in [
             "transcript",
@@ -1251,6 +1255,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn path_rules_per_agent() {
         let cases = [
             (
@@ -1312,6 +1317,7 @@ mod tests {
     /// not compared with it, a `<ses_id>.db` that disagrees is warned about,
     /// and a store with several sessions says which one was taken.
     #[test]
+    #[serial_test::parallel(env)]
     fn an_opencode_session_row_is_the_source_metadata() {
         let row = |session_count| OpenCodeSqliteSession {
             id: "ses_0123456789abcdefghijklmnop".to_string(),
@@ -1357,6 +1363,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn cwd_precedence_and_errors() {
         let (_temp, dir) = existing_dir();
         let other = dir.join("other");
@@ -1496,6 +1503,7 @@ mod tests {
     /// that reads it: a Windows `C:\…` on Linux and a `/home/…` on Windows
     /// are absolute, missing directories rather than relative ones.
     #[test]
+    #[serial_test::parallel(env)]
     fn recorded_cwds_are_absolute_by_the_form_they_were_written_in() {
         for cwd in [
             r"C:\w\p",
@@ -1547,6 +1555,7 @@ mod tests {
     /// drive picked, which is never used implicitly.
     #[cfg(windows)]
     #[test]
+    #[serial_test::parallel(env)]
     fn a_posix_cwd_read_on_windows_is_missing_even_if_the_current_drive_has_it() {
         use std::path::{Component, Prefix};
 
@@ -1596,6 +1605,7 @@ mod tests {
     /// same directory recorded in another spelling is one workspace, not the
     /// "several workspaces" error.
     #[test]
+    #[serial_test::parallel(env)]
     fn one_directory_recorded_in_two_spellings_is_one_workspace() {
         let session = OpenCodeSqliteSession {
             id: "ses_0123456789abcdefghijklmnop".to_string(),
@@ -1651,6 +1661,7 @@ mod tests {
     /// entries now give it, in the Windows form they were written in, on
     /// every host; other conversations' entries do not count.
     #[test]
+    #[serial_test::parallel(env)]
     fn agy_workspace_falls_back_to_the_prompt_history() {
         let (_temp, database) = agy_root_without_workspace(
             UUID_A,
@@ -1680,6 +1691,7 @@ mod tests {
     /// directories give no working directory, with a warning; a workspace the
     /// database recorded is never replaced by the history's.
     #[test]
+    #[serial_test::parallel(env)]
     fn agy_prompt_history_that_disagrees_gives_no_workspace() {
         let lines = [
             serde_json::json!({"conversationId": UUID_A, "display": "x", "timestamp": 1,
@@ -1710,6 +1722,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn stem_keyed_targets_refuse_a_mismatched_file_name() {
         let ok = Path::new("/o").join(format!("{UUID_A}.jsonl"));
         assert!(check_output_file_name(&ok, UUID_A, "jsonl", claude(), "claude-code").is_ok());
@@ -1742,6 +1755,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn line_keys_are_metadata_for_claude_code_sources() {
         let mut event = SessionFileEvent::new(
             "e1".into(),
@@ -1763,6 +1777,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn fidelity_report_lists_tool_names_and_leaves_live_state_unchecked() {
         let (_temp, dir) = existing_dir();
         let identity = resolve_identity(

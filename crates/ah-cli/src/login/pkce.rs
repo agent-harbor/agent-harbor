@@ -95,6 +95,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[serial_test::parallel(env)]
     fn verifier_and_challenge_have_expected_shape() {
         let p = PkcePair::generate();
         // 32 bytes → 43 base64url-no-pad chars.
@@ -112,6 +113,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn challenge_is_deterministic_s256_of_verifier() {
         let p = PkcePair::generate();
         let expected = URL_SAFE_NO_PAD.encode(Sha256::digest(p.verifier.as_bytes()));
@@ -119,6 +121,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn generate_is_unique() {
         let a = PkcePair::generate();
         let b = PkcePair::generate();
@@ -126,6 +129,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn browser_mode_requires_tty() {
         // Regardless of host, no TTY ⇒ never browser mode.
         assert!(!browser_mode_usable(false));

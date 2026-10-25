@@ -107,10 +107,27 @@ pub fn inherit_prompt_stdin_redirect<'a>(
 /// marks the agent it starts with its own pid
 /// ([`ah_command_trace_proto::AGENT_LAUNCHED_BY_ENV`]): the agent, not this
 /// wrapper's `sh -c`, is what the agent's commands are started by.
+///
+/// The agent runs in the BACKGROUND and the wrapper `wait`s on it, forwarding
+/// HUP/INT/TERM to it as they arrive. Running the agent in the foreground
+/// instead would defer the wrapper's signal traps until the agent had already
+/// returned on its own, so a SIGTERM delivered to the wrapper — which is
+/// exactly how `ah session stop` stops a non-interactive run — would never
+/// reach the agent, and the session could not be stopped. `wait` returns a
+/// status greater than 128 when a trapped signal interrupts it, so the wrapper
+/// re-`wait`s (the agent may still be handling the forwarded signal) until the
+/// agent is actually gone, then propagates the agent's real termination status.
+/// The prompt file is removed on the EXIT trap, which still fires after a
+/// signal-driven exit, so cleanup is unchanged.
 pub const PROMPT_STDIN_WRAPPER_SCRIPT: &str = concat!(
-    r#"prompt_file=$1; shift; trap 'rm -f -- "$prompt_file"' EXIT HUP INT TERM; "#,
-    "AH_AGENT_LAUNCHED_BY=$$ ",
-    r#""$@" < "$prompt_file"; status=$?; exit "$status""#
+    r#"prompt_file=$1; shift; agent_pid=; "#,
+    r#"forward() { if [ -n "$agent_pid" ]; then kill -"$1" "$agent_pid" 2>/dev/null; fi; }; "#,
+    r#"trap 'rm -f -- "$prompt_file"' EXIT; "#,
+    r#"trap 'forward HUP' HUP; trap 'forward INT' INT; trap 'forward TERM' TERM; "#,
+    r#"AH_AGENT_LAUNCHED_BY=$$ "$@" < "$prompt_file" & agent_pid=$!; "#,
+    r#"while :; do wait "$agent_pid"; status=$?; "#,
+    r#"if [ "$status" -gt 128 ] && kill -0 "$agent_pid" 2>/dev/null; then continue; fi; "#,
+    r#"break; done; exit "$status""#
 );
 
 /// Mark `command` — which this process is about to start as the agent or as
@@ -177,6 +194,7 @@ mod tests {
     /// parent.
     #[cfg(unix)]
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn the_prompt_wrapper_runs_the_agent_marked_as_launched() {
         let dir = tempfile::tempdir().expect("tempdir");
         let prompt_file = dir.path().join("task.prompt");
@@ -222,10 +240,88 @@ mod tests {
         );
     }
 
+    /// Regression: `ah session stop` stops a non-interactive run by sending
+    /// SIGTERM to the launched wrapper process. The wrapper must forward that
+    /// signal to the agent it backgrounded and then exit with the agent's own
+    /// status. An earlier version ran the agent in the foreground, so the
+    /// wrapper's signal trap did not fire until the agent had already returned
+    /// on its own — the SIGTERM never reached the agent and the session could
+    /// not be stopped.
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn a_sigterm_to_the_wrapper_reaches_the_backgrounded_agent() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let prompt_file = dir.path().join("task.prompt");
+        std::fs::write(&prompt_file, b"say hello\n").expect("write prompt");
+        let ready = dir.path().join("ready");
+        let report = dir.path().join("report");
+
+        // The agent installs its own TERM handler, signals that it is ready,
+        // then blocks on `wait` (a builtin, so the trap interrupts it at once).
+        // On TERM it records that it was signalled and exits with a distinctive
+        // status, which the wrapper must propagate verbatim.
+        // The paths travel as environment variables (the wrapper copies the
+        // agent command's env), so the trap body can reference them without any
+        // nested-quoting hazard: a single-quoted trap string is evaluated when
+        // the signal fires, at which point "$AH_TEST_REPORT" expands.
+        // The agent blocks on `wait` over a background `sleep`; its TERM trap
+        // reaps that `sleep` before exiting so the test leaves no lingering
+        // child (exiting a shell does not reap its background jobs).
+        let mut agent = Command::new("sh");
+        agent.env("AH_TEST_REPORT", &report).env("AH_TEST_READY", &ready).arg("-c").arg(
+            r#"trap 'kill "$sp" 2>/dev/null; printf term > "$AH_TEST_REPORT"; exit 42' TERM; "#
+                .to_string()
+                + r#"printf ready > "$AH_TEST_READY"; sleep 30 & sp=$!; wait"#,
+        );
+        let mut wrapped =
+            wrap_command_with_prompt_stdin_shell(agent, &prompt_file, "ah-test-stdin-term");
+        let mut child = wrapped.spawn().expect("spawn the wrapper");
+        let wrapper_pid = child.id().expect("the wrapper has a pid");
+
+        // Wait for the agent to be running before stopping it.
+        let waited = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while !ready.exists() {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await;
+        assert!(
+            waited.is_ok(),
+            "the agent never signalled that it was ready"
+        );
+
+        // Stop the run exactly as `ah session stop` does: SIGTERM the wrapper.
+        let killed = std::process::Command::new("kill")
+            .arg("-TERM")
+            .arg(wrapper_pid.to_string())
+            .status()
+            .expect("send SIGTERM to the wrapper");
+        assert!(killed.success(), "kill -TERM failed");
+
+        let status = tokio::time::timeout(std::time::Duration::from_secs(10), child.wait())
+            .await
+            .expect("the wrapper did not exit after SIGTERM — signal was swallowed")
+            .expect("wait on the wrapper");
+
+        assert_eq!(
+            status.code(),
+            Some(42),
+            "the wrapper must exit with the agent's own TERM-handler status"
+        );
+        let report = std::fs::read_to_string(&report).expect("the agent recorded the signal");
+        assert_eq!(
+            report, "term",
+            "the agent must have received the forwarded TERM"
+        );
+        assert!(!prompt_file.exists(), "the prompt file is removed on exit");
+    }
+
     /// The redirect must be recoverable from the command's environment, because
     /// that is the only part of a `Command`'s stdio-relevant state a re-wrapping
     /// launcher can actually read back.
     #[test]
+    #[serial_test::parallel(env)]
     fn redirect_is_recorded_in_the_command_environment() {
         let dir = tempfile::tempdir().expect("tempdir");
         let prompt_file = dir.path().join("task.prompt");
@@ -247,6 +343,7 @@ mod tests {
     /// a NEW command and copies only program/args/cwd/env. Without this hand-off
     /// the prompt redirect is dropped and the agent starts with empty stdin.
     #[test]
+    #[serial_test::parallel(env)]
     fn wrapper_recovers_the_redirect_from_the_copied_environment() {
         let dir = tempfile::tempdir().expect("tempdir");
         let prompt_file = dir.path().join("task.prompt");
@@ -270,6 +367,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn wrapper_is_a_noop_without_the_marker() {
         let mut wrapper = Command::new("llm-api-proxy");
         let applied = inherit_prompt_stdin_redirect(&mut wrapper, std::iter::empty());
@@ -277,6 +375,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn missing_prompt_file_does_not_record_a_dangling_redirect() {
         let dir = tempfile::tempdir().expect("tempdir");
         let missing = dir.path().join("absent.prompt");

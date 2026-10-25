@@ -107,6 +107,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn starting_point_selector_encodes_modes_and_preserves_specific_ids() {
         let log_path =
             unique_log("starting_point_selector_encodes_modes_and_preserves_specific_ids");
@@ -147,6 +148,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn starting_point_selector_parses_repository_qualified_modes() {
         let log_path = unique_log("starting_point_selector_parses_repository_qualified_modes");
 

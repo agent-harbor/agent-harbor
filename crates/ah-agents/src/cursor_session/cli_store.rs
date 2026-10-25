@@ -412,6 +412,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn a_compacted_conversation_renders_archives_then_current_messages() {
         let dir = tempfile::tempdir().expect("tempdir");
         let cwd = "/work/project";
@@ -525,6 +526,7 @@ mod tests {
     /// file beside it, whether it is closed or has the empty `-wal` and
     /// `-shm` a plain read-only open left behind.
     #[test]
+    #[serial_test::parallel(env)]
     fn reading_a_store_creates_and_writes_no_file_beside_it() {
         let dir = tempfile::tempdir().expect("tempdir");
         let message = json_blob(&json!({"role": "user", "content": "hi"}));
@@ -559,6 +561,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn missing_blobs_and_subagents_are_rendered_not_dropped() {
         let dir = tempfile::tempdir().expect("tempdir");
         let user = json_blob(&json!({"role": "user", "content": "go"}));
@@ -599,6 +602,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn a_store_without_a_checkpoint_is_an_empty_conversation_and_a_lost_one_fails() {
         let dir = tempfile::tempdir().expect("tempdir");
         let chats = dir.path().join("chats");

@@ -1324,6 +1324,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[serial_test::parallel(env)]
     fn mention_detection_table() {
         let bot = "agentbot";
         // Positive cases

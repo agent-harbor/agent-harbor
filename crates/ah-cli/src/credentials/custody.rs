@@ -52,7 +52,7 @@ pub const CREDENTIAL_HELD_BY_LLM_PROXY: &str = "credential_held_by_llm_proxy";
 pub fn holdable_agent(agent: AgentSoftware) -> bool {
     matches!(
         agent,
-        AgentSoftware::Codex | AgentSoftware::Grok | AgentSoftware::Amp
+        AgentSoftware::Codex | AgentSoftware::Grok | AgentSoftware::Amp | AgentSoftware::Claude
     )
 }
 
@@ -69,6 +69,7 @@ fn managed_home_relative(agent: AgentSoftware) -> Option<&'static str> {
         AgentSoftware::Grok => Some(".grok/auth.json"),
         AgentSoftware::Opencode => Some(".local/share/opencode/auth.json"),
         AgentSoftware::Amp => Some(".local/share/amp/secrets.json"),
+        AgentSoftware::Claude => Some(".claude/.credentials.json"),
         _ => None,
     }
 }
@@ -805,6 +806,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn held_accounts_of_another_vault_are_never_matched() {
         let reg = registration("aa", "dev-proxy");
         let same = ProxyCustody::from_registration(&reg, Some("aa"), Some("dev-me"), |_| true);

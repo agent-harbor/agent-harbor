@@ -118,6 +118,7 @@ fn split_header(
 }
 
 #[tokio::test]
+#[serial_test::parallel(env)]
 async fn a_db_thread_converts_every_message_and_tool_call() -> anyhow::Result<()> {
     let log = TestLog::new("a_db_thread_converts_every_message_and_tool_call")?;
     let dir = tempfile::tempdir()?;
@@ -181,6 +182,7 @@ async fn a_db_thread_converts_every_message_and_tool_call() -> anyhow::Result<()
 }
 
 #[test]
+#[serial_test::parallel(env)]
 fn every_record_not_converted_has_a_documented_reason_or_is_unknown() -> anyhow::Result<()> {
     let log = TestLog::new("every_record_not_converted_has_a_documented_reason_or_is_unknown")?;
     let dir = tempfile::tempdir()?;
@@ -221,6 +223,7 @@ fn every_record_not_converted_has_a_documented_reason_or_is_unknown() -> anyhow:
 }
 
 #[tokio::test]
+#[serial_test::parallel(env)]
 async fn legacy_lmdb_threads_convert_with_their_overflow_values() -> anyhow::Result<()> {
     let log = TestLog::new("legacy_lmdb_threads_convert_with_their_overflow_values")?;
     let dir = tempfile::tempdir()?;
@@ -272,6 +275,7 @@ async fn legacy_lmdb_threads_convert_with_their_overflow_values() -> anyhow::Res
 }
 
 #[tokio::test]
+#[serial_test::parallel(env)]
 async fn a_v0_1_thread_pairs_each_result_with_the_call_before_it() -> anyhow::Result<()> {
     let log = TestLog::new("a_v0_1_thread_pairs_each_result_with_the_call_before_it")?;
     let dir = tempfile::tempdir()?;
@@ -297,6 +301,7 @@ async fn a_v0_1_thread_pairs_each_result_with_the_call_before_it() -> anyhow::Re
 }
 
 #[tokio::test]
+#[serial_test::parallel(env)]
 async fn a_text_thread_converts_its_messages_and_keeps_slash_output_apart() -> anyhow::Result<()> {
     let log = TestLog::new("a_text_thread_converts_its_messages_and_keeps_slash_output_apart")?;
     let dir = tempfile::tempdir()?;
@@ -355,6 +360,7 @@ async fn a_text_thread_converts_its_messages_and_keeps_slash_output_apart() -> a
 }
 
 #[tokio::test]
+#[serial_test::parallel(env)]
 async fn an_unpinned_read_takes_the_newest_thread_with_messages() -> anyhow::Result<()> {
     let log = TestLog::new("an_unpinned_read_takes_the_newest_thread_with_messages")?;
     let dir = tempfile::tempdir()?;
@@ -387,6 +393,7 @@ async fn an_unpinned_read_takes_the_newest_thread_with_messages() -> anyhow::Res
 }
 
 #[test]
+#[serial_test::parallel(env)]
 fn zed_paths_are_inferred_as_zed_and_others_are_not() {
     for path in [
         "/h/Library/Application Support/Zed/threads/threads.db",
@@ -413,6 +420,7 @@ fn zed_paths_are_inferred_as_zed_and_others_are_not() {
 }
 
 #[tokio::test]
+#[serial_test::parallel(env)]
 async fn a_store_that_is_no_zed_store_is_a_parse_failure_not_a_conversation() -> anyhow::Result<()>
 {
     let log = TestLog::new("a_store_that_is_no_zed_store_is_a_parse_failure_not_a_conversation")?;

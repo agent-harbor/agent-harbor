@@ -143,6 +143,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn session_ids_have_opencodes_shape_and_pass_the_check() {
         let id = new_session_id();
         assert_opencode_shape(&id, "ses");
@@ -150,6 +151,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn the_check_needs_the_prefix_and_an_alphanumeric_body() {
         for valid in ["ses_test001", "ses_x", "ses_fe3a9c0b1d2eAbCdEfGhIjKlMn"] {
             assert!(is_session_id(valid), "{valid}");
@@ -170,6 +172,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn ascending_ids_sort_by_time_and_by_counter_within_a_millisecond() {
         // The process-wide clock is shared with every other test, so the
         // ordering is checked on the pure formatter with explicit counters;
@@ -208,6 +211,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn descending_ids_put_the_newer_one_first() {
         let older = format_id(
             "ses",
@@ -227,6 +231,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn the_ordered_part_matches_opencodes_arithmetic() {
         // opencode: (BigInt(ts) * 4096n + counter), low 48 bits, as 12 hex
         // digits; the first ID of a millisecond has counter 1.

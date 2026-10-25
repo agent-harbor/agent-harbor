@@ -1405,6 +1405,7 @@ mod tests {
     /// Verify that `parse_host` correctly splits `user@host` and handles
     /// host-only input.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_host() {
         // user@host format
         let (user, host) = parse_host("admin@server.example.com").unwrap();
@@ -1428,6 +1429,7 @@ mod tests {
 
     /// Verify that `parse_os_release` correctly identifies Debian-family distros.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_os_release_debian() {
         let content = r#"
 NAME="Ubuntu"
@@ -1443,6 +1445,7 @@ VERSION_ID="22.04"
 
     /// Verify that `parse_os_release` correctly identifies Fedora-family distros.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_os_release_fedora() {
         let content = r#"
 NAME="Fedora Linux"
@@ -1457,6 +1460,7 @@ VERSION_ID=39
 
     /// Verify that Rocky Linux (RHEL derivative) is classified as Fedora family.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_os_release_rocky() {
         let content = r#"
 NAME="Rocky Linux"
@@ -1472,6 +1476,7 @@ VERSION_ID="9.3"
 
     /// Verify that `parse_os_release` handles Arch Linux.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_os_release_arch() {
         let content = r#"
 NAME="Arch Linux"
@@ -1484,6 +1489,7 @@ ID=arch
 
     /// Verify that `parse_os_release` handles unknown distributions.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_os_release_unknown() {
         let content = "UNKNOWN";
         let (distro, _version) = parse_os_release(content);
@@ -1496,6 +1502,7 @@ ID=arch
 
     /// Verify that `unquote` removes surrounding quotes.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_unquote() {
         assert_eq!(unquote("\"hello\""), "hello");
         assert_eq!(unquote("'world'"), "world");
@@ -1506,6 +1513,7 @@ ID=arch
 
     /// Verify OS detection with a mock transport returning Linux uname output.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_detect_remote_os_linux() {
         let os_release = r#"NAME="Ubuntu"
 ID=ubuntu
@@ -1543,6 +1551,7 @@ VERSION_ID="22.04"
 
     /// Verify OS detection with a mock transport returning macOS uname output.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_detect_remote_os_macos() {
         let mock = MockTransport::new()
             .with_response(
@@ -1573,6 +1582,7 @@ VERSION_ID="22.04"
 
     /// Verify OS detection via WinRM.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_detect_remote_os_windows_winrm() {
         let mock = MockTransport::new().with_response(
             "Get-CimInstance",
@@ -1594,6 +1604,7 @@ VERSION_ID="22.04"
 
     /// Verify OS detection for Windows via SSH (when uname fails).
     #[test]
+    #[serial_test::parallel(env)]
     fn test_detect_remote_os_windows_ssh() {
         let mock = MockTransport::new()
             .with_response(
@@ -1624,6 +1635,7 @@ VERSION_ID="22.04"
 
     /// Verify that `install_agent_harbor` executes the curl installer for Linux.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_install_agent_harbor_linux() {
         let mock = MockTransport::new().with_response(
             "curl",
@@ -1651,6 +1663,7 @@ VERSION_ID="22.04"
 
     /// Verify that `install_agent_harbor` tries winget for Windows.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_install_agent_harbor_windows() {
         let mock = MockTransport::new().with_response(
             "winget install",
@@ -1677,6 +1690,7 @@ VERSION_ID="22.04"
 
     /// Verify that `verify_installation` runs the self-check command.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_verify_installation_success() {
         let mock = MockTransport::new().with_response(
             "ah health --self-check",
@@ -1699,6 +1713,7 @@ VERSION_ID="22.04"
 
     /// Verify that `verify_installation` returns an error when self-check fails.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_verify_installation_failure() {
         let mock = MockTransport::new().with_response(
             "ah health --self-check",
@@ -1724,6 +1739,7 @@ VERSION_ID="22.04"
 
     /// Verify that `setup_zfs` installs the correct package for Debian.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_setup_zfs_debian() {
         let mock = MockTransport::new();
 
@@ -1744,6 +1760,7 @@ VERSION_ID="22.04"
 
     /// Verify that `setup_zfs` returns an error for Windows.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_setup_zfs_windows_unsupported() {
         let mock = MockTransport::new();
 
@@ -1757,6 +1774,7 @@ VERSION_ID="22.04"
 
     /// Verify that `setup_btrfs` installs the correct package for Fedora.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_setup_btrfs_fedora() {
         let mock = MockTransport::new();
 
@@ -1777,6 +1795,7 @@ VERSION_ID="22.04"
 
     /// Verify that `setup_btrfs` returns an error for macOS.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_setup_btrfs_macos_unsupported() {
         let mock = MockTransport::new();
 
@@ -1790,6 +1809,7 @@ VERSION_ID="22.04"
 
     /// Verify the full provisioning workflow with a mock transport.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_provision_full_workflow() {
         let os_release = r#"NAME="Ubuntu"
 ID=ubuntu
@@ -1862,6 +1882,7 @@ VERSION_ID="22.04"
 
     /// Verify the provisioning workflow with ZFS setup and enrollment.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_provision_with_zfs_and_enrollment() {
         let os_release = r#"ID=ubuntu
 ID_LIKE=debian
@@ -1954,6 +1975,7 @@ VERSION_ID="22.04"
     /// Verify that the `MockTransport` correctly records commands and
     /// returns configured responses.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_mock_transport_recording() {
         let mock = MockTransport::new()
             .with_response(
@@ -1992,6 +2014,7 @@ VERSION_ID="22.04"
 
     /// Verify `RemoteExecResult::check_success` behavior.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_remote_exec_result_check_success() {
         let success = RemoteExecResult {
             exit_code: 0,
@@ -2016,6 +2039,7 @@ VERSION_ID="22.04"
 
     /// Verify `LinuxDistro::Display` implementation.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_linux_distro_display() {
         assert_eq!(format!("{}", LinuxDistro::Debian), "debian");
         assert_eq!(format!("{}", LinuxDistro::Fedora), "fedora");
@@ -2029,6 +2053,7 @@ VERSION_ID="22.04"
 
     /// Verify `RemoteOs::Display` implementation.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_remote_os_display() {
         let linux = RemoteOs::Linux {
             distro: LinuxDistro::Debian,
@@ -2049,6 +2074,7 @@ VERSION_ID="22.04"
 
     /// Verify `MockTransport::copy_to` records the operation.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_mock_transport_copy_to() {
         let mock = MockTransport::new();
         mock.copy_to(Path::new("/tmp/local.txt"), "/remote/path.txt").unwrap();
@@ -2061,6 +2087,7 @@ VERSION_ID="22.04"
 
     /// Verify `SshTransport::description` format.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_ssh_transport_description() {
         let transport = SshTransport::new(
             "admin".to_string(),
@@ -2073,6 +2100,7 @@ VERSION_ID="22.04"
 
     /// Verify `WinRmTransport::description` format.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_winrm_transport_description() {
         let with_user = WinRmTransport::new("server".to_string(), Some("admin".to_string()));
         assert_eq!(with_user.description(), "WinRM(admin@server)");

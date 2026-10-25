@@ -431,6 +431,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_anthropic_request() {
         let tmp = TempDir::new().unwrap();
 
@@ -514,6 +515,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_openai_request() {
         let tmp = TempDir::new().unwrap();
 
@@ -596,6 +598,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_gemini_usage_metadata() {
         let tmp = TempDir::new().unwrap();
 
@@ -668,6 +671,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_filters_non_llm_hosts() {
         let tmp = TempDir::new().unwrap();
 
@@ -709,6 +713,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_skips_malformed_entries() {
         let tmp = TempDir::new().unwrap();
 
@@ -737,6 +742,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_merge_preserves_chronological_order() {
         use crate::observed_events::{AgentType, SessionMetadata};
         use std::path::PathBuf;
@@ -794,6 +800,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_is_llm_api_host() {
         assert!(is_llm_api_host("api.anthropic.com"));
         assert!(is_llm_api_host("api.openai.com"));
@@ -807,6 +814,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_response_summary_truncation() {
         let long_text = "x".repeat(600);
         let body = Some(serde_json::json!({
@@ -819,6 +827,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_missing_response() {
         let tmp = TempDir::new().unwrap();
         let dir = tmp.path().join("20241115_120000_1700000000000");
@@ -845,6 +854,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_empty_dump_dir() {
         let tmp = TempDir::new().unwrap();
         let events = parse_mitmproxy_dumps(tmp.path()).unwrap();
@@ -852,6 +862,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_openai_tool_calls_detected() {
         let body = Some(serde_json::json!({
             "choices": [{

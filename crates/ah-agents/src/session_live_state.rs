@@ -337,6 +337,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn claude_rearms_only_recurring_crons() {
         let claude = AgentType::ClaudeCode;
         let items = with_dispositions(vec![cron(), wait(), command()], &claude);
@@ -358,6 +359,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn rearm_prompt_lists_crons_and_drops() {
         let items = with_dispositions(vec![cron(), wait(), command()], &AgentType::ClaudeCode);
         let prompt = claude_rearm_prompt("AntiGravity (agy)", &items, true).unwrap();
@@ -394,6 +396,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn text_report_says_not_checked_none_or_lists_items() {
         assert!(format_live_state(None).0.starts_with("not checked"));
         assert!(format_live_state(Some(&[])).0.starts_with("none"));

@@ -62,8 +62,9 @@ pub use agent::{
     AgentSoftware, AgentSoftwareAlias, AgentSoftwareAliasMatch, AgentSoftwareBuild,
     AgentSoftwareParseError, CredentialSwitchStrategy, CredentialSwitchingCapability,
     ExtraPieceSupport, ExtraTranslationCapability, ModelInfo, REMOTE_PROXY_AMP_AUTH_HOST,
-    REMOTE_PROXY_AMP_HOST, REMOTE_PROXY_AUTH_HOSTS, REMOTE_PROXY_GITHUB_COPILOT_HOST,
-    REMOTE_PROXY_IDENTITY_HOSTS, REMOTE_PROXY_SESSION_SCOPED_HOSTS, remote_proxy_intercept_hosts,
+    REMOTE_PROXY_AMP_HOST, REMOTE_PROXY_AUTH_HOSTS, REMOTE_PROXY_CLAUDE_AUTH_HOST,
+    REMOTE_PROXY_GITHUB_COPILOT_HOST, REMOTE_PROXY_IDENTITY_HOSTS,
+    REMOTE_PROXY_SESSION_SCOPED_HOSTS, remote_proxy_intercept_hosts,
     remote_proxy_optional_ca_hosts, remote_proxy_provider_hosts, remote_proxy_relay_hosts,
 };
 pub use command_diagnostics::redact_cli_args_for_diagnostics;
