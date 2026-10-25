@@ -777,7 +777,11 @@ DESCRIPTION
   sent: it can make no metadata call, and an inference call would spend quota. It is
   checked structurally and by its stated expiry: past it the status is `expired`, otherwise
   `active` with `api_verified` null (Account-Limits-Dashboard.md § `account_credential_facts`,
-  "Verifying a Claude setup token").
+  "Verifying a Claude setup token"). The text output says so: "<account> checked: not probed
+  (setup token); its structure and stated expiry are valid", never "verified successfully",
+  because a revoked setup token passes this check and only a turn shows that it was refused.
+  A success resets the registry status to `active` and clears the failure backoff, so it is
+  also the remedy for an account an older build's verify left `error`.
 ```
 
 ### ah credentials reauth / refresh
