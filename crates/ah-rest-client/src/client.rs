@@ -370,6 +370,36 @@ impl RestClient {
         self.post(path, body).await
     }
 
+    /// Send an authenticated JSON request (`body` for `POST`/`PUT`, `None`
+    /// for `GET`) carrying `headers` besides the credential, and deserialize
+    /// the JSON response. For a caller whose route needs a non-credential
+    /// header of its own, such as a device's `X-AH-Device-Id` with its
+    /// account limits batch (milestone AL16). The credential is renewed as
+    /// for every other call.
+    pub async fn request_json_with_headers<T, B>(
+        &self,
+        method: Method,
+        path: &str,
+        headers: reqwest::header::HeaderMap,
+        body: Option<&B>,
+    ) -> RestClientResult<T>
+    where
+        T: DeserializeOwned,
+        B: serde::Serialize,
+    {
+        let url = if path.starts_with("http") {
+            path.to_string()
+        } else {
+            self.base_url.join(path)?.to_string()
+        };
+        let mut request = self.http_client.request(method, &url).headers(headers);
+        if let Some(body) = body {
+            request = request.json(body);
+        }
+        let response = self.send_authenticated(request).await?;
+        self.handle_response(response).await
+    }
+
     /// Create a task/session
     pub async fn create_task(
         &self,

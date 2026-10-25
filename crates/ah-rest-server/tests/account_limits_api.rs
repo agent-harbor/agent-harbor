@@ -454,7 +454,7 @@ async fn start_server(api_key: Option<&str>) -> RunningServer {
 /// A server whose registry facts are derived on `facts_device` (AL6), when
 /// given; `None` derives nothing, as the AL3 tests expect.
 async fn start_server_with(api_key: Option<&str>, facts_device: Option<&str>) -> RunningServer {
-    start_server_full(api_key, facts_device, None).await
+    start_server_full(api_key, facts_device, None, None).await
 }
 
 /// A server like a device daemon's (AL11): its manual refresh runs on a real
@@ -462,13 +462,14 @@ async fn start_server_with(api_key: Option<&str>, facts_device: Option<&str>) ->
 /// registry's accounts, and the production Anthropic usage collector pointed
 /// at `provider_url`.
 async fn start_server_with_refresh(provider_url: &str) -> RunningServer {
-    start_server_full(None, None, Some(provider_url)).await
+    start_server_full(None, None, Some(provider_url), None).await
 }
 
 async fn start_server_full(
     api_key: Option<&str>,
     facts_device: Option<&str>,
     provider_url: Option<&str>,
+    named_api_keys: Option<ah_rest_server::auth::NamedApiKeys>,
 ) -> RunningServer {
     let temp = tempfile::tempdir().expect("tempdir");
     let credentials = CredentialsConfig {
@@ -489,6 +490,7 @@ async fn start_server_full(
         account_limits_device_id: facts_device.map(str::to_string),
         api_key: api_key.map(str::to_string),
         account_limits_manual_refresh: manual_refresh.clone(),
+        named_api_keys,
         ..ServerConfig::default()
     };
     let deps = DefaultServerDependencies::new_read_only(config.clone())
@@ -2373,6 +2375,173 @@ async fn e2e_observations_batch_refuses_ui_unscoped_and_deviceless_credentials()
             .count(),
         0,
         "nothing was written"
+    );
+}
+
+/// Milestone AL16: a named per-client API key identifies a device. Its first
+/// batch binds the device id the `X-AH-Device-Id` header names to the key's
+/// client; the same id under another client's key is refused
+/// (`device_bound_elsewhere`), as are a malformed or missing header and the
+/// shared key (`device_identity_required`), and nothing they carry is
+/// stored. The stored observations name the device, never a payload field.
+#[tokio::test]
+#[serial_test::parallel(env)]
+async fn e2e_a_named_key_binds_its_device_and_no_other_client_posts_as_it() {
+    const KEY_A: &str = "al16-invented-named-key-a-31d0";
+    const KEY_B: &str = "al16-invented-named-key-b-7e2c";
+    const DEVICE: &str = "a16000000000000000000000000000aa";
+    let keys = ah_rest_server::auth::NamedApiKeys::new([
+        ("workstation-a".to_string(), KEY_A.to_string()),
+        ("workstation-b".to_string(), KEY_B.to_string()),
+    ])
+    .expect("named keys");
+    let server = start_server_full(Some(API_KEY), None, None, Some(keys)).await;
+    let now = now_ms();
+    let post = |authorization: String, device: Option<&'static str>, body| {
+        let mut request = client()
+            .post(server.url("/observations:batch"))
+            .header(header::AUTHORIZATION, authorization)
+            .json(&body);
+        if let Some(device) = device {
+            request = request.header(
+                ah_rest_api_contract::ACCOUNT_LIMITS_DEVICE_ID_HEADER,
+                device,
+            );
+        }
+        async move { read(request.send().await.expect("post a batch")).await }
+    };
+
+    let first = batch(now, vec![upload("claude:work-a", 1, now - 1_000, 11.0)]);
+    let (status, body, _) = post(format!("ApiKey {KEY_A}"), Some(DEVICE), first).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(ack(&body).acked_through_seq, 1);
+
+    for (label, authorization, device, reason) in [
+        (
+            "another client's key",
+            format!("ApiKey {KEY_B}"),
+            Some(DEVICE),
+            "device_bound_elsewhere",
+        ),
+        (
+            "no device header",
+            format!("ApiKey {KEY_A}"),
+            None,
+            "device_identity_required",
+        ),
+        (
+            "a malformed device id",
+            format!("ApiKey {KEY_A}"),
+            Some("Not-A-Device"),
+            "device_identity_required",
+        ),
+        (
+            "the shared key",
+            format!("ApiKey {API_KEY}"),
+            Some(DEVICE),
+            "device_identity_required",
+        ),
+    ] {
+        let body = batch(now, vec![upload("claude:work-a", 2, now, 99.0)]);
+        let (status, response, _) = post(authorization, device, body).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{label}: {response}");
+        assert!(response.contains(reason), "{label}: {response}");
+    }
+
+    let store = AccountLimitStore::new(server.proxy_db.pool());
+    let latest = store
+        .latest_windows(DEFAULT_TENANT_ID, Some("claude:work-a"))
+        .await
+        .expect("read");
+    let posted: Vec<_> =
+        latest.iter().filter(|row| row.values.observed_at_ms >= now - 1_000).collect();
+    assert_eq!(posted.len(), 1, "only the bound client's batch was stored");
+    assert_eq!(posted[0].values.device_id, DEVICE);
+    assert_eq!(posted[0].values.used_percent, Some(11.0));
+    let progress = store
+        .device_ingest_progress(DEFAULT_TENANT_ID, DEVICE)
+        .await
+        .expect("read")
+        .expect("progress");
+    assert_eq!(progress.last_ingested_local_seq, 1);
+
+    // The bound client posts on.
+    let next = batch(now, vec![upload("claude:work-a", 2, now, 12.0)]);
+    let (status, body, _) = post(format!("ApiKey {KEY_A}"), Some(DEVICE), next).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+}
+
+/// Milestone AL16: `GET /account-limits/sync/windows` serves the stored latest
+/// rows (not the rendered ones) with each observation's `local_seq` in the
+/// server's history, and `changed_since` leaves out rows written before it.
+#[tokio::test]
+#[serial_test::parallel(env)]
+async fn e2e_the_sync_pull_serves_stored_rows_changed_since_a_cursor() {
+    let server = start_server(Some(API_KEY)).await;
+    let (token, _) = service_token(&server.proxy_db, ah_local_db::ACCOUNT_LIMITS_WRITE_SCOPE).await;
+    let now = now_ms();
+    // A window that has rolled over: rendered as 0 % `unknown`, stored as 80 %.
+    // An account no seeded row competes with (the pull serves every stored
+    // row, not only the registry's).
+    let mut rolled = upload("claude:al16-pull", 1, now - 6 * HOUR_MS, 80.0);
+    rolled.reset_at_ms = Some(now - HOUR_MS);
+    let (status, body, _) = post_batch(
+        &server,
+        &format!("Bearer {token}"),
+        &batch(now, vec![rolled.clone()]),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let pull = |since: Option<i64>| {
+        let url = match since {
+            Some(since) => format!("{}?changed_since={since}", server.url("/sync/windows")),
+            None => server.url("/sync/windows"),
+        };
+        async move {
+            let (status, body, _) = read(
+                client()
+                    .get(url)
+                    .header(header::AUTHORIZATION, format!("ApiKey {API_KEY}"))
+                    .send()
+                    .await
+                    .expect("pull"),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            serde_json::from_str::<ah_rest_api_contract::AccountLimitsSyncWindows>(&body)
+                .expect("the pull answer")
+        }
+    };
+    let all = pull(None).await;
+    let row = all
+        .windows
+        .iter()
+        .find(|window| window.observation_id == rolled.observation_id)
+        .expect("the posted row");
+    assert_eq!(
+        row.used_percent,
+        Some(80.0),
+        "the stored value, not the rendered 0 %"
+    );
+    assert_eq!(row.status, "ok");
+    assert_eq!(row.local_seq, Some(1));
+    assert!(row.device_id.starts_with("proxy:"), "{}", row.device_id);
+    assert!(all.now_ms >= row.updated_at_ms);
+    let later = pull(Some(all.now_ms)).await;
+    assert!(
+        later
+            .windows
+            .iter()
+            .all(|window| window.observation_id != rolled.observation_id),
+        "a row written before the cursor is left out"
+    );
+    let (status, _, _) =
+        read(client().get(server.url("/sync/windows")).send().await.expect("pull")).await;
+    assert_eq!(
+        status,
+        StatusCode::UNAUTHORIZED,
+        "the pull is a data endpoint"
     );
 }
 

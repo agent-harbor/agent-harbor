@@ -65,11 +65,11 @@ use ah_local_db::{
 use ah_rest_api_contract::{
     ACCOUNT_LIMITS_CREDENTIALS_UPDATED_EVENT, ACCOUNT_LIMITS_REFRESH_FINISHED_EVENT,
     ACCOUNT_LIMITS_REFRESH_STARTED_EVENT, ACCOUNT_LIMITS_SNAPSHOT_EVENT,
-    ACCOUNT_LIMITS_WINDOW_UPDATED_EVENT, AccountAvailability, AccountCredentialFactor,
-    AccountCredentialFacts, AccountCredentialSummary, AccountCredentialsUpdated,
-    AccountLimitCollector, AccountLimitRefusedRequest, AccountLimitWindow,
-    AccountLimitWindowUpdated, AccountLimits, AccountLimitsList, AccountLimitsQuery,
-    AccountLimitsSort,
+    ACCOUNT_LIMITS_SYNC_STATUS_EVENT, ACCOUNT_LIMITS_WINDOW_UPDATED_EVENT, AccountAvailability,
+    AccountCredentialFactor, AccountCredentialFacts, AccountCredentialSummary,
+    AccountCredentialsUpdated, AccountLimitCollector, AccountLimitRefusedRequest,
+    AccountLimitWindow, AccountLimitWindowUpdated, AccountLimits, AccountLimitsList,
+    AccountLimitsQuery, AccountLimitsSort,
 };
 use axum::{
     Extension, Json,
@@ -543,6 +543,7 @@ fn list_view(
                     .iter()
                     .map(|(entry, rows)| account_view(&entry.account_id, rows, now_ms))
                     .collect(),
+                sync_status: None,
             }
         }
         AccountLimitsSort::Provider => {
@@ -558,6 +559,7 @@ fn list_view(
                     .into_iter()
                     .map(|(account_id, rows)| account_view(account_id, rows, now_ms))
                     .collect(),
+                sync_status: None,
             }
         }
     }
@@ -626,6 +628,7 @@ pub async fn list_account_limits(
     let accounts = read_accounts(&state, org_id).await?;
     let mut list = list_view(&accounts, &query, now_ms());
     mark_refreshing(&state, org_id, &mut list.accounts);
+    list.sync_status = sync_status_of(&state, org_id);
     Ok(Json(list))
 }
 
@@ -683,10 +686,15 @@ pub async fn account_limits_events(
     let refresh_events = (org_id == ah_local_db::DEFAULT_TENANT_ID)
         .then(|| state.config.account_limits_manual_refresh.subscribe())
         .flatten();
+    // Synchronization state changes (AL16), likewise the default
+    // organization's.
+    let sync_events = (org_id == ah_local_db::DEFAULT_TENANT_ID)
+        .then(|| state.config.account_limits_sync.subscribe());
     let accounts = read_accounts(&state, &org_id).await?;
     let now = now_ms();
     let mut list = list_view(&accounts, &query, now);
     mark_refreshing(&state, &org_id, &mut list.accounts);
+    list.sync_status = sync_status_of(&state, &org_id);
     let snapshot = Event::default()
         .event(ACCOUNT_LIMITS_SNAPSHOT_EVENT)
         .json_data(list)
@@ -701,6 +709,7 @@ pub async fn account_limits_events(
         },
         receiver,
         refresh_events,
+        sync_events,
         sent: Sent::of(&accounts),
         pending: VecDeque::new(),
     };
@@ -712,6 +721,81 @@ pub async fn account_limits_events(
         Box::pin(futures::stream::once(async move { Ok(snapshot) }).chain(updates));
     Ok(Sse::new(stream)
         .keep_alive(KeepAlive::new().interval(KEEP_ALIVE_INTERVAL).text("keep-alive")))
+}
+
+#[utoipa::path(
+    get,
+    path = "/api/v1/account-limits/sync/windows",
+    params(ah_rest_api_contract::AccountLimitsSyncWindowsQuery),
+    responses(
+        (status = 200, description = "The stored latest windows written after `changed_since`, for a synchronizing device; never a secret", body = ah_rest_api_contract::AccountLimitsSyncWindows),
+        (status = 401, description = "No data credential (`data-auth-required`)"),
+        (status = 403, description = "A session token not granted `account-limits`")
+    ),
+    tag = "account-limits"
+)]
+/// `GET /api/v1/account-limits/sync/windows` (milestone AL16): what a
+/// workstation daemon pulls to merge the other devices' observations. The
+/// stored values, not the rendered ones (`AccountLimitWindow` shows a
+/// rolled-over window as 0 %), so the device merges what the server merged,
+/// with each observation's `local_seq` in this server's history. Every
+/// stored row is served, not only the registry's accounts: the pulling
+/// device lists its own registry's.
+pub async fn sync_account_limit_windows(
+    Extension(tenant): Extension<TenantContext>,
+    State(state): State<AppState>,
+    Query(query): Query<ah_rest_api_contract::AccountLimitsSyncWindowsQuery>,
+) -> ServerResult<Json<ah_rest_api_contract::AccountLimitsSyncWindows>> {
+    // Read the clock first: a row written while the rows are read is newer
+    // than `now_ms` and is served again by the next pull.
+    let now = now_ms();
+    let rows = AccountLimitStore::new(state.db.pool())
+        .pulled_windows(tenant.org_id().as_str(), query.changed_since)
+        .await?;
+    let windows = rows
+        .into_iter()
+        .map(|pulled| {
+            let values = pulled.row.values;
+            ah_rest_api_contract::AccountLimitSyncWindow {
+                account_id: values.account_id,
+                agent: values.agent,
+                limit_provider: values.limit_provider.as_str().to_string(),
+                window_kind: values.window_kind.as_str().to_string(),
+                scope: values.scope,
+                label: values.label,
+                used_percent: values.used_percent,
+                used: values.used,
+                limit_value: values.limit_value,
+                unit: values.unit,
+                status: values.status.as_str().to_string(),
+                reset_at_ms: values.reset_at_ms,
+                window_seconds: values.window_seconds,
+                observed_at_ms: values.observed_at_ms,
+                source: values.source.as_str().to_string(),
+                source_detail: values.source_detail,
+                device_id: values.device_id,
+                observation_id: values.observation_id.as_str().to_string(),
+                local_seq: pulled.local_seq,
+                updated_at_ms: pulled.row.updated_at_ms,
+            }
+        })
+        .collect();
+    Ok(Json(ah_rest_api_contract::AccountLimitsSyncWindows {
+        now_ms: now,
+        windows,
+    }))
+}
+
+/// The daemon's synchronization state for `org_id`'s lists and streams: the
+/// default organization's only, since the sync worker synchronizes the
+/// device's own registry (milestone AL16).
+fn sync_status_of(
+    state: &AppState,
+    org_id: &str,
+) -> Option<ah_rest_api_contract::AccountLimitsSyncStatus> {
+    (org_id == ah_local_db::DEFAULT_TENANT_ID)
+        .then(|| state.config.account_limits_sync.status())
+        .flatten()
 }
 
 // ---------------------------------------------------------------------------
@@ -787,14 +871,29 @@ struct Feed {
     /// Manual-refresh events (AL11); `None` for another organization, or once
     /// the channel closed.
     refresh_events: Option<Receiver<RefreshEvent>>,
+    /// Synchronization state changes (AL16); `None` for another organization,
+    /// or once the channel closed.
+    sync_events: Option<Receiver<ah_rest_api_contract::AccountLimitsSyncStatus>>,
     sent: Sent,
     pending: VecDeque<Event>,
+}
+
+/// The next message of an optional channel; never resolves without one, so a
+/// `select!` waits on the others.
+async fn optional_recv<T: Clone>(
+    receiver: Option<&mut Receiver<T>>,
+) -> Option<Result<T, RecvError>> {
+    match receiver {
+        Some(receiver) => Some(receiver.recv().await),
+        None => std::future::pending().await,
+    }
 }
 
 /// What a feed woke up for.
 enum Wake {
     Change(Result<AccountLimitChange, RecvError>),
     Refresh(Result<RefreshEvent, RecvError>),
+    Sync(Result<ah_rest_api_contract::AccountLimitsSyncStatus, RecvError>),
 }
 
 impl Feed {
@@ -805,14 +904,22 @@ impl Feed {
             if let Some(event) = self.pending.pop_front() {
                 return Some(event);
             }
-            let wake = match self.refresh_events.as_mut() {
-                Some(refresh_events) => tokio::select! {
-                    change = self.receiver.recv() => Wake::Change(change),
-                    event = refresh_events.recv() => Wake::Refresh(event),
-                },
-                None => Wake::Change(self.receiver.recv().await),
+            let wake = tokio::select! {
+                change = self.receiver.recv() => Wake::Change(change),
+                Some(event) = optional_recv(self.refresh_events.as_mut()) => Wake::Refresh(event),
+                Some(status) = optional_recv(self.sync_events.as_mut()) => Wake::Sync(status),
             };
             let change = match wake {
+                Wake::Sync(Ok(status)) => {
+                    self.queue(ACCOUNT_LIMITS_SYNC_STATUS_EVENT, &status);
+                    continue;
+                }
+                // A lagged subscriber reads the newest state with the list.
+                Wake::Sync(Err(RecvError::Lagged(_))) => continue,
+                Wake::Sync(Err(RecvError::Closed)) => {
+                    self.sync_events = None;
+                    continue;
+                }
                 Wake::Refresh(Ok(event)) => {
                     self.queue_refresh_event(&event);
                     continue;
@@ -1186,10 +1293,6 @@ pub async fn refresh_all_account_limits(
 /// account), which keeps the router free of a second parameter-like segment.
 const OBSERVATIONS_BATCH_SEGMENT: &str = "observations:batch";
 
-/// A skew below this is not corrected (spec § Clock skew: "When
-/// `|skew| > 2 s`").
-const SKEW_CORRECTION_THRESHOLD_MS: i64 = 2_000;
-
 /// The weight of a new skew sample in the exponentially smoothed value
 /// (1/4): a single delayed batch moves the estimate by a quarter of its
 /// delay, and a real clock step is tracked within a few batches.
@@ -1223,6 +1326,7 @@ const MAX_INGEST_USED_PERCENT: f64 = 10_000.0;
 /// segment is `404`.
 pub async fn post_account_limits_item(
     caller: Option<Extension<crate::data_auth::IngestCaller>>,
+    tenant: Option<Extension<TenantContext>>,
     State(state): State<AppState>,
     Path(segment): Path<String>,
     headers: axum::http::HeaderMap,
@@ -1244,7 +1348,10 @@ pub async fn post_account_limits_item(
         .map_err(|error| {
             ServerError::BadRequest(format!("malformed observations batch: {error}"))
         })?;
-    ingest_observations(&state, caller, &headers, batch).await.map(Json)
+    let tenant = tenant.map(|Extension(tenant)| tenant);
+    ingest_observations(&state, caller, tenant.as_ref(), &headers, batch)
+        .await
+        .map(Json)
 }
 
 /// Where an admitted batch goes: the organization, the observing device,
@@ -1266,6 +1373,7 @@ struct IngestTarget {
 async fn ingest_observations(
     state: &AppState,
     caller: crate::data_auth::IngestCaller,
+    tenant: Option<&TenantContext>,
     headers: &axum::http::HeaderMap,
     batch: ah_rest_api_contract::AccountLimitObservationsBatch,
 ) -> ServerResult<ah_rest_api_contract::AccountLimitObservationsAck> {
@@ -1276,7 +1384,7 @@ async fn ingest_observations(
             ah_rest_api_contract::ACCOUNT_LIMIT_OBSERVATIONS_MAX_BATCH
         )));
     }
-    let target = ingest_target(state, caller, headers).await?;
+    let target = ingest_target(state, caller, tenant, headers).await?;
     let store = AccountLimitStore::for_database(&state.db);
     let received_at = now_ms();
 
@@ -1285,7 +1393,12 @@ async fn ingest_observations(
     let previous = if target.own_device {
         None
     } else {
-        store.device_ingest_progress(&target.org_id, &target.device_id).await?
+        // A row the device binding wrote before the first batch (AL16) has
+        // no estimate yet.
+        store
+            .device_ingest_progress(&target.org_id, &target.device_id)
+            .await?
+            .filter(|progress| progress.last_seen_at_ms.is_some())
     };
     let clock_skew_ms = if target.own_device {
         0
@@ -1361,6 +1474,7 @@ async fn ingest_observations(
 async fn ingest_target(
     state: &AppState,
     caller: crate::data_auth::IngestCaller,
+    tenant: Option<&TenantContext>,
     headers: &axum::http::HeaderMap,
 ) -> ServerResult<IngestTarget> {
     use crate::data_auth::IngestCaller;
@@ -1403,14 +1517,70 @@ async fn ingest_target(
                 own_device: false,
             })
         }
-        // No REST credential carries a device identity today: a user's
-        // session or API key names a user, and an enrolled executor's
-        // identity is its SVID on the QUIC connection. AL16, the first device
-        // to post here, binds one; until then the device cannot be taken
-        // from the credential, and it is never taken from the payload.
-        IngestCaller::RestCredential => Err(ServerError::Forbidden(
-            "device_identity_required: this credential names no enrolled device".to_string(),
-        )),
+        // Milestone AL16 (spec § REST API, "Access control"; § Multi-device
+        // synchronization, "Device identity of a REST credential"): a REST
+        // credential identifies a device when it is a named per-client API
+        // key, or a session exchanged for one (Self-Hosted-Fleet.md §3.3).
+        // The device names its id in the `X-AH-Device-Id` header; the first
+        // batch binds that id to the client, and no other client may post
+        // under it afterwards. A credential that names no client (the shared
+        // key, a per-user key, a hosted session) identifies no device, and
+        // an enrolled executor's identity is its SVID on the QUIC connection.
+        // The device is never taken from the payload.
+        IngestCaller::RestCredential => {
+            let refused =
+                |why: &str| ServerError::Forbidden(format!("device_identity_required: {why}"));
+            let authorization = headers
+                .get(axum::http::header::AUTHORIZATION)
+                .and_then(|value| value.to_str().ok())
+                .ok_or_else(|| refused("no REST credential"))?;
+            let client = crate::auth::AuthConfig::from_server_config(&state.config)
+                // The tenant middleware validated the credential; one this
+                // check cannot read as a named key (a hosted session) names
+                // no client, and is refused, never admitted.
+                .client_name_of(authorization)
+                .ok()
+                .flatten()
+                .ok_or_else(|| {
+                    refused(
+                        "this credential names no client device; give the device its own \
+                         named API key (AH_API_KEYS_DIR)",
+                    )
+                })?;
+            let device_id = headers
+                .get(ah_rest_api_contract::ACCOUNT_LIMITS_DEVICE_ID_HEADER)
+                .and_then(|value| value.to_str().ok())
+                .map(str::trim)
+                .filter(|value| ah_account_limits::sync_test_support::is_device_id(value))
+                .ok_or_else(|| {
+                    refused("the X-AH-Device-Id header must name the device (lowercase hex)")
+                })?
+                .to_string();
+            let org_id = tenant
+                .map(|tenant| tenant.org_id().as_str().to_string())
+                .unwrap_or_else(|| ah_local_db::DEFAULT_TENANT_ID.to_string());
+            let binding = AccountLimitStore::new(state.db.pool())
+                .bind_device_client(&org_id, &device_id, &client, now_ms())
+                .await?;
+            if let ah_local_db::DeviceClientBinding::BoundElsewhere(_) = binding {
+                tracing::warn!(
+                    target: "ah_audit",
+                    event = "account_limits_ingest_device_refused",
+                    device_id = %device_id,
+                    client = %client,
+                    "refused limit observations naming a device bound to another client"
+                );
+                return Err(ServerError::Forbidden(
+                    "device_bound_elsewhere: this device id belongs to another client".to_string(),
+                ));
+            }
+            Ok(IngestTarget {
+                org_id,
+                device_id,
+                allowed_accounts: None,
+                own_device: false,
+            })
+        }
     }
 }
 
@@ -1578,11 +1748,8 @@ fn observation_from_upload(
     }
     let reset_basis =
         ResetBasis::parse(&upload.reset_basis).map_err(|_| invalid("unknown reset_basis"))?;
-    let correction = if clock_skew_ms.abs() > SKEW_CORRECTION_THRESHOLD_MS {
-        clock_skew_ms
-    } else {
-        0
-    };
+    // The same correction a device applies to its own rows (milestone AL16).
+    let correction = ah_account_limits::skew_correction(clock_skew_ms);
     let reset_at_ms = match reset_basis {
         // A reset the sender converted from "in N seconds" is on its clock.
         ResetBasis::Relative => upload.reset_at_ms.map(|reset| reset.saturating_add(correction)),

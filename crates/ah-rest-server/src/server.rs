@@ -3917,6 +3917,12 @@ fn account_limits_routes() -> Router<AppState> {
             "/account-limits/events",
             get(handlers::account_limits::account_limits_events),
         )
+        // The pull of a synchronizing device (AL16): the stored latest rows.
+        // `sync` names no account (an account id always holds `:`).
+        .route(
+            "/account-limits/sync/windows",
+            get(handlers::account_limits::sync_account_limit_windows),
+        )
         // `POST /account-limits/observations:batch` (AL15) shares the
         // `{account_id}` pattern: an account id always holds `:`, so the
         // ingest's segment names no account (see the handler).

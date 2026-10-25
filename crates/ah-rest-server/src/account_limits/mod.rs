@@ -18,3 +18,4 @@ pub mod breakage;
 pub mod manual;
 pub mod scheduler;
 pub mod settings;
+pub mod sync;

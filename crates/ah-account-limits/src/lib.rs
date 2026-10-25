@@ -46,7 +46,9 @@
 //! * [`exercise`]: the fallback exercise's comparison of a fallback's
 //!   reading with the primary's (AL23);
 //! * [`probe`]: the setup-token probe, the one collector that spends model
-//!   quota, bounded by the scheduler (AL25).
+//!   quota, bounded by the scheduler (AL25);
+//! * [`sync_test_support`]: the device id and clock overrides a
+//!   `test-support` build gives multi-daemon synchronization tests (AL16).
 //!
 //! The storage is `ah_local_db::AccountLimitStore`, which depends on this
 //! crate. This crate depends on neither `ah-local-db` nor `ah-credentials`:
@@ -68,6 +70,7 @@ pub mod model;
 pub mod probe;
 pub mod schedule;
 pub mod screens;
+pub mod sync_test_support;
 pub mod variants;
 
 pub use api_collectors::{
@@ -104,8 +107,8 @@ pub use headers::{
     read_limit_headers,
 };
 pub use merge::{
-    FUTURE_SKEW_TOLERANCE_MS, FactsKey, MergeKey, facts_key, facts_replace, is_future_skewed,
-    is_live_limited, latest, merge_key, replaces,
+    FUTURE_SKEW_TOLERANCE_MS, FactsKey, MergeKey, SKEW_CORRECTION_THRESHOLD_MS, facts_key,
+    facts_replace, is_future_skewed, is_live_limited, latest, merge_key, replaces, skew_correction,
 };
 pub use model::{
     CollectorOutcome, CredentialAuth, CredentialFacts, CredentialFamily, CredentialKindFact,

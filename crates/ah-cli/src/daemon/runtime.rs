@@ -696,6 +696,10 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
     // stays empty and the refresh routes answer 503.
     let account_limits_manual_refresh =
         ah_rest_server::account_limits::manual::ManualRefresh::default();
+    // Account limits (AL16): the server synchronization state, published by
+    // the device daemon's sync worker (started beside the scheduler) and
+    // served by the REST list and stream as `sync_status`. Empty in a server.
+    let account_limits_sync = ah_rest_server::account_limits::sync::SyncStatusHandle::default();
 
     // Convert to absolute paths so the PID file always records canonical
     // locations (consumers of `control_sock` should not need to know our cwd).
@@ -1182,6 +1186,7 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
                 .ok(),
             // Account limits (AL11): installed below once the scheduler runs.
             account_limits_manual_refresh: account_limits_manual_refresh.clone(),
+            account_limits_sync: account_limits_sync.clone(),
             breakage_reports: breakage_reports.clone(),
             ..ah_rest_server::ServerConfig::default()
         }
@@ -2719,6 +2724,19 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
     if let Some(handle) = &account_limits_handle {
         account_limits_manual_refresh.install(std::sync::Arc::clone(handle.scheduler()));
     }
+    // Account limits (AL16): the server synchronization worker, in a device
+    // daemon only, like the scheduler. It does nothing but publish `local`
+    // until the user configuration names a `sync-server`, which it re-reads
+    // every round.
+    let account_limits_sync_handle = if account_limits_scheduler {
+        crate::daemon::account_limits_sync::start(
+            &ah_server::recorder::default_daemon_db_path(),
+            account_limits_sync.clone(),
+        )
+        .await
+    } else {
+        None
+    };
 
     // Fleet Connect M2 / Auto-Daemonization.md §_Automatic fleet enrollment_
     // step 1: with the REST, control and task-manager listeners bound, run the
@@ -2810,6 +2828,10 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
             passes,
             "background credential sync driver stopped on daemon exit"
         );
+    }
+    if let Some(handle) = account_limits_sync_handle {
+        handle.shutdown().await;
+        debug!("account limits sync worker stopped on daemon exit");
     }
     if let Some(handle) = account_limits_handle {
         account_limits_manual_refresh.uninstall();

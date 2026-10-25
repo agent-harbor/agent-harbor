@@ -52,6 +52,7 @@ import {
   applyCredentialsUpdated,
   applyRefreshFinished,
   applyRefreshStarted,
+  applySyncStatus,
   applyWindowUpdated,
   refreshAccepted,
   refreshFailed,
@@ -168,6 +169,11 @@ export default function PortalAccountLimitsPage() {
       setRefreshStates(states => applyRefreshFinished(states, event.data));
       return;
     }
+    // The daemon's server synchronization (AL16): the header line.
+    if (event.type === 'sync_status') {
+      if (current !== null) setData(applySyncStatus(current, event.data));
+      return;
+    }
     if (current === null) {
       void reload();
       return;
@@ -270,6 +276,7 @@ export default function PortalAccountLimitsPage() {
     if (state === null) return null;
     return toDashboardModel(state.accounts, sort(), filters(), serverNowMs(state, localNow()), {
       refreshStates: refreshStates(),
+      ...(state.syncStatus ? { syncStatus: state.syncStatus } : {}),
     });
   });
 

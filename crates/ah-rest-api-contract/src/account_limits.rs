@@ -46,6 +46,20 @@ pub const ACCOUNT_LIMITS_REFRESH_STARTED_EVENT: &str = "refresh_started";
 /// SSE event name of a manual refresh that has ended
 /// ([`AccountLimitsRefreshFinished`], milestone AL11).
 pub const ACCOUNT_LIMITS_REFRESH_FINISHED_EVENT: &str = "refresh_finished";
+/// SSE event name of the device's synchronization state
+/// ([`AccountLimitsSyncStatus`], milestone AL16): sent after the snapshot
+/// when the daemon synchronizes, and on every change.
+pub const ACCOUNT_LIMITS_SYNC_STATUS_EVENT: &str = "sync_status";
+
+/// Request header in which a workstation daemon names its device id with its
+/// observations batch (milestone AL16). The server binds the device id to
+/// the named API key the credential is or was exchanged for on the first
+/// batch, and refuses it under any other client; a credential that names no
+/// client is refused `device_identity_required`.
+pub const ACCOUNT_LIMITS_DEVICE_ID_HEADER: &str = "x-ah-device-id";
+
+/// Path of the pull route, under `/api/v1` (milestone AL16).
+pub const ACCOUNT_LIMITS_SYNC_WINDOWS_PATH: &str = "/account-limits/sync/windows";
 
 /// How the list is ordered.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -527,6 +541,112 @@ pub struct AccountLimitsList {
     pub now_ms: i64,
     /// The accounts, in the requested order.
     pub accounts: Vec<AccountLimits>,
+    /// The device daemon's synchronization with its server (milestone AL16);
+    /// omitted by a server, by the CLI's offline reading, and by a daemon
+    /// that predates AL16.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sync_status: Option<AccountLimitsSyncStatus>,
+}
+
+/// Where a device daemon's merged view comes from (spec § Multi-device
+/// synchronization, "Offline"; milestone AL16).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct AccountLimitsSyncStatus {
+    /// `local` (no `sync-server`: this device's data only), `connecting`
+    /// (configured, no exchange yet), `connected` (the last exchange
+    /// succeeded) or `unreachable` (the server could not be reached or
+    /// refused the device since `unreachable_since_ms`).
+    pub state: String,
+    /// The `[servers.<name>]` catalog name of the server; omitted for
+    /// `local`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server: Option<String>,
+    /// The last successful exchange (Unix milliseconds).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_sync_at_ms: Option<i64>,
+    /// Since when the server has failed (Unix milliseconds); set for
+    /// `unreachable` only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unreachable_since_ms: Option<i64>,
+    /// Why, from a fixed vocabulary: `unreachable` (no connection),
+    /// `refused` (an HTTP error status), `device_identity_required`,
+    /// `not_configured` (the name is not in the catalog). Never response
+    /// text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// Query of `GET /account-limits/sync/windows` (milestone AL16).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::IntoParams, utoipa::ToSchema))]
+pub struct AccountLimitsSyncWindowsQuery {
+    /// Only rows written after this time (the server's Unix milliseconds;
+    /// a pulling device sends the previous answer's `now_ms` less an
+    /// overlap). All rows when omitted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub changed_since: Option<i64>,
+}
+
+/// One latest-window row as stored, for a pulling device (milestone AL16).
+/// Unlike [`AccountLimitWindow`], which renders a window as shown at the
+/// response time (a rolled-over window reads 0 % and `unknown`), it carries
+/// the stored values, so a device merges exactly what the server merged. It
+/// holds no token, cookie or response body.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct AccountLimitSyncWindow {
+    /// `<agent>:<name>`.
+    pub account_id: String,
+    /// The agent's canonical spelling.
+    pub agent: String,
+    /// Who enforces the limit.
+    pub limit_provider: String,
+    /// The window's period.
+    pub window_kind: String,
+    /// `""` for the account-wide window.
+    pub scope: String,
+    /// The provider's name for the window.
+    pub label: Option<String>,
+    /// Used share, 0-100, as observed.
+    pub used_percent: Option<f64>,
+    /// Used amount in `unit`.
+    pub used: Option<f64>,
+    /// The limit in `unit`.
+    pub limit_value: Option<f64>,
+    /// The unit.
+    pub unit: Option<String>,
+    /// `ok`, `warning`, `limited` or `unknown`, as observed.
+    pub status: String,
+    /// Absolute reset time on the server's clock (Unix milliseconds).
+    pub reset_at_ms: Option<i64>,
+    /// Window length in seconds.
+    pub window_seconds: Option<i64>,
+    /// When it was observed, on the server's clock (Unix milliseconds).
+    pub observed_at_ms: i64,
+    /// The source.
+    pub source: String,
+    /// Header family or endpoint path, never a query string.
+    pub source_detail: Option<String>,
+    /// The device that observed it.
+    pub device_id: String,
+    /// The observation's ULID.
+    pub observation_id: String,
+    /// The observing device's `local_seq` of the observation, when the
+    /// server's history holds it.
+    pub local_seq: Option<i64>,
+    /// When the server last wrote the row (its Unix milliseconds).
+    pub updated_at_ms: i64,
+}
+
+/// `GET /account-limits/sync/windows` (milestone AL16).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct AccountLimitsSyncWindows {
+    /// The server's clock when it read the rows (Unix milliseconds).
+    pub now_ms: i64,
+    /// The rows written after `changed_since`.
+    pub windows: Vec<AccountLimitSyncWindow>,
 }
 
 /// SSE `window_updated`: a window changed or appeared.

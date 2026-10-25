@@ -1629,6 +1629,222 @@ async fn test_store_batch_is_one_transaction_on_both_backends() {
     exercise_batch_atomicity(&mut log, &postgres).await;
 }
 
+async fn latest_work_a(store: &AccountLimitStore<'_>, org: &str) -> WindowValues {
+    store.latest_windows(org, Some("claude:work-a")).await.expect("latest")[0]
+        .values
+        .clone()
+}
+
+/// Milestone AL16, on one backend: a device's own observations take the
+/// acknowledged skew (observation time and relative reset; an absolute reset
+/// stays), are re-merged against a pulled row of another device, later own
+/// observations are corrected when recorded, a pulled row without a history
+/// row takes the latest row only, and a device id binds to one client.
+async fn exercise_device_sync(log: &mut TestLog, db: &Database) {
+    let store = AccountLimitStore::new(db.pool());
+    let org = fresh("org-al16");
+    let own = "a16000000000000000000000000000d1";
+    const SKEW: i64 = -10 * MINUTE_MS;
+    let mine = |used: f64, raw: i64, reset: i64, basis: ResetBasis| {
+        let mut reading = observation(
+            "claude:work-a",
+            WindowKind::Rolling5h,
+            WindowStatus::Ok,
+            Some(used),
+            Some(reset),
+            raw,
+        );
+        reading.values.device_id = own.to_string();
+        reading.reset_basis = basis;
+        reading
+    };
+    // Recorded on a clock ten minutes fast, before any acknowledgement.
+    let relative = mine(
+        30.0,
+        NOW + 10 * MINUTE_MS,
+        NOW + 3 * HOUR_MS,
+        ResetBasis::Relative,
+    );
+    store
+        .record_observation(&org, &relative, None, NOW + 10 * MINUTE_MS)
+        .await
+        .expect("record");
+    // Another device's reading the server holds, observed (on the server's
+    // clock) five minutes before ours really was.
+    let mut pulled = observation(
+        "claude:work-a",
+        WindowKind::Rolling5h,
+        WindowStatus::Ok,
+        Some(55.0),
+        Some(NOW + 3 * HOUR_MS),
+        NOW - 5 * MINUTE_MS,
+    )
+    .values;
+    pulled.device_id = "a16000000000000000000000000000e2".to_string();
+    store.record_pulled_window(&org, &pulled, Some(7), NOW).await.expect("pull");
+    assert_eq!(
+        latest_work_a(&store, &org).await.device_id,
+        own,
+        "uncorrected, our reading looks ten minutes newer and wins"
+    );
+
+    // The server acknowledges our first batch with a -10 min skew.
+    store
+        .write_sync_cursor(
+            &org,
+            &ah_local_db::SyncCursorRow {
+                server_id: "hub".to_string(),
+                last_acked_local_seq: 1,
+                last_pulled_cursor: None,
+                clock_skew_ms: SKEW,
+                last_contact_at_ms: Some(NOW),
+            },
+            NOW,
+        )
+        .await
+        .expect("cursor");
+    store
+        .apply_acknowledged_skew(&org, own, 1, SKEW, NOW + 10 * MINUTE_MS)
+        .await
+        .expect("apply the skew");
+    let history = store
+        .history(
+            &org,
+            window_key("claude:work-a", WindowKind::Rolling5h),
+            None,
+            10,
+        )
+        .await
+        .expect("history");
+    let corrected = history
+        .iter()
+        .find(|row| row.observation.values.device_id == own)
+        .expect("our row");
+    assert_eq!(
+        corrected.observation.values.observed_at_ms, NOW,
+        "on the server's clock"
+    );
+    assert_eq!(
+        corrected.observation.values.reset_at_ms,
+        Some(NOW + 3 * HOUR_MS + SKEW),
+        "the relative reset moved with it"
+    );
+    assert_eq!(
+        corrected.observation.observed_at_raw_ms,
+        NOW + 10 * MINUTE_MS,
+        "raw kept"
+    );
+    assert_eq!(
+        latest_work_a(&store, &org).await.observation_id,
+        relative.values.observation_id,
+        "corrected, ours is still newer than the pulled reading"
+    );
+    // Applying the same skew again changes nothing.
+    store
+        .apply_acknowledged_skew(&org, own, 1, SKEW, NOW + 10 * MINUTE_MS)
+        .await
+        .expect("again");
+    let again = store
+        .history(
+            &org,
+            window_key("claude:work-a", WindowKind::Rolling5h),
+            None,
+            10,
+        )
+        .await
+        .expect("history");
+    assert_eq!(again, history, "idempotent");
+
+    // A later own observation is corrected when it is recorded; an absolute
+    // reset is the provider's clock and stays.
+    let absolute = mine(
+        31.0,
+        NOW + 12 * MINUTE_MS,
+        NOW + 4 * HOUR_MS,
+        ResetBasis::Absolute,
+    );
+    store
+        .record_observation(&org, &absolute, None, NOW + 12 * MINUTE_MS)
+        .await
+        .expect("record");
+    let now_latest = latest_work_a(&store, &org).await;
+    assert_eq!(now_latest.observation_id, absolute.values.observation_id);
+    assert_eq!(now_latest.observed_at_ms, NOW + 2 * MINUTE_MS);
+    assert_eq!(now_latest.reset_at_ms, Some(NOW + 4 * HOUR_MS));
+
+    // A newer pulled row without a history row takes the latest row only.
+    // (This device's clock reads ten minutes fast: its "now" is corrected
+    // by the skew before the future test.)
+    let mut refreshed = pulled.clone();
+    refreshed.observed_at_ms = NOW + 3 * MINUTE_MS;
+    refreshed.observation_id = ObservationId::generate(NOW + 3 * MINUTE_MS);
+    let outcome = store
+        .record_pulled_window(&org, &refreshed, None, NOW + 13 * MINUTE_MS)
+        .await
+        .expect("pull");
+    assert!(matches!(
+        outcome,
+        ah_local_db::RecordOutcome::Recorded {
+            appended_local_seq: None,
+            ..
+        }
+    ));
+    assert_eq!(
+        latest_work_a(&store, &org).await.observation_id,
+        refreshed.observation_id
+    );
+    assert_eq!(
+        store
+            .record_pulled_window(&org, &refreshed, None, NOW + 13 * MINUTE_MS)
+            .await
+            .expect("again"),
+        ah_local_db::RecordOutcome::AlreadyRecorded
+    );
+    // A re-merge keeps the other device's row without a history row.
+    store
+        .apply_acknowledged_skew(&org, own, 1, SKEW - 1_000, NOW + 13 * MINUTE_MS)
+        .await
+        .expect("re-merge");
+    assert_eq!(
+        latest_work_a(&store, &org).await.observation_id,
+        refreshed.observation_id
+    );
+    assert_eq!(store.own_clock_skew_ms(&org).await.expect("skew"), SKEW);
+
+    // Pending uploads after the acknowledged sequence.
+    let pending = store.pending_uploads(&org, own, 1, 500).await.expect("pending");
+    assert_eq!(pending.len(), 1);
+    assert_eq!(
+        pending[0].observation.values.observation_id,
+        absolute.values.observation_id
+    );
+
+    // Device binding.
+    let bound = store.bind_device_client(&org, own, "workstation-a", NOW).await.expect("bind");
+    assert_eq!(bound, ah_local_db::DeviceClientBinding::Bound);
+    assert_eq!(
+        store.bind_device_client(&org, own, "workstation-a", NOW).await.expect("bind"),
+        ah_local_db::DeviceClientBinding::Bound
+    );
+    assert_eq!(
+        store.bind_device_client(&org, own, "workstation-b", NOW).await.expect("bind"),
+        ah_local_db::DeviceClientBinding::BoundElsewhere("workstation-a".to_string())
+    );
+    let progress = store.device_ingest_progress(&org, own).await.expect("read").expect("row");
+    assert_eq!(progress.last_seen_at_ms, None, "the binding is not a batch");
+    log.record("device-side skew, pulled rows and the device binding");
+}
+
+#[tokio::test]
+async fn test_device_sync_skew_pull_and_binding_on_both_backends() {
+    let mut log = TestLog::new("account-limits-device-sync");
+    let dir = tempfile::tempdir().expect("tempdir");
+    let sqlite = open_sqlite(&dir.path().join("daemon.sqlite")).await;
+    exercise_device_sync(&mut log, &sqlite).await;
+    let postgres = open_postgres().await;
+    exercise_device_sync(&mut log, &postgres).await;
+}
+
 /// Milestone AL13: the browser collector's shared throttle accessor works on
 /// a daemon database where the chat-history store was never opened. The
 /// read finds no table and no window; an extension creates the table (the

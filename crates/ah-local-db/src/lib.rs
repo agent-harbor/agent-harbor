@@ -187,8 +187,9 @@ pub use account_limit_changes::{AccountLimitChange, AccountLimitChanges, ChangeO
 /// credential facts and collector bookkeeping
 /// (specs/Account-Limits-Dashboard.md).
 pub use account_limits::{
-    AccountLimitStore, CollectorExerciseState, CollectorStateRow, DeviceIngestProgress,
-    ImportReport, LatestChange, LatestWindowRow, LimitObservationRow, RecordOutcome, WindowKey,
+    AccountLimitStore, CollectorExerciseState, CollectorStateRow, DeviceClientBinding,
+    DeviceIngestProgress, ImportReport, LatestChange, LatestWindowRow, LimitObservationRow,
+    PulledWindowRow, REMERGE_CANDIDATES, RecordOutcome, SyncCursorRow, WindowKey,
 };
 /// Learned prompt-cache lifetime samples: the idle gap before a session-tied
 /// request on a `learned` cache surface and whether it read the cache, from

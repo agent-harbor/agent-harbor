@@ -83,7 +83,7 @@ wait-out, which today read the merged snapshot.
 | Provider API collectors                                 | ⚠     | AL12 (Claude) and AL12b (ChatGPT, Gemini) implemented: `anthropic.oauth_usage`, `openai_chatgpt.wham_usage` (with `ChatGPT-Account-Id`; `plan_type` is the plan) and `google_code_assist.retrieve_user_quota` (`loadCodeAssist`, then `retrieveUserQuota`; the tier is the plan), with their client headers, fixture scripting and never-refresh tests; a setup token is never sent (§ Provider sources). AL14 implemented `github_copilot.copilot_internal_user` (shape unconfirmed on the wire; `copilot_plan` is the plan; no token exchange) and `openrouter.key`, both serving OpenCode accounts, and the coverage table (`ah_account_limits::coverage`, § Coverage). The live checks wait for a re-pin. AL20 (DeepSeek, Kimi, Z.ai; deferrable) |
 | Browser collectors                                      | ⚠     | Claude (DOM) exists but is unverified; AL13 reworks it. The Gemini browser source was removed by AL12b: its request shape was not served by the provider, and Gemini is read by the Code Assist collector                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
 | Observation ingest endpoint and proxy buffer sink       | ⚠     | AL15 implemented (pulled ahead for AL2c): `POST /api/v1/account-limits/observations:batch` and sink (b) (`IngestBufferSink`); sandboxed launches record through it (AL2c). The `just` recipe leg and the live check have not run yet                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
-| Server sync (workstation daemons)                       | ☐      | AL16                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
+| Server sync (workstation daemons)                       | ⚠     | AL16 implemented: the device daemon's sync worker (`ah_rest_server::account_limits::sync`, started by `ah-cli`'s `daemon::account_limits_sync`) pushes in `local_seq` order, applies each acknowledged skew to its own rows and re-merges them, and pulls `GET /api/v1/account-limits/sync/windows`; a named per-client API key binds the device id it names (migration `20261025000300`); `sync_status` in the list, the SSE stream, the CLI note and the WebUI line. The live step on the operator's server and workstation is pending                                                                                                                                                                                                              |
 | Executor and remote-proxy reporting                     | ☐      | AL17                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
 | History retention tiers, history route, `--history`     | ☐      | AL18 (deferrable)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
 | Agent screens (the agents' own usage screens)           | ⚠     | AL19 implemented: `ah_account_limits::{variants, screens}` (the variant framework, the pure parsers and the collection-mode allow-lists), `raw-tls-mitm-launch --collection-mode`, the `agent_screen` collector in the daemon (off by default: `agent-screen-enabled`), `refused_requests` in the collector state, the fixture agent `mock-agent-usage`. The `just` recipe legs and the live step have not run yet                                                                                                                                                                                                                                                                                                                                    |
@@ -697,7 +697,9 @@ tables with their own keys:
   [Clock skew](#multi-device-synchronization)) and `last_contact_at_ms`.
 - `account_limit_sync_devices`, on the server: one row per
   `(org_id, device_id)`, holding `last_ingested_local_seq`, `clock_skew_ms`
-  (the smoothed estimate) and `last_seen_at_ms`.
+  (the smoothed estimate) and `last_seen_at_ms`. From AL16 it also holds
+  `client_name`, the named API key the device id is bound to (migration
+  `20261025000300`; see Multi-device synchronization).
 
 Both tables are created by AL1's migration and filled from AL15 on.
 
@@ -1621,6 +1623,7 @@ browser-enabled = false
 # The agent-screen collector (AL19) starts agent processes; opt-in on its own.
 agent-screen-enabled = false
 # Sync with a server from the [servers.<name>] catalog (see Multi-device).
+# Read from the user configuration only, and a catalog name, never a URL (AL16).
 sync-server = ""               # empty = no sync
 # Staleness-triggered refresh (AL25): a stale reading is refreshed through
 # the account's quota-free path, whether or not refresh-enabled is on.
@@ -2242,9 +2245,54 @@ Serves: AL-AREQ5.
   session, else the catalog entry's API key. The daemon calls:
   - `POST /api/v1/account-limits/observations:batch` with observations in
     `local_seq` order, since `last_acked_local_seq`;
-  - `GET /api/v1/account-limits?changed_since=<cursor>` to pull the merged
-    state, or a subscription to the server's SSE stream while it is
-    connected.
+  - `GET /api/v1/account-limits/sync/windows?changed_since=<cursor>` to pull
+    the merged state (AL16; see "As implemented" below).
+
+  **As implemented (AL16).** The worker is
+  `ah_rest_server::account_limits::sync::SyncWorker`, which `ah-cli`'s
+  `daemon::account_limits_sync` starts in every device daemon (never in a
+  server, like the refresh scheduler). Its rules:
+  - **Which server.** `credentials.account-limits.sync-server` is read from
+    the **user** configuration only, the file that also holds the
+    `[servers.<name>]` catalog it names, and is re-read before every round
+    (no restart). A repository's or project's configuration cannot set it:
+    it chooses where the operator's account names and usage go. A URL is
+    refused: only a catalog entry carries the server's credential.
+  - **Rounds.** Push every pending row in batches of at most 500, then
+    pull. A round runs every 5 s while the server answers; after a failure
+    the next one waits 1 s, 2 s, 4 s, … up to 30 s. A failed round leaves
+    the cursor where the last acknowledgement put it, so the next one pushes
+    from `last_acked_local_seq + 1` again; a replayed observation id is
+    stored once.
+  - **The pull** reads the server's _stored_ latest rows written after the
+    cursor, with each observation's `local_seq` in the server's history
+    (`AccountLimitSyncWindow`). The list route cannot serve it:
+    `GET /account-limits` renders a window as shown at the response time (a
+    rolled-over window reads 0 % and `unknown`), and merging rendered values
+    would store readings no device made. The next cursor is the answer's
+    `now_ms` less 60 s, because a writer stamps `updated_at_ms` before it
+    commits; a row served twice merges as a no-op. A pulled row of another
+    device with a `local_seq` is recorded as that device's observation; one
+    without (a duplicate that refreshed the server's row) takes the latest
+    row only. The device's own rows are not pulled back. The deliverable's
+    alternative, a subscription to the server's SSE stream, is not used: a
+    pull every 5 s keeps another device's reading within one round.
+  - **Device identity of a REST credential.** The server takes the device
+    from the credential, never from the payload: a named per-client API key
+    ([Self-Hosted-Fleet.md §3.3](Self-Hosted-Fleet.md)), or an `ah login`
+    session exchanged for one, names the client. The daemon names its device
+    id ([Executor-Enrollment.md §2.4.3](Executor-Enrollment.md)) in the
+    `X-AH-Device-Id` header; the first batch binds that id to the client
+    (`account_limit_sync_devices.client_name`, migration
+    `20261025000300_account_limit_sync_device_clients`), and a later batch
+    naming it under another client is refused `403 device_bound_elsewhere`.
+    A credential that names no client (the shared key, a per-user key, a
+    hosted session), a missing header and a malformed id are refused
+    `403 device_identity_required`. The binding is first-use: an operator
+    who reinstalls a machine under the same machine id keeps its key, and a
+    new key for an old device id needs the binding row removed on the
+    server.
+
 - **Executor → server.** A new `ExecutorControl` pull-RPC method,
   `ReportAccountLimitObservations { executor_id, batch }`, on the executor's
   QUIC connection (`crates/ah-executor-control-proto/src/lib.rs`
@@ -2292,6 +2340,28 @@ times on the server's clock, so that all of them pick the same latest row
 A device whose skew changes re-merges its own latest rows with the new
 value on the next acknowledgement, so its view converges to the server's
 within one sync round.
+
+**As implemented (AL16).** The server corrects a batch with its smoothed
+estimate including that batch's sample, and acknowledges with that value.
+The device gives its own rows of the acknowledged batch exactly that skew,
+so they carry the times the server stored, and the rows recorded after the
+batch the same skew as the best estimate until their own acknowledgement
+(`AccountLimitStore::apply_acknowledged_skew`: a row's correction is
+`observed_at_ms - observed_at_raw_ms`, a relative reset moves with it, an
+absolute one stays). It then re-merges each affected window from its
+history (the newest 500 rows that are not `future_skew`) and its latest row
+when another device observed it. Once a device has a sync cursor, the store
+corrects each of its own new observations by the cursor's skew when it
+records it, and every "future" test on the device compares against its own
+clock corrected by the same skew. A database with no cursor (a server, a
+device with no `sync-server`) stores its own observations as recorded.
+
+One divergence is accepted. A device's duplicate reading that only advanced
+its latest row (deduplication keeps it out of history) has no `local_seq`
+and is never pushed, so for up to the ten-minute deduplication period the
+device's row of that window can be newer, with the same values, than the
+server's. A re-merge drops it in favour of the reading the server also
+holds.
 
 **Merge rule** (the same pure function on the server and on every device:
 `ah_account_limits::merge::merge_key(row)`). Each candidate row gets a key,
@@ -2401,6 +2471,18 @@ row first.
 On reconnect it pushes from `last_acked_local_seq + 1` and pulls since its
 cursor. A device with no `sync-server` shows only local data and says so.
 
+**Sync status (AL16).** The daemon's list carries `sync_status`
+(`AccountLimitsSyncStatus`: `state` `local`, `connecting`, `connected` or
+`unreachable`; `server`, the catalog name; `last_sync_at_ms`;
+`unreachable_since_ms`, the first failure in a row; `reason` from a fixed
+vocabulary: `unreachable`, `refused`, `device_identity_required`,
+`not_configured`, `local_store`, never response text). A server's list, the
+CLI's offline reading and an older daemon's list omit it. The SSE stream
+sends a `sync_status` event when the state, the server, the reason or the
+outage start changes, and every 30 s while `connected`, so a client's "last
+sync 12s ago" stays near the truth; a daemon with no `sync-server` sends
+none (its `local` is in every list).
+
 **Avoiding duplicate polling.** The scheduler computes due times from the
 _merged_ windows (rule 5 of the adaptive interval). An account another
 device observed recently is therefore not polled again. The recommended
@@ -2430,6 +2512,7 @@ server alike:
 | `POST /account-limits/{account_id}/refresh` | Manual refresh. Body `{collectors?: [...], allow_browser?: bool}` (optional; `allow_browser` reserved until AL13). Answers `202 {refresh_id, accounts}`, or `409 {reason, until_ms, detail?}` with `reason` one of `backoff`, `host_cap`, `signed_out`, `invalid`, `no_collector`, `credential_unavailable`, `settings_invalid`; `no_collector` carries `detail: collectors_disabled` when a collector would serve the account but `credentials.account-limits.collectors` leaves its class out; `404` for an account not in the registry, `503` on a server (no scheduler). AL11                                                           |
 | `POST /account-limits/refresh`              | Manual refresh of all accounts, under the same pacing. Always `202 {refresh_id, accounts, skipped: [{account_id, reason, until_ms?, detail?}]}`. AL11                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
 | `POST /account-limits/observations:batch`   | Ingest from devices and proxies (see Multi-device). Answers `{acked_through_seq, clock_skew_ms}`. AL15                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
+| `GET /account-limits/sync/windows`          | The stored latest rows written after `changed_since` (the server's Unix ms), with each observation's `local_seq`: `{now_ms, windows: [AccountLimitSyncWindow]}`. What a synchronizing device pulls (see Multi-device, "As implemented"). A data endpoint of the `account-limits` source. AL16                                                                                                                                                                                                                                                                                                                                               |
 
 A fallback's row of `collectors[]` also carries its exercise (AL23, see
 [Collector health](#collector-health)): `last_exercise_outcome` (`agree`,
@@ -2582,7 +2665,10 @@ So, following
   carries `X-AH-Requested-With: webui`. A custom header forces a CORS
   preflight, which the daemon does not grant to other origins.
 - `observations:batch` accepts only:
-  - a validated REST credential bound to an enrolled device;
+  - a validated REST credential bound to a device: a named per-client API
+    key, or a session exchanged for one, with the `X-AH-Device-Id` header it
+    binds on first use (AL16; see Multi-device, "Device identity of a REST
+    credential");
   - the QUIC executor identity (through the RPC, not REST);
   - a proxy service token with the `account-limits:write` scope;
   - on the daemon, the session listener's session token, for proxy sink
@@ -2883,8 +2969,11 @@ The page shows:
   `window_updated` events in place. Polling every 60 s is the fallback when
   SSE is unavailable.
 - **Sync status (AL16).** A header line reads "Merged from server <name>, last sync
-  12s ago", or "Server unreachable since 13:02 — showing this device's
-  data".
+  12s ago", or "Server <name> unreachable since 13:02 — showing this device's
+  data", or "This device's data only (no sync server)"; nothing on a server.
+  The view model's `toSyncLine` words it, from the list's `sync_status` and
+  the SSE `sync_status` event. `ah credentials status` prints the same line
+  on stderr above the table (and in a `--watch` redraw), never into `--json`.
 - **Link from the Credentials page (AL7).** Each account row on the existing page
   links to its card here, and shows `limits_summary`.
 - **Sign-in notice.** A WebUI that has not signed in (`401

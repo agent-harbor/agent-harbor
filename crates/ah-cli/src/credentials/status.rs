@@ -566,6 +566,9 @@ impl WatchOutput {
         if let Some(note) = note {
             writeln!(out, "{note}").context("writing to stdout")?;
         }
+        if let Some(note) = sync_note(list) {
+            writeln!(out, "{note}").context("writing to stdout")?;
+        }
         write!(
             out,
             "{}",
@@ -745,7 +748,22 @@ async fn handle_frame(
             let known = state.as_mut().is_some_and(|list| apply_credentials_update(list, &update));
             redraw_after_update(connection, query, output, state, known).await?;
         }
-        // Events later milestones add (refresh_started, sync_status, …):
+        ah_rest_api_contract::ACCOUNT_LIMITS_SYNC_STATUS_EVENT => {
+            let status: ah_rest_api_contract::AccountLimitsSyncStatus =
+                serde_json::from_str(&frame.data).context("decoding a sync_status event")?;
+            if output.json {
+                return output.emit(
+                    ah_rest_api_contract::ACCOUNT_LIMITS_SYNC_STATUS_EVENT,
+                    &status,
+                );
+            }
+            // The note above the table (AL16) follows the state.
+            if let Some(list) = state.as_mut() {
+                list.sync_status = Some(status);
+                output.redraw(list, None)?;
+            }
+        }
+        // Events later milestones add (refresh_started, …):
         // passed through as they are in JSON, and ignored by the table.
         other => {
             if output.json && !other.is_empty() {
@@ -1307,6 +1325,11 @@ fn print_list(
         let text = serde_json::to_string_pretty(list).context("encoding the list")?;
         writeln!(out, "{text}").context("writing to stdout")?;
     } else {
+        // Where the merged state comes from (AL16), on stderr like the
+        // offline note, so the table on stdout stays the table.
+        if let Some(note) = sync_note(list) {
+            eprintln!("{note}");
+        }
         write!(
             out,
             "{}",
@@ -1411,6 +1434,47 @@ pub fn render_view(
     } else {
         render_table_with(list, terminal, held)
     }
+}
+
+/// The line above the view that says where the merged state comes from
+/// (spec § CLI and § WebUI dashboard, "Sync status"; milestone AL16): "Merged
+/// from server hub, last sync 12s ago", "Server hub unreachable since 13:02 —
+/// showing this device's data", or "This device's data only (no sync
+/// server)". `None` when the list carries no `sync_status` (a server, the
+/// offline reading, a daemon that predates AL16).
+pub fn sync_note(list: &AccountLimitsList) -> Option<String> {
+    let status = list.sync_status.as_ref()?;
+    let server = status.server.as_deref().unwrap_or("?");
+    let ago = |at_ms: i64| {
+        let elapsed = list.now_ms.saturating_sub(at_ms).max(0);
+        if elapsed < 60_000 {
+            format!("{}s ago", elapsed / 1000)
+        } else {
+            format!("{} ago", short_duration(elapsed))
+        }
+    };
+    Some(match status.state.as_str() {
+        "local" => "This device's data only (no sync server)".to_string(),
+        "connected" => match status.last_sync_at_ms {
+            Some(at) => format!("Merged from server {server}, last sync {}", ago(at)),
+            None => format!("Merged from server {server}"),
+        },
+        "unreachable" => {
+            let since = status
+                .unreachable_since_ms
+                .map(|at| format!(" since {}", local_clock(at, list.now_ms)))
+                .unwrap_or_default();
+            let reason = match status.reason.as_deref() {
+                Some("device_identity_required") => " (it refused this device's credential)",
+                Some("not_configured") => " (not in the [servers] catalog)",
+                _ => "",
+            };
+            format!(
+                "Server {server} unreachable{since}{reason} \u{2014} showing this device's data"
+            )
+        }
+        _ => format!("Connecting to server {server} \u{2014} showing this device's data"),
+    })
 }
 
 /// The table of spec § CLI. `terminal` fits it to the terminal and bolds the
@@ -2557,6 +2621,7 @@ mod tests {
         let list = AccountLimitsList {
             now_ms: NOW,
             accounts: vec![stale],
+            sync_status: None,
         };
         let view = render_details(&list, &HeldCells::default());
         assert!(
@@ -2932,6 +2997,7 @@ mod tests {
             &AccountLimitsList {
                 now_ms: NOW,
                 accounts: vec![waiting.clone()],
+                sync_status: None,
             },
             false,
         );
@@ -2955,6 +3021,7 @@ mod tests {
             &AccountLimitsList {
                 now_ms: NOW,
                 accounts: vec![sourceless],
+                sync_status: None,
             },
             false,
         );
@@ -3010,6 +3077,7 @@ mod tests {
                 &AccountLimitsList {
                     now_ms: NOW,
                     accounts,
+                    sync_status: None,
                 },
                 false,
             );
@@ -3129,6 +3197,7 @@ mod tests {
         AccountLimitsList {
             now_ms: NOW,
             accounts: vec![work_a, fresh, ci, team, grok, amp],
+            sync_status: None,
         }
     }
 
@@ -3188,6 +3257,7 @@ amp:main                       -     -           -          no limit source  unk
         let list = AccountLimitsList {
             now_ms: NOW,
             accounts: vec![account(vec![window("rolling_5h", "", "fresh")])],
+            sync_status: None,
         };
         let table = render_table(&list, false);
         assert!(
@@ -3213,7 +3283,8 @@ amp:main                       -     -           -          no limit source  unk
             render_table(
                 &AccountLimitsList {
                     now_ms: NOW,
-                    accounts: Vec::new()
+                    accounts: Vec::new(),
+                    sync_status: None,
                 },
                 false
             ),
@@ -3251,6 +3322,7 @@ amp:main                       -     -           -          no limit source  unk
         let list = AccountLimitsList {
             now_ms: NOW,
             accounts: vec![one],
+            sync_status: None,
         };
         let view = render_view(&list, false, &HeldCells::default(), true);
         for line in [
@@ -3272,6 +3344,7 @@ amp:main                       -     -           -          no limit source  unk
         let one = AccountLimitsList {
             now_ms: NOW,
             accounts: vec![list.accounts[0].clone()],
+            sync_status: None,
         };
         let view = render_view(&one, false, &HeldCells::default(), true);
         let expected = "\
@@ -3307,6 +3380,7 @@ claude:work-a
             &AccountLimitsList {
                 now_ms: NOW,
                 accounts: vec![fresh],
+                sync_status: None,
             },
             false,
             &HeldCells::default(),
@@ -3352,6 +3426,7 @@ claude:work-a
         let list = AccountLimitsList {
             now_ms: NOW,
             accounts: vec![account(vec![window("rolling_5h", "", "fresh")])],
+            sync_status: None,
         };
         let id = list.accounts[0].account_id.clone();
         let mut held = HeldCells::default();
@@ -3390,6 +3465,7 @@ claude:work-a
         let mut list = AccountLimitsList {
             now_ms: NOW,
             accounts: vec![account(vec![window("rolling_5h", "", "fresh")])],
+            sync_status: None,
         };
         let mut session = facts(Some("browser-session"));
         session.session_expires_at_ms = Some(NOW + 2 * DAY);
@@ -3455,6 +3531,7 @@ claude:work-a
         let mut list = AccountLimitsList {
             now_ms: NOW,
             accounts: vec![account(vec![window("rolling_5h", "", "fresh")])],
+            sync_status: None,
         };
         let mut changed = window("rolling_5h", "", "fresh");
         changed.used_percent = Some(90.0);

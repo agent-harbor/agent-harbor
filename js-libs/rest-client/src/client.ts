@@ -1775,6 +1775,7 @@ export class ApiClient {
     listen('credentials_updated');
     listen('refresh_started');
     listen('refresh_finished');
+    listen('sync_status');
     eventSource.onerror = () => {
       if (eventSource.readyState === EventSource.CLOSED) {
         console.error('Account limits stream closed');
