@@ -503,6 +503,31 @@ mod schema {
         pub snippets_per_hour: Option<u64>,
         /// Content bytes served per hour (`"2MiB"` or a bare integer).
         pub bytes_per_hour: Option<ByteCount>,
+        /// Result rows an agent session reads from a `postgres` endpoint per
+        /// hour. Endpoints only.
+        pub rows_per_hour: Option<u64>,
+    }
+
+    /// An endpoint's protocol
+    /// (mirrors `ah_config_types::data_sources::EndpointProtocol`).
+    #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+    #[serde(rename_all = "kebab-case")]
+    pub enum EndpointProtocol {
+        Postgres,
+        Mysql,
+        Redis,
+        Http,
+        Grpc,
+        Tls,
+    }
+
+    /// TLS on an endpoint's upstream connection
+    /// (mirrors `ah_config_types::data_sources::UpstreamTlsMode`).
+    #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+    #[serde(rename_all = "kebab-case")]
+    pub enum UpstreamTlsMode {
+        Verify,
+        Disable,
     }
 
     /// Whether a session may be granted a data source
@@ -541,6 +566,32 @@ mod schema {
         /// Whether a granted directory may be exposed read-write (default
         /// `false`). Directories only.
         pub writable: Option<bool>,
+        /// An endpoint's protocol (`postgres`, `http`, `grpc`, `tls`).
+        /// Endpoints only, and only from the user's own layers.
+        pub protocol: Option<EndpointProtocol>,
+        /// Where an endpoint's broker connects, never a credential.
+        /// Endpoints only, and only from the user's own layers.
+        pub upstream: Option<String>,
+        /// The credential the broker presents upstream, as a reference
+        /// (`vault:<name>`), never a value. Endpoints only.
+        pub credential: Option<String>,
+        /// TLS on the broker's upstream connection. Endpoints only.
+        pub upstream_tls: Option<UpstreamTlsMode>,
+        /// An extra trust anchor (absolute path to a PEM file) for the
+        /// upstream's certificate. Endpoints only.
+        pub upstream_ca: Option<String>,
+        /// For `http` and `grpc` endpoints: the header that carries the
+        /// credential (default `authorization`).
+        pub auth_header: Option<String>,
+        /// Refuse every operation that may write (default `true`).
+        /// Inspectable endpoints only (not `tls`).
+        pub read_only: Option<bool>,
+        /// Glob allowlist of the operations admitted without approval.
+        /// Inspectable endpoints only.
+        pub allowed_operations: Option<Vec<String>>,
+        /// Let a human approve an operation outside the allowlist (default
+        /// `false`). Inspectable endpoints only.
+        pub allow_dynamic: Option<bool>,
     }
 
     /// The protocol a custom LLM provider speaks

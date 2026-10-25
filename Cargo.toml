@@ -121,6 +121,8 @@ members = [
   "crates/ah-domain-types",
   # Egress broker — agent-requests-a-domain ask→approve→grant (Egress-Broker spec)
   "crates/ah-egress-broker",
+  # Authenticated endpoints — per-session protocol-aware brokers (SDS10)
+  "crates/ah-endpoint-broker",
   "crates/ah-enroll-config",
   # Tier-3 macOS EndpointSecurity AUTH_EXEC observer (SBI macOS SIP-off M3)
   "crates/ah-es-observer",
@@ -502,6 +504,7 @@ ah-devcontainer = { path = "./crates/ah-devcontainer" }
 ah-device-id = { path = "./crates/ah-device-id" }
 ah-domain-types = { path = "./crates/ah-domain-types" }
 ah-egress-broker = { path = "./crates/ah-egress-broker" }
+ah-endpoint-broker = { path = "./crates/ah-endpoint-broker" }
 ah-enroll-config = { path = "./crates/ah-enroll-config" }
 ah-es-observer = { path = "./crates/ah-es-observer" }
 ah-execution-profiles = { path = "./crates/ah-execution-profiles" }

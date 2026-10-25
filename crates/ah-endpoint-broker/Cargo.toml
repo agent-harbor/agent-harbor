@@ -1,0 +1,66 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+[package]
+name = "ah-endpoint-broker"
+description = "Per-session protocol-aware brokers for authenticated endpoints: the harness holds the credential, the agent sends the queries (Sensitive Data Sources SDS10)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[lib]
+name = "ah_endpoint_broker"
+path = "src/lib.rs"
+
+[features]
+# A test-owned PostgreSQL cluster that requires passwords (SCRAM, md5 and
+# cleartext roles), for this crate's tests and the daemon's.
+test-support = ["dep:tempfile"]
+
+[dependencies]
+ah-config-types = { workspace = true }
+async-trait = { workspace = true }
+base64 = { workspace = true }
+bytes = "1"
+getrandom = "0.3"
+hex = { workspace = true }
+hmac = "0.12"
+http = "1"
+http-body = "1"
+http-body-util = "0.1"
+hyper = { version = "1.5", features = ["client", "server", "http1", "http2"] }
+hyper-util = { version = "0.1", features = [
+  "tokio",
+  "server",
+  "server-auto",
+  "http1",
+  "http2",
+] }
+md-5 = "0.10"
+rustls = { workspace = true, features = ["std", "tls12", "ring"] }
+rustls-native-certs = { workspace = true }
+rustls-pemfile = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+tempfile = { workspace = true, optional = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tokio-rustls = { version = "0.26", default-features = false, features = [
+  "logging",
+  "tls12",
+  "ring",
+] }
+tracing = { workspace = true }
+zeroize = "1.8"
+
+[dev-dependencies]
+ah-endpoint-broker = { path = ".", features = ["test-support"] }
+rcgen = { workspace = true }
+sqlx = { version = "0.8", default-features = false, features = [
+  "runtime-tokio",
+  "postgres",
+] }
+tempfile = { workspace = true }

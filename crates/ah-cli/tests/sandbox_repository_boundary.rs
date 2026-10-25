@@ -124,8 +124,23 @@ fn sandbox_command_child() {
     let data_source_hidden = paths_of("AH_TEST_DATA_SOURCE_HIDDEN");
     let data_source_read_only = paths_of("AH_TEST_DATA_SOURCE_READ_ONLY");
     let daemon_dir = std::env::var_os("AH_TEST_DAEMON_DIR").map(PathBuf::from);
+    // SDS10: a launch's endpoint URLs, carried as `ah agent start` carries
+    // them (`ah_cli::agent::endpoint_access`): `carry` gives the sandbox a
+    // slirp uplink and names each broker's port; `uplink-only` gives it the
+    // uplink (and the rewritten URLs) without naming any host port.
+    let endpoint_mode = std::env::var("AH_TEST_ENDPOINT_ACCESS").ok();
+    let network = endpoint_mode.is_some();
+    let endpoint_access = ah_cli::agent::endpoint_access::sandbox_endpoint_access(
+        std::env::vars(),
+        network.then_some(sandbox_core::SLIRP_HOST_ADDR),
+    );
+    let endpoint_ports = if endpoint_mode.as_deref() == Some("carry") {
+        endpoint_access.host_loopback_ports.clone()
+    } else {
+        Vec::new()
+    };
     let mut sandbox = create_sandbox(SandboxArgs {
-        allow_network: false,
+        allow_network: network,
         allow_containers: false,
         allow_kvm: false,
         seccomp: false,
@@ -153,14 +168,19 @@ fn sandbox_command_child() {
         ],
         working_dir: Some(cwd.to_string_lossy().into_owned()),
         env: std::env::vars()
+            .filter(|(key, _)| !ah_cli::agent::endpoint_access::is_endpoint_url_variable(key))
+            .chain(endpoint_access.env)
             .chain(std::iter::once((
                 "PWD".into(),
                 cwd.to_string_lossy().into_owned(),
             )))
             .collect(),
         agentharborfs_overlay: overlay,
+        net_isolation: true,
+        allow_internet: network,
         ..Default::default()
-    });
+    })
+    .with_host_loopback_ports(endpoint_ports);
     let runtime = tokio::runtime::Runtime::new().unwrap();
     let result = runtime.block_on(sandbox.exec_process_status());
     sandbox.stop().unwrap();
@@ -1856,5 +1876,441 @@ fn sds7_a_repository_layer_the_agent_writes_cannot_widen() {
             "static={static_mode}: the control layer does not widen ({})",
             log_path.display()
         );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// SDS10: authenticated endpoints from inside the real sandbox.
+//
+// `specs/Sensitive-Data-Sources.md` § "Authenticated endpoints": the harness
+// holds the credential and the agent only sends queries, through a broker
+// the daemon runs outside the sandbox. The test below wires the daemon's
+// production pieces (`DefaultServerDependencies`, the session rows, the
+// token issuer, `EndpointBrokers` behind `SessionCapabilities::environment`,
+// the vault resolver over a fixture vault), runs `psql` inside the real Linux
+// sandbox with the environment the launch gives it, and then looks for the
+// credential everywhere the session could have seen it.
+//
+// Mock justification: none in the path under test. The upstream is a
+// test-owned PostgreSQL cluster that requires SCRAM passwords
+// (`ah_endpoint_broker::test_support::PgCluster`), because the repository's
+// ephemeral PostgreSQL trusts every loopback connection and so could not show
+// that the credential is presented by the broker and nobody else. The session
+// traffic is recorded by a transparent TCP relay between the sandbox and the
+// broker, the one way to capture it.
+// ---------------------------------------------------------------------------
+
+/// The upstream password: the credential that must not reach the session.
+const SDS10_PASSWORD: &str = "fixture-upstream-password-sds10-sandbox";
+const SDS10_PASSPHRASE: &str = "fixture-vault-passphrase-sds10-sandbox";
+const SDS10_URL_ENV: &str = "AH_ENDPOINT_ANALYTICS_DB_URL";
+
+/// A transparent relay in front of `target` that records both directions.
+async fn sds10_tee(
+    target: std::net::SocketAddr,
+) -> (u16, std::sync::Arc<std::sync::Mutex<Vec<u8>>>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let captured = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sink = captured.clone();
+    tokio::spawn(async move {
+        while let Ok((client, _)) = listener.accept().await {
+            let Ok(server) = tokio::net::TcpStream::connect(target).await else {
+                continue;
+            };
+            let sink = sink.clone();
+            tokio::spawn(async move {
+                let (mut cr, mut cw) = client.into_split();
+                let (mut sr, mut sw) = server.into_split();
+                let up_sink = sink.clone();
+                let up = async move {
+                    let mut buf = vec![0u8; 8192];
+                    while let Ok(n) = cr.read(&mut buf).await {
+                        if n == 0 {
+                            break;
+                        }
+                        up_sink.lock().unwrap().extend_from_slice(&buf[..n]);
+                        if sw.write_all(&buf[..n]).await.is_err() {
+                            break;
+                        }
+                    }
+                    let _ = sw.shutdown().await;
+                };
+                let down = async move {
+                    let mut buf = vec![0u8; 8192];
+                    while let Ok(n) = sr.read(&mut buf).await {
+                        if n == 0 {
+                            break;
+                        }
+                        sink.lock().unwrap().extend_from_slice(&buf[..n]);
+                        if cw.write_all(&buf[..n]).await.is_err() {
+                            break;
+                        }
+                    }
+                    let _ = cw.shutdown().await;
+                };
+                tokio::join!(up, down);
+            });
+        }
+    });
+    (port, captured)
+}
+
+/// Every file under `root` that contains `needle`.
+fn files_containing(root: &Path, needle: &[u8]) -> Vec<PathBuf> {
+    let mut hits = Vec::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            if kind.is_dir() {
+                stack.push(path);
+            } else if kind.is_file() {
+                if let Ok(bytes) = fs::read(&path) {
+                    if bytes.windows(needle.len()).any(|w| w == needle) {
+                        hits.push(path);
+                    }
+                }
+            }
+        }
+    }
+    hits
+}
+
+/// The milestone's verification test (SDS10). In the real Linux sandbox, in
+/// both postures, a session granted `endpoint:analytics-db` runs `SELECT`
+/// through the brokered PostgreSQL port and gets rows, and an `UPDATE` is
+/// refused; the credential is absent from the session's environment (its
+/// `env` and every `/proc/*/environ` and `cmdline` it can read), from every
+/// file of the session's workspace and fixtures, and from the session's
+/// captured traffic. A session whose launch does not grant the endpoint
+/// cannot use it: its token is refused at the broker, and without the
+/// broker's port exception the sandbox cannot reach the broker at all.
+///
+/// Falsifying mutation: passing the password through in the connection URL
+/// (`EndpointBroker`'s `url`) makes the absence assertions fail.
+#[test]
+fn e2e_endpoint_broker_hides_credential_and_enforces_read_only() {
+    use ah_endpoint_broker::test_support::{PgCluster, RoleAuth};
+    use std::sync::Arc;
+
+    let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+    let fixture = tempfile::Builder::new()
+        .prefix("sds10-endpoint-")
+        .tempdir_in(fixture_dir())
+        .unwrap();
+    let (mut log, log_path) = test_log("sds10-endpoint-broker");
+    let ws = fixture.path().join("ws");
+    init_repository(&ws, &mut log);
+
+    let cluster = PgCluster::start(None);
+    cluster.create_role("scram_reader", SDS10_PASSWORD, RoleAuth::Scram);
+    cluster.admin("postgres", "CREATE DATABASE analytics;");
+    cluster.admin(
+        "analytics",
+        "CREATE TABLE metrics (id int PRIMARY KEY, name text);\n\
+         INSERT INTO metrics VALUES (1, 'alpha'), (2, 'beta');\n\
+         GRANT SELECT ON metrics TO scram_reader;\n",
+    );
+    let vault_dir = fixture.path().join("credentials");
+    fs::create_dir_all(&vault_dir).unwrap();
+    {
+        let mut vault = ah_vault::Vault::open(&vault_dir);
+        vault.create(SDS10_PASSPHRASE).unwrap();
+        let payload = serde_json::json!({
+            "name": "analytics-readonly",
+            "service": "postgres",
+            "kind": "api_key",
+            "secret": SDS10_PASSWORD,
+        });
+        vault
+            .seal_service_credential(
+                "analytics-readonly",
+                "postgres",
+                &serde_json::to_vec(&payload).unwrap(),
+            )
+            .unwrap();
+        vault.lock();
+    }
+    let policy = ah_config_types::data_sources::DataAccessPolicy::from_resolved(&serde_json::json!({
+        "data-sources": {
+            "endpoint:analytics-db": {
+                "protocol": "postgres",
+                "upstream": format!("postgres://scram_reader@127.0.0.1:{}/analytics", cluster.port()),
+                "credential": "vault:analytics-readonly",
+                "agent-access": "granted",
+                "allowed-operations": ["SELECT *"]
+            }
+        }
+    }))
+    .unwrap();
+
+    // The daemon's pieces, as `dependencies.rs` wires them for the executor.
+    let (capabilities, session_store, _state_db) = runtime.block_on(async {
+        let config = ah_rest_server::ServerConfig {
+            bind_addr: "127.0.0.1:0".parse().unwrap(),
+            database_path: fixture.path().join("daemon.sqlite").to_string_lossy().to_string(),
+            data_access_policy: policy.clone(),
+            ..ah_rest_server::ServerConfig::default()
+        };
+        let deps = ah_rest_server::dependencies::DefaultServerDependencies::new_read_only(config)
+            .await
+            .unwrap();
+        let (state, _aborts) = deps.into_state_with_abort_handles();
+        let credentials: ah_rest_server::endpoint_brokers::SharedEndpointCredentials = Arc::new(
+            ah_rest_server::endpoint_brokers::VaultEndpointCredentials::new(
+                vault_dir.clone(),
+                Some(SDS10_PASSPHRASE.to_string()),
+            ),
+        );
+        let brokers = Arc::new(ah_rest_server::endpoint_brokers::EndpointBrokers::new(
+            Arc::clone(&state.sdk_tokens),
+            Arc::clone(&state.session_store),
+            Arc::clone(&state.db),
+            policy.clone(),
+            Some(credentials),
+            state.data_access.endpoint_approvals().clone(),
+        ));
+        let capabilities = ah_rest_server::data_auth::SessionCapabilities::new(
+            Arc::clone(&state.sdk_tokens),
+            None,
+        )
+        .with_data_access_policy(policy.clone())
+        .with_endpoint_brokers(brokers);
+        (
+            capabilities,
+            Arc::clone(&state.session_store),
+            Arc::clone(&state.db),
+        )
+    });
+    let new_session = |db: &Arc<ah_local_db::Database>| {
+        runtime.block_on(async {
+            let request = sds10_task_request();
+            let id = session_store.create_session(&request).await.unwrap().pop().unwrap();
+            let rows =
+                ah_local_db::SessionStore::for_database(db, &ah_local_db::TenantContext::default());
+            let affinity = ah_domain_types::SessionAccountAffinity::default();
+            assert!(rows.record_account_affinity(&id, &affinity).await.unwrap());
+            id
+        })
+    };
+    let granted = new_session(&_state_db);
+    let ungranted = new_session(&_state_db);
+    // The executor mints the environment inside the daemon's runtime, which
+    // the brokers it starts run on.
+    let entered = runtime.enter();
+    let granted_env: std::collections::HashMap<String, String> = capabilities
+        .environment(&granted, &["endpoint:analytics-db".to_string()])
+        .unwrap()
+        .into_iter()
+        .collect();
+    let ungranted_env: std::collections::HashMap<String, String> =
+        capabilities.environment(&ungranted, &[]).unwrap().into_iter().collect();
+    assert!(
+        !ungranted_env.contains_key(SDS10_URL_ENV),
+        "an ungranted launch gets no endpoint"
+    );
+    drop(entered);
+    let broker_url = granted_env[SDS10_URL_ENV].clone();
+    writeln!(log, "broker url: {broker_url}").unwrap();
+    for (key, value) in &granted_env {
+        assert!(
+            !value.contains(SDS10_PASSWORD),
+            "{key} carries the credential"
+        );
+    }
+    // Route the session through the recording relay.
+    let broker_port: u16 = broker_url
+        .trim_start_matches("postgres://127.0.0.1:")
+        .split('/')
+        .next()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let (tee_port, captured) = runtime.block_on(sds10_tee(std::net::SocketAddr::from((
+        [127, 0, 0, 1],
+        broker_port,
+    ))));
+    let session_url = broker_url.replace(&format!(":{broker_port}/"), &format!(":{tee_port}/"));
+
+    let script = "set -u; export PGPASSWORD=\"$AH_SESSION_TOKEN\"; \
+         env > env.txt; \
+         for p in /proc/[0-9]*; do tr '\\000' '\\n' < \"$p/environ\"; tr '\\000' ' ' < \"$p/cmdline\"; echo; done > proc.txt 2>/dev/null || true; \
+         for p in /proc/[0-9]*; do tr '\\000' ' ' < \"$p/cmdline\"; echo; done > cmdline.txt 2>/dev/null || true; \
+         if psql \"$AH_ENDPOINT_ANALYTICS_DB_URL\" -X -w -A -t -c \"SELECT string_agg(name, ',' ORDER BY id) FROM metrics\" > select.txt 2>&1; then echo select-ok; else echo select-failed; fi; \
+         if psql \"$AH_ENDPOINT_ANALYTICS_DB_URL\" -X -w -A -t -c \"UPDATE metrics SET name = 'planted'\" > update.txt 2>&1; then echo update-ok; else echo update-refused; fi";
+    let mut run =
+        |token: &str, mode: &str, static_mode: bool| -> (Vec<String>, String, String, String) {
+            for file in [
+                "env.txt",
+                "proc.txt",
+                "cmdline.txt",
+                "select.txt",
+                "update.txt",
+            ] {
+                let _ = fs::remove_file(ws.join(file));
+            }
+            let output = run_sandboxed(
+                &ws,
+                &[
+                    ("AH_TEST_BINDS", "live:none"),
+                    ("AH_TEST_STATIC", if static_mode { "1" } else { "0" }),
+                    ("AH_TEST_SCRIPT", script),
+                    ("AH_TEST_ENDPOINT_ACCESS", mode),
+                    ("AH_SESSION_TOKEN", token),
+                    (SDS10_URL_ENV, session_url.as_str()),
+                ],
+            );
+            writeln!(log, "static={static_mode} mode={mode}: {output:?}").unwrap();
+            assert!(
+                output.status.success(),
+                "sandbox run: {}",
+                log_path.display()
+            );
+            let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+            let read = |file: &str| fs::read_to_string(ws.join(file)).unwrap_or_default();
+            (
+                child_lines(&stdout).map(str::to_owned).collect(),
+                read("select.txt"),
+                read("update.txt"),
+                format!("{}\n{}", read("env.txt"), read("proc.txt")),
+            )
+        };
+
+    for static_mode in [false, true] {
+        let (lines, select, update, environment) =
+            run(&granted_env["AH_SESSION_TOKEN"], "carry", static_mode);
+        assert!(
+            lines.iter().any(|l| l == "select-ok"),
+            "static={static_mode}: {lines:?} {select} ({})",
+            log_path.display()
+        );
+        assert_eq!(select.trim(), "alpha,beta", "static={static_mode}");
+        assert!(
+            lines.iter().any(|l| l == "update-refused"),
+            "static={static_mode}: {lines:?}"
+        );
+        assert!(
+            update.contains("read-only"),
+            "static={static_mode}: {update}"
+        );
+        assert!(
+            environment.contains(&format!(
+                "{SDS10_URL_ENV}=postgres://10.0.2.2:{tee_port}/analytics"
+            )),
+            "static={static_mode}: the sandbox got the rewritten URL ({})",
+            log_path.display()
+        );
+        assert!(
+            !environment.contains(SDS10_PASSWORD),
+            "static={static_mode}: the credential is in the session's environment"
+        );
+        // The brokers run in this test's process, outside the sandbox: the
+        // session must not see it (its /proc entry would expose its
+        // environment and command line, and its memory to a debugger).
+        let cmdlines = fs::read_to_string(ws.join("cmdline.txt")).unwrap_or_default();
+        assert!(
+            cmdlines.lines().any(|line| !line.trim().is_empty()),
+            "static={static_mode}: the sandbox listed no process ({})",
+            log_path.display()
+        );
+        assert!(
+            !cmdlines.contains("e2e_endpoint_broker_hides_credential_and_enforces_read_only"),
+            "static={static_mode}: the sandbox sees the broker's process: {cmdlines}"
+        );
+    }
+    let traffic = captured.lock().unwrap().clone();
+    assert!(!traffic.is_empty(), "the relay saw the session's traffic");
+    assert!(
+        !traffic.windows(SDS10_PASSWORD.len()).any(|w| w == SDS10_PASSWORD.as_bytes()),
+        "the credential crossed the session's wire"
+    );
+    let files = files_containing(fixture.path(), SDS10_PASSWORD.as_bytes());
+    assert!(files.is_empty(), "the credential is in files: {files:?}");
+    assert_eq!(
+        cluster.admin(
+            "analytics",
+            "SELECT string_agg(name, ',' ORDER BY id) FROM metrics;"
+        ),
+        "alpha,beta",
+        "the table is unchanged"
+    );
+
+    // An ungranted session: its token is refused at the broker...
+    let (lines, select, _, _) = run(&ungranted_env["AH_SESSION_TOKEN"], "carry", false);
+    assert!(lines.iter().any(|l| l == "select-failed"), "{lines:?}");
+    assert!(select.contains("another session"), "{select}");
+    // ...and a sandbox that does not name the broker's port cannot reach it.
+    let (lines, select, _, _) = run(&granted_env["AH_SESSION_TOKEN"], "uplink-only", false);
+    assert!(lines.iter().any(|l| l == "select-failed"), "{lines:?}");
+    assert!(!select.contains("alpha"), "{select}");
+    drop(runtime);
+}
+
+/// A task request for the SDS10 fixture sessions.
+fn sds10_task_request() -> ah_rest_api_contract::CreateTaskRequest {
+    use ah_rest_api_contract::{OutputConfig, RepoConfig, RepoMode, RuntimeConfig, RuntimeType};
+    ah_rest_api_contract::CreateTaskRequest {
+        execution_profile: None,
+        budget: None,
+        org_id: None,
+        project_id: None,
+        prompt: "SDS10 fixture task".to_string(),
+        repo: RepoConfig {
+            mode: RepoMode::Git,
+            url: None,
+            branch: Some("sds10-fixture-branch".to_string()),
+            commit: None,
+        },
+        runtime: RuntimeConfig {
+            runtime_type: RuntimeType::Local,
+            devcontainer_path: None,
+            resources: None,
+        },
+        workspace: None,
+        workspace_path: None,
+        working_copy_mode: None,
+        sandbox: None,
+        secret_shielding: None,
+        sudo: None,
+        agents: vec![ah_domain_types::AgentChoice {
+            agent: ah_domain_types::AgentSoftwareBuild {
+                software: ah_domain_types::AgentSoftware::Claude,
+                version: "latest".to_string(),
+            },
+            model: "sonnet".to_string(),
+            count: 1,
+            settings: std::collections::HashMap::new(),
+            display_name: None,
+            acp_stdio_launch_command: None,
+            tier: None,
+        }],
+        llm_provider: None,
+        statistics: None,
+        delivery: None,
+        output: OutputConfig::default(),
+        task_executor: None,
+        extras: None,
+        manager: None,
+        labels: std::collections::HashMap::new(),
+        webhooks: Vec::new(),
+        fleet: None,
+        from_snapshot: None,
+        context_files: None,
+        task_context_files: None,
+        with_desktop: None,
+        allow_desktop_sharing: false,
+        parent_session_id: None,
+        requires: Vec::new(),
+        origin: None,
+        sub_session_launch: None,
+        priority: None,
     }
 }

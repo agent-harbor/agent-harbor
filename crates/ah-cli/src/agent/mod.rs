@@ -15,6 +15,7 @@ pub mod crash_recovery;
 pub mod credential_selection;
 pub mod data_source_grant;
 pub mod devcontainer_session_launcher;
+pub mod endpoint_access;
 pub mod enroll;
 pub mod evidence;
 pub mod extras_entitlement;

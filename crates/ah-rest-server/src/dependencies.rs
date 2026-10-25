@@ -4321,6 +4321,29 @@ impl DefaultServerDependencies {
         // handlers (task creation, subscriptions) and the executor (clones,
         // process starts, credential release) both count into it.
         let side_effects: Arc<crate::side_effects::SideEffectCounters> = Arc::default();
+        // SDS10: the brokers of granted endpoint sources, and the Approval Bus
+        // registries their dynamic operations park on (answered through the
+        // human-UI routes of `DataAccess`).
+        let endpoint_approvals = crate::endpoint_brokers::EndpointApprovalBridge::new();
+        let endpoint_credentials = config.endpoint_credentials.clone().or_else(|| {
+            let registry = config.credential_registry.as_ref()?;
+            let dir = registry.storage_dir().ok()?;
+            Some(
+                Arc::new(crate::endpoint_brokers::VaultEndpointCredentials::from_environment(dir))
+                    as crate::endpoint_brokers::SharedEndpointCredentials,
+            )
+        });
+        let endpoint_brokers = Arc::new(
+            crate::endpoint_brokers::EndpointBrokers::new(
+                Arc::clone(&sdk_tokens),
+                Arc::clone(&background_session_store) as Arc<dyn SessionStore>,
+                Arc::clone(&background_db),
+                config.data_access_policy.clone(),
+                endpoint_credentials,
+                endpoint_approvals.clone(),
+            )
+            .with_approval_timeout(config.endpoint_approval_timeout),
+        );
         let (task_controller, executor_abort_handle): (
             Option<Arc<dyn TaskController>>,
             Option<tokio::task::AbortHandle>,
@@ -4358,7 +4381,8 @@ impl DefaultServerDependencies {
                     Arc::clone(&sdk_tokens),
                     config.session_listener_addr,
                 )
-                .with_data_access_policy(config.data_access_policy.clone()),
+                .with_data_access_policy(config.data_access_policy.clone())
+                .with_endpoint_brokers(Arc::clone(&endpoint_brokers)),
             )
             .with_handoff_feedback_relay(feedback_relay)
             .with_side_effects(Arc::clone(&side_effects));
@@ -4560,12 +4584,16 @@ impl DefaultServerDependencies {
                  passkey is unavailable until it is fixed or removed"
             );
         }
-        let data_access = Arc::new(crate::data_access::DataAccess::new(
-            config.data_access_policy.clone(),
-            step_up_factors,
-            ah_user_presence::SystemUserPresence::shared(),
-            data_access_alerts,
-        ));
+        endpoint_brokers.set_alerts(Arc::clone(&data_access_alerts));
+        let data_access = Arc::new(
+            crate::data_access::DataAccess::new(
+                config.data_access_policy.clone(),
+                step_up_factors,
+                ah_user_presence::SystemUserPresence::shared(),
+                data_access_alerts,
+            )
+            .with_endpoint_approvals(endpoint_approvals),
+        );
         // Every session's prompt-cache warmth estimate (Inbox Prioritization
         // M2): fed by the session store's events, the learned-lifetime
         // samples and the account plan states of this database. Neither is

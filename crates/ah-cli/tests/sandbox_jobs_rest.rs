@@ -12,6 +12,15 @@
 //! launches jobs into real `ah sandbox` sandboxes. The raw REST calls go
 //! to that same daemon.
 //!
+//! The harness fails closed on the host's own state. Every `ah` it runs gets a
+//! fixture `HOME` (with `XDG_DATA_HOME` and `XDG_CONFIG_HOME` inside it), so a
+//! default path resolves inside the test, and the snapshot daemon socket of
+//! this checkout's own daemon (never the machine-wide `/run/agentharborfsd`,
+//! whose daemon would snapshot the host's datasets). It refuses to run when it
+//! cannot pin that socket, and every test ends with [`Harness::assert_no_leak`]:
+//! nothing may appear under the fixture home's default daemon state, and no new
+//! `ah_snapshot_branch` snapshot may appear on the host.
+//!
 //! Each test writes its full diagnostic trail to a unique log file under
 //! `target/test-logs/sandbox_jobs_rest/`; on failure the path is printed.
 
@@ -41,6 +50,10 @@ struct Harness {
     log: std::fs::File,
     client: reqwest::Client,
     base: Option<String>,
+    /// The snapshot daemon socket every `ah` here is pinned to.
+    snapshots_socket: String,
+    /// The host's `ah_snapshot_branch` snapshots when the test started.
+    snapshots_before: Option<Vec<String>>,
 }
 
 impl Harness {
@@ -48,7 +61,7 @@ impl Harness {
         // Short /tmp path: the daemon's Unix sockets live under it.
         let tmp = tempfile::Builder::new().prefix("ah-sbj-").tempdir_in("/tmp").unwrap();
         let root = tmp.path().to_path_buf();
-        for d in ["ah-home", "work"] {
+        for d in ["ah-home", "work", "home/.local/share", "home/.config"] {
             std::fs::create_dir_all(root.join(d)).unwrap();
         }
         let log_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -60,6 +73,7 @@ impl Harness {
             .prefix("ah-sbj-state-")
             .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
             .unwrap();
+        let snapshots_socket = isolated_snapshots_socket();
         Self {
             _tmp: tmp,
             state,
@@ -68,6 +82,8 @@ impl Harness {
             log,
             client: reqwest::Client::builder().no_proxy().build().unwrap(),
             base: None,
+            snapshots_socket,
+            snapshots_before: host_branch_snapshots(),
         }
     }
 
@@ -94,10 +110,55 @@ impl Harness {
         self.state.path().join("daemon.sqlite")
     }
 
+    /// The fixture `HOME` every `ah` here runs with.
+    fn home(&self) -> PathBuf {
+        self.root.join("home")
+    }
+
+    /// Fail if the run reached the host's own state: a daemon database (or
+    /// anything else) under the fixture home's default Agent Harbor data
+    /// directory, which only a launcher that fell back to defaults writes, or
+    /// a new `ah_snapshot_branch` snapshot on the host.
+    fn assert_no_leak(&mut self) {
+        // The daemon writes its log under the default data directory whatever
+        // its database path (issues/2026-10-25-the-daemon-log-ignores-the-
+        // daemons-isolated-state.org); that is the one file allowed there.
+        let default_state = self.home().join(".local/share/agent-harbor");
+        let listing = Command::new("find")
+            .arg(&default_state)
+            .args(["-type", "f"])
+            .output()
+            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+            .unwrap_or_default();
+        let unexpected: Vec<&str> = listing
+            .lines()
+            .filter(|path| {
+                let name = Path::new(path).file_name().and_then(|n| n.to_str()).unwrap_or("");
+                !matches!(name, "daemon.log" | "daemon.log.lock")
+            })
+            .collect();
+        if !unexpected.is_empty() {
+            self.fail(format!(
+                "a process fell back to the default daemon state under {}: {unexpected:?}",
+                default_state.display()
+            ));
+        }
+        if let (Some(before), Some(after)) = (&self.snapshots_before, host_branch_snapshots()) {
+            let new: Vec<_> = after.iter().filter(|s| !before.contains(s)).cloned().collect();
+            if !new.is_empty() {
+                self.fail(format!("the run created host snapshots: {new:?}"));
+            }
+        }
+    }
+
     /// `ah` with the isolated-daemon environment.
     fn ah(&self) -> Command {
         let mut cmd = Command::new(AH);
         cmd.current_dir(self.root.join("work"))
+            .env("HOME", self.home())
+            .env("XDG_DATA_HOME", self.home().join(".local/share"))
+            .env("XDG_CONFIG_HOME", self.home().join(".config"))
+            .env("AH_FS_SNAPSHOTS_DAEMON_SOCKET", &self.snapshots_socket)
             .env("AH_HOME", self.root.join("ah-home"))
             .env("XDG_STATE_HOME", self.state.path())
             .env("AH_DAEMON_PID_FILE", self.pid_file())
@@ -239,6 +300,42 @@ impl Drop for Harness {
     fn drop(&mut self) {
         self.stop_daemon();
     }
+}
+
+/// The snapshot daemon socket the tests may use: the one this checkout's dev
+/// environment names (`AH_FS_SNAPSHOTS_DAEMON_SOCKET`, or the worktree's own
+/// socket in dev mode). The machine-wide socket is refused: its daemon would
+/// snapshot the host's datasets, `/home` among them.
+fn isolated_snapshots_socket() -> String {
+    let socket = std::env::var("AH_FS_SNAPSHOTS_DAEMON_SOCKET")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| {
+            ah_domain_types::get_default_socket_path().to_string_lossy().into_owned()
+        });
+    assert!(
+        !socket.starts_with("/run/agentharborfsd"),
+        "refusing to run: the snapshot daemon socket {socket} is the machine-wide one; run in \
+         the development environment (AH_DEV_MODE=1) or set AH_FS_SNAPSHOTS_DAEMON_SOCKET to \
+         this checkout's daemon"
+    );
+    socket
+}
+
+/// The host's `ah_snapshot_branch` ZFS snapshots, or `None` without `zfs`.
+fn host_branch_snapshots() -> Option<Vec<String>> {
+    let out = Command::new("zfs")
+        .args(["list", "-H", "-t", "snapshot", "-o", "name"])
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    out.status.success().then(|| {
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .filter(|l| l.contains("ah_snapshot_branch"))
+            .map(str::to_string)
+            .collect()
+    })
 }
 
 /// Same-user processes whose environment carries the job's owner tag.
@@ -524,6 +621,8 @@ async fn t_ah_rest_direct_launch() {
         "detached job left residue"
     );
 
+    h.stop_daemon();
+    h.assert_no_leak();
     h.note("PASS");
 }
 
@@ -669,6 +768,8 @@ print(f"tcp={tcp} udp={udp}", flush=True)
     if !tagged_processes(&id).is_empty() {
         h.fail("exited job left tagged processes behind");
     }
+    h.stop_daemon();
+    h.assert_no_leak();
     h.note("PASS");
 }
 
@@ -681,7 +782,9 @@ async fn t_ah_rest_direct_launch_fs_isolation() {
     let mut h = Harness::new("t_ah_rest_direct_launch_fs_isolation");
     let (code, _) = h.run_ah(&["sandbox", "--via-daemon", "--", "true"], "");
     assert_eq!(code, 0);
-    let home = PathBuf::from(std::env::var("HOME").expect("HOME"));
+    // The host home the jobs' daemon runs with (the fixture one): a probe
+    // that escapes lands there, never in the real home.
+    let home = h.home();
     let marker = format!("ah-sbj-escape-{}", std::process::id());
     let home_probe = home.join(&marker);
     let sibling_probe = h.state.path().join(&marker);
@@ -702,5 +805,114 @@ async fn t_ah_rest_direct_launch_fs_isolation() {
     if !escaped.is_empty() {
         h.fail(format!("job writes escaped to the host: {escaped:?}"));
     }
+    h.stop_daemon();
+    h.assert_no_leak();
+    h.note("PASS");
+}
+
+/// A job's launcher runs with its daemon's identity: the daemon's own
+/// database, home, control socket and snapshot daemon, whatever the request
+/// carries. Before this held, the launcher (a second `ah` with a cleared
+/// environment) fell back to the user's real daemon database and to the
+/// machine-wide snapshot daemon, which snapshotted the dataset holding the
+/// job's working directory.
+///
+/// The daemon's job launcher is replaced (`AH_BIN`) by a script that records
+/// its environment and exits without sandboxing anything, so this test reaches
+/// no snapshot daemon and no database even when the property is broken.
+#[tokio::test(flavor = "multi_thread")]
+async fn t_ah_rest_job_launcher_runs_with_its_daemons_identity() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let mut h = Harness::new("t_ah_rest_job_launcher_runs_with_its_daemons_identity");
+    let recorded = h.root.join("launcher-env");
+    std::fs::create_dir_all(&recorded).unwrap();
+    let launcher = h.root.join("recording-launcher.sh");
+    std::fs::write(
+        &launcher,
+        format!(
+            "#!/bin/sh\n# Record a job launcher's environment; pass anything else to ah.\n\
+             if [ \"$1\" = sandbox ]; then env > '{dir}'/launcher-$$.env; exit 0; fi\n\
+             exec '{ah}' \"$@\"\n",
+            dir = recorded.display(),
+            ah = AH
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&launcher, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let mut via = h.ah();
+    via.env("AH_BIN", &launcher)
+        .args([
+            "sandbox",
+            "--via-daemon",
+            "--job-name",
+            "identity-cli",
+            "--",
+            "true",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let status = via.status().unwrap();
+    h.note(format!("via-daemon probe exit: {status:?}"));
+    if !h.pid_file().exists() {
+        h.fail("--via-daemon did not auto-start the daemon");
+    }
+    // A request that names another database and the machine-wide socket.
+    let mut request = job_request("identity-rest", &["true"]);
+    request.env.insert(
+        "AH_DAEMON_DB_PATH".into(),
+        h.root.join("not-the-daemons.sqlite").to_string_lossy().into_owned(),
+    );
+    request.env.insert(
+        "AH_FS_SNAPSHOTS_DAEMON_SOCKET".into(),
+        "/run/agentharborfsd/ah-fs-snapshots-daemon".into(),
+    );
+    request.env.insert(
+        "AH_DAEMON_CONTROL_SOCK".into(),
+        h.root.join("not-the-daemons.sock").to_string_lossy().into_owned(),
+    );
+    let (status, body) = h.post_job(&request, None).await;
+    if status != 201 {
+        h.fail(format!("POST -> {status} {body}"));
+    }
+    let id = body["id"].as_str().unwrap().to_string();
+    h.wait_terminal(&id, Duration::from_secs(60)).await;
+
+    let envs: Vec<String> = std::fs::read_dir(&recorded)
+        .unwrap()
+        .flatten()
+        .map(|e| std::fs::read_to_string(e.path()).unwrap())
+        .collect();
+    if envs.len() != 2 {
+        h.fail(format!(
+            "expected two recorded launchers, found {}",
+            envs.len()
+        ));
+    }
+    let expected = [
+        (
+            "AH_DAEMON_DB_PATH",
+            h.db_path().to_string_lossy().into_owned(),
+        ),
+        ("AH_FS_SNAPSHOTS_DAEMON_SOCKET", h.snapshots_socket.clone()),
+        (
+            "AH_HOME",
+            h.root.join("ah-home").to_string_lossy().into_owned(),
+        ),
+        (
+            "AH_DAEMON_CONTROL_SOCK",
+            h.root.join("d.sock").to_string_lossy().into_owned(),
+        ),
+    ];
+    for env in &envs {
+        for (key, value) in &expected {
+            let line = format!("{key}={value}");
+            if !env.lines().any(|l| l == line) {
+                h.fail(format!("a job launcher ran without {line}:\n{env}"));
+            }
+        }
+    }
+    h.stop_daemon();
+    h.assert_no_leak();
     h.note("PASS");
 }
