@@ -582,6 +582,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn modifier_normalization_is_strict_and_deduplicated() {
         let normalized = normalize_modifiers("control+SHIFT+ctrl");
         let unsupported = normalize_modifiers("ctrl+hyper");
@@ -596,6 +597,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn coordinates_must_be_finite_and_inside_the_output() {
         let ordinary = validate_coordinate("x", 71.4, 1920);
         let final_pixel = validate_coordinate("x", 1919.9, 1920);

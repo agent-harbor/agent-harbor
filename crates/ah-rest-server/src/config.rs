@@ -534,6 +534,25 @@ pub struct ServerConfig {
     /// registry's local metadata; `None` derives nothing.
     pub account_limits_device_id: Option<String>,
 
+    /// Manual refresh of the account limits (milestone AL11): the routes
+    /// `POST /api/v1/account-limits/{account_id}/refresh` and
+    /// `POST /api/v1/account-limits/refresh` run on the refresh scheduler the
+    /// daemon runtime installs here once it has started it
+    /// ([`crate::account_limits::manual::ManualRefresh::install`]). It is a
+    /// shared handle, so the daemon keeps a clone and installs into the same
+    /// one the REST state carries. Empty by default: a server runs no
+    /// scheduler, and its refresh routes answer `503`.
+    pub account_limits_manual_refresh: crate::account_limits::manual::ManualRefresh,
+
+    /// The device daemon's breakage-report outbox (milestone BI5b,
+    /// `specs/Breakage-Ingestion-API.md` § Architecture): the routes
+    /// `POST /api/v1/breakage-reports/outbox` and
+    /// `GET /api/v1/breakage-reports/preview` read and write it, and the
+    /// daemon runtime runs its sender. A shared handle, like
+    /// [`Self::account_limits_manual_refresh`]. `None` by default: a server
+    /// holds no outbox, and both routes answer `503`.
+    pub breakage_reports: Option<std::sync::Arc<ah_breakage_report::client::OutboxService>>,
+
     /// AH rendezvous directory URL used to resolve cross-machine AgentHarborFS host IDs.
     pub rendezvous_url: Option<String>,
 
@@ -1126,6 +1145,8 @@ impl Default for ServerConfig {
             recordings_dir: None,
             credential_registry: None,
             account_limits_device_id: None,
+            account_limits_manual_refresh: Default::default(),
+            breakage_reports: None,
             rendezvous_url: None,
             workspace_root: None,
             token_encryption_key_path: None,

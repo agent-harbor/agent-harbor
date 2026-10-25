@@ -55,6 +55,28 @@ use tokio::fs;
 use tokio::process::Child;
 use tracing::{debug, info};
 
+/// The Amp access token a stored Amp account holds: `AMP_API_KEY`, a bare
+/// `api_key` / `apiKey`, or an `apiKey@<server URL>` entry of Amp's own
+/// `secrets.json`. Agent Harbor hands it to Amp as `AMP_API_KEY`, which Amp
+/// documents as its access token and which "takes precedence over stored
+/// credentials" (`amp --help`, 0.0.1792022479).
+pub fn api_key_from_account(credentials: &serde_json::Value) -> Option<String> {
+    let object = credentials.as_object()?;
+    ["AMP_API_KEY", "api_key", "apiKey"]
+        .iter()
+        .filter_map(|key| object.get(*key))
+        .chain(
+            object
+                .iter()
+                .filter(|(key, _)| key.starts_with("apiKey@"))
+                .map(|(_, value)| value),
+        )
+        .filter_map(serde_json::Value::as_str)
+        .map(str::trim)
+        .find(|key| !key.is_empty())
+        .map(str::to_string)
+}
+
 /// Credential paths for Amp Code agent.
 /// These paths are relative to the HOME directory.
 ///
@@ -909,6 +931,7 @@ mod tests {
             monitor_bootstrap: None,
             passthrough_args: Vec::new(),
             resumed_session_file: None,
+            credential_helpers_disabled: false,
         }
     }
 

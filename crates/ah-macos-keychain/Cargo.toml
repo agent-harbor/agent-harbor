@@ -1,0 +1,33 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+[package]
+name = "ah-macos-keychain"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Thin macOS Keychain and trust-settings bindings for the proxy CA key custody (specs/Remote-LLM-Proxy-Trust.md § CA trust and key custody)"
+
+# Deliberately small: only the Security.framework bindings, so the
+# macOS-specific code can be type-checked for `aarch64-apple-darwin` from a
+# Linux host (`cargo check --target aarch64-apple-darwin -p ah-macos-keychain`)
+# without cross-compiling any C dependency. Every caller holds this crate
+# behind its own trait, with a fake used by the cross-platform tests.
+[dependencies]
+thiserror = { workspace = true }
+zeroize = "1.8"
+
+[dev-dependencies]
+tempfile = { workspace = true }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+core-foundation = { workspace = true }
+core-foundation-sys = { workspace = true }
+# The same major versions `ah-vault` (and `apple-native-keyring-store`) use, so
+# no new lockfile entry is introduced.
+security-framework = { version = "3.7", default-features = false }
+security-framework-sys = { version = "2.17", default-features = false, features = [
+  "OSX_10_13",
+] }

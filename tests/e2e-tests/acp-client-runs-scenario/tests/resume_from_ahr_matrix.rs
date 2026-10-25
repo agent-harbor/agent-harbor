@@ -706,6 +706,7 @@ async fn record_ahr_session(
         requires: Vec::new(),
         origin: None,
         sub_session_launch: None,
+        priority: None,
     };
 
     let response = client.create_task(&request).await?;

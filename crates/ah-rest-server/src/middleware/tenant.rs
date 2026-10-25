@@ -238,9 +238,11 @@ pub async fn tenant_middleware(
 
     // Self-Hosted-Fleet M5: an enrolled executor's recording-upload token is a
     // credential of its own, accepted on exactly two routes of exactly one
-    // session (`crate::recording_upload_auth`). It is resolved here, before
-    // any other credential handling, so it can never fall through to a route
-    // that would treat it as anything more.
+    // session (`crate::recording_upload_auth`). Its `session_import` scope
+    // (Fleet-Session-Archive.md §3, FSA4) is accepted on the import
+    // registration route and the recording routes. It is resolved here,
+    // before any other credential handling, so it can never fall through to a
+    // route that would treat it as anything more.
     let recording_token = req
         .headers()
         .get(header::AUTHORIZATION)
@@ -251,24 +253,29 @@ pub async fn tenant_middleware(
         let path = path.to_string();
         let method = req.method().clone();
         return match resolve_recording_upload_request(&config, &method, &path, &token) {
-            Ok(claims) => {
+            Ok((claims, tenant_ctx)) => {
                 tracing::info!(
                     target: "ah_audit",
                     event = "auth_success",
                     method = %method,
                     path = %path,
                     executor_id = %claims.executor_id,
+                    org_id = %tenant_ctx.org_id().as_str(),
+                    scope = %claims.scope,
                     auth_mode = "recording-token",
                     "authenticated an executor's recording upload"
                 );
-                req.extensions_mut().insert(TenantContext::default());
-                req.extensions_mut().insert(TeamContext::default());
+                req.extensions_mut().insert(TeamContext::new(tenant_ctx.clone(), None));
+                req.extensions_mut().insert(tenant_ctx);
                 req.extensions_mut().insert(RequestPrincipal(None));
-                // Every single-user caller acts as the deployment owner; the
-                // token's reach is bounded by the route check above, and the
-                // recording handlers re-check the session's placement.
+                // The token's reach is bounded by the route check above, and
+                // the recording handlers re-check that the session is the
+                // executor's (placed on it, or imported by it). The role lets
+                // the session team-scope gate reach the org-level sessions
+                // both kinds are. A `session_import` token acts for the SVID's
+                // owner, the user its imported sessions belong to.
                 req.extensions_mut().insert(AuthenticatedTenantPrincipal {
-                    user_id: None,
+                    user_id: claims.owner_user_id.clone(),
                     role: Some("owner".to_string()),
                 });
                 req.extensions_mut().insert(
@@ -395,24 +402,37 @@ fn client_ip_from_request(req: &Request<Body>) -> String {
 const RECORDING_UPLOAD_PREFIX: &str = "AhRecordingToken ";
 
 /// Validate an executor's recording-upload token
-/// ([`crate::recording_upload_auth`]) for `method` + `path`.
+/// ([`crate::recording_upload_auth`]) for `method` + `path`, returning its
+/// claims and the tenant the request runs in.
 ///
-/// Accepted only by a single-user server with a session signing secret, only
-/// on `POST /api/v1/sessions/{id}/recording/{append|finalize}`, and only for
-/// the session the token names. The hosted platform does not accept the
-/// scheme: its executors are not placed through this path.
+/// * `recording_upload`: accepted only by a single-user server, only on
+///   `POST /api/v1/sessions/{id}/recording/{append|finalize}`, and only for
+///   the session the token names. The hosted platform does not accept it: its
+///   executors are not placed through this path. The tenant is tenant zero.
+/// * `session_import` (Fleet-Session-Archive.md §3, "Authentication"):
+///   accepted in both deployment modes, on `POST /api/v1/sessions/import` and
+///   on the recording routes of any session (the recording handlers admit only
+///   the executor's own imported sessions). On a multi-tenant server the
+///   tenant is the token's organization, and a token without an owner is
+///   refused (the gateway issues none there); on a single-user server it is
+///   tenant zero, as for every request there.
+///
+/// Either needs a server with a recording-upload signing key.
 fn resolve_recording_upload_request(
     config: &TenantMiddlewareConfig,
     method: &Method,
     path: &str,
     token: &str,
-) -> Result<crate::recording_upload_auth::RecordingUploadClaims, TenantError> {
-    use crate::recording_upload_auth::recording_upload_route;
-    if !matches!(config.deployment_mode, DeploymentMode::SingleUser) {
-        return Err(TenantError::Unauthorized(
-            "recording-upload tokens are accepted by single-user servers only".to_string(),
-        ));
-    }
+) -> Result<
+    (
+        crate::recording_upload_auth::RecordingUploadClaims,
+        TenantContext,
+    ),
+    TenantError,
+> {
+    use crate::recording_upload_auth::{
+        RecordingUploadScope, recording_upload_route, session_import_route,
+    };
     let tokens = config.recording_upload_tokens.as_ref().ok_or_else(|| {
         TenantError::Unauthorized(
             "this server has no recording-upload signing key, so it accepts no \
@@ -423,14 +443,55 @@ fn resolve_recording_upload_request(
     let claims = tokens.validate(token).map_err(|_| {
         TenantError::Unauthorized("invalid or expired recording-upload token".to_string())
     })?;
-    match recording_upload_route(method, path) {
-        Some(session_id) if session_id == claims.sid => Ok(claims),
-        Some(_) => Err(TenantError::Forbidden(
-            "the recording-upload token was issued for another session".to_string(),
-        )),
-        None => Err(TenantError::Forbidden(
-            "a recording-upload token is accepted only on its session's recording routes"
-                .to_string(),
+    let multi_tenant = matches!(config.deployment_mode, DeploymentMode::MultiTenant);
+    match claims.scope_kind() {
+        Some(RecordingUploadScope::RecordingUpload) => {
+            if multi_tenant {
+                return Err(TenantError::Unauthorized(
+                    "recording-upload tokens are accepted by single-user servers only".to_string(),
+                ));
+            }
+            match recording_upload_route(method, path) {
+                Some(session_id) if session_id == claims.sid => {
+                    Ok((claims, TenantContext::default()))
+                }
+                Some(_) => Err(TenantError::Forbidden(
+                    "the recording-upload token was issued for another session".to_string(),
+                )),
+                None => Err(TenantError::Forbidden(
+                    "a recording-upload token is accepted only on its session's recording routes"
+                        .to_string(),
+                )),
+            }
+        }
+        Some(RecordingUploadScope::SessionImport) => {
+            if recording_upload_route(method, path).is_none() && !session_import_route(method, path)
+            {
+                return Err(TenantError::Forbidden(
+                    "a session-import token is accepted only on the import route and the \
+                     recording routes of the sessions its executor imported"
+                        .to_string(),
+                ));
+            }
+            if !multi_tenant {
+                return Ok((claims, TenantContext::default()));
+            }
+            if claims.owner_user_id.is_none() {
+                return Err(TenantError::Forbidden(
+                    "a multi-tenant server accepts a session-import token only on behalf of a \
+                     user"
+                        .to_string(),
+                ));
+            }
+            let org = TenantId::new(claims.org_id.clone()).map_err(|_| {
+                TenantError::Unauthorized(
+                    "the session-import token names an invalid organization".to_string(),
+                )
+            })?;
+            Ok((claims, TenantContext::new(org)))
+        }
+        None => Err(TenantError::Unauthorized(
+            "invalid or expired recording-upload token".to_string(),
         )),
     }
 }
@@ -1311,9 +1372,14 @@ mod tests {
             "/api/v1/sessions/sess-1/recording/append",
             "/api/v1/sessions/sess-1/recording/finalize",
         ] {
-            let claims = resolve_recording_upload_request(&config, &Method::POST, path, &token)
-                .expect("accepted on its own recording route");
+            let (claims, tenant) =
+                resolve_recording_upload_request(&config, &Method::POST, path, &token)
+                    .expect("accepted on its own recording route");
             assert_eq!(claims.executor_id, "exec-a");
+            assert_eq!(
+                tenant.org_id().as_str(),
+                TenantContext::default().org_id().as_str()
+            );
         }
         for (method, path) in [
             (Method::POST, "/api/v1/sessions/sess-2/recording/append"),
@@ -1321,6 +1387,7 @@ mod tests {
             (Method::POST, "/api/v1/sessions/sess-1/prompt"),
             (Method::POST, "/api/v1/tasks"),
             (Method::POST, "/api/v1/executors/bootstrap-token"),
+            (Method::POST, "/api/v1/sessions/import"),
         ] {
             assert!(
                 matches!(
@@ -1407,6 +1474,117 @@ mod tests {
             Err(TenantError::Unauthorized(_))
         ));
         assert!(ephemeral_hub.auth_config.validate_jwt(&ephemeral_token).is_err());
+    }
+
+    /// Fleet-Session-Archive FSA4: a `session_import` token is accepted in
+    /// both deployment modes, on the import route and the recording routes
+    /// only. On a multi-tenant server its tenant is its organization and it
+    /// must name an owner; on a single-user server its tenant is tenant zero.
+    #[test]
+    fn session_import_tokens_reach_only_the_import_and_recording_routes() {
+        use crate::recording_upload_auth::{
+            RECORDING_UPLOAD_TOKEN_TTL, RecordingUploadScope, RecordingUploadTokens,
+            SessionImportGrant,
+        };
+        let secret = "hub-session-secret";
+        let single_user = TenantMiddlewareConfig {
+            deployment_mode: DeploymentMode::SingleUser,
+            auth_config: AuthConfig {
+                api_key: Some("hub-api-key".to_string()),
+                jwt_secret: Some(secret.to_string()),
+                ..AuthConfig::default()
+            },
+            recording_upload_tokens: RecordingUploadTokens::for_server(None, Some(secret)),
+            ..TenantMiddlewareConfig::default()
+        };
+        let multi_tenant = TenantMiddlewareConfig {
+            deployment_mode: DeploymentMode::MultiTenant,
+            ..single_user.clone()
+        };
+        let signer = RecordingUploadTokens::from_session_secret(secret);
+        let org = "11111111-2222-3333-4444-555555555555";
+        let owned = signer
+            .mint_session_import(
+                SessionImportGrant {
+                    executor_id: "exec-a",
+                    org_id: org,
+                    owner_user_id: Some("alice"),
+                },
+                RECORDING_UPLOAD_TOKEN_TTL,
+            )
+            .expect("mint");
+        let ownerless = signer
+            .mint_session_import(
+                SessionImportGrant {
+                    executor_id: "exec-a",
+                    org_id: org,
+                    owner_user_id: None,
+                },
+                RECORDING_UPLOAD_TOKEN_TTL,
+            )
+            .expect("mint");
+
+        let accepted = [
+            (Method::POST, "/api/v1/sessions/import"),
+            (
+                Method::POST,
+                "/api/v1/sessions/any-session/recording/append",
+            ),
+            (
+                Method::POST,
+                "/api/v1/sessions/any-session/recording/finalize",
+            ),
+        ];
+        for (method, path) in &accepted {
+            let (claims, tenant) =
+                resolve_recording_upload_request(&multi_tenant, method, path, &owned)
+                    .expect("accepted on a multi-tenant server");
+            assert_eq!(
+                claims.scope_kind(),
+                Some(RecordingUploadScope::SessionImport)
+            );
+            assert_eq!(claims.owner_user_id.as_deref(), Some("alice"));
+            assert_eq!(tenant.org_id().as_str(), org, "the token's organization");
+            for token in [&owned, &ownerless] {
+                let (_, tenant) =
+                    resolve_recording_upload_request(&single_user, method, path, token)
+                        .expect("accepted on a single-user server, with or without an owner");
+                assert_eq!(
+                    tenant.org_id().as_str(),
+                    TenantContext::default().org_id().as_str(),
+                    "a single-user server serves tenant zero"
+                );
+            }
+            assert!(
+                matches!(
+                    resolve_recording_upload_request(&multi_tenant, method, path, &ownerless),
+                    Err(TenantError::Forbidden(_))
+                ),
+                "a multi-tenant server refuses a token without an owner on {path}"
+            );
+        }
+        for (method, path) in [
+            (Method::GET, "/api/v1/sessions/import"),
+            (Method::GET, "/api/v1/sessions/any-session"),
+            (Method::POST, "/api/v1/sessions/any-session/prompt"),
+            (Method::POST, "/api/v1/sessions"),
+            (Method::POST, "/api/v1/tasks"),
+            (
+                Method::GET,
+                "/api/v1/sessions/any-session/recording/history",
+            ),
+        ] {
+            for config in [&single_user, &multi_tenant] {
+                assert!(
+                    matches!(
+                        resolve_recording_upload_request(config, &method, path, &owned),
+                        Err(TenantError::Forbidden(_))
+                    ),
+                    "{method} {path} must be refused"
+                );
+            }
+        }
+        assert!(single_user.auth_config.validate_jwt(&owned).is_err());
     }
 
     // ==========================================================================

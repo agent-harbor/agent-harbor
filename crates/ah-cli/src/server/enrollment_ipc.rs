@@ -228,6 +228,7 @@ mod tests {
     /// per-instance runtime directory.
     #[cfg(unix)]
     #[test]
+    #[serial_test::parallel(env)]
     fn router_socket_is_a_constant_sibling_of_the_control_socket_on_unix() {
         assert_eq!(
             router_socket_path(Path::new("/run/agent-harbor/enrollment-daemon.ctl.sock")),
@@ -245,6 +246,7 @@ mod tests {
     /// from the one the daemon actually hits.
     #[cfg(windows)]
     #[test]
+    #[serial_test::parallel(env)]
     fn router_pipe_is_unique_per_control_pipe_on_windows() {
         let a = router_socket_path(Path::new(r"\\.\pipe\ah-a.ctl"));
         let b = router_socket_path(Path::new(r"\\.\pipe\ah-b.ctl"));
@@ -271,6 +273,7 @@ mod tests {
     /// `x.sock.enrollment-router.sock`.
     #[cfg(windows)]
     #[test]
+    #[serial_test::parallel(env)]
     fn router_pipe_strips_a_trailing_sock_suffix() {
         assert_eq!(
             router_socket_path(Path::new(r"\\.\pipe\enrollment-daemon.ctl.sock")),
@@ -285,6 +288,7 @@ mod tests {
     /// name must be per-instance there too.
     #[cfg(windows)]
     #[test]
+    #[serial_test::parallel(env)]
     fn router_name_is_per_instance_for_a_filesystem_control_socket_too() {
         let a = router_socket_path(Path::new(r"C:\Temp\agent-harbor-0\a.ctl.sock"));
         let b = router_socket_path(Path::new(r"C:\Temp\agent-harbor-0\b.ctl.sock"));

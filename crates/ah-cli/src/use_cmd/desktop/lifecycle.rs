@@ -3,13 +3,19 @@
 
 //! Desktop session lifecycle manager for agent integration.
 //!
-//! Wraps [`LinuxSubstrate`] and [`SessionSupervisor`] to provide a single
-//! RAII handle that boots a headless sway compositor, creates a desktop
-//! session, and tears everything down when dropped.
+//! A single RAII handle for the desktop of `ah agent start --with-desktop`,
+//! on whichever desktop substrate is selected
+//! (`specs/Computer-Use/GuiAssert-Substrate.md` § "Sessions"):
+//!
+//! * native: wraps [`LinuxSubstrate`] and [`SessionSupervisor`], booting a
+//!   headless sway compositor and its buses in this process;
+//! * GuiAssert: an agent-owned GuiAssert session (`--lifetime owner`, on a
+//!   serve daemon that is this process's child), see
+//!   [`super::substrate_session::AgentOwnedDesktop`].
 //!
 //! The lifecycle must be kept alive for the duration of the agent's
-//! execution. When it goes out of scope, `Drop` shuts down sway,
-//! cleans up the MCP config file, and stops the session.
+//! execution. When it goes out of scope, `Drop` stops the desktop, cleans up
+//! the MCP config file, and removes the session's registry entry.
 
 #[cfg(target_os = "linux")]
 use super::linux_substrate::LinuxSubstrate;
@@ -26,16 +32,29 @@ use std::time::Duration;
 
 /// Manages the lifecycle of a desktop session for an agent.
 ///
-/// When dropped, cleanly shuts down sway and all associated processes.
+/// When dropped, cleanly stops the desktop and all associated processes.
 /// Must be kept alive for the duration of the agent's execution.
 #[cfg(target_os = "linux")]
 pub struct DesktopSessionLifecycle {
-    #[allow(dead_code)]
-    substrate: Option<LinuxSubstrate>,
-    supervisor: SessionSupervisor,
-    supervisor_session_id: String,
+    backing: Backing,
     session_id: String,
     mcp_config_path: Option<PathBuf>,
+}
+
+/// What runs the desktop.
+#[cfg(target_os = "linux")]
+enum Backing {
+    /// Agent Harbor's own sway/D-Bus bootstrap (`None` for the `mock`
+    /// backend) and the session supervisor's record of it.
+    Native {
+        // Held for its `Drop`, which stops sway and the private bus.
+        substrate: Option<Box<LinuxSubstrate>>,
+        supervisor: SessionSupervisor,
+        supervisor_session_id: String,
+    },
+    /// An agent-owned GuiAssert session; dropping it unregisters the session
+    /// and stops its desktop.
+    Guiassert(Box<super::substrate_session::AgentOwnedDesktop>),
 }
 
 #[cfg(target_os = "linux")]
@@ -54,11 +73,28 @@ impl DesktopSessionLifecycle {
     }
 
     fn new_with_idle_timeout(session_name: Option<&str>, idle_timeout: Duration) -> Result<Self> {
+        // On the GuiAssert substrate the desktop is GuiAssert's, owned by
+        // this process (specs/Computer-Use/GuiAssert-Substrate.md §
+        // "Sessions"), and the native desktop is never booted. Its registry
+        // entry lives exactly as long as this process and is never
+        // idle-reaped, so `idle_timeout` applies to the native session only.
+        if super::substrate::selected()? == super::substrate::DesktopSubstrate::Guiassert {
+            let desktop = super::substrate_session::AgentOwnedDesktop::start(session_name)?;
+            tracing::info!(
+                session_id = %desktop.session_id(),
+                "Desktop session created on the GuiAssert substrate"
+            );
+            return Ok(Self {
+                session_id: desktop.session_id().to_string(),
+                backing: Backing::Guiassert(Box::new(desktop)),
+                mcp_config_path: None,
+            });
+        }
         let backend = super::session::DesktopSessionBackend::from_env();
         let substrate = if backend == super::session::DesktopSessionBackend::Mock {
             None
         } else {
-            Some(LinuxSubstrate::bootstrap()?)
+            Some(Box::new(LinuxSubstrate::bootstrap()?))
         };
         let supervisor = SessionSupervisor::new();
 
@@ -100,9 +136,11 @@ impl DesktopSessionLifecycle {
         );
 
         Ok(Self {
-            substrate,
-            supervisor,
-            supervisor_session_id,
+            backing: Backing::Native {
+                substrate,
+                supervisor,
+                supervisor_session_id,
+            },
             session_id,
             mcp_config_path: None,
         })
@@ -115,8 +153,19 @@ impl DesktopSessionLifecycle {
 
     /// Apply environment variables to a tokio Command.
     pub fn apply_env_tokio(&self, cmd: &mut tokio::process::Command) {
-        if let Some(substrate) = self.substrate.as_ref() {
-            substrate.apply_env_tokio(cmd);
+        match &self.backing {
+            Backing::Native { substrate, .. } => {
+                if let Some(substrate) = substrate.as_ref() {
+                    substrate.apply_env_tokio(cmd);
+                }
+            }
+            Backing::Guiassert(desktop) => {
+                let env = desktop.agent_env();
+                for name in &env.unset {
+                    cmd.env_remove(name);
+                }
+                cmd.envs(env.set);
+            }
         }
         cmd.env(
             ah_automation_sessions::EntityKind::Desktop.env_var(),
@@ -135,9 +184,14 @@ impl DesktopSessionLifecycle {
         // The MCP server is the `ah` binary itself with `desktop` subcommand
         let ah_path = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("ah"));
 
+        // `type` is required by the loader the agent launch reads this file
+        // with (`ah_agents::mcp_config::load_mcp_config_file`); without it
+        // the launch logs a parse failure and the agent gets no desktop MCP
+        // server at all.
         let config = serde_json::json!({
             "mcpServers": {
                 "desktop-automation": {
+                    "type": "stdio",
                     "command": ah_path.to_string_lossy(),
                     "args": ["desktop", "mcp-server", "--session", &self.session_id],
                     "env": self.env_map()
@@ -160,7 +214,14 @@ impl DesktopSessionLifecycle {
             ah_automation_sessions::EntityKind::Desktop.env_var().to_string(),
             self.session_id.clone(),
         ));
-        if let Some(substrate) = self.substrate.as_ref() {
+        let substrate = match &self.backing {
+            Backing::Native { substrate, .. } => substrate.as_ref(),
+            Backing::Guiassert(desktop) => {
+                pairs.extend(desktop.agent_env().set);
+                None
+            }
+        };
+        if let Some(substrate) = substrate {
             if let Some(ref runtime_dir) = substrate.xdg_runtime_dir {
                 pairs.push((
                     "XDG_RUNTIME_DIR".to_string(),
@@ -176,6 +237,17 @@ impl DesktopSessionLifecycle {
             }
         }
         pairs
+    }
+
+    /// The variables the agent must not inherit from this process
+    /// (GuiAssert's `Session.envUnset`, change request C6: for example the
+    /// host's `DISPLAY`, or `NO_AT_BRIDGE`, which would route the agent's
+    /// applications away from the session). Empty on the native substrate.
+    pub fn env_unset(&self) -> Vec<String> {
+        match &self.backing {
+            Backing::Native { .. } => Vec::new(),
+            Backing::Guiassert(desktop) => desktop.agent_env().unset,
+        }
     }
 
     fn env_map(&self) -> std::collections::HashMap<String, String> {
@@ -194,9 +266,20 @@ impl DesktopSessionLifecycle {
 impl Drop for DesktopSessionLifecycle {
     fn drop(&mut self) {
         tracing::info!(session_id = %self.session_id, "Shutting down desktop session");
-        super::session::unregister_session(&self.session_id);
-        self.supervisor.stop_session(&self.supervisor_session_id);
+        match &self.backing {
+            Backing::Native {
+                supervisor,
+                supervisor_session_id,
+                ..
+            } => {
+                super::session::unregister_session(&self.session_id);
+                supervisor.stop_session(supervisor_session_id);
+                // LinuxSubstrate::drop() handles killing sway and dbus
+            }
+            // Dropping the backing, after this, unregisters the session and
+            // stops its GuiAssert desktop.
+            Backing::Guiassert(_) => {}
+        }
         self.cleanup_mcp_config();
-        // LinuxSubstrate::drop() handles killing sway and dbus
     }
 }

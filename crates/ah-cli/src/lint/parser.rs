@@ -682,6 +682,7 @@ mod tests {
 
     /// Verifies that parser extracts #+TITLE and its line number.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_title() {
         let content = "#+TITLE: Test Status\n\n* Introduction\n";
         let file = StatusFile::parse(content, &PathBuf::from("test.status.org")).unwrap();
@@ -691,6 +692,7 @@ mod tests {
 
     /// Verifies that parser detects #+PROPERTY inline properties.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_detect_inline_properties() {
         let content = "#+TITLE: Test\n#+PROPERTY: next_steps Do something\n";
         let file = StatusFile::parse(content, &PathBuf::from("test.status.org")).unwrap();
@@ -700,6 +702,7 @@ mod tests {
 
     /// Verifies that parser ignores #+PROPERTY inside code blocks.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_inline_property_in_code_block_ignored() {
         let content = r#"#+TITLE: Test
 
@@ -713,6 +716,7 @@ mod tests {
 
     /// Verifies that parser extracts section properties from :PROPERTIES: drawer.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_section_with_properties() {
         let content = r#"#+TITLE: Test
 
@@ -733,6 +737,7 @@ mod tests {
 
     /// Verifies that parser extracts verification entries from Verification section.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_verification_entries() {
         let content = r#"#+TITLE: Test
 
@@ -781,6 +786,7 @@ mod tests {
 
     /// Verifies that parser extracts high-assurance verification properties and their aliases.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_verification_entries_extended_properties() {
         let content = r#"#+TITLE: Test
 
@@ -846,6 +852,7 @@ mod tests {
 
     /// Verifies that falsifier alias is also parsed.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_verification_entries_falsifier_alias() {
         let content = r#"#+TITLE: Test
 
@@ -904,6 +911,7 @@ mod tests {
     /// entry — which is nearly all of them, given the `ah-*` crate naming —
     /// became a false positive under `--check-paths`.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_key_source_path_keeps_hyphens_inside_the_path() {
         let parsed = key_source_files(
             "    - =crates/ah-cli/src/use_cmd/desktop/capture.rs= — screenshot and recording\n",
@@ -922,6 +930,7 @@ mod tests {
     /// `=verbatim=` is the house style; `~code~` and `` `code` `` occur too.
     /// Leaving them on made every quoted entry name a path that cannot exist.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_key_source_path_strips_org_emphasis() {
         for entry in [
             "    - =crates/ah-domain-types/src/lib.rs= — module registration\n",
@@ -944,6 +953,7 @@ mod tests {
     /// for validation, and must be stripped *after* the delimiters so that
     /// `=path.rs:12=` resolves.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_key_source_path_separator_and_suffix_variants() {
         assert_eq!(
             key_source_files("    - =crates/ah-cli/src/use_cmd/desktop/ocr.rs=\n"),
@@ -969,6 +979,7 @@ mod tests {
     /// dangling paths" over an empty parse is the failure mode that let two
     /// deleted files stay cited for eight months.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_key_source_paths_are_all_extracted() {
         let parsed = key_source_files(
             "    - =crates/ah-cli/src/use_cmd/desktop/capture.rs= — screenshot and recording\n\

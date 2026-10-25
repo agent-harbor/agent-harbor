@@ -3,14 +3,15 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  *
  * Account Limits Dashboard ViewModel (`specs/Account-Limits-Dashboard.md`
- * § WebUI dashboard; milestone AL5).
+ * § WebUI dashboard; milestones AL5 and AL11b).
  *
  * Pure, framework-free functions that turn the `GET /api/v1/account-limits`
  * list and its SSE events (`snapshot`, `window_updated`,
  * `credentials_updated`) into view-ready state for the `/portal/account-limits`
  * page: per-provider grouping, the "sort by soonest availability" order,
  * filters, meters with live reset countdowns, credential expiry rows,
- * provenance and collector notes.
+ * provenance and collector notes, and (AL11b) each account's manual refresh:
+ * its Refresh button and the outcome in plain words.
  *
  * **Clock.** The server computes freshness and availability at the list's
  * `now_ms`. The page ticks every second, so every function here takes the
@@ -44,6 +45,10 @@ import type {
   AccountLimitWindowUpdated,
   AccountLimits,
   AccountLimitsList,
+  AccountLimitsRefreshAccepted,
+  AccountLimitsRefreshFinished,
+  AccountLimitsRefreshRefused,
+  AccountLimitsRefreshStarted,
   CredentialLimitsSummary,
 } from '@agent-harbor/rest-client';
 
@@ -601,6 +606,11 @@ export interface AccountCardModel {
   otherDevices: CredentialDeviceModel[];
   /** Collector problems: `Backoff until 14:20 (provider throttled)`. */
   collectorNotes: string[];
+  /**
+   * The Refresh button and its outcome (AL11b); `null` for an account with no
+   * limit source, which no refresh can read.
+   */
+  refresh: RefreshButtonModel | null;
 }
 
 /** One provider group of cards. */
@@ -623,6 +633,8 @@ export interface DashboardModel {
 /** Options of {@link toAccountCardModel} and {@link toDashboardModel}. */
 export interface RenderOptions {
   clock?: ClockFormat;
+  /** Each account's manual refresh, as the page tracks it (AL11b). */
+  refreshStates?: RefreshStates;
 }
 
 const WINDOW_KIND_ORDER = [
@@ -1006,6 +1018,14 @@ export function toAccountCardModel(
     credential: devices[0] ?? null,
     otherDevices: devices.slice(1),
     collectorNotes,
+    refresh: account.no_limit_source
+      ? null
+      : toRefreshButtonModel(
+          account,
+          options.refreshStates?.[account.account_id],
+          nowMs,
+          options.clock,
+        ),
   };
 }
 
@@ -1051,6 +1071,455 @@ export function toDashboardModel(
     totalAccounts: accounts.length,
     shownAccounts: shown.length,
     providers: providerOptions(accounts),
+  };
+}
+
+// =============================================================================
+// Manual refresh (AL11b)
+// =============================================================================
+//
+// The page tracks each account's manual refresh from three sources: its own
+// `POST` (requested, then accepted with a `refresh_id`, refused with a `409`,
+// or failed), and the stream's `refresh_started` / `refresh_finished`, which
+// also report refreshes another client (the CLI, another window, "Refresh
+// all") started. The `POST` and the events race: a fast refresh can finish
+// on the stream before its `202` reaches the page, so an acceptance never
+// replaces the finished state of the same `refresh_id`. Times are on the
+// server's clock (`serverNowMs`), the clock `until_ms` is on.
+
+/** A refresh code the server sends (`refresh_reason` in the REST contract). */
+type RefreshCode = string;
+
+/** One account's manual refresh, as the page knows it. */
+export type AccountRefreshState =
+  /** The page's `POST` is on its way. */
+  | { phase: 'requesting'; sinceMs: number }
+  /** Accepted or started; `refreshId` is `null` when another refresh holds the account. */
+  | { phase: 'running'; refreshId: string | null; sinceMs: number }
+  /** `refresh_finished`: how it went. */
+  | {
+      phase: 'finished';
+      refreshId: string;
+      outcome: RefreshCode;
+      windows: number;
+      untilMs: number | null;
+      detail: string | null;
+      atMs: number;
+    }
+  /** A `409`, or an account a refresh of all accounts skipped. */
+  | {
+      phase: 'refused';
+      reason: RefreshCode;
+      untilMs: number | null;
+      detail: string | null;
+      atMs: number;
+    }
+  /** The `POST` failed otherwise (a `404`, a `503`, the network). */
+  | { phase: 'failed'; message: string; atMs: number };
+
+/** Every account's refresh, by account id. */
+export type RefreshStates = Readonly<Record<string, AccountRefreshState>>;
+
+/**
+ * How long a running refresh disables its button without hearing back. A
+ * refresh reports on the stream; while the stream is down (the page polls)
+ * or after it reconnected, its `refresh_finished` can be lost, and the button
+ * must not stay disabled for good. The CLI waits as long by default
+ * (`--timeout-seconds 120`).
+ */
+export const REFRESH_RESULT_TIMEOUT_MS = 120 * SECOND_MS;
+
+function withState(
+  states: RefreshStates,
+  accountId: string,
+  state: AccountRefreshState,
+): RefreshStates {
+  return { ...states, [accountId]: state };
+}
+
+/** The page sent `POST /account-limits/{accountId}/refresh`. */
+export function refreshRequested(
+  states: RefreshStates,
+  accountId: string,
+  nowMs: number,
+): RefreshStates {
+  return withState(states, accountId, { phase: 'requesting', sinceMs: nowMs });
+}
+
+/** `running` under `refreshId`, unless that very refresh already finished. */
+function runningUnlessFinished(
+  states: RefreshStates,
+  accountId: string,
+  refreshId: string | null,
+  nowMs: number,
+): RefreshStates {
+  const current = states[accountId];
+  if (current?.phase === 'finished' && refreshId !== null && current.refreshId === refreshId) {
+    return states;
+  }
+  if (current?.phase === 'requesting') {
+    // The result timeout runs from the request.
+    return withState(states, accountId, { phase: 'running', refreshId, sinceMs: current.sinceMs });
+  }
+  if (
+    current?.phase === 'running' &&
+    (refreshId === null || current.refreshId === null || current.refreshId === refreshId)
+  ) {
+    // The same refresh (or one whose id was not known yet): keep its start
+    // time, and learn its id.
+    return refreshId === null || current.refreshId === refreshId
+      ? states
+      : withState(states, accountId, { ...current, refreshId });
+  }
+  return withState(states, accountId, { phase: 'running', refreshId, sinceMs: nowMs });
+}
+
+/**
+ * A `202` to a refresh `POST`, of one account or of all: the accounts it
+ * started are running (or already finished, when their events came first),
+ * an account it skipped because a refresh of it already runs is running, and
+ * every other skipped account is refused with its reason.
+ */
+export function refreshAccepted(
+  states: RefreshStates,
+  accepted: AccountLimitsRefreshAccepted,
+  nowMs: number,
+): RefreshStates {
+  let next = states;
+  for (const accountId of accepted.accounts) {
+    next = runningUnlessFinished(next, accountId, accepted.refresh_id, nowMs);
+  }
+  for (const skipped of accepted.skipped ?? []) {
+    next =
+      skipped.reason === REFRESH_IN_PROGRESS
+        ? runningUnlessFinished(next, skipped.account_id, null, nowMs)
+        : withState(next, skipped.account_id, {
+            phase: 'refused',
+            reason: skipped.reason,
+            untilMs: skipped.until_ms ?? null,
+            detail: skipped.detail ?? null,
+            atMs: nowMs,
+          });
+  }
+  return next;
+}
+
+/** A `409` to `POST /account-limits/{accountId}/refresh`. */
+export function refreshRefused(
+  states: RefreshStates,
+  accountId: string,
+  refused: AccountLimitsRefreshRefused,
+  nowMs: number,
+): RefreshStates {
+  return withState(states, accountId, {
+    phase: 'refused',
+    reason: refused.reason,
+    untilMs: refused.until_ms ?? null,
+    detail: refused.detail ?? null,
+    atMs: nowMs,
+  });
+}
+
+/** The `POST` failed; `message` is already in plain words ({@link refreshFailureMessage}). */
+export function refreshFailed(
+  states: RefreshStates,
+  accountId: string,
+  message: string,
+  nowMs: number,
+): RefreshStates {
+  return withState(states, accountId, { phase: 'failed', message, atMs: nowMs });
+}
+
+/** The stream's `refresh_started`, from this page's refresh or anyone else's. */
+export function applyRefreshStarted(
+  states: RefreshStates,
+  event: AccountLimitsRefreshStarted,
+): RefreshStates {
+  return runningUnlessFinished(states, event.account_id, event.refresh_id, event.now_ms);
+}
+
+/** The stream's `refresh_finished`. The windows it read arrive as `window_updated`. */
+export function applyRefreshFinished(
+  states: RefreshStates,
+  event: AccountLimitsRefreshFinished,
+): RefreshStates {
+  return withState(states, event.account_id, {
+    phase: 'finished',
+    refreshId: event.refresh_id,
+    outcome: event.outcome,
+    windows: event.windows,
+    untilMs: event.until_ms ?? null,
+    detail: event.detail ?? null,
+    atMs: event.now_ms,
+  });
+}
+
+/** `refresh_reason::IN_PROGRESS`: a refresh of all accounts skipped a running one. */
+const REFRESH_IN_PROGRESS = 'in_progress';
+
+/** Codes after which no refresh can run until `untilMs`: the button waits. */
+const TIMED_CODES: ReadonlySet<RefreshCode> = new Set(['backoff', 'host_cap', 'throttled']);
+
+/** How a refresh's outcome reads: the tone the View colors it with. */
+export type RefreshTone = 'progress' | 'ok' | 'info' | 'warning' | 'error';
+
+/** The Refresh button of one card and the line under it. */
+export interface RefreshButtonModel {
+  /** `Refresh`, or `Refreshing…` while it runs. */
+  label: string;
+  /** The accessible name: `Refresh limits of work-a (claude)`. */
+  ariaLabel: string;
+  /** No refresh can be asked for now (one runs, or a backoff holds). */
+  disabled: boolean;
+  /** A refresh runs (`aria-busy`). */
+  busy: boolean;
+  /** The outcome in plain words, for the polite live region; `null` when there is none. */
+  status: string | null;
+  tone: RefreshTone | null;
+}
+
+/** Whether the account's agent credential is a Claude setup token. */
+function isSetupToken(account: AccountLimits): boolean {
+  return account.credential_summary?.agent_credential.kind === 'setup_token';
+}
+
+/**
+ * A refresh code in plain words, as `ah credentials status --refresh` words
+ * it (`refresh_phrase` in `crates/ah-cli/src/credentials/status.rs`), with
+ * the time a wait ends on the browser's clock. Unknown codes (a later
+ * collector may add some) are named, never guessed at.
+ */
+export function refreshPhrase(
+  account: AccountLimits,
+  code: RefreshCode,
+  untilMs: number | null,
+  detail: string | null,
+  windows: number,
+  nowMs: number,
+  clock: ClockFormat = {},
+): { text: string; tone: RefreshTone } {
+  const until = untilMs === null ? '' : ` until ${formatClockTime(untilMs, nowMs, clock)}`;
+  switch (code) {
+    case 'ok':
+      return {
+        text: `Refreshed from the provider API (${windows} ${windows === 1 ? 'window' : 'windows'})`,
+        tone: 'ok',
+      };
+    case 'no_collector':
+      return isSetupToken(account)
+        ? {
+            text:
+              "No refresh source: a Claude setup token can't read the usage API. Its limits " +
+              "appear when the proxy carries the account's traffic.",
+            tone: 'info',
+          }
+        : { text: 'No refresh source yet for this account', tone: 'info' };
+    case 'unsupported':
+      // A collector that could not serve the account, or a usage endpoint's
+      // 403 (`no_usage_scope`): the credential may still serve inference.
+      return {
+        text: "No refresh source yet: this credential can't read the provider's usage",
+        tone: 'info',
+      };
+    case 'awaiting_agent_refresh':
+      return {
+        text:
+          'The access token has expired; the agent renews it the next time it runs with ' +
+          'this account',
+        tone: 'info',
+      };
+    case 'credential_unavailable':
+      return {
+        text:
+          detail === 'credential_encrypted'
+            ? "The stored credential is encrypted and the daemon can't open it"
+            : detail === 'credential_missing'
+              ? 'No credential is stored for this account'
+              : "The stored credential can't be used for a refresh",
+        tone: 'info',
+      };
+    case 'backoff':
+      return { text: `Backing off${until}`, tone: 'warning' };
+    case 'host_cap':
+      return {
+        text: `This device made its calls to the provider this minute; try again${untilMs === null ? ' shortly' : ` at ${formatClockTime(untilMs, nowMs, clock)}`}`,
+        tone: 'warning',
+      };
+    case 'throttled':
+      return { text: `The provider asked to wait${until}`, tone: 'warning' };
+    case 'signed_out':
+      return {
+        text:
+          'The provider says the account is signed out; refresh stops until its credential ' +
+          'changes',
+        tone: 'error',
+      };
+    case 'invalid':
+      return {
+        text: 'The provider refused the credential; refresh stops until it changes',
+        tone: 'error',
+      };
+    case 'drift':
+      return {
+        text: "The provider's answer changed shape; the collector needs an update",
+        tone: 'error',
+      };
+    case 'error':
+      return { text: 'The call failed; try again later', tone: 'error' };
+    case 'settings_invalid':
+      return {
+        text: "The daemon's account limits configuration could not be read",
+        tone: 'error',
+      };
+    case REFRESH_IN_PROGRESS:
+      return { text: 'A refresh of this account is already running', tone: 'progress' };
+    default:
+      return { text: `Not refreshed (${code})`, tone: 'warning' };
+  }
+}
+
+/**
+ * Why a refresh `POST` failed, in plain words, from its HTTP status (`null`
+ * when it never got an answer).
+ */
+export function refreshFailureMessage(status: number | null): string {
+  switch (status) {
+    case 401:
+      // The cookie is accepted on a refresh POST only same-origin and with
+      // `X-AH-Requested-With: webui`; a window that reads the list may still
+      // be refused here (a cross-origin dev setup, an expired session).
+      return "The daemon didn't accept this window's sign-in for a refresh; run ah webui --open";
+    case 404:
+      return 'This account is no longer in the credential registry';
+    case 503:
+      return 'No refresh is possible here: refresh runs in the Agent Harbor daemon';
+    case null:
+      return 'Could not reach the daemon to refresh';
+    default:
+      return `The refresh request failed (HTTP ${status})`;
+  }
+}
+
+/** The Refresh button of `account` at `nowMs` (the server's clock). */
+export function toRefreshButtonModel(
+  account: AccountLimits,
+  state: AccountRefreshState | undefined,
+  nowMs: number,
+  clock: ClockFormat = {},
+): RefreshButtonModel {
+  // The agent too: two agents' accounts can share a name (`claude:work-a`,
+  // `codex:work-a`).
+  const ariaLabel = `Refresh limits of ${account.name} (${account.agent})`;
+  const idle: RefreshButtonModel = {
+    label: 'Refresh',
+    ariaLabel,
+    disabled: false,
+    busy: false,
+    status: null,
+    tone: null,
+  };
+  if (state === undefined) return idle;
+  switch (state.phase) {
+    case 'requesting':
+    case 'running': {
+      if (nowMs - state.sinceMs >= REFRESH_RESULT_TIMEOUT_MS) {
+        return {
+          ...idle,
+          status: 'No result reached this page; the limits show what is stored',
+          tone: 'warning',
+        };
+      }
+      return {
+        ...idle,
+        label: 'Refreshing…',
+        disabled: true,
+        busy: true,
+        status: 'Refreshing…',
+        tone: 'progress',
+      };
+    }
+    case 'failed':
+      return { ...idle, status: state.message, tone: 'error' };
+    case 'finished':
+    case 'refused': {
+      const code = state.phase === 'finished' ? state.outcome : state.reason;
+      const windows = state.phase === 'finished' ? state.windows : 0;
+      if (TIMED_CODES.has(code) && state.untilMs !== null && state.untilMs <= nowMs) {
+        // The wait is over: the button is back, and a stale "until" is not shown.
+        return idle;
+      }
+      const phrase = refreshPhrase(
+        account,
+        code,
+        state.untilMs,
+        state.detail,
+        windows,
+        nowMs,
+        clock,
+      );
+      return {
+        ...idle,
+        disabled: TIMED_CODES.has(code) && state.untilMs !== null,
+        status: phrase.text,
+        tone: phrase.tone,
+      };
+    }
+  }
+}
+
+/** What the page's "Refresh all" request is doing. */
+export type RefreshAllState =
+  | { phase: 'idle' }
+  | { phase: 'requesting' }
+  | { phase: 'accepted'; started: number; skipped: number }
+  | { phase: 'failed'; message: string };
+
+/** The "Refresh all" button and its summary line. */
+export interface RefreshAllModel {
+  label: string;
+  disabled: boolean;
+  busy: boolean;
+  /** For the polite live region: `Refreshing 2 accounts; 3 not refreshed (see each card)`. */
+  status: string | null;
+}
+
+function accountsPhrase(count: number): string {
+  return `${count} ${count === 1 ? 'account' : 'accounts'}`;
+}
+
+/**
+ * The "Refresh all" button: disabled while its request is on its way and
+ * while any account's refresh runs (each card says how its own went).
+ */
+export function toRefreshAllModel(
+  state: RefreshAllState,
+  states: RefreshStates,
+  nowMs: number,
+): RefreshAllModel {
+  const anyRunning = Object.values(states).some(
+    entry =>
+      (entry.phase === 'requesting' || entry.phase === 'running') &&
+      nowMs - entry.sinceMs < REFRESH_RESULT_TIMEOUT_MS,
+  );
+  const busy = state.phase === 'requesting' || anyRunning;
+  let status: string | null = null;
+  if (state.phase === 'requesting') status = 'Asking the daemon to refresh every account…';
+  else if (state.phase === 'failed') status = state.message;
+  else if (state.phase === 'accepted') {
+    const started =
+      state.started === 0
+        ? 'No account could be refreshed now'
+        : `${anyRunning ? 'Refreshing' : 'Refreshed'} ${accountsPhrase(state.started)}`;
+    status =
+      state.skipped === 0
+        ? started
+        : `${started}; ${accountsPhrase(state.skipped)} not refreshed (each card says why)`;
+  }
+  return {
+    label: busy ? 'Refreshing…' : 'Refresh all',
+    disabled: busy,
+    busy,
+    status,
   };
 }
 

@@ -1760,3 +1760,145 @@ fn a_kinfo_proc_decodes_at_the_kernel_s_offsets() {
         Ok(())
     });
 }
+
+/// The rule a forwarding launcher follows, case by case: a terminal's
+/// signal reached a command in the launcher's group and not one outside it,
+/// except a hangup, which reaches a session-leading launcher alone; a
+/// tree-wide stop (`SI_QUEUE` marked [`TREE_SIGNAL`]) reached the command;
+/// an unmarked queued signal and a `kill(2)` did not.
+///
+/// @tag inbox-prioritization
+/// @tag unit
+/// @spec specs/CLI/server.md#signals-and-exit-status
+#[cfg(target_os = "linux")]
+#[test]
+fn a_forwarding_launcher_skips_only_what_its_command_received() {
+    logged(
+        "a_forwarding_launcher_skips_only_what_its_command_received",
+        |log| {
+            let (group, other) = (4000, 4100);
+            for signal in [libc::SIGTERM, libc::SIGHUP, libc::SIGINT] {
+                for leads in [false, true] {
+                    ensure!(
+                        log,
+                        !command_received_forwarded_signal(
+                            signal,
+                            libc::SI_USER,
+                            0,
+                            group,
+                            group,
+                            leads
+                        ),
+                        "kill(2) is forwarded ({signal}, leads {leads})"
+                    );
+                    ensure!(
+                        log,
+                        command_received_forwarded_signal(
+                            signal,
+                            libc::SI_QUEUE,
+                            TREE_SIGNAL,
+                            other,
+                            group,
+                            leads
+                        ),
+                        "a tree-wide stop is not forwarded ({signal})"
+                    );
+                    ensure!(
+                        log,
+                        !command_received_forwarded_signal(
+                            signal,
+                            libc::SI_QUEUE,
+                            7,
+                            group,
+                            group,
+                            leads
+                        ),
+                        "an unmarked queued signal is forwarded ({signal})"
+                    );
+                    ensure!(
+                        log,
+                        !command_received_forwarded_signal(
+                            signal,
+                            libc::SI_KERNEL,
+                            0,
+                            other,
+                            group,
+                            leads
+                        ),
+                        "the terminal's, to a command outside the group, is forwarded ({signal})"
+                    );
+                }
+                ensure!(
+                    log,
+                    command_received_forwarded_signal(
+                        signal,
+                        libc::SI_KERNEL,
+                        0,
+                        group,
+                        group,
+                        false
+                    ),
+                    "the terminal's reached a command in the group ({signal})"
+                );
+            }
+            ensure!(
+                log,
+                !command_received_forwarded_signal(
+                    libc::SIGHUP,
+                    libc::SI_KERNEL,
+                    0,
+                    group,
+                    group,
+                    true
+                ),
+                "a hangup reaches the session leader alone: forwarded"
+            );
+            ensure!(
+                log,
+                command_received_forwarded_signal(
+                    libc::SIGINT,
+                    libc::SI_KERNEL,
+                    0,
+                    group,
+                    group,
+                    true
+                ),
+                "a Ctrl-C reaches the whole foreground group"
+            );
+            Ok(())
+        },
+    );
+}
+
+/// The supervisor pid a launcher reads from [`TREE_SIGNAL_SENDER_ENV`] (how
+/// macOS tells a tree-wide stop, having no queued signals to mark it with):
+/// a decimal pid above 1, surrounding blanks allowed; anything else —
+/// empty, signed, init, not a number, out of range — names no supervisor, so
+/// no `kill(2)` is mistaken for a tree-wide stop.
+///
+/// @tag inbox-prioritization
+/// @tag unit
+/// @spec specs/CLI/server.md#signals-and-exit-status
+#[test]
+fn a_tree_signal_sender_is_a_pid_above_init() {
+    logged("a_tree_signal_sender_is_a_pid_above_init", |log| {
+        for (value, expected) in [
+            ("4242", Some(4242)),
+            (" 4242\n", Some(4242)),
+            ("2", Some(2)),
+            ("1", None),
+            ("0", None),
+            ("-4242", None),
+            ("", None),
+            ("pid", None),
+            ("99999999999", None),
+        ] {
+            ensure!(
+                log,
+                parse_tree_signal_sender(value) == expected,
+                "{value:?} names {expected:?}"
+            );
+        }
+        Ok(())
+    });
+}

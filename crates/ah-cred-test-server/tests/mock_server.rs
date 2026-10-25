@@ -510,7 +510,7 @@ async fn consent_page_issues_a_token_that_names_the_accounts_organization() {
 async fn usage_fixtures_serve_scripted_usage_bodies() {
     use ah_cred_test_server::usage::{
         UsageFixture, UsageReply, UsageScript, anthropic_usage_body, chatgpt_usage_body,
-        gemini_quota_body,
+        copilot_user_body, gemini_load_code_assist_body, gemini_quota_body, openrouter_key_body,
     };
     use std::io::Read as _;
 
@@ -524,6 +524,11 @@ async fn usage_fixtures_serve_scripted_usage_bodies() {
             UsageFixture::Gemini => client
                 .post(format!("{base}/v1internal:retrieveUserQuota"))
                 .json(&serde_json::json!({"project": "fixture-project"})),
+            UsageFixture::GeminiLoadCodeAssist => client
+                .post(format!("{base}/v1internal:loadCodeAssist"))
+                .json(&serde_json::json!({"metadata": {"pluginType": "GEMINI"}})),
+            UsageFixture::Copilot => client.get(format!("{base}/copilot_internal/user")),
+            UsageFixture::OpenRouter => client.get(format!("{base}/api/v1/key")),
         };
         let request = if bearer {
             request.bearer_auth("invented-usage-credential")
@@ -537,6 +542,12 @@ async fn usage_fixtures_serve_scripted_usage_bodies() {
         (UsageFixture::Anthropic, anthropic_usage_body()),
         (UsageFixture::Chatgpt, chatgpt_usage_body()),
         (UsageFixture::Gemini, gemini_quota_body()),
+        (
+            UsageFixture::GeminiLoadCodeAssist,
+            gemini_load_code_assist_body(),
+        ),
+        (UsageFixture::Copilot, copilot_user_body()),
+        (UsageFixture::OpenRouter, openrouter_key_body()),
     ] {
         let response = call(fixture, true).await;
         assert_eq!(response.status(), 200, "{fixture:?}");
@@ -595,5 +606,92 @@ async fn usage_fixtures_serve_scripted_usage_bodies() {
             ("gemini".to_string(), 1),
         ])
     );
+    handle.abort();
+}
+
+/// Account Limits Dashboard AL12b: the providers' token endpoints only count
+/// their calls and refuse every grant; a `GET` of the Gemini quota RPC (the
+/// retired browser collector's request shape) is refused and counted under a
+/// key of its own; and the Gemini RPCs keep their last request body.
+#[tokio::test]
+async fn usage_fixtures_count_token_calls_and_the_retired_quota_get() {
+    use ah_cred_test_server::usage::{
+        ANTHROPIC_OAUTH_TOKEN_CALLS, GEMINI_QUOTA_GET_CALLS, GITHUB_COPILOT_TOKEN_CALLS,
+        GITHUB_OAUTH_TOKEN_CALLS, GOOGLE_OAUTH_TOKEN_CALLS, OPENAI_OAUTH_TOKEN_CALLS, UsageFixture,
+    };
+
+    let state = AppState::new(ServerConfig::default());
+    let (address, handle) = ah_cred_test_server::serve(
+        std::net::SocketAddr::from(([127, 0, 0, 1], 0)),
+        state.clone(),
+    )
+    .await
+    .expect("serve the fixture");
+    let base = format!("http://{address}");
+    let client = reqwest::Client::new();
+
+    for (path, key) in [
+        ("/v1/oauth/token", ANTHROPIC_OAUTH_TOKEN_CALLS),
+        ("/oauth/token", OPENAI_OAUTH_TOKEN_CALLS),
+        ("/token", GOOGLE_OAUTH_TOKEN_CALLS),
+    ] {
+        let response = client
+            .post(format!("{base}{path}"))
+            .body("grant_type=refresh_token")
+            .send()
+            .await
+            .expect("reach the token endpoint");
+        assert_eq!(response.status(), 400, "{path} refuses every grant");
+        assert_eq!(state.usage_calls().get(key).copied(), Some(1), "{path}");
+    }
+    // Milestone AL14: GitHub's OAuth token endpoint, and Copilot's token
+    // exchange (either method), count their calls and grant nothing.
+    let github = client
+        .post(format!("{base}/login/oauth/access_token"))
+        .body("grant_type=refresh_token")
+        .send()
+        .await
+        .expect("reach GitHub's token endpoint");
+    assert_eq!(github.status(), 400);
+    assert_eq!(
+        state.usage_calls().get(GITHUB_OAUTH_TOKEN_CALLS).copied(),
+        Some(1)
+    );
+    for exchange in [
+        client.get(format!("{base}/copilot_internal/v2/token")),
+        client.post(format!("{base}/copilot_internal/v2/token")),
+    ] {
+        let response = exchange
+            .bearer_auth("invented-github-token")
+            .send()
+            .await
+            .expect("reach the token exchange");
+        assert_eq!(response.status(), 401, "no Copilot token is minted");
+    }
+    assert_eq!(
+        state.usage_calls().get(GITHUB_COPILOT_TOKEN_CALLS).copied(),
+        Some(2)
+    );
+
+    let get = client
+        .get(format!("{base}/v1internal:retrieveUserQuota"))
+        .send()
+        .await
+        .expect("reach the quota RPC");
+    assert_eq!(get.status(), 405, "the RPC is POST-only");
+    let calls = state.usage_calls();
+    assert_eq!(calls.get(GEMINI_QUOTA_GET_CALLS).copied(), Some(1));
+    assert_eq!(calls.get("gemini"), None, "a GET is not a quota call");
+
+    let body = serde_json::json!({"project": "fixture-project-al12b"});
+    let post = client
+        .post(format!("{base}/v1internal:retrieveUserQuota"))
+        .bearer_auth("invented-usage-credential")
+        .json(&body)
+        .send()
+        .await
+        .expect("reach the quota RPC");
+    assert_eq!(post.status(), 200);
+    assert_eq!(state.usage_request_body(UsageFixture::Gemini), Some(body));
     handle.abort();
 }

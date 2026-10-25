@@ -411,6 +411,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn principal_signature_round_trips_and_rejects_tampering() {
         let key = ServiceKey::new(b"svc".to_vec());
         let req = mk_req("org:session:0", ActionKind::Destructive);

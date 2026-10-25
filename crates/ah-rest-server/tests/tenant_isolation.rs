@@ -461,6 +461,7 @@ fn sample_task_request(org_id: &str, prompt: &str) -> CreateTaskRequest {
         requires: Vec::new(),
         origin: None,
         sub_session_launch: None,
+        priority: None,
     }
 }
 
@@ -739,6 +740,7 @@ async fn insert_poisoned_task_session_with_branch(
             events: format!("/api/v1/sessions/{session_id}/events"),
             logs: format!("/api/v1/sessions/{session_id}/logs"),
         },
+        priority: Default::default(),
     };
     state
         .session_store

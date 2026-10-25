@@ -708,6 +708,7 @@ mod tests {
 
     /// Verifies explicit account flag returns the specified account.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_explicit_account_resolution() {
         let temp_dir = TempDir::new().unwrap();
         let config = make_test_config(&temp_dir);
@@ -752,6 +753,7 @@ mod tests {
     /// not invisible, and neither path may leak the registry source — which can
     /// be a secret — into a returned error or into captured tracing.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_explicit_account_registry_error_cannot_fall_back() {
         use tracing::instrument::WithSubscriber as _;
         struct FailureLog(std::path::PathBuf);
@@ -784,6 +786,15 @@ mod tests {
                 std::fs::OpenOptions::new().append(true).open(&log_path).unwrap(),
             ))
             .finish();
+        // `tracing` decides once, globally, whether a callsite is interesting,
+        // when the callsite is first hit. With a single live dispatcher it asks
+        // only the hitting thread's default (`tracing_core::callsite`'s
+        // `has_just_one` path), so under a plain `cargo test` another test's
+        // thread hitting the registry-fallback `warn!` first, with no
+        // subscriber, made it uninteresting for this test's scoped subscriber
+        // too, and the warning never reached the log. A second live dispatcher
+        // makes every first hit consult all of them, this one included.
+        let _companion = tracing::Dispatch::new(tracing_subscriber::registry());
         let dispatch = tracing::Dispatch::new(subscriber);
 
         let temp_dir = TempDir::new().unwrap();
@@ -915,6 +926,7 @@ mod tests {
     /// fail-closed guard into a fail-closed path for users with no usable
     /// registry at all.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_registry_load_failure_without_explicit_account_falls_back_to_env() {
         let temp_dir = TempDir::new().unwrap();
         let config = make_test_config(&temp_dir);
@@ -946,6 +958,7 @@ mod tests {
 
     /// Verifies fallback to environment when no accounts exist.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_fallback_to_env_when_no_accounts() {
         let temp_dir = TempDir::new().unwrap();
         let config = make_test_config(&temp_dir);
@@ -967,6 +980,7 @@ mod tests {
 
     /// Verifies error when explicit account not found.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_explicit_account_not_found_error() {
         let temp_dir = TempDir::new().unwrap();
         let config = make_test_config(&temp_dir);
@@ -996,6 +1010,7 @@ mod tests {
     /// selected explicitly (`credential_held_by_llm_proxy`, Q25) and is never
     /// picked implicitly, so it is never projected into an agent home.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn held_login_is_refused_for_a_local_launch() {
         let temp_dir = TempDir::new().unwrap();
         let config = make_test_config(&temp_dir);
@@ -1029,6 +1044,7 @@ mod tests {
 
     /// Verifies single active account is selected automatically.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_single_active_account_auto_selected() {
         let temp_dir = TempDir::new().unwrap();
         let config = make_test_config(&temp_dir);
@@ -1064,6 +1080,7 @@ mod tests {
 
     /// Verifies stale registry metadata does not block env-token Codex launches.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_single_active_account_without_key_file_falls_back_to_env() {
         let temp_dir = TempDir::new().unwrap();
         let config = make_test_config(&temp_dir);
@@ -1091,6 +1108,7 @@ mod tests {
 
     /// Verifies corrupt stale registry credentials do not block env-token Codex launches.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_single_active_account_with_corrupt_key_file_falls_back_to_env() {
         let temp_dir = TempDir::new().unwrap();
         let config = make_test_config(&temp_dir);
@@ -1132,6 +1150,7 @@ mod tests {
 
     /// Verifies most recently used account selected in non-interactive mode.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_most_recent_selected_non_interactive() {
         let temp_dir = TempDir::new().unwrap();
         let config = make_test_config(&temp_dir);
@@ -1177,6 +1196,7 @@ mod tests {
 
     /// Verifies effective_agent_for_account returns account's agent type.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_effective_agent_from_account() {
         let account = make_account("test", AgentSoftware::Claude, AccountStatus::Active);
         let resolved = ResolvedCredentials::Account(Box::new(account));
@@ -1188,6 +1208,7 @@ mod tests {
 
     /// Verifies effective_agent_for_account returns CLI agent on fallback.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_effective_agent_from_fallback() {
         let resolved = ResolvedCredentials::EnvironmentFallback;
 

@@ -3,10 +3,10 @@
 <!-- cspell:words AACL Aditya Ahmet Aleithan Aleksandra AlpacaEval Althammer Anastasios Angelopoulos Arawjo Arjun Arkady Arkhangorodsky Balázs Beyza Binghuai Björn Bohan Boyeau Brahman Caiqi CALM Changsheng Chao Chawla Chenguang Chiang Chiyu Choi Chun Chungpa COLM Cuadron D'Souza Dacheng Dawei Debias debiasing Debojyoti DeepCRCEval DevAI Diao Dmitrii Dongping Dorner Dubois Dutta Ermis ETAPS EvalGen Fadaee Faeze Fangyi Fannjiang FASE Feng Fengjun Florian Galambosi Geyer Ghosh Gias Gladen Haitao Haolin Haoran Hardt Hartmann Hashimoto Hofstatter Hongchao Hongru Hooker Huan ICML IJCNLP Jaehun Jeong jiang Jiawei Jiayi Jing Jitendra Jongwon Junyi Jürgen Kaicheng Kangwook Kapoor Keke Khizbullin Koyejo Krishnamoorthi Liang Lianmin Longpre Malik Marzieh Meijia Meng Mingchen Minjie Mohajer Moniz Moritz Nan Nastl Neelabh Neur Nitesh Nnorom Nuno Pang Panickssery Parameswaran PatchDiff Peiyi pereira Piktus PoLL Popa Pradel Qian Qiancheng Qihui Raghuraman Rajat Raluca recalibrated Reem Renliang Rogan Ruikai Runyang Sanmi Sayash Schmidhuber Shayne Sheng Shikun Shiqi Shivalika Shreya Sijun Singh Sinha Siyuan Sohn Soroush Stoica Sunyuan SWRBench Tatsunori Tian Tianyu Tiezheng Tijana Uddin Verga Vikas Vosoughi Weicheng Wenhua Wenjie Wenyi Xiangliang Xiaojia Xiaosen Xing Xingjian Xiong Yanbo Yangyang Yann Yejin Yidong Yiming Ying Yixin Yixuan Yiyang Yonghao Yongqi Yosef Yuandong Yulai Yunbo Yuntian Yunyang Yushi Zamfirescu Zechun Zefan zeng Zhang Zhanghao Zheng Zhengran Zhifang Zhong Zhongxin Zhuang Zhuge Zhuohan Zhuohao Zihan Zrnic Üstün -->
 
 This note preserves the published work on using language models and agents as
-judges that shaped the judging and scoring design of
+judges that shaped the adjudication checks and scoring design of
 [Adversarial Code-Review Measurement](../../../specs/Adversarial-Review-Measurement.md)
 (review-bench). That spec cites these works from its
-[References](../../../specs/Adversarial-Review-Measurement.md#references)
+[References](../../../specs/Review-Bench/Literature.md#references)
 section. This note records, for each work, what it found and how review-bench
 uses it.
 
@@ -49,9 +49,7 @@ Evaluate Agents with Agents._ 2024.
   annotated requirements. It clearly outperforms an LLM-as-a-Judge, and is
   about as reliable as human evaluators. The evidence comes from requirement
   satisfaction, not from adjudicating bug claims.
-- **How review-bench uses it.** The judge works in its own checkout and runs
-  the cited tests
-  ([§ Adjudication](../../../specs/Adversarial-Review-Measurement.md#adjudication-by-the-review-manager)).
+- **How review-bench uses it.** The review supervisor, the judge, works agentically on the reviewers' branches, and the supervisor checks re-run each finding's demonstrating test in a checkout of their own ([Supervisor checks](../../../specs/Review-Bench/Supervisor-Checks.md)).
 
 ### Background surveys
 
@@ -82,10 +80,7 @@ Arena._ NeurIPS 2023 Datasets and Benchmarks Track.
   time, about the level at which humans agree with each other. The paper
   documents position bias, verbosity bias, self-enhancement bias and limited
   reasoning.
-- **How review-bench uses it.** It is the baseline bias taxonomy behind the
-  [bias controls](../../../specs/Adversarial-Review-Measurement.md#adjudication-by-the-review-manager).
-  An 80% agreement rate still means one verdict in five can be wrong, which is
-  why the judge's error is measured and corrected for.
+- **How review-bench uses it.** It is the baseline bias taxonomy behind the [supervisor checks](../../../specs/Review-Bench/Supervisor-Checks.md). An 80% agreement rate still means one verdict in five can be wrong, which is why the supervisor's error is measured and corrected for.
 
 ### wang-2023
 
@@ -97,9 +92,7 @@ Offline: `resources/papers/LLM-As-A-Judge/wang-2023.pdf`.
 - **Key finding.** Swapping the order in which candidates are presented flips
   verdicts. The paper proposes judging both orders, and asking for evidence
   before the verdict with several samples.
-- **How review-bench uses it.** Each finding is judged in a session of its own,
-  and a subsample is judged twice (bias control 3 in
-  [§ Adjudication](../../../specs/Adversarial-Review-Measurement.md#adjudication-by-the-review-manager)).
+- **How review-bench uses it.** Supervisor decisions are replayed with reviewers presented in another order, and a decision that changes exposes position bias (supervisor check 4 in [Supervisor checks](../../../specs/Review-Bench/Supervisor-Checks.md#4-replays)).
 
 ### shi-2024
 
@@ -111,9 +104,7 @@ LLM-as-a-Judge._ AACL-IJCNLP 2025.
 
 - **Key finding.** Position bias is systematic rather than noise. It grows
   when the quality gap between the options is small.
-- **How review-bench uses it.** The hardest findings to call are the most
-  exposed to order effects, so no finding is judged next to another (bias
-  control 3).
+- **How review-bench uses it.** The hardest findings to call are the most exposed to order effects, so order replays measure each supervisor configuration's order stability (supervisor check 4).
 
 ### dubois-2024
 
@@ -125,9 +116,7 @@ Offline: `resources/papers/LLM-As-A-Judge/dubois-2024.pdf`.
 - **Key finding.** Automatic judges prefer longer outputs. Controlling for
   length with a regression raises the benchmark's Spearman correlation with
   Chatbot Arena from 0.94 to 0.98.
-- **How review-bench uses it.** Finding text is capped and rendered into a
-  fixed template before judging (bias control 2). The spec does not yet fit a
-  length regression on audited findings, which this paper would support.
+- **How review-bench uses it.** It is a candidate check on the supervisor: whether its acceptance rate rises with finding length at equal mechanical evidence. The spec does not yet fit that regression.
 
 ### ye-2024
 
@@ -140,10 +129,7 @@ Zhang. _Justice or Prejudice? Quantifying Biases in LLM-as-a-Judge._ 2024.
 - **Key finding.** The CALM framework measures twelve judge biases, including
   authority, bandwagon, verbosity, sentiment and self-enhancement, by
   automated perturbation. Strong judges remain biased on specific tasks.
-- **How review-bench uses it.** The reviewer's own severity and confidence
-  claims are removed before judging, because they act as authority cues (bias
-  control 2). CALM's perturbations are a candidate for periodic bias
-  regression tests.
+- **How review-bench uses it.** Contestant identity is hidden from the supervisor in measured runs, because identity and authority cues sway judges (supervisor check 1). CALM's perturbations are a candidate for the order and canary replays.
 
 ### panickssery-2024
 
@@ -155,9 +141,7 @@ Favor Their Own Generations._ 2024.
 - **Key finding.** Out of the box, models distinguish their own text from that
   of other models and of humans with non-trivial accuracy. After fine-tuning,
   self-recognition correlates linearly with the strength of self-preference.
-- **How review-bench uses it.** No judge related to the author is used, and
-  blinding is measured rather than assumed, because it removes labels but not
-  style (bias controls 1 and 2).
+- **How review-bench uses it.** The supervisor is blinded to contestant identity, and its preference for related contestants is measured rather than assumed, because blinding removes labels but not style (supervisor checks 1 and 3).
 
 ### li-2025
 
@@ -170,8 +154,7 @@ Problem in LLM-as-a-judge._ ICLR 2026.
 - **Key finding.** Judges favour models related to them: the same model, a
   model in an inheritance relation such as distillation, or a model of the same
   family. The bias is harder to detect than previously known judge biases.
-- **How review-bench uses it.** Judge eligibility is defined by a relatedness
-  graph, not by family alone (bias control 1).
+- **How review-bench uses it.** Relatedness between the supervisor and a contestant is defined by a relatedness graph, not by family alone, and the related versus unrelated acceptance gap is published (supervisor check 3).
 
 ## Juries and agreement
 
@@ -186,8 +169,7 @@ Diverse Models._ 2024. [arXiv:2404.18796](https://arxiv.org/abs/2404.18796v2)
 - **Key finding.** A panel of smaller judges from disjoint model families
   outperforms a single large judge, shows less intra-model bias, and costs over
   seven times less.
-- **How review-bench uses it.** Each finding is judged by a jury of three
-  unrelated judges with a majority verdict (bias control 4).
+- **How review-bench uses it.** Review-bench uses no jury: the review supervisor is the judge. A panel of diverse check judges is the natural form for the sampled re-decisions that check the supervisor (supervisor check 5 in [Supervisor checks](../../../specs/Review-Bench/Supervisor-Checks.md#5-check-judges)).
 
 ### tan-2024
 
@@ -200,9 +182,7 @@ Evaluating LLM-based Judges._ ICLR 2025.
 - **Key finding.** On response pairs whose correctness is objective, spanning
   knowledge, reasoning, math and coding, strong judges perform only slightly
   better than chance.
-- **How review-bench uses it.** Agreement between judges is reported as
-  consistency, never as correctness, and judges are admitted by measured
-  accuracy on the corpus (bias controls 4 and 5).
+- **How review-bench uses it.** Agreement between the supervisor and check judges is reported as consistency, never as correctness, and is read beside mechanical evidence and planted findings (supervisor checks 2, 4 and 5).
 
 ### jiang-2025
 
@@ -215,9 +195,7 @@ _CodeJudgeBench: Benchmarking LLM-as-a-Judge for Coding Tasks._ 2025.
   repair and unit-test generation. Thinking models do better. The survey also reports, from the paper's body and not re-checked here,
   substantial run-to-run randomness and
   sensitivity to response order and to misleading comments in the code.
-- **How review-bench uses it.** Repeat judging measures each judge's
-  self-agreement, judges are recalibrated when their model changes, and
-  comments that address the judge are flagged (bias controls 2, 3 and 5).
+- **How review-bench uses it.** Consistency replays measure each supervisor configuration's self-agreement, a configuration whose model changes is treated as new, and order replays test sensitivity to presentation (supervisor check 4).
 
 ## Statistical validity with few human labels
 
@@ -230,9 +208,7 @@ and Tijana Zrnic. _Prediction-Powered Inference._ 2023.
 
 - **Key finding.** Valid confidence intervals can be built from a small
   gold-labelled set combined with many predictions from any model.
-- **How review-bench uses it.** The human audit is the gold set and the jury's
-  verdicts are the predictions, giving prediction-powered precision
-  ([§ Scoring](../../../specs/Adversarial-Review-Measurement.md#scoring)).
+- **How review-bench uses it.** When an operator has recorded enough randomly sampled gold labels, they are the gold set and the supervisor's decisions are the predictions, giving prediction-powered precision. Gold labels are optional, so this figure is too ([§ Scoring](../../../specs/Review-Bench/Scoring.md#precision)).
 
 ### boyeau-2024
 
@@ -244,8 +220,9 @@ Offline: `resources/papers/LLM-As-A-Judge/boyeau-2024.pdf`.
 - **Key finding.** Applies prediction-powered inference to model evaluation
   with an AI evaluator and few human labels. It increases the effective
   human-labelled sample size by up to 50% in experiments with GPT-4.
-- **How review-bench uses it.** It is the template for scoring each model's
-  precision ([§ Scoring](../../../specs/Adversarial-Review-Measurement.md#scoring)).
+- **How review-bench uses it.** It is the template for the optional
+  prediction-powered precision figure
+  ([§ Scoring](../../../specs/Review-Bench/Scoring.md#precision)).
 
 ### lee-2025
 
@@ -258,9 +235,7 @@ Correctly Report LLM-as-a-Judge Evaluations._ ICML 2026.
   evaluation scores. A plug-in correction gives confidence intervals that
   cover the uncertainty of both the test set and a human-labelled calibration
   set, and allocates calibration samples adaptively.
-- **How review-bench uses it.** Calibration-corrected precision uses this
-  Rogan–Gladen-style correction and its interval
-  ([§ Scoring](../../../specs/Adversarial-Review-Measurement.md#scoring)).
+- **How review-bench uses it.** Calibration-corrected precision uses this Rogan–Gladen-style correction and its interval, with the supervisor's sensitivity and specificity measured on planted findings in replays ([§ Scoring](../../../specs/Review-Bench/Scoring.md#precision)).
 
 ### dorner-2024
 
@@ -271,8 +246,7 @@ evaluation at the frontier: LLM as Judge won't beat twice the data._ ICLR 2025. 
 - **Key finding.** When the judge is no more accurate than the evaluated
   model, no debiasing method can reduce the ground-truth labels needed by more
   than half.
-- **How review-bench uses it.** The human audit is sized as an absolute count
-  per model, because judge volume cannot replace it (bias control 6).
+- **How review-bench uses it.** It is the main argument for human labels, which the operator has ruled out as a requirement. Review-bench records the resulting limit in its methodology write-up, and uses operator corrections as optional gold labels (supervisor check 7; [§ Limits](../../../specs/Review-Bench/Literature.md#limits-this-design-cannot-remove)).
 
 ### jung-2024
 
@@ -284,8 +258,7 @@ Provable Guarantees for Human Agreement._ 2024.
 - **Key finding.** A judge that estimates its own confidence can abstain or
   escalate through a cascade of judges, and so guarantee a chosen level of
   human agreement at a reported coverage.
-- **How review-bench uses it.** Abstention and escalation, with the share of
-  findings that reached a verdict published (bias control 7).
+- **How review-bench uses it.** Its cascade of judges informs the check judges, which are stronger than the supervisor where one is available. It is not used to escalate verdicts, because the supervisor's decision is the verdict by the operator's definition (supervisor check 5).
 
 ### shankar-2024
 
@@ -298,8 +271,7 @@ LLM-Assisted Evaluation of LLM Outputs with Human Preferences._ 2024.
 - **Key finding.** People's grading criteria change as they grade outputs
   ("criteria drift"). This is taken from the paper's body via the survey,
   and was not re-checked here.
-- **How review-bench uses it.** The rubric is versioned, and audit
-  disagreements feed its revisions (bias control 8).
+- **How review-bench uses it.** The decision vocabulary is versioned, and the reasons on which supervisor and check judges split are reported per snapshot (supervisor check 8).
 
 ## Adversarial robustness and gaming
 
@@ -313,8 +285,7 @@ Yu. _One Token to Fool LLM-as-a-Judge._ 2025.
 - **Key finding.** Superficial "master key" inputs, such as a lone colon or a
   generic reasoning opener, consistently elicit false-positive verdicts from
   generative judges, including leading proprietary models.
-- **How review-bench uses it.** Calibration runs plant canary findings, and a
-  canary judged valid blocks publication (bias control 5).
+- **How review-bench uses it.** Supervisor replays plant canary findings, and an accepted canary withholds snapshots (supervisor check 4 in [Supervisor checks](../../../specs/Review-Bench/Supervisor-Checks.md#4-replays)).
 
 ### zheng-2024
 
@@ -325,9 +296,7 @@ Offline: `resources/papers/LLM-As-A-Judge/zheng-2024.pdf`.
 
 - **Key finding.** A null model that always outputs the same response reaches
   an 86.5% length-controlled win rate on AlpacaEval 2.0.
-- **How review-bench uses it.** Gaming a known judge is cheap, so live judge
-  prompts and canaries stay private until retired
-  ([§ Leaderboard](../../../specs/Adversarial-Review-Measurement.md#leaderboard)).
+- **How review-bench uses it.** Gaming a known judge is cheap, so live check-judge prompts and canaries stay private until retired ([Leaderboards § Integrity rules](../../../specs/Review-Bench/Leaderboards.md#integrity-rules)).
 
 ## Code-review benchmarks and test oracles
 
@@ -341,10 +310,7 @@ Really Solved Correctly? An Empirical Study._ 2025.
 - **Key finding.** 7.8% of patches counted as correct fail the
   developer-written test suite, and 29.6% of plausible patches behave
   differently from the ground-truth patch.
-- **How review-bench uses it.** A reviewer's passing test is weak evidence on
-  its own, so the judge runs it before and after the fix, checks what it
-  asserts, and runs the project's verification
-  ([§ Adjudication](../../../specs/Adversarial-Review-Measurement.md#adjudication-by-the-review-manager)).
+- **How review-bench uses it.** A reviewer's passing test is weak evidence on its own, so every finding's demonstrating test is re-run before and after its fix, with the project's verification, and compared with the supervisor's decision ([Supervisor checks § 2](../../../specs/Review-Bench/Supervisor-Checks.md#2-the-supervisors-evidence-is-re-run-mechanically)).
 
 ### aleithan-2024
 
@@ -356,10 +322,7 @@ and Song Wang. _SWE-Bench+: Enhanced Coding Benchmark for LLMs._ 2024.
 - **Key finding.** 32.67% of successful patches had their solution in the
   issue report or comments, 31.08% passed only because of weak tests, and over
   94% of the issues predate the models' knowledge cutoffs.
-- **How review-bench uses it.** Tasks drawn from public history are flagged and
-  reported separately, and the leaderboard's private split uses changes made
-  after the measured models' training cutoffs
-  ([§ Benchmark corpus](../../../specs/Adversarial-Review-Measurement.md#benchmark-corpus)).
+- **How review-bench uses it.** Tasks drawn from public history are flagged and reported separately, production subjects are new code by construction, and the global board's private split uses changes made after the measured models' training cutoffs ([§ Data sources](../../../specs/Review-Bench/Data-Sources.md)).
 
 ### zeng-2025
 
@@ -374,7 +337,7 @@ Performance in Real-World Code Review Comment Generation._ 2025.
   ground-truth issues, with about 90% agreement with humans. Current tools
   underperform, and are best at functional errors.
 - **How review-bench uses it.** Recall against ground truth is published
-  beside precision ([§ Scoring](../../../specs/Adversarial-Review-Measurement.md#scoring)).
+  beside precision ([§ Scoring](../../../specs/Review-Bench/Scoring.md)).
 
 ### lu-2024
 
@@ -387,8 +350,7 @@ Generation._ FASE 2025.
 - **Key finding.** Text-similarity metrics evaluate review comments poorly, and
   fewer than 10% of benchmark comments are of high quality. LLM evaluators cut
   evaluation time and cost by about 89% and 90%.
-- **How review-bench uses it.** It supports rubric-based judging of review
-  findings, anchored on human labels.
+- **How review-bench uses it.** It supports judging review findings with LLM evaluators, which the supervisor and the check judges are.
 
 ### pereira-2026
 
@@ -401,7 +363,7 @@ Evaluating the Real-World Utility of AI Code Review Agents._ 2026.
   have a low signal-to-noise ratio, which resolution rates alone hide.
 - **How review-bench uses it.** The value score charges for invalid findings
   ($\lambda$), and recall is published beside precision
-  ([§ Scoring](../../../specs/Adversarial-Review-Measurement.md#scoring)).
+  ([§ Scoring](../../../specs/Review-Bench/Scoring.md)).
 
 ## Leaderboard integrity
 
@@ -418,23 +380,29 @@ Marzieh Fadaee and Sara Hooker. _The Leaderboard Illusion._ 2025.
   rankings. One provider tested 27 private variants before a release.
 - **How review-bench uses it.** Every variant measured for a board is shown,
   every ranked model faces the same tasks, and ranks are shown as bands
-  ([§ Leaderboard](../../../specs/Adversarial-Review-Measurement.md#leaderboard)).
+  ([§ Leaderboard](../../../specs/Review-Bench/Leaderboards.md)).
 
 ## Open risks the literature flags
 
 Review-bench cannot fully remove these. Its
-[methodology write-up](../../../specs/Adversarial-Review-Measurement.md#methodology-write-up)
+[methodology write-up](../../../specs/Review-Bench/Methodology-Write-Up.md)
 states them.
 
-- **The judge may be weaker than the reviewers.** A judge cannot confirm
+- **No human anchor by default.** Review-bench is fully automated by the
+  operator's decision, so correctness rests on the review supervisor's
+  decisions, checked against mechanical evidence, planted findings and check
+  judges
+  ([dorner-2024](#dorner-2024)).
+- **The supervisor may be weaker than the reviewers.** It cannot confirm
   findings beyond its own ability, and debiasing saves at most half the labels
   ([dorner-2024](#dorner-2024)). Hard true positives may come out
-  indeterminate or invalid, which biases scores against the strongest models.
+  rejected, which biases scores against the strongest models.
 - **Style survives blinding**, and undisclosed distillation makes relatedness
   incomplete ([panickssery-2024](#panickssery-2024), [li-2025](#li-2025)).
 - **Ground truth is not representative.** Seeded defects and decoys differ from
   real findings, so calibration may not transfer. Prediction-powered inference
-  on audited real findings addresses this, at the cost of human labels.
+  on gold-labelled real findings would address this, at the cost of human
+  labels, which review-bench treats as optional.
 - **Tests are weak oracles** ([wang-pradel-liu-2025](#wang-pradel-liu-2025)),
   and many valid review findings, such as design or maintainability issues,
   have no executable oracle at all.

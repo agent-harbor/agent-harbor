@@ -768,8 +768,19 @@ impl AgentExecutor for CursorAgent {
             cmd.arg("--trust");
         }
 
-        let cursor_endpoint =
-            std::env::var("CURSOR_API_ENDPOINT").ok().or_else(|| config.api_server.clone());
+        // Remote LLM proxy mode (`specs/Remote-LLM-Proxy-Cursor.md`, decision
+        // Q45): the launch carries the remote-mode placeholder as its API key,
+        // and cursor-agent must exchange exactly that at `api2.cursor.sh`,
+        // where the proxy answers it. Nothing of this process's environment
+        // may replace it: an exported `CURSOR_AUTH_TOKEN` would be passed on
+        // the command line (and is a real credential), and an endpoint
+        // override would take the agent around the proxy.
+        let remote_placeholder = config.api_key_is_placeholder && config.api_key.is_some();
+        let cursor_endpoint = if remote_placeholder {
+            None
+        } else {
+            std::env::var("CURSOR_API_ENDPOINT").ok().or_else(|| config.api_server.clone())
+        };
         let mut file_credentials_home: Option<PathBuf> = None;
         let can_use_file_credentials = !using_custom_home || config.copy_credentials;
         let should_project_keychain_credentials = if using_custom_home {
@@ -794,9 +805,13 @@ impl AgentExecutor for CursorAgent {
             } else {
                 false
             };
-        let auth_token = std::env::var("CURSOR_AUTH_TOKEN")
-            .ok()
-            .or_else(|| cursor_endpoint.as_ref().and(config.api_key.clone()));
+        let auth_token = if remote_placeholder {
+            None
+        } else {
+            std::env::var("CURSOR_AUTH_TOKEN")
+                .ok()
+                .or_else(|| cursor_endpoint.as_ref().and(config.api_key.clone()))
+        };
 
         // Add API key/auth token if specified. Cursor's native endpoint mode
         // expects an auth token; using --api-key still triggers hosted API-key
@@ -1437,6 +1452,62 @@ impl CursorAgent {
     }
 }
 
+/// Info.plist of the Cursor app bundle at its standard macOS install location.
+const CURSOR_APP_INFO_PLIST: &str = "/Applications/Cursor.app/Contents/Info.plist";
+
+/// The Cursor GUI version the launcher was last verified against (see
+/// `specs/Cursor-Launcher.md`). [`CursorGuiAgent::detect_version`] reports it
+/// when the installed bundle's version cannot be read, so that callers always
+/// get a version rather than an error for a GUI agent that may be installed
+/// somewhere non-standard.
+const CURSOR_GUI_FALLBACK_VERSION: &str = "3.11.19";
+
+/// The version reported when the Cursor bundle's own version is unavailable.
+fn cursor_gui_fallback_version() -> AgentVersion {
+    AgentVersion {
+        version: CURSOR_GUI_FALLBACK_VERSION.to_string(),
+        commit: None,
+        release_date: None,
+    }
+}
+
+/// Reads the Cursor GUI version from an app bundle's `Info.plist`.
+///
+/// The version is the bundle's `CFBundleShortVersionString` (the
+/// user-visible release number, e.g. `3.14.7`), read with macOS's
+/// `defaults read <plist> <key>`. See
+/// <https://developer.apple.com/documentation/bundleresources/information-property-list/cfbundleshortversionstring>.
+///
+/// Falls back to [`CURSOR_GUI_FALLBACK_VERSION`] when the plist does not
+/// exist, `defaults` is unavailable or fails (e.g. the key is missing), or the
+/// value is blank. The path is a parameter so tests can point it at a
+/// synthetic bundle instead of whatever Cursor the host has installed.
+fn cursor_gui_version_from_info_plist(plist_path: &Path) -> AgentVersion {
+    if !plist_path.exists() {
+        return cursor_gui_fallback_version();
+    }
+    let Ok(output) = std::process::Command::new("defaults")
+        .arg("read")
+        .arg(plist_path)
+        .arg("CFBundleShortVersionString")
+        .output()
+    else {
+        return cursor_gui_fallback_version();
+    };
+    if !output.status.success() {
+        return cursor_gui_fallback_version();
+    }
+    let version = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    if version.is_empty() {
+        return cursor_gui_fallback_version();
+    }
+    AgentVersion {
+        version,
+        commit: None,
+        release_date: None,
+    }
+}
+
 /// Cursor GUI agent executor
 pub struct CursorGuiAgent;
 
@@ -1607,34 +1678,14 @@ impl AgentExecutor for CursorGuiAgent {
     }
 
     async fn detect_version(&self) -> AgentResult<AgentVersion> {
+        // Only macOS ships the `defaults` tool and the `/Applications` bundle
+        // layout; elsewhere the launcher reports the verified version.
         if cfg!(target_os = "macos") {
-            let plist_path = Path::new("/Applications/Cursor.app/Contents/Info.plist");
-            if plist_path.exists() {
-                if let Ok(output) = std::process::Command::new("defaults")
-                    .arg("read")
-                    .arg(plist_path)
-                    .arg("CFBundleShortVersionString")
-                    .output()
-                {
-                    if output.status.success() {
-                        let version = String::from_utf8_lossy(&output.stdout).trim().to_string();
-                        if !version.is_empty() {
-                            return Ok(AgentVersion {
-                                version,
-                                commit: None,
-                                release_date: None,
-                            });
-                        }
-                    }
-                }
-            }
+            return Ok(cursor_gui_version_from_info_plist(Path::new(
+                CURSOR_APP_INFO_PLIST,
+            )));
         }
-        // Fallback
-        Ok(AgentVersion {
-            version: "3.11.19".to_string(),
-            commit: None,
-            release_date: None,
-        })
+        Ok(cursor_gui_fallback_version())
     }
 
     async fn prepare_launch(
@@ -1806,6 +1857,64 @@ mod tests {
         assert_eq!(auth["accessToken"], "access-token");
         assert_eq!(auth["refreshToken"], "refresh-token");
         assert_eq!(auth["apiKey"], "api-key");
+    }
+
+    /// Decision Q45: a remote-mode launch (the placeholder API key) passes
+    /// exactly the placeholder to cursor-agent, never an exported
+    /// `CURSOR_AUTH_TOKEN` or an endpoint override from this process's
+    /// environment, so the agent exchanges the placeholder at
+    /// `api2.cursor.sh`, where the proxy answers it.
+    #[tokio::test]
+    #[serial_test::serial(env)]
+    async fn test_prepare_launch_remote_placeholder_ignores_exported_cursor_credentials() {
+        use crate::test_support::EnvVarGuard;
+        use tempfile::TempDir;
+
+        let temp_dir = TempDir::new().expect("temp dir");
+        let _endpoint_guard = EnvVarGuard::set("CURSOR_API_ENDPOINT", "http://127.0.0.1:18081");
+        let _auth_guard = EnvVarGuard::set("CURSOR_AUTH_TOKEN", "fake-exported-auth-token");
+        let _api_guard = EnvVarGuard::set("CURSOR_API_KEY", "fake-exported-api-key");
+        let _file_creds_guard = EnvVarGuard::remove("AH_CURSOR_FORCE_FILE_CREDENTIALS");
+
+        let agent = CursorAgent {
+            binary_path: "cursor-agent".to_string(),
+        };
+        let config = AgentLaunchConfig::new(temp_dir.path())
+            .interactive(false)
+            .prompt("Reply")
+            .placeholder_api_key(crate::llm_credentials::PROXY_PLACEHOLDER_API_KEY)
+            .copy_credentials(false);
+        let cmd = agent.prepare_launch(config).await.expect("prepare launch");
+        let args: Vec<_> =
+            cmd.as_std().get_args().map(|arg| arg.to_string_lossy().to_string()).collect();
+        assert!(
+            args.windows(2).any(|pair| pair[0] == "--api-key"
+                && pair[1] == crate::llm_credentials::PROXY_PLACEHOLDER_API_KEY),
+            "{args:?}"
+        );
+        for refused in [
+            "--auth-token",
+            "--endpoint",
+            "--agent-endpoint",
+            "--repo-endpoint",
+            "fake-exported-auth-token",
+            "fake-exported-api-key",
+        ] {
+            assert!(
+                !args.iter().any(|arg| arg == refused),
+                "{refused} in {args:?}"
+            );
+        }
+        for (key, value) in cmd.as_std().get_envs() {
+            let value = value.map(|value| value.to_string_lossy().to_string());
+            assert!(
+                !matches!(
+                    key.to_string_lossy().as_ref(),
+                    "CURSOR_AUTH_TOKEN" | "CURSOR_API_ENDPOINT" | "CURSOR_API_KEY"
+                ) || value.is_none(),
+                "{key:?} set to {value:?}"
+            );
+        }
     }
 
     /// Verifies mock-endpoint launches use Cursor's native endpoint/auth flags.
@@ -2785,8 +2894,150 @@ mod tests {
         assert_eq!(agent.name(), "cursor-gui");
         assert!(agent.supports_skills());
 
+        // Host integration: the version must be the installed bundle's own
+        // `CFBundleShortVersionString`, cross-checked with `plutil` (a reader
+        // independent of the `defaults` tool the agent uses), or the verified
+        // fallback when no readable bundle is installed. Never a pinned host
+        // version: Cursor auto-updates.
         let version = agent.detect_version().await.unwrap();
-        assert_eq!(version.version, "3.11.19");
+        assert_eq!(version.commit, None);
+        assert_eq!(version.release_date, None);
+        let installed = if cfg!(target_os = "macos") {
+            plutil_bundle_short_version(Path::new(CURSOR_APP_INFO_PLIST))
+        } else {
+            None
+        };
+        match installed {
+            Some(expected) => {
+                assert_eq!(
+                    version.version, expected,
+                    "detected version must match {CURSOR_APP_INFO_PLIST}"
+                );
+                assert_dotted_numeric(&version.version);
+            }
+            None => assert_eq!(version.version, CURSOR_GUI_FALLBACK_VERSION),
+        }
+    }
+
+    /// `CFBundleShortVersionString` of `plist` as read by `plutil`, or `None`
+    /// when the file or key is absent. Used as an independent oracle for the
+    /// `defaults`-based reader under test. `plutil` ships with every macOS
+    /// install, so failing to run it panics rather than silently turning the
+    /// host check into a fallback check. `-extract <key> raw` prints the bare
+    /// value: see `man plutil`.
+    fn plutil_bundle_short_version(plist: &Path) -> Option<String> {
+        if !plist.exists() {
+            return None;
+        }
+        let output = std::process::Command::new("plutil")
+            .args(["-extract", "CFBundleShortVersionString", "raw", "-o", "-"])
+            .arg(plist)
+            .output()
+            .unwrap_or_else(|e| panic!("cannot run plutil on {}: {e}", plist.display()));
+        let value = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        (output.status.success() && !value.is_empty()).then_some(value)
+    }
+
+    /// Asserts `version` is a release number like `3.14.7`: two or more
+    /// dot-separated, non-empty, all-digit components.
+    fn assert_dotted_numeric(version: &str) {
+        let parts: Vec<&str> = version.split('.').collect();
+        assert!(
+            parts.len() >= 2
+                && parts.iter().all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit())),
+            "not a dotted numeric release version: {version:?}"
+        );
+    }
+
+    /// Writes a synthetic app-bundle `Info.plist` (XML property list) into a
+    /// fresh temp dir. `short_version` of `None` omits the
+    /// `CFBundleShortVersionString` key altogether.
+    ///
+    /// Gated exactly as its two callers are
+    /// (`test_cursor_gui_version_from_synthetic_info_plist` and
+    /// `test_cursor_gui_version_falls_back_without_short_version_key`, both
+    /// `#[cfg(target_os = "macos")]`): an app bundle's `Info.plist` is a macOS
+    /// concept, so on every other host this helper has no caller and
+    /// `-D warnings` rejects it as dead code.
+    #[cfg(target_os = "macos")]
+    fn synthetic_info_plist(short_version: Option<&str>) -> (tempfile::TempDir, PathBuf) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let contents_dir = dir.path().join("Cursor.app/Contents");
+        std::fs::create_dir_all(&contents_dir).expect("create bundle dirs");
+        // The XML property-list format:
+        // https://developer.apple.com/library/archive/documentation/Cocoa/Conceptual/PropertyLists/UnderstandXMLPlist/UnderstandXMLPlist.html
+        let version_entry = short_version
+            .map(|v| format!("<key>CFBundleShortVersionString</key><string>{v}</string>"))
+            .unwrap_or_default();
+        let plist = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+<key>CFBundleIdentifier</key><string>com.example.synthetic-cursor</string>
+{version_entry}
+</dict>
+</plist>
+"#
+        );
+        let path = contents_dir.join("Info.plist");
+        std::fs::write(&path, plist).expect("write Info.plist");
+        (dir, path)
+    }
+
+    /// The bundle reader returns exactly the fixture's
+    /// `CFBundleShortVersionString`, independent of the host's Cursor. A
+    /// version that differs from the fallback proves it was read, not
+    /// defaulted.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn test_cursor_gui_version_from_synthetic_info_plist() {
+        let (_dir, plist) = synthetic_info_plist(Some("9.87.654"));
+        assert_ne!("9.87.654", CURSOR_GUI_FALLBACK_VERSION);
+        let version = cursor_gui_version_from_info_plist(&plist);
+        assert_eq!(version.version, "9.87.654", "fixture: {}", plist.display());
+        assert_eq!(version.commit, None);
+        assert_eq!(version.release_date, None);
+    }
+
+    /// A bundle whose `Info.plist` has no `CFBundleShortVersionString` falls
+    /// back to the verified version instead of erroring.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn test_cursor_gui_version_falls_back_without_short_version_key() {
+        let (_dir, plist) = synthetic_info_plist(None);
+        let version = cursor_gui_version_from_info_plist(&plist);
+        assert_eq!(
+            version.version,
+            CURSOR_GUI_FALLBACK_VERSION,
+            "fixture: {}",
+            plist.display()
+        );
+    }
+
+    /// A blank `CFBundleShortVersionString` is not reported as a version.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn test_cursor_gui_version_falls_back_on_blank_short_version() {
+        let (_dir, plist) = synthetic_info_plist(Some("   "));
+        let version = cursor_gui_version_from_info_plist(&plist);
+        assert_eq!(
+            version.version,
+            CURSOR_GUI_FALLBACK_VERSION,
+            "fixture: {}",
+            plist.display()
+        );
+    }
+
+    /// A missing bundle falls back to the verified version on every platform.
+    #[test]
+    fn test_cursor_gui_version_falls_back_without_bundle() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let version =
+            cursor_gui_version_from_info_plist(&dir.path().join("Cursor.app/Contents/Info.plist"));
+        assert_eq!(version.version, CURSOR_GUI_FALLBACK_VERSION);
+        assert_eq!(version.commit, None);
+        assert_eq!(version.release_date, None);
     }
 
     #[tokio::test]

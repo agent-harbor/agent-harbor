@@ -1688,6 +1688,7 @@ fn e2e_backfill_reports_reason_per_failure_origin() {
         "p-unknown",
         "p-changed-a",
         "p-changed-b",
+        "p-erin-other",
         "p-store",
     ];
     for profile in profiles {
@@ -1738,6 +1739,22 @@ fn e2e_backfill_reports_reason_per_failure_origin() {
             &thread_answer("chatgpt", "__ID__", "an answer", true),
         );
     }
+    // ERIN is already recorded for another user id, so the email change of
+    // p-changed-b is ambiguous and is not re-keyed
+    // (`specs/Chat-History-Sync-State.md` §4.1.2 condition 4).
+    list(&host, "p-erin-other", ERIN, &["conv-oe1"], false);
+    {
+        let path = host.dir.join("answers/p-erin-other/list-first.json");
+        let mut first: Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).expect("first page"))
+                .expect("json");
+        first["providerUserId"] = Value::from("user-invented-2");
+        host.answer_list("p-erin-other", "first", &first);
+        host.answer_fetch_default(
+            "p-erin-other",
+            &thread_answer("chatgpt", "__ID__", "an answer", true),
+        );
+    }
     list(&host, "p-store", ERIN, &["conv-st1"], false);
 
     let mut run = |label: &str, profile: &str, extra_env: &[(&str, &str)], timeout: &str| {
@@ -1775,6 +1792,16 @@ fn e2e_backfill_reports_reason_per_failure_origin() {
     assert!(
         ok.status.success(),
         "the first account sweeps (see the test log)"
+    );
+    let other = run(
+        "p-erin-other (records ERIN for another user id)",
+        "p-erin-other",
+        &[],
+        "30",
+    );
+    assert!(
+        other.status.success(),
+        "the other account sweeps (see the test log)"
     );
     store_exec(
         &device,

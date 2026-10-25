@@ -21,7 +21,7 @@
 //! shared: their content is still referenced by the other table, so the
 //! first write to each clones it (the existing stream-level copy-on-write).
 
-use crate::types::{BranchId, SnapshotId};
+use crate::types::{BranchId, ContentId, SnapshotId};
 use crate::vfs::{Node, NodeId, NodeKind};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -56,6 +56,11 @@ pub(crate) struct NodeTables {
     /// (`AgentHarborFS-Persistence.md` § Transactions). Only kept for a
     /// persistent core.
     dirty: Option<HashMap<BranchId, HashSet<NodeId>>>,
+    /// Blobs a branch version named before it was removed or replaced since
+    /// the last commit; the store decides which nothing references any more
+    /// (`AgentHarborFS-Persistence.md` § Reclaiming space). Kept with
+    /// `dirty`.
+    released: Vec<(BranchId, ContentId)>,
 }
 
 /// One branch object to write to the store: its new version, or `None`
@@ -108,6 +113,34 @@ impl NodeTables {
         out
     }
 
+    /// Take the blobs released since the last call.
+    pub(crate) fn drain_released(&mut self) -> Vec<(BranchId, ContentId)> {
+        std::mem::take(&mut self.released)
+    }
+
+    /// Give back blobs a failed commit took.
+    pub(crate) fn restore_released(&mut self, released: Vec<(BranchId, ContentId)>) {
+        self.released.extend(released);
+    }
+
+    fn release(&mut self, scope: Scope, old: &Node, new: Option<&Node>) {
+        let (Some(_), Scope::Branch(branch)) = (self.dirty.as_ref(), scope) else {
+            return;
+        };
+        let NodeKind::File { streams } = &old.kind else {
+            return;
+        };
+        let kept = |id: ContentId| match new.map(|n| &n.kind) {
+            Some(NodeKind::File { streams }) => streams.values().any(|s| s.content_id == id),
+            _ => false,
+        };
+        for stream in streams.values() {
+            if !kept(stream.content_id) {
+                self.released.push((branch, stream.content_id));
+            }
+        }
+    }
+
     /// Install a table loaded from the store.
     pub(crate) fn install_table(&mut self, scope: impl Into<Scope>, table: NodeMap) {
         self.tables.insert(scope.into(), table);
@@ -133,6 +166,7 @@ impl NodeTables {
         let scope = scope.into();
         if let (Some(dirty), Scope::Branch(branch)) = (self.dirty.as_mut(), scope) {
             dirty.remove(&branch);
+            self.released.retain(|(b, _)| *b != branch);
         }
         self.tables.remove(&scope)
     }
@@ -172,7 +206,11 @@ impl NodeTables {
             "snapshot tables are immutable"
         );
         self.mark(scope, id);
-        self.tables.entry(scope).or_default().insert(id, Arc::new(node));
+        let node = Arc::new(node);
+        let old = self.tables.entry(scope).or_default().insert(id, node.clone());
+        if let Some(old) = old {
+            self.release(scope, &old, Some(&node));
+        }
     }
 
     /// Remove object `id` from `scope`, returning its version.
@@ -184,6 +222,7 @@ impl NodeTables {
         );
         let removed = self.tables.get_mut(&scope)?.remove(id)?;
         self.mark(scope, *id);
+        self.release(scope, &removed, None);
         Some(Arc::try_unwrap(removed).unwrap_or_else(|shared| (*shared).clone()))
     }
 }

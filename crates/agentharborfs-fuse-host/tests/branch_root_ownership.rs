@@ -56,14 +56,16 @@ mod linux_tests {
         }
     }
 
-    #[test]
-    fn the_overlaid_trees_owner_can_create_files_at_a_branch_root() {
+    /// Mount a host over a fresh workspace holding `src/lib.rs` (lower
+    /// only), without `--config`. `None` (recorded as a skip) when this host
+    /// has no FUSE.
+    fn mount_overlay_host(test: &str) -> Option<(tempfile::TempDir, PathBuf, Host)> {
         let Some(fusermount) = fusermount().filter(|_| Path::new("/dev/fuse").exists()) else {
             ci_skip_tracker::record_skipped_test(
-                "branch_root_ownership::the_overlaid_trees_owner_can_create_files_at_a_branch_root",
+                &format!("branch_root_ownership::{test}"),
                 "/dev/fuse or fusermount3 is unavailable",
             );
-            return;
+            return None;
         };
         let root = tempfile::tempdir().unwrap();
         let workspace = root.path().join("workspace");
@@ -103,8 +105,17 @@ mod linux_tests {
             assert!(Instant::now() < deadline, "host did not mount");
             std::thread::sleep(Duration::from_millis(50));
         }
+        Some((root, workspace, host))
+    }
 
-        let branch_root = mount.join("branches").join("0000000000000000");
+    #[test]
+    fn the_overlaid_trees_owner_can_create_files_at_a_branch_root() {
+        let Some((_root, workspace, host)) =
+            mount_overlay_host("the_overlaid_trees_owner_can_create_files_at_a_branch_root")
+        else {
+            return;
+        };
+        let branch_root = host.mount.join("branches").join("0000000000000000");
         let owner = |p: &Path| {
             use std::os::unix::fs::MetadataExt;
             fs::metadata(p).unwrap().uid()
@@ -140,6 +151,81 @@ mod linux_tests {
             .expect("mkdir in a lower-only directory through /branches/<id>/");
         assert!(!workspace.join("src/created-in-lower-dir.rs").exists());
         assert!(!workspace.join("src/made-in-lower-dir").exists());
+        drop(host);
+    }
+
+    fn mknod(path: &Path, mode: libc::mode_t) -> std::io::Result<()> {
+        use std::os::unix::ffi::OsStrExt;
+        let c_path = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+        // SAFETY: `c_path` is a valid NUL-terminated string for the call.
+        if unsafe { libc::mknod(c_path.as_ptr(), mode, 0) } == 0 {
+            Ok(())
+        } else {
+            Err(std::io::Error::last_os_error())
+        }
+    }
+
+    /// `mknod` through `/branches/<id>/` must make the name in that branch,
+    /// as create, mkdir, symlink, link and rename do — including in a
+    /// directory only the lower layer has. The FUSE host used to send every
+    /// `MKNOD` to the caller's branch, where `branches/<id>/…` names
+    /// nothing, so `mkfifo` there failed with ENOENT.
+    #[test]
+    fn mknod_through_a_branch_path_makes_the_name_in_that_branch() {
+        use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+        let Some((_root, workspace, host)) =
+            mount_overlay_host("mknod_through_a_branch_path_makes_the_name_in_that_branch")
+        else {
+            return;
+        };
+        let branch_root = host.mount.join("branches").join("0000000000000000");
+
+        mknod(&branch_root.join("fifo-at-root"), libc::S_IFIFO | 0o640)
+            .expect("mkfifo at the branch root");
+        mknod(
+            &branch_root.join("src/fifo-in-lower-dir"),
+            libc::S_IFIFO | 0o600,
+        )
+        .expect("mkfifo in a lower-only directory through /branches/<id>/");
+        mknod(
+            &branch_root.join("src/regular-in-lower-dir"),
+            libc::S_IFREG | 0o644,
+        )
+        .expect("mknod a regular file in a lower-only directory through /branches/<id>/");
+
+        for (name, mode) in [("fifo-at-root", 0o640), ("src/fifo-in-lower-dir", 0o600)] {
+            let meta = fs::symlink_metadata(branch_root.join(name)).unwrap();
+            assert!(meta.file_type().is_fifo(), "{name} is not a FIFO");
+            assert_eq!(meta.permissions().mode() & 0o7777, mode, "{name} mode");
+        }
+        let regular = fs::symlink_metadata(branch_root.join("src/regular-in-lower-dir")).unwrap();
+        assert!(regular.file_type().is_file());
+        assert_eq!(regular.len(), 0);
+        assert_eq!(regular.permissions().mode() & 0o7777, 0o644);
+
+        // The name is listed in its directory, next to the lower file.
+        let mut names: Vec<String> = fs::read_dir(branch_root.join("src"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        assert_eq!(
+            names,
+            ["fifo-in-lower-dir", "lib.rs", "regular-in-lower-dir"]
+        );
+        assert_eq!(fs::read(branch_root.join("src/lib.rs")).unwrap(), b"lower");
+        // A second mknod of the same name is EEXIST, not a second node.
+        let err = mknod(
+            &branch_root.join("src/fifo-in-lower-dir"),
+            libc::S_IFIFO | 0o600,
+        )
+        .expect_err("mknod over an existing name");
+        assert_eq!(err.raw_os_error(), Some(libc::EEXIST));
+
+        // Nothing reaches the overlaid tree.
+        assert!(!workspace.join("fifo-at-root").exists());
+        assert!(!workspace.join("src/fifo-in-lower-dir").exists());
+        assert!(!workspace.join("src/regular-in-lower-dir").exists());
         drop(host);
     }
 }

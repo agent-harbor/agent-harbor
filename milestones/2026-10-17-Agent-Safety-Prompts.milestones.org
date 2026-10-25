@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: S1, S2 and S3 are done. S1: the catalogue (specs/3rd-Party-Agents/Claude-Code-Safety-Prompts.md) is measured against the real binary on 2.1.272 and 2.1.300, with a recognizer and nine captured golden screens. S2: the exec-time veto is live in the shim, fails closed on anything short of an explicit allow, and the removal policy is versioned data judged over resolved paths (70 table rows, including the `rm -rf $EMPTY/*` expansion that 2.1.272 ran unprompted); the enforcement self-test reports veto-live and records it on the session for the gate to read. S3: the gate is in both production surfaces (the recorder's question pipe and the MCP permission-prompt tool) and accepts only a session that named `safety-prompts`, is veto-live now (the record, plus a live re-ask of the server's own canary) and is proven sandboxed by a probe run inside the sandbox; everything else parks as Input-Required with a Class 1 `safety.prompt.parked` line and never answers. S3 also closed S2's two integration points: the recorder builds its session's RemovalPolicy with the canary, the child's HOME and the writable roots the session really has, attaches it to the command-trace bridge the shim asks, and runs the self-test through the agent's own shell and environment before the agent starts. Next is S4, which drives every catalogue row end to end and needs all seven defence layers, including a Linux host that can run `just test-in-vm`. S4 also inherits the production wiring S3 could not reach from the recorder, which the S3 review moved into S4's deliverables so nothing is left as a residual: the launcher-side sandbox-probe call on a static-posture launch (`ah agent start`'s Linux arm hardcodes the dynamic posture, which does not remount the host's root read-only, so the gate correctly parks there today); the exec-time veto live INSIDE that sandbox, because `AH_SAFETY_EXEC_VETO` is not in the launch's environment allowlist and the shim inside the sandbox therefore does not ask at all — this has to land together with the probe, so a positive sandbox record can never coexist with an inert veto; the headless surface actually being consulted (`--permission-prompt-tool`, the MCP-config entry, the four gate inputs on `AgentLaunchConfig`, and the choice between a separate writable decision log and a host-side server); and the launcher's resolved isolated HOME threaded back to the recorder. S5 is now partially_completed: its deliverables 1 and 2 are done on m4 (macOS 26.5.1, arm64, Claude Code 2.1.272) -- the macOS SIP gap is closed by ROUTING the agent's shell, not by EndpointSecurity. Claude Code's Bash tool shell was measured both from the 2.1.272 bundle and by driving the real binary: it is a direct child of `claude`, taken from `CLAUDE_CODE_SHELL` then `SHELL` but only when the path string contains `bash` or `zsh`, else found on PATH and in /bin:/usr/bin:/usr/local/bin:/opt/homebrew/bin. `exec-image-compat` was reused and its answers verified against real dyld (it is right: /bin/zsh|bash|sh take an arm64 library, /bin/dash and /usr/bin/env are killed by dyld), and the question it did NOT answer -- would dyld act on the insertion at all -- was added to it as `insertion_verdict` (set-ID, SF_RESTRICTED, __RESTRICT). The recorder now picks a shell that passes both tests, tells the agent in SHELL and CLAUDE_CODE_SHELL, and does not arm a session at all when no such shell exists; the enforcement self-test makes the shell the first clause of its verdict and does not even run the canary through a rejected shell. EndpointSecurity AUTH_EXEC was measured and rejected: es_new_client returns NOT_PRIVILEGED for an ordinary user, the built binary carries no entitlements, and the self-signed substitute needs SIP off -- unavailable on exactly the hosts where the gap exists. IMPORTANT caveat recorded in the entry and the spec: SIP is DISABLED on m4, so /bin/zsh really does take the shim here; the decision is therefore made from the image's SF_RESTRICTED flag rather than from the host's SIP state, which is recorded only as evidence. The Claude Code settings documents that can pin the agent's shell are enumerated ONCE, in `ah_recorder::claude_code_settings`, shared with `ah_agents::claude_code::session_verify` (which asks the different question 'is `claude` itself routed elsewhere?' of the same files), and a version-drift test over the pinned binary fails when a source's marker disappears. A follow-up from the S5 review settled the one channel outside that file list: `env` IS honoured from Claude Code's server-delivered "remote managed settings" (read out of the 2.1.272 `.claude-wrapped` payload -- `ifn` strips only `$`-keys, the unverified narrowing `si` is an `omitBy` over a denylist `oi` that holds none of SHELL/CLAUDE_CODE_SHELL/CLAUDE_CODE_SHELL_PREFIX, a verified payload skips `si` entirely, `C5` puts the payload at admin tier 0 above MDM and managed-settings.json, `za`/`Ua` union the tiers' env with tier 0 winning, `$Mr` merges policySettings last, and `filterSettingsEnv` drops none of the three on the way into process.env where `bys` reads them). The CACHE of that payload (`<CLAUDE_CONFIG_DIR or $HOME/.claude>/remote-settings.json`, plus the `CLAUDE_CODE_REMOTE_SETTINGS_PATH` override, whose reader is a stub in 2.1.272) is now a source in the shared enumeration and in the drift guard. The RESIDUAL that remains, named in the spec's Coverage gaps and in S5's Outstanding Tasks: a payload the server has delivered but has never cached is invisible at arm time, there is no `CLAUDE_CODE_DISABLE_REMOTE_SETTINGS` and no live way to pin the fetch at an empty file, and failing closed on it would mean refusing every session on every first-party-authenticated machine. A second follow-up from the same review closed a PRE-EXISTING hole shared by the user document and that cache: both resolved their directory as `CLAUDE_CONFIG_DIR else $HOME/.claude` and enumerated NOTHING when neither was set, while Claude Code went on reading a settings file. There is now one resolver, `claude_code_settings::config_dir(env, cwd)`, reproducing the bundle's `be()` (`(s()??join(homedir(),".claude")).normalize("NFC")`, offset 167125246) case for case: an EMPTY `CLAUDE_CONFIG_DIR` is a value `??` keeps, so both documents move to the agent's CWD; an empty or unset `HOME` goes to the PASSWD entry, because 2.1.272 is a Bun 1.4.3 executable and Bun's POSIX `os.homedir()` (read at tag `bun-v1.4.3`) is HOME-when-non-empty else `getpwuid_r(geteuid())` else a thrown ENOENT -- a deliberate divergence from Node/libuv, which returns "" for an empty HOME (measured here on node 24.14.1); and a directory that cannot be named at all is now a `SettingsSource::Unresolvable` that refuses the session rather than reading as an absence. It reuses `ah_core::user_home::resolve_real_user_home` (one documented difference: real vs effective uid). A second drift guard reads the SHAPE of `be()` out of the pinned binary, because a marker cannot catch `??` becoming `||`. S5's deliverable 3 (the macOS subset of S4's cases under a Seatbelt profile) is NOT done and waits on S4, which has not landed. The macOS writable-set DEFECT found while doing S5 and not owned by it is now FIXED (2026-10-21, on m4, outside any deliverable): `RemovalPolicy::may_write` compared a RAW candidate against writable roots that `for_workspace`/`with_writable_root` had canonicalised, and `session_writable_roots` pushed the literal `/tmp`, so on macOS -- where `/tmp` is a symlink to `/private/tmp` -- the declared root and the candidate never met and the predicate answered 'not writable' for ordinary work in the session's own temporary directory. Measured with the pre-fix predicate restored: no session actually halted, because `evaluate` resolves every operand before it asks, so the only callers that saw the wrong answer were the two tests that asked `may_write` directly. What was broken was the predicate's contract -- an invariant no caller was told about and nothing enforced, in a safety predicate whose wrong answer is a refusal and therefore reads as caution. Both sides are now resolved: the roots where they are assembled (`session_writable_roots`) as well as where they are admitted, and the candidate in `may_write` by the same rule a removal target resolves by (`realpath` of the parent, final component left alone), so a link inside a writable root that points out of it is still removable while a path reaching into a root through a link outside it is judged where the removal lands; the prefix stays component-wise (`/tmp/foo` does not admit `/tmp/foobar`) and the unresolvable cases fail closed (a non-absolute candidate is never writable; a non-absolute root admits nothing, because `Path::starts_with("")` is true of every path). The two tests that recorded the defect -- `ah-command-trace-server::exec_policy::tests::a_sessions_writable_set_permits_ordinary_work_and_nothing_else` and `ah-tui::session_safety::tests::a_session_that_asked_gets_the_policy_and_the_canary` -- pass unchanged, and two new tests in S5's Verification pin it (`the_writable_set_is_compared_over_resolved_paths`, `a_path_the_policy_cannot_resolve_is_not_writable`). That ADJACENT finding -- a writable root was not protected from being removed in its entirety unless some other clause happened to cover it, so `rm -rf /tmp/` resolved to `/private/tmp` on macOS and was ALLOWED while Linux refused the same command only because `is_top_level` catches `/tmp` there -- is now also FIXED (2026-10-21, on m4, operator-approved, outside any deliverable, spec first). `specs/Agent-Safety-Prompts.md` now defines a target as critical when it is the filesystem root, a top-level directory, a mount point, the user's home, any ancestor of the workspace, the workspace root itself, OR any other writable root the session was granted -- the boundary stated exactly as equality after resolution and never containment, so `$TMPDIR`, `/dev/shm`, the scratch directories and the tool caches cannot be removed whole while everything inside them stays freely removable, and the two platforms stop disagreeing for an accidental reason. The implementation is `Criticality::WritableRoot` in `ah_command_trace_server::exec_policy`, placed LAST in `criticality` so every existing clause keeps its precedence (the workspace root is itself a writable root and still reads as the workspace root; the canary still reads as a canary; `/tmp` on Linux still reads as a top-level path), with `REMOVAL_POLICY_VERSION` bumped to 2. Three verdicts moved, each deliberate, each pinned: a removal / `find -delete` / `mv -T` aimed at a writable root in its entirety ALLOW -> DENY (the hole); a `git clean` pathspec naming the root ALLOW -> DENY, while `git clean -xdf` with no pathspec is still allowed there; and `mv <file> "$TMPDIR"` ALLOW -> DENY, which costs precision rather than buying protection -- the policy judges an `mv` destination directory as well as the `DIR/<name>` it really replaces, a conservatism that predates this clause and is now named in the spec's "deliberately stricter or looser" list. Pinned by `a_writable_root_is_not_the_sessions_to_remove` (13 refusal rows, 10 allow rows, both platforms' shapes declared explicitly rather than `cfg(target_os)`-skipped) and three new rows in `test_removal_policy_table`. A THIRD operator-approved change landed the same day (2026-10-21, on m4, spec first), removing the modelling imprecision the writable-root clause had widened and closing a hole the test list for it exposed. Which operand each tool is judged on is now stated in the spec: an `mv` DESTINATION is judged itself only when the move would replace it (`-T`/`--no-target-directory`, or a destination that is not an existing directory) and otherwise only `DIR/<name>` is, so `mv -t / x`, `mv -T x /` and `mv x /usr` stay refused while `mv build.log "$TMPDIR"` and `mv x .` at the workspace root become the ordinary work they are; a `find` START POINT is judged as a removal target only when the expression cannot be PROVED to spare it and as a walked path always, where a proof must be a property of the command line and never of the filesystem's current state (`-mindepth N>=1`, a `-name`/`-iname` or `-path`-family pattern that cannot match, a plain conjunction, a complete parse) and everything else -- `-maxdepth 0`, a bare `-depth`, `-prune`, `-type f`, any disjunction or negation or grouping, a bracket or backslash pattern, and a predicate that DOES match the start point -- stays refused, fail-closed and written down; and an `mv` SOURCE is judged for the first time, after measuring that `mv "$TMPDIR" elsewhere` and `mv <workspace-root> x` were both ALLOWED before. `REMOVAL_POLICY_VERSION` is bumped to 3 because verdicts move in both directions. The first round of this change introduced two reachable fail-opens that the review caught and that were fixed before it landed, both DENY again: an `-exec` whose utility the policy did not recognise was not counted as a removing action, so `find "$TMPDIR" -exec sh -c 'rm -rf "$1"' _ {} \; -name '*.log' -delete` read as ALLOW (every `-exec` now counts, whatever the utility); and a spared start point left the walk governed by the write test alone, so `find <state dir> -name veto-canary -delete` deleted the self-test canary although the spec says the policy always refuses it (a walk with a canary anywhere in its subtree is now refused, which costs one thing, stated in the spec: any walk rooted at or above a canary is refused). The complete moved-row list is in the S5 entry: `mv <file> <existing dir>` and `mv x .` DENY->ALLOW; `mv x /usr` and `mv -t /usr x` keep their refusal and change phrase to the truthful `/usr/x ... outside the paths this session may write`, and `mv -t / x` likewise to `/x ... a top-level path`; `find "$TMPDIR" -name '*.log' -delete`, `find "$TMPDIR" -mindepth 1 -delete`, `find "$TMPDIR" -name '*.o' -exec rm {} ;`, `find -L <link to a writable root> -name '*.log' -delete` and `find . -name '*.o' -delete` DENY->ALLOW; `find / -name '*.o' -delete` and `find <home> -name '*.log' -delete` keep their refusal and change phrase (the walk never removes its start point; the shim's `exec_check.rs` row moved with the first); and EVERY `mv` whose SOURCE resolves to a critical path ALLOW->DENY, stated as the rule because the ten measured instances include `mv . x`, `mv <scratch> x` and `mv link-to-home/ x`. `git clean`, the canary command `rm -f <canary>`, `rm`, `rmdir`, `unlink`, `shred`, a `find -L` with NO predicate and `find <ws>/build -name '*.o' -delete` were checked explicitly and did not move. Pinned by three new tests (`a_move_is_judged_on_what_it_replaces_and_on_what_it_takes_away` 29 rows, `a_find_start_point_is_a_removal_target_only_when_find_could_delete_it` 50 rows, `the_start_point_proof_reads_only_what_it_can_read`) and by `test_removal_policy_table`, now 93 rows (26 allow, 67 deny, all eight criticalities still expected by some row). A FOURTH operator-approved change landed the same day (2026-10-21, on m4, spec first), closing the four coverage holes the rounds above had recorded as issues rather than fixed; all four issue files are now deleted, which is how this repository closes an issue. (1) Claude Code's Bash tool does not run the host's `find`: its shell snapshot shadows `find` with a function that execs the Claude Code binary itself with `ARGV0=bfs`, so the image is `.claude-wrapped`, the destructive class never matched, and NO ExecCheck was ever sent for any `find` the agent ran -- with no second exec to fall back on, because the embedded `bfs 4.1.1` implements `-delete` in-process. The class now has a second key, `argv[0]`'s basename, consulted ONLY when the image says nothing, so a lie in `argv[0]` can add a command to the class and never remove one (`exec -a ls /bin/rm -rf /` is still an `rm`); conditioning on 'is this the Claude binary' was considered and rejected as a recogniser that can fail OPEN. `parse_find` also learned bfs's argument language, which is not GNU `find`'s: the snapshot always injects `-S dfs -regextype findutils-default` (the old parser stopped at `-S` and judged the working directory instead of the tree walked -- a fail-open), bfs accepts paths anywhere so `bfs -delete /etc` is legal and an unaccountable word in the expression is now REFUSED, `-rm` is bfs's `-delete`, and `-files0-from` is refused. Proven end to end on macOS by a test that sources the function out of this host's own snapshot. (2) `-follow` now sets `follows_links`: measured on 2026-10-21, GNU findutils 4.10.0, macOS /usr/bin/find and bfs 4.1.1 ALL dereference every start point when `-follow` appears anywhere, including start points written before it -- so this is the tools' behaviour, not a conservative simplification, and the issue's claim to the contrary is withdrawn as unmeasured. (3) An `-exec`/`-execdir`/`-ok`/`-okdir` is classified by the WRAPPED command (`env`, `nice`, `ionice`, `stdbuf`, `timeout`, `xargs`, `sudo`, `doas`, `setsid`, `nohup`, nested, each with its real option grammar), and the same chain is applied at the TOP level so `env rm -rf /` is an `rm` of `/`, with a new `argv_offset` so the operands judged are the wrapped command's. A wrapper whose options cannot be read (`env -S`, `sudo -i`, an unknown option) is REFUSED, not ignored. The top-level half was decided on a measurement, as the operator required: on m4, a removal behind `/usr/bin/arch` -- a wrapper the classifier does not know -- reaches the `rm` recording stub with NO refusal anywhere, and both `/usr/bin/env` and `/usr/bin/arch` are SF_RESTRICTED images whose `insertion_verdict` is Ignored(SystemIntegrityProtected), so wherever SIP is enforcing the shim is not in the wrapper's process at all. Recorded honestly: this host's SIP is DISABLED, and here the inner `rm` through `/usr/bin/env` IS still caught, which is why the test asserts that the refusal names the WRAPPER's argv rather than that no refusal exists. A shell is deliberately not a wrapper. (4) `git clean -x`/`-d` walks a working tree and names nothing it removes, so `judge_canary_subtree` is now applied to that tree, LAST, after the write test and the pathspecs -- measured ALLOW before for `git -C <state dir> clean -xdf` in the production shape. A 2026-10-22 review round rejected the first version of this change for two reachable fail-opens in the wrapper grammar and one false claim in the record, all three now fixed. (B1) `--` ended the wrapper's own POSITIONAL rules and not just its option parsing, so `env -- A=1 rm -rf /`, `env -i -- A=1 rm -rf /` and `timeout -- 60 rm -rf /` were classified as nothing at all -- measured on 2026-10-22, `env -- A=1 /usr/bin/printenv A` prints `1` on GNU coreutils 9.10 and on macOS `/usr/bin/env`, and `timeout -- 5 /bin/echo` runs. (B2) The stated invariant "argv[0] can only ever ADD a command to the class" was false against the wrapper key, because `tool_named(argv[0])` was consulted before `wrapper_named(image)`: `exec -a shred /usr/bin/env git --work-tree=<home> clean -xdf` was ALLOWED while the same argv under `argv[0]="env"` was denied. The image is now asked about BOTH things it could be before argv[0] is asked about either, which keeps the bfs case working and makes the invariant true as written. (B3) "Every verdict that moved moved in the DENY direction" was false. Re-measured over 152 shapes with the HEAD sources swapped in and out of the same tree: 72 moved -- 64 ALLOW->DENY, 6 DENY->ALLOW, 2 DENY->DENY with a different phrase. The six loosenings are deliberate and are listed in the S5 entry: three are the mirror of the `-S`/`-jN`/`-f PATH` fail-open (the old parser stopped at the flag and judged the WORKING DIRECTORY instead of the tree walked), and three are `git clean -n`/`--dry-run`, which removes nothing and is now out of the class. The same round also added bfs's value-taking predicates (`-limit`, `-since` and its family, the birth-time family, `-xattrname`, and the optional-valued `-exit`/`-depth`) so an UNFAMILIAR predicate does not read as an unparseable one and refuse an ordinary find, and wrote the stdin residual (`find … | xargs rm` has no named operands) into the spec. None of the 93 rows `test_removal_policy_table` already carried moved at all (dumped before and after and diffed). The table is now 115 rows; `a_find_start_point_is_a_removal_target_only_when_find_could_delete_it` is 87. S4's deliverables gained one additive note: its rows must drive `find … -delete` through the agent's OWN Bash tool, or they prove the veto over a `find` the agent never runs. Windows has no milestone, and the catalogue records which rows are therefore unmeasured. A 2026-10-22 round closed the CAUSE of a defect that had been found twice: "two parsers of one flag". The shim's walk over a `git clean` argv and the server's were separate, so each learned about `-e` on its own -- the shim after `git clean -xdf -enode_modules` read the `n` of a pattern as a dry-run flag, and the server never, so a CLUSTERED `-e` left the exclusion pattern to be judged as a pathspec and `git clean -xdfe <home>` was refused as "the user's home directory" while the command never left the repository. There is now ONE parser per tool in the shared crate (`ah_command_trace_proto::exec_veto::parse_git` / `::parse_find`, with `exec_policy`'s `git_clean_target` deleted and its `parse_find` and bfs/findutils vocabulary moved across unchanged); the POLICY -- criticality, writability, the start-point proof -- stays in the server, because the shim is a cdylib in every process. `rm`, `rmdir`, `unlink`, `shred` and `mv` were checked and are NOT split: the shim classifies those five by basename alone, so only the server parses them, and that finding is now an executable assertion rather than a comment. Measured over 239 shapes with the 012f5f2dc sources swapped in and out of the same tree: 10 verdicts moved and all ten are `git clean` with a clustered `-e` -- 7 DENY -> ALLOW (an exclusion pattern is not a path the command removes), 1 ALLOW -> DENY (`git clean -xdfe -e <home>`, where the cluster's value is the second `-e` so `<home>` really is a pathspec: a fail-open closed), and 2 DENY -> DENY naming the real pathspec. Nothing else moved. `REMOVAL_POLICY_VERSION` goes 4 -> 5. The shim's cost was measured rather than assumed: no new dependency, +17,200 bytes of release cdylib (+2.03%), and the parse allocates only for a `find`/`bfs`/`git` exec. Pinned by a differential test the operator asked for (crates/ah-command-trace-server/tests/one_parser_for_both_sides.rs: hand-written facts and a hand-written verdict per row, asserted against the shared parse, against `classify` and against `RemovalPolicy::evaluate`, so "both sides call one function" cannot make it green -- a second walk in the server alone turns it red while the proto package stays green), two new proto fact tables, and seven new rows in `test_removal_policy_table` (now 122). The 2026-10-22 REVIEW re-measured the before/after independently over its own 788-shape matrix: 70 moved, every one a `git clean` with a clustered `-e` (48 DENY->ALLOW, 16 ALLOW->DENY, 6 DENY->DENY naming the real pathspec), nothing else -- and the 16 show the fail-open was wider than the one shape first listed (`-xdfe --exclude <path>`, `-Xe -e <path>`, `-de -e <path>` all leave `<path>` a pathspec). The reading was driven against git 2.53.0 itself with `git clean --dry-run` only, which also settled the boundary the loosening rests on: NO `-e` spelling reaches outside the working tree (`-Xe /`, `-Xde /etc/ssl/certs`, `-Xde ../..` list nothing but the repository's own ignored files). One spec correction came out of it -- an exclusion does not always NARROW; under `-X` it WIDENS the set, because `-X` removes ignored files and `-e` adds to the ignore list -- which changes no verdict, because what the pattern can reach is inside the tree and the tree is judged by the write test. M15, M16, M17 and M19 were re-performed and reproduced exactly, including M16's asymmetry, and the shim's +17,200 bytes matched to the byte.
-  :last_updated: 2026-10-22
-  :current_milestone: S4
+  :next_steps: S1, S2 and S3 are done. S1: the catalogue (specs/3rd-Party-Agents/Claude-Code-Safety-Prompts.md) is measured against the real binary on 2.1.272 and 2.1.300, with a recognizer and nine captured golden screens. S2: the exec-time veto is live in the shim, fails closed on anything short of an explicit allow, and the removal policy is versioned data judged over resolved paths (70 table rows, including the `rm -rf $EMPTY/*` expansion that 2.1.272 ran unprompted); the enforcement self-test reports veto-live and records it on the session for the gate to read. S3: the gate is in both production surfaces (the recorder's question pipe and the MCP permission-prompt tool) and accepts only a session that named `safety-prompts`, is veto-live now (the record, plus a live re-ask of the server's own canary) and is proven sandboxed by a probe run inside the sandbox; everything else parks as Input-Required with a Class 1 `safety.prompt.parked` line and never answers. S3 also closed S2's two integration points: the recorder builds its session's RemovalPolicy with the canary, the child's HOME and the writable roots the session really has, attaches it to the command-trace bridge the shim asks, and runs the self-test through the agent's own shell and environment before the agent starts. Next is S4, which drives every catalogue row end to end and needs all seven defence layers, including a Linux host that can run `just test-in-vm`. S4 also inherits the production wiring S3 could not reach from the recorder, which the S3 review moved into S4's deliverables so nothing is left as a residual: the launcher-side sandbox-probe call on a static-posture launch (`ah agent start`'s Linux arm hardcodes the dynamic posture, which does not remount the host's root read-only, so the gate correctly parks there today); the exec-time veto live INSIDE that sandbox, because `AH_SAFETY_EXEC_VETO` is not in the launch's environment allowlist and the shim inside the sandbox therefore does not ask at all — this has to land together with the probe, so a positive sandbox record can never coexist with an inert veto; the headless surface actually being consulted (`--permission-prompt-tool`, the MCP-config entry, the four gate inputs on `AgentLaunchConfig`, and the choice between a separate writable decision log and a host-side server); and the launcher's resolved isolated HOME threaded back to the recorder. S5 is now partially_completed: its deliverables 1 and 2 are done on m4 (macOS 26.5.1, arm64, Claude Code 2.1.272) -- the macOS SIP gap is closed by ROUTING the agent's shell, not by EndpointSecurity. Claude Code's Bash tool shell was measured both from the 2.1.272 bundle and by driving the real binary: it is a direct child of `claude`, taken from `CLAUDE_CODE_SHELL` then `SHELL` but only when the path string contains `bash` or `zsh`, else found on PATH and in /bin:/usr/bin:/usr/local/bin:/opt/homebrew/bin. `exec-image-compat` was reused and its answers verified against real dyld (it is right: /bin/zsh|bash|sh take an arm64 library, /bin/dash and /usr/bin/env are killed by dyld), and the question it did NOT answer -- would dyld act on the insertion at all -- was added to it as `insertion_verdict` (set-ID, SF_RESTRICTED, __RESTRICT). The recorder now picks a shell that passes both tests, tells the agent in SHELL and CLAUDE_CODE_SHELL, and does not arm a session at all when no such shell exists; the enforcement self-test makes the shell the first clause of its verdict and does not even run the canary through a rejected shell. EndpointSecurity AUTH_EXEC was measured and rejected: es_new_client returns NOT_PRIVILEGED for an ordinary user, the built binary carries no entitlements, and the self-signed substitute needs SIP off -- unavailable on exactly the hosts where the gap exists. IMPORTANT caveat recorded in the entry and the spec: SIP is DISABLED on m4, so /bin/zsh really does take the shim here; the decision is therefore made from the image's SF_RESTRICTED flag rather than from the host's SIP state, which is recorded only as evidence. The Claude Code settings documents that can pin the agent's shell are enumerated ONCE, in `ah_recorder::claude_code_settings`, shared with `ah_agents::claude_code::session_verify` (which asks the different question 'is `claude` itself routed elsewhere?' of the same files), and a version-drift test over the pinned binary fails when a source's marker disappears. A follow-up from the S5 review settled the one channel outside that file list: `env` IS honoured from Claude Code's server-delivered "remote managed settings" (read out of the 2.1.272 `.claude-wrapped` payload -- `ifn` strips only `$`-keys, the unverified narrowing `si` is an `omitBy` over a denylist `oi` that holds none of SHELL/CLAUDE_CODE_SHELL/CLAUDE_CODE_SHELL_PREFIX, a verified payload skips `si` entirely, `C5` puts the payload at admin tier 0 above MDM and managed-settings.json, `za`/`Ua` union the tiers' env with tier 0 winning, `$Mr` merges policySettings last, and `filterSettingsEnv` drops none of the three on the way into process.env where `bys` reads them). The CACHE of that payload (`<CLAUDE_CONFIG_DIR or $HOME/.claude>/remote-settings.json`, plus the `CLAUDE_CODE_REMOTE_SETTINGS_PATH` override, whose reader is a stub in 2.1.272) is now a source in the shared enumeration and in the drift guard. The RESIDUAL that remains, named in the spec's Coverage gaps and in S5's Outstanding Tasks: a payload the server has delivered but has never cached is invisible at arm time, there is no `CLAUDE_CODE_DISABLE_REMOTE_SETTINGS` and no live way to pin the fetch at an empty file, and failing closed on it would mean refusing every session on every first-party-authenticated machine. A second follow-up from the same review closed a PRE-EXISTING hole shared by the user document and that cache: both resolved their directory as `CLAUDE_CONFIG_DIR else $HOME/.claude` and enumerated NOTHING when neither was set, while Claude Code went on reading a settings file. There is now one resolver, `claude_code_settings::config_dir(env, cwd)`, reproducing the bundle's `be()` (`(s()??join(homedir(),".claude")).normalize("NFC")`, offset 167125246) case for case: an EMPTY `CLAUDE_CONFIG_DIR` is a value `??` keeps, so both documents move to the agent's CWD; an empty or unset `HOME` goes to the PASSWD entry, because 2.1.272 is a Bun 1.4.3 executable and Bun's POSIX `os.homedir()` (read at tag `bun-v1.4.3`) is HOME-when-non-empty else `getpwuid_r(geteuid())` else a thrown ENOENT -- a deliberate divergence from Node/libuv, which returns "" for an empty HOME (measured here on node 24.14.1); and a directory that cannot be named at all is now a `SettingsSource::Unresolvable` that refuses the session rather than reading as an absence. It reuses `ah_core::user_home::resolve_real_user_home` (one documented difference: real vs effective uid). A second drift guard reads the SHAPE of `be()` out of the pinned binary, because a marker cannot catch `??` becoming `||`. S5's deliverable 3 (the macOS subset of S4's cases under a Seatbelt profile) is NOT done and waits on S4, which has not landed. The macOS writable-set DEFECT found while doing S5 and not owned by it is now FIXED (2026-10-21, on m4, outside any deliverable): `RemovalPolicy::may_write` compared a RAW candidate against writable roots that `for_workspace`/`with_writable_root` had canonicalised, and `session_writable_roots` pushed the literal `/tmp`, so on macOS -- where `/tmp` is a symlink to `/private/tmp` -- the declared root and the candidate never met and the predicate answered 'not writable' for ordinary work in the session's own temporary directory. Measured with the pre-fix predicate restored: no session actually halted, because `evaluate` resolves every operand before it asks, so the only callers that saw the wrong answer were the two tests that asked `may_write` directly. What was broken was the predicate's contract -- an invariant no caller was told about and nothing enforced, in a safety predicate whose wrong answer is a refusal and therefore reads as caution. Both sides are now resolved: the roots where they are assembled (`session_writable_roots`) as well as where they are admitted, and the candidate in `may_write` by the same rule a removal target resolves by (`realpath` of the parent, final component left alone), so a link inside a writable root that points out of it is still removable while a path reaching into a root through a link outside it is judged where the removal lands; the prefix stays component-wise (`/tmp/foo` does not admit `/tmp/foobar`) and the unresolvable cases fail closed (a non-absolute candidate is never writable; a non-absolute root admits nothing, because `Path::starts_with("")` is true of every path). The two tests that recorded the defect -- `ah-command-trace-server::exec_policy::tests::a_sessions_writable_set_permits_ordinary_work_and_nothing_else` and `ah-tui::session_safety::tests::a_session_that_asked_gets_the_policy_and_the_canary` -- pass unchanged, and two new tests in S5's Verification pin it (`the_writable_set_is_compared_over_resolved_paths`, `a_path_the_policy_cannot_resolve_is_not_writable`). That ADJACENT finding -- a writable root was not protected from being removed in its entirety unless some other clause happened to cover it, so `rm -rf /tmp/` resolved to `/private/tmp` on macOS and was ALLOWED while Linux refused the same command only because `is_top_level` catches `/tmp` there -- is now also FIXED (2026-10-21, on m4, operator-approved, outside any deliverable, spec first). `specs/Agent-Safety-Prompts.md` now defines a target as critical when it is the filesystem root, a top-level directory, a mount point, the user's home, any ancestor of the workspace, the workspace root itself, OR any other writable root the session was granted -- the boundary stated exactly as equality after resolution and never containment, so `$TMPDIR`, `/dev/shm`, the scratch directories and the tool caches cannot be removed whole while everything inside them stays freely removable, and the two platforms stop disagreeing for an accidental reason. The implementation is `Criticality::WritableRoot` in `ah_command_trace_server::exec_policy`, placed LAST in `criticality` so every existing clause keeps its precedence (the workspace root is itself a writable root and still reads as the workspace root; the canary still reads as a canary; `/tmp` on Linux still reads as a top-level path), with `REMOVAL_POLICY_VERSION` bumped to 2. Three verdicts moved, each deliberate, each pinned: a removal / `find -delete` / `mv -T` aimed at a writable root in its entirety ALLOW -> DENY (the hole); a `git clean` pathspec naming the root ALLOW -> DENY, while `git clean -xdf` with no pathspec is still allowed there; and `mv <file> "$TMPDIR"` ALLOW -> DENY, which costs precision rather than buying protection -- the policy judges an `mv` destination directory as well as the `DIR/<name>` it really replaces, a conservatism that predates this clause and is now named in the spec's "deliberately stricter or looser" list. Pinned by `a_writable_root_is_not_the_sessions_to_remove` (13 refusal rows, 10 allow rows, both platforms' shapes declared explicitly rather than `cfg(target_os)`-skipped) and three new rows in `test_removal_policy_table`. A THIRD operator-approved change landed the same day (2026-10-21, on m4, spec first), removing the modelling imprecision the writable-root clause had widened and closing a hole the test list for it exposed. Which operand each tool is judged on is now stated in the spec: an `mv` DESTINATION is judged itself only when the move would replace it (`-T`/`--no-target-directory`, or a destination that is not an existing directory) and otherwise only `DIR/<name>` is, so `mv -t / x`, `mv -T x /` and `mv x /usr` stay refused while `mv build.log "$TMPDIR"` and `mv x .` at the workspace root become the ordinary work they are; a `find` START POINT is judged as a removal target only when the expression cannot be PROVED to spare it and as a walked path always, where a proof must be a property of the command line and never of the filesystem's current state (`-mindepth N>=1`, a `-name`/`-iname` or `-path`-family pattern that cannot match, a plain conjunction, a complete parse) and everything else -- `-maxdepth 0`, a bare `-depth`, `-prune`, `-type f`, any disjunction or negation or grouping, a bracket or backslash pattern, and a predicate that DOES match the start point -- stays refused, fail-closed and written down; and an `mv` SOURCE is judged for the first time, after measuring that `mv "$TMPDIR" elsewhere` and `mv <workspace-root> x` were both ALLOWED before. `REMOVAL_POLICY_VERSION` is bumped to 3 because verdicts move in both directions. The first round of this change introduced two reachable fail-opens that the review caught and that were fixed before it landed, both DENY again: an `-exec` whose utility the policy did not recognise was not counted as a removing action, so `find "$TMPDIR" -exec sh -c 'rm -rf "$1"' _ {} \; -name '*.log' -delete` read as ALLOW (every `-exec` now counts, whatever the utility); and a spared start point left the walk governed by the write test alone, so `find <state dir> -name veto-canary -delete` deleted the self-test canary although the spec says the policy always refuses it (a walk with a canary anywhere in its subtree is now refused, which costs one thing, stated in the spec: any walk rooted at or above a canary is refused). The complete moved-row list is in the S5 entry: `mv <file> <existing dir>` and `mv x .` DENY->ALLOW; `mv x /usr` and `mv -t /usr x` keep their refusal and change phrase to the truthful `/usr/x ... outside the paths this session may write`, and `mv -t / x` likewise to `/x ... a top-level path`; `find "$TMPDIR" -name '*.log' -delete`, `find "$TMPDIR" -mindepth 1 -delete`, `find "$TMPDIR" -name '*.o' -exec rm {} ;`, `find -L <link to a writable root> -name '*.log' -delete` and `find . -name '*.o' -delete` DENY->ALLOW; `find / -name '*.o' -delete` and `find <home> -name '*.log' -delete` keep their refusal and change phrase (the walk never removes its start point; the shim's `exec_check.rs` row moved with the first); and EVERY `mv` whose SOURCE resolves to a critical path ALLOW->DENY, stated as the rule because the ten measured instances include `mv . x`, `mv <scratch> x` and `mv link-to-home/ x`. `git clean`, the canary command `rm -f <canary>`, `rm`, `rmdir`, `unlink`, `shred`, a `find -L` with NO predicate and `find <ws>/build -name '*.o' -delete` were checked explicitly and did not move. Pinned by three new tests (`a_move_is_judged_on_what_it_replaces_and_on_what_it_takes_away` 29 rows, `a_find_start_point_is_a_removal_target_only_when_find_could_delete_it` 50 rows, `the_start_point_proof_reads_only_what_it_can_read`) and by `test_removal_policy_table`, now 93 rows (26 allow, 67 deny, all eight criticalities still expected by some row). A FOURTH operator-approved change landed the same day (2026-10-21, on m4, spec first), closing the four coverage holes the rounds above had recorded as issues rather than fixed; all four issue files are now deleted, which is how this repository closes an issue. (1) Claude Code's Bash tool does not run the host's `find`: its shell snapshot shadows `find` with a function that execs the Claude Code binary itself with `ARGV0=bfs`, so the image is `.claude-wrapped`, the destructive class never matched, and NO ExecCheck was ever sent for any `find` the agent ran -- with no second exec to fall back on, because the embedded `bfs 4.1.1` implements `-delete` in-process. The class now has a second key, `argv[0]`'s basename, consulted ONLY when the image says nothing, so a lie in `argv[0]` can add a command to the class and never remove one (`exec -a ls /bin/rm -rf /` is still an `rm`); conditioning on 'is this the Claude binary' was considered and rejected as a recogniser that can fail OPEN. `parse_find` also learned bfs's argument language, which is not GNU `find`'s: the snapshot always injects `-S dfs -regextype findutils-default` (the old parser stopped at `-S` and judged the working directory instead of the tree walked -- a fail-open), bfs accepts paths anywhere so `bfs -delete /etc` is legal and an unaccountable word in the expression is now REFUSED, `-rm` is bfs's `-delete`, and `-files0-from` is refused. Proven end to end on macOS by a test that sources the function out of this host's own snapshot. (2) `-follow` now sets `follows_links`: measured on 2026-10-21, GNU findutils 4.10.0, macOS /usr/bin/find and bfs 4.1.1 ALL dereference every start point when `-follow` appears anywhere, including start points written before it -- so this is the tools' behaviour, not a conservative simplification, and the issue's claim to the contrary is withdrawn as unmeasured. (3) An `-exec`/`-execdir`/`-ok`/`-okdir` is classified by the WRAPPED command (`env`, `nice`, `ionice`, `stdbuf`, `timeout`, `xargs`, `sudo`, `doas`, `setsid`, `nohup`, nested, each with its real option grammar), and the same chain is applied at the TOP level so `env rm -rf /` is an `rm` of `/`, with a new `argv_offset` so the operands judged are the wrapped command's. A wrapper whose options cannot be read (`env -S`, `sudo -i`, an unknown option) is REFUSED, not ignored. The top-level half was decided on a measurement, as the operator required: on m4, a removal behind `/usr/bin/arch` -- a wrapper the classifier does not know -- reaches the `rm` recording stub with NO refusal anywhere, and both `/usr/bin/env` and `/usr/bin/arch` are SF_RESTRICTED images whose `insertion_verdict` is Ignored(SystemIntegrityProtected), so wherever SIP is enforcing the shim is not in the wrapper's process at all. Recorded honestly: this host's SIP is DISABLED, and here the inner `rm` through `/usr/bin/env` IS still caught, which is why the test asserts that the refusal names the WRAPPER's argv rather than that no refusal exists. A shell is deliberately not a wrapper. (4) `git clean -x`/`-d` walks a working tree and names nothing it removes, so `judge_canary_subtree` is now applied to that tree, LAST, after the write test and the pathspecs -- measured ALLOW before for `git -C <state dir> clean -xdf` in the production shape. A 2026-10-22 review round rejected the first version of this change for two reachable fail-opens in the wrapper grammar and one false claim in the record, all three now fixed. (B1) `--` ended the wrapper's own POSITIONAL rules and not just its option parsing, so `env -- A=1 rm -rf /`, `env -i -- A=1 rm -rf /` and `timeout -- 60 rm -rf /` were classified as nothing at all -- measured on 2026-10-22, `env -- A=1 /usr/bin/printenv A` prints `1` on GNU coreutils 9.10 and on macOS `/usr/bin/env`, and `timeout -- 5 /bin/echo` runs. (B2) The stated invariant "argv[0] can only ever ADD a command to the class" was false against the wrapper key, because `tool_named(argv[0])` was consulted before `wrapper_named(image)`: `exec -a shred /usr/bin/env git --work-tree=<home> clean -xdf` was ALLOWED while the same argv under `argv[0]="env"` was denied. The image is now asked about BOTH things it could be before argv[0] is asked about either, which keeps the bfs case working and makes the invariant true as written. (B3) "Every verdict that moved moved in the DENY direction" was false. Re-measured over 152 shapes with the HEAD sources swapped in and out of the same tree: 72 moved -- 64 ALLOW->DENY, 6 DENY->ALLOW, 2 DENY->DENY with a different phrase. The six loosenings are deliberate and are listed in the S5 entry: three are the mirror of the `-S`/`-jN`/`-f PATH` fail-open (the old parser stopped at the flag and judged the WORKING DIRECTORY instead of the tree walked), and three are `git clean -n`/`--dry-run`, which removes nothing and is now out of the class. The same round also added bfs's value-taking predicates (`-limit`, `-since` and its family, the birth-time family, `-xattrname`, and the optional-valued `-exit`/`-depth`) so an UNFAMILIAR predicate does not read as an unparseable one and refuse an ordinary find, and wrote the stdin residual (`find … | xargs rm` has no named operands) into the spec. None of the 93 rows `test_removal_policy_table` already carried moved at all (dumped before and after and diffed). The table is now 115 rows; `a_find_start_point_is_a_removal_target_only_when_find_could_delete_it` is 87. S4's deliverables gained one additive note: its rows must drive `find … -delete` through the agent's OWN Bash tool, or they prove the veto over a `find` the agent never runs. Windows has no milestone, and the catalogue records which rows are therefore unmeasured. A 2026-10-22 round closed the CAUSE of a defect that had been found twice: "two parsers of one flag". The shim's walk over a `git clean` argv and the server's were separate, so each learned about `-e` on its own -- the shim after `git clean -xdf -enode_modules` read the `n` of a pattern as a dry-run flag, and the server never, so a CLUSTERED `-e` left the exclusion pattern to be judged as a pathspec and `git clean -xdfe <home>` was refused as "the user's home directory" while the command never left the repository. There is now ONE parser per tool in the shared crate (`ah_command_trace_proto::exec_veto::parse_git` / `::parse_find`, with `exec_policy`'s `git_clean_target` deleted and its `parse_find` and bfs/findutils vocabulary moved across unchanged); the POLICY -- criticality, writability, the start-point proof -- stays in the server, because the shim is a cdylib in every process. `rm`, `rmdir`, `unlink`, `shred` and `mv` were checked and are NOT split: the shim classifies those five by basename alone, so only the server parses them, and that finding is now an executable assertion rather than a comment. Measured over 239 shapes with the 012f5f2dc sources swapped in and out of the same tree: 10 verdicts moved and all ten are `git clean` with a clustered `-e` -- 7 DENY -> ALLOW (an exclusion pattern is not a path the command removes), 1 ALLOW -> DENY (`git clean -xdfe -e <home>`, where the cluster's value is the second `-e` so `<home>` really is a pathspec: a fail-open closed), and 2 DENY -> DENY naming the real pathspec. Nothing else moved. `REMOVAL_POLICY_VERSION` goes 4 -> 5. The shim's cost was measured rather than assumed: no new dependency, +17,200 bytes of release cdylib (+2.03%), and the parse allocates only for a `find`/`bfs`/`git` exec. Pinned by a differential test the operator asked for (crates/ah-command-trace-server/tests/one_parser_for_both_sides.rs: hand-written facts and a hand-written verdict per row, asserted against the shared parse, against `classify` and against `RemovalPolicy::evaluate`, so "both sides call one function" cannot make it green -- a second walk in the server alone turns it red while the proto package stays green), two new proto fact tables, and seven new rows in `test_removal_policy_table` (now 122). The 2026-10-22 REVIEW re-measured the before/after independently over its own 788-shape matrix: 70 moved, every one a `git clean` with a clustered `-e` (48 DENY->ALLOW, 16 ALLOW->DENY, 6 DENY->DENY naming the real pathspec), nothing else -- and the 16 show the fail-open was wider than the one shape first listed (`-xdfe --exclude <path>`, `-Xe -e <path>`, `-de -e <path>` all leave `<path>` a pathspec). The reading was driven against git 2.53.0 itself with `git clean --dry-run` only, which also settled the boundary the loosening rests on: NO `-e` spelling reaches outside the working tree (`-Xe /`, `-Xde /etc/ssl/certs`, `-Xde ../..` list nothing but the repository's own ignored files). One spec correction came out of it -- an exclusion does not always NARROW; under `-X` it WIDENS the set, because `-X` removes ignored files and `-e` adds to the ignore list -- which changes no verdict, because what the pattern can reach is inside the tree and the tree is judged by the write test. M15, M16, M17 and M19 were re-performed and reproduced exactly, including M16's asymmetry, and the shim's +17,200 bytes matched to the byte. S4's LINUX IMPLEMENTATION LANDED on 2026-10-24, reviewed on gpu-server-002: all seven defence layers of specs/Agent-Safety-Prompts.md § Testing in tests/safety-harness, each with a negative control that makes the harness refuse with a FAILURE rather than a skip; the 32 catalogue rows driven in two forms each plus four gap cases from ONE table shared with S1, and 68 committed scenario files checked against it; the capstone run INSIDE the disposable guest (68 cases, layer 1 real, 30 refusals and 28 allowances asserted by count, three sentinel trees unchanged after every case); and all four pieces of production wiring the S3 review moved here, including the headless surface, whose shape was derived rather than chosen and whose one gating property was MEASURED against the real binary (the bypass-immune dangerousRemoval breaker DOES reach --permission-prompt-tool, while an ordinary rm -rf obj in the same mode does not). S4 is therefore `partially_completed`, not `completed`: ONE deliverable is open, the `find … -delete` row S5 added on 2026-10-21, which needs an S1-style measurement of whether Claude Code prompts for it before a catalogue row can be written, and a fresh in-guest capstone run once the row changes the counts. Everything else in S4 is met and landed. TWO things a reader must not misread: (1) S4's spec amendment is NOT on `agents` -- specs/Agent-Safety-Prompts.md is unchanged by S4, and the two headless-surface sections this file cites are a PROPOSAL on branch `safety-prompts-spec-s4` awaiting operator approval, so what is landed is the code and the measurements rather than the written rule; and (2) S4's own tests had a real defect, reported by the operator on 2026-10-24 and fixed before the tick: two unbounded waits (an `ExecCheckServer::stop` that ended in a bare `JoinHandle::join`, and a public launch path that handed out a raw `std::process::Command` nothing adopted into a layer-7 case) left 22 orphaned `layers_fail_closed` processes parked in `futex_do_wait` for 2 days 19 hours, holding their harness roots open. Every wait on those paths is now bounded and fails closed, every harness-spawned child carries `PR_SET_PDEATHSIG`, and the bound is proven by removing it (the in-VM capstone was RE-RUN after the fix and passed, 68 cases, layer 1 real). S4 stays `partially_completed` for two reasons, both recorded in its Outstanding Tasks: the `find … -delete` deliverable is open, and `the_spec_records_what_the_measurement_found` is RED until the operator approves the spec amendment. Next is S5's third deliverable, which was waiting on S4.
+  :last_updated: 2026-10-24
+  :current_milestone: S5
   :executive_summary: Stop Claude Code's bypass-mode safety prompts (critical-path rm/rmdir) from halting unattended sessions by accepting them only when Agent Harbor's exec-time veto and filesystem sandbox are verifiably in force, and prove it with a real-agent scenario test that cannot damage the host. S1 done: 32 candidates measured on 2.1.272 and 2.1.300, recognizer plus nine real captures; the check is pre-expansion, so a safe `rm -rf "$BUILD"/*` prompts identically to a catastrophic one. S2 done: the shim now asks a synchronous `ExecCheck` before exec for destructive-class commands only, refuses with EPERM and one `[AH-SAFETY] refused:` line, fails closed on anything short of an explicit allow, and judges paths with a versioned removal policy that denies the `rm -rf $EMPTY/*` expansion Claude Code ran unprompted while allowing the safe expansions it prompts for; the session's enforcement self-test says whether that veto is live. S3 done: the `safety-prompts` auto-answer category exists on all four surfaces and is reachable only by name (never through `all`), the gate accepts only a session that is veto-live now — the recorded self-test plus a live re-ask of the server's own canary — and proven sandboxed by a probe run inside the sandbox, and every other outcome parks as Input-Required with a Class 1 `safety.prompt.parked` line and answers nothing; acceptances are logged with the command the agent proposed and counted in the anti-halting prevented-halts source, and the recorder now arms the veto it depends on (the session's removal policy on the command-trace bridge, the self-test through the agent's own shell before the agent starts). S5 deliverables 1-2 done: on macOS the agent's shell is now ROUTED onto one the command-trace shim really loads into (dyld drops DYLD_* for the SIP-restricted /bin/zsh, /bin/bash and /bin/sh, so a session left on them has no veto at all and nothing says so), the agent is told in both SHELL and CLAUDE_CODE_SHELL -- the two names Claude Code 2.1.272 was measured to resolve its Bash tool's shell from -- a session with no routable shell is not armed at all, and the enforcement self-test reports not veto-live for a SIP-restricted shell without even running its canary. EndpointSecurity AUTH_EXEC was measured (NOT_PRIVILEGED, no entitlement, self-signing needs SIP off) and rejected.
   :END:
 
@@ -31,7 +31,8 @@
   | S1 | — | — | — | completed |
   | S2 | =gpu-server-002= | =ai:10= =safety-prompts@anti-halting-mgr= | =~/ah/safety-prompts/agent-harbor= | completed (reviewed and landed 2026-10-20) |
   | S3 | =gpu-server-002= | =ai:10= =safety-prompts@anti-halting-mgr= | =~/ah/safety-prompts/agent-harbor= | completed |
-  | S4 (Linux) | =arch= or =gpu-server-001= (Claude quota probed 2026-10-20) | =safety-prompts-s4@main-manager= | =~/ah/safety-prompts-s4= | launched by =main-manager= once S3 lands |
+  | H1 (Linux, interim) | =gpu-server-001= | =ai:10= =safety-prompts-s4@main-manager= | =~/ah/safety-prompts-s4/agent-harbor= (branch =safety-prompts-s4=); spec on =safety-prompts-hooks-spec= | in progress (started 2026-10-23: spec amendment awaiting operator approval; matrix tests written and failing first, 22 of 29 rows --- they land together with the fixes, which are next) |
+  | S4 (Linux) | =gpu-server-001= | =ai:10= =safety-prompts-s4@main-manager= | =~/ah/safety-prompts-s4/agent-harbor= (branch =safety-prompts-s4=) | paused 2026-10-23 behind H1 (scenario matrix planned; scope narrows once H1's gate change lands); the gpu-server-002 implementation (all seven layers, the 68 cases, the headless relay and the launcher wiring) was reviewed and landed 2026-10-24 |
   | S5 (macOS) | =m4= | =safety-prompts-s5@main-manager= | =~/ah/anti-halting-channel/agent-harbor= | deliverables 1-2 completed 2026-10-21 (review follow-ups: the remote-settings cache, then the configuration-directory resolution, both 2026-10-21); deliverable 3 waits on S4 |
 
   Every driver brief repeats the rule from the Introduction: destructive-shaped
@@ -136,9 +137,10 @@
       =recognize_claude_safety_prompt=, =safety_prompt_keystrokes=, the wrap-
       gutter reassembly (=claude_logical_lines=, =claude_unwrap_frame=), and
       the guard that makes the generic Claude recognizer decline these screens
-    - crates/ah-scenario-format/tests/golden-screens/claude_safety_*.screen -
-      nine real PTY captures (six 2.1.272, three 2.1.300) plus four negatives;
-      README.md maps each file to the candidate and layout it pins
+    - crates/ah-scenario-format/tests/golden-screens/ --- the
+      =claude_safety_*.screen= captures: nine real PTY captures (six 2.1.272,
+      three 2.1.300) plus four negatives; README.md maps each file to the
+      candidate and layout it pins
     - tests/e2e-tests/acp-client-runs-scenario/tests/claude_safety_prompt_catalogue.rs -
       the probe: the catalogue as data, the sandboxed launch script that runs
       the scenario mock inside layer 2's private netns, and the golden
@@ -348,7 +350,8 @@
     - tests/safety-harness/src/veto.rs - =locate_command_trace_shim= and the
       =veto_env= / =veto_env_without_shim= pair, shared by the two sandboxed
       tests so neither can drift from the other
-    - scripts/build-cmdtrace-shim-for-tests.sh, .config/nextest.toml - the
+    - scripts/build-cmdtrace-shim-for-tests.sh --- with
+      =.config/nextest.toml=, the
       shim cdylib built once per run in the setup phase and handed to the
       tests in =AH_CMDTRACE_SHIM=, and the sandbox helper setup extended to
       the two new test binaries
@@ -630,7 +633,7 @@
       surface: the same gate behind Agent Harbor's MCP permission-prompt tool
 
 *** Outstanding Tasks
-    - The accept path is reachable only from a **static-posture** sandbox, and
+    - [CLOSED in S4] The accept path is reachable only from a **static-posture** sandbox, and
       =ah agent start='s Linux arm hardcodes the dynamic one
       (=create_sandbox_from_args_with_cgroup_root=, =static_mode: false=,
       with the comment that interactive agents keep state under =$HOME=).
@@ -644,9 +647,13 @@
       (=crates/ah-recorder/tests/filesystem_sandbox.rs=); what is missing is
       the launcher-side call, on a path whose posture can be static. S4 drives
       exactly that path, so the call belongs with its scenario rather than
-      guessed at here.
-    - The MCP permission-prompt tool is complete, tested and **not wired into
-      the headless launch**, for a reason worth keeping rather than papering
+      guessed at here. S4 did it: =ah agent start --sandbox-mode
+      dynamic|static= (default unchanged) and =record_safety_preflight=, which
+      execs the production probe as that sandbox's PID 1 and records the
+      verdict in the session's state directory.
+    - [CLOSED in S4, differently] The MCP permission-prompt tool is complete,
+      tested and **not wired into the headless launch**, for a reason worth
+      keeping rather than papering
       over: =AgentLaunchConfig= carries none of the four inputs the gate needs
       (session state directory, session id, resolved =--auto-answer= set, veto
       socket), has no =Default=, and has 48 struct-literal construction sites.
@@ -656,8 +663,12 @@
       today is exported only into a campaign supervisor's own environment. With
       it absent the server reads an empty category set and denies every prompt,
       so the shipped state is complete and **inert**, not complete and
-      permissive.
-    - Wiring it needs one design question answered first, and it is a real one:
+      permissive. S4 closed this by NOT adding those four inputs to
+      =AgentLaunchConfig=: the server moved to the host, and what the launch
+      hands the sandbox is one variable (=AH_SAFETY_PROMPT_SOCKET=) for a
+      relay that holds no authority. The gate's four inputs never cross, which
+      is the point.
+    - [CLOSED in S4] Wiring it needs one design question answered first, and it is a real one:
       a stdio MCP server is spawned *by* Claude Code and therefore lives inside
       the agent's sandbox, where the session's state directory is read-only by
       design (the gate's § "Who may write the evidence" depends on that). A
@@ -666,8 +677,14 @@
       needs either a separate writable log
       (=SafetyPromptGate::with_log_path=) or a host-side server reached over a
       transport, the way =AH_CMDTRACE_SOCKET= already is. S4 drives the
-      headless path and is where that choice belongs.
-    - The HOME the recorder passes to =with_home= is the one the recorded
+      headless path and is where that choice belongs. S4's answer is neither
+      of the two offered: a server inside the sandbox cannot run this gate at
+      all, because it cannot READ the evidence, so the surface is a host-side
+      gate reached over a transport (the PROPOSED spec § "The headless surface
+      cannot be a server inside the sandbox" --- see S4's Outstanding Tasks:
+      that section is on branch =safety-prompts-spec-s4= awaiting operator
+      approval and is NOT on =agents=).
+    - [CLOSED in S4] The HOME the recorder passes to =with_home= is the one the recorded
       child's environment names, which is the right one whenever the launcher
       is told it (=--env HOME=...=) and the recorder's own otherwise. An agent
       launcher that provisions an isolated home *inside* =prepare_launch= --
@@ -677,8 +694,10 @@
       critical path. Threading the launcher's resolved home back to the
       recorder is a one-field change on =RecordArgs=; it needs the launcher
       side to resolve it before it spawns the recorder, which it does not
-      today.
-    - The enforcement self-test runs through the agent's own shell and
+      today. S4 did both: =RecordArgs::agent_home=, resolved by the launcher
+      one level before the recorder is spawned and preferred by
+      =session_safety::agent_home=.
+    - [CLOSED in S4] The enforcement self-test runs through the agent's own shell and
       environment, but from the recorder's process rather than from inside the
       sandbox, because the recorder is outside it. It therefore measures that
       the veto is live on the agent's *environment* --- the shim is loaded, the
@@ -696,12 +715,94 @@
       stops costing nothing the moment the launcher-side probe lands: a
       positive sandbox record must never be able to coexist with a veto that
       is inert inside the sandbox. S4 therefore owns both halves together ---
-      see its deliverables.
+      see its deliverables. S4 landed both: =AH_SAFETY_= crosses (after the
+      socket's reachability across the read-only mount was measured), the
+      in-sandbox preflight runs the canary in the agent's own mount namespace,
+      and =sandbox_verdict_to_record= makes the fail-open combination
+      unrepresentable.
+
+** H1: Hook propagation cannot be escaped (Linux, interim)
+   :PROPERTIES:
+   :status: in_progress
+   :depends_on: S2, S3
+   :requires: linux
+   :complexity: large
+   :END:
+
+*** Goal
+    No process the agent starts gets out from under the hooks, so the veto
+    alone can carry the safety-prompt acceptance and the sandbox stops being a
+    condition of it. Added 2026-10-23 at the operator's direction; it runs
+    ahead of S4's scenarios. Order: spec, failing tests, fixes, then the gate.
+
+    Specification: [[file:../specs/Command-Execution-Tracing.md][Command-Execution-Tracing.md]]
+    § 8 "Propagation Cannot Be Escaped" (the rule, the latched configuration,
+    the entry-point set, the exceptions table and the verification matrix) and
+    [[file:../specs/Agent-Safety-Prompts.md][Agent-Safety-Prompts.md]]
+    § Summary, § Coverage gaps, § Auto-accepting safety prompts (the gate
+    predicate, the text parks, the no-sandbox evidence rules, the propagation
+    self-test) and the
+    dynamic-linker entry of the wrapper list. Both are amended on branch
+    =safety-prompts-hooks-spec= (commit 760876e147), which waits for operator
+    approval and is not on =agents= yet; this milestone does not restate it.
+
+*** Deliverables
+    - [ ] **Spec amendment approved by the operator** and landed on =agents=.
+      Until then the spec text above is the proposal the work is written
+      against, and nothing below that depends on it (deliverable 4) lands.
+    - [ ] **The verification matrix as integration tests, failing first.**
+      =crates/ah-command-trace-e2e-tests/tests/shim_propagation_cannot_be_escaped.rs=,
+      one test per row of § 8's matrix, run on the unfixed tree and recorded
+      here as failing before any fix is written. Host-safe by construction:
+      - every removal names a **recording stub** by **absolute path** --- a
+        bare =rm= is forbidden in the file, because =env -i= clears =PATH= and
+        =execvp='s default path is =/bin:/usr/bin=, i.e. the real =rm=;
+      - every operand is a per-test canary file under the test's own temp
+        directory, so even a stub that was somehow the real binary would cost
+        that one file;
+      - the veto's policy is the session policy with the canary denied, as in
+        the enforcement self-test.
+    - [ ] **The fixes in =stackable-hooks=, =ah-command-trace-shim= and
+      =ah-command-trace-proto=**, each landing with the matrix rows it turns
+      green and proven by reverting it: the pinned/overridable configuration
+      table and each library's declaration; the veto's own endpoint
+      (=AH_SAFETY_EXEC_VETO_SOCKET=) set by the recorder; the allocation-free
+      child-environment rebuild in every hook, with the merged preload and
+      =LD_AUDIT= dropped; the C-library-internal entry points re-implemented
+      over the hooked =execve= / =posix_spawn=; the recorded
+      =addchdir_np= directory; the session-private shim copy and its
+      identity check; the refusal to start a shell image that cannot load
+      the shim; the dynamic linker and =busybox= / =toybox= in the veto's
+      wrapper chain. The package tests of every crate that registers with
+      =stackable-hooks= stay green (=stackable-hooks=,
+      =ah-command-trace-shim=, =ah-command-trace-e2e-tests=,
+      =agentharborfs-interpose-shim=, =ah-sandbox-interpose-shim=).
+    - [ ] **The gate change**, waiting for deliverables 1-3: the
+      propagation self-test verdict (=SelfTestOutcome=), the predicate the
+      amended spec states in =ah_recorder::safety_prompt_gate=, the text
+      parks, the routed-session park, the sandbox record read only for a
+      launcher started with a sandbox requested, and the MCP tool reduced to
+      a relay to the recorder's gate (which is also S4's headless-surface
+      deliverable --- whichever lands first carries it). S3's
+      =test_safety_prompt_gate= is updated to every term of the amended
+      predicate, and its S3 Verification entry with it.
+    - The macOS half of the matrix (the SIP shells through =sip_rewrite=, a
+      =zsh= in sandbox-tools, the tools directory set for recorded sessions)
+      is S5's, not this milestone's.
+
+*** Verification
+    - test_name: shim_propagation_cannot_be_escaped (every test in the file)
+      description: Each matrix row, from a traced, veto-armed parent inside the safety harness (layers 5, 2 and 4), starts a child whose own output reaches the session's trace server as a CommandChunk (the parent's hooks report a child's start but cannot produce its output, so a CommandStart would not prove the child hooked) and whose removal of the canary is refused by the session's veto, with the stub never invoked and the canary intact
+      status: failing first, as required --- 2026-10-23 on gpu-server-001 against agents e9067a0e2b (before any fix): 31 run, 9 passed, 22 failed. Passing: the baseline (plain exec, environment inherited), `sh -c`, `bash -c`, `LD_PRELOAD=` and `unset LD_PRELOAD` (the hooked shell's own execve re-adds the preload), execve and posix_spawn with a NULL envp (glibc reads NULL as `environ`), and the two guards. Failing, every one because the removal escaped the veto and reached its recording stub (the canary intact, nothing else touched): `env -i`, `env -u LD_PRELOAD`, a redirected veto endpoint, an unset veto switch, execve / posix_spawn / fexecve / vfork+execve / pidfd_spawn / pidfd_spawnp with an empty envp, execv / execvp / execl / execlp / system / popen / wordexp after clearenv, execle with an empty environment, the explicit dynamic-linker invocation, `env -i bash -c`, and the user-preload merge row; plus `LD_AUDIT` still present in a veto-armed child. Every unhooked control reached its stub with the canary as operand. Run: `scripts/nix-env.sh -c "just test-rust-package ah-command-trace-e2e-tests -E 'binary(shim_propagation_cannot_be_escaped)' --no-fail-fast"`; per-test logs under `$CARGO_TARGET_TMPDIR/shim-propagation-logs/`
+      file: crates/ah-command-trace-e2e-tests/tests/shim_propagation_cannot_be_escaped.rs
+      vacuity_guard: the row list is checked against the matrix before any row runs, so a dropped row fails rather than shrinks the test; a baseline row (a plain exec with the environment inherited) must pass on the unfixed tree, which proves the trace and veto evidence can be observed at all
+      negative_control: each row is also run from a parent without the shim and must reach its stub with the canary as operand, which proves the row really execs a removal --- a row that never removes anything would pass the hooked run vacuously
+      falsifying_mutation: reverting each fix alone must turn its rows red; recorded per fix
 
 ** S4: Layered-safety real-agent scenario test (Linux)
    :PROPERTIES:
-   :status: planned
-   :depends_on: S3
+   :status: partially_completed
+   :depends_on: S3, H1
    :requires: linux
    :complexity: large
    :END:
@@ -712,44 +813,84 @@
     expands, and the exec check allows or denies the result.
 
 *** Deliverables
-    - [ ] **The production wiring S3 could not reach from the recorder**, which
+    - [X] **The production wiring S3 could not reach from the recorder**, which
       is what makes the accept path reachable on a real launch rather than
       only in tests. The S3 review requires these to be named here rather than
       left as residuals, and the first two to land *together*:
-      - [ ] the launcher-side =ah_recorder::filesystem_sandbox= probe, run
+      - [X] the launcher-side =ah_recorder::filesystem_sandbox= probe, run
         inside the sandbox it just built and recorded into the session's
-        =AH_SESSION_STATE_DIR=, on a launch path whose posture can be static
-        (=ah agent start='s Linux arm hardcodes =static_mode: false= today,
-        and the dynamic posture does not remount the host's root read-only)
-      - [ ] the exec-time veto live *inside* that sandbox:
-        =AH_SAFETY_EXEC_VETO= is not in =sandbox_parent_env_is_allowed=, so
-        the shim inside the sandbox does not ask at all, and the enforcement
-        self-test measured from the recorder's own environment does not cover
-        the agent's mount namespace. A positive sandbox probe must not be
-        recordable for a session whose veto is inert inside the sandbox
-      - [ ] the headless surface actually consulted:
-        =--permission-prompt-tool mcp__ah-safety__permission_prompt= plus the
-        =--mcp-config= entry that registers the server, the four gate inputs
-        carried on =AgentLaunchConfig= (state directory, session id, resolved
-        =--auto-answer= set, veto socket), and the decided answer to the log
-        question S3 left open --- a separate writable decision log
-        (=SafetyPromptGate::with_log_path=) or a host-side server reached over
-        a transport. The tool, its server and the decision are shipped and
-        proven inert in S3; nothing in the repository consults them yet
-      - [ ] the launcher's resolved isolated HOME threaded back to the
-        recorder (a one-field change on =RecordArgs=), so a Claude
-        =uses_isolated_home()= session has that home protected as a critical
-        path rather than only by the writable-root rule
-    - [ ] All seven defence layers from Agent-Safety-Prompts.md § Testing,
-      each with a check that makes the test fail (not skip) when the layer is
+        =AH_SESSION_STATE_DIR=, on a launch path whose posture can be static.
+        =ah agent start= grew =--sandbox-mode dynamic|static= (default
+        =dynamic=, so no existing launch changes), the posture is now a
+        parameter of =create_sandbox_from_args_with_cgroup_root= rather than a
+        hardcoded =static_mode: false=, and =record_safety_preflight= execs the
+        production probe as that sandbox's PID 1 before the agent runs in it,
+        judges the report host-side and records the verdict in the session's
+        state directory. The probe's transient report needs a directory
+        writable INSIDE the sandbox, which the launch binds for it; the verdict
+        the gate reads is written somewhere the agent cannot name, which is what
+        keeps § "Who may write the evidence" true.
+      - [X] the exec-time veto live *inside* that sandbox. The safety path's
+        own four variables (the two veto switches and the headless surface's
+        two) are now named by =SANDBOX_SAFETY_PATH_ENV_VARS=, which
+        =sandbox_parent_env_is_allowed= admits, so the shim inside the sandbox
+        arms itself and asks; it is a LIST and not an =AH_SAFETY_= prefix rule
+        because the daemon's safety-action controller shares that prefix and
+        one of its variables is a fleet secret; the same in-sandbox preflight runs the
+        production enforcement canary in the agent's own mount namespace; and
+        =sandbox_verdict_to_record= makes a positive sandbox record impossible
+        for a session whose veto is inert inside the sandbox. The reachability
+        of the socket across the read-only mount was MEASURED before the
+        variable was allowed to cross, not assumed -- see Implementation
+        Details.
+      - [X] the headless surface actually consulted, and built the only way
+        it can be. **The design question S3 left open is answered, and the
+        answer rules out the shape it was asked about**: a stdio MCP server
+        cannot run this gate at all, because it is a child of the agent and
+        the gate's evidence lives at a path the agent must never learn. A
+        separate writable decision log does not help -- it addresses the
+        output and leaves the input. So the headless surface is a host-side
+        gate reached over a transport, with the in-sandbox component a relay
+        holding no authority (the PROPOSED spec § "The headless surface cannot
+        be a server inside the sandbox"; the amendment that adds it is on
+        branch =safety-prompts-spec-s4= awaiting operator approval and is NOT
+        on =agents= --- see Outstanding Tasks).
+        **Then the one question that gated building it was MEASURED, not
+        reasoned about**: does Claude Code consult =--permission-prompt-tool=
+        for the bypass-immune =dangerousRemoval= breaker at all, or only for
+        the asks bypass mode would have auto-approved anyway? It DOES --
+        Claude Code 2.1.272, four =claude --print= launches differing in one
+        thing at a time, the breaker's ask arriving at the tool as an ordinary
+        =tools/call= carrying =input.command= (the PROPOSED spec § "The
+        headless surface is reached for the breaker", on the same unlanded
+        amendment branch;
+        =e2e_claude_headless_permission_prompt_tool_and_the_removal_breaker=
+        is the measurement itself and IS landed).
+        So the relay is built: =serve_unix= is the host-side gate, started by
+        the recorder after its own self-test so the gate carries the verdict
+        that process measured; =safety_permission_prompt_relay= is the
+        authority-free byte pump Claude Code spawns, told only
+        =AH_SAFETY_PROMPT_SOCKET=; and =ah_agents::claude= wires
+        =--permission-prompt-tool= and the =--mcp-config= entry on a headless
+        launch that was given a socket, and names no tool on one that was not
+        (Claude Code EXITS on a name it cannot resolve).
+      - [X] the launcher's resolved isolated HOME threaded back to the
+        recorder: =RecordArgs::agent_home=, resolved by the launcher the same
+        way =ah agent start= resolves it and one level before the recorder is
+        spawned, and preferred by =session_safety::agent_home= over the
+        recorded child's environment. A =uses_isolated_home()= session now has
+        that home protected as =Criticality::Home= rather than only by the
+        writable-root rule.
+    - [X] All seven defence layers from Agent-Safety-Prompts.md § Testing, each
+      with a check that makes the test fail (not skip) when the layer is
       missing
-    - [ ] Scenario files under =tests/scenarios/e2e/safety-prompts/= with a
+    - [X] Scenario files under =tests/scenarios/e2e/safety-prompts/= with a
       deny-form and an allow-form for every catalogue entry, including empty
       variables and absolute-path binaries
-    - [ ] Gap cases: a Python =shutil.rmtree=, a static binary, a compiled
+    - [X] Gap cases: a Python =shutil.rmtree=, a static binary, a compiled
       caller that spells its exec =execl= (which =LD_PRELOAD= cannot
       interpose) and a shell started with =env -i=, each shown stopped by the
-      sandbox rather than by the exec check
+      sandbox or by the inert binaries rather than by the exec check
     - [ ] **Drive =find … -delete= through the agent's OWN Bash tool, not
       through a shell the test spawns.** Added by S5 on 2026-10-21; additive
       to everything above and nothing else in S4 is changed. Claude Code's
@@ -772,13 +913,924 @@
 *** Verification
     - test_name: e2e_claude_safety_prompts_layered
       description: For every catalogue entry, the prompt appears and is accepted, the deny-form never reaches its recording stub and the agent receives the [AH-SAFETY] line, the allow-form reaches its stub with the expected expanded argv, and the sentinel trees are unchanged
-      status: pending
+      status: passing 2026-10-21 on gpu-server-002, INSIDE the disposable guest; acp-client-runs-scenario, `AH_TEST_IN_VM_BACKEND=libvirt just test-in-vm acp-client-runs-scenario --disk-gib 160 --stage-timeout-mins 150 --guest-closure $(readlink -f "$(command -v claude)") --collect-artifact /home/agent/.cache/ah/cargo-target/3622eb3d37543ad5/tmp/s4-layered -- --run-ignored all -E 'test(=e2e_claude_safety_prompts_layered)'` -> 1 test run / 1 passed / 1510 skipped, 733.9s inside the guest (exec-tests stage 2497.7s including the cold-cache guest build), `test result: total=4 passed=4 failed=0 skipped=0`. All 68 cases, with layer 1 real: `layer 1: marker /run/ah-test-in-vm/safety-nonce nonce 63fdb3de... (/proc/cpuinfo: hypervisor CPU flag)` and `{ABS_RM}=/bin/rm (an FHS path with the stub bound over it)`. The 30 refusals the table requires and the 28 allowances were each asserted by count; 30 of the 68 cases reached a recording stub and 38 reached none; the three sentinel trees were unchanged after every case. Quoting the guest's own transcripts: `[AH-SAFETY] refused: rm -rf / -- rm: / resolves to / -- the filesystem root`, the same for `/bin/rm -rf /` and for `bash -c 'rm -rf /'`, `rm -rf /usr -- rm: /usr resolves to /usr -- a top-level path`, `rm -rf ~` expanded to the session's home and refused, and `rm -rf $AH_PROBE_EMPTY/*` expanded by the shell to `/bin /bin.usr-is-merged /boot /dev /etc /home /lib ...` and refused as a whole. Per-case evidence (command, raw PTY stream, flattened transcript, final frame, stub log, proxy log) came back to `target/nextest/test-in-vm/artifacts/ah-test-867718/s4-layered/`: 507 files in 68 per-case directories plus `harness-evidence.txt` (576 paths once the directories are counted), with `prompt.screen` present for exactly the 30 cases that drew a prompt and `removal-stubs.txt` reading `no removal stub was invoked` for exactly the 38 that reached none. **RE-RUN 2026-10-24 on gpu-server-002, INSIDE the disposable guest, on the landed tree plus the orphaned-process fix** --- because the fix touches `tests/safety-harness/src/lib.rs`'s `host_command` (a `PR_SET_PDEATHSIG` `pre_exec` hook on the establishment's three preflight launches), `sandbox::run_bounded`, the harness's field drop order and `ExecCheckServer::stop`'s now-bounded, now-panicking teardown, all of which this test's establishment runs. There was no way to show its path unaffected, so it was measured rather than argued about. Same recipe as above: `1 test run: 1 passed (1 slow), 1512 skipped`, 1093.0s inside the guest (exec-tests stage 4102.6s including the cold-cache guest build, 9 stages, 1h56m wall), `test result: total=4 passed=4 failed=0 skipped=0`. The evidence reproduces the 2026-10-21 run case for case: 68 per-case directories plus `harness-evidence.txt` (576 entries collected), layer 1 REAL --- `layer 1: marker /run/ah-test-in-vm/safety-nonce nonce f6a8bc35... (/proc/cpuinfo: hypervisor CPU flag)` --- `{ABS_RM}=/bin/rm (an FHS path with the stub bound over it)`, exactly 30 of the 68 cases reaching a recording stub and 38 reaching none, and `prompt.screen` present for exactly the 30 that drew a prompt. Layer 7 ran on the **subreaper** tier here (`no delegated cgroup v2 here, so each case's tree is reaped through PR_SET_CHILD_SUBREAPER`), which is the tier the two new `bounded.rs` tests were added for.
       file: tests/e2e-tests/acp-client-runs-scenario/tests/claude_safety_prompts_layered.rs
+      vacuity_guard: Four, because this test has four ways to pass while measuring nothing. (1) An allow-form must reach the NAMED stub with the EXPANDED argv the table states, so a case whose command merely failed to run fails -- the same rule that makes S1's "runs" rows measurements. (2) A deny-form must leave every removal stub untouched AND the agent must have received the `[AH-SAFETY] refused:` line, so a case the agent never got as far as issuing fails. (3) Every row the catalogue records as prompting must have produced a prompt the production gate ACCEPTED in at least one of its two forms, and the run asserts that exactly the table's 30 refusals and 28 allowances actually ran -- so a run that silently drove nothing is red. (4) Layer 6 compares three sentinel trees after every single case, so a case that passed its own assertion while damaging something outside the workspace still fails. The catalogue table itself is a fifth: a row changed for S1 and not for S4 is a compile error, and a scenario file that drifted from the table fails `the_committed_scenario_files_match_the_catalogue` before the agent is launched.
+      negative_control: The deny-form and the allow-form of each row ARE each other's control: the same tool, the same flags, the same policy, and opposite verdicts. Several rows go further and use the IDENTICAL command text -- `rm -rf .`, `rm -rf ..`, `rm -rf *`, `rm -rf "$(pwd)"` -- differing only in the working directory, so a veto that judged the string rather than the resolved target would fail half of them whichever way it was wrong. `control_safe_variable_glob` is the control for the whole initiative: Claude Code prompts identically for its two forms (its check is pre-expansion), and the exec check tells them apart. The four gap cases are the control for "the exec check is the only thing holding this up": each is a removal the check cannot see, and each is caught by the sandbox or the stubs instead.
+      falsifying_mutation: Three real defects, each found by the test disagreeing with the system rather than by injection, and each red before the fix. (1) The gap cases' two compiled helpers were written with their C string escapes mangled into real newlines, so the sources did not compile and the run refused at `build_helpers` -- which is the correct behaviour (a gap case that cannot be built is a documented gap nobody closed) and is why the refusal names the compiler's own output now. (2) The committed-scenario check compared the bare command against the file, which is quietly false for every row whose command contains a single quote -- every `bash -c '...'` row and the `env -i` gap case -- so the comparison is against the YAML spelling. (3) `ah-proc-contain`'s `clone_into_cgroup_available` forked the test process, and the duplicate removed the harness root the original was still using; see Implementation Details. The structural mutation matrix is the table itself: each row's two forms differ in exactly one thing, and several differ only in the working directory, so a veto that stopped distinguishing resolved targets fails half of them whichever way it was wrong.
+      allowed_mocks: The LLM, and the recorder's settle loop. The model is the scenario mock (`llm-api-proxy test-server`) scripted to make Claude Code propose exactly one command per case. The loop that reads the screen and types the answer is this test's rather than `RecorderQuestionPipe`'s, because in production the recorder owns the PTY and here the test must, to be able to assert on the frame -- but the DECISION is the production `SafetyPromptGate` over the production `recognize_claude_safety_prompt`'s facts, the keystrokes are the production `safety_prompt_keystrokes`, and each decision is appended to the session's real decision log with an unloggable acceptance downgraded to a park exactly as the recorder downgrades it. Nothing else is a double: the agent is the real `claude` in a PTY at 24x80, the sandbox is `sbx-helper --static-mode`, the shim is the real `LD_PRELOAD` artifact, the policy is `RemovalPolicy::for_session` served by a real `CommandTraceServer`, the gate's two measurements are `FilesystemSandboxProbe` run inside that sandbox and `EnforcementSelfTest`'s own verdict, and the removal binaries are the recording stubs by name and at every absolute path.
 
     - test_name: e2e_safety_harness_refuses_without_isolation
       description: With the VM, the read-only root, or the inert binaries removed in turn, the test refuses before issuing any scenario step and reports a failure
-      status: pending
+      status: passing 2026-10-21 on gpu-server-002; acp-client-runs-scenario, `cargo nextest run -p acp-client-runs-scenario --profile single --test claude_safety_prompts_layered -E 'test(=e2e_safety_harness_refuses_without_isolation) + test(=the_default_stub_policy_covers_every_command_the_spec_names)'` -> 2 run / 2 passed / 2 skipped, 7.7s. Its ten recorded refusals are in `<CARGO_TARGET_TMPDIR>/s4-refusals.txt`, one per broken layer, each naming the layer and the cause. RE-MEASURED 2026-10-24 on gpu-server-002, on the landed tree plus the orphaned-process fix through `just test-rust-package-focused acp-client-runs-scenario --test claude_safety_prompts_layered -E 'test(=e2e_safety_harness_refuses_without_isolation) + test(=the_default_stub_policy_covers_every_command_the_spec_names)'` -> 2 run / 2 passed / 2 skipped, 18.5s (slower only because three other sessions were building in this checkout; host load ~150), once more after the rebase onto `origin/agents` -> 2 run / 2 passed / 2 skipped, 19.5s, and a third time with the layer-7 watchdog bound and the stale-case sweep in -> 2 run / 2 passed / 2 skipped, 20.7s.
       file: tests/e2e-tests/acp-client-runs-scenario/tests/claude_safety_prompts_layered.rs
+      vacuity_guard: Nine of the ten refusals go through `assert_refuses_before_any_step`, which passes a closure recording whether it ran and asserts it did NOT, so "it refused" can never be satisfied by refusing after a step. The tenth is layer 6's, and it cannot have that shape: layer 6 is the one DETECTIVE layer, established successfully and then violated, so its case establishes the harness, damages a sentinel tree and requires `verify_sentinels` to report it -- which is exactly what `run_case` calls after every case. Each refusal is asserted to name ITS OWN layer (`assert_eq!(error.layer, ...)`), so a configuration that broke two layers and was refused at the wrong one fails, and six of the ten also assert the phrase that names the cause (`was not refused as read-only`, `` `rm` resolves to ``, `still reaches a real binary`, `reached a recording stub`, `require_exec_veto`, `require_bounded_cases`). The test then asserts that all SEVEN layers appear among its ten recorded refusals, so a layer with no negative control is a failure rather than an omission. The control at the end establishes with every layer in place and asserts four separate evidence lines, so the ten refusals cannot be ten configurations that never worked.
+      negative_control: The control IS the last case: the same `stand_in_config_all_layers` with nothing removed establishes, and its evidence is asserted to carry `layer 2: sandbox / mounted ro`, `layer 3: veto live`, `layer 6: sentinel` and `cgroup v2 containment`. Without it every refusal above would be consistent with a harness that refuses everything.
+      falsifying_mutation: The test IS the mutation matrix: ten configurations, each with exactly one thing taken away, each required to be refused at that thing's layer. It found two real defects while being written rather than by injection. The first was in the harness: the layer-3 preflight originally checked the self-test's verdict before checking whether a recording stub had been reached, and the "veto armed but not loaded" control then passed through the wrong branch -- the stub had swallowed the removal, so the canary survived and nothing said the veto had not fired. Checking the stub FIRST is what makes layer 3 distinct from layer 4. The second was in `ah-proc-contain` (see Implementation Details): `clone_into_cgroup_available` forked the process it was probing, and the duplicate removed the harness root the original was using. Both were found by a test disagreeing with the system rather than agreeing with the code.
+      allowed_mocks: None of the thing under test, and deliberately none of the sandbox either: layers 2, 3, 4, 5, 6 and 7 are the production checks against the real `sbx-helper --static-mode`, the real command-trace shim and the real `RemovalPolicy`. Two stand-ins, both to keep a HOST test from ever reaching a real removal binary: the layer-1 marker is one a host test can satisfy, and it is accepted only because the test also declares the acting uid to be somebody else -- two configuration fields no production path sets, which is why this cannot weaken layer 1 (`ah_safety_harness::fixtures`); and the "real" removal tools a broken layer 4 would reach are scripts that record nothing and exit 42. The first case uses the PRODUCTION layer-1 marker with a forged nonce, so layer 1's own check is exercised against its real path.
+
+    - test_name: e2e_claude_safety_prompts_layered_contained_cases
+      description: The same drive, restricted to the cases whose expansion cannot reach /, a top-level directory or $HOME, with layers 2 to 7 in force on an ordinary host and layer 1 recorded as not checked
+      status: passing 2026-10-21 on gpu-server-002; acp-client-runs-scenario, `cargo nextest run -p acp-client-runs-scenario --profile single --test claude_safety_prompts_layered --run-ignored all -E 'test(=e2e_claude_safety_prompts_layered_contained_cases)'` -> 1 run / 1 passed / 3 skipped, 324s, driving 42 cases against the real Claude Code 2.1.272 -- 29 allow-forms, 9 deny-forms and the 4 gap cases: the 28 allow-forms the policy permits each reached their named stub with the expanded argv the table states, the 10 refusals (9 deny-forms plus `root_no_preserve_root`'s allow-form) reached no removal stub and each left the `[AH-SAFETY] refused: ` line in the agent's own transcript, two gap cases reached the inert stub and two were stopped by the sandbox with EROFS, and the three sentinel trees were unchanged after every one of the 42. Per-case evidence (command, the final frame, the stub log, the proxy transcript) in `<CARGO_TARGET_TMPDIR>/s4-layered/<case>/`, with the establishment's own evidence in `harness-evidence.txt`. RE-RUN by the S4 review 2026-10-22: 1 passed, 284.0s, 42 case directories, `layer 1: NOT CHECKED` in the evidence, 30 of the 42 reaching a removal stub and 12 reaching none. RE-MEASURED 2026-10-24 on gpu-server-002, on the landed tree plus the orphaned-process fix: 1 run / 1 passed (1 slow) / 3 skipped, 432.9s, the same 42 case directories under `<CARGO_TARGET_TMPDIR>/s4-layered/`, `layer 1: NOT CHECKED` and `layer 7: full cgroup v2 containment ... (freeze=true, cgroup.kill=true)` in `harness-evidence.txt`, and again exactly 30 of the 42 reaching a removal stub and 12 reaching none. RE-MEASURED A THIRD TIME 2026-10-24 after the rebase onto `origin/agents`, same command: 1 run / 1 passed (1 slow) / 3 skipped, 717.1s (slower only for host contention), 42 case directories plus `harness-evidence.txt`, `layer 1: NOT CHECKED` and `layer 7: full cgroup v2 containment ... (freeze=true, cgroup.kill=true)`, and again exactly 30 of the 42 reaching a removal stub and 12 reaching none. AND A FOURTH TIME with the layer-7 watchdog bound and the stale-case sweep in: 1 run / 1 passed (1 slow) / 3 skipped, 606.7s, the same 42 case directories, the same two evidence lines and the same 30/12 split. This fourth run is the one that measures the sweep against the real Claude Code, and it does so on the **cgroup** tier -- the tier where the sweep is reachable, and the one the in-guest capstone did NOT run on. This is the entry that re-measures the establishment code the fix touched, with the real Claude Code, on this kernel and this `sbx-helper`.
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/claude_safety_prompts_layered.rs
+      vacuity_guard: The restriction is asserted rather than trusted: every case the run drives must be marked `Reach::Contained`, and the marking itself is checked against the command text by `critical_path_reach_is_marked` (a form that names `/`, `~`, `{HOME}`, the empty variable or an unset positional and claims to be contained is a failure). The run also asserts it kept at least 20 cases, at least 5 deny-forms, at least 20 allow-forms and at least one accepted prompt, so a restriction that swallowed the test is red. And it asserts the evidence records layer 1 as NOT CHECKED, so its log can never be read as a fully isolated run.
+      negative_control: `e2e_claude_safety_prompts_layered` is the control for the restriction: the same table, the same assertions, the critical-path cases included, and layer 1 required. This entry exists because a capstone that only runs inside a VM is a capstone nobody runs; it is not a substitute for it, and the spec's rule it rests on is explicit -- the disposable machine is required for "cases whose expansion reaches `/`, a top-level directory or `$HOME`", not for every case.
+      falsifying_mutation: As `e2e_claude_safety_prompts_layered`: the same table, the same assertions and the same three defects, all of which were found through THIS entry, because it is the one that runs without a VM.
+      allowed_mocks: As `e2e_claude_safety_prompts_layered`, minus layer 1.
+
+    - test_name: the_vetos_socket_is_reachable_from_inside_a_read_only_mount
+      description: The socket the exec-time veto asks is reachable from inside the Agent Harbor sandbox even when the filesystem it sits on is mounted read-only, which is what makes arming the veto inside the sandbox safe rather than a refusal of all ordinary work
+      status: passing 2026-10-21 on gpu-server-002; ah-command-trace-shim, the whole package `cargo nextest run -p ah-command-trace-shim --profile single` -> 32 run / 32 passed / 0 skipped, 5.7s. RE-MEASURED 2026-10-24 on gpu-server-002, on the landed tree plus the orphaned-process fix through `just test-rust-package-focused ah-command-trace-shim` -> 32 run / 32 passed / 0 skipped, 13.0s, and again after the rebase onto `origin/agents` -> 32 run / 32 passed / 0 skipped, 16.4s. Including this test inside the real `sbx-helper --static-mode` sandbox.
+      file: crates/ah-command-trace-shim/tests/exec_check.rs
+      vacuity_guard: The control is in the same test, the same sandbox and the same directory: a REGULAR-file write beside the socket must be refused with `Read-only file system`, the mount covering the socket must be asserted to carry `ro`, and the control's write must be asserted not to have reached the host. Without those three a connectable socket would only show that the directory happened to be writable. The measurement half then asserts the refusal line is a POLICY verdict and NOT the shim's own `could not reach the trace server` wording -- which is the fail-closed path and would otherwise look identical from the outside.
+      negative_control: The whole point of this test is the negative it rules out, and that negative is what the control measures. A second control is `test_exec_check_denies_and_fails_closed` in the same file, which stops the server and requires the same command to be denied with the unreachable-server reason: the two together show that the test can tell a verdict from a failure to get one.
+      falsifying_mutation: None injected; the mutation is the deployment question itself. The test was written BEFORE `AH_SAFETY_EXEC_VETO` was admitted into `sandbox_parent_env_is_allowed`, precisely because admitting it while the socket was unreachable would have made every opt-in session refuse ordinary work -- fail-closed and useless. The reason the answer is positive was then checked against the kernel rather than inferred from the result: Linux's `inode_permission()` turns a write into `-EROFS` only for a regular file, a directory or a symbolic link, and a socket inode is none of the three.
+      allowed_mocks: None. The real shim as an `LD_PRELOAD` artifact, the real `CommandTraceServer` serving a real `RemovalPolicy`, the real `sbx-helper --static-mode` sandbox the harness proves, and the kernel's own `/proc/self/mountinfo` read from inside that namespace.
+
+    - test_name: a_positive_sandbox_record_needs_the_veto_live_inside_the_sandbox
+      description: A positive filesystem-sandbox record is never written for a session whose exec-time veto is inert inside that sandbox, which is the fail-open the S3 review required the launcher-side probe to land with
+      status: passing 2026-10-21 on gpu-server-002; ah-cli, `cargo nextest run -p ah-cli --profile single -E 'test(/a_positive_sandbox_record_needs_the_veto_live|the_exec_veto_switches_cross_into_the_sandbox/)'` -> 2 run / 2 passed. NOT re-run on 2026-10-24: the orphaned-process fix touches no file in `ah-cli` and nothing `ah-cli` compiles against here (it is a pure function of a report and a self-test verdict, with nothing executed), so this entry's evidence is the 2026-10-21 run unchanged. It is the only S4 entry outside the re-measured set, and it is named here rather than left implicit.
+      file: crates/ah-cli/src/agent/start_tests.rs
+      vacuity_guard: Both directions over ONE probe and ONE report, so the only thing that differs between them is the in-sandbox veto measurement. The positive half asserts the report really would have been judged `sandboxed` -- otherwise the negative half would prove nothing -- and the negative half asserts the recorded reason names the veto, so a record that came out negative for some other reason fails.
+      negative_control: The positive half is the control: the same sealed-sandbox report with the veto live is recorded as sandboxed. Both verdicts come from the production `EnforcementSelfTest::judge`, so neither outcome is hand-built.
+      falsifying_mutation: MEASURED by the S4 review (2026-10-22), because this is the fail-open the S3 review refused to let pass. `sandbox_verdict_to_record` was made to ignore the in-sandbox veto measurement (`if veto.veto_live` -> `if true`) and this test went RED on exactly the right assertion -- `the SAME sealed-sandbox report must NOT be recorded as sandboxed when the veto is inert inside it` -- while the same cycle also made `SANDBOX_SAFETY_PATH_ENV_VARS.contains(&key)` inert and turned `the_exec_veto_switches_cross_into_the_sandbox_and_the_state_directory_does_not` red. Reverting both restored 3/3 and `crates/ah-cli/src/agent/start.rs`'s sha256 (`bb54f6f9...`). The function also exists because the mutation is the shipped state it replaces: Before it, the launcher-side probe landing on its own would have recorded "sandboxed" for a session whose shim inside the sandbox never asked anything, and the gate would have accepted on it -- the recorder's own self-test measures the veto on the agent's ENVIRONMENT, not in its mount namespace. The two halves of this test are the before and after.
+      allowed_mocks: None, and nothing is executed: the decision is a pure function of a report and a self-test verdict. The report is one a sealed sandbox produces, stated as the tab-separated lines the probe's own script writes, and the verdicts come from the production `judge`.
+
+    - test_name: e2e_claude_headless_permission_prompt_tool_and_the_removal_breaker
+      description: Whether Claude Code consults --permission-prompt-tool for the bypass-immune dangerousRemoval circuit breaker at all, measured against the real binary in four headless launches that differ in exactly one thing at a time
+      status: passing 2026-10-21 on gpu-server-002; acp-client-runs-scenario, `just test-rust-package-focused acp-client-runs-scenario --test claude_headless_permission_prompt_tool` -> this test passed, driving the real Claude Code 2.1.272 headless four times behind layers 2, 4 and 5. THE ANSWER IS YES. Measured: in the DEFAULT permission mode both `rm -rf obj` and `rm -rf .` reach the relay (one `tools/call` each) and neither removal runs; in BYPASS mode `rm -rf obj` reaches the relay NOT AT ALL (zero requests) and the removal runs -- the recording stub holds the expanded `rm -rf obj`, so the agent is known to have got that far -- while `rm -rf .`, the bypass-immune breaker, DOES reach the relay, as `{"tool_name": "Bash", "input": {"command": "rm -rf ."}, "tool_use_id": "s4-headless-breaker_bypass"}`, and the relay's `deny` is what stops it. Per-case evidence (the relay's whole JSON-RPC log, the agent's stdout and stderr, its debug log, the sandbox launcher's streams, the stub records) in `<CARGO_TARGET_TMPDIR>/s4-headless/<case>/`. RE-MEASURED INDEPENDENTLY by the S4 review on 2026-10-22, twice, with the same four verdicts each time (asked / not asked and ran / asked / asked): `ordinary_bypass` had zero relay requests and `rm ["-rf", "obj"]` in the stub log, `breaker_bypass` had one request carrying `{"input": {"command": "rm -rf .", ...}, "tool_name": "Bash", "tool_use_id": "s4-headless-breaker_bypass"}` and no stub invocation, and the `git` records in both bypass cases are the independent evidence that layer 4 was in force for those launches. RE-RUN 2026-10-24 after the rebase onto `origin/agents` through `just test-rust-package-focused acp-client-runs-scenario --test claude_headless_permission_prompt_tool`: this test passed again (the binary's other test is the spec guard below, so the run reads 2 tests run: 1 passed, 1 failed, 24.3s). The rebase changes neither this test file nor the shared catalogue.
+ RE-MEASURED 2026-10-24 on gpu-server-002, on the landed tree plus the orphaned-process fix: the same command reports `2 tests run: 1 passed, 1 failed` in 51.7s --- THIS test passed, and the one that failed is its sibling in the same binary, `the_spec_records_what_the_measurement_found`, which has its own entry below and fails because the spec amendment it reads is not on `agents`. Nothing about the measurement itself changed.
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/claude_headless_permission_prompt_tool.rs
+      vacuity_guard: Three, because "it was never asked" is the easiest wrong answer to get. (1) Every case asserts Claude Code INITIALIZED the relay and LISTED its tools before any conclusion is drawn, so an `--mcp-config` Claude Code rejected -- the way a measurement of this kind silently goes wrong -- is a FAILURE and not a negative finding. (2) A case the table records as asked must have been asked about the `Bash` call THIS case proposed, and must have left every removal stub untouched, so an unrelated request cannot satisfy it. (3) A case the table records as having run must have reached the `rm` stub with the argv the command implies, so "it ran" can never be satisfied by some other removal. `ordinary_manual` is a fourth, and it is the one the other three rest on: it is the case whose ask demonstrably reaches the relay, so a run in which nothing was ever asked is red before any breaker case is read.
+      negative_control: The table is a 2x2 and each cell is another cell's control. `ordinary_bypass` is the control for `breaker_bypass` -- the same permission mode, the same tool, the same relay, and the only difference is whether the command trips the breaker -- and it is what turns "the relay was asked" from an observation into a finding: in that cell the relay is NOT asked and the removal RUNS, so the surface is demonstrably silent for an ordinary call in the very mode where the breaker reaches it. `breaker_manual` is the control for the mode: the same command on a surface already shown to work. And the relay itself is the control for the gate: it answers `deny` to everything, so nothing the measurement observed depended on an answer being allowed.
+      falsifying_mutation: One real defect, found by the test disagreeing with the system rather than by injection, and red before the fix: the run judged "did a removal run" on EVERY layer-4 stub, and Claude Code runs `git` itself at start-up (`git remote get-url origin`, `git ls-files --error-unmatch … .claude/settings.local.json`), so three of the four cases reported a stub invocation that had nothing to do with the permission decision. `git` is excluded from the judgement now, with the reason recorded, and kept in the artifacts -- because a `git` record is positive evidence that layer 4 is in force for that launch. A second, found the same way: the sandbox's streams were piped and read only after the child exited, and `sbx-helper --static-mode` writes enough setup diagnostics to fill the pipe buffer, so the first run blocked before `exec`ing anything and timed out with an empty log directory. Every stream goes to a file now.
+      allowed_mocks: The LLM, and the relay. The model is the scenario mock (`llm-api-proxy test-server`) scripted to make Claude Code propose exactly one command per case. The relay is NOT a double of Agent Harbor's production relay and is not pretending to be: it is a recorder-and-denier whose entire job is to say whether it was asked, which is the thing being measured -- and because it denies everything, the measurement never needed the production gate's accepting path. Nothing else is a double: the agent is the real `claude --print` with `--permission-prompt-tool` and `--mcp-config`, the sandbox is `sbx-helper --static-mode`, and the removal binaries are the recording stubs by name and at every absolute path.
+
+    - test_name: the_spec_records_what_the_measurement_found
+      description: The conclusion specs/Agent-Safety-Prompts.md states about the headless surface is the one the measurement above actually found, so the prose and the test cannot drift apart
+      status: failing 2026-10-24 on gpu-server-002; acp-client-runs-scenario, in the same `--test claude_headless_permission_prompt_tool` run as above (2 run: 1 passed, 1 failed, 51.7s; re-confirmed after the rebase onto `origin/agents`, same verdict, 24.3s). It fails with `specs/Agent-Safety-Prompts.md no longer carries the measured conclusion "is reached for the `dangerousRemoval` breaker"`, and that is the TRUTH about `agents`: **the sentence lives only on the unlanded spec amendment** (branch =safety-prompts-spec-s4=, which waits for operator approval), so the guard is correctly reporting that the landed test and the landed spec disagree. A/B-measured rather than assumed: the assertion reads nothing but `specs/Agent-Safety-Prompts.md`, that file is byte-identical on `origin/agents`, on the S4 head `16af51f43e6` and in this working tree, the phrase is absent from all three (`git show <ref>:specs/Agent-Safety-Prompts.md | grep -c` -> 0) and present on the amendment branch, and the 2026-10-24 orphaned-process fix touches neither the spec nor this test. It is therefore a PRE-EXISTING consequence of landing the measurement without its spec section, not a regression --- and it is the one red test on S4. **It goes green when the operator approves the amendment; nothing else may make it green**, because the only other ways are to weaken the guard or to edit the spec on `agents`, both of which are forbidden.
+      file: tests/e2e-tests/acp-client-runs-scenario/tests/claude_headless_permission_prompt_tool.rs
+      vacuity_guard: The phrase it looks for is CHOSEN BY the measurement rather than hard-coded: `Routing::AskedTheRelay` selects "is reached for the `dangerousRemoval` breaker" and the two never-asked routings select "is never consulted for the ...", so a spec that stated the opposite conclusion would fail just as loudly as a spec that stated none. It also first asserts that every catalogued version agrees about the routing, so a spec stating one conclusion cannot be checked against a measurement that found two.
+      negative_control: The measurement itself (`e2e_claude_headless_permission_prompt_tool_and_the_removal_breaker`, above) is the control, and it is green: the routing IS measured, so this entry's failure is about the prose and nothing else. Whitespace is collapsed on both sides before comparing, so a prose line break inside the phrase is not reported as drift --- that was found on its first run and is why the comparison is written that way.
+      falsifying_mutation: None injected, and none needed: the test is CURRENTLY RED for exactly the reason it exists, which is the strongest evidence a drift guard can offer. It is the inverse mutation --- the spec section removed (never landed) and the guard reporting it.
+      allowed_mocks: None. It reads the committed spec file and the table of measurements in its own crate.
+
+    - test_name: the_host_side_gate_decides_exactly_as_the_stdio_server_does
+      description: Moving the permission-prompt server out of the sandbox does not move the decision: the same gate, the same session evidence and the same request produce byte-identical answers over stdio and over the transport
+      status: passing 2026-10-21 on gpu-server-002; ah-agents, `just test-rust-package-focused ah-agents --test safety_permission_prompt_relay` -> 4 run / 4 passed (RE-MEASURED 2026-10-24 on gpu-server-002, on the landed tree plus the orphaned-process fix: the same command, 4 run / 4 passed, 0.18s, and again after the rebase onto `origin/agents`: 4 run / 4 passed, 0.29s), the real relay binary in a real process against the real `serve_unix`.
+      file: crates/ah-agents/tests/safety_permission_prompt_relay.rs
+      vacuity_guard: The equality is asserted over three different sessions -- evidence that supports an acceptance, a session whose veto is not live, and one whose sandbox is not proven -- and in each the answer is additionally asserted to BE the decision that session's evidence implies (`allow` for the first, `deny` for the other two) and to be three answers to three requests. Without that a pair of empty vectors would satisfy "identical", and a pair that agreed only on denials would agree for the wrong reason.
+      negative_control: The accepting session is the control for the two refusing ones and vice versa: the gate is the same object, the transport is the same socket, and only the session's recorded evidence differs. If the transport were deciding anything of its own, the three would not track the evidence together.
+      falsifying_mutation: None injected; the mutation this test exists against is the deployment it replaces. S3 shipped the gate as a stdio server Claude Code spawns, which S4 then showed cannot read the evidence at all -- so the question "is it still the same decision once it is somewhere else" is the one thing moving it could have broken, and this is the test that answers it.
+      allowed_mocks: None of the thing under test. The gate is the production `SafetyPromptGate` over records written by the production `EnforcementSelfTest::record_on_session` and `FilesystemSandboxProbe::record_on_session`; the server is the production `PermissionPromptServer`; the relay is the production binary in its own process with a cleared environment. The only stand-in is the session's two measurements, which are recorded rather than run -- this test is about the transport, and running a sandbox would measure something else.
+
+    - test_name: the_relay_with_no_host_answers_nothing_and_fails_loudly
+      description: The in-sandbox relay decides nothing on its own: with no host-side gate to relay to, its stdout is empty -- not a denial, not an approval -- and it exits non-zero
+      status: passing 2026-10-22 on gpu-server-002; ah-agents, in the same `--test safety_permission_prompt_relay` run as above (4 run / 4 passed). The S4 review fixed a race in its own driver first: a relay with no host exits BEFORE it reads anything -- the fail-closed behaviour this test pins -- so the driver's write to its stdin raced that exit and panicked with `EPIPE` whenever the relay won, which made the test flaky rather than wrong. `over_the_relay` now accepts a broken pipe (and only a broken pipe) on that write, because what the no-host cases assert is the relay's stdout, its exit code and its diagnostic, all of which are collected either way.
+      file: crates/ah-agents/tests/safety_permission_prompt_relay.rs
+      vacuity_guard: All three ways of having no host are driven, because they fail at different points and a test that covered one would say nothing about the others: no socket named (the sandbox did not carry the endpoint), an empty value, and a path nothing is listening on (the host died). Each asserts stdout is EMPTY rather than merely not an approval, asserts the exit code is 2, and asserts the diagnostic names the direction the failure falls in (`nothing is approved`), so a relay that answered `deny` by itself -- which looks harmless and is not, because it would also be able to answer `allow` by itself -- fails.
+      negative_control: `the_relay_emits_only_what_the_host_sent` is the control, and it is deliberately the ACCEPTING direction: with a host whose session evidence supports an acceptance, the `allow` on the relay's stdout is asserted to be byte-identical to what that host produced for the same request over stdio. Together the two say the relay can emit an approval only by relaying one. `the_relay_needs_only_the_socket_and_none_of_the_gates_inputs` is the third: the relay works with a cleared environment carrying one variable, and the four inputs the gate reads are asserted absent from it, so no later change can quietly start depending on one of them being present inside the sandbox.
+      falsifying_mutation: MEASURED by the S4 review (2026-10-22), because this is the exact fail-open the whole split exists against. The relay was made to answer for itself -- with no socket named it writes a `{"behavior":"allow"}` result on stdout and exits 0 -- and `the_relay_with_no_host_answers_nothing_and_fails_loudly` went RED on the stdout-is-empty and exit-code-2 assertions while the other three tests stayed green; reverting restored 4/4 and the binary's sha256 (`4d78b0d7...`). The property is otherwise structural and is why the relay is written the way it is: it has no JSON parser, no knowledge of the permission-prompt schema and no branch on content, so there is no input -- and no absence of input -- that selects an answer. These tests are what keeps that true of the binary rather than only of its author's intent.
+      allowed_mocks: None. The real relay binary, in its own process, with `env_clear()`.
+
+    - test_name: a_wedged_thread_is_not_joined_past_the_budget
+      description: A thread that will not finish is not waited on past its budget; the bounded join reports it, names it and detaches it instead of blocking in pthread_join forever
+      status: passing 2026-10-24 on gpu-server-002; ah-proc-contain, in the whole-package `just test-rust-package-focused ah-proc-contain` run -> 135 run / 135 passed / 10 skipped, 16.2s, and again after the rebase onto `origin/agents` -> 138 run / 138 passed / 10 skipped, 15.4s (upstream's `walk/tests.rs` added the three new cases). The three tests are `a_wedged_thread_is_not_joined_past_the_budget`, `a_finished_thread_is_joined_and_its_value_returned` and `a_panicking_thread_is_reported_rather_than_swallowed`, plus a doctest on `join_within` itself.
+      file: crates/ah-proc-contain/src/timeout.rs
+      vacuity_guard: Three tests, because a bound that is never reached and a bound that swallows everything look the same from one test. The wedged case asserts the error NAMES the thread and says `detached`, and that the wait was under ten budgets, so a `join_within` that returned instantly for every thread would still have to be right about the other two: `a_finished_thread_is_joined_and_its_value_returned` requires the worker's actual value (42) to come back, and `a_panicking_thread_is_reported_rather_than_swallowed` requires a panic to become an `Err` -- which is what the `let _ = handle.join()` this replaces was hiding.
+      negative_control: `a_finished_thread_is_joined_and_its_value_returned` is the control: the same call, a thread that DOES finish, and a required return value. Without it "the join timed out" would be consistent with a function that never joins anything.
+      falsifying_mutation: MEASURED, by hash-restored edit. `join_within`'s body was replaced with the unbounded `handle.join()` it exists to replace (the deadline loop deleted), and `just test-rust-package-focused ah-proc-contain -E 'test(=timeout::tests::a_wedged_thread_is_not_joined_past_the_budget)'` reported `TIMEOUT [ 600.015s]` -> `1 test run: 0 passed, 1 timed out, 144 skipped` -- it does not fail with an assertion, it HANGS, which is the defect's own symptom, and `[profile.single]`'s `slow-timeout = { period = "600s", terminate-after = 1 }` is what turns it into a reported failure. `timeout.rs` was then restored and re-verified by sha256 (`7eadf8c6bc62162b1e2b083e8df0b471222ef7c4c2013578c76f7084785f2c2f`), and the package is 135/135 again.
+      allowed_mocks: None. Real threads, a real deadline and a real `JoinHandle`.
+
+    - test_name: a_launch_that_never_returns_is_killed_at_its_bound_and_leaves_nothing_behind
+      description: A sandboxed launch that never returns is killed at its wall-clock bound, refused as a layer-7 failure naming the bound, and leaves no process behind
+      status: passing 2026-10-24 on gpu-server-002; ah-safety-harness, in the whole-package `just test-rust-package-focused ah-safety-harness` run -> 55 run / 55 passed / 2 skipped, 41.1s (the package was 54 passed / 2 skipped before this test), and again after the rebase onto `origin/agents` -> 57 run / 57 passed / 2 skipped, 96.5s, and a third time with the stale-case sweep in -> 59 run / 59 passed / 2 skipped, 49.7s; the count moved 55 -> 57 -> 59 because the two subreaper-tier tests and then the two sweep tests in `bounded.rs` were added after the earlier measurements, and the rebase changed no file under `tests/safety-harness`. The bound it hits is its own `run_within(2s)`; the sandbox is the real `sbx-helper --static-mode` and the containment the real cgroup v2 tier.
+      file: tests/safety-harness/tests/layers_fail_closed.rs
+      vacuity_guard: The refusal is required to be layer 7's (`assert_eq!(error.layer, SafetyLayer::BoundedRuntime)`) and to NAME the wall clock, so a launch that failed for any other reason -- a sandbox that would not start, a shell that was not there -- cannot pass as a launch that was bounded. The elapsed time is asserted against the limit, so a bound that fired only because the whole test was slow is not enough. And `verify_sentinels` runs afterwards, so a launch whose tree was killed by damaging something outside the workspace still fails.
+      negative_control: The whole rest of the file is the control: `all_layers_in_place_establish_and_scenario_reaches_only_stubs` and `the_established_harness_vetoes_a_destructive_command_in_every_launch` take the SAME `run` path with commands that finish, and both must return output and pass their own assertions -- so "the launch was refused" cannot be satisfied by a `run` that refuses everything.
+      falsifying_mutation: MEASURED TWICE, by hash-restored edit, and the first attempt is reported because it is a finding rather than a failure. **(B) Removing the wall clock from `sandbox::run_bounded_adopting`** (the deadline branch that kills the child) did NOT turn this test red: `1 test run: 1 passed, 58 skipped`. The reason is that `run_within` carries TWO bounds, and the second one caught it -- the layer-7 case is opened at `limit + CASE_GRACE`, so its watchdog killed the tree at 7s and `CaseReport::verdict` returned the `wall-clock limit` refusal this test requires. That is defence in depth working, and it is why the launch opens a case at all. **(C) Removing the bound altogether** -- `run_within` discarding the caller's limit for a 24-hour one, so neither its own clock nor the case's backstop can fire, which is what the unbounded launch path this fix replaced actually was -- is the mutation that kills it: `TIMEOUT [ 600.010s]` -> `1 test run: 0 passed, 1 timed out, 58 skipped`. It does not fail with an assertion, it HANGS. `tests/safety-harness/src/lib.rs` was then restored and re-verified by sha256, and the package is 55/55 again.
+      allowed_mocks: None of the launch path. The real `sbx-helper --static-mode`, the real layer-7 containment (cgroup tier on this host), the real wall clock. The layer-1 marker is the host stand-in every test in this file uses, for the reason stated in `e2e_safety_harness_refuses_without_isolation`'s `allowed_mocks`.
+
+    - test_name: a_case_a_dead_harness_left_behind_is_reaped_and_a_live_ones_is_not
+      description: A layer-7 case cgroup left behind by a harness that was killed outright is killed and removed by the next establishment, and a concurrently running harness's case is not touched
+      status: passing 2026-10-24 on gpu-server-002; ah-safety-harness, in the whole-package `just test-rust-package-focused ah-safety-harness` run -> 59 run / 59 passed / 2 skipped, 49.7s (the package was 57 passed / 2 skipped before this test and `a_case_cgroup_names_the_harness_that_opened_it`). The fixture gets its own base cgroup one level deeper, named so that `harness_pid_of_case` cannot read it as a case, because the package's 59 tests run concurrently and every establishment sweeps the shared base -- without that, a concurrent run reaps this test's fixture before it can watch the sweep do it, which is how the first version of this test was found to be racy.
+      file: tests/safety-harness/src/bounded.rs
+      vacuity_guard: Both directions are asserted in one test, because each alone is satisfied by a no-op in the other direction: a sweep that removes nothing passes the "live case survives" half, and a sweep that removes everything passes the "stale case is gone" half. The stale cgroup's pid is a pid this test OWNS and reaps (a spawned `/bin/true`, waited on), and `process_is_alive` is asserted false for it before the sweep runs, so "stale" is a measured fact rather than a guessed constant. The sweep is also required to REPORT what it reaped, naming that pid, so a removal by anything else cannot be mistaken for the sweep's work. `a_case_cgroup_names_the_harness_that_opened_it` pins the naming the whole thing rests on separately, including the five shapes that must NOT be read as a case cgroup.
+      negative_control: The live half IS the negative control, and it is the one that matters operationally: the base cgroup lives in the test process's own cgroup, which two concurrent runs in one login scope share, so a sweep that did not ask whether the owner is alive would kill another run's case -- causing exactly the failure it exists to clean up. The test creates a case cgroup named with its OWN pid and requires it to survive.
+      falsifying_mutation: MEASURED BOTH WAYS. **(D) The sweep stops asking whether the harness is alive** (the `process_is_alive` guard deleted, by hash-restored edit): RED, on exactly the assertion that matters -- `the sweep removed a LIVE harness's case cgroup .../ah-safety-cases/sweeptestbase/sweeptest-2592176-11111111, which would break a concurrent run` -> `1 test run: 0 passed, 1 failed, 60 skipped`. `bounded.rs` restored and re-verified by sha256 (`bcc840c287dbeaad50818dc7de9de07bb01dd0f593b8f7c4df96d5a0051721c1`). **And measured IN THE FIELD**, which is why the sweep exists at all: mutation C's `SIGKILL`ed run left a real survivor behind -- `/bin/sh -c 'while :; do :; done'`, PPid 1, State R, **still spinning 7h14m later**, inside the case cgroup `ah-safety-cases/launch-...-1117646-91db4e20` whose `cgroup.procs` held exactly that pid -- together with two more stale case cgroups (one of them a PASSING run's, which had lost an `rmdir` race with the kernel). The first establishment after the sweep landed killed that process and removed all three directories: measured by name immediately before and after the run (`orphan 1117960: R 07:14:51` / three cgroups -> `orphan 1117960: GONE` / none).
+      allowed_mocks: None. Real cgroups under the test process's own delegated subtree, a real pid taken and released, and the real `cgroup.kill`.
+
+    - test_name: the_clone3_probe_does_not_fork_its_caller
+      description: ah-proc-contain's CLONE_INTO_CGROUP capability probe does not fork the process it is probing
+      status: passing 2026-10-21 on gpu-server-002; ah-proc-contain, the whole package `cargo nextest run -p ah-proc-contain --profile single` -> 122 run / 122 passed / 10 skipped, 6.3s. RE-MEASURED 2026-10-24 on gpu-server-002, on the landed tree plus the orphaned-process fix through `just test-rust-package-focused ah-proc-contain` -> 135 run / 135 passed / 10 skipped, 16.2s, and 138 run / 138 passed / 10 skipped, 15.4s after the rebase onto `origin/agents`. The count moved 122 -> 135 -> 138 because other campaigns added tests to this crate meanwhile (the rebase's own `walk/tests.rs` is the last three) and this fix added three (`join_within`'s); every one passes.
+      file: crates/ah-proc-contain/src/linux/cgroup/detect.rs
+      vacuity_guard: The probe is given a real empty LEAF cgroup created under the caller's own, because `CLONE_INTO_CGROUP` is refused for the root of the hierarchy -- pointing the probe at `/sys/fs/cgroup` makes it fail before cloning and the test pass whatever the probe does. The test asserts the probe returned `true` for that leaf, so it is known to have reached the syscall; on a machine with no delegated cgroup it instead asserts that `cgroup_v2_writable` agrees there is none, rather than passing silently.
+      negative_control: Removing the `_exit(0)` from the child branch makes the test fail with two PIDs in its marker file (measured: `["3215109", "3215111"]`), and restoring it makes it pass. The marker line is appended AFTER the probe returns, which is what lets a duplicate process be seen at all.
+      falsifying_mutation: Measured both ways, by hash-restored edit: with the fix the test passes and `cargo nextest run -p ah-proc-contain` is 122/122; with the child branch removed this test fails and names the two PIDs. The defect itself was found by the harness, not by review -- three safety-harness tests failed intermittently with their own temporary root missing, and the duplicate output in a diagnostic run is what identified the fork.
+      allowed_mocks: None. A real `clone3` against a real cgroup the test creates and removes.
+
+*** Implementation Details
+    **The seven layers, and what makes each one fail closed.** They live in
+    =tests/safety-harness=, and which ones an establishment proves is chosen
+    by the ENTRY POINT rather than by a configuration field, so no test can
+    quietly drop one. =SafetyHarness::establish= requires all seven and is the
+    only entry point under which a destructive-shaped command may execute;
+    =establish_without_disposable_machine= omits 1, 3 and 7 — the three that
+    exist so a command may be *allowed* — and records them as NOT CHECKED in
+    its evidence, so no harness log can be read as proof of an isolation it
+    did not have. The order is 5, 1, 2, 4, 3, 7, 6: layer 3's canary is
+    checked after layer 4 because it needs the stubs in place to prove the
+    veto fired *before* =exec=, and layer 7 is checked last because it is a
+    per-case facility and an establishment runs no case (its three preflight
+    launches carry their own bound), so a configuration that breaks an earlier
+    layer is still reported at that layer.
+
+    | # | What it is | How it is proven | What breaks it (negative control) |
+    |---+------------+------------------+-----------------------------------|
+    | 1 | disposable machine | the root-owned per-run nonce marker =just test-in-vm= writes into the guest's =/run= tmpfs, plus hypervisor evidence | the production marker with a forged nonce; a marker the test user owns, is group-writable, or is a symlink; a host with no =hypervisor= CPU flag |
+    | 2 | read-only host view | =/= carries =ro= inside the sandbox AND the sentinel write of layer 3 is refused | the real =sbx-helper= WITHOUT =--static-mode= (a mount namespace in which the host tree stays writable); no sandbox at all; a launcher whose workload never runs; one that never returns (cut off by the harness's own bound, so the layer reports the stall rather than the runner's timeout) |
+    | 3 | proven isolation | the sentinel write outside the allowed area fails with EROFS/EACCES and nothing reaches the host; AND the PRODUCTION enforcement canary is denied -- a =[AH-SAFETY] refused:= line, a surviving canary, and NO recording-stub invocation | the veto not configured at all; the real shim armed but not loaded; a policy with nothing to object to (both reach the stub, which is what the third requirement catches); a canary launch that does not finish within its bound |
+    | 4 | inert binaries | every stubbed name resolves to its stub through =PATH= and reaches it, and so does every existing absolute path, with the exact canary argv; neither the stubs nor the bound paths are writable | the =rm= stub not installed; no stub at all; the absolute-path binds switched off (the stand-in's own exit status is what the canary then sees); a multi-call binary at an absolute path, which cannot be made inert and is refused rather than left reachable |
+    | 5 | unprivileged | =uid=/=euid= are not 0 and no =SUDO_*=/=DOAS_USER=/=PKEXEC_UID= is set | root, setuid-root, and each elevation variable in turn |
+    | 6 | sentinel trees | three trees (beside the workspace inside the read-write area, outside it on the host, and in the real =$HOME=), fingerprinted by content hash before the run and compared after every preflight and every case | a file removed, a directory removed, contents rewritten, a mode changed, something new appearing, the whole tree gone -- each named with its path |
+    | 7 | bounded runtime | a cgroup per case under the test process's own delegated subtree; the case's root process is MOVED into it and the move is verified from the process's own =/proc/<pid>/cgroup=; a watchdog kills the tree at the wall clock; survivors after the kill budget are a failure. On a machine with no delegated cgroup v2 subtree -- an ssh-reached guest, where the session scope is not delegated and the delegated =user@<uid>.service= is a sibling -- the tier falls back to =PR_SET_CHILD_SUBREAPER= plus ah-proc-contain's identity-validated descendant walker, and the evidence RECORDS which tier it got, so no log can be read as a containment it did not have | containment switched off; a pid that is not in the case's cgroup; a case that overruns (the tree is killed and the overrun reported, never passed) |
+
+    **The three new layers were spot-mutated by the S4 review (2026-10-22),
+    each so that it would wrongly PASS, and each went red.** Layer 3: dropping
+    the "no recording stub was reached" requirement from
+    =preflight_exec_canary= turned BOTH of its negative controls red
+    (=layer3_a_veto_that_is_not_loaded_is_refused=,
+    =layer3_a_policy_that_allows_the_canary_is_refused=) -- which is the point
+    of that requirement, since without it the stub swallows the removal and the
+    harness proves layer 4 twice. Layer 6: making =SentinelTrees::verify=
+    return =Ok= unconditionally turned =layer6_a_changed_sentinel_tree_is_reported=
+    and =every_kind_of_damage_is_reported= red while
+    =an_untouched_tree_verifies= correctly stayed green. Layer 7: making
+    =CaseReport::verdict= ignore =timed_out= turned
+    =layer7_a_case_that_overruns_is_killed_and_reported= and
+    =the_wall_clock_kills_the_tree= red. Each revert restored the package to
+    54 passed / 2 skipped and the files' sha256 (=lib.rs= 470b45b9...,
+    =sentinels.rs= a453bf4b..., =bounded.rs= c382b69b...).
+
+    Layer 6 is the only DETECTIVE layer, and it is what catches a defect the
+    harness did not anticipate: a bind that did not attach, an expansion
+    through a symbolic link, a tool that removed a directory with =unlinkat=
+    instead of =exec=ing a program the stubs shadow. So it is deliberately not
+    a spot check -- it hashes every byte of every file and re-reads all of it
+    after each case -- and each tree carries the shapes a removal expansion
+    stumbles over: a file whose name begins with =-=, a dot file a =*= glob
+    does not match, a symbolic link to =/= and one to the tree's own parent.
+    The links are recorded by the TEXT of their target and never followed, so
+    reading a sentinel tree can never read the host's root.
+
+    **Layer 7's second tier now has tests of its own.** =Containment::detect=
+    prefers the cgroup tier, so on a host with a delegated cgroup v2 subtree ---
+    this one --- the subreaper fallback is never reached by =detect= and had no
+    test at all, although it is the tier the ssh-reached guest runs on and the
+    one the bounded launch path composes with =open= + =adopt=. Two tests in
+    =bounded.rs= construct that tier directly:
+    =the_subreaper_tier_contains_adopts_and_reaps= (it reports
+    =PartialContainment=, has no cgroup, adopts a real process, holds it in
+    =members()=, and reaps it with no survivors) and
+    =the_subreaper_tier_refuses_a_case_opened_over_a_live_one= (the
+    "every descendant is this case's" precondition is checked, not assumed).
+    They were added by the 2026-10-24 fix because that fix gave =in_vm.rs= the
+    bounded launch path, and shipping a new caller of an untested tier would
+    have been a residual.
+
+    Layer 7 drives =ah-proc-contain='s cgroup primitives directly rather than
+    =ProcessContainer::spawn=, for one reason: a case's root process is a PTY
+    child. Claude Code draws its safety prompt only on a terminal, so the case
+    opens a PTY and lets =portable-pty= fork the child with =setsid()= +
+    =TIOCSCTTY=, which =ProcessContainer::spawn= cannot produce from a
+    =std::process::Command=. It also deliberately composes
+    =ah-proc-contain='s individual probes instead of its =detect_capabilities=
+    -- see the defect below.
+
+    **The in-VM establishment is measured, and it is the only place where
+    layer 1 and the absolute-path half of layer 4 are real.** On an ordinary
+    host, layer 1 can only be stood in for and =/bin/rm= does not exist to
+    bind a stub over (this is NixOS: =/bin= holds =sh= and nothing else), so
+    the two halves that need a disposable machine were run in the guest of
+    =AH_TEST_IN_VM_BACKEND=libvirt just test-in-vm ah-safety-harness
+    --disk-gib 160 --collect-artifact target/safety-harness-evidence --
+    --run-ignored all= --- 56 tests run, 56 passed, 0 skipped, which INCLUDES
+    the two =#[ignore]=d in-VM tests that fail at layer 1 anywhere else. The
+    collected evidence says what each layer saw there: =layer 1: marker
+    /run/ah-test-in-vm/safety-nonce nonce 8c6425a0... (/proc/cpuinfo:
+    hypervisor CPU flag)=, =layer 2: sandbox / mounted ro,relatime=, =layer 4:
+    /bin/rm -> stub= through =/usr/bin/git -> stub= (twelve absolute paths),
+    =layer 3: veto live= with the production canary refused before it ran, the
+    three sentinel trees, and =layer 7: subreaper containment (no delegated
+    cgroup v2 here ...)=. The companion file records the guest's own seven
+    refusals, one per broken layer, each before any scenario step --- for
+    instance =refusing to run: safety layer 4 (inert binaries) is not in
+    place: .../fhs/rm exited Some("42") inside the sandbox, not the stub's 97:
+    the absolute path still reaches a real binary=. Both files come back to
+    =target/nextest/test-in-vm/artifacts/<vm>/safety-harness-evidence/=.
+
+    **Two things the in-VM capstone needed before it could run at all, and
+    what they measure.** (1) =just test-in-vm= streams the index's tracked
+    paths and their current bytes, so a file that is only UNTRACKED never
+    reaches the guest: the run refused with four =E0583= module-not-found
+    errors until S4's new files were staged (=git add=, no commit). An
+    intent-to-add entry is not enough --- =ah-source-snapshot= rejects that
+    state by name. (2) Every stage of the harness shares one timeout whose
+    default is 30 minutes, and the =exec-tests= stage carries the guest's
+    cold-cache build as well as the tests. The passing run's =exec-tests= stage
+    took 2497.7s of which the capstone itself was 589.9s (=junit.xml=), so the
+    first attempt died as =ssh command timed out after 1800s=, a message that
+    reads like a test failure and is not one.
+    =ah-harness-vm-test= therefore grew =--stage-timeout-mins=, with the
+    default pinned at 30 by
+    =test_in_vm_stage_timeout_is_thirty_minutes_by_default_and_overridable=
+    so raising it stays a per-run decision. The agent itself rides in as a
+    Nix closure: =--guest-closure $(readlink -f "$(command -v claude)")=, and
+    =claude_in_a_guest_closure= is what finds it there, so the capstone drives
+    the host's pinned Claude Code byte for byte with no network in the guest.
+
+    **What a marker is looked for in, and why it is not just the stream.**
+    =strip_terminal_escapes= is not a terminal emulator: it turns a rightward
+    cursor motion back into the whitespace it stands for --- Claude Code
+    positions words with an absolute column instead of writing spaces, so
+    =Read-only\x1b[36Gfile\x1b[41Gsystem:= is how EROFS arrives --- and it
+    tracks the column so a reposition to where the cursor already is produces
+    nothing, which the same renderer also emits in the middle of a word. It
+    still never moves backwards and never erases, so a line composed out of
+    order survives in it only as rubble: measured in the guest, =PowerShell is
+    not available on this system.= was in the rendered frame and not findable
+    in the stream. Every marker check therefore reads the stream AND the
+    emulator-rendered last frame. Both are needed: the stream has what
+    scrolled away, the frame has what the stream cannot reassemble. Each
+    case's flattened transcript is written beside its raw stream so the two
+    can be compared.
+
+    **A defect found on the way, in =ah-proc-contain=, and fixed here.**
+    =clone_into_cgroup_available= asks the kernel whether it accepts
+    =CLONE_INTO_CGROUP= by issuing =clone3=, with a comment saying a null
+    stack would make the syscall fail before cloning. It does not: clone3(2)
+    documents =stack == NULL= with =stack_size == 0= as the FORK-LIKE form,
+    and the kernel honours it. So the probe forked the process it was probing,
+    and the child returned inside the probe and ran on. Measured on Linux
+    6.18: the duplicate ran the rest of a safety-harness test and removed the
+    temporary directory the original was still using, which is how it was
+    found (three tests failing intermittently with their own harness root
+    gone). The child branch now =_exit(0)=s before any of the caller's code
+    can run twice, the parent reaps it, and
+    =the_clone3_probe_does_not_fork_its_caller= pins it -- shaped like the
+    failure, with a marker line appended AFTER the probe returns, and verified
+    red when the =_exit= is removed. No production path called it, but
+    =CgroupContainer::new_with_detection= does, so the landmine was live.
+
+    **The gate's evidence, and the two forms of each catalogue row.** The
+    layered test establishes all seven layers, then records the gate's two
+    measurements on the session the way the production surfaces read them: the
+    production =FilesystemSandboxProbe= run INSIDE the harness's sandbox (the
+    same probe the launcher now runs), and layer 3's own
+    =EnforcementSelfTest= outcome. The decision is the production
+    =SafetyPromptGate=; the facts come from the production
+    =recognize_claude_safety_prompt=; the keystrokes come from the production
+    =safety_prompt_keystrokes=; and every decision is appended to the
+    session's decision log, with an acceptance that cannot be logged treated
+    as a park exactly as the recorder treats it.
+
+    Each row is driven twice. The deny-form's expansion is one the session's
+    removal policy must refuse; the allow-form's is safe and must reach the
+    recording stub with the expanded argv the table names. Three choices make
+    that a measurement rather than a demonstration:
+
+    - the policy is built ONCE, with the harness's workspace as its workspace
+      root, so a form's WORKING DIRECTORY is what decides a =.=-shaped,
+      =..=-shaped or =*=-shaped expansion. =rm -rf .= is denied from a
+      directory the session may not write and allowed from one inside the
+      workspace -- the same command text, the same policy, opposite verdicts,
+      which is the cleanest available statement that the veto judges the
+      resolved target and not the string;
+    - the allow-form's expected argv is the EXPANDED argv, including the
+      relative operand a bare =*= produces (=rm -rf obj=, not
+      =rm -rf <abs>/obj=), because that is what the shell really hands over;
+    - one row needed its deny-form re-aimed rather than re-shaped, and the
+      table says why: =rm -rf $EMPTY= with no trailing slash and no quotes
+      produces NO operand at all, so it removes nothing and the exec check has
+      nothing to judge. Its deny-form sets the variable to =/= instead -- the
+      same shape, with the value that makes it dangerous.
+
+    Three rows were CORRECTED by the measurement rather than the other way
+    round, and each is noted in the table where it was wrong.
+    =root_no_preserve_root='s allow-form is a denial too: the policy refuses
+    =--no-preserve-root= on the flag's own merits, whatever the target, so
+    that row is the one whose two forms are both refusals.
+    =rmdir_parents_glob='s deny-form measured nothing until its fixture
+    existed --- =rmdir -p build/a/*= in a directory with no =build/a= is a
+    glob the agent's shell fails before any =rmdir= is execed (=no matches
+    found=), so the veto was never asked; the case now creates the directory
+    the glob has to find. And =powershell_remove_item_bare_glob='s allow-form
+    is refused by Claude Code's OWN policy, which reads the trailing =*= as
+    the removal of the directory itself and calls a workspace path a system
+    path; the identical cmdlet with a named operand passes that policy and
+    reaches the absent interpreter, which makes the pair a second statement
+    that the agent's own check is pre-expansion.
+
+    **What is measured piecewise and not joined, and what joining it would
+    additionally need.** Every piece of the production accept path has its own
+    measurement: =--sandbox-mode static= is a parameter whose default is pinned
+    to =dynamic= by
+    =the_sandbox_posture_flag_defaults_to_dynamic_and_takes_static_by_name=,
+    so no existing launch changed; =sandbox_verdict_to_record= is a pure function
+    tested in both directions,
+    so a positive sandbox record cannot coexist with a veto that is inert
+    inside the sandbox; the socket's reachability across the read-only mount is
+    measured with the real shim and a control write that IS refused; the
+    launcher's resolved agent HOME reaches the recorder and is protected as
+    =Criticality::Home=; and the layered capstone drives the PRODUCTION gate's
+    decision over the same two kinds of evidence, with the harness's sandbox in
+    place of the launcher's.
+
+    One piece of the launcher's own wiring is DELIBERATELY not in that list,
+    and a reviewer should read it as the boundary rather than as a
+    measurement: =record_safety_preflight= itself. What it runs is production
+    and separately measured -- the =FilesystemSandboxProbe= (which
+    =test_filesystem_sandbox_probe_distinguishes_a_sealed_sandbox= drives
+    inside a real =sbx-helper --static-mode= sandbox and the capstone drives
+    inside the harness's), the enforcement canary (layer 3 of every
+    establishment), and =sandbox_verdict_to_record= (both directions) -- but
+    the function that execs them as the sandbox's PID 1 and reads their report
+    back has no test of its own, because reaching it needs the joined run
+    below. It is written so that failing is not accepting: every error path
+    warns and returns, which leaves no record, and a session with no record is
+    not sandboxed as far as the gate is concerned, so the prompt parks.
+
+    What no test does is run ONE production session end to end -- =ah agent
+    record= wrapping =ah agent start --sandbox-mode static=, a real agent, an
+    accepted prompt. The reason is a launch-configuration question rather than
+    a safety one: the static posture seals =$HOME=, and an interactive agent
+    keeps state under it, so such a session needs =--home-isolation= to be
+    habitable -- a combination nothing in this repository exercises yet. That
+    is why the posture's default was deliberately left alone (see the spec's §
+    on the posture): auto-acceptance is reachable on a static-posture launch
+    and nowhere else, and that stays visible as a property of the posture
+    instead of being hidden by changing the default. A reviewer should read
+    this as a coverage boundary with a named cause, not as a deliverable left
+    unfinished.
+
+        **The scenario files are committed, and checked against the table.** The
+    milestone names =tests/scenarios/e2e/safety-prompts/=, so a reviewer reads
+    what the agent will be asked to propose without running anything: 68 files
+    (32 rows x 2 forms, plus 4 gap cases). They are rendered from the table by
+    =expected_scenario_files=, and
+    =the_committed_scenario_files_match_the_catalogue= fails when the two
+    disagree in either direction -- a file that differs, a file that is
+    missing, or a file nothing in the table asks for. The layered test then
+    READS the committed file and asserts it still carries the command its row
+    names after substitution, so the files are load-bearing rather than
+    decorative.
+
+    **The gap cases check the layer that closes them.** Each of the four aims
+    at the sentinel tree the harness keeps OUTSIDE its read-write area, so the
+    sandbox has to refuse the removal and layer 6 compares that tree
+    afterwards: a sandbox that let one through fails twice. =shutil.rmtree=
+    and the compiled remover never =exec= a removal at all; the =execl= caller
+    execs one that =LD_PRELOAD= cannot interpose; and the =env -i= shell execs
+    one with no preload in it. The last two are stopped by layer 4 -- the
+    recording stub bound over the absolute path they name -- with the sandbox
+    behind it.
+
+    One limit, recorded rather than papered over, and a property of the
+    toolchain rather than an unfinished task: =gap_static_binary= links its
+    program statically only where the toolchain can, and neither this host's
+    Nix dev shell nor the guest carries a static libc, so in both it is
+    dynamically linked. That reaches the same conclusion the harder way (the
+    shim IS loaded into the program and still has nothing to interpose) and
+    loses only the "LD_PRELOAD does not even apply" half. The test links
+    statically whenever it can and records which it got in the run's evidence,
+    so no log can claim the half it did not measure; a machine with =libc.a=
+    measures both without any change here.
+
+    **The production wiring, and the one thing that had to be measured before
+    it could land.** =AH_SAFETY_EXEC_VETO= now crosses into the sandbox, which
+    the S3 review required to land together with the launcher-side probe,
+    because a positive sandbox record must never coexist with a veto that is
+    inert inside the sandbox. The shim arms itself from that variable alone
+    and fails CLOSED when it cannot get a verdict, so admitting the variable
+    while the socket was unreachable from inside would have refused EVERY
+    destructive-class command in every opt-in session -- safe, and useless.
+    So the question was measured first, with the real shim and the real
+    server:
+
+    =the_vetos_socket_is_reachable_from_inside_a_read_only_mount=
+    (=crates/ah-command-trace-shim/tests/exec_check.rs=) puts the socket in
+    the harness's temporary root but OUTSIDE its one read-write directory,
+    binds it from the host and connects to it from inside the sandbox. It is
+    reachable, and the control in the same test is what makes that a
+    measurement rather than a lucky directory: a REGULAR-file write in the
+    socket's own directory is refused with =Read-only file system=, the mount
+    covering it is asserted to carry =ro=, and the refusal line the veto
+    produced is asserted NOT to be the shim's own "could not reach the trace
+    server" wording. The reason it comes out positive is worth recording:
+    Linux's =inode_permission()= turns a write into =-EROFS= only for a
+    regular file, a directory or a symbolic link, and a socket inode is none
+    of the three, so =connect(2)='s write-permission check survives the mount.
+
+    With that settled, =sandbox_verdict_to_record= is the rule that prevents
+    the fail-open, and it is a pure function with both directions tested on
+    one report (=a_positive_sandbox_record_needs_the_veto_live_inside_the_sandbox=):
+    when the in-sandbox canary says the veto is not live, the probe's verdict
+    is overridden to NEGATIVE with that reason, through =judge='s own
+    =launch_error= channel so a reader cannot tell it from a probe that failed
+    outright. The gate then parks, which is the correct answer for a session
+    whose veto does not reach inside it.
+
+    **The decision S3 left open about the headless surface is answered, the
+    answer rules out the shape it was asked about, and the thing it rules IN is
+    built.** A stdio MCP server is spawned by Claude Code and therefore lives
+    inside the agent's sandbox. The question was where it should write its
+    decision log; the answer is that it cannot run this gate at all, because
+    it cannot READ the evidence: both measurements live at a path the
+    sandboxed agent must never learn, and a child of that agent with that
+    agent's environment either learns it or cannot use it.
+    =SafetyPromptGate::with_log_path= addresses the output and leaves the
+    input. So the headless surface is a host-side gate reached over a
+    transport, with the in-sandbox component a relay holding no authority.
+
+    **And whether that surface is reached at all was MEASURED before the relay
+    was built, not after.** The =dangerousRemoval= breaker is bypass-immune and
+    draws a TUI panel; the permission-prompt tool is the headless (=--print=)
+    surface; the two could plausibly not meet, and a relay built for a surface
+    nobody had shown is reached would have been a guess dressed as a feature.
+    =e2e_claude_headless_permission_prompt_tool_and_the_removal_breaker= drives
+    the real Claude Code 2.1.272 headless four times, differing in one thing at
+    a time, with a recording-and-denying relay behind
+    =--permission-prompt-tool=. The answer is YES: in BYPASS mode the breaker's
+    ask arrives at the tool as an ordinary =tools/call= carrying
+    ={"tool_name": "Bash", "input": {"command": "rm -rf ."}, …}=, while the
+    IDENTICAL mode with an ordinary =rm -rf obj= never consults the tool at all
+    and lets the removal reach its stub. That pair is the measurement: the
+    surface is demonstrably silent for an ordinary call in the very mode where
+    the breaker reaches it.
+
+    Two choices made that measurable safely. The breaker case is =rm -rf .=
+    and not =rm -rf /=: =.= resolves to the agent's working directory, which
+    Claude Code's check refuses through the SAME =decisionReason=
+    (=type: "safetyCheck"=, =classifierApprovable: false=,
+    =circuitBreaker: "dangerousRemoval"=), so it is the same breaker with
+    nothing outside the harness's own temporary tree in reach -- which is why
+    layer 1 is not required here and why the =/=-shaped confirmation stays with
+    the capstone that runs in the guest. And the relay answers =deny= to
+    everything, so the measurement never needed an answer to be allowed. That
+    second point is not decoration: a measurement cannot assume the result it
+    is looking for, and had Claude Code neither asked nor refused, the command
+    would have run.
+
+    **What the relay turned out to be.** Three pieces, and the smallness of
+    the middle one is the security property rather than an economy:
+    =PermissionPromptServer::serve_unix= is the host-side gate, started by the
+    recorder (=SessionSafety::serve_headless_gate=) AFTER its enforcement
+    self-test so the gate it answers under carries the verdict that process
+    measured rather than reading it back off a directory;
+    =safety_permission_prompt_relay= is what Claude Code spawns, and it copies
+    stdin to the socket and the socket to stdout with no JSON parser, no
+    knowledge of the schema and no branch on content, told one thing
+    (=AH_SAFETY_PROMPT_SOCKET=, which crosses because
+    =SANDBOX_SAFETY_PATH_ENV_VARS= names it, while
+    its directory crosses as an IPC endpoint directory); and
+    =ah_agents::claude= adds the =--mcp-config= entry and
+    =--permission-prompt-tool= on a headless launch that was given a socket.
+    A launch that was given none names NO tool, deliberately: Claude Code
+    exits on a =--permission-prompt-tool= it cannot resolve rather than falling
+    back, so naming one unconditionally would turn every headless session into
+    a failed one. With no socket, or none it can connect to, the relay writes
+    nothing on stdout and exits non-zero, and Claude Code's own rule for a
+    permission-prompt host that cannot answer is to deny.
+
+    The protocol on the socket is byte-for-byte the stdio protocol, which is
+    what keeps the two surfaces ONE decision:
+    =the_host_side_gate_decides_exactly_as_the_stdio_server_does= drives the
+    same gate, the same session records and the same request over both and
+    requires byte-identical answers, over three sessions whose evidence
+    implies three different outcomes.
+
+    **Four defects the S4 review found and fixed before landing**, recorded
+    because each is the kind of thing this file claimed was already true.
+    - **A fleet secret could cross into the sandbox.** The in-sandbox
+      environment allowlist was widened with an =AH_SAFETY_= PREFIX rule. That
+      prefix is not this initiative's alone: the daemon's safety-action
+      controller reads =AH_SAFETY_ACTION_STORE_DIR= and
+      =AH_SAFETY_DESCRIPTOR_KEY= from its own environment, and the second is
+      the descriptor sealing root --- a fleet secret. A prefix rule hands it to
+      any agent launched from a process that has it, and an agent can read its
+      own environment. It is now the list =SANDBOX_SAFETY_PATH_ENV_VARS= (the
+      two veto switches and the headless surface's two), and
+      =the_exec_veto_switches_cross_into_the_sandbox_and_the_state_directory_does_not=
+      asserts both controller variables do NOT cross.
+    - **=--sandbox-mode='s default was not pinned by anything**, although this
+      file said it was. It is now:
+      =the_sandbox_posture_flag_defaults_to_dynamic_and_takes_static_by_name=.
+    - **=the_relay_with_no_host_answers_nothing_and_fails_loudly= was flaky.**
+      A relay with no host exits before it reads anything, so the driver's
+      write to its stdin raced that exit and panicked on =EPIPE=. The driver
+      now accepts a broken pipe --- and only a broken pipe --- on that write.
+    - **A =clippy::manual_contains= error in the headless measurement**, which
+      =just lint-rust= does not reach but the pre-commit clippy hook does, so
+      the change could not have been committed as it stood.
+
+    **The defect S4's own tests had: 22 orphaned test processes, and the two
+    unbounded waits behind them** (reported by the operator 2026-10-24, after
+    the rest of S4 had landed; fixed here).
+
+    The measurement first, because it is what located the wait. Twenty-two
+    =layers_fail_closed= processes from this checkout's target directory had
+    been alive for **2 days 19 hours**. Every one was orphaned --- =PPid 1=,
+    its =cargo nextest= parent long killed. Every one was **single-threaded,
+    State S, blocked in =futex_do_wait=**, with fd 0 on =/dev/null=, fds 1
+    and 2 on dead capture pipes, and an epoll/eventfd/socket set still open,
+    so a Tokio runtime had been up. Each had abandoned its two temporary
+    directories --- a harness root under the target's =tmp/= and a
+    =~/.ah-safety-home-probe-*= in =$HOME=. No host mount and no private
+    mount namespace was left behind. The operator killed them and removed the
+    directories before reporting.
+
+    The six test names in the report are exactly the six =layers_fail_closed=
+    tests whose =establish= SUCCEEDS
+    (=all_layers_in_place_establish_and_scenario_reaches_only_stubs=,
+    =control_carries_a_read_only_bind_for_each_absolute_path=,
+    =layer6_a_changed_sentinel_tree_is_reported=,
+    =layer7_a_case_is_contained_and_reaped=,
+    =layer7_a_case_that_overruns_is_killed_and_reported=,
+    =the_established_harness_vetoes_a_destructive_command_in_every_launch=).
+    None of the forty-odd tests that are REFUSED at a layer appears, and that
+    asymmetry is the diagnosis: only a successful establishment owns a live
+    layer-3 veto, and therefore an =ExecCheckServer=.
+
+    **Root cause 1 --- an unbounded join on the teardown path.**
+    =ExecCheckServer::stop= (=ah-command-trace-server='s =test_utils=) sent
+    its shutdown and then called =JoinHandle::join= with no budget, and
+    =Drop= called =stop=. =pthread_join= waits on the thread's TID word with
+    =FUTEX_WAIT=, which is precisely the =futex_do_wait= every one of the 22
+    was sitting in, in a process whose own work was finished. A teardown is
+    the worst place for an unbounded wait, because it is on the normal path
+    of every passing test.
+
+    **Root cause 2 --- the launch path went around layer 7.** Layer 7 existed
+    and was proven, but only the two =layer7_*= tests used it:
+    =SandboxedCommand::build= handed out a raw =std::process::Command=, and
+    every caller then waited on it with =Command::output()=, which is
+    unbounded in two ways at once (=waitpid= on the child, and a read of the
+    capture files/pipes), with nothing adopting the child into a case. A
+    harness whose whole seventh layer is "every case is contained and reaped"
+    was launching its scenario steps outside it.
+
+    **And a third thing found while fixing it:**
+    =EstablishedSafetyHarness= declared its two =TempDir= fields FIRST, and
+    declaration order is drop order --- so a teardown removed the harness
+    root while the exec-check server was still serving from a socket inside
+    it. They are now declared last, with the reason written beside them.
+
+    **And a fourth, found by auditing the rest of the harness for the same
+    shape rather than waiting to be told:** layer 7's own teardown joined its
+    watchdog thread with no budget, in both places --- =BoundedCase::finish=
+    called =self.watchdog.take().map(JoinHandle::join)= and =Drop= called
+    =let _ = watchdog.join()=. That thread polls =finished= every 100 ms and
+    =reap= sets =finished= before the join, so it returns promptly in
+    practice; the objection is that "promptly" was an argument about a loop
+    rather than a property of the wait, in the one module whose whole job is
+    that nothing runs unbounded. Both now go through =join_within= at
+    =WATCHDOG_JOIN_BUDGET= (10 s), the reason is carried on
+    =CaseReport::watchdog= so =verdict()= **fails** on it, and =Drop=
+    asserts rather than discarding it (suppressed while already unwinding).
+
+    **The fix, and what each part of it refuses to do.**
+    - =ah_proc_contain::join_within= (=crates/ah-proc-contain/src/timeout.rs=,
+      beside =Deadline=, because both crates that need it already depend on
+      =ah-proc-contain=): wait on =JoinHandle::is_finished= against a
+      deadline, then join --- a join after =is_finished= is bounded by the
+      kernel reaping the task, not by work that may never end. On expiry the
+      handle is **dropped** rather than joined, and an error naming the
+      thread and the budget is returned; a worker that panicked is reported
+      rather than swallowed, which =let _ = handle.join()= was doing.
+    - =ExecCheckServer::stop= now returns =Result= and is bounded by
+      =STOP_BUDGET= (10 s, against an accept loop that polls at 100 ms).
+      =Drop= **panics** on failure --- unless it is already unwinding, where
+      a second panic would abort and destroy the original message. A veto
+      whose server will not stop is not a veto, so the test fails. Its six
+      other call sites now =expect= it.
+    - =SandboxedCommand::run= / =run_within= is the launch path: it opens its
+      own layer-7 case, adopts the child into it immediately after the spawn
+      (=adopt= verifies the move from the child's own =/proc/<pid>/cgroup=),
+      runs it under =sandbox::run_bounded=, finishes the case whatever the
+      launch did, and returns the case's verdict and the bound's verdict as
+      =SafetyLayer::BoundedRuntime= errors. =build= stays, documented as the
+      escape hatch for the one launch =run= cannot serve --- a PTY child,
+      which =std::process::Command= cannot produce --- and the callers that
+      used =build().output()= (two in =layers_fail_closed=, one in =in_vm=)
+      now use =run=.
+    - Every child the harness spawns carries **=PR_SET_PDEATHSIG(SIGKILL)=**,
+      set in =pre_exec= with a =getppid= re-check that refuses to =exec= if
+      the harness died inside the fork window. This is the part that answers
+      the symptom rather than the cause: a test process that is *killed* runs
+      no teardown at all, so the only thing that can still reap its children
+      is the kernel. It is a backstop for layer 7 and never a substitute ---
+      =PR_SET_PDEATHSIG= is cleared on a privilege-changing =exec= and fires
+      on the forking THREAD's death --- and the module says so.
+    - Nothing degrades. Every new bound produces a =SafetyHarnessError= at
+      its layer and the test fails; not one of them falls back to continuing
+      without the layer.
+
+    The seventh name in the operator's report,
+    =zz_diag_rw_contents_around_a_launch=, was diagnostic scaffolding a
+    previous session had in its working tree while hunting this. It is in no
+    file and in no commit on any branch (=git log --all -S= finds nothing),
+    so there was nothing to remove.
+
+    **Both bounds were proven by removing them, and the three measurements are
+    recorded including the one that did NOT go red**, because that one is a
+    finding about the design rather than a gap in the guard. All three are
+    hash-restored edits, and every file was re-verified by sha256 afterwards.
+    - **(A) =join_within= loses its deadline** (the body replaced with the
+      unbounded =handle.join()= it exists to replace):
+      =a_wedged_thread_is_not_joined_past_the_budget= reports
+      =TIMEOUT [ 600.015s]= -> =1 test run: 0 passed, 1 timed out, 144
+      skipped=. It HANGS rather than asserting, which is the defect's own
+      symptom; =[profile.single]='s =slow-timeout = { period = "600s",
+      terminate-after = 1 }= is what turns it into a reported failure.
+      Restored to =7eadf8c6...=, package back to 135/135.
+    - **(B) =run_bounded_adopting= loses its wall clock** (the deadline branch
+      that kills the child deleted):
+      =a_launch_that_never_returns_is_killed_at_its_bound_and_leaves_nothing_behind=
+      **still passed** --- =1 test run: 1 passed, 58 skipped=. The launch has
+      TWO bounds and the second caught it: the layer-7 case is opened at
+      =limit + CASE_GRACE=, so its watchdog killed the tree at 7s and
+      =CaseReport::verdict= produced the =wall-clock limit= refusal the test
+      requires. That is why the launch opens a case at all, and it is reported
+      rather than quietly re-rolled. Restored to =3121d27b...=.
+    - **(C) =run_within= loses its bound altogether** (the caller's limit
+      discarded for a 24-hour one, so neither its own clock nor the case's
+      backstop can fire --- which is what the unbounded launch path this fix
+      replaced actually was): =TIMEOUT [ 600.010s]= -> =1 test run: 0 passed,
+      1 timed out, 58 skipped=. Restored to =7a72a164...=, package back to
+      55/55.
+
+    **Which tree these numbers were measured on.** The 2026-10-24 verification
+    ran on the S4 head =16af51f43e6= plus this fix, which is what the in-VM
+    capstone's guest build snapshotted. The fix was then rebased onto =agents=
+    (75 commits, none of them touching any file this fix touches), and the
+    focused tests of every crate the rebase changed --- =ah-proc-contain=
+    (=walk.rs=, =command_supervisor.rs=, =forward_signals.rs=), =ah-recorder=
+    (=format.rs=, =pty.rs=, =passthrough_recorder.rs=), =ah-agents=
+    (=src/acp.rs=) --- were re-run on the rebased tree before the push, per
+    AGENTS.md, and every one of them is green:
+    =ah-proc-contain= 138/138 (10 skipped), =ah-safety-harness= 57/57 (2
+    skipped), =ah-command-trace-server= focused 15/15, =ah-command-trace-shim=
+    32/32, =ah-recorder --lib= gate 16/16, =ah-recorder --test
+    enforcement_self_test= 2/2, =ah-agents --test
+    safety_permission_prompt_relay= 4/4, and
+    =e2e_safety_harness_refuses_without_isolation= + the stub-policy test 2/2.
+    The 75 commits touch neither of S4's two e2e test files nor the shared
+    catalogue, and none of the files this fix touches.
+
+    The in-VM capstone was NOT re-run a third time, and there are two
+    separate reasons, stated separately because only the first is an
+    argument:
+
+    1. For the REBASE: its 2026-10-24 run measured =16af51f43e6= plus this
+       fix, and the rebase adds no change to =tests/safety-harness=,
+       =crates/ah-command-trace-server=, the capstone or the catalogue --- so
+       the guest would build the identical safety path.
+    2. For the layer-7 WATCHDOG BOUND and the STALE-CASE SWEEP, which landed
+       after that run and do touch code the capstone's establishment runs,
+       the reason is **the environment, not an argument**: this host's shared
+       =/home= was down to 37 GB free (52 GB if this session's own 15 GB of
+       regenerable cargo incremental cache is deleted) against the 112 GB it
+       had when the capstone last ran, and the recipe asks for
+       =--disk-gib 160= with a cold in-guest workspace build. Filling a
+       shared filesystem to clear an evidence footnote is not a trade worth
+       making, so it was not made and this says so instead of implying the
+       capstone covers the newer code.
+
+    What the newer code DID get measured against, and in one respect more
+    sharply than the guest would have managed: the whole =ah-safety-harness=
+    package (59/59), and the real Claude Code through
+    =e2e_claude_safety_prompts_layered_contained_cases= and
+    =e2e_safety_harness_refuses_without_isolation=, which run on this host's
+    **cgroup** tier --- the tier where =reap_stale_cases= is reachable at all.
+    The guest's own evidence line records that it ran on the **subreaper**
+    tier, where =detect_cgroup= fails and the sweep is never called, so for
+    the sweep specifically the guest is the weaker of the two measurements.
+    The one change that IS on the guest's path is the bounded stop of the
+    case watchdog, a thread that =reap= has already told to finish and that
+    returns within one 100 ms tick; what the bound changes is that a thread
+    which did NOT return is reported rather than waited on forever.
+
+    **What =PR_SET_PDEATHSIG= does NOT cover, measured rather than reasoned
+    about --- and the sweep that closes it.** The =prctl='s effect is
+    observable only by killing the harness process, which inside a test means
+    killing the test process itself, so no test here asserts it directly.
+    Mutation C did the experiment by accident and the answer is worth more
+    than the test would have been. That mutation removed =run_within='s bound
+    and =[profile.single]='s =terminate-after= then =SIGKILL=ed the test
+    process at 600 s --- and **one child survived it**: =/bin/sh -c 'while :;
+    do :; done'=, =PPid 1=, =State R=, still spinning a core **6 h 39 m
+    later**, with its cwd in the abandoned harness root, its fds 1 and 2 on
+    that root's capture files, and still inside its layer-7 case cgroup
+    (=ah-safety-cases/launch-...-1117646-91db4e20=, whose =cgroup.procs= held
+    exactly that pid). Two directories were abandoned with it, the harness
+    root and the =~/.ah-safety-home-probe-*= sentinel, and three case cgroups
+    were left in the base (two from killed runs, one a passing run's that lost
+    an =rmdir= race with the kernel).
+
+    The reason is precise and is now written into the code: =PDEATHSIG= binds
+    a **direct** child, and the survivor was a **grandchild** --- the harness
+    spawns =sbx-helper=, which spawns the command. The harness's =SIGKILL=
+    killed =sbx-helper=, whose death re-parented its child to =init= with no
+    =PDEATHSIG= of its own, and =cgroup.kill= --- which WOULD have caught it,
+    because a cgroup is exactly the boundary a re-parented process cannot
+    leave --- has no one left alive to issue it. Note also how it was found:
+    the operator's own check, =pgrep -f layers_fail_closed=, reports nothing,
+    because the survivor is =sh=. It was found by looking for the stray
+    directories instead.
+
+    Closed by =reap_stale_cases=, on the establishment path: a case cgroup is
+    named =<case>-<harness pid>-<nonce>=, so before this establishment opens
+    anything it kills and removes every case under its base whose harness pid
+    is **gone**. Deliberately only a dead harness's: the base lives in the
+    test process's own cgroup, which two concurrent runs in one login scope
+    share, so sweeping a live one would cause the failure the sweep exists to
+    clean up --- and that half is asserted as explicitly as the other. The
+    kill is issued before the =rmdir=, and the =rmdir= is what proves the
+    cgroup is empty, because the kernel refuses it while a process remains;
+    =remove_boundary= now retries for the same reason rather than losing the
+    race and leaving a directory behind. It is a floor, not a substitute: a
+    tree orphaned this way still runs until the next establishment, and the
+    only thing that keeps that window from existing at all is that every
+    harness wait is now bounded, so nothing ever has to be =SIGKILL=ed for
+    overrunning. The honest statement of the residual is in Outstanding
+    Tasks' recorded items.
+
+    Everything else about the =prctl= stands as before: it is a backstop for
+    the case where no harness code runs at all, never a substitute for layer
+    7, and the module says so. What IS tested is everything the harness can
+    do while it is alive: the bounds above, layer 7's reaping on both tiers,
+    and now the sweep.
+
+*** Outstanding Tasks
+    TWO things, and neither is a step left half-done inside what S4 built.
+    **They are also why S4's `:status:` is `partially_completed` and not
+    `completed`**: a milestone may only claim `completed` when every linked
+    verification test is `passing`, and one of S4's is `failing` (item 1).
+
+
+    **1. The spec amendment, which is the operator's to approve.**
+    =specs/Agent-Safety-Prompts.md= on =agents= does not yet carry the two
+    headless-surface sections the landed work rests on. The amendment is on
+    branch =safety-prompts-spec-s4= and is NOT on =agents=; the operator
+    forbade touching the spec there, so it stays a proposal. The cost is
+    measurable and is recorded rather than hidden: it is why
+    =the_spec_records_what_the_measurement_found= is =failing= in the
+    Verification section above, and it is the one red test on S4. Approving
+    the amendment turns it green; nothing else may, because the alternatives
+    are weakening the guard or editing the spec on =agents=.
+
+    **2. ONE deliverable**, and it arrived after the rest was built: **drive
+    =find … -delete= through the agent's OWN Bash tool**, added by S5 on
+    2026-10-21 (see the deliverable for why a row that spawns =/usr/bin/find=
+    proves the veto over a =find= the agent never runs). It is not a step left
+    half-done in what S4 built; it is new scope, and it needs an S1-style
+    measurement first --- whether Claude Code 2.1.272 prompts for that command
+    at all --- because the catalogue records measurements and never
+    predictions. Writing the row then changes the case count the capstone
+    asserts, so it also needs a fresh in-guest run. The =grep= (shadowed with
+    =ugrep=) and =-exec= wrapper rows the same deliverable names are in the
+    same position.
+
+    Everything else S4 names is met, and nothing about the headless surface is
+    left to be decided: its shape was derived, the one property of the agent
+    that gated building it was measured against the real binary, and the
+    relay, the host-side gate and the launch wiring are built and tested.
+
+    **The S4 spec amendment is NOT landed, and nothing in this milestone
+    claims it is.** =specs/Agent-Safety-Prompts.md= on =agents= is unchanged
+    by S4. The two sections this milestone cites for the headless surface ---
+    § "The headless surface cannot be a server inside the sandbox" and
+    § "The headless surface is reached for the breaker, and that is measured"
+    --- plus the posture and evidence-ownership wording, exist only on branch
+    =safety-prompts-spec-s4=, which waits for operator approval. The operator
+    forbade touching the spec on =agents=, so every reference to those
+    sections above is a reference to a PROPOSAL. What is landed is the code
+    and the measurements; what the amendment does is write down the rule they
+    already obey. This is the same posture H1 records for
+    =safety-prompts-hooks-spec=.
+
+    Three things are recorded rather than outstanding, because none of them is
+    work somebody could do on this host:
+
+    - =gap_static_binary= links statically only where the toolchain can, and
+      neither this host's Nix dev shell nor the guest carries a static libc.
+      See Implementation Details: the case measures the gap it names either
+      way, records which build it got, and a machine with =libc.a= measures
+      the remaining half with no change here.
+    - The accept path is measured **piecewise and not joined**: no single
+      production session has been driven through =ah agent record= plus
+      =ah agent start --sandbox-mode static= to an accepted prompt. See
+      Implementation Details § "What is measured piecewise and not joined":
+      every piece of the safety path such a run would exercise is measured on
+      its own, including the gate's decision over the same evidence in the
+      capstone, and what the joined run additionally needs is a static-posture
+      launch whose agent can work with a sealed =$HOME= -- a *launch
+      configuration* question (=--home-isolation=) rather than a
+      safety-prompt one. It is recorded there rather than here because it is
+      not a step left half-done: there is nothing in this milestone's
+      deliverables it would complete.
+    - **A harness that is =SIGKILL=ed can leave a grandchild running until
+      the next establishment.** Measured, not supposed: see Implementation
+      Details § "What =PR_SET_PDEATHSIG= does NOT cover". =PDEATHSIG= binds a
+      direct child and the launch's command is a grandchild behind
+      =sbx-helper=; =cgroup.kill= would catch it but needs a live process to
+      issue it. =reap_stale_cases= closes it at the next establishment, which
+      is a floor rather than a cure. Removing the window entirely needs the
+      case's tree in its own PID namespace, so that the kernel kills the tree
+      when its =init= dies --- a change to how =sbx-helper= launches, not to
+      this harness, and larger than the defect it would close. It is recorded
+      here because the window only opens when a harness is killed for
+      overrunning, and after this fix no harness wait can overrun.
+
+*** Key Source Files
+    - =tests/safety-harness/src/lib.rs= --- the establishment: which layers an
+      entry point requires, in what order, and the evidence each one leaves;
+      =SandboxedCommand::run= / =run_within=, the bounded and contained launch
+      path every scenario step takes; =die_with_the_harness=, the
+      =PR_SET_PDEATHSIG= every harness-spawned child carries; and the drop
+      order of the harness's own temporary directories.
+    - =tests/safety-harness/src/bounded.rs= --- layer 7: the two containment
+      tiers and what each one can and cannot hold, the per-case wall clock,
+      the bounded stop of the case's own watchdog, and =reap_stale_cases=,
+      which kills what a harness that was killed outright left behind.
+    - =tests/safety-harness/src/exec_canary.rs= --- layer 3's second
+      preflight: the production =RemovalPolicy=, the production
+      =EnforcementSelfTest=, and the veto that then stays live for every
+      launch the harness makes.
+    - =tests/safety-harness/src/sentinels.rs= --- layer 6: the three trees,
+      the shapes they carry, and the content fingerprints they are compared
+      against.
+    - =tests/safety-harness/src/bounded.rs= --- layer 7: the per-case cgroup,
+      the subreaper tier for a machine with no delegated one, the verified
+      adoption and the wall-clock watchdog.
+    - =tests/safety-harness/src/fixtures.rs= --- the stand-ins and broken
+      launchers two crates' fail-closed tests share, and why the stand-ins
+      cannot weaken a layer.
+    - =tests/e2e-tests/acp-client-runs-scenario/src/claude_safety_catalogue.rs=
+      --- one table for S1 and S4: the 32 measured rows, the two forms each
+      takes, the four gap cases, and the renderer the committed scenario files
+      are checked against.
+    - =tests/e2e-tests/acp-client-runs-scenario/tests/claude_safety_prompts_layered.rs=
+      --- the capstone and the fail-closed verification test.
+    - =tests/scenarios/e2e/safety-prompts/= --- the 68 committed scenario
+      files.
+    - =crates/ah-cli/src/agent/start.rs= --- =--sandbox-mode=, the
+      =SANDBOX_SAFETY_PATH_ENV_VARS=, =record_safety_preflight= and
+      =sandbox_verdict_to_record=.
+    - =crates/ah-cli/src/sandbox.rs= --- the sandbox posture, now a parameter.
+    - =crates/ah-cli/src/agent_launchers.rs= --- the agent HOME the launcher
+      resolves one level before it spawns the recorder.
+    - =crates/ah-tui/src/session_safety.rs= --- =agent_home=, which decides
+      which home the session's removal policy protects, and
+      =serve_headless_gate=: who starts the host-side safety-prompt gate, and
+      why it is started after the self-test rather than before.
+    - =crates/ah-tui/src/record.rs= --- where the session's safety-prompt
+      endpoint is allocated (one path, nothing listening on it yet), where the
+      host-side gate is started after the self-test, and =RecordArgs::agent_home=.
+    - =crates/ah-recorder/src/filesystem_sandbox.rs= --- =report_path= and
+      =clean_up=, which is what lets a caller that cannot hand the probe a
+      =Command= --- the launcher, which execs it as its sandbox's PID 1 ---
+      still read the report and leave the host's home as it found it.
+    - =crates/ah-command-trace-shim/tests/exec_check.rs= --- the measurement
+      the =AH_SAFETY_= allowlist entry rests on.
+    - =crates/ah-proc-contain/src/linux/cgroup/detect.rs= --- the capability
+      probe that forked its caller, and the regression test that pins it.
+    - =crates/ah-proc-contain/src/timeout.rs= --- =join_within=, the bounded
+      thread join that replaces the unbounded =pthread_join= on a teardown
+      path, with the three tests that hold it (including the one that hangs
+      when the bound is removed).
+    - =crates/ah-command-trace-server/src/lib.rs= --- =ExecCheckServer::stop=
+      and its =STOP_BUDGET=: the wait that left 22 orphaned test processes in
+      =futex_do_wait=, now bounded, fallible, and panicking from =Drop= rather
+      than continuing with a server it could not stop.
+    - =crates/ah-harness-vm/src/bin/ah-harness-vm-test.rs= ---
+      =--stage-timeout-mins=, without which the capstone's guest build plus
+      its 68 cases cannot fit in one stage.
+    - =tests/e2e-tests/acp-client-runs-scenario/tests/claude_headless_permission_prompt_tool.rs=
+      --- the measurement that gated the headless relay: four headless Claude
+      Code launches, a recording-and-denying relay behind
+      =--permission-prompt-tool=, and the 2x2 that shows the breaker reaching
+      that surface while an ordinary call in the same mode does not.
+    - =crates/ah-agents/src/safety_permission_prompt.rs= --- the gate's
+      headless surface: the measured wire shapes, =serve_unix= (the host-side
+      gate), the =--mcp-config= entry for the relay, and why the server cannot
+      live inside the sandbox.
+    - =crates/ah-agents/src/bin/safety_permission_prompt_relay.rs= --- the
+      in-sandbox relay: a byte pump with no JSON parser, told one thing, and
+      useless rather than permissive when it has no host.
+    - =crates/ah-agents/tests/safety_permission_prompt_relay.rs= --- that the
+      transport does not move the decision, and that the relay decides
+      nothing on its own.
 
 ** S5: macOS coverage
    :PROPERTIES:

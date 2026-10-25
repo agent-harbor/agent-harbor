@@ -918,6 +918,9 @@ pub fn resolve_fork_account_affinity(
         effective_allowed_providers: providers,
         effective_allowed_accounts: accounts,
         history_exposed_repositories: history,
+        // SDS7: the parent's data-source governing set travels with its
+        // transcript; `parent.permits` above already filtered by it.
+        governing_data_sources: parent.governing_data_sources.clone(),
     };
 
     let provider_of = |account: &ah_credentials::routing::ConfiguredAccount| {
@@ -4321,5 +4324,59 @@ mod account_affinity_tests {
             fresh.associated_account.as_deref(),
             Some("personal-account")
         );
+    }
+
+    /// SDS7: a fork with its own repository view keeps its parent's data-source
+    /// governing set. The parent (bound to corp-account-a, its repositories
+    /// permitting corp-account-b too) read a source allowed only for
+    /// corp-account-a; the child's view restricts nothing on its own, yet the
+    /// child is permitted only corp-account-a and carries the source.
+    #[test]
+    fn test_a_fork_with_its_own_view_inherits_the_data_source_governing_set() {
+        let mut parent = SessionAccountAffinity {
+            effective_allowed_accounts: Some(vec![
+                "corp-account-a".to_string(),
+                "corp-account-b".to_string(),
+            ]),
+            history_exposed_repositories: vec!["repo-company-a".to_string()],
+            ..Default::default()
+        };
+        parent.bind(
+            "corp-account-a",
+            Some("anthropic".to_string()),
+            AccountLineageReason::Initial,
+            1_000,
+        );
+        let source = ah_domain_types::DataSourceGovernance {
+            source: "llm-chat-history".to_string(),
+            allowed_providers: None,
+            allowed_accounts: Some(vec!["claude:corp-account-a".to_string()]),
+        };
+        parent.govern_data_source(source.clone()).expect("the parent may read it");
+        let request = |parent: SessionAccountAffinity| ForkAccountAffinityRequest {
+            parent,
+            child: Some(ForkChildPolicy {
+                inputs: workspace(&["repo-company-a", "repo-personal"]),
+                grant: None,
+                agent: Some("claude".to_string()),
+            }),
+            unavailable_accounts: Vec::new(),
+            at_ms: 5_000,
+        };
+        let child = resolve_fork_account_affinity(&request(parent.clone())).expect("admitted");
+        assert_eq!(child.governing_data_sources, vec![source]);
+        assert_eq!(child.associated_account.as_deref(), Some("corp-account-a"));
+        assert_eq!(
+            child.effective_allowed_accounts,
+            Some(vec!["corp-account-a".to_string()])
+        );
+        assert!(!child.permits("corp-account-b", Some("anthropic")));
+
+        // Negative control: without the read the child may also use
+        // corp-account-b.
+        let mut unread = parent;
+        unread.governing_data_sources.clear();
+        let child = resolve_fork_account_affinity(&request(unread)).expect("admitted");
+        assert!(child.permits("corp-account-b", Some("anthropic")));
     }
 }

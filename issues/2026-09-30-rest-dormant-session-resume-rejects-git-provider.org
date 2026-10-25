@@ -39,9 +39,65 @@
 
   Not recorded as a separate section; the steps under * Reproduction below produced the output quoted under * Observed.
 
+* Update 2026-10-25 — shared root cause with the ZFS reaped-clone resume failure
+
+  Re-read at =fix/ah-subagent-ux= (off =agents= =58b77f911db=). This Git
+  rejection and the separate ZFS failure "resume of a dormant session whose
+  clone mount_path was reaped returns =no snapshot provider for workspace …="
+  are two faces of ONE defect: the resume path discards the workspace's
+  provider-specific identity and its working-copy mode.
+
+  - =starting_snapshot_ref= (=crates/ah-rest-server/src/resume_machinery.rs:1026=)
+    synthesizes =SnapshotRef { id: "resume-<session>", provider: AgentHarborFs,
+    meta: {} }= — empty metadata, wrong provider. The Git provider needs
+    =snap.meta["shadow_repo"]= (=crates/ah-fs-snapshots/src/git.rs:1976=); the
+    ZFS brancher ignores the ref entirely and re-derives everything from the
+    live =workspace_path=.
+  - =SessionForker::fork_session_with_messages=
+    (=crates/ah-core/src/session_forker.rs:1359= and =:1368=) hard-codes
+    =WorkingCopyMode::CowOverlay=. =GitSnapshotProvider::branch_from_snapshot=
+    accepts only =Worktree= (=git.rs:2046=); for a =working_copy_mode=in_place=
+    Git workspace, resume should not branch at all but re-attach to the
+    existing in-place checkout.
+  - =WorkspaceInfo= (=crates/ah-rest-api-contract/src/types.rs:3291=) persists
+    only =snapshot_provider=, =snapshot_preference=, =mount_path=, =host= — NOT
+    the working-copy mode and NOT the provider-specific snapshot identity (ZFS
+    =<dataset>@ah_snapshot_branch-<uuid>=, Git shadow_repo). So the resume path
+    has nothing faithful to reconstruct from. The ZFS branch uuid IS parseable
+    from =mount_path= (=/tmp/ah-zfs-clones/…branch-<uuid>=) and the Git shadow
+    repo IS a deterministic hash of the primary repo path (=git.rs:363-374=),
+    so reconstruction is possible without a schema change, but nothing does it.
+
+** Expected (unified)
+
+  [[file:../specs/Session-Lifecycle.md][Session-Lifecycle.md]] (=Dormant= +
+  unified delivery) and [[file:../specs/Agent-Time-Travel.md][Agent-Time-Travel.md]]
+  ("Restarting the agent from a SessionMoment"), with
+  [[file:../specs/Task-Resource-Management.md][Task-Resource-Management.md]] § 8.4
+  "Resume from a fenced snapshot, not from live state": delivery to a dormant
+  session must materialize a live agent from durable state, honoring the
+  workspace's recorded provider and working-copy mode — resuming an in_place
+  workspace in place, branching a snapshottable one from its fenced snapshot,
+  and reporting an unsupported configuration BEFORE admitting delivery rather
+  than failing deep in the forker after =accepted=true=.
+
+** Fix direction
+
+  Persist the working-copy mode and a provider-specific snapshot identity on
+  the session workspace (or reconstruct them: ZFS branch uuid from =mount_path=
+  → origin snapshot =<home-dataset>@ah_snapshot_branch-<uuid>= via the intent
+  ledger; Git shadow_repo from the primary repo path hash). Then have resume
+  build a real provider SnapshotRef and request the matching mode (skip
+  branching for in_place). Regression tests: a Git in_place dormant resume that
+  today rejects with CowOverlay; a Git worktree dormant resume with a real
+  shadow repo; a fake-ZFS dormant resume whose clone mount was removed before
+  the resume, which must re-provision from the retained origin snapshot.
+
 * Related
 
-  None.
+  - [[file:2026-10-18-zfs-branch-snapshots-with-no-branch-workspace-row-are-never-reaped.org][2026-10-18-zfs-branch-snapshots-with-no-branch-workspace-row-are-never-reaped.org]]:
+    the reaper side — why a session's clone/snapshot can be gone at resume time.
+  - [[file:2026-10-11-expired-retained-zfs-snapshots-are-never-reaped.org][2026-10-11-expired-retained-zfs-snapshots-are-never-reaped.org]].
 
 * Reproduction
 

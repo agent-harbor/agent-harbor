@@ -41,6 +41,9 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
+# The system configuration file's `user-config-location` key, which can move the
+# user configuration the sandbox protects (SDS7 review).
+toml = { workspace = true }
 tracing = { workspace = true }
 
 [dev-dependencies]

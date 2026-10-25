@@ -41,6 +41,13 @@ impl FailureLog {
         self.file.flush().expect("flush integration-test log");
     }
 
+    /// Where the log is, for a failure reported as an error rather than a
+    /// panic (which [`Drop`] does not see).
+    #[allow(dead_code)] // not every suite that includes this module uses it
+    pub fn path(&self) -> &std::path::Path {
+        &self.path
+    }
+
     /// A free-form line: what a test measured that is not a process's output.
     #[allow(dead_code)] // not every suite that includes this module uses it
     pub fn note(&mut self, text: &str) {

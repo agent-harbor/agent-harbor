@@ -714,7 +714,12 @@ async fn ensure_noninteractive_codex_launch_uses_real_auth(
     api_key: Option<&str>,
 ) -> AgentResult<()> {
     let unattended = config.output_config.non_interactive || !config.interactive;
-    if !unattended || api_server.is_some() {
+    // Only an endpoint of the caller's own exempts the launch. OpenAI's own
+    // origins named as a base URL are still the real provider: that is the
+    // route the fleet matrix's mock key took to a 401
+    // (`specs/LLM-Request-Capture.md` § "Codex keeps its own authentication").
+    let custom_api_server = api_server.filter(|server| !is_openai_provider_origin(server));
+    if !unattended || custom_api_server.is_some() {
         return Ok(());
     }
 
@@ -733,6 +738,50 @@ async fn ensure_noninteractive_codex_launch_uses_real_auth(
     }
 
     Ok(())
+}
+
+/// Whether `api_server` is one of Codex's own provider origins:
+/// `api.openai.com` (API-key authentication) or `chatgpt.com` (a ChatGPT
+/// login). Naming one of them as a base URL does not make an endpoint of the
+/// caller's own; requests still reach the real provider.
+pub fn is_openai_provider_origin(api_server: &str) -> bool {
+    url::Url::parse(api_server.trim())
+        .ok()
+        .and_then(|url| url.host_str().map(str::to_ascii_lowercase))
+        .is_some_and(|host| matches!(host.as_str(), "api.openai.com" | "chatgpt.com"))
+}
+
+/// Whether a launch built from `config` talks to the real OpenAI provider:
+/// neither the launch nor the inherited environment names an endpoint other
+/// than OpenAI's own origins ([`is_openai_provider_origin`]).
+pub fn launch_targets_openai_provider(config: &AgentLaunchConfig) -> bool {
+    let own_endpoint = |server: &Option<String>| {
+        server.as_deref().is_some_and(|server| !is_openai_provider_origin(server))
+    };
+    !own_endpoint(&config.api_server) && !own_endpoint(&CodexAgent::inherited_api_server())
+}
+
+/// The refusal of a one-shot Codex launch with no credential
+/// (`specs/CLI/direct-launchers.md` § "One-shot launches fail fast").
+pub const NO_LOGIN_REFUSAL: &str = "codex: no login found (checked OPENAI_API_KEY/CODEX_API_KEY, \
+     $CODEX_HOME/auth.json or ~/.codex/auth.json, registry accounts); run `codex login` or \
+     `ah credentials add codex`";
+
+/// The refusal a one-shot launch built from `config` gets before it starts,
+/// or `None` when it may start.
+///
+/// A launch against the real provider with no credential of its own
+/// ([`launch_has_native_credential`]: no usable key, no `auth.json` login in
+/// the Codex home it reads, and no registry account, which `ah agent start`
+/// would already have projected into that home) can only fail at the
+/// provider, or stop at a login nobody answers. An endpoint of the caller's
+/// own (`--llm-api`, a base URL other than OpenAI's) authenticates however
+/// that endpoint does, so it is never refused here.
+pub async fn one_shot_login_refusal(config: &AgentLaunchConfig) -> Option<&'static str> {
+    if !launch_targets_openai_provider(config) || launch_has_native_credential(config).await {
+        return None;
+    }
+    Some(NO_LOGIN_REFUSAL)
 }
 
 fn host_home_custom_api_codex_home(home_dir: &Path) -> AgentResult<PathBuf> {
@@ -1925,7 +1974,12 @@ impl AgentExecutor for CodexAgent {
             // It is therefore written only when the operator exported nothing
             // of their own. A key they exported is theirs, and reaches the
             // endpoint above verbatim.
-            if config.api_key.is_none() && Self::inherited_api_key().is_none() {
+            // Never for OpenAI's own origins: there the placeholder would be
+            // presented to the real provider, which only answers 401.
+            if !is_openai_provider_origin(api_server)
+                && config.api_key.is_none()
+                && Self::inherited_api_key().is_none()
+            {
                 cmd.env("OPENAI_API_KEY", CODEX_PLACEHOLDER_API_KEY);
                 cmd.env("CODEX_API_KEY", CODEX_PLACEHOLDER_API_KEY);
             }
@@ -2895,6 +2949,111 @@ mod tests {
         );
     }
 
+    /// HL11 (the first fleet matrix): an unattended launch whose base URL is
+    /// one of OpenAI's own origins is still a launch against the real
+    /// provider. Before the fix any base URL exempted the launch from the
+    /// placeholder guard, so capture's `api.openai.com` plus `ah-mock-api-key`
+    /// reached OpenAI and failed with 401; and the custom-endpoint branch
+    /// wrote that placeholder itself for an official origin.
+    #[tokio::test]
+    #[serial_test::serial(env)]
+    async fn unattended_launch_never_sends_a_placeholder_to_openai() {
+        use tempfile::TempDir;
+
+        assert!(is_openai_provider_origin("https://api.openai.com/v1"));
+        assert!(is_openai_provider_origin(
+            "https://chatgpt.com/backend-api/codex"
+        ));
+        assert!(is_openai_provider_origin(" HTTPS://API.OPENAI.COM "));
+        assert!(!is_openai_provider_origin("http://127.0.0.1:52795/v1"));
+        assert!(!is_openai_provider_origin(
+            "https://api.openai.com.example/v1"
+        ));
+        assert!(!is_openai_provider_origin("not a url"));
+
+        let host_home = TempDir::new().unwrap();
+        let work_dir = TempDir::new().unwrap();
+        let _home = EnvVarGuard::set_home(host_home.path().as_os_str());
+        let _codex_home = EnvVarGuard::remove("CODEX_HOME");
+        let _openai_api_base = EnvVarGuard::remove("OPENAI_API_BASE");
+        let _codex_api_base = EnvVarGuard::remove("CODEX_API_BASE");
+        let agent = CodexAgent {
+            binary_path: "true".to_string(),
+        };
+        let unattended = || {
+            AgentLaunchConfig::new(host_home.path())
+                .working_dir(work_dir.path())
+                .copy_credentials(false)
+                .interactive(false)
+                .prompt("hello")
+        };
+
+        // Inherited, as transparent capture used to export them.
+        {
+            let _base = EnvVarGuard::set("OPENAI_BASE_URL", "https://api.openai.com/v1");
+            let _openai_key = EnvVarGuard::set("OPENAI_API_KEY", CODEX_PLACEHOLDER_API_KEY);
+            let _codex_key = EnvVarGuard::set("CODEX_API_KEY", CODEX_PLACEHOLDER_API_KEY);
+            assert!(launch_targets_openai_provider(&unattended()));
+            let error = agent
+                .prepare_launch(unattended())
+                .await
+                .expect_err("the mock key must not be sent to api.openai.com");
+            assert!(
+                matches!(error, AgentError::ConfigurationError(_))
+                    && error.to_string().contains("known placeholder API key"),
+                "{error}"
+            );
+        }
+
+        // Configured for the launch, with the ChatGPT origin.
+        let _base = EnvVarGuard::remove("OPENAI_BASE_URL");
+        let _openai_key = EnvVarGuard::remove("OPENAI_API_KEY");
+        let _codex_key = EnvVarGuard::remove("CODEX_API_KEY");
+        let error = agent
+            .prepare_launch(
+                unattended()
+                    .api_server("https://chatgpt.com/backend-api/codex")
+                    .api_key(CODEX_PLACEHOLDER_API_KEY),
+            )
+            .await
+            .expect_err("the mock key must not be sent to chatgpt.com");
+        assert!(
+            matches!(error, AgentError::ConfigurationError(_)),
+            "{error}"
+        );
+
+        // An interactive launch is not refused, but it is not given the
+        // placeholder for an official origin either.
+        let cmd = agent
+            .prepare_launch(
+                AgentLaunchConfig::new(host_home.path())
+                    .working_dir(work_dir.path())
+                    .copy_credentials(false)
+                    .interactive(true)
+                    .api_server("https://api.openai.com/v1"),
+            )
+            .await
+            .expect("an interactive launch prepares");
+        let placeholder_keys: Vec<String> = cmd
+            .as_std()
+            .get_envs()
+            .filter_map(|(key, value)| {
+                let value = value?.to_string_lossy().into_owned();
+                crate::llm_credentials::is_known_placeholder_api_key(&value)
+                    .then(|| key.to_string_lossy().into_owned())
+            })
+            .collect();
+        assert!(
+            placeholder_keys.is_empty(),
+            "no placeholder for OpenAI's own origin: {placeholder_keys:?}"
+        );
+
+        // A loopback endpoint of the caller's own keeps its placeholder.
+        assert!(!launch_targets_openai_provider(
+            &unattended().api_server("http://127.0.0.1:52795/v1")
+        ));
+    }
+
     #[tokio::test]
     #[serial_test::serial(env)]
     async fn prepare_launch_allows_custom_api_placeholder_auth() {
@@ -3227,6 +3386,7 @@ mod tests {
             monitor_bootstrap: None,
             passthrough_args: Vec::new(),
             resumed_session_file: None,
+            credential_helpers_disabled: false,
         };
 
         let cmd = agent.prepare_launch(config).await.unwrap();
@@ -3290,6 +3450,7 @@ mod tests {
             monitor_bootstrap: None,
             passthrough_args: Vec::new(),
             resumed_session_file: None,
+            credential_helpers_disabled: false,
         };
 
         let cmd = agent.prepare_launch(config).await.unwrap();
@@ -3461,8 +3622,11 @@ mod tests {
         let _openai_api_base_guard =
             EnvVarGuard::set("OPENAI_API_BASE", "https://api.openai.com/v1");
         let _codex_api_base_guard = EnvVarGuard::set("CODEX_API_BASE", "https://api.openai.com/v1");
-        let _openai_guard = EnvVarGuard::set("OPENAI_API_KEY", "ah-mock-api-key");
-        let _codex_guard = EnvVarGuard::set("CODEX_API_KEY", "ah-mock-api-key");
+        // The hermetic capture route's shape: a scenario key a test chose
+        // (`AH_REQUEST_CAPTURE_CODEX_API_KEY`). A known placeholder here is
+        // refused (`unattended_launch_never_sends_a_placeholder_to_openai`).
+        let _openai_guard = EnvVarGuard::set("OPENAI_API_KEY", "test-key-main_agent");
+        let _codex_guard = EnvVarGuard::set("CODEX_API_KEY", "test-key-main_agent");
 
         let agent = CodexAgent {
             binary_path: "true".to_string(),
@@ -4939,6 +5103,7 @@ exit 17
             monitor_bootstrap: None,
             passthrough_args: Vec::new(),
             resumed_session_file: None,
+            credential_helpers_disabled: false,
         };
 
         let cmd = agent.prepare_launch(config).await.unwrap();

@@ -372,6 +372,7 @@ mod tests {
     /// something took them away. Each test runs in its own process
     /// (nextest), so changing this process's error mode is contained.
     #[test]
+    #[serial_test::parallel(env)]
     fn worker_guards_keep_windows_error_reporting_away() {
         keep_crashes_from_dumping();
         assert_eq!(
@@ -391,6 +392,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn windows_exit_codes_name_how_the_worker_died() {
         assert_eq!(describe_windows_exit(PANICKED_EXIT_CODE), "panicked");
         assert_eq!(describe_windows_exit(0xE0AE_0005), "fault-access-violation");

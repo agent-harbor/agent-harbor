@@ -771,6 +771,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[serial_test::parallel(env)]
     fn parse_spec_user_host() {
         let (u, h, p) = parse_connection_spec("alice@example.com").unwrap();
         assert_eq!(u, "alice");
@@ -779,6 +780,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn parse_spec_user_host_port() {
         let (u, h, p) = parse_connection_spec("bob@10.0.0.5:2222").unwrap();
         assert_eq!(u, "bob");
@@ -787,6 +789,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn parse_spec_errors() {
         assert!(parse_connection_spec("").is_err());
         assert!(parse_connection_spec("nohost").is_err());
@@ -801,6 +804,7 @@ mod tests {
     /// @tag ah-cli ssh-remote-sessions m4
     /// @spec specs/SSH-Remote-Sessions.md
     #[test]
+    #[serial_test::parallel(env)]
     fn resolve_returns_none_without_remote() {
         let args = RemoteTaskArgs::default();
         let defaults = RemoteConfigDefaults::default();
@@ -815,6 +819,7 @@ mod tests {
     ///
     /// @tag ah-cli ssh-remote-sessions m4
     #[test]
+    #[serial_test::parallel(env)]
     fn resolve_key_file_auth() {
         let args = RemoteTaskArgs {
             remote: Some("alice@host.example:2200".into()),
@@ -837,6 +842,7 @@ mod tests {
     ///
     /// @tag ah-cli ssh-remote-sessions m4
     #[test]
+    #[serial_test::parallel(env)]
     fn resolve_agent_auth() {
         let args = RemoteTaskArgs {
             remote: Some("bob@h".into()),
@@ -854,6 +860,7 @@ mod tests {
     ///
     /// @tag ah-cli ssh-remote-sessions m4
     #[test]
+    #[serial_test::parallel(env)]
     fn resolve_password_auth_from_env() {
         let args = RemoteTaskArgs {
             remote: Some("carol@h".into()),
@@ -878,6 +885,7 @@ mod tests {
     ///
     /// @tag ah-cli ssh-remote-sessions m4
     #[test]
+    #[serial_test::parallel(env)]
     fn resolve_config_defaults_and_flag_override() {
         let defaults = RemoteConfigDefaults {
             target: Some("dave@cfg-host".into()),
@@ -913,6 +921,7 @@ mod tests {
     /// @tag ah-cli ssh-remote-sessions m11 provision
     /// @spec specs/SSH-Remote-Sessions.md
     #[test]
+    #[serial_test::parallel(env)]
     fn resolve_provision_source_from_flags() {
         use ah_remote_session::deploy::ProvisionSource;
 
@@ -948,6 +957,7 @@ mod tests {
     ///
     /// @tag ah-cli ssh-remote-sessions m4
     #[test]
+    #[serial_test::parallel(env)]
     fn config_defaults_from_json() {
         let json = serde_json::json!({
             "remote": {
@@ -972,6 +982,7 @@ mod tests {
     /// @tag ah-cli ssh-remote-sessions m4
     /// @spec specs/SSH-Remote-Sessions.md
     #[test]
+    #[serial_test::parallel(env)]
     fn remote_agent_env_wires_both_shims() {
         let fs = PathBuf::from("/tmp/fs.sock");
         let redirect = ah_running_agent::CommandRedirect::Remote {

@@ -651,7 +651,9 @@ async fn ah_claude_on_a_stored_account_records_its_limits_through_the_capture_wr
 // ---------------------------------------------------------------------------
 
 /// The invented stored Claude account of the sandboxed launch. The account
-/// and the credential are AL2b's: only the posture differs.
+/// and the credential are AL2b's: only the posture differs. Linux only, like
+/// the one test that uses it.
+#[cfg(target_os = "linux")]
 const SANDBOXED_ACCOUNT: &str = FIXTURE_ACCOUNT;
 
 /// Whether the Linux namespace sandbox can run here with the network the

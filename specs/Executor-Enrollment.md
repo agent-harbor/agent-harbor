@@ -1347,6 +1347,37 @@ Force termination (`ah session cancel`, REST `DELETE /sessions/{id}`). Includes 
 
 Implements `ah session run <SESSION_ID> …`. Request contains command argv, environment delta, working directory, stdio routing, and execution policy (foreground, background, restart-on-exit). Response returns `pid`, `process_id` (stable handle), and a `log_token` for streaming output via the existing event transport.
 
+#### ExecuteOperation / CancelOperation (server → executor)
+
+Runs a durable task operation's pinned program — a `script` operation's
+inline script or a `workflow` operation's registered command — on the
+executor ([Graph-Workflows.md, Operation executions on an organization's executor](Graph-Workflows.md#operation-executions-on-an-organizations-executor)).
+The request (`PullRpcRequest::ExecuteOperation` in
+`crates/ah-executor-control-proto`) carries the host-assigned `session_id`;
+the task id, operation id, key and attempt; the program (`script`: path,
+interpreter, bytes and `sha256:` digest; `workflow`: command name, pinned
+digest and request arguments); the JSON input; the working directory (the
+task workspace on this executor); `timeout_seconds`; and the sandbox (type and
+flags) the task's sessions run under. It never carries a credential. The
+executor re-verifies the pin before anything runs — script bytes against
+their digest, its own registration's program against the pinned digest
+(`asset_mismatch` otherwise; an unregistered command is `not_started`) — and
+runs the program contained, with an environment built from nothing, as the
+server's own executor does. The response is `OperationExited` with the
+outcome and the output tails. Like `ExecuteAgent` the request is
+non-idempotent and recorded in the executor's command journal before the program starts, so a redelivery after
+a crash is answered `OutcomeUnknown` and never runs it twice; the gateway
+keeps its delivery claim alive while the call is in flight and dispatches it
+without blocking other commands.
+
+`CancelOperation { session_id }` stops that session's program (its outcome is
+then `cancelled`) and is remembered, so an `ExecuteOperation` for a cancelled
+session that arrives later runs nothing. It is idempotent and answered `Ack`.
+
+Only an executor that advertises `operations.program` (§6.8) is sent either
+request; an executor built before them does not advertise it and is never
+placed an execution.
+
 #### AttachSessionTerminal
 
 Implements `ah session attach <SESSION_ID>` (and the WebUI terminal panel) for a
@@ -1706,31 +1737,32 @@ host's `vault/this-device.json`; only the id is read, never a key. A launching
 device reads it (`GET /api/v1/executors/{id}/features`) to seal a credential for
 that executor. A host that is not a vault device advertises nothing.
 
-| Group       | Name                   | Attributes                                                                                                                                  | Notes                                                                            |
-| ----------- | ---------------------- | ------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------- |
-| `browser`   | `automation`           | `engines: [chromium\|firefox\|webkit]`, `headed: bool`, `cdp_screencast: bool`, `vnc: bool`                                                 | Backed by `ah browser`.                                                          |
-| `desktop`   | `automation`           | `os: linux-wayland\|linux-x11\|macos\|windows`, `accessibility_backend: at-spi\|ui_automation\|nsaccessibility`, `appium_version: <semver>` | Backed by `ah desktop`.                                                          |
-| `desktop`   | `rustdesk`             | `version: <semver>`                                                                                                                         | RustDesk available for remote interactive viewport.                              |
-| `desktop`   | `vnc`                  | —                                                                                                                                           | Generic VNC server reachable.                                                    |
-| `vm`        | `kvm`                  | `kernel_min: <semver>`, `nested_virt: bool`                                                                                                 | Linux VM via KVM/Lima/Colima.                                                    |
-| `vm`        | `apple_virtualization` | `arch: arm64\|x86_64`                                                                                                                       | macOS Virtualization.framework.                                                  |
-| `vm`        | `hyperv`               | —                                                                                                                                           | Windows.                                                                         |
-| `vm`        | `wsl2`                 | `distro: <name>`                                                                                                                            | Windows Subsystem for Linux 2.                                                   |
-| `container` | `docker`               | `version: <semver>`                                                                                                                         | —                                                                                |
-| `container` | `podman`               | `version: <semver>`                                                                                                                         | —                                                                                |
-| `container` | `gvisor`               | —                                                                                                                                           | runtime sandbox available.                                                       |
-| `gpu`       | `cuda`                 | `version: <semver>`, `devices: [{vendor, model, vram_bytes}]`                                                                               | Mirrors `ResourceCapacity.gpu` but as a capability gate.                         |
-| `gpu`       | `rocm`                 | `version: <semver>`                                                                                                                         | AMD.                                                                             |
-| `gpu`       | `metal`                | `version: <semver>`                                                                                                                         | macOS Metal.                                                                     |
-| `messaging` | `imessage`             | `apple_id_account: <opaque-id>`                                                                                                             | macOS executor with Messages.app + accessibility permission granted to AH agent. |
-| `messaging` | `signal_desktop`       | `version: <semver>`                                                                                                                         | Signal Desktop installed and logged in.                                          |
-| `messaging` | `kakaotalk_desktop`    | `version: <semver>`                                                                                                                         | —                                                                                |
-| `messaging` | `wechat_desktop`       | `version: <semver>`                                                                                                                         | —                                                                                |
-| `network`   | `egress_public`        | `tier: low\|medium\|high`                                                                                                                   | Some executors are LAN-only and cannot reach the public internet.                |
-| `network`   | `port_forward`         | —                                                                                                                                           | Can publish a port reachable by clients via the access-point.                    |
-| `crypto`    | `tpm2`                 | —                                                                                                                                           | TPM2 sealing available.                                                          |
-| `crypto`    | `secure_enclave`       | `vendor: apple\|amd-sev\|intel-tdx`                                                                                                         | —                                                                                |
-| `os`        | `*`                    | `family, version, kernel`                                                                                                                   | Always emitted (one per executor).                                               |
+| Group        | Name                   | Attributes                                                                                                                                                        | Notes                                                                                                                |
+| ------------ | ---------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------- |
+| `browser`    | `automation`           | `engines: [chromium\|firefox\|webkit]`, `headed: bool`, `cdp_screencast: bool`, `vnc: bool`                                                                       | Backed by `ah browser`.                                                                                              |
+| `desktop`    | `automation`           | `os: linux-wayland\|linux-x11\|macos\|windows`, `accessibility_backend: at-spi\|ui_automation\|nsaccessibility`, `appium_version: <semver>`                       | Backed by `ah desktop`.                                                                                              |
+| `desktop`    | `rustdesk`             | `version: <semver>`                                                                                                                                               | RustDesk available for remote interactive viewport.                                                                  |
+| `desktop`    | `vnc`                  | —                                                                                                                                                                 | Generic VNC server reachable.                                                                                        |
+| `vm`         | `kvm`                  | `kernel_min: <semver>`, `nested_virt: bool`                                                                                                                       | Linux VM via KVM/Lima/Colima.                                                                                        |
+| `vm`         | `apple_virtualization` | `arch: arm64\|x86_64`                                                                                                                                             | macOS Virtualization.framework.                                                                                      |
+| `vm`         | `hyperv`               | —                                                                                                                                                                 | Windows.                                                                                                             |
+| `vm`         | `wsl2`                 | `distro: <name>`                                                                                                                                                  | Windows Subsystem for Linux 2.                                                                                       |
+| `container`  | `docker`               | `version: <semver>`                                                                                                                                               | —                                                                                                                    |
+| `container`  | `podman`               | `version: <semver>`                                                                                                                                               | —                                                                                                                    |
+| `container`  | `gvisor`               | —                                                                                                                                                                 | runtime sandbox available.                                                                                           |
+| `gpu`        | `cuda`                 | `version: <semver>`, `devices: [{vendor, model, vram_bytes}]`                                                                                                     | Mirrors `ResourceCapacity.gpu` but as a capability gate.                                                             |
+| `gpu`        | `rocm`                 | `version: <semver>`                                                                                                                                               | AMD.                                                                                                                 |
+| `gpu`        | `metal`                | `version: <semver>`                                                                                                                                               | macOS Metal.                                                                                                         |
+| `messaging`  | `imessage`             | `apple_id_account: <opaque-id>`                                                                                                                                   | macOS executor with Messages.app + accessibility permission granted to AH agent.                                     |
+| `messaging`  | `signal_desktop`       | `version: <semver>`                                                                                                                                               | Signal Desktop installed and logged in.                                                                              |
+| `messaging`  | `kakaotalk_desktop`    | `version: <semver>`                                                                                                                                               | —                                                                                                                    |
+| `messaging`  | `wechat_desktop`       | `version: <semver>`                                                                                                                                               | —                                                                                                                    |
+| `network`    | `egress_public`        | `tier: low\|medium\|high`                                                                                                                                         | Some executors are LAN-only and cannot reach the public internet.                                                    |
+| `network`    | `port_forward`         | —                                                                                                                                                                 | Can publish a port reachable by clients via the access-point.                                                        |
+| `crypto`     | `tpm2`                 | —                                                                                                                                                                 | TPM2 sealing available.                                                                                              |
+| `crypto`     | `secure_enclave`       | `vendor: apple\|amd-sev\|intel-tdx`                                                                                                                               | —                                                                                                                    |
+| `operations` | `program`              | `workflowCommands: {<name>: {digest, interpreter?, idempotent, timeoutSeconds?, inputSchema?, outputSchema?, description?}}`, `workflowPins: ["<name>@<digest>"]` | Runs task operations' pinned programs (`ExecuteOperation`, §6.3); the commands are the executor's own registrations. |
+| `os`         | `*`                    | `family, version, kernel`                                                                                                                                         | Always emitted (one per executor).                                                                                   |
 
 Feature names are stable; attributes may extend by appending new
 optional keys. A new required attribute requires a major-version bump
@@ -1799,7 +1831,10 @@ access point persists as that organization's full inventory, exactly like a
 heartbeat does not repeat it, and a response nobody requested is ignored.
 The enrollment daemon's `Hello` carries its features: the default probe set
 merged with the executor-side manifest below (Self-Hosted-Fleet M4,
-[Self-Hosted-Fleet.md §3.4](Self-Hosted-Fleet.md#34-placement-on-a-singleuser-server)).
+[Self-Hosted-Fleet.md §3.4](Self-Hosted-Fleet.md#34-placement-on-a-singleuser-server)),
+plus the `operations.program` feature of its operation runner, which replaces
+any manifest entry of that name because it lists the enrollment's own
+registered workflow commands.
 Only the first `Hello` waits for the probes; each later one sends the previous
 result and re-probes in the background, so a reconnect is never delayed and a
 change is advertised from the reconnect after that. It does not send the heartbeat

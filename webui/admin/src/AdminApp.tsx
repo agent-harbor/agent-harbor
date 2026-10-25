@@ -18,6 +18,8 @@
 import { MetaProvider } from '@solidjs/meta';
 import { Router, Route, useParams } from '@solidjs/router';
 import {
+  BreakageGroupDetailPage,
+  BreakageGroupsPage,
   CustomersPage,
   CustomerDetailPage,
   FleetPage,
@@ -42,6 +44,21 @@ function RevenueRoute() {
   return <RevenuePage api={adminApiClient} />;
 }
 
+// Breakage triage (specs/Breakage-Ingestion-API.md § WebUI page, BI6). The
+// pages call `/operator/v1/breakage/*` on this origin through the injected
+// client; their links are relative to the router base, so `/breakage` here is
+// `/admin/breakage` in the browser.
+function BreakageGroupsRoute() {
+  return <BreakageGroupsPage api={adminApiClient} basePath="/breakage" />;
+}
+
+function BreakageGroupDetailRoute() {
+  const params = useParams<{ groupId: string }>();
+  return (
+    <BreakageGroupDetailPage api={adminApiClient} groupId={params.groupId} basePath="/breakage" />
+  );
+}
+
 export function AdminApp() {
   return (
     <MetaProvider>
@@ -50,6 +67,8 @@ export function AdminApp() {
         <Route path="/customers/:orgId" component={CustomerDetailRoute} />
         <Route path="/executors" component={FleetRoute} />
         <Route path="/revenue" component={RevenueRoute} />
+        <Route path="/breakage" component={BreakageGroupsRoute} />
+        <Route path="/breakage/:groupId" component={BreakageGroupDetailRoute} />
         <Route path="*" component={RevenueRoute} />
       </Router>
     </MetaProvider>

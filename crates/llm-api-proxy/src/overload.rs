@@ -1,0 +1,1608 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Provider overload absorption for OpenAI Responses traffic.
+//!
+//! Implements `specs/Halt-Discovery.md` § "Provider overload absorption"
+//! (HD-AREQ1). Codex ends its turn with "Selected model is at capacity" on
+//! either of two signals, and retries neither unless the provider supplied a
+//! retry delay:
+//!
+//! - an HTTP `503` whose body names `server_is_overloaded`, and
+//! - a `response.failed` event inside a `200` stream whose
+//!   `response.error.code` is `server_is_overloaded`.
+//!
+//! (`codex-rs/codex-api/src/api_bridge.rs` and
+//! `codex-rs/codex-api/src/sse/responses_error.rs` in the Codex sources.)
+//!
+//! This module holds the decisions both proxy paths share — the
+//! request-rewriting path in [`crate::proxy`] and the TLS MITM path in
+//! [`crate::mitm`] — so the two behave the same:
+//!
+//! - [`OverloadRetry`] is the exponential backoff, bounded by the
+//!   [`OverloadPolicy`] budget, and the `Retry-After` handed to the agent when
+//!   the budget runs out.
+//! - [`StreamHoldBack`] withholds the start of a Responses stream until the
+//!   first event carrying model output (or a byte budget), so an overload
+//!   `response.failed` that arrives before any output can be retried
+//!   transparently.
+//! - [`OverloadFailedRewriter`] rewrites an overload `response.failed` that
+//!   arrives after output was forwarded into a retryable server error whose
+//!   `error.headers` carry a retry delay, so Codex's own turn loop re-sends
+//!   the request ([`make_overload_event_retryable`]). [`FrameHoldBack`] does
+//!   the same for the Responses-over-WebSocket transport, frame by frame.
+//!
+//! Only the overload signal is ever retried. Every other failure — the
+//! non-transient classes the spec lists (`context_length_exceeded`, the
+//! quota codes, `usage_not_included`, `usage_limit_reached`, the policy codes,
+//! `invalid_request`) among them — is recognised by nothing here and passes
+//! through unchanged.
+
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+
+/// The OpenAI error code of a provider capacity overload.
+pub const SERVER_IS_OVERLOADED: &str = "server_is_overloaded";
+
+/// Default cumulative wait one request may be held across overload retries.
+/// The same five minutes as the request-rewriting path's existing overload
+/// hold (`proxy::OVERLOAD_RETRY_BUDGET`): long enough for a typical capacity
+/// episode, short of an agent's request timeout.
+pub const DEFAULT_BUDGET_MS: u64 = 300_000;
+/// Default first backoff; each further retry doubles it.
+pub const DEFAULT_INITIAL_BACKOFF_MS: u64 = 1_000;
+/// Default ceiling on a single backoff.
+pub const DEFAULT_MAX_BACKOFF_MS: u64 = 30_000;
+/// Default cap on retries within the budget (defense in depth against a
+/// policy whose backoff is tiny).
+pub const DEFAULT_MAX_ATTEMPTS: u32 = 10;
+/// Default byte budget of the stream hold-back: past it, the held bytes are
+/// released even if no output event arrived (a stream that only carries
+/// lifecycle events this long is not stalled on an overload).
+pub const DEFAULT_HOLD_BACK_BYTES: usize = 256 * 1024;
+
+/// How the proxy absorbs provider overloads. One policy is shared by both
+/// proxy paths; tests shrink the budget to exercise the hand-off quickly.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct OverloadPolicy {
+    /// Cumulative wait one request may spend in overload retries, ms.
+    pub budget_ms: u64,
+    /// The first backoff, ms; doubled on every further retry.
+    pub initial_backoff_ms: u64,
+    /// Ceiling on one backoff, ms.
+    pub max_backoff_ms: u64,
+    /// Ceiling on the number of retries.
+    pub max_attempts: u32,
+    /// Bytes of a Responses stream held back while waiting for output.
+    pub hold_back_bytes: usize,
+}
+
+impl Default for OverloadPolicy {
+    fn default() -> Self {
+        Self {
+            budget_ms: DEFAULT_BUDGET_MS,
+            initial_backoff_ms: DEFAULT_INITIAL_BACKOFF_MS,
+            max_backoff_ms: DEFAULT_MAX_BACKOFF_MS,
+            max_attempts: DEFAULT_MAX_ATTEMPTS,
+            hold_back_bytes: DEFAULT_HOLD_BACK_BYTES,
+        }
+    }
+}
+
+impl OverloadPolicy {
+    /// The policy with the budget and first backoff a command line set,
+    /// keeping the defaults for whatever it left out.
+    pub fn with_overrides(budget_ms: Option<u64>, initial_backoff_ms: Option<u64>) -> Self {
+        let mut policy = Self::default();
+        if let Some(budget_ms) = budget_ms {
+            policy.budget_ms = budget_ms;
+        }
+        if let Some(initial_backoff_ms) = initial_backoff_ms {
+            policy.initial_backoff_ms = initial_backoff_ms.max(1);
+        }
+        policy
+    }
+
+    /// The backoff before retry number `attempt` (0-based).
+    fn backoff(&self, attempt: u32) -> Duration {
+        let factor = 1u64.checked_shl(attempt.min(32)).unwrap_or(u64::MAX);
+        let ms = self.initial_backoff_ms.saturating_mul(factor).min(self.max_backoff_ms.max(1));
+        Duration::from_millis(ms.max(1))
+    }
+}
+
+/// The retry state of one request under an [`OverloadPolicy`].
+#[derive(Debug, Clone)]
+pub struct OverloadRetry {
+    policy: OverloadPolicy,
+    attempts: u32,
+    waited: Duration,
+}
+
+impl OverloadRetry {
+    /// A request that has not retried yet.
+    pub fn new(policy: OverloadPolicy) -> Self {
+        Self {
+            policy,
+            attempts: 0,
+            waited: Duration::ZERO,
+        }
+    }
+
+    /// The wait before the next retry, which is then counted, or `None` when
+    /// another retry would exceed the attempt cap or the wall-clock budget:
+    /// the overload must then be handed to the agent
+    /// ([`Self::handoff_retry_after_secs`]).
+    pub fn next_wait(&mut self) -> Option<Duration> {
+        let wait = self.policy.backoff(self.attempts);
+        let total = self.waited.saturating_add(wait);
+        if self.attempts >= self.policy.max_attempts
+            || total > Duration::from_millis(self.policy.budget_ms)
+        {
+            return None;
+        }
+        self.attempts += 1;
+        self.waited = total;
+        Some(wait)
+    }
+
+    /// The `Retry-After` (whole seconds, at least one) the proxy hands the
+    /// agent with an overload it stops absorbing: the backoff it would have
+    /// waited next. Codex's turn loop honours a server-supplied delay, so the
+    /// agent's own bounded retries still apply before its turn ends.
+    pub fn handoff_retry_after_secs(&self) -> u64 {
+        self.policy.backoff(self.attempts).as_secs_f64().ceil().max(1.0) as u64
+    }
+
+    /// Charge `wait`, spent by another overload hold of the same request (the
+    /// request-rewriting path's 429/529 capacity hold), to this request's
+    /// budget, so one request has one overload budget however its overloads
+    /// arrive (`specs/Halt-Discovery.md` § "Provider overload absorption":
+    /// "within the existing overload-hold budget"). Returns `false`, charging
+    /// nothing, when the wait would exceed the budget. It does not count as
+    /// one of this tracker's retries: the attempt caps of the two holds stay
+    /// their own.
+    pub fn charge_hold(&mut self, wait: Duration) -> bool {
+        let total = self.waited.saturating_add(wait);
+        if total > Duration::from_millis(self.policy.budget_ms) {
+            return false;
+        }
+        self.waited = total;
+        true
+    }
+
+    /// Retries made so far.
+    pub fn attempts(&self) -> u32 {
+        self.attempts
+    }
+
+    /// Cumulative wait spent in retries so far.
+    pub fn waited(&self) -> Duration {
+        self.waited
+    }
+}
+
+/// The error object's machine-readable code: `error.code`, else
+/// `error.type`, of an OpenAI-style error document.
+fn error_code(error: &serde_json::Value) -> Option<&str> {
+    error
+        .get("code")
+        .and_then(serde_json::Value::as_str)
+        .or_else(|| error.get("type").and_then(serde_json::Value::as_str))
+}
+
+/// Whether an HTTP error answer is the overload signal: status `503` with a
+/// body naming `server_is_overloaded`, with or without `Retry-After`.
+pub fn is_overload_error_response(status: u16, body: &[u8]) -> bool {
+    status == 503
+        && serde_json::from_slice::<serde_json::Value>(body)
+            .ok()
+            .as_ref()
+            .and_then(|document| document.get("error"))
+            .and_then(error_code)
+            == Some(SERVER_IS_OVERLOADED)
+}
+
+/// How one Responses stream event bears on overload absorption.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResponsesEventKind {
+    /// The event carries model output: a text, reasoning or refusal delta, a
+    /// completed content part or output item, or a tool call. Once one has
+    /// been forwarded, a retry is no longer transparent.
+    Output,
+    /// A `response.failed` whose error code is `server_is_overloaded`.
+    OverloadFailed,
+    /// The turn ended in any way other than an overload: `response.completed`,
+    /// `[DONE]`, `response.incomplete`, any other `response.failed` or `error`.
+    Terminal,
+    /// Anything else (lifecycle events, item bookkeeping, comments).
+    Other,
+}
+
+/// The JSON payload of one SSE event (its `data:` lines joined), or `None`
+/// for an event without data or with non-JSON data.
+fn event_data(event: &str) -> Option<String> {
+    let mut data: Option<String> = None;
+    for line in event.lines() {
+        let line = line.trim_end_matches('\r');
+        if let Some(rest) = line.strip_prefix("data:") {
+            let rest = rest.strip_prefix(' ').unwrap_or(rest);
+            match &mut data {
+                Some(existing) => {
+                    existing.push('\n');
+                    existing.push_str(rest);
+                }
+                None => data = Some(rest.to_string()),
+            }
+        }
+    }
+    data
+}
+
+/// Item types of a Responses output item that are a tool call (output for
+/// the hold-back's purposes), as opposed to a message or reasoning shell
+/// whose content arrives in later delta events.
+fn item_is_tool_call(item: &serde_json::Value) -> bool {
+    item.get("type")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|kind| !matches!(kind, "message" | "reasoning"))
+}
+
+/// Classify one SSE event of an OpenAI Responses stream
+/// (<https://platform.openai.com/docs/api-reference/responses-streaming>).
+pub fn classify_responses_event(event: &str) -> ResponsesEventKind {
+    let Some(data) = event_data(event) else {
+        return ResponsesEventKind::Other;
+    };
+    if data.trim() == "[DONE]" {
+        return ResponsesEventKind::Terminal;
+    }
+    let kind = match serde_json::from_str::<serde_json::Value>(&data) {
+        Ok(value) => classify_responses_event_value(&value),
+        Err(_) => return ResponsesEventKind::Other,
+    };
+    // `Value` keeps the last of duplicate top-level `"type"` members, while
+    // the streaming rewriter decides on the first one it sees and Codex's
+    // typed parse rejects the event outright. Such an event is no event of
+    // any kind, so it is forwarded unchanged whatever its chunking. The
+    // extra scan runs only when the classification would matter.
+    if kind != ResponsesEventKind::Other && top_level_type(&data) == TopLevelType::Duplicate {
+        return ResponsesEventKind::Other;
+    }
+    kind
+}
+
+/// Whether a wrapped Responses-over-WebSocket error event
+/// (`{"type": "error", "status": 503, "error": {"code": …}}`, which Codex
+/// maps to the HTTP status it names) is the overload signal.
+fn is_wrapped_overload_error(value: &serde_json::Value) -> bool {
+    let status = value
+        .get("status")
+        .or_else(|| value.get("status_code"))
+        .and_then(serde_json::Value::as_u64);
+    status == Some(503) && value.get("error").and_then(error_code) == Some(SERVER_IS_OVERLOADED)
+}
+
+/// Classify one Responses event (the JSON of an SSE event's data, or of a
+/// Responses-over-WebSocket text frame).
+pub fn classify_responses_event_value(value: &serde_json::Value) -> ResponsesEventKind {
+    let kind = value.get("type").and_then(serde_json::Value::as_str).unwrap_or_default();
+    match kind {
+        "response.output_text.delta"
+        | "response.output_text.done"
+        | "response.content_part.done"
+        | "response.refusal.delta"
+        | "response.reasoning_text.delta"
+        | "response.reasoning_summary_text.delta"
+        | "response.function_call_arguments.delta"
+        | "response.custom_tool_call_input.delta" => ResponsesEventKind::Output,
+        // A finished item is output whatever its type: a message or
+        // reasoning item completed without deltas still carries its text.
+        "response.output_item.done" => ResponsesEventKind::Output,
+        "response.output_item.added" => {
+            if value.get("item").is_some_and(item_is_tool_call) {
+                ResponsesEventKind::Output
+            } else {
+                ResponsesEventKind::Other
+            }
+        }
+        "response.failed" => {
+            let code = value
+                .get("response")
+                .and_then(|response| response.get("error"))
+                .and_then(error_code);
+            if code == Some(SERVER_IS_OVERLOADED) {
+                ResponsesEventKind::OverloadFailed
+            } else {
+                ResponsesEventKind::Terminal
+            }
+        }
+        "error" if is_wrapped_overload_error(value) => ResponsesEventKind::OverloadFailed,
+        // Every other way a turn ends: nothing more will follow it, so a
+        // hold-back must release here (a WebSocket turn has no end of
+        // stream to release at).
+        "response.completed" | "response.done" | "response.incomplete" | "error" => {
+            ResponsesEventKind::Terminal
+        }
+        _ => ResponsesEventKind::Other,
+    }
+}
+
+/// The error code a handed-over overload carries instead of
+/// `server_is_overloaded`: OpenAI's generic server-error code, which Codex
+/// treats as retryable at its turn level, unlike `server_is_overloaded`.
+pub const RETRYABLE_HANDOFF_CODE: &str = "server_error";
+
+/// Rewrite an error object of an overload into the failure the proxy hands
+/// Codex when it cannot absorb the overload itself: a retryable server error
+/// ([`RETRYABLE_HANDOFF_CODE`]) whose `headers` carry `retry-after: <secs>`
+/// (a delay the provider already supplied is kept).
+///
+/// Measured on the real Codex CLI (`tests/codex_overload_absorption.rs`):
+/// Codex `0.154.0` ends its turn on `server_is_overloaded` even when a retry
+/// delay accompanies it, and `0.162.1` re-sends only when one does. Both
+/// re-send a retryable server error, and `0.162.1` waits out its delay. The
+/// provider's message is kept, so the agent still reports the capacity
+/// problem while it retries.
+fn make_overload_error_retryable(
+    error: &mut serde_json::Map<String, serde_json::Value>,
+    retry_after_secs: u64,
+) {
+    error.insert(
+        "code".to_string(),
+        serde_json::json!(RETRYABLE_HANDOFF_CODE),
+    );
+    if error.get("type").and_then(serde_json::Value::as_str) == Some(SERVER_IS_OVERLOADED) {
+        error.insert(
+            "type".to_string(),
+            serde_json::json!(RETRYABLE_HANDOFF_CODE),
+        );
+    }
+    let headers = error.entry("headers").or_insert_with(|| serde_json::json!({}));
+    if let Some(headers) = headers.as_object_mut() {
+        let has_delay = headers.keys().any(|name| name.eq_ignore_ascii_case("retry-after"));
+        if !has_delay {
+            headers.insert(
+                "retry-after".to_string(),
+                serde_json::json!(retry_after_secs.max(1).to_string()),
+            );
+        }
+    }
+}
+
+/// Rewrite an overload event (a `response.failed`, or a wrapped WebSocket
+/// `error`) into a retryable one carrying a retry delay (see
+/// [`make_overload_error_retryable`]). Returns whether `value` was an
+/// overload event; any other event is left untouched. Codex reads the delay
+/// from `response.error.headers` or the wrapped `error.headers`
+/// (`codex-rs/codex-api/src/sse/responses_error.rs`,
+/// `codex-rs/codex-api/src/endpoint/responses_websocket.rs`).
+pub fn make_overload_event_retryable(value: &mut serde_json::Value, retry_after_secs: u64) -> bool {
+    if classify_responses_event_value(value) != ResponsesEventKind::OverloadFailed {
+        return false;
+    }
+    let error = if value.get("type").and_then(serde_json::Value::as_str) == Some("error") {
+        value.get_mut("error")
+    } else {
+        value.get_mut("response").and_then(|response| response.get_mut("error"))
+    };
+    let Some(error) = error.and_then(serde_json::Value::as_object_mut) else {
+        return false;
+    };
+    make_overload_error_retryable(error, retry_after_secs);
+    true
+}
+
+/// The body of an overload `503` (see [`is_overload_error_response`])
+/// rewritten into the retryable hand-off (see
+/// [`make_overload_error_retryable`]); `None` for any other body. The caller
+/// sends it with a `Retry-After` header of the same delay.
+pub fn retryable_overload_error_body(body: &[u8], retry_after_secs: u64) -> Option<Vec<u8>> {
+    if !is_overload_error_response(503, body) {
+        return None;
+    }
+    let mut document: serde_json::Value = serde_json::from_slice(body).ok()?;
+    let error = document.get_mut("error")?.as_object_mut()?;
+    make_overload_error_retryable(error, retry_after_secs);
+    serde_json::to_vec(&document).ok()
+}
+
+/// The length of the first complete SSE event in `bytes` (through its blank
+/// line separator), or `None` when no event is complete yet. Both the `\n\n`
+/// and `\r\n\r\n` separators are recognised.
+fn complete_event_len(bytes: &[u8]) -> Option<usize> {
+    let lf = bytes.windows(2).position(|window| window == b"\n\n").map(|at| at + 2);
+    let crlf = bytes.windows(4).position(|window| window == b"\r\n\r\n").map(|at| at + 4);
+    match (lf, crlf) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    }
+}
+
+/// What the hold-back has decided about the stream so far.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HoldBackVerdict {
+    /// Keep holding: no output, no overload, under the byte budget.
+    Holding,
+    /// Release the held bytes and forward the rest of the stream: output
+    /// arrived, the stream ended, or the byte budget was reached.
+    Release,
+    /// An overload `response.failed` arrived before any output: nothing the
+    /// agent could see has been sent, so the request may be retried.
+    OverloadBeforeOutput,
+}
+
+/// Withholds the start of a Responses stream until the first event that
+/// carries model output, or `byte_budget` bytes, whichever comes first.
+#[derive(Debug)]
+pub struct StreamHoldBack {
+    held: Vec<u8>,
+    scanned: usize,
+    byte_budget: usize,
+    verdict: HoldBackVerdict,
+}
+
+impl StreamHoldBack {
+    /// A hold-back with nothing held.
+    pub fn new(byte_budget: usize) -> Self {
+        Self {
+            held: Vec::new(),
+            scanned: 0,
+            byte_budget,
+            verdict: HoldBackVerdict::Holding,
+        }
+    }
+
+    /// Hold `chunk` and return the verdict. Once the verdict is no longer
+    /// [`HoldBackVerdict::Holding`] it does not change, and further chunks
+    /// are still appended (the caller normally stops pushing).
+    pub fn push(&mut self, chunk: &[u8]) -> HoldBackVerdict {
+        self.held.extend_from_slice(chunk);
+        while self.verdict == HoldBackVerdict::Holding {
+            let Some(len) = complete_event_len(&self.held[self.scanned..]) else {
+                break;
+            };
+            let event = String::from_utf8_lossy(&self.held[self.scanned..self.scanned + len]);
+            self.scanned += len;
+            self.verdict = match classify_responses_event(&event) {
+                ResponsesEventKind::Output | ResponsesEventKind::Terminal => {
+                    HoldBackVerdict::Release
+                }
+                ResponsesEventKind::OverloadFailed => HoldBackVerdict::OverloadBeforeOutput,
+                ResponsesEventKind::Other => HoldBackVerdict::Holding,
+            };
+        }
+        if self.verdict == HoldBackVerdict::Holding && self.held.len() >= self.byte_budget {
+            self.verdict = HoldBackVerdict::Release;
+        }
+        self.verdict
+    }
+
+    /// The verdict for a stream that ended: a stream that ended while still
+    /// held is released whole.
+    pub fn finish(&mut self) -> HoldBackVerdict {
+        if self.verdict == HoldBackVerdict::Holding {
+            // A last event without a trailing blank line still counts.
+            if self.scanned < self.held.len() {
+                let rest = String::from_utf8_lossy(&self.held[self.scanned..]).into_owned();
+                self.scanned = self.held.len();
+                if classify_responses_event(&rest) == ResponsesEventKind::OverloadFailed {
+                    self.verdict = HoldBackVerdict::OverloadBeforeOutput;
+                    return self.verdict;
+                }
+            }
+            self.verdict = HoldBackVerdict::Release;
+        }
+        self.verdict
+    }
+
+    /// The bytes held so far.
+    pub fn into_held(self) -> Vec<u8> {
+        self.held
+    }
+}
+
+/// Rewrite one SSE event if it is an overload `response.failed` into the
+/// retryable hand-off ([`make_overload_event_retryable`]). Returns `None`
+/// for every other event, which the caller forwards byte for byte.
+pub fn rewrite_overload_failed_event(event: &str, retry_after_secs: u64) -> Option<String> {
+    if classify_responses_event(event) != ResponsesEventKind::OverloadFailed {
+        return None;
+    }
+    let mut value: serde_json::Value = serde_json::from_str(&event_data(event)?).ok()?;
+    if !make_overload_event_retryable(&mut value, retry_after_secs) {
+        return None;
+    }
+    let separator = if event.ends_with("\r\n\r\n") {
+        "\r\n"
+    } else {
+        "\n"
+    };
+    let mut rewritten = String::new();
+    for line in event.lines() {
+        let line = line.trim_end_matches('\r');
+        if line.starts_with("event:") || line.starts_with("id:") {
+            rewritten.push_str(line);
+            rewritten.push_str(separator);
+        }
+    }
+    rewritten.push_str(&format!("data: {value}{separator}{separator}"));
+    Some(rewritten)
+}
+
+/// Rewrites overload `response.failed` events in a stream that is being
+/// forwarded (see [`rewrite_overload_failed_event`]); every other byte passes
+/// through unchanged and without delay. Only an event that may still turn out
+/// to be a failure is held until its separator arrives: one whose type is not
+/// yet known. An event whose data names another top-level type streams
+/// through as its bytes arrive, so a client that acts on a partial event
+/// (Codex dispatches a tool once its call is announced) sees it when it
+/// would have without the proxy.
+#[derive(Debug)]
+pub struct OverloadFailedRewriter {
+    pending: Vec<u8>,
+    /// The current event is known not to be a failure and is being passed
+    /// through as it arrives; `pending` then holds only the tail needed to
+    /// find its separator.
+    streaming_current: bool,
+    /// How much of `pending` (a held, incomplete event) is known to contain
+    /// no separator, so each chunk is searched only where a separator can
+    /// newly complete, not from the start of the held event again.
+    separator_free: usize,
+    /// The length `pending` had when [`partial_event_is_not_a_failure`] last
+    /// examined it (0 for an event not examined yet); see
+    /// [`Self::should_examine`].
+    examined_len: usize,
+    /// How many times a held partial event was examined (tests bound it).
+    #[cfg(test)]
+    examinations: usize,
+    retry_after_secs: u64,
+    rewritten: u32,
+}
+
+/// A held event at most this long is re-examined on every chunk; past it,
+/// only each time it has doubled (see [`OverloadFailedRewriter::should_examine`]).
+const EAGER_EXAMINE_BYTES: usize = 4096;
+
+/// Whether the start of an SSE event already shows that it is neither a
+/// `response.failed` nor an `error` event: the top-level `"type"` of its
+/// data names another event, and its `event:` line (if any) does not name a
+/// failure.
+///
+/// Only a positive answer lets the event stream through before its end, so
+/// every doubt answers `false` and the event is held until it is complete,
+/// where [`classify_responses_event`] parses it in full. The decision rests
+/// on what that full parse, and Codex, act on: the data's top-level
+/// `"type"` ([`top_level_type`]). A `"type"` nested in an output item, a
+/// content part or an error object says nothing about the event, and the
+/// `event:` line is not read by Codex at all, so trusting either would let
+/// an overload failure slip through unrewritten (or hold a normal event
+/// back). An `event:` line naming a failure still holds the event: it costs
+/// only a delay.
+fn partial_event_is_not_a_failure(partial: &[u8]) -> bool {
+    let text = String::from_utf8_lossy(partial);
+    let named = |kind: &str| !matches!(kind, "response.failed" | "error");
+    if let Some((first_line, _)) = text.split_once('\n') {
+        if let Some(name) = first_line.trim_end_matches('\r').strip_prefix("event:") {
+            if !named(name.trim()) {
+                return false;
+            }
+        }
+    }
+    let Some(data) = event_data(&text) else {
+        return false;
+    };
+    // Cheap prefilter: parse only once a `"type"` key can be present at all
+    // (an escaped spelling of the key is caught by the full parse instead).
+    if !data.contains("\"type\"") {
+        return false;
+    }
+    matches!(top_level_type(&data), TopLevelType::Kind(kind) if named(&kind))
+}
+
+/// What the members of a JSON object read so far say about its top-level
+/// `"type"` (see [`top_level_type`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum TopLevelType {
+    /// No top-level `"type"` member has been read in full (or the text is
+    /// not the start of a JSON object).
+    Unknown,
+    /// Exactly one top-level `"type"` member, with this string value.
+    Kind(String),
+    /// Exactly one top-level `"type"` member, whose value is not a string.
+    NotAString,
+    /// More than one top-level `"type"` member. `serde_json::Value` keeps the
+    /// last, while a typed parse such as Codex's `ResponsesStreamEvent`
+    /// rejects the event (`duplicate field`), so such an event has no one
+    /// type: the proxy treats it as none (see [`classify_responses_event`]).
+    Duplicate,
+}
+
+/// The top-level `"type"` of a JSON object of which only a prefix may have
+/// arrived yet, from the members read in full; see [`TopLevelType`]. A
+/// complete object gives the final answer, a prefix the answer so far.
+///
+/// The text is parsed with `serde_json`, members other than `"type"` skipped
+/// unread ([`serde::de::IgnoredAny`]), so nested objects, strings that
+/// contain `"type"`, and escapes (also in the key itself) are all handled
+/// as JSON defines them. Every member that has arrived is read, so a
+/// duplicate `"type"` already in the prefix is seen. Never panics: any text
+/// that is not (the start of) an object just ends the parse.
+fn top_level_type(json: &str) -> TopLevelType {
+    use serde::Deserializer as _;
+    use serde::de::{Error as _, IgnoredAny, MapAccess, Visitor};
+
+    /// Records the top-level `"type"` members in its slot; on a duplicate it
+    /// aborts the parse with an error, the only way a `serde_json` map
+    /// visit can end before the closing brace.
+    struct FindType<'slot>(&'slot mut TopLevelType);
+
+    impl<'de> Visitor<'de> for FindType<'_> {
+        type Value = ();
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("a JSON object")
+        }
+
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+            while let Some(key) = map.next_key::<std::borrow::Cow<'de, str>>()? {
+                if key != "type" {
+                    map.next_value::<IgnoredAny>()?;
+                    continue;
+                }
+                if *self.0 != TopLevelType::Unknown {
+                    *self.0 = TopLevelType::Duplicate;
+                    return Err(A::Error::custom("duplicate top-level type"));
+                }
+                // A value cut off by the end of the prefix fails here and
+                // leaves the slot `Unknown`.
+                *self.0 = match map.next_value::<serde_json::Value>()? {
+                    serde_json::Value::String(kind) => TopLevelType::Kind(kind),
+                    _ => TopLevelType::NotAString,
+                };
+            }
+            Ok(())
+        }
+    }
+
+    let mut found = TopLevelType::Unknown;
+    // A prefix always fails to parse (cut off, stopped at a duplicate, or
+    // not an object); the slot holds the answer either way.
+    let _ = serde_json::Deserializer::from_str(json).deserialize_map(FindType(&mut found));
+    found
+}
+
+impl OverloadFailedRewriter {
+    /// A rewriter that hands the agent `retry_after_secs`.
+    pub fn new(retry_after_secs: u64) -> Self {
+        Self {
+            pending: Vec::new(),
+            streaming_current: false,
+            separator_free: 0,
+            examined_len: 0,
+            #[cfg(test)]
+            examinations: 0,
+            retry_after_secs: retry_after_secs.max(1),
+            rewritten: 0,
+        }
+    }
+
+    /// Feed `chunk`; returns the bytes to forward now.
+    pub fn push(&mut self, chunk: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(chunk.len());
+        if self.streaming_current {
+            // Forward the chunk, keeping only enough of the event's tail to
+            // recognise a separator split across chunks.
+            let mut joined = std::mem::take(&mut self.pending);
+            let already_sent = joined.len();
+            joined.extend_from_slice(chunk);
+            match complete_event_len(&joined) {
+                Some(len) => {
+                    out.extend_from_slice(&joined[already_sent..len]);
+                    self.streaming_current = false;
+                    self.pending = joined[len..].to_vec();
+                    self.separator_free = 0;
+                    self.examined_len = 0;
+                }
+                None => {
+                    out.extend_from_slice(&joined[already_sent..]);
+                    let keep = joined.len().min(3);
+                    self.pending = joined[joined.len() - keep..].to_vec();
+                    return out;
+                }
+            }
+        } else {
+            self.pending.extend_from_slice(chunk);
+        }
+        // Forward every complete event. A separator can only newly complete
+        // within its length (4 bytes at most) of what was already searched.
+        let mut start = 0;
+        let mut search_from = self.separator_free.saturating_sub(3);
+        while let Some(len) = complete_event_len(&self.pending[search_from..]) {
+            let end = search_from + len;
+            let event = self.pending[start..end].to_vec();
+            self.forward(event, &mut out);
+            start = end;
+            search_from = end;
+            self.examined_len = 0;
+        }
+        if start > 0 {
+            self.pending.drain(..start);
+        }
+        self.separator_free = self.pending.len();
+        if !self.pending.is_empty()
+            && self.should_examine()
+            && partial_event_is_not_a_failure(&self.pending)
+        {
+            out.extend_from_slice(&self.pending);
+            let keep = self.pending.len().min(3);
+            self.pending = self.pending[self.pending.len() - keep..].to_vec();
+            self.streaming_current = true;
+            self.separator_free = 0;
+            self.examined_len = 0;
+        }
+        out
+    }
+
+    /// Whether the held partial event should be examined again now, which
+    /// records the examination.
+    ///
+    /// Examining parses the whole held event, so doing it on every chunk
+    /// would cost quadratic time in the size of an event whose type stays
+    /// unknown (a long data-only event whose top-level `"type"` comes last).
+    /// A small event is examined on every chunk; a larger one each time it
+    /// has doubled since its last examination, which keeps the total linear
+    /// and delays streaming it by at most its own length. Holding is always
+    /// safe: the event is classified in full once complete.
+    fn should_examine(&mut self) -> bool {
+        let len = self.pending.len();
+        if len <= EAGER_EXAMINE_BYTES || len >= self.examined_len.saturating_mul(2) {
+            self.examined_len = len;
+            #[cfg(test)]
+            {
+                self.examinations += 1;
+            }
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Flush whatever partial event remains at the end of the stream.
+    pub fn finish(&mut self) -> Vec<u8> {
+        let rest = std::mem::take(&mut self.pending);
+        let mut out = Vec::new();
+        if !rest.is_empty() && !self.streaming_current {
+            self.forward(rest, &mut out);
+        }
+        self.streaming_current = false;
+        self.separator_free = 0;
+        self.examined_len = 0;
+        out
+    }
+
+    fn forward(&mut self, event: Vec<u8>, out: &mut Vec<u8>) {
+        match std::str::from_utf8(&event)
+            .ok()
+            .and_then(|text| rewrite_overload_failed_event(text, self.retry_after_secs))
+        {
+            Some(rewritten) => {
+                self.rewritten += 1;
+                out.extend_from_slice(rewritten.as_bytes());
+            }
+            None => out.extend_from_slice(&event),
+        }
+    }
+
+    /// How many overload failures were rewritten.
+    pub fn rewritten(&self) -> u32 {
+        self.rewritten
+    }
+}
+
+/// What a [`FrameHoldBack`] does with one frame.
+#[derive(Debug, PartialEq, Eq)]
+pub enum FrameDecision<F> {
+    /// Keep holding (the frame was held).
+    Hold,
+    /// Forward these frames, in order.
+    Forward(Vec<F>),
+    /// The frame is an overload failure before any output: nothing of this
+    /// turn reached the agent. The caller retries ([`FrameHoldBack::discard`])
+    /// or, out of budget, hands it over ([`FrameHoldBack::release`]).
+    OverloadBeforeOutput(F),
+}
+
+/// The stream hold-back for a Responses-over-WebSocket turn, which arrives as
+/// one event per text frame rather than as an SSE byte stream. Same rule as
+/// [`StreamHoldBack`]: frames are held until the first one carrying model
+/// output (or a terminal one), or `byte_budget` bytes.
+#[derive(Debug)]
+pub struct FrameHoldBack<F> {
+    held: Vec<F>,
+    held_bytes: usize,
+    byte_budget: usize,
+    holding: bool,
+}
+
+impl<F> FrameHoldBack<F> {
+    /// A hold-back that is not holding (between turns).
+    pub fn idle(byte_budget: usize) -> Self {
+        Self {
+            held: Vec::new(),
+            held_bytes: 0,
+            byte_budget,
+            holding: false,
+        }
+    }
+
+    /// Start holding a new turn (its `response.create` was just sent).
+    pub fn start_turn(&mut self) {
+        self.held.clear();
+        self.held_bytes = 0;
+        self.holding = true;
+    }
+
+    /// Whether frames are being held.
+    pub fn is_holding(&self) -> bool {
+        self.holding
+    }
+
+    /// Decide about one frame of `len` bytes whose event is `kind`.
+    pub fn push(&mut self, frame: F, len: usize, kind: ResponsesEventKind) -> FrameDecision<F> {
+        if !self.holding {
+            return FrameDecision::Forward(vec![frame]);
+        }
+        match kind {
+            ResponsesEventKind::OverloadFailed => FrameDecision::OverloadBeforeOutput(frame),
+            ResponsesEventKind::Output | ResponsesEventKind::Terminal => {
+                FrameDecision::Forward(self.release(frame))
+            }
+            ResponsesEventKind::Other => {
+                self.held.push(frame);
+                self.held_bytes = self.held_bytes.saturating_add(len);
+                if self.held_bytes >= self.byte_budget {
+                    self.holding = false;
+                    FrameDecision::Forward(std::mem::take(&mut self.held))
+                } else {
+                    FrameDecision::Hold
+                }
+            }
+        }
+    }
+
+    /// Stop holding: the held frames followed by `last`.
+    pub fn release(&mut self, last: F) -> Vec<F> {
+        self.holding = false;
+        self.held_bytes = 0;
+        let mut frames = std::mem::take(&mut self.held);
+        frames.push(last);
+        frames
+    }
+
+    /// Drop the held frames of an attempt that is being retried, and keep
+    /// holding for the retry's answer.
+    pub fn discard(&mut self) {
+        self.held.clear();
+        self.held_bytes = 0;
+        self.holding = true;
+    }
+}
+
+/// The outcome of inspecting a whole, buffered Responses stream (the
+/// request-rewriting path buffers the provider's answer before relaying it).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BufferedStreamVerdict {
+    /// Retry: an overload failure came before any output.
+    RetryBeforeOutput,
+    /// Relay this stream (rewritten when it carried an overload failure, in
+    /// which case `rewritten` is non-zero).
+    Relay { sse: String, rewritten: u32 },
+}
+
+/// Apply the hold-back and the rewrite to a buffered Responses stream, so the
+/// request-rewriting path makes the same decisions the MITM path makes while
+/// streaming. `retry_allowed` is false once the retry budget is spent: a
+/// pre-output overload is then relayed with a retry delay instead.
+pub fn inspect_buffered_stream(
+    sse: &str,
+    hold_back_bytes: usize,
+    retry_after_secs: u64,
+    retry_allowed: bool,
+) -> BufferedStreamVerdict {
+    let mut hold_back = StreamHoldBack::new(hold_back_bytes);
+    let mut verdict = hold_back.push(sse.as_bytes());
+    if verdict == HoldBackVerdict::Holding {
+        verdict = hold_back.finish();
+    }
+    if verdict == HoldBackVerdict::OverloadBeforeOutput && retry_allowed {
+        return BufferedStreamVerdict::RetryBeforeOutput;
+    }
+    let mut rewriter = OverloadFailedRewriter::new(retry_after_secs);
+    let mut out = rewriter.push(sse.as_bytes());
+    out.extend(rewriter.finish());
+    BufferedStreamVerdict::Relay {
+        sse: String::from_utf8(out).unwrap_or_else(|_| sse.to_string()),
+        rewritten: rewriter.rewritten(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn event(kind: &str, extra: serde_json::Value) -> String {
+        let mut value = serde_json::json!({"type": kind});
+        if let (Some(target), Some(extra)) = (value.as_object_mut(), extra.as_object()) {
+            for (key, field) in extra {
+                target.insert(key.clone(), field.clone());
+            }
+        }
+        format!("event: {kind}\ndata: {value}\n\n")
+    }
+
+    fn overload_failed() -> String {
+        event(
+            "response.failed",
+            serde_json::json!({"response": {"id": "r", "status": "failed",
+                "error": {"code": SERVER_IS_OVERLOADED, "message": "busy"}}}),
+        )
+    }
+
+    fn created() -> String {
+        event(
+            "response.created",
+            serde_json::json!({"response": {"id": "r"}}),
+        )
+    }
+
+    fn text_delta() -> String {
+        event(
+            "response.output_text.delta",
+            serde_json::json!({"delta": "hi"}),
+        )
+    }
+
+    /// The 503 overload is recognised by its body, with or without
+    /// `Retry-After`; other 503s and the non-transient classes are not.
+    #[test]
+    fn recognises_only_the_overload_error_response() {
+        let overload = br#"{"error":{"code":"server_is_overloaded","message":"busy"}}"#;
+        assert!(is_overload_error_response(503, overload));
+        assert!(!is_overload_error_response(500, overload));
+        assert!(!is_overload_error_response(
+            503,
+            br#"{"error":{"message":"down"}}"#
+        ));
+        for code in [
+            "context_length_exceeded",
+            "insufficient_quota",
+            "credit_balance_exhausted",
+            "organization_spend_limit_exceeded",
+            "project_spend_limit_exceeded",
+            "usage_not_included",
+            "usage_limit_reached",
+            "cyber_policy",
+            "invalid_request",
+        ] {
+            let body = format!(r#"{{"error":{{"code":"{code}"}}}}"#);
+            for status in [400, 403, 429, 503] {
+                assert!(
+                    !is_overload_error_response(status, body.as_bytes()),
+                    "{status} {code}"
+                );
+            }
+        }
+    }
+
+    /// Backoff doubles from the first wait, and the budget ends the retries
+    /// with a hand-off delay equal to the wait that would have come next.
+    #[test]
+    fn retry_backs_off_exponentially_within_the_budget() {
+        let policy = OverloadPolicy {
+            budget_ms: 7_000,
+            initial_backoff_ms: 1_000,
+            ..OverloadPolicy::default()
+        };
+        let mut retry = OverloadRetry::new(policy);
+        assert_eq!(retry.next_wait(), Some(Duration::from_secs(1)));
+        assert_eq!(retry.next_wait(), Some(Duration::from_secs(2)));
+        assert_eq!(retry.next_wait(), Some(Duration::from_secs(4)));
+        assert_eq!(
+            retry.next_wait(),
+            None,
+            "8s more would exceed the 7s budget"
+        );
+        assert_eq!(retry.attempts(), 3);
+        assert_eq!(retry.waited(), Duration::from_secs(7));
+        assert_eq!(retry.handoff_retry_after_secs(), 8);
+    }
+
+    /// The attempt cap ends retries even when the budget would allow more.
+    #[test]
+    fn retry_honours_the_attempt_cap() {
+        let policy = OverloadPolicy {
+            budget_ms: u64::MAX,
+            initial_backoff_ms: 1,
+            max_backoff_ms: 1,
+            max_attempts: 2,
+            ..OverloadPolicy::default()
+        };
+        let mut retry = OverloadRetry::new(policy);
+        assert!(retry.next_wait().is_some());
+        assert!(retry.next_wait().is_some());
+        assert!(retry.next_wait().is_none());
+        assert_eq!(
+            retry.handoff_retry_after_secs(),
+            1,
+            "never hands off a zero delay"
+        );
+    }
+
+    /// Output events end the hold-back; lifecycle events do not.
+    #[test]
+    fn classify_events() {
+        assert_eq!(
+            classify_responses_event(&created()),
+            ResponsesEventKind::Other
+        );
+        assert_eq!(
+            classify_responses_event(&text_delta()),
+            ResponsesEventKind::Output
+        );
+        assert_eq!(
+            classify_responses_event(&overload_failed()),
+            ResponsesEventKind::OverloadFailed
+        );
+        let message_added = event(
+            "response.output_item.added",
+            serde_json::json!({"item": {"type": "message"}}),
+        );
+        assert_eq!(
+            classify_responses_event(&message_added),
+            ResponsesEventKind::Other
+        );
+        let message_done = event(
+            "response.output_item.done",
+            serde_json::json!({"item": {"type": "message", "content": [{"text": "hi"}]}}),
+        );
+        assert_eq!(
+            classify_responses_event(&message_done),
+            ResponsesEventKind::Output,
+            "a message completed without deltas still carries its text"
+        );
+        let tool_added = event(
+            "response.output_item.added",
+            serde_json::json!({"item": {"type": "function_call"}}),
+        );
+        assert_eq!(
+            classify_responses_event(&tool_added),
+            ResponsesEventKind::Output
+        );
+        let quota = event(
+            "response.failed",
+            serde_json::json!({"response": {"error": {"code": "insufficient_quota"}}}),
+        );
+        assert_eq!(
+            classify_responses_event(&quota),
+            ResponsesEventKind::Terminal
+        );
+        assert_eq!(
+            classify_responses_event("data: [DONE]\n\n"),
+            ResponsesEventKind::Terminal
+        );
+    }
+
+    /// An overload before output is caught even when it arrives split across
+    /// chunks; output before it releases the stream instead.
+    #[test]
+    fn hold_back_catches_pre_output_overload_across_chunks() {
+        let stream = format!("{}{}", created(), overload_failed());
+        let mut hold_back = StreamHoldBack::new(DEFAULT_HOLD_BACK_BYTES);
+        let (first, second) = stream.as_bytes().split_at(stream.len() / 2 + 3);
+        assert_eq!(hold_back.push(first), HoldBackVerdict::Holding);
+        assert_eq!(
+            hold_back.push(second),
+            HoldBackVerdict::OverloadBeforeOutput
+        );
+
+        let mut hold_back = StreamHoldBack::new(DEFAULT_HOLD_BACK_BYTES);
+        let stream = format!("{}{}{}", created(), text_delta(), overload_failed());
+        assert_eq!(hold_back.push(stream.as_bytes()), HoldBackVerdict::Release);
+    }
+
+    /// The byte budget releases a stream that never shows output.
+    #[test]
+    fn hold_back_releases_at_the_byte_budget() {
+        let mut hold_back = StreamHoldBack::new(16);
+        assert_eq!(
+            hold_back.push(created().as_bytes()),
+            HoldBackVerdict::Release
+        );
+        let mut hold_back = StreamHoldBack::new(DEFAULT_HOLD_BACK_BYTES);
+        assert_eq!(
+            hold_back.push(created().as_bytes()),
+            HoldBackVerdict::Holding
+        );
+        assert_eq!(hold_back.finish(), HoldBackVerdict::Release);
+    }
+
+    /// The rewrite adds a retry delay to the overload failure only, keeps a
+    /// delay the provider supplied, and passes other bytes through verbatim.
+    #[test]
+    fn rewriter_adds_retry_after_to_overload_failures_only() {
+        let stream = format!("{}{}{}", created(), text_delta(), overload_failed());
+        let mut rewriter = OverloadFailedRewriter::new(3);
+        let mut out = Vec::new();
+        for chunk in stream.as_bytes().chunks(7) {
+            out.extend(rewriter.push(chunk));
+        }
+        out.extend(rewriter.finish());
+        let out = String::from_utf8(out).unwrap();
+        assert!(out.starts_with(&format!("{}{}", created(), text_delta())));
+        assert_eq!(rewriter.rewritten(), 1);
+        let failed = out.split("\n\n").find(|e| e.contains("response.failed")).unwrap();
+        let data: serde_json::Value =
+            serde_json::from_str(failed.lines().find_map(|l| l.strip_prefix("data: ")).unwrap())
+                .unwrap();
+        assert_eq!(data["response"]["error"]["headers"]["retry-after"], "3");
+        assert_eq!(data["response"]["error"]["code"], RETRYABLE_HANDOFF_CODE);
+        assert_eq!(
+            data["response"]["error"]["message"], "busy",
+            "the provider message is kept"
+        );
+
+        let provided = event(
+            "response.failed",
+            serde_json::json!({"response": {"error": {"code": SERVER_IS_OVERLOADED,
+                "headers": {"Retry-After": "9"}}}}),
+        );
+        let rewritten = rewrite_overload_failed_event(&provided, 3).unwrap();
+        assert!(rewritten.contains(r#""Retry-After":"9""#), "{rewritten}");
+        assert!(!rewritten.contains(r#""retry-after":"3""#), "{rewritten}");
+
+        let quota = event(
+            "response.failed",
+            serde_json::json!({"response": {"error": {"code": "insufficient_quota"}}}),
+        );
+        assert_eq!(rewrite_overload_failed_event(&quota, 3), None);
+    }
+
+    /// The WebSocket hold-back holds lifecycle frames, releases them with the
+    /// first output frame, and reports a pre-output overload for retry.
+    #[test]
+    fn frame_hold_back_matches_the_stream_rules() {
+        let mut hold_back = FrameHoldBack::idle(DEFAULT_HOLD_BACK_BYTES);
+        assert_eq!(
+            hold_back.push("idle", 4, ResponsesEventKind::Other),
+            FrameDecision::Forward(vec!["idle"])
+        );
+        hold_back.start_turn();
+        assert_eq!(
+            hold_back.push("created", 7, ResponsesEventKind::Other),
+            FrameDecision::Hold
+        );
+        assert_eq!(
+            hold_back.push("failed", 6, ResponsesEventKind::OverloadFailed),
+            FrameDecision::OverloadBeforeOutput("failed")
+        );
+        hold_back.discard();
+        assert!(hold_back.is_holding());
+        assert_eq!(
+            hold_back.push("created2", 8, ResponsesEventKind::Other),
+            FrameDecision::Hold
+        );
+        assert_eq!(
+            hold_back.push("delta", 5, ResponsesEventKind::Output),
+            FrameDecision::Forward(vec!["created2", "delta"])
+        );
+        assert!(!hold_back.is_holding());
+        assert_eq!(
+            hold_back.push("late-failure", 12, ResponsesEventKind::OverloadFailed),
+            FrameDecision::Forward(vec!["late-failure"]),
+            "after output the caller rewrites instead of retrying"
+        );
+
+        let mut small = FrameHoldBack::idle(4);
+        small.start_turn();
+        assert_eq!(
+            small.push("created", 7, ResponsesEventKind::Other),
+            FrameDecision::Forward(vec!["created"])
+        );
+    }
+
+    /// A wrapped WebSocket overload error is recognised and given a delay in
+    /// the place Codex reads it; other wrapped errors are left alone.
+    #[test]
+    fn wrapped_websocket_overload_error() {
+        let mut overload = serde_json::json!({"type": "error", "status": 503,
+            "error": {"type": "server_error", "code": SERVER_IS_OVERLOADED, "message": "busy"}});
+        assert_eq!(
+            classify_responses_event_value(&overload),
+            ResponsesEventKind::OverloadFailed
+        );
+        assert!(make_overload_event_retryable(&mut overload, 4));
+        assert_eq!(overload["error"]["headers"]["retry-after"], "4");
+        assert_eq!(overload["error"]["code"], RETRYABLE_HANDOFF_CODE);
+        assert_eq!(
+            overload["status"], 503,
+            "the status Codex maps it to is kept"
+        );
+        let mut quota = serde_json::json!({"type": "error", "status": 429,
+            "error": {"code": "insufficient_quota"}});
+        assert_eq!(
+            classify_responses_event_value(&quota),
+            ResponsesEventKind::Terminal
+        );
+        assert!(!make_overload_event_retryable(&mut quota, 4));
+        assert!(quota["error"].get("headers").is_none());
+    }
+
+    /// The `503` hand-off body: the overload becomes a retryable server error
+    /// with a delay and the provider's message; other bodies are not touched.
+    #[test]
+    fn retryable_overload_error_body_rewrites_only_the_overload() {
+        let body =
+            br#"{"error":{"code":"server_is_overloaded","type":"server_error","message":"busy"}}"#;
+        let rewritten: serde_json::Value =
+            serde_json::from_slice(&retryable_overload_error_body(body, 2).unwrap()).unwrap();
+        assert_eq!(rewritten["error"]["code"], RETRYABLE_HANDOFF_CODE);
+        assert_eq!(rewritten["error"]["message"], "busy");
+        assert_eq!(rewritten["error"]["headers"]["retry-after"], "2");
+        assert!(!is_overload_error_response(
+            503,
+            &serde_json::to_vec(&rewritten).unwrap()
+        ));
+        assert_eq!(
+            retryable_overload_error_body(br#"{"error":{"code":"insufficient_quota"}}"#, 2),
+            None
+        );
+    }
+
+    /// An event whose data names a type other than a failure is forwarded as
+    /// its bytes arrive, separators split across chunks included; an event
+    /// whose type is not known yet, or that is a failure, waits for its end.
+    #[test]
+    fn rewriter_streams_partial_events_that_cannot_be_failures() {
+        let mut rewriter = OverloadFailedRewriter::new(1);
+        let announced = "event: response.output_item.added\n";
+        assert!(
+            rewriter.push(announced.as_bytes()).is_empty(),
+            "the event line alone does not decide: Codex reads the data's type"
+        );
+        let data = concat!(
+            "data: {\"type\":\"response.output_item.added\",",
+            "\"item\":{\"type\":\"function_call\"}}"
+        );
+        assert_eq!(
+            rewriter.push(data.as_bytes()),
+            [announced, data].concat().as_bytes(),
+            "forwarded once the data's type is known"
+        );
+        assert_eq!(rewriter.push(b"\n"), b"\n");
+        let failure = overload_failed();
+        let mut out = rewriter.push(b"\n");
+        assert_eq!(out, b"\n", "the separator ends the streamed event");
+        let (head, tail) = failure.split_at(10);
+        assert!(
+            rewriter.push(head.as_bytes()).is_empty(),
+            "an unknown event waits"
+        );
+        out = rewriter.push(tail.as_bytes());
+        let out = String::from_utf8(out).unwrap();
+        assert!(out.contains(RETRYABLE_HANDOFF_CODE), "{out}");
+        assert_eq!(rewriter.rewritten(), 1);
+
+        let data_only = "data: {\"type\":\"response.output_text.delta\",\"delta\":\"x";
+        let mut rewriter = OverloadFailedRewriter::new(1);
+        assert_eq!(rewriter.push(data_only.as_bytes()), data_only.as_bytes());
+        assert_eq!(rewriter.push(b"\"}\n\n"), b"\"}\n\n");
+        assert!(rewriter.finish().is_empty());
+    }
+
+    /// A data-only overload `response.failed` (no `event:` line) whose JSON
+    /// carries nested `"type"` keys before its top-level one is held until
+    /// its end and rewritten: a nested `"type"` naming something else (an
+    /// output item, the error object) must not let it stream through
+    /// unrewritten.
+    #[test]
+    fn rewriter_holds_data_only_failure_with_nested_types_first() {
+        let failure = concat!(
+            "data: {\"response\":{\"id\":\"r\",\"status\":\"failed\",",
+            "\"output\":[{\"type\":\"message\",\"content\":[{\"type\":\"output_text\"}]}],",
+            "\"error\":{\"type\":\"server_error\",\"code\":\"server_is_overloaded\",",
+            "\"message\":\"busy\"}},\"type\":\"response.failed\"}\n\n"
+        );
+        let split = failure.find(",\"type\":\"response.failed\"").expect("top-level type");
+        for at in [split, split + 3, split + 12, failure.len() - 3] {
+            let (head, tail) = failure.split_at(at);
+            let mut rewriter = OverloadFailedRewriter::new(2);
+            assert!(
+                rewriter.push(head.as_bytes()).is_empty(),
+                "a data-only event whose top-level type is not known yet waits (split at {at})"
+            );
+            let out = String::from_utf8(rewriter.push(tail.as_bytes())).unwrap();
+            assert!(out.contains(RETRYABLE_HANDOFF_CODE), "split at {at}: {out}");
+            assert!(out.contains(r#""retry-after":"2""#), "split at {at}: {out}");
+            assert!(!out.contains(SERVER_IS_OVERLOADED), "split at {at}: {out}");
+            assert_eq!(rewriter.rewritten(), 1, "split at {at}");
+        }
+    }
+
+    /// The converse: a data-only normal event whose nested `"type"` names a
+    /// failure (`"error"`) before its top-level `"type"` streams through as
+    /// soon as the top-level type is known, and is not rewritten.
+    #[test]
+    fn rewriter_streams_data_only_output_with_nested_failure_type() {
+        let head = concat!(
+            "data: {\"item\":{\"type\":\"error\",\"payload\":{\"type\":\"response.failed\"}},",
+            "\"type\":\"response.output_item.added\",\"output_index\":0"
+        );
+        let mut rewriter = OverloadFailedRewriter::new(1);
+        assert_eq!(
+            rewriter.push(head.as_bytes()),
+            head.as_bytes(),
+            "forwarded once its top-level type is known"
+        );
+        assert_eq!(rewriter.push(b"}\n\n"), b"}\n\n");
+        assert!(rewriter.finish().is_empty());
+        assert_eq!(rewriter.rewritten(), 0);
+    }
+
+    /// Malformed or non-JSON data-only events are never streamed early on a
+    /// guess and pass through unchanged once complete.
+    #[test]
+    fn rewriter_passes_malformed_data_only_events_through_unchanged() {
+        for event in [
+            "data: {\"type\" \"response.output_text.delta\", oops}\n\n",
+            "data: {\"type\":}\n\n",
+            "data: not json \"type\":\"x\"\n\n",
+            "data: [\"type\",\"response.failed\"]\n\n",
+        ] {
+            let (head, tail) = event.split_at(event.len() - 2);
+            let mut rewriter = OverloadFailedRewriter::new(1);
+            let mut out = rewriter.push(head.as_bytes());
+            out.extend(rewriter.push(tail.as_bytes()));
+            out.extend(rewriter.finish());
+            assert_eq!(String::from_utf8(out).unwrap(), event);
+            assert_eq!(rewriter.rewritten(), 0, "{event}");
+        }
+    }
+
+    /// The top-level type of a possibly truncated JSON object.
+    #[test]
+    fn top_level_type_of_partial_json() {
+        let kind = |text: &str| TopLevelType::Kind(text.to_string());
+        assert_eq!(top_level_type(r#"{"type":"a""#), kind("a"));
+        assert_eq!(
+            top_level_type(r#"{"x":{"type":"n"},"type":"top","#),
+            kind("top")
+        );
+        assert_eq!(
+            top_level_type(r#"{"x":"\"type\":\"s\"","type":"t"}"#),
+            kind("t"),
+            "a \"type\" inside a string value is not a key"
+        );
+        assert_eq!(
+            top_level_type(r#"{"type":"response.failed"}"#),
+            kind("response.failed")
+        );
+        assert_eq!(
+            top_level_type(r#"{"type":"escaped"}"#),
+            kind("escaped"),
+            "an escaped key is the key JSON defines"
+        );
+        assert_eq!(
+            top_level_type(r#"{"type":"a","x":{"type":"c"}"#),
+            kind("a"),
+            "a nested type is no duplicate"
+        );
+        assert_eq!(
+            top_level_type(r#"{"x":{"type":"n"},"ty"#),
+            TopLevelType::Unknown
+        );
+        assert_eq!(top_level_type(r#"{"type":"partial"#), TopLevelType::Unknown);
+        assert_eq!(top_level_type(r#"{"type":3}"#), TopLevelType::NotAString);
+        assert_eq!(top_level_type("[1,2]"), TopLevelType::Unknown);
+        assert_eq!(top_level_type(""), TopLevelType::Unknown);
+        assert_eq!(top_level_type("\u{0}{\"type"), TopLevelType::Unknown);
+        assert_eq!(
+            top_level_type(r#"{"type":"a","x":1,"type":"b"}"#),
+            TopLevelType::Duplicate
+        );
+        assert_eq!(
+            top_level_type(r#"{"type":"a","x":{"type":"c"},"type":"b"#),
+            TopLevelType::Duplicate,
+            "a duplicate key is one before its value arrives"
+        );
+        assert_eq!(
+            top_level_type(r#"{"type":3,"type":"response.failed"}"#),
+            TopLevelType::Duplicate
+        );
+    }
+
+    /// Feed `event` to a fresh rewriter in two chunks split at `at` (or
+    /// whole when `at` is `None`); the bytes forwarded overall, and how many
+    /// failures were rewritten.
+    fn rewrite_split(event: &str, at: Option<usize>) -> (Vec<u8>, u32) {
+        let mut rewriter = OverloadFailedRewriter::new(2);
+        let mut out = match at {
+            Some(at) => {
+                let (head, tail) = event.as_bytes().split_at(at);
+                let mut out = rewriter.push(head);
+                out.extend(rewriter.push(tail));
+                out
+            }
+            None => rewriter.push(event.as_bytes()),
+        };
+        out.extend(rewriter.finish());
+        (out, rewriter.rewritten())
+    }
+
+    /// Whatever the chunking, an event is forwarded as it is when it arrives
+    /// whole: the early streaming decision never contradicts the decision on
+    /// the complete event. Covers every split point of the events whose
+    /// partial and complete readings could differ.
+    #[test]
+    fn rewriter_output_does_not_depend_on_chunking() {
+        let overload = concat!(
+            "\"response\":{\"id\":\"r\",\"status\":\"failed\",",
+            "\"error\":{\"code\":\"server_is_overloaded\",\"message\":\"busy\"}}"
+        );
+        let events = [
+            // Nested types before the top-level one, both ways round.
+            format!(
+                "data: {{\"output\":[{{\"type\":\"message\"}}],{overload},\"type\":\"response.failed\"}}\n\n"
+            ),
+            concat!(
+                "data: {\"item\":{\"type\":\"error\"},",
+                "\"type\":\"response.output_item.added\"}\n\n"
+            )
+            .to_string(),
+            // An `event:` line contradicting the data's type, both ways round.
+            format!(
+                "event: response.output_text.delta\ndata: {{\"type\":\"response.failed\",{overload}}}\n\n"
+            ),
+            "event: error\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"x\"}\n\n"
+                .to_string(),
+            // Duplicate top-level types, a failure first or last.
+            format!(
+                "data: {{\"type\":\"response.output_text.delta\",\"delta\":\"x\",{overload},\"type\":\"response.failed\"}}\n\n"
+            ),
+            format!(
+                "data: {{\"type\":\"response.failed\",{overload},\"type\":\"response.output_text.delta\"}}\n\n"
+            ),
+            format!("data: {{\"type\":\"response.failed\",{overload}}}\r\n\r\n"),
+        ];
+        for event in &events {
+            let whole = rewrite_split(event, None);
+            for at in 1..event.len() {
+                assert_eq!(
+                    rewrite_split(event, Some(at)),
+                    whole,
+                    "split at {at} of {event:?}"
+                );
+            }
+        }
+    }
+
+    /// An `event:` line is not what Codex reads, so it cannot release an
+    /// event whose data is an overload failure: the failure is rewritten.
+    #[test]
+    fn rewriter_rewrites_failure_under_a_misleading_event_line() {
+        let failure = concat!(
+            "event: response.output_text.delta\n",
+            "data: {\"type\":\"response.failed\",\"response\":{\"id\":\"r\",",
+            "\"status\":\"failed\",\"error\":{\"code\":\"server_is_overloaded\",",
+            "\"message\":\"busy\"}}}\n\n"
+        );
+        let mut rewriter = OverloadFailedRewriter::new(2);
+        let (head, tail) = failure.split_at(failure.find("data:").expect("data line"));
+        assert!(
+            rewriter.push(head.as_bytes()).is_empty(),
+            "an event line alone does not release the event"
+        );
+        let out = String::from_utf8(rewriter.push(tail.as_bytes())).unwrap();
+        assert!(out.contains(RETRYABLE_HANDOFF_CODE), "{out}");
+        assert!(!out.contains(SERVER_IS_OVERLOADED), "{out}");
+        assert_eq!(rewriter.rewritten(), 1);
+    }
+
+    /// Duplicate top-level `"type"` members: `Value` keeps the last, the
+    /// streaming check sees the first, and a typed parse like Codex's
+    /// rejects the event. Such an event is classified as nothing and
+    /// forwarded unchanged however it is chunked, so neither reading can
+    /// make the proxy forward a failure it would otherwise rewrite.
+    #[test]
+    fn duplicate_top_level_type_is_no_event_kind() {
+        #[derive(serde::Deserialize)]
+        #[allow(dead_code)]
+        struct Typed {
+            #[serde(rename = "type")]
+            kind: String,
+        }
+        let event = concat!(
+            "data: {\"type\":\"response.output_text.delta\",\"delta\":\"x\",",
+            "\"response\":{\"error\":{\"code\":\"server_is_overloaded\"}},",
+            "\"type\":\"response.failed\"}\n\n"
+        );
+        let data = event_data(event).expect("data");
+        assert!(
+            serde_json::from_str::<Typed>(&data).is_err(),
+            "a typed parse rejects the duplicate"
+        );
+        assert_eq!(
+            classify_responses_event_value(&serde_json::from_str(&data).unwrap()),
+            ResponsesEventKind::OverloadFailed,
+            "Value alone would read the last type"
+        );
+        assert_eq!(classify_responses_event(event), ResponsesEventKind::Other);
+        assert_eq!(rewrite_overload_failed_event(event, 1), None);
+        for at in [None, Some(30), Some(event.len() - 3)] {
+            assert_eq!(rewrite_split(event, at), (event.as_bytes().to_vec(), 0));
+        }
+    }
+
+    /// A long held event is not re-parsed on every chunk: past a small size
+    /// it is examined only each time it doubles, and the separator search
+    /// resumes where it stopped, so a megabyte arriving in tiny chunks costs
+    /// linear time. The event is still rewritten once complete.
+    #[test]
+    fn rewriter_examines_a_long_held_event_a_bounded_number_of_times() {
+        let padding = "x".repeat(1 << 20);
+        let event = format!(
+            "data: {{\"pad\":\"{padding}\",\"response\":{{\"error\":{{\"code\":\"server_is_overloaded\"}}}},\"type\":\"response.failed\"}}\n\n"
+        );
+        let chunk = 64;
+        let mut rewriter = OverloadFailedRewriter::new(2);
+        let mut out = Vec::new();
+        for piece in event.as_bytes().chunks(chunk) {
+            out.extend(rewriter.push(piece));
+        }
+        out.extend(rewriter.finish());
+        let out = String::from_utf8(out).unwrap();
+        assert!(out.contains(RETRYABLE_HANDOFF_CODE));
+        assert_eq!(rewriter.rewritten(), 1);
+        // Every chunk up to the eager size, then once per doubling.
+        let eager = EAGER_EXAMINE_BYTES / chunk + 1;
+        let doublings = (event.len() / EAGER_EXAMINE_BYTES).ilog2() as usize + 2;
+        assert!(
+            rewriter.examinations <= eager + doublings,
+            "{} examinations of a {}-byte event",
+            rewriter.examinations,
+            event.len()
+        );
+    }
+
+    /// The buffered inspection makes the same three decisions as streaming.
+    #[test]
+    fn buffered_inspection_matches_streaming_decisions() {
+        let before = format!("{}{}", created(), overload_failed());
+        assert_eq!(
+            inspect_buffered_stream(&before, DEFAULT_HOLD_BACK_BYTES, 2, true),
+            BufferedStreamVerdict::RetryBeforeOutput
+        );
+        match inspect_buffered_stream(&before, DEFAULT_HOLD_BACK_BYTES, 2, false) {
+            BufferedStreamVerdict::Relay { sse, rewritten } => {
+                assert_eq!(rewritten, 1);
+                assert!(sse.contains(r#""retry-after":"2""#));
+            }
+            other => panic!("expected a relay, got {other:?}"),
+        }
+        let after = format!("{}{}{}", created(), text_delta(), overload_failed());
+        match inspect_buffered_stream(&after, DEFAULT_HOLD_BACK_BYTES, 2, true) {
+            BufferedStreamVerdict::Relay { rewritten, .. } => assert_eq!(rewritten, 1),
+            other => panic!("expected a relay, got {other:?}"),
+        }
+        let clean = format!("{}{}", created(), text_delta());
+        assert_eq!(
+            inspect_buffered_stream(&clean, DEFAULT_HOLD_BACK_BYTES, 2, true),
+            BufferedStreamVerdict::Relay {
+                sse: clean.clone(),
+                rewritten: 0
+            }
+        );
+    }
+}

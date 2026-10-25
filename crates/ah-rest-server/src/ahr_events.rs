@@ -18,11 +18,7 @@
 //! recorder process) to avoid cross-process coordination.
 
 use ah_core::EventStoragePolicy;
-use ah_recorder::format::{
-    EVENT_TAG_AGENT_MESSAGE, EVENT_TAG_FILE_MODIFICATION, EVENT_TAG_LINK_SPANS,
-    EVENT_TAG_SESSION_INFO, EVENT_TAG_SUB_AGENT_START, EVENT_TAG_TOOL_EXECUTION,
-    EVENT_TAG_USER_MESSAGE, RecAgentEvent, Record,
-};
+use ah_recorder::format::{EVENT_TAG_SESSION_INFO, RecAgentEvent, Record, session_event_kind_tag};
 use ah_recorder::reader::AhrReader;
 use ah_recorder::writer::{AhrWriter, WriterConfig, now_ns};
 use ah_rest_api_contract::SessionEvent;
@@ -457,6 +453,38 @@ impl AhrEventWriterRegistry {
         }
     }
 
+    /// Empty a session's `events.ahr` so its recording can be uploaded again
+    /// from the first frame (Fleet-Session-Archive.md §3, "The key": a
+    /// re-import truncates the recording).
+    ///
+    /// Under the session's events lock, the cached writer is dropped first
+    /// (its buffered records are flushed into the file about to go, never
+    /// into the new one), then the file is removed; the next append opens a
+    /// fresh writer on a new file. Not gated on the storage policy, like
+    /// [`Self::write_raw_record`], which the upload writes through. A missing
+    /// file is not an error.
+    pub fn truncate_session(&self, session_id: &str) -> Result<()> {
+        let _file_lock = self.lock_session_events(session_id)?;
+        let removed = self
+            .writers
+            .lock()
+            .map_err(|e| anyhow::anyhow!("AHR writer registry lock poisoned: {}", e))?
+            .remove(session_id);
+        drop(removed);
+        let events_path = events_ahr_path(&self.recordings_dir, session_id);
+        match std::fs::remove_file(&events_path) {
+            Ok(()) => {
+                debug!(session_id = %session_id, "Truncated AHR events for a re-import");
+                Ok(())
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(anyhow::Error::new(error).context(format!(
+                "removing {} for a re-import",
+                events_path.display()
+            ))),
+        }
+    }
+
     /// Remove and finalize the writer for a session (e.g., when session completes).
     pub fn finalize_session(&self, session_id: &str) {
         if !self.policy.writes_to_ahr() {
@@ -474,48 +502,6 @@ impl AhrEventWriterRegistry {
                 debug!(session_id = %session_id, "Finalized AHR events writer");
             }
         }
-    }
-}
-
-/// Map a `SessionEvent` variant to an AHR event kind tag.
-fn session_event_kind_tag(event: &SessionEvent) -> u8 {
-    match event {
-        SessionEvent::Thought(_) => EVENT_TAG_AGENT_MESSAGE,
-        SessionEvent::ToolUse(_) => EVENT_TAG_TOOL_EXECUTION,
-        SessionEvent::ToolResult(_) => EVENT_TAG_TOOL_EXECUTION,
-        SessionEvent::FileEdit(_) => EVENT_TAG_FILE_MODIFICATION,
-        SessionEvent::FileRead(_) => EVENT_TAG_FILE_MODIFICATION,
-        SessionEvent::UserInput(_) => EVENT_TAG_USER_MESSAGE,
-        SessionEvent::Status(_) => EVENT_TAG_SESSION_INFO,
-        SessionEvent::Log(_) => EVENT_TAG_AGENT_MESSAGE,
-        SessionEvent::Error(_) => EVENT_TAG_AGENT_MESSAGE,
-        SessionEvent::Diff(_) => EVENT_TAG_FILE_MODIFICATION,
-        SessionEvent::Plan(_) => EVENT_TAG_AGENT_MESSAGE,
-        SessionEvent::TurnComplete(_) => EVENT_TAG_SESSION_INFO,
-        SessionEvent::Workspace(_) => EVENT_TAG_SESSION_INFO,
-        SessionEvent::SubAgent(_) => EVENT_TAG_SUB_AGENT_START,
-        SessionEvent::Delegation(_) => EVENT_TAG_SUB_AGENT_START,
-        SessionEvent::Orchestration(_) => EVENT_TAG_SESSION_INFO,
-        SessionEvent::LlmRequest(_) => EVENT_TAG_AGENT_MESSAGE,
-        SessionEvent::ContextFiles(_) => EVENT_TAG_AGENT_MESSAGE,
-        SessionEvent::FleetFence(_) | SessionEvent::FleetHost(_) => EVENT_TAG_SESSION_INFO,
-        SessionEvent::SessionStarted(_)
-        | SessionEvent::SessionAwaitingInput(_)
-        | SessionEvent::SessionResumed(_)
-        | SessionEvent::SessionEnded(_)
-        | SessionEvent::ProxyCredentialRotated(_)
-        | SessionEvent::ProxyRateLimitAbsorbed(_)
-        | SessionEvent::DispatcherRestarted(_)
-        | SessionEvent::AntiHaltingResumeConfirmed(_)
-        | SessionEvent::SessionLeadershipMigrated(_)
-        | SessionEvent::AgentQuestion(_)
-        | SessionEvent::Participant(_)
-        | SessionEvent::ContextInjection(_)
-        | SessionEvent::LoginRequired(_)
-        | SessionEvent::SessionWaitingForRateLimitReset(_)
-        | SessionEvent::SessionRateLimitWaitCompleted(_)
-        | SessionEvent::SessionAccountSwitched(_) => EVENT_TAG_SESSION_INFO,
-        SessionEvent::LinkSpans(_) => EVENT_TAG_LINK_SPANS,
     }
 }
 
@@ -800,6 +786,9 @@ mod tests {
     use std::io::Write;
 
     use super::*;
+    use ah_recorder::format::{
+        EVENT_TAG_AGENT_MESSAGE, EVENT_TAG_TOOL_EXECUTION, EVENT_TAG_USER_MESSAGE,
+    };
     use ah_rest_api_contract::{SessionEvent, SessionStatus};
     use tempfile::TempDir;
 

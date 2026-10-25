@@ -184,6 +184,17 @@ pub struct AgentLaunchConfig {
     /// [`Self::passthrough_args`] find it ([`crate::resumed_session`]).
     /// Adapters of agents that cannot resume ignore it.
     pub resumed_session_file: Option<PathBuf>,
+
+    /// The agent must authenticate with the login of the login store this
+    /// launch names, never with a credential a settings-level helper
+    /// produces. Set for a remote-mode launch on a login the remote LLM
+    /// proxy holds (`specs/Remote-LLM-Proxy-Placeholder-Logins.md` § What
+    /// the device's agent sees, decision Q44): Claude Code's `apiKeyHelper`
+    /// outranks its stored claude.ai login, so the adapter passes an empty
+    /// `apiKeyHelper` for this process only (`--settings`), which unsets a
+    /// helper of the user, project or local settings. Adapters of agents
+    /// without such helpers ignore it.
+    pub credential_helpers_disabled: bool,
 }
 
 /// A system prompt and the channel it travels on.
@@ -589,6 +600,7 @@ impl AgentLaunchConfig {
             monitor_bootstrap: None,
             passthrough_args: Vec::new(),
             resumed_session_file: None,
+            credential_helpers_disabled: false,
         }
     }
 
@@ -596,6 +608,13 @@ impl AgentLaunchConfig {
     /// before the agent starts (see [`Self::resumed_session_file`]).
     pub fn resumed_session_file(mut self, path: Option<PathBuf>) -> Self {
         self.resumed_session_file = path;
+        self
+    }
+
+    /// Disable settings-level credential helpers for this launch (see
+    /// [`Self::credential_helpers_disabled`]).
+    pub fn credential_helpers_disabled(mut self, disabled: bool) -> Self {
+        self.credential_helpers_disabled = disabled;
         self
     }
 

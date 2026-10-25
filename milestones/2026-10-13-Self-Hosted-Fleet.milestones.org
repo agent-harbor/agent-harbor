@@ -615,6 +615,10 @@
       file: crates/ah-cli/tests/session_attach_placement_m6.rs
       description: --split none on zellij opens a tab named after the session whose marked pane runs a connected attach, and on GNU screen a window titled after the session running it; a second invocation focuses it on both; closing the tab/window ends the attach (skipped, with the reason, only where the backend is not installed)
       status: passing
+    - test_name: test_attach_on_zellij_when_answers_precede_the_pane
+      file: crates/ah-cli/tests/session_attach_placement_m6.rs
+      description: regression for a load-sensitive flake — the zellij split modes and --split none with `zellij run` and `zellij action new-tab` answering before the pane exists and printing no id (what zellij 0.44.1 does when spawning the pane takes over its one-second action deadline; a PATH wrapper answers at once and performs the action two seconds later); each new pane is found by the pane listing it gained, marked with a confirmed rename, and focused when placed again
+      status: passing
     - test_name: test_agent_start_split_without_attach_is_refused
       file: crates/ah-cli/tests/session_attach_placement_m6.rs
       description: ah agent start --server <name> --split none without --attach fails with the reason, and the hub lists no session beyond the one that existed before
@@ -626,6 +630,30 @@
     - test_name: test_zellij_pane_listing_order_and_names
       file: crates/ah-mux/src/zellij.rs
       description: zellij list-panes JSON parsing, the active-tab-first order list_panes reports, and live-only marker lookup by pane name (with test_zellij_pane_ids_round_trip and test_zellij_pane_operations_on_placeholder_ids_are_not_available)
+      status: passing
+    - test_name: test_zellij_new_pane_and_name_confirmation_from_listings
+      file: crates/ah-mux/src/zellij.rs
+      description: the listing comparisons split_pane and tag_pane confirm their effect with — the one live terminal pane a listing gained (plugins and exited panes excluded) and a pane's listed name — and the bounded poll_until loop (test_zellij_poll_until)
+      status: passing
+    - test_name: test_own_zellij_servers_are_matched_by_socket_dir
+      file: crates/ah-mux/src/zellij.rs
+      description: the zellij tests' ZellijTestServers drop guard stops by PID only the `zellij --server` processes bound under this test process's socket directories (/tmp/zt-<pid>-<n>, /tmp/zt-nx-<pid>), never the user's or another process's; the zellij module tests leave no server behind, passing or failing
+      status: passing
+    - test_name: an_attach_started_before_the_server_listens_connects_once_it_does
+      file: crates/ah-cli/src/session_attach.rs
+      description: the first-connection retry the placed attaches rely on — an attach whose first WebSocket connection is refused (nothing listening yet) connects once the server listens; one answered 503, 503, then upgraded connects on the third (an_attach_answered_503_while_the_server_starts_connects_when_it_is_ready); 404, 403 and 401 fail at the first answer however long the budget, 401 naming `ah login` (a_refused_attach_fails_at_once); a server that never listens is given up on at --connect-timeout (an_attach_to_a_server_that_never_listens_gives_up_at_its_deadline)
+      status: passing
+    - test_name: the_session_lookup_retries_transient_failures_and_not_refusals
+      file: crates/ah-cli/src/session_attach.rs
+      description: the session lookup before the upgrade (session_exists_in_fleet) retries a server that is down, then 503, until it answers; its 404 is final and asked once, its 401 fails at once naming `ah login`; with --connect-timeout parsing (connect_timeouts_parse_with_units), the transient/answer classification (transient_failures_are_told_from_answers) and the deadline-bounded backoff (the_first_connect_backoff_stops_at_its_deadline)
+      status: passing
+    - test_name: test_executor_fixture_connection_outlives_the_quic_idle_timeout
+      file: crates/ah-cli/tests/session_attach_placement_m6.rs
+      description: regression for the M6 "expected one connected attach process, found []" flake — the test executor's QUIC connection to the hub stays open through 35 s without an attach stream (keep-alives), instead of idling out after quinn's 30 s and leaving every later attach refused 503 executor_unreachable
+      status: passing
+    - test_name: test_screen_tag_pane_survives_a_title_escape_sequence
+      file: crates/ah-mux/src/screen.rs
+      description: regression for "one window titled with the marker, found []" — a GNU screen window marked by tag_pane keeps the marker after its program prints the title escape sequence (as a slow shell's first prompt does)
       status: passing
     - test_name: test_parse_window_records
       file: crates/ah-mux/src/screen.rs
@@ -732,14 +760,71 @@
       focused (0.44.1), so the suite runs a real zellij client inside a private tmux server
       with show_release_notes/show_startup_tips off; split_pane waits (bounded, only when a
       client is attached) until the new pane is listed before it is marked.
+    - zellij under load (flake fix): zellij 0.44.1's server answers a CLI action after at most
+      one second (ACTION_COMPLETION_TIMEOUT, zellij-server/src/route.rs); a `zellij run` whose
+      pane spawns slower exits 0 printing no pane id, though it opens the pane. Reproduced with
+      a private session and client under extra CPU load: 10 of 10 runs printed nothing (1.3-2.4
+      s each). split_pane used to return the zellij-pane-<window> placeholder then, which
+      tag_pane reports as NotAvailable, so the split was placed unmarked (the "cannot mark"
+      warning) and test_attach_split_modes_each_backend failed with "the new pane must carry
+      the marker". split_pane now takes the pane listing before `run` and, when no id is
+      printed, waits (bounded, 30 s) for the one live terminal pane the listing gained (several
+      new panes: none is guessed). tag_pane repeats rename-pane --pane-id until list-panes shows
+      the name (bounded, 30 s), and a marker that never shows is a CommandFailed with the last
+      failure instead of a NotAvailable that hid it. The same early answer hit --split none:
+      `action new-tab` returned before the tab existed, list_panes still put the old tab's
+      focused pane first, and that pane (the user's own) was marked. open_window now waits
+      (bounded) until the new tab's pane is listed and its tab is the active one.
+    - attach under load (flake fix, the remaining "expected one connected attach process,
+      found []" failures on zellij and GNU screen): the placed pane existed and carried its
+      marker, but the `ah session attach` in it had exited. Confirmed from the attach's own
+      log (the suite now gives the multiplexer servers an AH_LOG_FILE, copies its WARN/ERROR
+      lines into the test log on failure, and `ah session attach` logs the error that ends
+      it): the in-test hub answered the terminal WebSocket upgrade `503 Service Unavailable`
+      (executor_unreachable, "lost"). Root cause, in the test harness: the fixture's hub ↔
+      executor QUIC connection (attach_quic_harness.rs) had no keep-alive, so quinn closed it
+      after 30 s without an attach stream (its default idle timeout); on a loaded host the
+      next placement came more than 30 s after the previous attach ended (zellij took minutes
+      to open a pane), and from then on every attach was refused. The fixture now sends QUIC
+      keep-alives every 5 s (test_executor_fixture_connection_outlives_the_quic_idle_timeout,
+      which fails without them). In product code, the first connection used not to be
+      retried, so any transient refusal ended the attach — on screen taking its window with
+      it — and the lookup before it read any failure of GET /sessions/<id> (refused, timed
+      out, 5xx) as "no such session". Both first-contact steps now retry transient failures
+      (refused/reset/timed-out connections, 5xx) with capped backoff (200 ms doubling to 2 s,
+      each attempt bounded at 10 s) under one deadline, `ah session attach --connect-timeout
+      <DURATION>` (default 30 s, AH_ATTACH_CONNECT_TIMEOUT); 401 (after one renewal), 403,
+      404 and credential errors still fail at once (specs/CLI/session.md § FIRST CONNECTION).
+      Reconnect attempts are bounded at 10 s each too. Because a retrying attach stays alive,
+      the suite no longer takes "alive 3 s later" as connected: an attach logs `terminal
+      attach connected` with its pid once its WebSocket is open, and the suite waits for that
+      line (colour stripped) per attach process.
+    - GNU screen under load: a split's window runs the user's shell, whose prompt renamed the
+      window with the title escape sequence (ESC k … ESC \) after the marker had been set
+      ("one window titled with the marker, found []"; the window listed as `bash`).
+      ScreenMultiplexer::tag_pane now turns dynamic titles off for the marked window
+      (`dynamictitle off`, screen 5.0+) and sets the title until the window listing shows it
+      (bounded, 30 s) (test_screen_tag_pane_survives_a_title_escape_sequence, which fails
+      with dynamic titles left on). The suite's screen window listing retries an answer
+      listing no window.
+    - zellij at load average ~280: a `zellij run` pane was seen listed only after more than
+      30 s, so split_pane / tag_pane / open_window now wait up to 90 s
+      (ZELLIJ_PANE_SETTLE_TIMEOUT) before falling back to an unmarked placement.
+    - zellij test servers: the ah-mux zellij tests left their private `zellij --server`
+      processes running when `delete-session --force` did not reach the server (or the test
+      panicked first). start_zellij_session / setup_test_socket_dir now return a
+      ZellijTestServers guard that, on drop, SIGTERMs (then SIGKILLs) by PID every zellij
+      server bound under this test process's socket directories, then removes the directory.
     - ah agent start: AgentStartArgs::validate_attach_flags checks --split without --attach and
       --attach without a server target before anything is sent to a server.
 
 *** Key Source Files
     - crates/ah-mux-core/src/lib.rs - TaggedPane, Multiplexer::tag_pane / find_tagged_panes / pane_markers_replace_window_titles, pane_marker_name
     - crates/ah-mux/src/tmux.rs - @ah_attach_session pane markers, current_client_target, TmuxMultiplexer::for_current_client
-    - crates/ah-mux/src/zellij.rs - pane-name markers, open_window runs init_command, list-panes JSON listing
-    - crates/ah-mux/src/screen.rs - window-title markers, open_window runs init_command, formatted window listing
+    - crates/ah-mux/src/zellij.rs - pane-name markers, open_window runs init_command, list-panes JSON listing, late-answer handling (new pane found by listing diff, confirmed rename)
+    - crates/ah-cli/src/session_attach.rs - first-connection retry (FirstConnectBackoff, connect_within, --connect-timeout parsing)
+    - crates/ah-mux/src/screen.rs - window-title markers, open_window runs init_command, formatted window listing, marked windows keep their title (dynamictitle off, confirmed by the listing)
+    - crates/ah-cli/tests/common/attach_quic_harness.rs - the test executor fixture, with QUIC keep-alives
     - crates/ah-tui-multiplexer/src/lib.rs - AwMultiplexer::place_task_layout (shared placement), LayoutConfig::title
     - crates/ah-tui-multiplexer/src/attach_placement.rs - open_or_focus_attach, find_attach_placement, attach_window_title
     - crates/ah-tui-multiplexer/src/task_manager_init.rs - resolve_user_multiplexer_type, build_user_multiplexer
@@ -808,6 +893,16 @@
       locked pull-only, tombstone, idempotence), of --vault-fingerprint failing closed,
       of removal edges (never-sealed, locked vault), of the enrollment relay
       (vault_enrollments_relay.rs) and of the label being stripped by the hub.
+    - Review (2026-10-23): the Windows piped recorder backend spawned the agent through
+      std::process::Command and so inherited AH_VAULT_PASSPHRASE; it now withholds the vault
+      unlock variables like the PTY backend (ah-recorder pty::withhold_vault_secret_env, test
+      a_std_command_spawn_withholds_the_vault_unlock_secret). The limits are accepted and
+      specified normatively: setup-token-only projection (Self-Hosted-Fleet.md 3.6.5),
+      tombstone retention without GC and clock-based ordering (Credential-Minting-and-Sync.md
+      "Retention", "Clocks"), and replay within the lifetime (3.6.5 now says the envelope is
+      bound to the device and launch context but not the session id, why, and that the
+      lifetime is judged by the executor's clock; it also states that withholding the
+      passphrase relies on the agent running under another OS account).
 
 *** NEEDS-LIVE (FLEET-M7)
     The manager runs on a real fleet: (1) =ah credentials device enroll= on a second machine,
@@ -874,8 +969,8 @@
       under <local data>/agent-harbor/notices.
     - The Settings dialog saves as a patch of the keys it owns (set or, for a cleared MCP path or
       an empty default-agent list, removed); the User scope commits through commit_patch_cas.
-    - ah config set at user scope commits through write_config_key_cas; the other writers still
-      use the non-CAS atomic writer (tracked under M9).
+    - ah config set at user scope commits through write_config_key_cas; since the M9 review every
+      other writer does too (see M9).
 
 *** Key Source Files
     - crates/config-core/src/paths.rs - resolve_user_config_path_with_reason, UserConfigLocationReason, stranded_platform_user_config
@@ -906,6 +1001,7 @@
 
 *** Deliverables
     - [X] The config writer commits through renameat2(RENAME_EXCHANGE) with swap-back and patch re-application on conflict, a check-then-rename fallback and an advisory sidecar lock, as specified in Configuration.md (Writing configuration files).
+    - [X] Every configuration writer, at every scope, commits a comment- and format-preserving patch through that commit (Configuration.md, "Compare-and-swap: never overwrite a concurrent change").
 
 *** Verification
     - test_name: test_config_cas_detects_concurrent_writer
@@ -917,8 +1013,40 @@
       description: On a filesystem without RENAME_EXCHANGE the check-then-rename path is used and recorded
       status: passing
 
-*** Outstanding Tasks
-    - [ ] Route the remaining writers through the compare-and-swap commit, as Configuration.md (Writing configuration files) requires of every writer: only ah config set at user scope and the TUI Settings dialog's User scope use it; ah servers add/remove, onboarding (persist_selections and the ah onboard keys), ah server remote-tasks, the always-on toggle, ah extras, ah config --delete and the non-user scopes still use the non-CAS atomic writer. The patch is a toml::Value round-trip, so comments and formatting are not preserved yet either.
+*** Implementation Details
+    - Review (2026-10-23) closed the Outstanding Task "route the remaining writers through the
+      compare-and-swap commit; patches must preserve comments". Patches now edit the file's
+      toml_edit document (config_core::writer::parse_config_document, set_dotted_item /
+      set_item_at, remove_dotted_item, edit_config_cas, remove_config_key_cas); a key that is
+      replaced keeps its comment lines and trailing comment; a patch that changes nothing
+      publishes nothing (CommitMethod::Unchanged); a parse error names the file and byte offset,
+      never the source text. write_config_key is write_config_key_cas with default options.
+    - Writer inventory, every one CAS + format-preserving, at every scope it writes:
+      ah config set (user, repo, repo-user, cli-config) and ah config --delete
+      (config_commands.rs); ah servers add/remove (server_catalog.rs, edit_config_cas with the
+      0600/private options); ah server remote-tasks (daemon/modes.rs) and the always-on voice
+      toggle (ah-background always_on.rs) through write_config_key; onboarding daemon.autostart,
+      general.sign-in-skipped and remote-server (onboard/mod.rs; the "already set?" check is part
+      of the patch) and persist_selections (ah-core onboard/config.rs; the header only on a new
+      file); ah extensions enable/disable --clear (extras/enablement.rs, clear_enabled_key); the
+      Extras store default list (ah-extensions manage.rs write_extras_default); the TUI Settings
+      dialog at User, Project and RepoUser scope (settings_dialog.rs); ah workspace
+      import-legacy-config (workspace_cmd.rs apply_legacy_import). Not configuration layers, left
+      as they are: the .ah-workspace marker (written whole by workspace create/enroll), the
+      enrollment daemon's state file, enrollments.toml and the credential registry.
+    - config_core::writer::test_hooks::with_external_edit_before_publish plays an outside writer in
+      the race window; each writer's test uses it to show the edit is kept and the patch
+      re-applied, with a comment and an unrelated key surviving: writer.rs
+      test_config_patch_write_preserves_comments_and_unrelated_keys,
+      test_config_cas_hook_external_edit_is_kept_with_comments; config_commands.rs
+      test_config_set_and_delete_keep_comments_and_a_concurrent_edit; server_catalog.rs
+      test_servers_add_remove_keep_a_concurrent_edit_and_comments; onboard/mod.rs
+      test_onboard_writes_keep_comments_and_a_concurrent_remote_server; ah-core onboard/config.rs
+      test_persist_keeps_comments_and_a_concurrent_edit; extras/enablement.rs
+      test_extensions_clear_keeps_comments_and_a_concurrent_edit; ah-extensions manage.rs
+      test_extras_default_write_keeps_comments_and_a_concurrent_edit; settings_dialog_tests.rs
+      test_settings_dialog_save_keeps_comments_and_a_concurrent_edit; workspace_cmd.rs
+      test_legacy_import_keeps_comments_and_a_concurrent_edit.
 
 ** M10: macOS: compare-and-swap commit and system configuration path
    :PROPERTIES:

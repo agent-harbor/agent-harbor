@@ -68,7 +68,7 @@ directly with this device's own login, not through <url>`. The device
 - **`unserved-agents`** (`"fail"`, the default, or `"direct"`): what a launch
   does when the proxy reports that it serves **no account of the agent**:
   the capture session is refused with `remote_proxy_no_account` (no
-  `--account` was named and the proxy host has no default account for the
+  `--account` was named and the proxy host has no active account of the
   agent). With `"direct"` the launch falls back to a direct launch, as for a
   `direct-agents` entry, and prints
   `ah: llm-proxy: <url> serves no <agent> account (remote_proxy_no_account);
@@ -104,7 +104,7 @@ both print the line on every launch they apply to, so the choice is visible
 where the session runs. `direct-agents` covers an agent the operator knows
 the proxy cannot route; `unserved-agents = "direct"` covers a fleet where
 the set of agents the proxy serves is decided on the proxy host (by which
-agents have a default account there), so devices need no list that must be
+agents have an active account there), so devices need no list that must be
 kept in step with it. The fallback keys on the proxy's answer about the
 **agent**, not about an account or the connection, because only that answer
 says the operator did not ask for this agent to be proxied.
@@ -121,13 +121,20 @@ Remote mode applies with or without `--no-monitoring`. It refuses, with a
 diagnostic, the launches it cannot route: devcontainer and VM executors
 (☐ to be served by the relay on the host, RLP-AREQ5,
 [§ Devcontainer and VM guests](#-devcontainer-and-vm-guests)), the ACP
-client, browser-automation agents and Go-based agents on macOS (Q11; ☐ to be
-served once installation trusts the CA, RLP-AREQ2,
+client, browser-automation agents and the Cursor GUI, whose window belongs to
+the running Cursor application (Q47,
+[Remote-LLM-Proxy-Cursor.md § The Cursor GUI](Remote-LLM-Proxy-Cursor.md#the-cursor-gui-decision-q47)). A Go-based agent on macOS (agy, Q11 as
+amended by RLP-AREQ2) is launched only when the system trust settings trust
+the verified proxy CA, which installation sets up; otherwise the launch fails
+naming `ah health fix-proxy-trust`, and never changes the trust itself (🚧
+implemented, macOS verification pending,
 [Remote-LLM-Proxy-Trust.md § CA trust and key custody](Remote-LLM-Proxy-Trust.md#-ca-trust-and-key-custody)).
-It also refuses a session whose repository LLM policy restricts providers or
-accounts (☐ to be served with the policy enforced on the proxy host,
+A session under a repository LLM policy is served: the capture session
+carries the policy and the proxy host holds its account choice to it; the
+launch fails before the agent starts only when no proxy-host account
+satisfies it (`disjoint-repository-llm-policy`, never a direct launch;
 RLP-AREQ6,
-[Credentials-Management.md § Remote proxy accounts](Credentials-Management.md#remote-proxy-accounts)).
+[Credentials-Management.md § Repository LLM policy in remote mode](Credentials-Management.md#-repository-llm-policy-in-remote-mode)).
 
 ## ☐ Devcontainer and VM guests
 
@@ -179,7 +186,7 @@ Resolved open questions of this part. The index of every decision
   of `[llm-proxy]` (the configuration has no per-agent section):
   `direct-agents`, agents that always launch directly, and
   `unserved-agents = "direct"`, which turns the proxy's
-  `remote_proxy_no_account` answer (no `--account` named, no default account
+  `remote_proxy_no_account` answer (no `--account` named, no active account
   for the agent on the proxy host) into a direct launch. Both print a line
   on stderr naming the agent and the reason. No other refusal falls back:
   the refusals that say something is broken (token, CA, reachability,

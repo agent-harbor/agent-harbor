@@ -404,7 +404,7 @@ _wrapping of the UMK_, so a user may enroll several and any one unlocks the vaul
   > true. The spec was right; the code did not implement it; and the milestone
   > ledger said it did.
   >
-  > **Fixed by [TPWI M9](../platform/specs/Third-Party-Web-Integration.milestones.org)**
+  > **Fixed by [TPWI M9](../platform/specs/Third-Party-Web-Integration.part1-M0-M10.milestones.org)**
   > (`crates/ah-vault/src/unlock/{rp_id,client_root,device_secret,prf,operator_private}.rs`
   > and `platform/…/third_party/transport_b/prf_extension.rs`). The
   > `local_device_secret` half of the combiner is _provided by_ **TPWI M23**

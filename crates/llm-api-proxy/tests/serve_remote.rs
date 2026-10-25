@@ -859,7 +859,7 @@ async fn serve_remote_connect_tunnel_is_bound_to_its_connect_host() {
     .expect("TLS inside the tunnel");
     let response = exchange(
         &mut inner,
-        intercepted_post_to(OTHER_PROVIDER_HOST, "/v1/messages", "{}").as_bytes(),
+        intercepted_post_to(OTHER_PROVIDER_HOST, "/v1/chat/completions", "{}").as_bytes(),
     )
     .await;
     log.check(

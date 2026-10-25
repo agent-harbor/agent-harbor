@@ -498,6 +498,7 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial(env)]
     async fn test_live_monitor_setup_follows_configuration_and_flags() {
+        let _env = crate::test_env::EnvSnapshot::take();
         // Resolve the session database into a scratch directory, never the
         // operator's: the channel is opened only on a database that exists.
         let home = tempfile::tempdir().expect("scratch AH_HOME");
@@ -623,6 +624,7 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial(env)]
     async fn test_process_timeouts_resolve_through_the_configuration_chain() {
+        let _env = crate::test_env::EnvSnapshot::take();
         struct Restore(Vec<(&'static str, Option<std::ffi::OsString>)>);
         impl Drop for Restore {
             fn drop(&mut self) {

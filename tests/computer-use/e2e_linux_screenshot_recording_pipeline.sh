@@ -6,12 +6,22 @@
 # ----------------------------------------
 # Integration test for M2.e: Capture a screenshot, record video, and assert
 # that PNG and MP4 artifacts match the fixture contract.
+#
+# Substrate-aware (support/linux_desktop_lib.sh). On the GuiAssert substrate,
+# the Linux default, the fixture window is launched into a private GuiAssert
+# session the script starts (1280x800), and the artifacts must have that
+# display's size, with the manifest reporting the PNG's dimensions and the
+# recording's measured duration; a failing step is a FAIL. On the native
+# substrate (AH_DESKTOP_SUBSTRATE=native) the script starts its own headless
+# sway when there is no display and skips without grim, as before
+# (native-only: grim, wf-recorder and sway are the native implementation's).
 
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
-TARGET_ROOT="${CARGO_TARGET_DIR:-$REPO_ROOT/target}"
+# shellcheck source=support/linux_desktop_lib.sh
+source "$SCRIPT_DIR/support/linux_desktop_lib.sh"
 
 echo "=== e2e_linux_screenshot_recording_pipeline ==="
 
@@ -29,36 +39,53 @@ for cmd in jq; do
   fi
 done
 
-# Need grim for screenshots, ffprobe for dimension/duration validation
-for cmd in grim ffprobe; do
+# ffprobe for dimension/duration validation
+for cmd in ffprobe; do
   if ! command -v "$cmd" &>/dev/null; then
     echo "SKIP: missing prerequisite: $cmd"
     exit 0
   fi
 done
 
-# Need wf-recorder or ffmpeg for recording
+# -----------------------------------------------------------------------
+# Build the CLI
+# -----------------------------------------------------------------------
+echo "==> Building ah CLI..."
+cu_build_ah || {
+  echo "FAIL: failed to build ah-cli"
+  exit 1
+}
+cu_detect_substrate || {
+  echo "FAIL: could not determine the selected desktop substrate"
+  exit 1
+}
+
+if cu_native; then
+  # Native-only prerequisite: the native screenshot tool.
+  if ! command -v grim &>/dev/null; then
+    echo "SKIP: missing prerequisite: grim"
+    exit 0
+  fi
+fi
+
+# Need wf-recorder or ffmpeg for recording (GuiAssert records itself)
 HAS_RECORDER=false
+if cu_guiassert; then
+  HAS_RECORDER=true
+fi
 if command -v wf-recorder &>/dev/null; then
   HAS_RECORDER=true
 elif command -v ffmpeg &>/dev/null; then
   HAS_RECORDER=true
 fi
 
-# Check for a running Wayland compositor
-if [[ -z "${WAYLAND_DISPLAY:-}" ]]; then
+# Check for a running Wayland compositor (native only)
+if cu_native && [[ -z "${WAYLAND_DISPLAY:-}" ]]; then
   if ! command -v sway &>/dev/null; then
     echo "SKIP: No Wayland compositor and sway not available"
     exit 0
   fi
 fi
-
-# -----------------------------------------------------------------------
-# Build the CLI
-# -----------------------------------------------------------------------
-echo "==> Building ah CLI..."
-cargo build -p ah-cli --quiet 2>/dev/null || cargo build -p ah-cli
-AH="$TARGET_ROOT/debug/ah"
 
 # -----------------------------------------------------------------------
 # Set up infrastructure and cleanup
@@ -67,14 +94,53 @@ OUTPUT_DIR="$(mktemp -d)"
 SWAY_PID=""
 FIXTURE_PID=""
 cleanup() {
+  local status=$?
+  trap - EXIT
   [ -n "$FIXTURE_PID" ] && kill "$FIXTURE_PID" 2>/dev/null || true
   [ -n "$SWAY_PID" ] && kill "$SWAY_PID" 2>/dev/null || true
+  if cu_guiassert && ! cu_ga_session_end >>"$CU_RUN_DIR/teardown.log" 2>&1; then
+    echo "FAIL: the GuiAssert session left resources behind (see $CU_RUN_DIR/teardown.log)"
+    status=1
+  fi
   rm -rf "$OUTPUT_DIR"
+  exit "$status"
 }
 trap cleanup EXIT
 
-# Start headless sway if needed
-if [[ -z "${WAYLAND_DISPLAY:-}" ]]; then
+# The fixture window's code (GTK 3).
+LABEL_PY=$(
+  cat <<'PY'
+import gi
+gi.require_version('Gtk', '3.0')
+from gi.repository import Gtk, GLib
+
+win = Gtk.Window(title='Screenshot Test Fixture')
+win.set_default_size(640, 480)
+label = Gtk.Label(label='Screenshot and Recording Test')
+win.add(label)
+win.show_all()
+GLib.timeout_add_seconds(120, Gtk.main_quit)
+Gtk.main()
+PY
+)
+
+if cu_guiassert; then
+  cu_run_dir screenshot-recording || {
+    echo "FAIL: could not create a run directory"
+    exit 1
+  }
+  echo "==> Starting a private GuiAssert session (logs: $CU_RUN_DIR)"
+  cu_ga_session_begin "$CU_RUN_DIR" >>"$CU_RUN_DIR/setup.log" 2>&1 ||
+    cu_soft_fail "could not start a GuiAssert desktop session (see $CU_RUN_DIR/setup.log)"
+  echo "==> Launching GTK fixture into the session..."
+  cu_ga_launch "$CU_RUN_DIR/launch.json" -- python3 -c "$LABEL_PY" >>"$CU_RUN_DIR/setup.log" 2>&1 ||
+    cu_soft_fail "the GTK fixture did not come up in the session (see $CU_RUN_DIR/setup.log)"
+  sleep 1
+  echo "  GTK fixture running (PID=$CU_LAST_PID)"
+fi
+
+# Start headless sway if needed (native)
+if cu_native && [[ -z "${WAYLAND_DISPLAY:-}" ]]; then
   echo "==> Starting headless sway..."
   WLR_BACKENDS=headless sway &
   SWAY_PID=$!
@@ -95,21 +161,9 @@ if [[ -z "${WAYLAND_DISPLAY:-}" ]]; then
 fi
 
 # Launch a GTK fixture for visual content
-if command -v python3 &>/dev/null; then
+if cu_native && command -v python3 &>/dev/null; then
   echo "==> Launching GTK fixture..."
-  python3 -c "
-import gi
-gi.require_version('Gtk', '3.0')
-from gi.repository import Gtk, GLib
-
-win = Gtk.Window(title='Screenshot Test Fixture')
-win.set_default_size(640, 480)
-label = Gtk.Label(label='Screenshot and Recording Test')
-win.add(label)
-win.show_all()
-GLib.timeout_add_seconds(120, Gtk.main_quit)
-Gtk.main()
-" &
+  python3 -c "$LABEL_PY" &
   FIXTURE_PID=$!
   sleep 2
   echo "  GTK fixture running (PID=$FIXTURE_PID)"
@@ -157,6 +211,17 @@ if [[ "$WIDTH" -gt 0 && "$HEIGHT" -gt 0 ]]; then
 else
   echo "FAIL: could not read valid screenshot dimensions via ffprobe (got ${WIDTH}x${HEIGHT})"
   exit 1
+fi
+if cu_guiassert; then
+  # The session's display, as the capture manifest reports it.
+  if [[ "${WIDTH}x${HEIGHT}" != 1280x800 ]]; then
+    echo "FAIL: the screenshot is ${WIDTH}x${HEIGHT}, not the session's 1280x800 display"
+    exit 1
+  fi
+  echo "$SCREENSHOT_OUTPUT" | jq -e --argjson w "$WIDTH" --argjson h "$HEIGHT" '.artifacts[0].dimensions == [$w, $h]' >/dev/null || {
+    echo "FAIL: the capture manifest does not report the PNG's dimensions"
+    exit 1
+  }
 fi
 
 # -----------------------------------------------------------------------
@@ -207,11 +272,24 @@ if [[ "$HAS_RECORDER" == "true" ]]; then
   fi
 
   # Duration should be at least 2 seconds (allowing some tolerance for 3-second recording)
-  if [[ $(echo "$DURATION >= 2.0" | bc -l 2>/dev/null || echo "0") == "1" ]]; then
+  if jq -en --argjson d "${DURATION:-0}" '$d >= 2.0' >/dev/null 2>&1; then
     echo "  recording duration: ${DURATION}s (>= 2s as expected)"
   else
     echo "FAIL: recording duration ${DURATION}s is less than expected 2s minimum"
     exit 1
+  fi
+  if cu_guiassert; then
+    # The session's display width, at most 4.5 s for a 3 s request, and the
+    # manifest's duration is the measured one (GuiAssert C12).
+    jq -en --argjson d "$DURATION" --argjson w "$VID_WIDTH" '$w == 1280 and $d <= 4.5' >/dev/null || {
+      echo "FAIL: the recording is ${VID_WIDTH} px wide and ${DURATION}s long"
+      exit 1
+    }
+    echo "$RECORD_OUTPUT" | jq -e --argjson d "$DURATION" \
+      '(.artifacts[0].durationSecs // .artifacts[0].duration_secs // 0) as $m | ($m - $d) | fabs < 0.3' >/dev/null || {
+      echo "FAIL: the manifest duration is not the measured ${DURATION}s"
+      exit 1
+    }
   fi
 else
   echo "==> Step 2: SKIP recording test (no wf-recorder or ffmpeg)"

@@ -333,6 +333,7 @@ impl Proxy {
             monitor_bootstrap: Some(Arc::new(bootstrap)),
             notification_injector: None,
             task_tracker: None,
+            collection_mode: None,
         })
         .await
         .expect("bind the MITM");
@@ -1516,6 +1517,11 @@ struct AgentStartRun {
     handed: Option<Option<MonitorBootstrapSpec>>,
     /// The `--ah-session-id` the transparent-capture wrapper was given.
     wrapper_session: Option<String>,
+    /// Whether the proxy in the session's path was handed an Active Proxy
+    /// note (`None` when no proxy saw the launch).
+    note_handed: Option<bool>,
+    /// How long `ah agent start` ran.
+    elapsed: Duration,
     /// The managed proxy's answer to `/prepare-session`.
     prepared_answer: Option<Value>,
     /// The inference requests the provider received.
@@ -1622,14 +1628,28 @@ impl AgentStartRun {
     }
 }
 
+/// How a launch asks for its single turn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LaunchMode {
+    /// An interactive session, the one the bootstrap serves.
+    Interactive,
+    /// `ah agent start --non-interactive`: one turn, then exit.
+    NonInteractive,
+    /// Claude Code's own one-shot mode after `--` (`-p`) of the direct
+    /// launcher `ah claude`, as the fleet's `ai --ah-lite -p` wrapper
+    /// launches it.
+    PrintPassthrough,
+}
+
 /// Run the real `ah agent start --agent claude` for `LAUNCHED_SESSION`, in
 /// `ORG`, with a stand-in `claude` that reports `version`, behind `path`.
 async fn launch_with_ah_agent_start(
     path: ProxyPath,
     version: &str,
+    mode: LaunchMode,
     log: &mut TestLog,
 ) -> AgentStartRun {
-    let variant = format!("{path:?}, claude-code {version}");
+    let variant = format!("{path:?}, claude-code {version}, {mode:?}");
     log.record(format!("=== ah agent start: {variant}"));
     let dir = LaunchDir::new();
     let ah_home = dir.path().join("ah-home");
@@ -1667,23 +1687,34 @@ async fn launch_with_ah_agent_start(
     let ah = PathBuf::from(env!("CARGO_BIN_EXE_ah"));
     let mut command = tokio::process::Command::new(&ah);
     insulate(&mut command);
+    if mode == LaunchMode::PrintPassthrough {
+        // Arguments after `--` reach the agent through a direct launcher,
+        // which names the session through `AH_SESSION_ID`.
+        command
+            .args([
+                "claude",
+                "--no-record",
+                "--working-copy",
+                "in-place",
+                "--cwd",
+            ])
+            .arg(&work)
+            .arg("Fix the failing test.")
+            .env("AH_SESSION_ID", LAUNCHED_SESSION);
+    } else {
+        command
+            .args(["agent", "start", "--agent", "claude", "--no-record"])
+            .args((mode == LaunchMode::NonInteractive).then_some("--non-interactive"))
+            .args(["--working-copy", "in-place", "--cwd"])
+            .arg(&work)
+            .args([
+                "--session-id",
+                LAUNCHED_SESSION,
+                "--prompt",
+                "Fix the failing test.",
+            ]);
+    }
     command
-        .args([
-            "agent",
-            "start",
-            "--agent",
-            "claude",
-            "--no-record",
-            "--non-interactive",
-        ])
-        .args(["--working-copy", "in-place", "--cwd"])
-        .arg(&work)
-        .args([
-            "--session-id",
-            LAUNCHED_SESSION,
-            "--prompt",
-            "Fix the failing test.",
-        ])
         .current_dir(&work)
         .env("HOME", &home)
         .env(ah_core::AH_TEST_HOME_ENV, &home)
@@ -1733,6 +1764,10 @@ async fn launch_with_ah_agent_start(
         .stdin(Stdio::null())
         .stdout(std::fs::File::create(&stdout).expect("stdout file"))
         .stderr(std::fs::File::create(&stderr).expect("stderr file"));
+    if mode == LaunchMode::PrintPassthrough {
+        command.args(["--", "-p"]);
+    }
+    let started = Instant::now();
     let mut child = command.spawn().expect("spawn ah agent start");
     let status = tokio::time::timeout(LAUNCH_DEADLINE, child.wait())
         .await
@@ -1744,6 +1779,7 @@ async fn launch_with_ah_agent_start(
             )
         })
         .expect("wait for ah agent start");
+    let elapsed = started.elapsed();
 
     // ---- the agent's end ----
     let read_json = |path: PathBuf| {
@@ -1762,7 +1798,7 @@ async fn launch_with_ah_agent_start(
     let response = read_json(dir.path().join("agent").join("response.json"));
 
     // ---- the proxy's end ----
-    let (handed, wrapper_session, prepared_answer) = match path {
+    let (handed, wrapper_session, prepared_answer, note_handed) = match path {
         ProxyPath::TransparentCapture => match std::fs::read(&wrapper_argv_file) {
             Ok(argv) => {
                 let argv: Vec<String> = argv
@@ -1777,9 +1813,10 @@ async fn launch_with_ah_agent_start(
                     serde_json::from_str::<MonitorBootstrapSpec>(&json)
                         .expect("the wrapper's --monitor-bootstrap is a spec")
                 });
-                (Some(spec), value("--ah-session-id"), None)
+                let note = argv.iter().any(|arg| arg == "--proxy-note");
+                (Some(spec), value("--ah-session-id"), None, Some(note))
             }
-            Err(_) => (None, None, None),
+            Err(_) => (None, None, None, None),
         },
         ProxyPath::ManagedProxy => {
             let prepared = managed
@@ -1802,12 +1839,13 @@ async fn launch_with_ah_agent_start(
                                 .expect("/prepare-session's monitor_bootstrap is a spec"),
                         ),
                     };
-                    (Some(spec), None, Some(answered))
+                    let note = !sent["proxy_note"].is_null();
+                    (Some(spec), None, Some(answered), Some(note))
                 }
-                None => (None, None, None),
+                None => (None, None, None, None),
             }
         }
-        ProxyPath::Unproxied => (None, None, None),
+        ProxyPath::Unproxied => (None, None, None, None),
     };
     drop(managed);
 
@@ -1820,6 +1858,8 @@ async fn launch_with_ah_agent_start(
         response,
         handed,
         wrapper_session,
+        note_handed,
+        elapsed,
         prepared_answer,
         upstream: upstream.exchanges(),
         database,
@@ -2039,6 +2079,70 @@ fn assert_not_bootstrapped(run: &AgentStartRun) {
     );
 }
 
+/// A one-shot launch: no bootstrap, no proxy note, the agent's first request
+/// goes to the provider, and the launch ends when the agent does.
+///
+/// What the provider answers is not this test's concern (the direct
+/// launcher's own credential handling decides the request's key), only that
+/// nothing Agent Harbor synthesized answered it.
+fn assert_one_shot_gets_no_follow_up_turn(run: &AgentStartRun) {
+    let variant = &run.variant;
+    assert!(run.status.success(), "{variant}: {}", run.diagnostics());
+    assert!(
+        !run.agent_argv.is_empty(),
+        "{variant}: the agent ran; {}",
+        run.diagnostics()
+    );
+    assert_eq!(
+        run.agent_flag("--session-id"),
+        None,
+        "{variant}: no conversation is pinned for a bootstrap"
+    );
+    if let Some(settings) = run.agent_flag("--settings") {
+        let settings: Value = serde_json::from_str(settings).expect("--settings is JSON");
+        assert!(
+            settings.get("permissions").is_none(),
+            "{variant}: no monitor command is allowed: {settings}"
+        );
+    }
+    assert_eq!(
+        run.handed,
+        Some(None),
+        "{variant}: the proxy in the session's path is handed no bootstrap; {}",
+        run.diagnostics()
+    );
+    let response = run.response.as_ref().unwrap_or_else(|| {
+        panic!(
+            "{variant}: the agent never sent its first request; {}",
+            run.diagnostics()
+        )
+    });
+    assert!(
+        response["headers"].get(SYNTHESIZED_RESPONSE_HEADER).is_none(),
+        "{variant}: nothing is synthesized: {response}"
+    );
+    assert_eq!(
+        run.capture_ledger_records(),
+        0,
+        "{variant}: nothing is recorded as synthesized"
+    );
+    assert_eq!(
+        run.note_handed,
+        Some(false),
+        "{variant}: a one-shot launch's proxy appends no Agent Harbor note to its answer; {}",
+        run.diagnostics()
+    );
+    assert!(
+        run.elapsed < ONE_SHOT_EXIT_BOUND,
+        "{variant}: the launch ends with its agent's single turn (took {:?})",
+        run.elapsed
+    );
+}
+
+/// A one-shot launch with nothing to wait for (the stand-in makes one request
+/// and exits) is done well within this, proxy start-up included.
+const ONE_SHOT_EXIT_BOUND: Duration = Duration::from_secs(60);
+
 /// The wiring between `ah agent start`, the agent and the proxy, through the
 /// real `ah agent start --agent claude` binary with a stand-in `claude`
 /// (`AH_CLAUDE_BINARY`), the real `llm-api-proxy` and a fake provider.
@@ -2058,11 +2162,47 @@ fn assert_not_bootstrapped(run: &AgentStartRun) {
 async fn test_ah_agent_start_wires_the_bootstrap_into_claude_and_the_proxy() {
     let mut log = TestLog::new("ah_agent_start_monitor_bootstrap");
     for path in [ProxyPath::TransparentCapture, ProxyPath::ManagedProxy] {
-        let run = launch_with_ah_agent_start(path, CLAUDE_VERSION, &mut log).await;
+        let run =
+            launch_with_ah_agent_start(path, CLAUDE_VERSION, LaunchMode::Interactive, &mut log)
+                .await;
         assert_bootstrap_wired(&run);
-        let run = launch_with_ah_agent_start(path, UNVERIFIED_CLAUDE_VERSION, &mut log).await;
+        let run = launch_with_ah_agent_start(
+            path,
+            UNVERIFIED_CLAUDE_VERSION,
+            LaunchMode::Interactive,
+            &mut log,
+        )
+        .await;
         assert_not_bootstrapped(&run);
     }
-    let run = launch_with_ah_agent_start(ProxyPath::Unproxied, CLAUDE_VERSION, &mut log).await;
+    let run = launch_with_ah_agent_start(
+        ProxyPath::Unproxied,
+        CLAUDE_VERSION,
+        LaunchMode::Interactive,
+        &mut log,
+    )
+    .await;
     assert_not_bootstrapped(&run);
+}
+
+/// A one-shot Claude launch (`--non-interactive`, or `-p` after `--` as the
+/// fleet's `ai --ah-lite -p` wrapper passes it) is never given a turn it did
+/// not ask for (`specs/CLI/direct-launchers.md` § "One-shot launches end
+/// after the answer"). The second fleet matrix saw `claude -p` answer "hi"
+/// and then run 77 s of turns re-arming the bootstrapped event monitor. With
+/// a verified claude-code version and a proxy in its path on both proxy
+/// paths, neither the agent nor the proxy gets the bootstrap, the proxy gets
+/// no note to append, the first request goes to the provider unchanged, and
+/// the launch ends with the stand-in.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_one_shot_claude_launch_gets_no_follow_up_turn() {
+    let mut log = TestLog::new("one_shot_claude_no_follow_up");
+    for (path, mode) in [
+        (ProxyPath::TransparentCapture, LaunchMode::NonInteractive),
+        (ProxyPath::TransparentCapture, LaunchMode::PrintPassthrough),
+        (ProxyPath::ManagedProxy, LaunchMode::PrintPassthrough),
+    ] {
+        let run = launch_with_ah_agent_start(path, CLAUDE_VERSION, mode, &mut log).await;
+        assert_one_shot_gets_no_follow_up_turn(&run);
+    }
 }

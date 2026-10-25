@@ -194,6 +194,15 @@ pub struct CollectorStateRow {
     pub last_outcome: Option<CollectorOutcome>,
     /// A typed error code, never a provider response body.
     pub last_error_code: Option<String>,
+    /// What the collector's last run had refused locally, by host and path
+    /// template (the agent-screen collector's collection mode; milestone
+    /// AL19). Empty for every other collector.
+    pub refused_requests: Vec<ah_account_limits::RefusedRequest>,
+    /// The id of the known variant the collector's last parsed answer
+    /// matched, or `unknown` when none did (spec § Collector health,
+    /// "Variant recognition", rule 6; milestone AL24). `None` until a run
+    /// parsed an answer. A registry variant id, never text of an answer.
+    pub last_variant: Option<String>,
     /// When the row was last written.
     pub updated_at_ms: i64,
 }
@@ -233,7 +242,42 @@ const FACTS_COLUMNS: &str = "account_id, device_id, signed_in, credential_kind, 
 
 const COLLECTOR_COLUMNS: &str = "account_id, collector, next_due_at_ms, last_attempt_at_ms, \
      last_success_at_ms, consecutive_failures, backoff_until_ms, last_outcome, \
-     last_error_code, updated_at_ms";
+     last_error_code, updated_at_ms, refused_requests, last_variant";
+
+/// Whether `variant` may be stored as `last_variant`: the breakage
+/// registry's variant grammar `^[a-z][a-z0-9_]{0,23}$`, `unknown` included.
+/// The column holds identifiers only, so nothing else is written.
+fn storable_variant(variant: &str) -> bool {
+    variant == ah_account_limits::variants::UNKNOWN_VARIANT
+        || ah_account_limits::variants::is_variant_id(variant)
+}
+
+/// The largest `refused_requests` list stored: a run refusing more distinct
+/// requests keeps the most frequent ones.
+pub const MAX_REFUSED_REQUESTS: usize = 32;
+
+/// `refused_requests` as stored: `NULL` for none, else a JSON array.
+fn refused_requests_json(refused: &[ah_account_limits::RefusedRequest]) -> Result<Option<String>> {
+    if refused.is_empty() {
+        return Ok(None);
+    }
+    let mut refused = refused.to_vec();
+    refused.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.cmp(b)));
+    refused.truncate(MAX_REFUSED_REQUESTS);
+    serde_json::to_string(&refused)
+        .map(Some)
+        .map_err(|error| crate::Error::generic(format!("account limits refused_requests: {error}")))
+}
+
+/// A stored `refused_requests` value.
+fn refused_requests_of(stored: Option<String>) -> Result<Vec<ah_account_limits::RefusedRequest>> {
+    match stored {
+        None => Ok(Vec::new()),
+        Some(text) => serde_json::from_str(&text).map_err(|error| {
+            crate::Error::generic(format!("account limits refused_requests row: {error}"))
+        }),
+    }
+}
 
 /// Map a model parse error of a stored value to a store error.
 fn stored<T>(result: std::result::Result<T, ah_account_limits::ModelError>) -> Result<T> {
@@ -333,6 +377,8 @@ fn collector_row(row: &sqlx::any::AnyRow) -> Result<CollectorStateRow> {
         last_outcome: optional(row.try_get("last_outcome")?, CollectorOutcome::parse)?,
         last_error_code: row.try_get("last_error_code")?,
         updated_at_ms: row.try_get("updated_at_ms")?,
+        refused_requests: refused_requests_of(row.try_get("refused_requests")?)?,
+        last_variant: row.try_get("last_variant")?,
     })
 }
 
@@ -666,16 +712,47 @@ impl<'a> AccountLimitStore<'a> {
         facts: &CredentialFacts,
         now_ms: i64,
     ) -> Result<bool> {
+        self.merge_credential_facts(org_id, &facts.account_id, &facts.device_id, now_ms, |_| {
+            Some(facts.clone())
+        })
+        .await
+    }
+
+    /// Store what `merge` makes of the stored facts of `account_id` on
+    /// `device_id` (`None` when there are none), inside the transaction that
+    /// holds that row locked. A writer that changes some facts and keeps the
+    /// rest (the refresh scheduler recording a plan tier or a sign-in
+    /// verdict) therefore cannot overwrite a concurrent writer's change of
+    /// the others (AL6's recomputation) with a copy it read earlier
+    /// (milestone AL12b review). `merge` answers `None` to write nothing, and
+    /// runs again when the write is retried. What it answers must be facts of
+    /// `account_id` on `device_id`; they are stored unless the stored facts
+    /// win the merge (`ah_account_limits::facts_replace`). Returns whether
+    /// they were stored.
+    pub async fn merge_credential_facts<F>(
+        &self,
+        org_id: &str,
+        account_id: &str,
+        device_id: &str,
+        now_ms: i64,
+        mut merge: F,
+    ) -> Result<bool>
+    where
+        F: FnMut(Option<&CredentialFacts>) -> Option<CredentialFacts> + Send,
+    {
         let mut attempt = 0;
         loop {
             attempt += 1;
-            match self.upsert_credential_facts_once(org_id, facts, now_ms).await {
+            match self
+                .merge_credential_facts_once(org_id, account_id, device_id, now_ms, &mut merge)
+                .await
+            {
                 Err(error) if attempt < WRITE_ATTEMPTS && is_retryable(&error) => {
                     tracing::debug!(attempt, %error, "credential facts write lost a race; retrying");
                 }
                 Ok(stored) => {
                     if stored {
-                        self.announce(org_id, &facts.account_id);
+                        self.announce(org_id, account_id);
                     }
                     return Ok(stored);
                 }
@@ -684,12 +761,17 @@ impl<'a> AccountLimitStore<'a> {
         }
     }
 
-    async fn upsert_credential_facts_once(
+    async fn merge_credential_facts_once<F>(
         &self,
         org_id: &str,
-        facts: &CredentialFacts,
+        account_id: &str,
+        device_id: &str,
         now_ms: i64,
-    ) -> Result<bool> {
+        merge: &mut F,
+    ) -> Result<bool>
+    where
+        F: FnMut(Option<&CredentialFacts>) -> Option<CredentialFacts> + Send,
+    {
         let mut tx = self.pool.begin().await?;
         let lock = portable_conn(
             tx.as_mut(),
@@ -698,8 +780,8 @@ impl<'a> AccountLimitStore<'a> {
         );
         sqlx::query(&lock)
             .bind(org_id)
-            .bind(facts.account_id.as_str())
-            .bind(facts.device_id.as_str())
+            .bind(account_id)
+            .bind(device_id)
             .execute(tx.as_mut())
             .await?;
         let current_sql = portable_conn(
@@ -711,13 +793,23 @@ impl<'a> AccountLimitStore<'a> {
         );
         let current = sqlx::query(&current_sql)
             .bind(org_id)
-            .bind(facts.account_id.as_str())
-            .bind(facts.device_id.as_str())
+            .bind(account_id)
+            .bind(device_id)
             .fetch_optional(tx.as_mut())
             .await?
             .as_ref()
             .map(facts_row)
             .transpose()?;
+        let Some(facts) = merge(current.as_ref()) else {
+            tx.commit().await?;
+            return Ok(false);
+        };
+        if facts.account_id != account_id || facts.device_id != device_id {
+            return Err(crate::Error::Generic(
+                "merged credential facts name another account or device".to_string(),
+            ));
+        }
+        let facts = &facts;
         if let Some(current) = &current {
             if !facts_replace(current, facts) {
                 tx.commit().await?;
@@ -857,7 +949,7 @@ impl<'a> AccountLimitStore<'a> {
             self.pool,
             &format!(
                 "INSERT INTO account_limit_collector_state (org_id, {COLLECTOR_COLUMNS}) \
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
                  ON CONFLICT (org_id, account_id, collector) DO UPDATE SET \
                    next_due_at_ms = excluded.next_due_at_ms, \
                    last_attempt_at_ms = excluded.last_attempt_at_ms, \
@@ -866,10 +958,18 @@ impl<'a> AccountLimitStore<'a> {
                    backoff_until_ms = excluded.backoff_until_ms, \
                    last_outcome = excluded.last_outcome, \
                    last_error_code = excluded.last_error_code, \
-                   updated_at_ms = excluded.updated_at_ms"
+                   updated_at_ms = excluded.updated_at_ms, \
+                   refused_requests = excluded.refused_requests, \
+                   last_variant = excluded.last_variant"
             ),
         )
         .await?;
+        let refused_requests = refused_requests_json(&state.refused_requests)?;
+        if state.last_variant.as_deref().is_some_and(|variant| !storable_variant(variant)) {
+            return Err(crate::Error::generic(
+                "account limits last_variant is not a variant id".to_string(),
+            ));
+        }
         sqlx::query(&sql)
             .bind(org_id)
             .bind(state.account_id.as_str())
@@ -882,6 +982,8 @@ impl<'a> AccountLimitStore<'a> {
             .bind(state.last_outcome.map(|outcome| outcome.as_str()))
             .bind(state.last_error_code.as_deref())
             .bind(state.updated_at_ms)
+            .bind(refused_requests)
+            .bind(state.last_variant.as_deref())
             .execute(self.pool)
             .await?;
         self.announce(org_id, &state.account_id);

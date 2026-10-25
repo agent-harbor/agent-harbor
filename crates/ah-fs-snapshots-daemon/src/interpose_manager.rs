@@ -311,6 +311,7 @@ mod platform {
                     last_error: Vec::new(),
                     repo_root: Vec::new(),
                     backstore_root: Vec::new(),
+                    branch_view_root: Vec::new(),
                 }
             }
         }
@@ -557,6 +558,10 @@ mod platform {
                 last_error: self.last_error.clone(),
                 repo_root: self.repo_root.clone(),
                 backstore_root: runtime.backstore_root.to_string_lossy().into_owned().into_bytes(),
+                branch_view_root: runtime
+                    .branch_view_root()
+                    .map(|view| view.to_string_lossy().into_owned().into_bytes())
+                    .unwrap_or_default(),
             }
         }
     }
@@ -631,6 +636,13 @@ mod platform {
             runtime.persist_repo_root(repo_root);
             runtime.ensure_runtime_perms();
             Ok(runtime)
+        }
+
+        /// Where the daemon mounts the session's branch view (Linux): inside
+        /// the store directory, so removing the store removes it.
+        /// `AgentHarborFS-Persistence.md` § The interpose transport.
+        fn branch_view_root(&self) -> Option<PathBuf> {
+            cfg!(target_os = "linux").then(|| branch_view_root_of(&self.backstore_root))
         }
 
         fn conflicts_with(&self, candidate: &InterposeRuntimeLayout) -> bool {
@@ -1118,7 +1130,29 @@ mod platform {
     }
 
     fn spawn_backstore_removal(path: PathBuf) -> JoinHandle<io::Result<()>> {
-        tokio::task::spawn_blocking(move || remove_dir_all_if_exists(&path))
+        tokio::task::spawn_blocking(move || {
+            detach_branch_view(&branch_view_root_of(&path));
+            remove_dir_all_if_exists(&path)
+        })
+    }
+
+    fn branch_view_root_of(store: &Path) -> PathBuf {
+        store.join("branch-view")
+    }
+
+    /// Detach a branch view a daemon that is gone left mounted (a crashed
+    /// daemon cannot unmount it), so the next daemon can mount there and the
+    /// store can be removed. Nothing to do when nothing is mounted.
+    fn detach_branch_view(view: &Path) {
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            if let Ok(target) = std::ffi::CString::new(view.as_os_str().as_bytes()) {
+                unsafe { libc::umount2(target.as_ptr(), libc::MNT_DETACH) };
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = view;
     }
 
     async fn spawn_agentharborfs_daemon(
@@ -1131,14 +1165,34 @@ mod platform {
     ) -> Result<SupervisedInterposeChild, InterposeError> {
         let mut cmd = Command::new(binary);
         configure_owned_process(&mut cmd);
-        cmd.arg(&runtime.socket_path)
-            .arg("--lower-dir")
-            .arg(repo_root)
-            .arg("--backstore-mode")
-            .arg("HostFs")
-            .arg("--backstore-root")
-            .arg(&runtime.backstore_root)
-            .arg("--owner-uid")
+        cmd.arg(&runtime.socket_path).arg("--lower-dir").arg(repo_root);
+        match runtime.branch_view_root() {
+            // The session's store, served to interposed processes and, for
+            // everything the shim does not reach, through the branch view
+            // the sandbox binds over the workspace.
+            Some(view) => {
+                detach_branch_view(&view);
+                std::fs::create_dir_all(&view).map_err(|e| {
+                    InterposeError::Spawn(format!(
+                        "cannot make the branch view mount point {}: {e}",
+                        view.display()
+                    ))
+                })?;
+                cmd.arg("--backstore-mode")
+                    .arg("Persistent")
+                    .arg("--backstore-root")
+                    .arg(&runtime.backstore_root)
+                    .arg("--branch-view")
+                    .arg(&view);
+            }
+            None => {
+                cmd.arg("--backstore-mode")
+                    .arg("HostFs")
+                    .arg("--backstore-root")
+                    .arg(&runtime.backstore_root);
+            }
+        }
+        cmd.arg("--owner-uid")
             .arg(uid.to_string())
             .arg("--owner-gid")
             .arg(gid.to_string())
@@ -1354,6 +1408,7 @@ socket="$1"
 lower_dir=""
 backstore_mode=""
 backstore_root=""
+branch_view=""
 shift
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -1369,12 +1424,21 @@ while [[ $# -gt 0 ]]; do
       backstore_root="$2"
       shift 2
       ;;
+    --branch-view)
+      branch_view="$2"
+      shift 2
+      ;;
     *)
       shift
       ;;
   esac
 done
-if [[ "$backstore_mode" != "HostFs" ]]; then
+if [[ "$(uname -s)" == Linux ]]; then
+  if [[ "$backstore_mode" != "Persistent" || ! -d "$branch_view" ]]; then
+    echo "expected --backstore-mode Persistent with a --branch-view directory, got '$backstore_mode' '$branch_view'" >&2
+    exit 42
+  fi
+elif [[ "$backstore_mode" != "HostFs" ]]; then
   echo "expected --backstore-mode HostFs, got '$backstore_mode'" >&2
   exit 42
 fi
@@ -1857,6 +1921,7 @@ mod platform {
                     .to_vec(),
                 repo_root: Vec::new(),
                 backstore_root: Vec::new(),
+                branch_view_root: Vec::new(),
             }
         }
     }

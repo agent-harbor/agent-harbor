@@ -230,6 +230,14 @@ pub enum CredentialCommands {
         /// Keep the view live over the daemon's event stream until Ctrl-C.
         #[arg(long)]
         watch: bool,
+        /// Ask the daemon to refresh the listed accounts from their providers
+        /// first (even with unattended refresh off), wait for it, then print
+        /// the refreshed view. Says per account why one was not refreshed.
+        #[arg(long)]
+        refresh: bool,
+        /// The longest wait for `--refresh`, in seconds.
+        #[arg(long, default_value_t = 120, value_parser = clap::value_parser!(u64).range(1..=3600))]
+        timeout_seconds: u64,
     },
     /// Remove an account and its credentials, or (with `--service`) a named
     /// service credential from the vault. An account whose login mailbox was
@@ -267,20 +275,25 @@ pub enum CredentialCommands {
         #[arg(long, default_value_t = 1800)]
         timeout_seconds: u64,
     },
-    /// Refresh browser-backed usage telemetry for stored accounts
+    /// Refresh the usage limits of every account (or one) now: an alias of
+    /// `ah credentials status --refresh [ACCOUNT]`.
     #[command(name = "refresh-usage")]
     RefreshUsage {
-        /// Optional account name or alias to refresh
+        /// Optional account: `<agent>:<name>`, a registry name or an alias
         account: Option<String>,
-        /// Run one refresh pass and exit
+        /// Accepted for compatibility and ignored: a refresh is always one pass
         #[arg(long)]
         once: bool,
-        /// UsageRecord fixture JSON for deterministic tests
+        /// UsageRecord fixture JSON: records the fixture's readings as a
+        /// browser reading would (tests only; makes no refresh)
         #[arg(long, hide = true)]
         fixture_json: Option<PathBuf>,
         /// Emit JSON instead of human output
         #[arg(long)]
         json: bool,
+        /// The longest wait for the refresh, in seconds.
+        #[arg(long, default_value_t = 120, value_parser = clap::value_parser!(u64).range(1..=3600))]
+        timeout_seconds: u64,
     },
     /// Re-authenticate an account by re-running acquisition
     Reauth {
@@ -896,6 +909,14 @@ pub enum AgentKind {
     Agy,
     #[value(name = "antigravity")]
     Antigravity,
+    /// OpenCode: `import` reads its `auth.json` (or `OPENCODE_AUTH_CONTENT`)
+    /// and stores one account per login it can serve; `add` is not
+    /// supported (sign in with `opencode auth login`, then import).
+    Opencode,
+    /// Amp: `add` stores an API key (`sgamp_…`, from `AMP_API_KEY` or typed
+    /// on a terminal); `import` reads Amp's `secrets.json` (an OAuth login
+    /// only on the remote LLM proxy host, which takes it into custody).
+    Amp,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -1147,6 +1168,8 @@ impl CredentialsArgs {
                 sort,
                 json,
                 watch,
+                refresh,
+                timeout_seconds,
             } => {
                 crate::credentials::status::run_status(
                     &credentials_config,
@@ -1157,6 +1180,8 @@ impl CredentialsArgs {
                         sort,
                         json: json || self.json,
                         watch,
+                        refresh,
+                        refresh_timeout: std::time::Duration::from_secs(timeout_seconds),
                     },
                 )
                 .await
@@ -1218,19 +1243,39 @@ impl CredentialsArgs {
             }
             CredentialCommands::RefreshUsage {
                 account,
-                once,
+                // Accepted and ignored (`specs/Account-Limits-Dashboard.md`
+                // § CLI): the foreground loop it selected against is gone.
+                once: _,
                 fixture_json,
                 json,
-            } => {
-                crate::credentials::usage_refresh::run_refresh_usage_command(
-                    &credentials_config,
-                    account.as_deref(),
-                    once,
-                    fixture_json.as_deref(),
-                    self.json || json,
-                )
-                .await
-            }
+                timeout_seconds,
+            } => match fixture_json {
+                Some(fixture_json) => {
+                    crate::credentials::usage_refresh::record_fixture_usage(
+                        &credentials_config,
+                        account.as_deref(),
+                        &fixture_json,
+                        self.json || json,
+                    )
+                    .await
+                }
+                None => {
+                    crate::credentials::status::run_status(
+                        &credentials_config,
+                        crate::credentials::status::StatusOptions {
+                            account,
+                            provider: None,
+                            agent: None,
+                            sort: crate::credentials::status::StatusSort::Provider,
+                            json: self.json || json,
+                            watch: false,
+                            refresh: true,
+                            refresh_timeout: std::time::Duration::from_secs(timeout_seconds),
+                        },
+                    )
+                    .await
+                }
+            },
             CredentialCommands::Reauth {
                 account,
                 passphrase,
@@ -2617,7 +2662,33 @@ async fn add_account(
     let proxy_device = proxy_store_device_for(config, agent_software);
     refuse_encrypted_on_proxy_store(proxy_device.as_deref(), encrypted, agent_software)?;
 
+    // `add cursor` stores a user API key when `CURSOR_API_KEY` holds one.
+    let cursor_key = if matches!(agent, AgentKind::Cursor) {
+        cursor_api_key_from_env()?
+    } else {
+        None
+    };
     let acquisition = match agent {
+        // OpenCode has no login flow Agent Harbor drives: its logins are made
+        // with OpenCode's own `opencode auth login` and imported
+        // (`specs/Remote-LLM-Proxy-Coverage.md` G5).
+        AgentKind::Opencode => anyhow::bail!(
+            "`ah credentials add opencode` is not supported: sign in with `opencode auth login` \
+             (or `/connect` in OpenCode), then run `ah credentials import opencode`"
+        ),
+        // An Amp API key, supplied by the operator (G6): no login flow runs.
+        AgentKind::Amp => {
+            let payload = crate::credentials::amp::api_key_payload_for_add()?;
+            crate::credentials::AcquisitionService::new(config.clone())
+                .store_supplied(
+                    &account_name,
+                    agent_software,
+                    payload,
+                    encrypted,
+                    passphrase,
+                )
+                .await?
+        }
         AgentKind::Codex => {
             acquire(
                 &CodexAgent::new(),
@@ -2637,6 +2708,24 @@ async fn add_account(
                 config,
             )
             .await?
+        }
+        // A Cursor user API key from `CURSOR_API_KEY` is stored as supplied
+        // (static and shareable; the remote LLM proxy exchanges it itself,
+        // decision Q45). Without it, the Cursor login is acquired as before.
+        AgentKind::Cursor if cursor_key.is_some() => {
+            let key = cursor_key.unwrap_or_default();
+            crate::credentials::AcquisitionService::new(config.clone())
+                .store_supplied(
+                    &account_name,
+                    agent_software,
+                    serde_json::json!({
+                        ah_credentials::provider_login::CURSOR_API_KEY_ENV: key,
+                        "token_kind": "issued-token",
+                    }),
+                    encrypted,
+                    passphrase,
+                )
+                .await?
         }
         AgentKind::Cursor => {
             acquire(
@@ -2777,6 +2866,26 @@ async fn acquire_with_options<A: CredentialAcquirer>(
     Ok(stored)
 }
 
+/// The Cursor user API key `add cursor` stores, from `CURSOR_API_KEY`
+/// (`None` when unset or blank, so the login is acquired instead). The remote
+/// LLM proxy's placeholder is refused: the proxy host holds the real key
+/// (`specs/Remote-LLM-Proxy-Cursor.md`).
+fn cursor_api_key_from_env() -> anyhow::Result<Option<String>> {
+    use ah_credentials::cursor_login::PLACEHOLDER_API_KEY;
+    let key = std::env::var(ah_credentials::provider_login::CURSOR_API_KEY_ENV)
+        .ok()
+        .map(|key| key.trim().to_string())
+        .filter(|key| !key.is_empty());
+    if key.as_deref() == Some(PLACEHOLDER_API_KEY) {
+        anyhow::bail!(
+            "{} holds the remote LLM proxy's placeholder (`{PLACEHOLDER_API_KEY}`), not a Cursor \
+             API key: the proxy host holds the real one",
+            ah_credentials::provider_login::CURSOR_API_KEY_ENV
+        );
+    }
+    Ok(key)
+}
+
 /// Convert CLI AgentKind to AgentSoftware
 fn agent_kind_to_software(agent: &AgentKind) -> ah_credentials::AgentSoftware {
     match agent {
@@ -2787,6 +2896,8 @@ fn agent_kind_to_software(agent: &AgentKind) -> ah_credentials::AgentSoftware {
         AgentKind::Grok => ah_credentials::AgentSoftware::Grok,
         AgentKind::Agy => ah_credentials::AgentSoftware::AntiGravity,
         AgentKind::Antigravity => ah_credentials::AgentSoftware::Antigravity,
+        AgentKind::Opencode => ah_credentials::AgentSoftware::Opencode,
+        AgentKind::Amp => ah_credentials::AgentSoftware::Amp,
     }
 }
 
@@ -2805,6 +2916,18 @@ async fn import_account(
     json_output: bool,
 ) -> Result<()> {
     use ah_credentials::{Account, storage::write_account_credentials};
+
+    if matches!(agent, AgentKind::Opencode) {
+        return crate::credentials::import_opencode::import_opencode(
+            name,
+            encrypted,
+            passphrase,
+            vault_passphrase,
+            config,
+            json_output,
+        )
+        .await;
+    }
 
     let registry = AccountRegistry::new(config.clone());
     registry.load().await?;
@@ -2904,6 +3027,14 @@ async fn import_account(
             })?;
             (creds, agent_software)
         }
+        // Imported above, one account per login (`import_opencode`).
+        AgentKind::Opencode => anyhow::bail!("OpenCode logins are imported per login"),
+        // Amp's login for its server; an OAuth login only on the proxy's
+        // store, which takes it into custody below (G6).
+        AgentKind::Amp => (
+            crate::credentials::amp::import_payload(proxy_device.is_some()).await?,
+            ah_credentials::AgentSoftware::Amp,
+        ),
     };
 
     // A remote-proxy placeholder login carries no credential: the proxy host
@@ -3402,7 +3533,7 @@ async fn verify_account(
     registry.add_account(account.clone()).await?;
     registry.save().await?;
 
-    let usage = verify_usage(&account, &health).await?;
+    let usage = verify_usage(config, &account, &health).await?;
     if json {
         println!(
             "{}",
@@ -3841,11 +3972,12 @@ fn list_status_label(account: &ah_credentials::Account, compact: bool) -> String
 /// else the API-key requests window a probe reports. `None` when the store
 /// has neither (or does not exist yet and the probe reported nothing).
 async fn verify_usage(
+    config: &CredentialsConfig,
     account: &ah_credentials::Account,
     health: &AccountHealthResult,
 ) -> Result<Option<ah_credentials::RateLimitInfo>> {
     use ah_credentials::LimitSnapshotSource as _;
-    let path = ah_local_db::Database::default_daemon_path()?;
+    let path = verify_database_path(config)?;
     if health.limit_windows.is_empty() && !path.is_file() {
         return Ok(None);
     }
@@ -3886,6 +4018,19 @@ async fn verify_usage(
     .await;
     database.close().await;
     read
+}
+
+/// The daemon database `verify` records the probe's windows in and reads the
+/// usage back from: `daemon.sqlite` under the credentials configuration's
+/// Agent Harbor home when it names one (the layout `AH_HOME` selects; tests
+/// point it at a temporary directory), else the daemon's default database.
+/// Without the first arm a test run of `verify` opened, and migrated, the
+/// developer's own daemon database.
+fn verify_database_path(config: &CredentialsConfig) -> Result<std::path::PathBuf> {
+    match &config.ah_home_override {
+        Some(home) => Ok(home.join("daemon.sqlite")),
+        None => Ok(ah_local_db::Database::default_daemon_path()?),
+    }
 }
 
 fn usage_observation_json(usage: Option<&ah_credentials::RateLimitInfo>) -> serde_json::Value {
@@ -3959,8 +4104,68 @@ mod tests {
             selection_strategy: Default::default(),
             proxy_auto_switch: false,
             base_config_dir: None,
-            ah_home_override: None,
+            // Isolates the daemon database `verify` records in
+            // ([`verify_database_path`]) from the developer's own.
+            ah_home_override: Some(temp_dir.path().join("ah-home")),
         }
+    }
+
+    /// `verify` reads the usage back from the daemon database under the
+    /// configured Agent Harbor home, never the default one (AL19 review: a
+    /// test run used to open, and migrate, the developer's own database).
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn verify_usage_uses_the_configured_home_database() -> Result<()> {
+        let temp_dir = tempfile::TempDir::new().expect("temp credentials dir");
+        let config = test_credentials_config(&temp_dir);
+        let account = Account::new("work-al19".to_string(), AgentSoftware::Claude);
+        let home = config.ah_home_override.clone().expect("a home");
+        std::fs::create_dir_all(&home)?;
+        let database = ah_local_db::Database::open_sqlite_path(
+            &home.join("daemon.sqlite"),
+            &ah_local_db::PoolConfig::default(),
+        )
+        .await?;
+        let now_ms = Utc::now().timestamp_millis();
+        let windows = ah_account_limits::parse_limit_headers(
+            ah_account_limits::LimitProvider::AnthropicApi,
+            [
+                ("anthropic-ratelimit-requests-limit", "100"),
+                ("anthropic-ratelimit-requests-remaining", "42"),
+            ],
+            now_ms,
+        );
+        let store = ah_local_db::AccountLimitStore::for_database(&database);
+        for observation in ah_credentials::account_limits::probe_observations(
+            &account,
+            &windows,
+            "device-fixture-al19",
+            now_ms,
+        ) {
+            store
+                .record_observation(ah_local_db::DEFAULT_TENANT_ID, &observation, None, now_ms)
+                .await?;
+        }
+        database.close().await;
+
+        let health = AccountHealthResult {
+            name: account.name.clone(),
+            agent: account.agent,
+            credential_readable: true,
+            credential_valid: true,
+            api_verified: None,
+            new_status: AccountStatus::Active,
+            telemetry: Default::default(),
+            error: None,
+            skipped: false,
+            skip_reason: None,
+            limit_windows: Vec::new(),
+        };
+        let usage = verify_usage(&config, &account, &health)
+            .await?
+            .expect("the usage recorded in the configured home");
+        assert_eq!(usage.requests_used(), Some(58));
+        Ok(())
     }
 
     async fn store_account(
@@ -3980,6 +4185,7 @@ mod tests {
     /// retired copy's holder (`specs/Remote-LLM-Proxy-Held-Logins.md` § Failure
     /// behaviour of held logins).
     #[test]
+    #[serial_test::parallel(env)]
     fn list_labels_show_held_and_retired_accounts() {
         let mut account = Account::new("work".into(), AgentSoftware::Codex);
         assert_eq!(list_status_label(&account, true), "active");
@@ -4003,6 +4209,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn remove_by_alias_deletes_exact_same_name_agent_account() -> Result<()> {
         let log_path = ah_credentials::test_utils::setup_test_logging(
             "credentials_remove_exact_same_name_agent",
@@ -4072,6 +4279,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn verify_by_alias_updates_exact_same_name_agent_account() -> Result<()> {
         let log_path = ah_credentials::test_utils::setup_test_logging(
             "credentials_verify_exact_same_name_agent",
@@ -4164,6 +4372,25 @@ mod tests {
 
         Ok(())
     }
+
+    /// G2 (Q40): on macOS Claude Code's login lives in the Keychain, which
+    /// Agent Harbor never modifies, so custody of it is refused there, naming
+    /// why; elsewhere, and for the other agents, custody proceeds.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn claude_custody_is_refused_on_macos_only() {
+        let error = refuse_keychain_custody_on(true, AgentSoftware::Claude, "imported")
+            .expect_err("refused on macOS");
+        let message = error.to_string();
+        assert!(
+            message.contains("Keychain") && message.contains("nothing was imported"),
+            "{message}"
+        );
+        refuse_keychain_custody_on(false, AgentSoftware::Claude, "imported")
+            .expect("Linux takes custody");
+        refuse_keychain_custody_on(true, AgentSoftware::Codex, "added")
+            .expect("Codex keeps its login in a file on macOS too");
+    }
 }
 
 #[cfg(test)]
@@ -4187,6 +4414,7 @@ mod unlock_method_show_tests {
     /// operator-private — which is the exact claim the
     /// `local_native_operator_private` consent copy rests on.
     #[test]
+    #[serial_test::parallel(env)]
     fn unlock_method_show_reports_operator_privacy_defects() {
         let config = UnlockConfig {
             entries: vec![
@@ -4343,6 +4571,32 @@ fn refuse_encrypted_on_proxy_store(
     Ok(())
 }
 
+/// Refuse custody of a Claude Code claude.ai login on macOS
+/// (`specs/Remote-LLM-Proxy-Coverage.md` G2, decision Q40). Claude Code on
+/// macOS keeps its login in the login Keychain (`Claude Code-credentials`),
+/// with `.credentials.json` only as a fallback, and Agent Harbor retires a
+/// copy by moving a file aside: it never modifies the Keychain. Taking
+/// custody there would leave Claude Code's own copy live, and the first
+/// refresh by either holder would revoke the other's.
+fn refuse_keychain_custody(agent: AgentSoftware, action: &str) -> Result<()> {
+    refuse_keychain_custody_on(cfg!(target_os = "macos"), agent, action)
+}
+
+/// [`refuse_keychain_custody`] for a host that is (`macos`) or is not macOS.
+fn refuse_keychain_custody_on(macos: bool, agent: AgentSoftware, action: &str) -> Result<()> {
+    if macos && agent == AgentSoftware::Claude {
+        anyhow::bail!(
+            "a Claude Code subscription login cannot be taken into custody on macOS: Claude Code \
+             keeps it in the login Keychain (`Claude Code-credentials`), which Agent Harbor never \
+             modifies, so Claude Code's own copy would stay live and the first refresh by either \
+             holder would revoke the other's. Take custody on a Linux proxy host, where the login \
+             is `~/.claude/.credentials.json`, or serve a setup token \
+             (`ah credentials mint claude`) or an API key (nothing was {action} as a held login)"
+        );
+    }
+    Ok(())
+}
+
 /// Take custody of `payload` as `account` on the proxy's store (`add` and
 /// `import`), confirming native copies first, and report it.
 async fn finish_with_custody(
@@ -4356,6 +4610,28 @@ async fn finish_with_custody(
 ) -> Result<()> {
     use crate::credentials::custody;
     use anyhow::Context as _;
+    refuse_keychain_custody(account.agent, action)?;
+    // A held Codex or grok login also serves OpenCode sessions, which name
+    // their account by name only: an account of another agent with this
+    // name serving the same sessions would shadow it (or be shadowed), so
+    // the name is refused before anything changes (the check
+    // `import opencode` makes, from this side).
+    let registry = AccountRegistry::new(config.clone());
+    registry.load().await?;
+    if let Some(other) = ah_credentials::held::family_name_conflict(
+        &registry.all_accounts().await,
+        &account.name,
+        account.agent,
+        true,
+    ) {
+        anyhow::bail!(
+            "Account '{}' already exists for {} agent, and both would serve {} sessions, which \
+             name their account by name only; pass another NAME (nothing was {action})",
+            account.name,
+            other.agent.cli_arg(),
+            ah_credentials::AgentSoftware::Opencode.cli_arg(),
+        );
+    }
     let sha = ah_credentials::custody::refresh_token_sha256(account.agent, &payload)
         .context("a holdable login has a refresh token")?;
     let copies = custody::find_local_copies(account.agent, &sha);

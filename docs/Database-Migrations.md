@@ -4,9 +4,19 @@ This document is the policy for the schema migrations of the product databases
 managed by `ah-local-db` (SQLite for local single-user installations,
 PostgreSQL for hosted deployments) and by `ah-notification-routing` (SQLite,
 same file as the daemon database). It is enforced by
-`crates/ah-local-db/tests/migration_policy.rs` and the
-`migrations-append-only` pre-commit hook; read both when changing anything
-under a migration directory.
+`crates/ah-local-db/tests/migration_policy.rs`, the
+`migrations-append-only` pre-commit hook, and the same script's range check
+in `pre-push` and CI; read them when changing anything under a migration
+directory.
+
+The product requirements these rules exist for are in
+[Local-State-Isolation.md](../specs/Local-State-Isolation.md): a released
+build must always open its own state, whatever other build ran on the machine
+(DBISO-AREQ1). Migrations reach release databases through packaged builds of
+integration commits, so the rules below bind from the moment a migration
+lands on `agents`, not only at release time. What a build does when it meets
+a database it does not recognise (classification, quarantine and rebuild,
+import) is defined there, not here.
 
 ## The shared runner: `ah-db-migrations`
 
@@ -84,9 +94,11 @@ modified`). Changing a statement, keyword, literal or identifier of a
    an already-applied version (`is back-dated`), and the pin test refuses such
    a file in the tree, because a lower-numbered file would run against a schema
    newer than the one it was written for on every installation that already
-   moved past it.
+   moved past it. The single exception is a version listed in
+   `out-of-order.allow` (rule 7).
 3. **No back-dating.** The version of a new migration must exceed the maximum
-   existing version in its directory. Use today's date; if two migrations land
+   existing version in its directory and on the `origin/agents` tip you land
+   on (rule 7). Use today's date; if two migrations land
    on the same day, increment the sequence.
 4. **Both backends move together.** A schema change that affects the shared
    stores gets a SQLite and a PostgreSQL migration with the same version and
@@ -99,15 +111,72 @@ modified`). Changing a statement, keyword, literal or identifier of a
    manifest's new SHA-384. Any other change to the manifest is a visible,
    reviewed act. The two chain snapshots are pinned in the same manifest (by
    raw bytes; they are not SQL) and are never regenerated.
+6. **Frozen on landing (DBISO-AREQ9).** A migration reachable from `agents`,
+   `dev`, `stable` or a release tag is never renumbered, renamed, deleted or
+   edited beyond comments, by anyone, for any reason. "It was never pushed"
+   is not an exception once it has landed. Before landing, renumber your own
+   branch's migrations freely; the databases that applied the old numbers
+   (dev-channel ones, and release ones of anyone who installed a package of
+   your branch) are repaired when they next open
+   ([Local-State-Isolation.md § Repair](../specs/Local-State-Isolation.md#repair)).
+7. **Landing order is version order (DBISO-AREQ10).** When you rebase or
+   merge, check your migrations against the _current_ `origin/agents` tip:
+   each must be above its maximum version, or renumber it before you push.
+   The [range check](#the-range-check) refuses it otherwise. If a back-dated
+   migration lands anyway, it stays; it is listed in
+   `crates/ah-local-db/migrations/out-of-order.allow` by a reviewed commit,
+   and CI accepts the listing only when applying the set in version order
+   and in landing order gives identical normalized catalogs.
+8. **Backward compatible within a schema epoch (DBISO-AREQ8).** Older
+   releases keep writing a database that a newer release migrated, so a
+   migration may only add tables, add nullable or defaulted columns, add
+   indexes on new tables or non-unique indexes, add views and triggers that
+   reject nothing the previous schema accepted, and insert seed rows. Anything
+   else (drop, rename, type or constraint change, data rewrite) starts a new
+   [schema epoch](../specs/Local-State-Isolation.md#schema-epochs): a new
+   migration directory with its own genesis and new database file names.
+9. **The build embeds what the tree has (DBISO-AREQ11).** `build.rs` of each
+   crate that embeds migrations tracks its migration roots, so adding a file
+   rebuilds the crate. `ah health` prints the embedded head and set digest;
+   compare it with the tree when a database refuses a build you just made.
 
 The pre-commit hook `migrations-append-only`
 (`scripts/hooks/check-migrations-append-only.py`) refuses a commit that
 deletes or renames an existing file under a migration root, adds a file whose
 version is not above every existing one in its directory, or modifies an
 existing file in any way that is not comment-only (it normalizes the committed
-and the staged content and requires them to be identical). A deliberate schema
-reset is committed with `SKIP=migrations-append-only`, must say so in the
-commit message, and still has to update the pin manifest.
+and the staged content and requires them to be identical). `SKIP` still
+works for this local, commit-time stage, for work that has not landed. It
+does not affect the range check, and there is no supported way to reset or
+renumber landed migrations: a schema reset is a new epoch.
+
+### The range check
+
+The same script, run as
+`check-migrations-append-only.py --range <base>..<head> --target <ref>`,
+compares trees instead of a staged diff:
+files present at the merge base of `<head>` and the target tip must be
+unchanged in normalized SQL, and so must their lines in the checksum manifest
+(recomputing the manifest in the same commit does not get past it); added
+files must be above the target tip's maximum version, unique, within the
+epoch's statement allow-list, or listed in `out-of-order.allow`. It runs in
+the `pre-push` hook (per pushed ref, against the destination's remote tip),
+in CI on every push and pull request (against `origin/agents`), on pushes to
+`agents` (against the push's `before`), and as a blocking gate of promotion to
+`dev` and `stable` and of release tagging. CI invokes the script directly, not
+through `prek`, so `SKIP` cannot disable it. The authoritative description is
+[Local-State-Isolation.md § The range check](../specs/Local-State-Isolation.md#the-range-check).
+
+### Running a development build
+
+A development build never touches the installed release's databases: it
+uses `agent-harbor-dev/<checkout>/` beside the release state root (see
+[Local-State-Isolation.md § State roots](../specs/Local-State-Isolation.md#state-roots)).
+To try a build against your real state, set `AH_SHARE_RELEASE_STATE=1`; the
+build then refuses to write any release database it would have to migrate.
+Do not point `AH_HOME` or `AH_DAEMON_DB_PATH` of a development build at
+release state to get around this; the store's identity stamp applies the same
+sharing rules.
 
 ## Checksums
 
@@ -199,7 +268,9 @@ data anyone needs, so they are **recreated automatically** (the helpers are
 _when_ to call them):
 
 - **SQLite:** `Database::open` deletes the database file together with its
-  `-wal`, `-shm` and `-journal` siblings and recreates it from genesis. It logs
+  `-wal`, `-shm` and `-journal` siblings and recreates it from genesis
+  ([Local-State-Isolation.md](../specs/Local-State-Isolation.md#behaviour-by-class)
+  specifies a move to `quarantine/` in place of the deletion; planned). It logs
   what it deleted and why at `warn` level. The `.migrate.lock` sibling is kept
   because it is the lock serializing that very operation.
 - **PostgreSQL:** the open paths and `ah-migrate run --phase full-current`

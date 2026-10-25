@@ -126,6 +126,16 @@ pub fn native_policy_model(agent: AgentSoftware, config: &AgentLaunchConfig) -> 
         }
     }
     let mut opencode_providers = std::collections::BTreeSet::new();
+    if agent == AgentSoftware::Opencode {
+        // `OPENCODE_AUTH_CONTENT` is OpenCode's whole `auth.json` when set (a
+        // host-home launch of a stored account carries it), so its providers
+        // replace those of the file.
+        if let Some(content) = native_env(crate::opencode::AUTH_CONTENT_ENV) {
+            let value: serde_json::Value = serde_json::from_str(&content).ok()?;
+            opencode_providers.extend(value.as_object()?.keys().cloned());
+            paths.retain(|path| path.file_name().is_none_or(|name| name != "auth.json"));
+        }
+    }
     for path in paths {
         if path.exists() && std::fs::read_to_string(&path).is_err() {
             return None;
@@ -195,28 +205,12 @@ pub fn native_policy_model(agent: AgentSoftware, config: &AgentLaunchConfig) -> 
         // (specs/Configuration.md §"Quality-first model defaults").
         return policy.filter(|model| {
             let provider = model.split_once('/').map_or(model.as_str(), |(provider, _)| provider);
-            opencode_provider_env_keys(provider).iter().any(|key| native_env(key).is_some())
+            crate::opencode::provider_env_keys(provider)
+                .iter()
+                .any(|key| native_env(key).is_some())
         });
     }
     policy
-}
-
-/// The environment variables OpenCode reads a provider's API key from.
-///
-/// OpenCode takes each provider's key variables from the models.dev catalog
-/// (`env` of the provider entry, <https://models.dev/api.json>); these are
-/// the providers Agent Harbor's policy can name for it. A provider not listed
-/// here has no environment credential Agent Harbor can see, so its policy
-/// model is never passed.
-fn opencode_provider_env_keys(provider: &str) -> &'static [&'static str] {
-    match provider {
-        "openai" => &["OPENAI_API_KEY"],
-        "anthropic" => &["ANTHROPIC_API_KEY"],
-        "google" => &["GOOGLE_GENERATIVE_AI_API_KEY", "GEMINI_API_KEY"],
-        "xai" => &["XAI_API_KEY"],
-        "openrouter" => &["OPENROUTER_API_KEY"],
-        _ => &[],
-    }
 }
 
 #[cfg(test)]

@@ -398,6 +398,24 @@ impl AntiGravitySessionWatcher {
         self.parse_entry(line_offset, json_line)
     }
 
+    /// Convert one complete record of this watcher's source, without running
+    /// the watch loop: a transcript line, or a store step rendered by
+    /// [`trajectory::read_store`].
+    ///
+    /// The records of one source go through one watcher, in source order, so
+    /// they share its call pairing; a record's events then depend only on it,
+    /// the records before it and the conversation database the pairing may
+    /// consult. `ah session import` converts a session record by record this
+    /// way, so it can keep every record that yields no event
+    /// (`specs/Fleet-Session-Archive.md` §3 "Upload format").
+    pub fn convert_line(
+        &self,
+        line_offset: u64,
+        json_line: &str,
+    ) -> SessionWatcherResult<Vec<SessionFileEvent>> {
+        self.parse_entry(line_offset, json_line)
+    }
+
     /// Parse a transcript line (or a rendered store record) into zero or
     /// more events.
     fn parse_entry(

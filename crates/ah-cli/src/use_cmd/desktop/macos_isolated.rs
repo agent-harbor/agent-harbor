@@ -1522,6 +1522,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[serial_test::parallel(env)]
     fn manifest_uid_is_accepted_as_string_or_number() {
         // The provisioner writes it as a string because it comes out of `dscl`.
         let from_string = IsolatedSession::from_manifest_value(&serde_json::json!({
@@ -1639,6 +1640,7 @@ mod tests {
     /// This half is what keeps the refusals below from being vacuous: a gate
     /// that said no to everything would pass every one of them.
     #[test]
+    #[serial_test::parallel(env)]
     fn the_gate_engages_on_the_managed_executor_image() {
         let session = resolve(
             &managed_image(&provisioned_manifest()),
@@ -1751,6 +1753,7 @@ mod tests {
     /// Without this gate the backend engages and drives it while reporting that
     /// it is isolated.
     #[test]
+    #[serial_test::parallel(env)]
     fn the_gate_refuses_a_host_that_is_not_the_managed_image() {
         // An operator's laptop: no manifest at all.
         let mut no_image = managed_image(&provisioned_manifest());
@@ -1855,6 +1858,7 @@ mod tests {
     /// [`IsolatedSession::from_manifest_value`], which knows nothing about
     /// image families and would accept every document above.
     #[test]
+    #[serial_test::parallel(env)]
     fn the_unvetted_parse_would_have_accepted_every_refused_manifest() {
         let refused = refused_manifests();
         assert!(
@@ -1889,6 +1893,7 @@ mod tests {
     /// isolated. Nothing in the document is false about the file it names; the
     /// document simply chose the file.
     #[test]
+    #[serial_test::parallel(env)]
     fn the_hand_written_manifest_and_a_touched_file_are_refused() {
         // Exactly the shape a forger writes: every declarative clause correct,
         // because every one of them is a sentence anybody can type.
@@ -1995,6 +2000,7 @@ mod tests {
     /// spliced back into a requirement expression, so "exactly this sentence"
     /// and "hex, of a hash's length" are both load-bearing.
     #[test]
+    #[serial_test::parallel(env)]
     fn only_the_provisioners_own_requirement_names_a_certificate_leaf() {
         assert_eq!(
             certificate_leaf_hash(PROVISIONED_REQUIREMENT),
@@ -2026,6 +2032,7 @@ mod tests {
     /// the signature, and every ad-hoc signature that was not handed an
     /// explicit `-r` gets one. That marker is the signal, not noise.
     #[test]
+    #[serial_test::parallel(env)]
     fn a_derived_designated_requirement_is_refused_rather_than_uncommented() {
         let sealed = sealed_designated_requirement(&format!(
             "host => identifier \"com.apple.sh\" and anchor apple\n\
@@ -2062,6 +2069,7 @@ mod tests {
     /// gate vouches for the signature of the bundle directory, so the program
     /// has to be a file that signature covers.
     #[test]
+    #[serial_test::parallel(env)]
     fn the_dispatched_program_cannot_be_pointed_outside_the_signed_bundle() {
         for escape in ["../../../../bin/sh", "/bin/sh", "Contents/../../../sh", ""] {
             let err = IsolatedSession::from_manifest_value(&serde_json::json!({
@@ -2101,6 +2109,7 @@ mod tests {
     /// "yes, a file is there".
     #[cfg(target_os = "macos")]
     #[test]
+    #[serial_test::parallel(env)]
     fn the_real_host_does_not_mistake_a_touched_file_for_a_signed_bundle() {
         let dir = tempfile::tempdir().unwrap();
         let bundle = stage_unsigned_bundle(dir.path());
@@ -2127,6 +2136,7 @@ mod tests {
     /// rejects the comment form outright instead of stripping it.
     #[cfg(target_os = "macos")]
     #[test]
+    #[serial_test::parallel(env)]
     fn the_real_host_refuses_a_plain_ad_hoc_signature() {
         let dir = tempfile::tempdir().unwrap();
         let bundle = stage_unsigned_bundle(dir.path());
@@ -2163,6 +2173,7 @@ mod tests {
     /// rather than merely print it.
     #[cfg(target_os = "macos")]
     #[test]
+    #[serial_test::parallel(env)]
     fn the_real_host_refuses_an_ad_hoc_signature_that_claims_a_certificate_leaf() {
         let dir = tempfile::tempdir().unwrap();
         let bundle = stage_unsigned_bundle(dir.path());
@@ -2208,6 +2219,7 @@ mod tests {
     /// operator's own Aqua session.
     #[cfg(target_os = "macos")]
     #[test]
+    #[serial_test::parallel(env)]
     fn the_real_host_refuses_a_bundle_whose_path_writes_its_own_requirement() {
         let dir = tempfile::tempdir().unwrap();
         let injection =
@@ -2279,6 +2291,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn manifest_without_an_account_is_an_error_not_a_default() {
         let err = IsolatedSession::from_manifest_value(&serde_json::json!({
             "bundle": { "path": "/x.app", "identifier": "dev.agentharbor.ah" }
@@ -2298,6 +2311,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn the_dispatched_job_runs_the_signed_bundle_itself() {
         // This is the assertion that keeps the TCC grant applying: if
         // ProgramArguments[0] ever becomes a shell or a wrapper, the job's
@@ -2324,6 +2338,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn plist_escapes_arguments_that_would_break_the_xml() {
         let plist = session().job_plist(
             "l",
@@ -2362,6 +2377,7 @@ gui/502/dev.agentharbor.desktop-isolated.abc = {
 }";
 
     #[test]
+    #[serial_test::parallel(env)]
     fn exit_code_is_read_from_the_middle_of_launchctl_print() {
         assert_eq!(parse_last_exit_code(LAUNCHCTL_PRINT), Some(0));
         assert_eq!(
@@ -2389,6 +2405,7 @@ gui/502/dev.agentharbor.desktop-isolated.abc = {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn every_argv_the_dispatcher_builds_is_one_the_cli_accepts() {
         // The outer leg hands these to a LaunchAgent inside a guest. A flag that
         // does not exist surfaces there as a clap usage error in a log file
@@ -2425,6 +2442,7 @@ gui/502/dev.agentharbor.desktop-isolated.abc = {
     /// regardless of how the outer leg was invoked. If it ever stopped, the
     /// outer leg would be parsing "Screenshot saved to ..." as a manifest.
     #[test]
+    #[serial_test::parallel(env)]
     fn a_dispatched_capture_always_asks_for_json() {
         for argv in [
             screenshot_argv(Path::new("/var/tmp/shot.png"), None),
@@ -2450,6 +2468,7 @@ gui/502/dev.agentharbor.desktop-isolated.abc = {
     /// screenshot` on macOS describing its artifacts in the same vocabulary
     /// Linux does.
     #[test]
+    #[serial_test::parallel(env)]
     fn a_manifest_that_is_not_the_shared_schema_does_not_cross_the_boundary() {
         let good = r#"{
           "sessionId": "macos-isolated-agent-harbor",
@@ -2488,6 +2507,7 @@ gui/502/dev.agentharbor.desktop-isolated.abc = {
     /// application's focused window — an answer that is wrong rather than
     /// missing, which is the failure shape this route exists to prevent.
     #[test]
+    #[serial_test::parallel(env)]
     fn a_dispatched_listing_always_asks_for_json_and_carries_its_filters() {
         for argv in [windows_argv(None, false, None), list_apps_argv()] {
             assert!(
@@ -2526,6 +2546,7 @@ gui/502/dev.agentharbor.desktop-isolated.abc = {
     /// inner leg that merely *added* a field deserializes there silently. These
     /// types are macOS-local, so an added field fails here.
     #[test]
+    #[serial_test::parallel(env)]
     fn a_window_listing_that_is_not_the_shared_shape_does_not_cross_the_boundary() {
         let good = r#"[{
           "app": "Fixture",
@@ -2583,6 +2604,7 @@ gui/502/dev.agentharbor.desktop-isolated.abc = {
     /// never names a process without a pid, so a listing that carries one is
     /// not the enumeration this verb is defined by.
     #[test]
+    #[serial_test::parallel(env)]
     fn an_application_listing_that_is_not_the_shared_shape_does_not_cross_the_boundary() {
         let good = r#"[{ "name": "Fixture", "pid": 1234 }]"#;
         let apps = parse_app_listing(good).unwrap();
@@ -2617,6 +2639,7 @@ gui/502/dev.agentharbor.desktop-isolated.abc = {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn action_vocabulary_maps_onto_ax_action_names() {
         assert_eq!(ax_action_name("click"), "AXPress");
         assert_eq!(ax_action_name("activate"), "AXPress");

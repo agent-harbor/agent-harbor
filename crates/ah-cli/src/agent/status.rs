@@ -547,6 +547,16 @@ impl AgentStatusArgs {
                     String::from_utf8_lossy(&e.reason)
                 );
             }
+            SessionEvent::PriorityChanged(e) => {
+                let timestamp = format_timestamp(e.timestamp);
+                println!(
+                    "[{}] PRIORITY: {} -> {} (by {})",
+                    timestamp,
+                    e.from,
+                    e.to,
+                    String::from_utf8_lossy(&e.by)
+                );
+            }
         }
     }
 }
@@ -623,6 +633,7 @@ mod tests {
 
     /// Tests that --session flag is required
     #[test]
+    #[serial_test::parallel(env)]
     fn test_session_flag_required() {
         let result = TestStatusCli::try_parse_from(["test"]);
         assert!(result.is_err(), "Expected error when --session is missing");
@@ -630,6 +641,7 @@ mod tests {
 
     /// Tests basic command parsing with session ID
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_basic_command() {
         let cli = TestStatusCli::parse_from(["test", "--session", "abc-123"]);
 
@@ -641,6 +653,7 @@ mod tests {
 
     /// Tests parsing with custom server URL
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_with_custom_server() {
         let cli = TestStatusCli::parse_from([
             "test",
@@ -656,6 +669,7 @@ mod tests {
 
     /// Tests parsing with --json flag
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_with_json_flag() {
         let cli = TestStatusCli::parse_from(["test", "--session", "my-session", "--json"]);
 
@@ -664,6 +678,7 @@ mod tests {
 
     /// Tests parsing with --follow flag
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_with_follow_flag() {
         let cli = TestStatusCli::parse_from(["test", "--session", "my-session", "--follow"]);
 
@@ -672,6 +687,7 @@ mod tests {
 
     /// Tests parsing with all flags
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_with_all_flags() {
         let cli = TestStatusCli::parse_from([
             "test",
@@ -695,6 +711,7 @@ mod tests {
 
     /// Tests format_status returns expected strings
     #[test]
+    #[serial_test::parallel(env)]
     fn test_format_status() {
         assert_eq!(format_status(&SessionStatus::Queued), "Queued");
         assert_eq!(format_status(&SessionStatus::Running), "Running");
@@ -705,6 +722,7 @@ mod tests {
 
     /// Tests format_health normalizes common health values
     #[test]
+    #[serial_test::parallel(env)]
     fn test_format_health() {
         assert_eq!(format_health("healthy"), "Healthy");
         assert_eq!(format_health("HEALTHY"), "Healthy");
@@ -717,6 +735,7 @@ mod tests {
 
     /// Tests is_terminal_status correctly identifies terminal states
     #[test]
+    #[serial_test::parallel(env)]
     fn test_is_terminal_status() {
         assert!(is_terminal_status(&SessionStatus::Completed));
         assert!(is_terminal_status(&SessionStatus::Failed));
@@ -731,6 +750,7 @@ mod tests {
 
     /// Tests format_timestamp handles typical values
     #[test]
+    #[serial_test::parallel(env)]
     fn test_format_timestamp() {
         // Unix epoch
         let ts_epoch = format_timestamp(0);
@@ -755,6 +775,7 @@ mod tests {
 
     /// Tests StatusResult serialization to JSON
     #[test]
+    #[serial_test::parallel(env)]
     fn test_status_result_serialization() {
         let result = StatusResult {
             session_id: "test-session".to_string(),
@@ -780,6 +801,7 @@ mod tests {
 
     /// Tests StatusResult from SessionInfoResponse conversion
     #[test]
+    #[serial_test::parallel(env)]
     fn test_status_result_from_session_info() {
         use ah_rest_api_contract::SessionEndpoints;
 

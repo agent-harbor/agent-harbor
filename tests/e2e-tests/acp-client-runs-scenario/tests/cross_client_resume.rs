@@ -748,6 +748,7 @@ async fn cross_client_resume_claude_to_codex() -> Result<()> {
         requires: Vec::new(),
         origin: None,
         sub_session_launch: None,
+        priority: None,
     };
 
     let response = client.create_task(&request).await?;
@@ -1130,6 +1131,7 @@ async fn cross_client_resume_claude_to_grok() -> Result<()> {
         requires: Vec::new(),
         origin: None,
         sub_session_launch: None,
+        priority: None,
     };
 
     let response = client.create_task(&request).await?;

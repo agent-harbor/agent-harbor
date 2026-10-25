@@ -130,7 +130,7 @@ impl QwenSessionWatcher {
     /// `_is_first_line` is accepted for signature parity with the other
     /// watchers; qwen has no metadata header line (the first record is a `user`
     /// turn), so it is ignored.
-    pub(crate) fn parse_line(json_line: &str, _is_first_line: bool) -> Vec<SessionEntryType> {
+    pub fn parse_line(json_line: &str, _is_first_line: bool) -> Vec<SessionEntryType> {
         let Ok(value) = serde_json::from_str::<serde_json::Value>(json_line) else {
             return Vec::new();
         };

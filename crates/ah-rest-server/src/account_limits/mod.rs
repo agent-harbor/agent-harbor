@@ -12,5 +12,6 @@
 //! * [`settings`]: where the scheduler re-reads `[credentials.account-limits]`
 //!   on every tick.
 
+pub mod manual;
 pub mod scheduler;
 pub mod settings;

@@ -1231,6 +1231,7 @@ fn event_kind(event: &SessionEvent) -> &'static str {
         SessionEvent::SessionWaitingForRateLimitReset(_) => "session_waiting_for_rate_limit_reset",
         SessionEvent::SessionRateLimitWaitCompleted(_) => "session_rate_limit_wait_completed",
         SessionEvent::SessionAccountSwitched(_) => "session_account_switched",
+        SessionEvent::PriorityChanged(_) => "priority_changed",
     }
 }
 
@@ -1385,6 +1386,9 @@ fn event_label(event: &SessionEvent) -> String {
             let to = String::from_utf8_lossy(&event.to_account);
             let reason = String::from_utf8_lossy(&event.reason);
             format!("Account switched to {to} ({reason})")
+        }
+        SessionEvent::PriorityChanged(event) => {
+            format!("Priority changed: {} -> {}", event.from, event.to)
         }
     }
 }
@@ -2693,6 +2697,7 @@ fn legacy_internal_session_from_summary(
                 events: format!("/api/v1/sessions/{session_id}/events"),
                 logs: format!("/api/v1/sessions/{session_id}/logs"),
             },
+            priority: Default::default(),
         },
         logs: Vec::new(),
         events: Vec::new(),
@@ -2720,7 +2725,9 @@ fn session_event_timestamp_ms(event: &SessionEvent) -> u64 {
     }
 }
 
-fn event_timestamp_to_datetime(timestamp: u64) -> Option<DateTime<Utc>> {
+/// An event timestamp as a time: legacy recordings carry seconds, current
+/// events milliseconds.
+pub(crate) fn event_timestamp_to_datetime(timestamp: u64) -> Option<DateTime<Utc>> {
     let timestamp = i64::try_from(timestamp).ok()?;
     if timestamp < 10_000_000_000 {
         DateTime::<Utc>::from_timestamp(timestamp, 0)
@@ -2816,8 +2823,24 @@ fn session_ids_from_event_maps(
 }
 
 async fn load_session_events_with_ahr(state: &AppState, session_id: &str) -> LoadedSessionEvents {
-    let sql_events = state.session_store.get_session_events(session_id).await.unwrap_or_default();
-    let loaded_ahr = load_ahr_session_events(state, session_id);
+    load_session_events_from(
+        state.session_store.as_ref(),
+        state.config.recordings_dir.as_deref(),
+        session_id,
+    )
+    .await
+}
+
+/// A session's events from both of its sources, the store's (SQL and cache)
+/// and its AHR recording, merged in time order: what every reader of a
+/// session's history sees.
+async fn load_session_events_from(
+    store: &dyn crate::models::SessionStore,
+    recordings_dir: Option<&FsPath>,
+    session_id: &str,
+) -> LoadedSessionEvents {
+    let sql_events = store.get_session_events(session_id).await.unwrap_or_default();
+    let loaded_ahr = load_ahr_session_events(recordings_dir, session_id);
     let ahr_events = loaded_ahr.events;
     let ahr_event_count = ahr_events.len();
     LoadedSessionEvents {
@@ -2827,16 +2850,26 @@ async fn load_session_events_with_ahr(state: &AppState, session_id: &str) -> Loa
     }
 }
 
+/// [`load_session_events_from`]'s events alone, for the cache-warmth
+/// tracker ([`crate::cache_warmth`]), which hydrates a session from them.
+pub(crate) async fn load_session_history(
+    store: &dyn crate::models::SessionStore,
+    recordings_dir: Option<&FsPath>,
+    session_id: &str,
+) -> Vec<SessionEvent> {
+    load_session_events_from(store, recordings_dir, session_id).await.events
+}
+
 #[derive(Debug, Clone, Default)]
 struct LoadedAhrEvents {
     events: Vec<SessionEvent>,
     path: Option<PathBuf>,
 }
 
-fn load_ahr_session_events(state: &AppState, session_id: &str) -> LoadedAhrEvents {
+fn load_ahr_session_events(recordings_dir: Option<&FsPath>, session_id: &str) -> LoadedAhrEvents {
     let Some(events_path) = select_ahr_events_path(
         live_agent_record_out_file(session_id),
-        state.config.recordings_dir.as_deref(),
+        recordings_dir,
         session_id,
     ) else {
         return LoadedAhrEvents::default();
@@ -3731,6 +3764,8 @@ pub async fn create_session(
         effective_allowed_providers: None,
         effective_allowed_accounts: None,
         history_exposed_repositories: Vec::new(),
+        priority: Default::default(),
+        governing_data_sources: Vec::new(),
     };
 
     // Create TaskLaunchParamsRecord with the prompt so the executor can run the agent.
@@ -3819,6 +3854,7 @@ pub async fn create_session(
                 events: format!("/api/v1/sessions/{}/events", session_id),
                 logs: format!("/api/v1/sessions/{}/logs", session_id),
             },
+            priority: Default::default(),
         },
         logs: Vec::new(),
         events: Vec::new(),
@@ -4019,6 +4055,15 @@ pub async fn list_sessions(
         )
         .await;
     }
+    // Each session's prompt-cache warmth estimate (`specs/Inbox-Prioritization.md`
+    // § "Where it lives"), for the page being returned only.
+    state
+        .cache_warmth
+        .attach(&mut filtered_sessions, |session_id| {
+            let state = &state;
+            async move { load_session_events_with_ahr(state, &session_id).await.events }
+        })
+        .await;
 
     let response_total = session_list_response_total(total)?;
     Ok(Json(SessionListResponse {
@@ -4430,6 +4475,14 @@ pub async fn get_session(
         )
         .await;
     }
+    // The session's prompt-cache warmth estimate (`specs/Inbox-Prioritization.md`
+    // § "Where it lives").
+    internal_session.session.activity.cache_warmth = state
+        .cache_warmth
+        .session_warmth(&internal_session.session, || async {
+            load_session_events_with_ahr(&state, &session_id).await.events
+        })
+        .await;
     // Expose the authoritative Live/Dormant/Resuming liveness alongside the
     // session (Session-Lifecycle M0). A dormant session resolved here is fully
     // addressable; clients deserializing a bare `Session` ignore the extra
@@ -4869,6 +4922,10 @@ async fn create_hosted_session_branch(
             events: format!("/api/v1/sessions/{}/events", child_session_id),
             logs: format!("/api/v1/sessions/{}/logs", child_session_id),
         },
+        // A branch inherits its parent's priority at creation and is
+        // independent afterwards (`specs/Inbox-Prioritization.md`, Session
+        // Priority).
+        priority: parent.session.priority,
     };
     let mut child_events = vec![status_event];
     child_events.extend(context_reconstruction_events);
@@ -5390,6 +5447,9 @@ async fn create_session_branch_from_request(
             events: format!("/api/v1/sessions/{}/events", child_session_id),
             logs: format!("/api/v1/sessions/{}/logs", child_session_id),
         },
+        // A fork inherits its parent's priority at creation and is independent
+        // afterwards (`specs/Inbox-Prioritization.md`, Session Priority).
+        priority: parent.session.priority,
     };
 
     let mut child_events = vec![status_event];
@@ -8432,14 +8492,92 @@ fn strip_diff_prefix(path: &str) -> String {
         .to_string()
 }
 
-/// Update a session (placeholder)
+/// Update the client-changeable fields of a session: today, its priority.
+///
+/// `PATCH /api/v1/sessions/{id}` with `{ "priority": "high" }`
+/// (`specs/Inbox-Prioritization.md`, Session Priority). A change is recorded
+/// as a `priority_changed` timeline event and broadcast over SSE, so every open
+/// view re-sorts; setting the level the session already has changes nothing
+/// and records nothing. An unknown level, an unknown field or an empty body is
+/// a `400` and leaves the session untouched.
+#[utoipa::path(
+    patch,
+    path = "/api/v1/sessions/{id}",
+    params(("id" = String, Path, description = "Session to update")),
+    request_body = UpdateSessionRequest,
+    responses(
+        (status = 200, description = "The session after the update", body = Session),
+        (status = 400, description = "Unknown priority level, unknown field or nothing to update"),
+        (status = 404, description = "No such session for this tenant"),
+        (status = 409, description = "The session has no record that can store a priority")
+    ),
+    tag = "sessions"
+)]
 pub async fn update_session(
     Extension(tenant_ctx): Extension<TenantContext>,
+    principal: Option<Extension<AuthenticatedTenantPrincipal>>,
     State(state): State<AppState>,
     Path(session_id): Path<String>,
-) -> ServerResult<Json<Session>> {
+    body: Result<Json<UpdateSessionRequest>, axum::extract::rejection::JsonRejection>,
+) -> ServerResult<Json<SessionView>> {
+    // Authorization first: a caller who may not see the session learns
+    // nothing about which bodies it would have accepted.
     require_tenant_session(&state, &tenant_ctx, &session_id).await?;
-    Err(ServerError::NotImplemented("Session updates".to_string()))
+    // axum answers a body it cannot deserialize with 422; this endpoint's
+    // contract is 400 for an unknown level, the same as every other invalid
+    // request here.
+    let Json(request) = body.map_err(|rejection| ServerError::BadRequest(rejection.body_text()))?;
+    let Some(priority) = request.priority else {
+        return Err(ServerError::BadRequest(
+            "nothing to update: the body names no field (supported: priority)".to_string(),
+        ));
+    };
+
+    let previous = state
+        .session_store
+        .set_session_priority(&session_id, priority)
+        .await
+        .map_err(|error| {
+            ServerError::Internal(format!("failed to store the session priority: {error:#}"))
+        })?
+        // `require_tenant_session` above found the session, so a store that
+        // holds no record of it means it is reconstructed from a recording (a
+        // direct local launch): there is no session record to keep a level on.
+        .ok_or_else(|| {
+            ServerError::Conflict(format!(
+                "session {session_id} has no session record that can store a priority; it is \
+                 reconstructed from its recording"
+            ))
+        })?;
+
+    if previous != priority {
+        // Who made the change, as the timeline should show it: the
+        // authenticated user when the request carried one.
+        let by = principal
+            .and_then(|Extension(principal)| principal.user_id)
+            .filter(|user_id| !user_id.trim().is_empty())
+            .unwrap_or_else(|| "user".to_string());
+        state
+            .session_store
+            .add_session_event(
+                &session_id,
+                SessionEvent::priority_changed(
+                    previous,
+                    priority,
+                    &by,
+                    Utc::now().timestamp_millis() as u64,
+                ),
+            )
+            .await
+            .map_err(|error| {
+                ServerError::Internal(format!(
+                    "priority changed but its timeline event was not recorded: {error:#}"
+                ))
+            })?;
+    }
+
+    let updated = require_tenant_session(&state, &tenant_ctx, &session_id).await?;
+    Ok(Json(SessionView::new(updated.session)))
 }
 
 /// Delete/cancel a session
@@ -10954,6 +11092,9 @@ pub(crate) async fn build_session_event_sse(
             session_id = %session_id,
             "SSE: subscribed successfully, sending historical + live events"
         );
+        // The session's `cache_warmth` updates ride the same live stream as
+        // their own SSE event type (module `crate::cache_warmth`).
+        let warmth_stream = cache_warmth_sse_stream(state, &session_id);
         let live_stream = BroadcastStream::new(receiver).filter_map(move |result| {
             let item = match result {
                 Ok(event) => {
@@ -10972,7 +11113,15 @@ pub(crate) async fn build_session_event_sse(
             };
             async move { item }
         });
-        Box::pin(history_stream.chain(live_stream))
+        // The merged stream ends when the timeline stream does (the warmth
+        // stream never ends on its own).
+        let timeline =
+            history_stream.chain(live_stream).map(Some).chain(stream::once(async { None }));
+        Box::pin(
+            stream::select(timeline, warmth_stream.map(Some))
+                .take_while(|item| futures::future::ready(item.is_some()))
+                .filter_map(|item| async move { item }),
+        )
     } else if !history_is_terminal {
         if let Some(ahr_events_path) = ahr_events_path {
             tracing::info!(
@@ -11003,6 +11152,33 @@ pub(crate) async fn build_session_event_sse(
 
     Ok(Sse::new(stream)
         .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)).text("keep-alive")))
+}
+
+/// The `cache_warmth` SSE frames of `session_id`: every later change of the
+/// session's warmth estimate's state or deadline
+/// ([`ah_rest_api_contract::SessionCacheWarmthEvent`]). Frames carry no id,
+/// so a client's `Last-Event-ID` keeps naming the timeline cursor; the
+/// estimate is derived state and is never replayed.
+fn cache_warmth_sse_stream(state: &AppState, session_id: &str) -> SessionSseStream {
+    let session_id = session_id.to_string();
+    let updates = BroadcastStream::new(state.cache_warmth.subscribe());
+    Box::pin(updates.filter_map(move |update| {
+        let frame = match update {
+            Ok(update) if update.session_id == session_id => match serde_json::to_string(&update) {
+                Ok(payload) => Some(Ok(Event::default()
+                    .event(ah_rest_api_contract::CACHE_WARMTH_SSE_EVENT)
+                    .data(payload))),
+                Err(error) => {
+                    tracing::warn!(%error, "SSE: could not encode a cache_warmth update");
+                    None
+                }
+            },
+            // Another session's, or a lagged receiver's gap: the next read
+            // of the session has the estimate.
+            Ok(_) | Err(_) => None,
+        };
+        async move { frame }
+    }))
 }
 
 fn history_replay_filter(history: &[SessionEvent]) -> HashMap<Vec<u8>, usize> {
@@ -13437,6 +13613,7 @@ mod tests {
                 events: format!("/api/v1/sessions/{id}/events"),
                 logs: format!("/api/v1/sessions/{id}/logs"),
             },
+            priority: Default::default(),
         }
     }
 

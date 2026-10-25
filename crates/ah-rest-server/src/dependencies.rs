@@ -106,8 +106,10 @@ type RequestDefinerPosture = (bool, bool, bool, bool, bool, bool, bool, bool);
 /// never deleted (no DELETE). Neither has a sequence. The login-mailbox owner
 /// rows are set up, rotated, updated with their pending login's profile and
 /// revoked by the `/api/v1/login-mailboxes` routes (all four privileges, no
-/// sequence).
-const REAL_HOSTED_SIGNED_REQUEST_TENANT_TABLES: [(&str, &str, &str); 15] = [
+/// sequence). Imported sessions are registered, read and given new
+/// native-file values by the import route and read by the recording routes
+/// (no DELETE: only their session's deletion cascades to them; no sequence).
+const REAL_HOSTED_SIGNED_REQUEST_TENANT_TABLES: [(&str, &str, &str); 16] = [
     ("binding_budgets", "DELETE,INSERT,SELECT,UPDATE", ""),
     ("cloud_image_intents", "SELECT", ""),
     ("conversation_dispatches", "INSERT,SELECT,UPDATE", ""),
@@ -119,6 +121,7 @@ const REAL_HOSTED_SIGNED_REQUEST_TENANT_TABLES: [(&str, &str, &str); 15] = [
     ("execution_profile_revisions", "INSERT,SELECT", ""),
     ("fs_snapshots", "DELETE,INSERT,SELECT", "USAGE"),
     ("image_gc_reconciliation_runs", "SELECT", ""),
+    ("imported_sessions", "INSERT,SELECT,UPDATE", ""),
     (
         "inbound_login_mailbox_owners",
         "DELETE,INSERT,SELECT,UPDATE",
@@ -142,11 +145,13 @@ const REAL_HOSTED_SIGNED_REQUEST_TENANT_TABLES: [(&str, &str, &str); 15] = [
 /// tokens, device revocations and registrations: their routes are mounted on
 /// the open server only (`handlers::llm_proxy`). So are the account limits
 /// dashboard's tables (`20261021000100_account_limits`), which only the local
-/// daemon and the open server use. The feed log itself has hosted
+/// daemon and the open server use. So are the learned prompt-cache lifetime
+/// samples (`20261024000600_cache_gap_samples`), which the cache-warmth
+/// tracker persists only off the real-hosted plane. The feed log itself has hosted
 /// writers ([`validate_real_hosted_workspace_feed_events_posture`]), and the
 /// commit sweep's repository baselines and branch tips are the background
 /// login's ([`validate_real_hosted_workspace_feed_sweep_posture`]).
-const REAL_HOSTED_UNSERVED_TENANT_TABLES: [&str; 17] = [
+const REAL_HOSTED_UNSERVED_TENANT_TABLES: [&str; 18] = [
     "agents",
     "runtimes",
     "operations",
@@ -164,6 +169,7 @@ const REAL_HOSTED_UNSERVED_TENANT_TABLES: [&str; 17] = [
     "account_limit_collector_state",
     "account_limit_sync_cursors",
     "account_limit_sync_devices",
+    "cache_gap_samples",
 ];
 
 /// Exact effective request privileges on `share_grants`, sorted and
@@ -4345,10 +4351,15 @@ impl DefaultServerDependencies {
             // `execution_contracts`, `workspaces` or `team_members`.
             .with_admission_database(Arc::clone(&db))
             // SDS5: every locally launched session gets its capability token.
-            .with_session_capabilities(crate::data_auth::SessionCapabilities::new(
-                Arc::clone(&sdk_tokens),
-                config.session_listener_addr,
-            ))
+            // SDS7: its token lists the contract's `data-sources` grant, limited
+            // to the sources the configuration offers to agents.
+            .with_session_capabilities(
+                crate::data_auth::SessionCapabilities::new(
+                    Arc::clone(&sdk_tokens),
+                    config.session_listener_addr,
+                )
+                .with_data_access_policy(config.data_access_policy.clone()),
+            )
             .with_handoff_feedback_relay(feedback_relay)
             .with_side_effects(Arc::clone(&side_effects));
             #[cfg(feature = "test-support")]
@@ -4555,6 +4566,41 @@ impl DefaultServerDependencies {
             ah_user_presence::SystemUserPresence::shared(),
             data_access_alerts,
         ));
+        // Every session's prompt-cache warmth estimate (Inbox Prioritization
+        // M2): fed by the session store's events, the learned-lifetime
+        // samples and the account plan states of this database. Neither is
+        // read or written on the real-hosted plane, whose request login holds
+        // no authority over those tables (`REAL_HOSTED_UNSERVED_TENANT_TABLES`).
+        let cache_warmth = {
+            let mut builder = crate::cache_warmth::CacheWarmthTracker::builder()
+                .agent_env(
+                    config
+                        .execution
+                        .agent_env_overrides
+                        .iter()
+                        .map(|(key, value)| (key.as_str(), value.as_str())),
+                )
+                .recordings_dir(config.recordings_dir.clone());
+            if !real_hosted {
+                builder = builder
+                    .gap_samples(Arc::new(crate::cache_warmth::DatabaseGapSamples::new(
+                        Arc::clone(&db),
+                    )))
+                    .plan_states(
+                        Arc::new(crate::cache_warmth::DatabasePlanStates::new(Arc::clone(
+                            &db,
+                        ))),
+                        Some(Arc::clone(db.account_limit_changes())),
+                    );
+            }
+            if let Some(registry) = config.credential_registry.clone() {
+                builder = builder.auth_modes(Arc::new(
+                    crate::cache_warmth::RegistryAuthModes::new(registry),
+                ));
+            }
+            builder.build()
+        };
+        cache_warmth.watch_store(&session_store_trait);
         let credentials = crate::registry_credentials_provider::provider_for(&config, &db);
         let state = AppState {
             db,
@@ -4599,6 +4645,7 @@ impl DefaultServerDependencies {
             editor_windows: Arc::new(crate::state::EditorWindowRegistry::new()),
             workspace_events: Default::default(),
             side_effects,
+            cache_warmth,
             voice_always_on: Arc::new(crate::state::VoiceAlwaysOnStore::new()),
             voice_calls: Arc::new(crate::state::VoiceCallStore::new()),
             manager_thinking_assistants: Arc::new(

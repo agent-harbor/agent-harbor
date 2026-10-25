@@ -428,6 +428,19 @@ longer supported.
   - `message`: Human-readable error message
   - `details`: Optional structured error details (JSON value)
   - `retryAfterSeconds`: Optional retry-after header value for rate limiting
+  - `code`: Optional provider error code, sent as `error.code` on the OpenAI
+    wire (for example `server_is_overloaded`, `context_length_exceeded`), which
+    is what OpenAI clients such as Codex classify a failure by
+  - `inStream`: Optional boolean (default `false`). For a streaming OpenAI
+    Responses client the error is then delivered the way the provider reports
+    a failure mid-stream: a `200` event stream that carries the output the same
+    `llmResponse` scripts before the `error` element as deltas, interrupted
+    (no part, item or response is completed) by a `response.failed` event
+    whose `response.error` holds `type`, `code` and `message` (and
+    `headers.retry-after` from `retryAfterSeconds`). With no element before it,
+    the failure arrives before any output. Other clients get the HTTP error.
+    Over the Responses WebSocket an HTTP-status error is sent as the wrapped
+    `{"type": "error", "status": …, "error": {…}}` event.
 - `usage`: What this turn COST, as a **directive** to the mocked provider rather
   than an assertion about what the agent reports. The `LlmMockServer` emits
   exactly these numbers in the `usage` block of the response it serves, in

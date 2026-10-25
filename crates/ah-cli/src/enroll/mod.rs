@@ -383,6 +383,7 @@ async fn run_install(paths: &paths::EnrollmentPaths, args: InstallArgs) -> Resul
         // An operator install is an assertion, not a reconciliation outcome;
         // clear any diagnostic a previous auto row left behind.
         last_error: None,
+        operations_config: None,
     };
 
     let replaced = registry.upsert(entry);
@@ -1195,6 +1196,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn enrollment_status_output_includes_last_error() {
         let status = EnrollmentStatus {
             name: "127.0.0.1".to_string(),
@@ -1234,6 +1236,7 @@ mod tests {
     /// @tag fleet-connect
     /// @spec specs/Executor-Enrollment.md#244-source--auto-rows-are-daemon-owned
     #[test]
+    #[serial_test::parallel(env)]
     fn test_enroll_list_renders_source_column() {
         let mut log = TestLog::new("test_enroll_list_renders_source_column");
 
@@ -1358,6 +1361,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn bootstrap_token_is_staged_outside_registry_with_private_permissions() {
         let mut log =
             TestLog::new("bootstrap_token_is_staged_outside_registry_with_private_permissions");
@@ -1398,6 +1402,7 @@ mod tests {
     /// token, refuses an empty file, and cannot be combined with the inline
     /// flag.
     #[test]
+    #[serial_test::parallel(env)]
     fn bootstrap_token_file_is_read_trimmed_and_exclusive() {
         use clap::Parser as _;
 

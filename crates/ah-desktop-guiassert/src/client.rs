@@ -22,12 +22,14 @@ use crate::contract::{
     AppLaunchData, AppQuitData, AppsData, Capabilities, Display, DisplaysData, ElementActionData,
     ElementData, FindData, ImageData, ImageRef, InputData, InputReport, Node, OcrData,
     PermissionsData, REQUIRED_CONTRACT_MAJOR, Recording, RecordingData, RecordingsData, Session,
-    SessionData, SessionsData, TreeData, VersionInfo, WaitData, Window, WindowData, WindowsData,
+    SessionData, SessionsData, TreeData, VersionInfo, VisionCompareData, VisionSegmentData,
+    VisionWindowsData, WaitData, Window, WindowData, WindowsData,
 };
 use crate::error::GuiAssertError;
 use crate::requests::{
     AppLaunchRequest, CaptureTarget, ClickRequest, DragRequest, ElementAction, ElementQuery,
-    OcrRequest, ScrollRequest, SessionStartRequest, TreeScope, VerbCall, VerbClass, WindowsQuery,
+    OcrRequest, OcrSource, ScrollRequest, ScrollUnit, SessionStartRequest, TreeScope, VerbCall,
+    VerbClass, VisionSegmentRequest, WindowsQuery,
 };
 use crate::serve::{ReadyInfo, ServeConnection, ServeEndpoint, ServeEvent, ShutdownSummary};
 use crate::transport::{RawOutcome, interpret};
@@ -42,6 +44,14 @@ const CLIENT_DEADLINE_GRACE: Duration = Duration::from_secs(10);
 /// The reserved id of the caller's own desktop session (GuiAssert spec §6.1).
 pub const HOST_SESSION: &str = "host";
 
+/// Input backends that scroll only by wheel notches and refuse `scroll
+/// --unit pixel` (exit 4 / `unsupported-option`). `linux-xtest`: the X core
+/// protocol scrolls with buttons 4–7, one click per notch (GuiAssert
+/// `Desktop-Substrate.milestones.org`, GS8 Deviations). A pixel scroll for a
+/// session on one of these is sent as the nearest number of notches
+/// ([`ScrollRequest::in_wheel_notches`]).
+const NOTCH_ONLY_INPUT_BACKENDS: &[&str] = &["linux-xtest"];
+
 struct Inner {
     config: GuiAssertConfig,
     cli: CliTransport,
@@ -49,6 +59,11 @@ struct Inner {
     /// One lock per session id, shared by every clone of the binding, so
     /// concurrent Agent Harbor callers queue instead of interleaving input.
     input_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
+    /// The input backend GuiAssert selected per session id (`capabilities`
+    /// `selected.input`), learned on the first pixel scroll and forgotten
+    /// when a scroll fails, so a session re-created under the same name is
+    /// asked again.
+    input_backends: Mutex<HashMap<String, String>>,
 }
 
 /// A handle on GuiAssert, bound to one session (default: GuiAssert's own
@@ -110,6 +125,7 @@ impl GuiAssert {
                 cli,
                 serve: Mutex::new(None),
                 input_locks: Mutex::new(HashMap::new()),
+                input_backends: Mutex::new(HashMap::new()),
             }),
             session: None,
         }
@@ -404,8 +420,49 @@ impl GuiAssert {
         Ok(self.call_typed::<RecordingsData>(&VerbCall::recordings())?.recordings)
     }
 
+    /// `ocr`. A capture of [`CaptureTarget::PrimaryDisplay`] is sent as
+    /// `--display <id>` of the session's primary display (`displays`):
+    /// GuiAssert's `ocr` requires one of `--display` / `--window` /
+    /// `--region` with `--out` and refuses none (exit 2 /
+    /// `missing-argument`; GuiAssert `Desktop-Substrate.md` §7.5, the `ocr`
+    /// row), whereas the contract's capture verbs default to the primary
+    /// display (§7.5, "Capture"). Agent Harbor's `ah desktop ocr` without
+    /// `--region` / `--app` reads the whole primary screen on the native
+    /// path, so the binding resolves the default itself (GuiAssert
+    /// `Desktop-Substrate.milestones.org`, GS13 spec request (a)).
     pub fn ocr(&self, request: &OcrRequest) -> Result<OcrData, GuiAssertError> {
-        self.call_typed(&VerbCall::ocr(request))
+        match &request.source {
+            OcrSource::Capture {
+                target: CaptureTarget::PrimaryDisplay,
+                out,
+            } => {
+                let target = CaptureTarget::Display(self.primary_display()?.id);
+                self.call_typed(&VerbCall::ocr(&OcrRequest {
+                    source: OcrSource::Capture {
+                        target,
+                        out: out.clone(),
+                    },
+                    languages: request.languages.clone(),
+                }))
+            }
+            _ => self.call_typed(&VerbCall::ocr(request)),
+        }
+    }
+
+    /// The session's primary display (`Display.primary`), not-found when
+    /// `displays` reports none.
+    pub fn primary_display(&self) -> Result<Display, GuiAssertError> {
+        self.displays()?
+            .into_iter()
+            .find(|d| d.primary)
+            .ok_or_else(|| GuiAssertError::NotFound {
+                verb: "displays".to_string(),
+                object: crate::error::NotFoundObject::Display,
+                message: format!(
+                    "the session `{}` reports no primary display to capture",
+                    self.session()
+                ),
+            })
     }
 
     pub fn tree(
@@ -455,8 +512,108 @@ impl GuiAssert {
         Ok(self.call_typed::<InputData>(&VerbCall::drag(request))?.input)
     }
 
+    /// Scroll as `request` asks, in a unit the session's input backend takes.
+    ///
+    /// A pixel scroll on a backend that scrolls only by notches
+    /// (`NOTCH_ONLY_INPUT_BACKENDS`: `linux-xtest`, i.e. an X11 session) is sent as
+    /// [`ScrollRequest::in_wheel_notches`]; everything else is sent as given.
+    /// See [`GuiAssert::scroll_request_for_session`].
     pub fn scroll(&self, request: &ScrollRequest) -> Result<InputReport, GuiAssertError> {
-        Ok(self.call_typed::<InputData>(&VerbCall::scroll(request))?.input)
+        let sent = self.scroll_request_for_session(request);
+        let outcome = self.call_typed::<InputData>(&VerbCall::scroll(&sent));
+        if outcome.is_err() {
+            // The session may have been replaced (a new session under the
+            // same name, on another backend); ask again next time.
+            self.inner
+                .input_backends
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(self.session());
+        }
+        Ok(outcome?.input)
+    }
+
+    /// The scroll [`GuiAssert::scroll`] sends for `request` on this session.
+    ///
+    /// GuiAssert's `linux-xtest` backend refuses `--unit pixel` (exit 4 /
+    /// `unsupported-option`: the X core protocol scrolls by notches only), and
+    /// Agent Harbor's own scroll amounts are pixels, so without this every
+    /// scroll on an X11 or Xvfb session would fail. The session's input
+    /// backend is the one `capabilities` reports as selected for it; it is
+    /// asked once per session (and again after a failed scroll). When it
+    /// cannot be learned the request is sent unchanged, and GuiAssert's own
+    /// answer (for a gone session, the same error the scroll would give)
+    /// reaches the caller.
+    pub fn scroll_request_for_session(&self, request: &ScrollRequest) -> ScrollRequest {
+        if request.unit != ScrollUnit::Pixel {
+            return request.clone();
+        }
+        match self.selected_input_backend() {
+            Some(backend) if NOTCH_ONLY_INPUT_BACKENDS.contains(&backend.as_str()) => {
+                request.in_wheel_notches()
+            }
+            _ => request.clone(),
+        }
+    }
+
+    /// The input backend GuiAssert selected for this session, cached per
+    /// session id; `None` when `capabilities` failed or names none.
+    fn selected_input_backend(&self) -> Option<String> {
+        let session = self.session().to_string();
+        if let Some(known) = self
+            .inner
+            .input_backends
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&session)
+        {
+            return Some(known.clone());
+        }
+        // Unprobed: the selection is what matters here, and an unprobed
+        // `capabilities` starts nothing.
+        let backend = self.capabilities(false).ok()?.selected.get("input")?.clone();
+        self.inner
+            .input_backends
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(session, backend.clone());
+        Some(backend)
+    }
+
+    // -----------------------------------------------------------------------
+    // Vision (pure core: no session, no permission)
+    // -----------------------------------------------------------------------
+
+    /// How similar two equally sized PNG images are (`vision-compare`),
+    /// optionally per cell of a `(columns, rows)` grid. Different sizes are
+    /// [`GuiAssertError::InvalidRequest`]: GuiAssert never resizes.
+    pub fn vision_compare(
+        &self,
+        a: &str,
+        b: &str,
+        tiles: Option<(u32, u32)>,
+    ) -> Result<VisionCompareData, GuiAssertError> {
+        self.call_typed(&VerbCall::vision_compare(a, b, tiles))
+    }
+
+    /// Split a video or a directory of PNG frames into visually distinct
+    /// states (`vision-segment`).
+    pub fn vision_segment(
+        &self,
+        request: &VisionSegmentRequest,
+    ) -> Result<VisionSegmentData, GuiAssertError> {
+        self.call_typed(&VerbCall::vision_segment(request))
+    }
+
+    /// Find windows in a PNG image from its pixels alone (`vision-windows`);
+    /// with `ocr`, each with its title-band and inner text. Boxes are image
+    /// pixels.
+    pub fn vision_windows(
+        &self,
+        image: &str,
+        ocr: bool,
+    ) -> Result<VisionWindowsData, GuiAssertError> {
+        self.call_typed(&VerbCall::vision_windows(image, ocr))
     }
 
     /// Type `text` at the session's focus. The text goes over standard input

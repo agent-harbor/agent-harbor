@@ -2,7 +2,9 @@
 
 # Screen Activity Archive
 
-> **Status:** ☐ Proposed (2026-10-20). Nothing in this spec is implemented.
+> **Status:** ☐ Proposed (2026-10-20). Only two layer-1 building blocks are
+> implemented: change detection and pixel-only window detection over GuiAssert's
+> vision verbs (`crates/ah-screen-activity`, GuiAssert-Substrate milestone GA4).
 > Its requirements are `[status:proposed]` until the developer confirms them.
 > Key custody, which this spec shares with the other sensitive stores, is in
 > [Sensitive-Store-Key-Custody.md](Sensitive-Store-Key-Custody.md).
@@ -42,12 +44,12 @@ search over it.
 
 ## Implementation Status
 
-| Component                                         | Status | Notes                                                                                                                          |
-| ------------------------------------------------- | ------ | ------------------------------------------------------------------------------------------------------------------------------ |
-| Screenshots, recording, OCR for agent sessions    | ⚠     | `ah desktop screenshot`, `ah desktop ocr`, session recording ([Computer-Use.md](Computer-Use/Computer-Use.md)); not an archive |
-| GuiAssert vision (segmentation, window detection) | ⚠     | In the separate GuiAssert repo (Nim); not callable from Agent Harbor yet                                                       |
-| Sealed-to-public-key write path                   | ☐      | Planned for history and `.ahr` recordings in SDS4; reused here                                                                 |
-| Capture tool, archive store, search, trust modes  | ☐      | This spec                                                                                                                      |
+| Component                                         | Status | Notes                                                                                                                            |
+| ------------------------------------------------- | ------ | -------------------------------------------------------------------------------------------------------------------------------- |
+| Screenshots, recording, OCR for agent sessions    | ⚠     | `ah desktop screenshot`, `ah desktop ocr`, session recording ([Computer-Use.md](Computer-Use/Computer-Use.md)); not an archive   |
+| GuiAssert vision (segmentation, window detection) | 🚧     | Through the binding (GA4): `ChangeDetector`, `segment_states` and `detect_windows` in `crates/ah-screen-activity`; awaits review |
+| Sealed-to-public-key write path                   | ☐      | Planned for history and `.ahr` recordings in SDS4; reused here                                                                   |
+| Capture tool, archive store, search, trust modes  | ☐      | This spec                                                                                                                        |
 
 ## Authoritative Requirements
 
@@ -160,7 +162,11 @@ These extend what `ah desktop` already has
   `wlr-screencopy` / PipeWire on Linux).
 - **Change detection:** frame-to-frame similarity (SSIM, as in GuiAssert's
   `video_analysis.nim`) decides when the screen has changed enough to record a
-  new state. An unchanged screen produces no new entry.
+  new state. An unchanged screen produces no new entry. A frame is compared
+  with the last keyframe through GuiAssert's `vision-compare --tiles 4x4`, and
+  is a new state when `1 - SSIM` of its most-changed tile exceeds the threshold
+  (default 0.1, provisional until SDS14 measures capture cost); a recording is
+  split by `vision-segment` under the same threshold.
 - **Vision fallback:** OCR with word boxes, and pixel-only window detection
   (GuiAssert's `vision_windows.nim`) for surfaces with no accessibility data
   (remote desktops, games, canvas apps, recorded video).

@@ -271,6 +271,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[serial_test::parallel(env)]
     fn ordinary_input_passes_through_untouched() {
         let mut scanner = DetachScanner::default();
         let outcome = scanner.scan(b"ls -la\r");
@@ -279,6 +280,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn the_prefix_then_d_detaches_without_forwarding_either_byte() {
         let mut scanner = DetachScanner::default();
         let outcome = scanner.scan(&[DETACH_PREFIX, DETACH_KEY]);
@@ -289,6 +291,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn the_prefix_spans_chunks() {
         // Terminals deliver bytes when they feel like it; a two-key sequence
         // split across two reads is the common case, not the exotic one.
@@ -300,6 +303,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn the_prefix_twice_sends_one_literal_prefix() {
         let mut scanner = DetachScanner::default();
         let outcome = scanner.scan(&[DETACH_PREFIX, DETACH_PREFIX]);
@@ -308,6 +312,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn the_prefix_followed_by_anything_else_forwards_both() {
         // Otherwise Ctrl-b would be unusable inside the session — an editor
         // that binds it would see the key vanish.
@@ -318,6 +323,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn bytes_after_the_detach_key_are_discarded() {
         let mut scanner = DetachScanner::default();
         let outcome = scanner.scan(&[b'a', DETACH_PREFIX, DETACH_KEY, b'z']);

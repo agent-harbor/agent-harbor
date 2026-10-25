@@ -1494,7 +1494,12 @@ impl Server {
                 "/sessions/:id/configuration",
                 get(handlers::workspaces::get_session_configuration),
             )
-            .route("/sessions/:id", put(handlers::sessions::update_session))
+            // `PATCH` is the contract (`specs/REST-Service/API.md`); `PUT` stays an
+            // alias of the same partial update for clients that sent it before.
+            .route(
+                "/sessions/:id",
+                patch(handlers::sessions::update_session).put(handlers::sessions::update_session),
+            )
             .route("/sessions/:id", delete(handlers::sessions::delete_session))
             // Configurable Sudo Broker (M6): list a session's pending sudo
             // approvals and resolve one with a Decision (+ optional transient
@@ -1651,6 +1656,12 @@ impl Server {
             .route(
                 "/sessions/:id/conversation",
                 get(handlers::sessions::export_conversation),
+            )
+            // Fleet-Session-Archive FSA4 — register an imported session; its
+            // recording uploads through the two routes below.
+            .route(
+                "/sessions/import",
+                post(handlers::session_import::import_session),
             )
             // M10 — AHR upstream streaming
             .route(
@@ -2527,6 +2538,9 @@ impl Server {
                 // Account limits dashboard: open server only, like the proxy's
                 // tables (`account_limits_routes`).
                 .merge(account_limits_routes())
+                // Breakage Ingestion BI5b: the device daemon's outbox (local
+                // routes; `breakage_reports_routes`).
+                .merge(breakage_reports_routes())
         } else {
             api_routes
         };
@@ -3593,6 +3607,32 @@ fn validate_security_config(config: &ServerConfig) -> ServerResult<()> {
                 .join(", ")
         )));
     }
+    // `[operations.workflow-commands]` names programs on THIS server. A
+    // deployment that places sessions on the organizations' executors runs
+    // no tenant work here, and its registry would be the operator's, not an
+    // organization's: an organization registers workflow commands on its own
+    // executors, which advertise them (`handlers::operations::pin_execution`;
+    // specs/Graph-Workflows.md §"Operation executions on an organization's
+    // executor").
+    if crate::hosted_placement::session_execution(config)
+        != crate::hosted_placement::SessionExecution::Local
+        && !config.operations.workflow_commands.is_empty()
+    {
+        return Err(ServerError::Internal(format!(
+            "this deployment runs sessions on the organizations' own executors, so the \
+             configured [operations.workflow-commands] ({}) would name programs on the server, \
+             which runs no tenant work; an organization registers workflow commands in its \
+             executors' operations-config instead. Remove them from this deployment's \
+             configuration",
+            config
+                .operations
+                .workflow_commands
+                .keys()
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(", ")
+        )));
+    }
     if config.deployment_mode == crate::config::DeploymentMode::MultiTenant
         && config.platform.enabled
         && !config.platform.local_identity_fixtures_enabled
@@ -3840,8 +3880,9 @@ fn llm_proxy_routes() -> Router<AppState> {
         )
 }
 
-/// The account limits dashboard's read-only routes, relative to `/api/v1`
-/// (`specs/Account-Limits-Dashboard.md` § REST API, milestone AL3). An SDS5 data
+/// The account limits dashboard's routes, relative to `/api/v1`
+/// (`specs/Account-Limits-Dashboard.md` § REST API: the reads of milestone
+/// AL3, the ingest of AL15 and the manual refresh of AL11). An SDS5 data
 /// endpoint of the `account-limits` source (`crate::data_auth`). Open server
 /// only: its tables are among the real-hosted posture's unserved tenant
 /// tables (`dependencies::REAL_HOSTED_UNSERVED_TENANT_TABLES`). Built in a
@@ -3865,6 +3906,40 @@ fn account_limits_routes() -> Router<AppState> {
             "/account-limits/:account_id",
             get(handlers::account_limits::get_account_limits)
                 .post(handlers::account_limits::post_account_limits_item),
+        )
+        // Manual refresh (AL11). `refresh` names no account (an account id
+        // always holds `:`), so the static route and the `{account_id}`
+        // pattern never overlap.
+        .route(
+            "/account-limits/refresh",
+            post(handlers::account_limits::refresh_all_account_limits),
+        )
+        .route(
+            "/account-limits/:account_id/refresh",
+            post(handlers::account_limits::refresh_account_limits),
+        )
+}
+
+/// The device daemon's breakage-report outbox routes, relative to `/api/v1`
+/// (`specs/Breakage-Ingestion-API.md` § Architecture, milestone BI5b):
+/// `POST /breakage-reports/outbox` and `GET /breakage-reports/preview`.
+/// Local routes, admitted by
+/// `crate::data_auth::authorize_breakage_reports_route` (the GUI token or a
+/// validated REST credential, never a session capability token). Open server
+/// only: the hosted ingest service is a different program
+/// (`platform/crates/ah-breakage-ingest`).
+#[inline(never)]
+fn breakage_reports_routes() -> Router<AppState> {
+    Router::new()
+        .route(
+            "/breakage-reports/outbox",
+            post(handlers::breakage_reports::post_outbox_event).layer(DefaultBodyLimit::max(
+                handlers::breakage_reports::OUTBOX_BODY_LIMIT,
+            )),
+        )
+        .route(
+            "/breakage-reports/preview",
+            get(handlers::breakage_reports::get_preview),
         )
 }
 
@@ -4829,6 +4904,53 @@ mod tests {
         };
         validate_security_config(&single)
             .expect("a single-tenant server keeps its integration registry");
+    }
+
+    /// `[operations.workflow-commands]` names programs on the server: a
+    /// deployment that places sessions on the organizations' executors
+    /// (real-hosted, with or without its executor gateway) refuses to start
+    /// with one, while a deployment whose own executor runs executions —
+    /// single-tenant, or the hosted shape's local identity fixtures — keeps
+    /// it.
+    #[test]
+    fn hosted_configs_refuse_a_server_side_workflow_command_registry() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let path = temp.path().join("operations.toml");
+        std::fs::write(
+            &path,
+            "[operations.workflow-commands.lint-report]\nprogram = \"/opt/tools/lint.sh\"\n",
+        )
+        .expect("write registry");
+        let registry = ServerConfig::default()
+            .load_toml_file(&path.to_string_lossy())
+            .expect("load registry")
+            .operations;
+        assert_eq!(registry.workflow_commands.len(), 1);
+
+        for byo in [false, true] {
+            let mut hosted = valid_real_hosted_config();
+            hosted.platform.byo_executor_enabled = byo;
+            hosted.operations = registry.clone();
+            let error = validate_security_config(&hosted)
+                .expect_err("a hosted config with workflow commands must be refused")
+                .to_string();
+            assert!(
+                error.contains("operations-config") && error.contains("lint-report"),
+                "byo={byo}: {error}"
+            );
+        }
+
+        let mut fixtures = valid_real_hosted_config();
+        fixtures.platform.local_identity_fixtures_enabled = true;
+        fixtures.operations = registry.clone();
+        validate_security_config(&fixtures)
+            .expect("the hosted shape's local fixtures run executions on the server's executor");
+        let single = ServerConfig {
+            operations: registry,
+            ..ServerConfig::default()
+        };
+        validate_security_config(&single)
+            .expect("a single-tenant server keeps its workflow-command registry");
     }
 
     #[test]

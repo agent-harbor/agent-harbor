@@ -793,10 +793,12 @@ async fn test_a_launch_delivers_its_fork_endpoint_and_its_agent_forks_itself_thr
 /// The same arm also pushes the socket's directory onto `extended_mount_rw`,
 /// and this cell does **not** pin that: removing it, removing it together with
 /// the task-manager socket's mount, and removing only that one all leave the
-/// suite green. The arm's sandbox is always the dynamic posture
-/// (`create_sandbox_from_args_with_cgroup_root` hardcodes `static_mode: false`),
-/// where a `mount_rw` entry is a self-bind of a path to itself and nothing is
-/// sealed. The mount is for the private `/tmp` — `mount_private_tmp_carrying_mounts`
+/// suite green. The arm's sandbox is the dynamic posture here, because that is
+/// `--sandbox-mode`'s default and this fixture does not set it (milestone S4 of
+/// specs/Agent-Safety-Prompts.md made the posture a flag; it was hardcoded to
+/// `static_mode: false` when this note was written). In the dynamic posture a
+/// `mount_rw` entry is a self-bind of a path to itself and nothing is sealed.
+/// The mount is for the private `/tmp` — `mount_private_tmp_carrying_mounts`
 /// carries bind targets under `/tmp` across the tmpfs — so it matters when the
 /// socket directory lands under the host `/tmp`, and this fixture cannot both
 /// reach that layout and repoint `AH_SOCKET_DIR` to isolate its own daemon.

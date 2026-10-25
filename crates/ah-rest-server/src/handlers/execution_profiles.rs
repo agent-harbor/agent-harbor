@@ -237,6 +237,12 @@ fn configured_accounts_of(
                 .provider
                 .as_deref()
                 .and_then(ah_config_types::llm_policy::UpstreamLlmProvider::from_id),
+            // SDS7: a self-hosted model reports `custom:<id>` as its provider.
+            custom_provider: account.provider.as_deref().and_then(|provider| {
+                provider
+                    .strip_prefix(ah_config_types::custom_llm_providers::CUSTOM_PROVIDER_PREFIX)
+                    .map(str::to_owned)
+            }),
         })
         .collect()
 }

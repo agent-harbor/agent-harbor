@@ -1,0 +1,5 @@
+{
+  "copilot_plan": "individual",
+  "quota_snapshots": {"agent_mode": {"entitlement": 50, "remaining": 5, "unlimited": false}},
+  "organization_login_list": ["fixture-org-al24-0001"]
+}

@@ -668,7 +668,7 @@ impl<'a> TaskStore<'a> {
                    starting_point_fallback_reason,
                    associated_account, associated_provider, account_lineage,
                    effective_allowed_providers, effective_allowed_accounts,
-                   history_exposed_repositories
+                   history_exposed_repositories, priority, governing_data_sources
             FROM sessions WHERE task_id = ? AND CAST(org_id AS TEXT) = ?{team_clause}
             ORDER BY started_at ASC
             "#
@@ -764,7 +764,7 @@ impl<'a> TaskStore<'a> {
                    starting_point_fallback_reason,
                    associated_account, associated_provider, account_lineage,
                    effective_allowed_providers, effective_allowed_accounts,
-                   history_exposed_repositories
+                   history_exposed_repositories, priority, governing_data_sources
             FROM sessions
             WHERE CAST(org_id AS TEXT) = ? AND task_id IS NOT NULL{team_clause}
             ORDER BY task_id ASC, id ASC
@@ -907,6 +907,17 @@ pub struct SessionRecord {
     /// code is in the session's transcript, which a fork or resume inherits.
     #[serde(default)]
     pub history_exposed_repositories: Vec<String>,
+    /// The session's user-set priority (`specs/Inbox-Prioritization.md`,
+    /// Session Priority). Stored as its lower-case spelling; rows written
+    /// before the column existed read as `normal`.
+    #[serde(default)]
+    pub priority: ah_domain_types::SessionPriority,
+    /// SDS7: the data sources whose content is in the session's transcript,
+    /// each with the LLM governance it imposed; only ever grows, and only
+    /// through [`SessionStore::record_data_source_read`] and the affinity
+    /// writes (a lifecycle upsert never changes it).
+    #[serde(default)]
+    pub governing_data_sources: Vec<ah_domain_types::DataSourceGovernance>,
 }
 
 impl SessionRecord {
@@ -956,6 +967,8 @@ impl SessionRecord {
             effective_allowed_providers: None,
             effective_allowed_accounts: None,
             history_exposed_repositories: Vec::new(),
+            priority: ah_domain_types::SessionPriority::default(),
+            governing_data_sources: Vec::new(),
         }
     }
 
@@ -968,6 +981,7 @@ impl SessionRecord {
             effective_allowed_providers: self.effective_allowed_providers.clone(),
             effective_allowed_accounts: self.effective_allowed_accounts.clone(),
             history_exposed_repositories: self.history_exposed_repositories.clone(),
+            governing_data_sources: self.governing_data_sources.clone(),
         }
     }
 
@@ -979,6 +993,7 @@ impl SessionRecord {
         self.effective_allowed_providers = affinity.effective_allowed_providers;
         self.effective_allowed_accounts = affinity.effective_allowed_accounts;
         self.history_exposed_repositories = affinity.history_exposed_repositories;
+        self.governing_data_sources = affinity.governing_data_sources;
     }
 }
 
@@ -991,7 +1006,41 @@ pub const LIVE_ACCOUNT_SESSION_STATUSES: &[&str] = &["provisioning", "running", 
 
 /// The `sessions` columns that make up a session's account affinity.
 const SESSION_AFFINITY_COLUMNS: &str = "associated_account, associated_provider, account_lineage, \
-     effective_allowed_providers, effective_allowed_accounts, history_exposed_repositories";
+     effective_allowed_providers, effective_allowed_accounts, history_exposed_repositories, \
+     governing_data_sources";
+
+/// SDS7: refuse an affinity whose bound account (on `provider`, else its
+/// recorded provider) falls outside a data source in its governing set.
+///
+/// Only the data-source part is checked here: the repository policy is the
+/// launch and switcher's to enforce, and its provider spellings predate this
+/// gate. The governing set is the one this crate owns and must never be
+/// bypassed by a write.
+fn refuse_binding_outside_governing_sources(
+    affinity: &ah_domain_types::SessionAccountAffinity,
+    provider: Option<&str>,
+) -> crate::Result<()> {
+    let Some(account) = affinity.associated_account.as_deref() else {
+        return Ok(());
+    };
+    let provider = provider.or(affinity.associated_provider.as_deref());
+    match affinity
+        .governing_data_sources
+        .iter()
+        .find(|governance| !governance.permits(Some(account), provider))
+    {
+        None => Ok(()),
+        Some(governance) => Err(crate::Error::DataSourcePolicy(
+            ah_domain_types::DisjointDataSourcePolicy {
+                source: governance.source.clone(),
+                reason: ah_domain_types::DisjointDataSourceReason::AccountOutsideSource {
+                    account: account.to_string(),
+                    provider: provider.map(str::to_owned),
+                },
+            },
+        )),
+    }
+}
 
 /// Decode the [`SESSION_AFFINITY_COLUMNS`] of a row.
 fn affinity_from_row(
@@ -1012,6 +1061,10 @@ fn affinity_from_row(
         history_exposed_repositories: decode_json_list(
             row.try_get("history_exposed_repositories")?,
             "history_exposed_repositories",
+        )?,
+        governing_data_sources: decode_json_list(
+            row.try_get("governing_data_sources")?,
+            "governing_data_sources",
         )?,
     })
 }
@@ -1742,7 +1795,7 @@ impl SessionStore {
                    starting_point_fallback_reason,
                    associated_account, associated_provider, account_lineage,
                    effective_allowed_providers, effective_allowed_accounts,
-                   history_exposed_repositories
+                   history_exposed_repositories, priority, governing_data_sources
             FROM sessions
             LIMIT 0
             "#,
@@ -1811,7 +1864,7 @@ impl SessionStore {
                    starting_point_fallback_reason,
                    associated_account, associated_provider, account_lineage,
                    effective_allowed_providers, effective_allowed_accounts,
-                   history_exposed_repositories
+                   history_exposed_repositories, priority, governing_data_sources
             FROM sessions WHERE
             "#,
         );
@@ -2055,9 +2108,9 @@ impl SessionStore {
                 starting_point_fallback_reason,
                 associated_account, associated_provider, account_lineage,
                 effective_allowed_providers, effective_allowed_accounts,
-                history_exposed_repositories
+                history_exposed_repositories, priority, governing_data_sources
             )
-            VALUES (?, {tenant_id_expression}, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, {tenant_id_expression}, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(id) DO UPDATE SET
                 org_id = excluded.org_id,
                 team_id = excluded.team_id,
@@ -2096,18 +2149,31 @@ impl SessionStore {
                 -- projection written by a component that never selected one)
                 -- must not erase a binding recorded by the launch that did:
                 -- the affinity columns are only ever replaced by a row that
-                -- carries a binding of its own.
-                associated_account = COALESCE(excluded.associated_account, sessions.associated_account),
+                -- carries a binding of its own. SDS7: and never once the
+                -- session has a data-source governing set; from then on only
+                -- record_account_affinity and record_account_switch, which
+                -- check the binding against that set under the row lock, may
+                -- change them, so an upsert cannot rebind the session to an
+                -- account a source it read excludes.
+                associated_account = CASE WHEN excluded.associated_account IS NULL
+                    OR sessions.governing_data_sources <> '[]'
+                    THEN sessions.associated_account ELSE excluded.associated_account END,
                 associated_provider = CASE WHEN excluded.associated_account IS NULL
+                    OR sessions.governing_data_sources <> '[]'
                     THEN sessions.associated_provider ELSE excluded.associated_provider END,
                 account_lineage = CASE WHEN excluded.associated_account IS NULL
+                    OR sessions.governing_data_sources <> '[]'
                     THEN sessions.account_lineage ELSE excluded.account_lineage END,
                 effective_allowed_providers = CASE WHEN excluded.associated_account IS NULL
+                    OR sessions.governing_data_sources <> '[]'
                     THEN sessions.effective_allowed_providers ELSE excluded.effective_allowed_providers END,
                 effective_allowed_accounts = CASE WHEN excluded.associated_account IS NULL
+                    OR sessions.governing_data_sources <> '[]'
                     THEN sessions.effective_allowed_accounts ELSE excluded.effective_allowed_accounts END,
                 history_exposed_repositories = CASE WHEN excluded.associated_account IS NULL
-                    THEN sessions.history_exposed_repositories ELSE excluded.history_exposed_repositories END
+                    OR sessions.governing_data_sources <> '[]'
+                    THEN sessions.history_exposed_repositories ELSE excluded.history_exposed_repositories END,
+                priority = excluded.priority
             WHERE sessions.org_id = excluded.org_id
             "#
         );
@@ -2157,6 +2223,8 @@ impl SessionStore {
                 record.effective_allowed_accounts.as_deref(),
             )?)
             .bind(encode_json_list(&record.history_exposed_repositories)?)
+            .bind(record.priority.as_str())
+            .bind(encode_json_list(&record.governing_data_sources)?)
             .execute(&mut *conn)
             .await?;
         if result.rows_affected() != 1 {
@@ -2184,7 +2252,7 @@ impl SessionStore {
                    starting_point_fallback_reason,
                    associated_account, associated_provider, account_lineage,
                    effective_allowed_providers, effective_allowed_accounts,
-                   history_exposed_repositories
+                   history_exposed_repositories, priority, governing_data_sources
             FROM sessions WHERE id = ? AND CAST(org_id AS TEXT) = ?
             "#,
         );
@@ -2215,7 +2283,7 @@ impl SessionStore {
                    starting_point_fallback_reason,
                    associated_account, associated_provider, account_lineage,
                    effective_allowed_providers, effective_allowed_accounts,
-                   history_exposed_repositories
+                   history_exposed_repositories, priority, governing_data_sources
             FROM sessions WHERE task_id = ? AND CAST(org_id AS TEXT) = ?
             ORDER BY started_at ASC
             "#,
@@ -2284,6 +2352,24 @@ impl SessionStore {
                 row.try_get("history_exposed_repositories")?,
                 "history_exposed_repositories",
             )?,
+            governing_data_sources: decode_json_list(
+                row.try_get("governing_data_sources")?,
+                "governing_data_sources",
+            )?,
+            priority: Self::priority_from_row(row)?,
+        })
+    }
+
+    /// Decode the `priority` column. The column's CHECK constraint admits only
+    /// the four levels, so a value that does not parse means the row was
+    /// written around the schema; that is reported, not silently read as
+    /// `normal`.
+    fn priority_from_row(
+        row: &sqlx::any::AnyRow,
+    ) -> crate::Result<ah_domain_types::SessionPriority> {
+        let raw: String = row.try_get("priority")?;
+        raw.parse().map_err(|error: ah_domain_types::ParseSessionPriorityError| {
+            crate::Error::Generic(format!("invalid sessions.priority value: {error}"))
         })
     }
 
@@ -2394,6 +2480,33 @@ impl SessionStore {
         to: &str,
     ) -> crate::Result<bool> {
         self.compare_and_set_status(session_id, &[from], to).await
+    }
+
+    /// Set a session's priority, touching no other column.
+    ///
+    /// The one writer of a priority **change** (`PATCH /api/v1/sessions/{id}`):
+    /// a full-row [`Self::update`] built from an older copy of the session
+    /// must not be able to undo it, so the REST store carries the stored level
+    /// over in its full-row writes and changes it only here. Returns whether a
+    /// row of this tenant was updated.
+    pub async fn update_priority(
+        &self,
+        session_id: &str,
+        priority: ah_domain_types::SessionPriority,
+    ) -> crate::Result<bool> {
+        let mut tx = self.begin_operation().await?;
+        let sql = portable_conn(
+            tx.as_mut(),
+            "UPDATE sessions SET priority = ? WHERE id = ? AND CAST(org_id AS TEXT) = ?",
+        );
+        let result = sqlx::query(&sql)
+            .bind(priority.as_str())
+            .bind(session_id)
+            .bind(self.tenant.org_id().as_str())
+            .execute(tx.as_mut())
+            .await?;
+        tx.commit().await?;
+        Ok(result.rows_affected() == 1)
     }
 
     /// Mark persisted `running` sessions for this tenant as stopped.
@@ -2588,15 +2701,92 @@ impl SessionStore {
     /// Persist a session's whole account affinity (its binding, lineage and
     /// repository LLM policy), leaving every other column untouched. Returns
     /// `false` when no row of this tenant has `session_id`.
+    ///
+    /// SDS7: the data-source governing set only grows. The sources already on
+    /// the row are kept (the caller's affinity may have been read before a
+    /// data-source read added one), and the binding being written must satisfy
+    /// every one of them; otherwise nothing is written and the call fails with
+    /// [`crate::Error::DataSourcePolicy`] (`disjoint-data-source-policy`).
     pub async fn record_account_affinity(
         &self,
         session_id: &str,
         affinity: &ah_domain_types::SessionAccountAffinity,
     ) -> crate::Result<bool> {
         let mut tx = self.begin_operation().await?;
-        let written = self.write_account_affinity_on(tx.as_mut(), session_id, affinity).await?;
+        self.lock_session_row(tx.as_mut(), session_id).await?;
+        let mut merged = affinity.clone();
+        if let Some(existing) = self.affinity_on(tx.as_mut(), session_id).await? {
+            for governance in existing.governing_data_sources {
+                if !merged.governing_data_sources.contains(&governance) {
+                    merged.governing_data_sources.push(governance);
+                }
+            }
+        }
+        refuse_binding_outside_governing_sources(&merged, None)?;
+        let written = self.write_account_affinity_on(tx.as_mut(), session_id, &merged).await?;
         tx.commit().await?;
         Ok(written)
+    }
+
+    /// The session's affinity read on `conn` (inside a transaction that
+    /// already holds the row's lock), or `None` for an unknown session.
+    async fn affinity_on(
+        &self,
+        conn: &mut sqlx::AnyConnection,
+        session_id: &str,
+    ) -> crate::Result<Option<ah_domain_types::SessionAccountAffinity>> {
+        let sql = portable_conn(
+            conn,
+            &format!(
+                "SELECT {SESSION_AFFINITY_COLUMNS} FROM sessions \
+                 WHERE id = ? AND CAST(org_id AS TEXT) = ?"
+            ),
+        );
+        let row = sqlx::query(&sql)
+            .bind(session_id)
+            .bind(self.tenant.org_id().as_str())
+            .fetch_optional(&mut *conn)
+            .await?;
+        row.as_ref().map(affinity_from_row).transpose()
+    }
+
+    /// SDS7: add a data source to the session's governing set when its content
+    /// is read (`specs/Sensitive-Data-Sources.md` § "Session availability",
+    /// condition 3), under the session row's write lock.
+    ///
+    /// The same lock serializes [`Self::record_account_switch`], so a read and
+    /// a credential switch cannot interleave: either the read lands first and
+    /// the switch is then refused, or the switch lands first and the read is
+    /// then judged against the new account. Returns whether the governing set
+    /// changed.
+    ///
+    /// # Errors
+    ///
+    /// [`crate::Error::DataSourcePolicy`] when the session's bound account is
+    /// outside the source's allowed set, no account is bound and the source
+    /// restricts one, or the source's sets do not intersect the session's
+    /// (`disjoint-data-source-policy`); nothing is written then. A generic
+    /// error for an unknown session.
+    pub async fn record_data_source_read(
+        &self,
+        session_id: &str,
+        governance: &ah_domain_types::DataSourceGovernance,
+    ) -> crate::Result<bool> {
+        let mut tx = self.begin_operation().await?;
+        self.lock_session_row(tx.as_mut(), session_id).await?;
+        let mut affinity = self.affinity_on(tx.as_mut(), session_id).await?.ok_or_else(|| {
+            crate::Error::generic(format!(
+                "cannot record a data-source read for unknown session {session_id}"
+            ))
+        })?;
+        let changed = affinity
+            .govern_data_source(governance.clone())
+            .map_err(crate::Error::DataSourcePolicy)?;
+        if changed {
+            self.write_account_affinity_on(tx.as_mut(), session_id, &affinity).await?;
+        }
+        tx.commit().await?;
+        Ok(changed)
     }
 
     /// Atomically re-bind a session to `to_account`, appending the switch to
@@ -2608,6 +2798,12 @@ impl SessionStore {
     /// Returns the account the session was bound to before, or `Ok(None)` for
     /// an unbound session; [`crate::Error`] when the session does not exist.
     /// Switching to the account already bound is a no-op.
+    ///
+    /// SDS7: a switch to an account outside any data source in the session's
+    /// governing set is refused with [`crate::Error::DataSourcePolicy`] and
+    /// changes nothing, whoever asks for it (`specs/Sensitive-Data-Sources.md`
+    /// § "Session availability": "Credential switching, forks and
+    /// sub-sessions stay within it").
     pub async fn record_account_switch(
         &self,
         session_id: &str,
@@ -2618,26 +2814,14 @@ impl SessionStore {
     ) -> crate::Result<Option<String>> {
         let mut tx = self.begin_operation().await?;
         self.lock_session_row(tx.as_mut(), session_id).await?;
-        let sql = portable_conn(
-            tx.as_mut(),
-            &format!(
-                "SELECT {SESSION_AFFINITY_COLUMNS} FROM sessions \
-                 WHERE id = ? AND CAST(org_id AS TEXT) = ?"
-            ),
-        );
-        let row = sqlx::query(&sql)
-            .bind(session_id)
-            .bind(self.tenant.org_id().as_str())
-            .fetch_optional(tx.as_mut())
-            .await?
-            .ok_or_else(|| {
-                crate::Error::generic(format!(
-                    "cannot switch the account of unknown session {session_id}"
-                ))
-            })?;
-        let mut affinity = affinity_from_row(&row)?;
+        let mut affinity = self.affinity_on(tx.as_mut(), session_id).await?.ok_or_else(|| {
+            crate::Error::generic(format!(
+                "cannot switch the account of unknown session {session_id}"
+            ))
+        })?;
         let previous = affinity.associated_account.clone();
         affinity.switch_to(to_account, provider.map(str::to_owned), reason, at_ms);
+        refuse_binding_outside_governing_sources(&affinity, provider)?;
         self.write_account_affinity_on(tx.as_mut(), session_id, &affinity).await?;
         tx.commit().await?;
         Ok(previous)
@@ -2655,7 +2839,7 @@ impl SessionStore {
             UPDATE sessions
             SET associated_account = ?, associated_provider = ?, account_lineage = ?,
                 effective_allowed_providers = ?, effective_allowed_accounts = ?,
-                history_exposed_repositories = ?
+                history_exposed_repositories = ?, governing_data_sources = ?
             WHERE id = ? AND CAST(org_id AS TEXT) = ?
             "#,
         );
@@ -2670,6 +2854,7 @@ impl SessionStore {
                 affinity.effective_allowed_accounts.as_deref(),
             )?)
             .bind(encode_json_list(&affinity.history_exposed_repositories)?)
+            .bind(encode_json_list(&affinity.governing_data_sources)?)
             .bind(session_id)
             .bind(self.tenant.org_id().as_str())
             .execute(&mut *conn)
@@ -2710,7 +2895,8 @@ impl SessionStore {
                 base_snapshot_id = ?, head_snapshot_id = ?,
                 starting_point_selection_kind = ?,
                 starting_point_artifact_identity = ?,
-                starting_point_fallback_reason = ?
+                starting_point_fallback_reason = ?,
+                priority = ?
             WHERE id = ? AND CAST(org_id AS TEXT) = ?
             "#,
         );
@@ -2746,6 +2932,7 @@ impl SessionStore {
             .bind(&record.starting_point_selection_kind)
             .bind(&record.starting_point_artifact_identity)
             .bind(&record.starting_point_fallback_reason)
+            .bind(record.priority.as_str())
             .bind(&record.id)
             .bind(self.tenant.org_id().as_str())
             .execute(tx.as_mut())
@@ -2817,7 +3004,7 @@ impl SessionStore {
                    starting_point_fallback_reason,
                    associated_account, associated_provider, account_lineage,
                    effective_allowed_providers, effective_allowed_accounts,
-                   history_exposed_repositories
+                   history_exposed_repositories, priority, governing_data_sources
             FROM sessions
             WHERE CAST(org_id AS TEXT) = ?{team_clause}
             ORDER BY started_at DESC
@@ -2864,7 +3051,7 @@ impl SessionStore {
                    starting_point_fallback_reason,
                    associated_account, associated_provider, account_lineage,
                    effective_allowed_providers, effective_allowed_accounts,
-                   history_exposed_repositories
+                   history_exposed_repositories, priority, governing_data_sources
             FROM sessions
             WHERE CAST(org_id AS TEXT) = ?{team_clause} AND status = ?
             ORDER BY started_at DESC
@@ -3159,6 +3346,65 @@ impl<'a> RecordingsIndexStore<'a> {
             .bind(session_id)
             .execute(self.pool)
             .await?;
+        Ok(())
+    }
+
+    /// Reset a session's recording to empty: the high-water-mark back to 0
+    /// and the recording open again (Fleet-Session-Archive.md §3, "The key":
+    /// a re-import truncates the recording and accepts a full re-upload).
+    ///
+    /// A missing row is not an error: the first append creates it at 0. See
+    /// [`Self::truncate_on`] for the form the import registration uses.
+    pub async fn truncate(&self, session_id: &str) -> crate::Result<()> {
+        let mut conn = self.pool.acquire().await?;
+        Self::truncate_on(&mut conn, session_id).await
+    }
+
+    /// [`Self::truncate`] on a caller-owned connection, normally the
+    /// transaction that also stores the re-imported session's new native-file
+    /// values: the reset then commits or rolls back together with them. The
+    /// caller removes the recording's `events.ahr` (and drops its cached
+    /// writer) inside that transaction, so a crash before the commit leaves
+    /// the re-import's placeholder values, and the next registration repeats
+    /// the re-import.
+    pub async fn truncate_on(
+        conn: &mut sqlx::AnyConnection,
+        session_id: &str,
+    ) -> crate::Result<()> {
+        let sql = portable_conn(
+            conn,
+            r#"
+            UPDATE recordings_index
+            SET acknowledged_seq = 0,
+                finalized = 0,
+                final_event_seq = NULL,
+                finalized_at = NULL
+            WHERE session_id = ?
+            "#,
+        );
+        sqlx::query(&sql).bind(session_id).execute(&mut *conn).await?;
+        Ok(())
+    }
+
+    /// Reopen a finalized recording for further appends, keeping its
+    /// high-water-mark (Fleet-Session-Archive.md §3, "The key": an imported
+    /// session whose native file grew appends its new events, and finalizing
+    /// again re-indexes it). Only the import registration calls this; live
+    /// sessions keep the one-way finalize. A no-op on an open recording or a
+    /// missing row.
+    pub async fn reopen(&self, session_id: &str) -> crate::Result<()> {
+        let sql = portable(
+            self.pool,
+            r#"
+            UPDATE recordings_index
+            SET finalized = 0,
+                final_event_seq = NULL,
+                finalized_at = NULL
+            WHERE session_id = ? AND finalized <> 0
+            "#,
+        )
+        .await?;
+        sqlx::query(&sql).bind(session_id).execute(self.pool).await?;
         Ok(())
     }
 }
@@ -16732,5 +16978,151 @@ mod session_account_affinity_tests {
         let drained = store.live_account_session_counts().await.expect("live counts");
         assert_eq!(drained.get("corp-account-1").copied().unwrap_or(0), 0);
         assert_eq!(select_one(&accounts, &drained, &limits), "corp-account-1");
+    }
+}
+
+/// Session priority persistence (`specs/Inbox-Prioritization.md`, Session
+/// Priority → Lifecycle: "Priority is stored on the session record and
+/// survives daemon restarts and session resumes").
+#[cfg(test)]
+mod session_priority_tests {
+    use super::*;
+    use crate::migrations::{SQLITE_MIGRATOR, run_sqlite_migrations};
+    use crate::{Database, PoolConfig, TenantContext};
+    use ah_domain_types::SessionPriority;
+    use sqlx::migrate::Migrator;
+    use sqlx::{ConnectOptions, Connection};
+    use std::borrow::Cow;
+
+    /// The migration that added `sessions.priority`.
+    const PRIORITY_MIGRATION_VERSION: i64 = 20261023000200;
+
+    fn record(id: &str, priority: SessionPriority) -> SessionRecord {
+        let mut record = SessionRecord::new(id, "running", "2026-10-14T09:00:00Z");
+        record.priority = priority;
+        record
+    }
+
+    async fn priority_of(store: &SessionStore, id: &str) -> SessionPriority {
+        store.get(id).await.expect("read session").expect("session row exists").priority
+    }
+
+    /// Priority written on create and on update reads back; a row inserted
+    /// with the pre-migration schema and then migrated reads as `normal`.
+    /// Negative control: updating another column of the session leaves its
+    /// priority unchanged.
+    ///
+    /// @tag inbox-prioritization
+    /// @spec specs/Inbox-Prioritization.md#lifecycle
+    #[tokio::test]
+    async fn test_session_priority_round_trips_through_local_db() {
+        let db = Database::open_in_memory().await.expect("open in-memory db");
+        let tenant = TenantContext::default();
+        let store = SessionStore::new(db.pool(), &tenant);
+
+        // Written on create: every level survives the round trip, so the
+        // column is not silently collapsing to its default.
+        for (index, level) in SessionPriority::ALL.into_iter().enumerate() {
+            let id = format!("created-{index}");
+            store.insert(&record(&id, level)).await.expect("insert session");
+            assert_eq!(priority_of(&store, &id).await, level, "create {level}");
+        }
+
+        // Written on update.
+        let mut session = store.get("created-0").await.expect("read").expect("row");
+        assert_eq!(session.priority, SessionPriority::Urgent);
+        session.priority = SessionPriority::Low;
+        store.update(&session).await.expect("update priority");
+        assert_eq!(priority_of(&store, "created-0").await, SessionPriority::Low);
+
+        // Negative control: a status-only update and a full-row update that
+        // changes other columns leave the priority as it was.
+        store
+            .update_status("created-0", "completed", Some("2026-10-14T10:00:00Z"))
+            .await
+            .expect("update status");
+        assert_eq!(priority_of(&store, "created-0").await, SessionPriority::Low);
+        let mut session = store.get("created-0").await.expect("read").expect("row");
+        assert_eq!(
+            session.status, "completed",
+            "vacuity: the status update landed"
+        );
+        session.workspace_path = Some("/work/elsewhere".to_string());
+        session.role = Some("reviewer".to_string());
+        store.update(&session).await.expect("update other columns");
+        let reread = store.get("created-0").await.expect("read").expect("row");
+        assert_eq!(reread.workspace_path.as_deref(), Some("/work/elsewhere"));
+        assert_eq!(reread.priority, SessionPriority::Low);
+        // And the neighbouring rows were not touched by either update.
+        assert_eq!(
+            priority_of(&store, "created-1").await,
+            SessionPriority::High
+        );
+
+        // The CHECK constraint keeps a level the domain does not know out of
+        // the table.
+        let refused = sqlx::query(
+            "INSERT INTO sessions (id, status, started_at, priority) \
+             VALUES ('bad', 'running', '2026-10-14T09:00:00Z', 'critical')",
+        )
+        .execute(db.pool())
+        .await;
+        assert!(
+            refused.is_err(),
+            "an unknown level must be refused by the schema"
+        );
+
+        // Pre-migration row: apply every migration before the priority one,
+        // insert a session the way an older binary did, then open the file
+        // with the current binary, which applies the rest.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("pre-priority.sqlite");
+        let before = Migrator {
+            migrations: Cow::Owned(
+                SQLITE_MIGRATOR
+                    .iter()
+                    .filter(|migration| migration.version < PRIORITY_MIGRATION_VERSION)
+                    .cloned()
+                    .collect(),
+            ),
+            ..Migrator::DEFAULT
+        };
+        let mut connection = sqlx::sqlite::SqliteConnectOptions::new()
+            .filename(&path)
+            .create_if_missing(true)
+            .connect()
+            .await
+            .expect("open sqlite file");
+        run_sqlite_migrations(&mut connection, &before)
+            .await
+            .expect("apply the migrations before the priority column");
+        let columns: Vec<String> =
+            sqlx::query_scalar("SELECT name FROM pragma_table_info('sessions')")
+                .fetch_all(&mut connection)
+                .await
+                .expect("read sessions columns");
+        assert!(
+            !columns.iter().any(|column| column == "priority"),
+            "vacuity: the pre-migration schema has no priority column: {columns:?}"
+        );
+        sqlx::query(
+            "INSERT INTO sessions (id, status, started_at) \
+             VALUES ('legacy', 'completed', '2026-10-01T00:00:00Z')",
+        )
+        .execute(&mut connection)
+        .await
+        .expect("insert a pre-migration session");
+        connection.close().await.expect("close");
+
+        let upgraded = Database::open_sqlite_path(&path, &PoolConfig::default())
+            .await
+            .expect("open and migrate the pre-priority database");
+        let store = SessionStore::new(upgraded.pool(), &tenant);
+        let legacy = store.get("legacy").await.expect("read").expect("legacy row survives");
+        assert_eq!(
+            legacy.status, "completed",
+            "vacuity: it is the row inserted above"
+        );
+        assert_eq!(legacy.priority, SessionPriority::Normal);
     }
 }

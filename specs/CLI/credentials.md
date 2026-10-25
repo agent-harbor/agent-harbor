@@ -342,8 +342,8 @@ EXIT STATUS
 ### ah credentials add / import
 
 ```text
-ah credentials add <codex|claude|cursor|gemini|grok|agy> [NAME] [--encrypted] [--passphrase <P>]
-ah credentials import <codex|claude|cursor|gemini|grok|agy> [NAME] [--encrypted] [--passphrase <P>]
+ah credentials add <codex|claude|cursor|gemini|grok|agy|amp> [NAME] [--encrypted] [--passphrase <P>]
+ah credentials import <codex|claude|cursor|gemini|grok|agy|opencode|amp> [NAME] [--encrypted] [--passphrase <P>]
 
 DESCRIPTION
   `add` launches agent-specific acquisition in an isolated temp HOME, extracts credentials,
@@ -378,7 +378,8 @@ DESCRIPTION
 
   On the remote LLM proxy's credential store (a store whose `llm-proxy-store.json`, written
   by `llm-api-proxy serve-remote`, names this host's vault device), `add` and `import` of a
-  Codex ChatGPT login or a `grok login` OIDC login take the login into custody instead of
+  Codex ChatGPT login, a `grok login` OIDC login, an Amp OAuth login or Claude Code's
+  claude.ai login (`claudeAiOauth`; decision Q40) take the login into custody instead of
   sealing it: they retire the other local copies (a native file such as `~/.codex/auth.json`
   only after a per-file confirmation on the terminal; without a terminal nothing is stored
   and the command exits non-zero listing the files), write a holder record into the account
@@ -388,6 +389,84 @@ DESCRIPTION
   `--json`, the output adds `"held": true`. Never retire a Codex copy with `codex logout`:
   it revokes the login at the provider
   ([Remote-LLM-Proxy-Held-Login-Custody.md § How a login reaches the proxy host](../Remote-LLM-Proxy-Held-Login-Custody.md#how-a-login-reaches-the-proxy-host)).
+  For Claude Code the copy retired is the `claudeAiOauth` entry of its `.credentials.json`
+  (`$CLAUDE_SECURESTORAGE_CONFIG_DIR`, `$CLAUDE_CONFIG_DIR`, `~/.claude`, `~/.config/claude`),
+  whose other logins (`mcpOAuth`) stay; on a macOS proxy host custody of it is refused, because
+  Claude Code keeps the login in the login Keychain, which Agent Harbor never modifies. A Claude
+  API key or setup token is stored as before.
+
+  `import opencode` reads OpenCode's logins as OpenCode does: `OPENCODE_AUTH_CONTENT` when it
+  holds JSON, else `$XDG_DATA_HOME/opencode/auth.json` (default
+  `~/.local/share/opencode/auth.json`). It stores **one account per login it can serve**,
+  named `<NAME>-<kind>` (`zen`, `go`, `copilot`, `chatgpt`, `supergrok`, or the provider id of
+  a provider key), or `<NAME>` alone when there is exactly one; `NAME` defaults to
+  `opencode-<timestamp>`. Every name is checked before anything is stored:
+  - an OpenCode Zen or Go key, the GitHub Copilot login (a static `gho_` token; a GitHub
+    Enterprise login is skipped) and an OpenAI, Anthropic or Google API key become `opencode`
+    accounts, stored as OpenCode stores the entry and sealed like any static key;
+  - the ChatGPT login becomes a `codex` account and the SuperGrok login a `grok` account
+    (OpenCode signs in with the Codex and grok CLIs' OAuth clients; decision Q39). Both rotate,
+    so they are imported only on the remote LLM proxy's credential store, which takes them into
+    custody as a Codex or grok import does. OpenCode's own `auth.json` is a native copy, and it
+    also holds OpenCode's other logins, so custody retires only the entries it takes (`openai`,
+    `xai`), after the per-file confirmation: the original file is kept, renamed
+    `auth.json.retired-by-agent-harbor-<timestamp>` (mode `0600`, never deleted), and
+    `auth.json` is atomically rewritten without those entries, keeping every other login and
+    mode `0600`. Without a terminal nothing is stored or changed and the command exits
+    non-zero. A held login of either family serves `codex` (or `grok`) and `opencode` sessions
+    alike. Elsewhere they are skipped with a note: a second copy beside OpenCode's would be
+    revoked by the provider's reuse detection.
+  - A name that is taken by an account of another agent serving the same sessions is refused
+    before anything is stored: an OpenCode session names its account by name only, so an
+    `opencode` account and a held `codex` or `grok` login of one name would shadow each other
+    (decision Q39); `import codex` and `import grok` on the proxy store refuse the name of an
+    `opencode` account the same way. The rotating logins are taken into custody before any
+    static account is written, so a failed custody leaves no account of the import behind.
+
+  Every other entry (other providers' keys, other OAuth logins, well-known enterprise logins,
+  a remote proxy placeholder) is skipped with its reason on stderr; with no servable entry the
+  command fails. With `--json`, `import opencode` prints one document: `action`, `agent`,
+  `source`, `accounts` (each with `account`, `agent`, `opencode_provider`, `credential_file`,
+  `held`, `vault_object`) and `skipped` (`provider`, `reason`). `add opencode` is refused:
+  sign in with `opencode auth login` (or `/connect` in OpenCode), then import. The OpenCode
+  Console login (`opencode console login`) is not imported: it serves organisation
+  configuration, not inference, and stays on the device.
+
+  `add cursor` with `CURSOR_API_KEY` set stores that Cursor user API key (`{"CURSOR_API_KEY":
+  …, "token_kind": "issued-token"}`, static and shareable, sealed like any static key) and runs
+  no login; the remote LLM proxy's placeholder is refused. Without it, `add cursor` acquires
+  the Cursor login as before. On the remote LLM proxy host a Cursor key is exchanged for its
+  access token by the proxy itself, and a Cursor login (`import cursor`) is served without
+  custody until its access token expires
+  ([Remote-LLM-Proxy-Cursor.md](../Remote-LLM-Proxy-Cursor.md), decisions Q45-Q46).
+
+  `add amp` stores an Amp API key (`sgamp_user_…`, `sgamp_sa_…`): from `AMP_API_KEY`, else
+  typed on a terminal without echo; another shape and the remote proxy's placeholder are
+  refused. An API key is static and shareable, the recommended fleet credential: it is sealed
+  for sync like any static key, and the remote LLM proxy presents it on `ampcode.com`. No Amp
+  login flow runs.
+
+  `import amp` reads the login Amp holds for its server (`AMP_URL`, else
+  `https://ampcode.com/`) from `$XDG_DATA_HOME/amp/secrets.json` (default
+  `~/.local/share/amp/secrets.json`): `apiKey@<server>` and `oauth-refresh-token@<server>`.
+  An API key is stored as `add amp` stores it. An OAuth login (`amp login`, WorkOS) rotates
+  its refresh token, so, like OpenCode's ChatGPT login, it is imported only on the remote LLM
+  proxy's credential store, and only for `https://ampcode.com/`: an OAuth login of another
+  server is refused everywhere before anything is fetched or retired, naming why (the proxy
+  serves `ampcode.com` alone, so custody would retire Amp's working copy for a login no session
+  could use). That store takes it into custody with the WorkOS client id and API URL
+  the server's `GET <server>/api/auth/oauth-config` names (fetched trusting
+  `NODE_EXTRA_CA_CERTS`, else `SSL_CERT_FILE`, as Amp does; over TLS only). The API URL
+  receives the refresh token at every refresh, so it must be an `https` origin on the server's
+  own host or one of its subdomains (production: `authapi.ampcode.com`); an answer naming any
+  other host is refused, changing nothing. The remote LLM proxy presents only accounts of
+  `https://ampcode.com/` (another server's key is stored but never served). Custody retires
+  only that server's two entries of `secrets.json` (the original kept as
+  `secrets.json.retired-by-agent-harbor-<timestamp>`, the file rewritten atomically with its
+  other servers' entries) after the per-file confirmation. Elsewhere it is refused, changing
+  nothing, with a pointer to `add amp`. Amp's ChatGPT, SuperGrok, Claude and Cursor
+  subscriptions are linked to the Amp account on Amp's servers, so they need no import
+  ([3rd-Party-Agents/Amp.md § Credentials](../3rd-Party-Agents/Amp.md#credentials)).
 
 OPTIONS
   --encrypted                   Store the new account encrypted at rest.
@@ -397,8 +476,12 @@ EXAMPLES
   ah credentials add codex "work-codex"
   XAI_API_KEY=xai-... ah credentials add grok "metered-xai"
   ah credentials add cursor --encrypted --passphrase "s3cr3t"
+  CURSOR_API_KEY=key_... ah credentials add cursor fleet-cursor
   ah credentials import claude work-claude
   ah credentials import grok work-grok
+  ah credentials import opencode work
+  AMP_API_KEY=sgamp_user_... ah credentials add amp fleet-amp
+  ah credentials import amp work-amp
 ```
 
 ### ah credentials list
@@ -457,8 +540,31 @@ OPTIONS
                                 and re-read every 30 s; offline, the database is
                                 re-read every 2 s
 
-  NOT IMPLEMENTED yet: `--refresh` (milestone AL11) and `--history` (AL18), see
-  Account-Limits-Dashboard.md § CLI.
+  --refresh                     Ask the daemon for a manual refresh of every
+                                listed account (after ACCOUNT, --provider and
+                                --agent narrow the list) and wait for it, then
+                                print the refreshed view (milestone AL11). It
+                                works with credentials.account-limits.refresh-enabled
+                                off: that key governs unattended refresh only.
+                                One line per account on stderr says how its
+                                refresh went: "refreshed from the provider API
+                                (N windows)", or why it was not refreshed: "no
+                                refresh source yet" (no collector supports the
+                                account: Codex and Gemini until AL12b, API keys),
+                                "no refresh source: a Claude setup token cannot
+                                read the usage API ..." (Claude Code itself never
+                                calls it with one), "backing off until HH:MM", "the
+                                access token has expired; it is renewed the next
+                                time the agent runs", "the stored credential is
+                                encrypted ...". An account that cannot be
+                                refreshed is not an error. With no daemon
+                                reachable, the stored state is printed and the
+                                command exits non-zero ("no refresh was made").
+  --timeout-seconds <N>         The longest wait for --refresh (default 120,
+                                1-3600). Accounts still running then are
+                                reported as such and the stored state is shown.
+
+  NOT IMPLEMENTED yet: `--history` (AL18), see Account-Limits-Dashboard.md § CLI.
 
 OUTPUT
   The table (no ACCOUNT argument) has one row per account. Invented example:
@@ -470,7 +576,7 @@ OUTPUT
     codex:team-1                   -     12% ↺4h40m  97% ↺18h   -                now          OAuth access · 6h left   -                  28m api
     grok:web                       -     —           —          —                no data yet  session · 9d left        9d · none          —
     amp:main                       -     -           -          no limit source  unknown      -                        -                  -
-    — no data yet: run a prompt with the account to populate it, or `ah credentials status --refresh` once AL11 lands
+    — no data yet: run a prompt with the account to populate it, or `ah credentials status --refresh`
 
   ACCOUNT is <agent>:<name>. There is no PROVIDER column: the agent prefix
   implies the limit provider (claude: anthropic, codex: openai-chatgpt,
@@ -591,6 +697,27 @@ EXAMPLES
   ah credentials status claude:work-a
   ah credentials status claude:work-a --json
   ah credentials status --agent codex --sort availability --watch
+  ah credentials status --refresh --provider anthropic
+```
+
+### ah credentials refresh-usage
+
+```text
+ah credentials refresh-usage [ACCOUNT] [--once] [--json] [--timeout-seconds <N>]
+
+DESCRIPTION
+  A compatibility alias of `ah credentials status --refresh [ACCOUNT]`
+  (Account-Limits-Dashboard.md § CLI; milestone AL11): one manual refresh
+  through the daemon's refresh scheduler, then the refreshed view. It runs
+  with credentials.account-limits.refresh-enabled (and its alias
+  credentials.usage-refresh.enabled) off; those keys govern unattended
+  refresh only. It returns after the one pass: the foreground loop it used
+  to run is gone.
+
+OPTIONS
+  --once                        Accepted and ignored (every run is one pass)
+  --json                        As for `status --json`
+  --timeout-seconds <N>         As for `status --timeout-seconds`
 ```
 
 ### ah credentials set

@@ -4,14 +4,18 @@
  *
  * Account-Limits-Dashboard AL5 — the `/portal/account-limits` route's data
  * flow: the sign-in notice on `401 data-auth-required`, the live stream, the
- * 60 s polling fallback and reopening a stream the browser gave up on; and
+ * 60 s polling fallback and reopening a stream the browser gave up on; (AL11b)
+ * the Refresh buttons: the POST with `X-AH-Requested-With: webui`, the
+ * outcome from the stream, a `409` backoff and a server with no scheduler; and
  * (AL7) the card a `#<account_id>` fragment names.
  *
  * The real route, view model, component and REST client run in jsdom; only
  * the two browser boundaries are replaced. Mock justification: `fetch` is a
- * fake answering `GET /api/v1/account-limits`, and `EventSource` (which jsdom
- * does not implement) is a fake the test drives, because what is under test
- * is how the page reacts to a stream that delivers, drops or is refused, and
+ * fake answering `GET /api/v1/account-limits` and the refresh POSTs (scripted
+ * per test, since a 202, a 409 and a 503 are what the page must react to), and
+ * `EventSource` (which jsdom does not implement) is a fake the test drives,
+ * because what is under test is how the page reacts to a stream that
+ * delivers, drops or is refused, and
  * to the passage of 60 s — states a real server cannot be made to produce on
  * cue, and time a unit test cannot wait out. jsdom lays nothing out, so the
  * AL7 fragment test records `scrollIntoView` calls rather than scrolling.
@@ -125,6 +129,9 @@ class FakeEventSource {
 
 let listCalls = 0;
 let answer: () => Response;
+/** The refresh POSTs the page sent (AL11b), with their `X-AH-Requested-With`. */
+let refreshPosts: Array<{ path: string; requestedWith: string | null }> = [];
+let refreshAnswer: () => Response;
 
 /** Let the page's promise chains (fetch, JSON, `.then`) settle. */
 async function settle(): Promise<void> {
@@ -160,11 +167,21 @@ beforeEach(() => {
   listCalls = 0;
   answer = () => json(200, list());
   vi.stubGlobal('EventSource', FakeEventSource);
+  refreshPosts = [];
+  refreshAnswer = () => json(503, { type: 'about:blank', title: 'no scheduler', status: 503 });
   vi.stubGlobal(
     'fetch',
-    vi.fn(async (input: RequestInfo | URL) => {
-      const url = typeof input === 'string' ? input : input.toString();
-      if (new URL(url, 'http://localhost').pathname !== '/api/v1/account-limits') {
+    vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const request =
+        input instanceof Request
+          ? input
+          : new Request(new URL(String(input), 'http://localhost'), init);
+      const path = new URL(request.url, 'http://localhost').pathname;
+      if (path.endsWith('/refresh') && request.method === 'POST') {
+        refreshPosts.push({ path, requestedWith: request.headers.get('x-ah-requested-with') });
+        return refreshAnswer();
+      }
+      if (path !== '/api/v1/account-limits') {
         return json(404, { type: 'about:blank', title: 'not found', status: 404 });
       }
       listCalls += 1;
@@ -322,5 +339,92 @@ describe('the account limits page', () => {
     } finally {
       Element.prototype.scrollIntoView = original;
     }
+  });
+
+  it('refreshes a card: posts with the WebUI header, follows the stream, words a 409 (AL11b)', async () => {
+    renderPage();
+    await settle();
+    const stream = FakeEventSource.instances[0]!;
+    stream.emit('snapshot', list());
+    await settle();
+
+    const button = screen.getByRole('button', { name: 'Refresh limits of work-a (claude)' });
+    const line = screen.getByTestId('account-limits-refresh-status-claude-work-a');
+    refreshAnswer = () => json(202, { refresh_id: 'r-1', accounts: ['claude:work-a'] });
+    button.click();
+    await settle();
+    expect(refreshPosts).toEqual([
+      { path: '/api/v1/account-limits/claude%3Awork-a/refresh', requestedWith: 'webui' },
+    ]);
+    expect(button.getAttribute('aria-disabled')).toBe('true');
+    expect(line.textContent).toBe('Refreshing…');
+    // Pressing it again while it runs sends nothing.
+    button.click();
+    await settle();
+    expect(refreshPosts).toHaveLength(1);
+
+    stream.emit('refresh_started', {
+      refresh_id: 'r-1',
+      account_id: 'claude:work-a',
+      now_ms: Date.now(),
+    });
+    stream.emit('refresh_finished', {
+      refresh_id: 'r-1',
+      account_id: 'claude:work-a',
+      outcome: 'ok',
+      collector: 'anthropic.oauth_usage',
+      windows: 4,
+      now_ms: Date.now(),
+    });
+    await settle();
+    expect(button.hasAttribute('aria-disabled')).toBe(false);
+    expect(line.textContent).toBe('Refreshed from the provider API (4 windows)');
+
+    // The next press is refused: backing off, with the time it ends.
+    const until = new Date(Date.now() + 2 * 60 * MINUTE);
+    refreshAnswer = () => json(409, { reason: 'backoff', until_ms: until.getTime() });
+    button.click();
+    await settle();
+    expect(refreshPosts).toHaveLength(2);
+    const clock = `${String(until.getHours()).padStart(2, '0')}:${String(until.getMinutes()).padStart(2, '0')}`;
+    expect(line.textContent).toContain('Backing off until');
+    expect(line.textContent).toContain(clock);
+    expect(button.getAttribute('aria-disabled')).toBe('true');
+    // The card is the same element throughout.
+    expect(screen.getByTestId('account-limits-refresh-claude-work-a')).toBe(button);
+  });
+
+  it('refreshes all accounts and says which were skipped (AL11b)', async () => {
+    renderPage();
+    await settle();
+    FakeEventSource.instances[0]!.emit('snapshot', list());
+    await settle();
+    refreshAnswer = () =>
+      json(202, {
+        refresh_id: 'all-1',
+        accounts: [],
+        skipped: [{ account_id: 'claude:work-a', reason: 'no_collector' }],
+      });
+    screen.getByTestId('account-limits-refresh-all').click();
+    await settle();
+    expect(refreshPosts).toEqual([
+      { path: '/api/v1/account-limits/refresh', requestedWith: 'webui' },
+    ]);
+    expect(screen.getByTestId('account-limits-refresh-all-status').textContent).toBe(
+      'No account could be refreshed now; 1 account not refreshed (each card says why)',
+    );
+    expect(screen.getByTestId('account-limits-refresh-status-claude-work-a').textContent).toBe(
+      'No refresh source yet for this account',
+    );
+  });
+
+  it('says why a refresh failed when the server runs no scheduler (AL11b)', async () => {
+    renderPage();
+    await settle();
+    screen.getByTestId('account-limits-refresh-claude-work-a').click();
+    await settle();
+    expect(screen.getByTestId('account-limits-refresh-status-claude-work-a').textContent).toBe(
+      'No refresh is possible here: refresh runs in the Agent Harbor daemon',
+    );
   });
 });

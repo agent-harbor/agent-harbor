@@ -1013,6 +1013,14 @@ pub async fn delete_starting_point(
         )));
     }
 
+    // A starting point a live sandbox job's branch descends from is in use
+    // (Direct-Sandbox-Launch.md § Starting a job from a starting point).
+    if state.sandbox_jobs.as_ref().is_some_and(|jobs| jobs.starting_point_in_use(&id)) {
+        return Err(ServerError::Conflict(format!(
+            "starting point {id} is in use by a sandbox job"
+        )));
+    }
+
     let sp_id = StartingPointId::new(id.clone());
 
     info!(id = %id, "deleting starting point");

@@ -274,6 +274,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn gate_returns_none_without_vault() {
         let dir = tempdir().unwrap();
         let creds = dir.path().join("credentials");
@@ -283,6 +284,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn gate_returns_none_without_session() {
         let dir = tempdir().unwrap();
         let creds = dir.path().join("credentials");
@@ -293,6 +295,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn gate_returns_binding_when_enrolled_and_logged_in() {
         let dir = tempdir().unwrap();
         let creds = dir.path().join("credentials");
@@ -306,6 +309,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn interval_defaults_and_parses() {
         // Default when unset.
         // (We avoid mutating the process env here to stay parallel-safe; the

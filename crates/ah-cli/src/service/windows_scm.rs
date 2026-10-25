@@ -820,12 +820,14 @@ mod tests {
     use super::*;
 
     #[test]
+    #[serial_test::parallel(env)]
     fn wide_is_nul_terminated() {
         let w = wide("ah");
         assert_eq!(w, vec![b'a' as u16, b'h' as u16, 0]);
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn map_state_covers_the_four_documented_states() {
         assert_eq!(map_state(SERVICE_RUNNING), ServiceState::Running);
         assert_eq!(map_state(SERVICE_STOPPED), ServiceState::Stopped);
@@ -838,12 +840,14 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn access_denied_error_names_the_missing_privilege() {
         let msg = format!("{}", win32_err("CreateServiceW", ERROR_ACCESS_DENIED));
         assert!(msg.contains("Administrator"), "{msg}");
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn other_errors_do_not_claim_an_elevation_problem() {
         let msg = format!(
             "{}",
@@ -858,6 +862,7 @@ mod tests {
     /// runner. It is the cheapest proof that the `advapi32` linkage and
     /// the handle wrapper are wired correctly.
     #[test]
+    #[serial_test::parallel(env)]
     fn scm_can_be_opened_read_only_without_elevation() {
         let scm = open_scm(false).expect("OpenSCManagerW(SC_MANAGER_CONNECT)");
         // A service that certainly exists on every Windows install.
@@ -869,6 +874,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn absent_service_is_reported_as_not_installed_rather_than_an_error() {
         let scm = open_scm(false).expect("open scm");
         let found = open_service(
@@ -881,6 +887,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn start_existing_service_reports_false_for_an_unregistered_name() {
         assert!(
             !start_existing_service("ah-nonexistent-service-m12-probe")

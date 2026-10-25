@@ -75,15 +75,15 @@ executes `session`, `script`, `workflow`, `integration` and `wait`
 operations, and advertises in `contracts.operations.kinds` the ones it can
 run:
 
-- `script` and `workflow` need a local executor, so a read-only replay server
-  does not advertise them. A hosted deployment does not either: it runs every
-  session on one of the organization's own executors, never on the server
+- `script` and `workflow` need an executor that can run an operation's
+  pinned program, so a read-only replay server does not advertise them. A
+  hosted deployment runs every session on one of the organization's own
+  executors, never on the server
   ([Hosted session placement](Hosted-Tenant-Isolation.md#hosted-session-placement)),
-  and the executor protocol can only ask an executor to run an agent, not an
-  operation's pinned program
-  ([hosted operations cannot run scripts or workflows on an executor](../issues/2026-10-14-hosted-operations-cannot-run-scripts-or-workflows-on-an-executor.org)).
-  The sub-session path refuses an execution session there (`501`) before
-  anything is recorded, so none is ever placed on an executor as an agent.
+  and offers the two kinds for a task only while placement can reach an
+  executor of the task's fleet that advertises `operations.program`
+  ([Operation executions on an organization's executor](#operation-executions-on-an-organizations-executor));
+  otherwise they are refused before anything is recorded.
 - `integration` is offered only by single-tenant (local, single-operator)
   servers; see the `integration` bullet below for why multi-tenant
   deployments refuse it.
@@ -145,7 +145,9 @@ const result = await sdk.waitOperation(operation);
   are part of the operation's identity. A `workflow` operation names a
   command registered in the server configuration
   (`[operations.workflow-commands]`: program, interpreter, fixed arguments,
-  input/output schemas, `idempotent`); the program's digest is pinned when the
+  input/output schemas, `idempotent`) — on a hosted deployment, in its
+  organization's executors' own configuration
+  ([below](#operation-executions-on-an-organizations-executor)); the program's digest is pinned when the
   operation is created (`OperationRecord.pinned`), and a program changed since
   is `asset_unavailable` at execution. Both run as EXECUTION sessions of the
   task (server-owned `sdk.execution` label, roles `script`/`workflow` that no
@@ -362,6 +364,76 @@ capabilities to both SDKs.
 A restarted program reconstructs control flow from durable state and reuses
 stable operation keys. Graph execution reconstructs its position from node
 instances. Neither an OS process exit nor an LLM assertion proves completion.
+
+### Operation executions on an organization's executor
+
+[status:implemented] A hosted deployment runs a `script` or `workflow`
+operation's execution session on one of the organization's executors, with
+the same containment, lease and ambiguity rules as a server's own executor.
+
+- **Capability.** An executor that can run an operation's pinned program
+  advertises the `operations.program` feature (version `1.0.0`) in its `Hello`
+  ([Executor Enrollment §6.8](Executor-Enrollment.md#68-capability-advertisement)).
+  Its attributes carry the workflow commands the executor's own configuration
+  registers (`workflowCommands`: per name the program's `sha256:` digest, its
+  interpreter, `idempotent`, `timeoutSeconds` and schemas) and one
+  `workflowPins` entry `<name>@<digest>` per command. An executor that does
+  not advertise the feature is never handed an execution: placement requires
+  it, so a fleet mixing old and new executors places executions only on the
+  new ones. `GET /sdk` offers `script` and `workflow` for a task only while
+  placement can reach such an executor in the task's fleet (its team, its
+  owner's admitted executors, its `requires`); otherwise a request for either
+  kind is `unsupported_operation_kind` before anything is recorded. That
+  check applies to a NEW operation only: a retry of an operation already
+  recorded under its key is answered from its record (`200`, `existing`)
+  whichever executors are connected, as the idempotency contract requires.
+  Another organization's executors never count: they are not in the task's
+  fleet, so they neither make a kind offered nor register a command for it.
+- **Registered workflow commands resolve per organization.** A hosted
+  server's own `[operations.workflow-commands]` names programs on the server,
+  which runs no tenant work, and is the operator's, not an organization's: a
+  hosted deployment refuses to start with one configured. A `workflow`
+  operation names a command the organization's executors register in their
+  own configuration (`operations-config` of the enrollment, the same TOML
+  section) and advertise; its pin is the advertised digest, read in the
+  organization's signed transaction from the executor the task already runs
+  on, else from another executor of the fleet that registers it. A command no
+  reachable executor registers is `not_registered`, and the operation's
+  execution is placed only on an executor whose `workflowPins` contains
+  exactly the pinned `<name>@<digest>`.
+- **The command.** Placement records an `ExecuteOperation` command for the
+  chosen executor ([Executor Enrollment §6.3](Executor-Enrollment.md#executeoperation--canceloperation-server--executor)):
+  the session, task, operation id, key and attempt, the program — a script's
+  bytes with its interpreter and pinned digest, or a registered command's name,
+  pinned digest and request arguments — the input, the task workspace as the
+  working directory, the timeout and the sandbox the task's sessions run under.
+  It carries no credential. The executor re-verifies the pin (script bytes
+  against the digest; its own registration's program against the pinned
+  digest), and runs the program exactly as a server's executor does: a fresh
+  environment, a private home and run directory, `AH_OPERATION_INPUT` and
+  `AH_OPERATION_OUTPUT`, `ah sandbox` when the task is sandboxed and refused
+  when it cannot be, the timeout enforced. It answers with the outcome
+  (`exited` with the parsed result, `failed`, `timed_out`, `output_invalid`,
+  `asset_mismatch`, `not_started`, or `cancelled`) and the tails of stdout and
+  stderr, which are recorded on the session as log data only. The command is
+  recorded in the executor's command journal like `ExecuteAgent`: a redelivery after a crash
+  answers `outcome_unknown` and never runs the program twice.
+- **Lease and report.** The replica that dispatches the command holds the
+  operation's execution lease for the run while the executor holds its live
+  gateway lease, renewing it every third of `operation_execution_lease` with
+  request authority signed for the operation's organization. The run counts as
+  started once a gateway has claimed the command for delivery. The executor's
+  answer is the run's report, written to the operation's row by the same
+  compare-and-swap (`record_report`) and settled with the same boundary checks.
+  If the executor disconnects, or the dispatching replica stops, the renewals
+  stop and the lease lapses: the progress driver then retries a run that never
+  started or is declared idempotent and blocks any other with
+  `effect_ambiguous`, as for a crashed local executor. An `outcome_unknown` or
+  undeliverable command reports nothing and lets the lease lapse the same way.
+  A replica that finds the lease taken (the operation settled, was cancelled,
+  or moved to another attempt) withdraws the command if it was not delivered
+  and otherwise sends `CancelOperation`, which stops the program (and keeps a
+  not-yet-started one from running). A report arriving after that is dropped.
 
 ### Graph definition and builder
 
@@ -648,6 +720,45 @@ GW2 (script, workflow, integration and wait operations):
   `reconcileOperation`, `deliverWaitEvent`, `listWaitEvents`) and
   [sdk.py](../python-libs/agent-harbor-sdk/agent_harbor/sdk.py).
 
+GW2 hosted executions (operations on an organization's executor):
+
+- Protocol — `ExecuteOperation`, `CancelOperation`, `OperationExited`, the
+  `operations.program` capability and its attributes, `is_launch`:
+  [ah-executor-control-proto](../crates/ah-executor-control-proto/src/lib.rs);
+  the canonical feature name in
+  [executor_features.rs](../crates/ah-domain-types/src/executor_features.rs).
+- Server — the request built from the durable record (`remote_request`), the
+  executor-side plan (`plan_remote`), `start_run`, `sandbox_spec`, the
+  outcome mapping and `lease_state`:
+  [operation_execution.rs](../crates/ah-rest-server/src/operation_execution.rs);
+  the advertised registry and `load_executor_registry`:
+  [operation_registry.rs](../crates/ah-rest-server/src/operation_registry.rs);
+  placement requirement, advertised programs and the execution job that
+  holds the lease and reports (`operation_program_requirement`,
+  `advertised_operation_programs`, `execute_operation_job`):
+  [hosted_placement.rs](../crates/ah-rest-server/src/hosted_placement.rs);
+  per-task kinds and the per-organization workflow pin
+  (`executable_kinds`, `pin_hosted_workflow`):
+  [handlers/operations.rs](../crates/ah-rest-server/src/handlers/operations.rs);
+  placing an execution session (`hosted_execution_operation`,
+  `hosted_task_fleet`): [handlers/sdk.rs](../crates/ah-rest-server/src/handlers/sdk.rs);
+  the launch command identity for `ExecuteOperation`:
+  [executor_routing.rs](../crates/ah-rest-server/src/executor_routing.rs); the
+  boot refusal of a server-side workflow-command registry on a hosted
+  deployment: `validate_security_config` in
+  [server.rs](../crates/ah-rest-server/src/server.rs).
+- Executor — the runner:
+  [operation_runner.rs](../crates/ah-cli/src/server/operation_runner.rs);
+  dispatch and journaling:
+  [pull_rpc_dispatcher.rs](../crates/ah-cli/src/server/pull_rpc_dispatcher.rs);
+  the `Hello` capability and the enrollment's `operations-config`
+  ([enrollment_pool.rs](../crates/ah-cli/src/server/enrollment_pool.rs),
+  [ah-enroll-config](../crates/ah-enroll-config/src/lib.rs)).
+- Gateway — launches dispatched without blocking the drain, claims kept alive
+  while a call is in flight (`CommandStore::renew_claim`):
+  [command_dispatch_worker.rs](../crates/ah-cli/src/agent/command_dispatch_worker.rs),
+  [commands.rs](../crates/ah-local-db/src/commands.rs).
+
 ## Key Integration Tests
 
 - [`e2e_gw_operation_contract_and_idempotency`](../crates/ah-rest-server/tests/gw_operations.rs)
@@ -757,6 +868,44 @@ GW2 (script, workflow, integration and wait operations):
   `hosted_server_refuses_drifted_task_wait_events`
   ([hosted_rls_boot.rs](../crates/ah-rest-server/tests/hosted_rls_boot.rs))
   prove the real-hosted boot refuses each drift of that posture.
+- [`hosted_operations_run_scripts_and_workflows_on_the_orgs_executor`](../crates/ah-rest-server/tests/hosted_boot_pg.rs)
+  boots the real hosted server with a real executor gateway and real
+  organization executors (the production connection handler and command
+  worker; capable executors run the production enrollment pool, which builds
+  the operation runner from the enrollment's `operations-config`, advertises
+  it in its `Hello` and serves the fenced dispatcher over `InVmLocalServices`,
+  over mTLS QUIC):
+  with only an executor that does not advertise `operations.program`, neither
+  kind is offered and a `script` is refused with nothing recorded; with a
+  capable one, a script runs there with its input, in the task workspace,
+  with a private home and no credential, settling with its typed result;
+  directive-shaped stdout is session log data and a directive-shaped result
+  string is data; a workflow command the executor's own `operations-config`
+  registers is pinned at its advertised digest and runs with its arguments,
+  while an unregistered command and a schema-refused input record nothing;
+  a cancel stops the program on the executor through `CancelOperation`; and
+  once the capable executor is gone, a same-key retry is answered from the
+  record while a new script is refused.
+- [`hosted_operation_executor_crash_blocks_or_retries_like_a_local_executor`](../crates/ah-rest-server/tests/hosted_boot_pg.rs)
+  crashes an executor mid-run on the same real hosted stack: the lease
+  lapses, and with nobody reading the driver blocks the non-idempotent script
+  as `effect_ambiguous` (then reconciled) and retries the idempotent one to
+  success on another executor as attempt 2.
+- [`hosted_operations_never_reach_another_orgs_executor`](../crates/ah-rest-server/tests/hosted_boot_pg.rs)
+  connects a capable executor of another organization: it offers this
+  organization no execution kind, its workflow command is `not_registered`
+  here (the refusal names only this organization's commands), and no command
+  or session of this organization ever reaches it, while each organization's
+  scripts run on its own executor.
+- [`hosted_operation_gateway_keeps_a_long_runs_claim_alive`](../crates/ah-rest-server/tests/hosted_boot_pg.rs)
+  runs a program longer than the gateway's command claim under the
+  restricted gateway login: the claim deadline moves forward while it runs,
+  and the command is delivered once, runs once and succeeds.
+- [`redelivered_execute_operation_never_runs_twice`](../crates/ah-cli/tests/durable_execution_m5.rs)
+  drives the executor's fenced dispatch with the production services: a
+  redelivered completed `ExecuteOperation` returns the answer its journal
+  recorded, and one interrupted by a crash answers `outcome_unknown`;
+  neither runs its program again.
 - Unit tests in [workflow.rs](../crates/ah-rest-api-contract/src/workflow.rs),
   [task_operations.rs](../crates/ah-rest-server/src/task_operations.rs),
   [the store](../crates/ah-local-db/src/task_operations.rs),

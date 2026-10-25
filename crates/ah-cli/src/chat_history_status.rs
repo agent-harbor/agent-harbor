@@ -21,9 +21,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use agent_browser_profiles::SourceBrowserProfile;
 use ah_local_db::chat_history::{
-    AccountSyncSummary, AccountThrottleRow, BackfillProfileStatus, ChatSessionCount,
-    ChatStorageTotals, ConflictingConversation, SweepReason, SyncStatusBlock, email_of_account_key,
-    parse_chat_timestamp,
+    AccountRekeyRecord, AccountSyncSummary, AccountThrottleRow, BackfillProfileStatus,
+    ChatSessionCount, ChatStorageTotals, ConflictingConversation, SweepReason, SyncStatusBlock,
+    email_of_account_key, parse_chat_timestamp,
 };
 use chrono::{DateTime, Local, Utc};
 use serde::Serialize;
@@ -41,6 +41,12 @@ const LISTED_PROFILES: usize = 6;
 /// review note of 2026-10-23).
 const OLDER_RELEASE_REMEDY: &str =
     "These come from an older release; see ah chat-history status --details";
+
+/// The closing line of detail section 5 while it lists a group: the one-time
+/// repair procedure for stores written by older releases. It is removed in
+/// the revision that retires the procedure
+/// (`specs/Chat-History-Attribution-Repair.md` §7).
+const REPAIR_PROCEDURE_LINE: &str = "  Repair: the one-time procedure in specs/Chat-History-Attribution-Repair.md of the Agent Harbor repository";
 
 /// The provider's display name.
 pub(crate) fn display_name(provider: &str) -> &str {
@@ -107,6 +113,9 @@ pub(crate) struct StatusData {
     pub(crate) listed_accounts: BTreeSet<(String, String)>,
     pub(crate) throttles: Vec<AccountThrottleRow>,
     pub(crate) conflicts: Vec<ConflictingConversation>,
+    /// The recorded automatic re-keys of email changes (`chat_account_rekeys`,
+    /// Chat-History-Sync-State.md §4.1.2), newest first.
+    pub(crate) rekeys: Vec<AccountRekeyRecord>,
     /// This device's host name (a source browser on another device takes the
     /// "re-import there" remedy).
     pub(crate) this_device: String,
@@ -279,6 +288,22 @@ pub(crate) struct StatusReport {
     pub(crate) profiles: Vec<ProfileEntry>,
     pub(crate) attention: Vec<AttentionGroup>,
     pub(crate) conflicting_accounts: Vec<ConflictingConversation>,
+    /// Detail section 8 and the JSON `accountRekeys`: never an attention entry.
+    pub(crate) account_rekeys: Vec<AccountRekeyEntry>,
+}
+
+/// One recorded re-key, as `accountRekeys` lists it.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct AccountRekeyEntry {
+    pub(crate) provider: String,
+    pub(crate) from: String,
+    pub(crate) to: String,
+    pub(crate) rekeyed_at: String,
+    pub(crate) profile_name: String,
+    pub(crate) sessions_moved: u64,
+    pub(crate) conversations_moved: u64,
+    pub(crate) sessions_merged: u64,
 }
 
 // ===========================================================================
@@ -929,8 +954,9 @@ fn attention_groups(
                 None,
                 first_line,
                 Remedy {
+                    // The match was ambiguous, so §4.1.2 did not re-key it.
                     text: format!(
-                        "Nothing is synced for {new_label} until the change is resolved; see ah chat-history status --details"
+                        "It could not be moved to {new_label} automatically: the store's records of this account are ambiguous; see ah chat-history status --details"
                     ),
                     command: Some("ah chat-history status --details".to_string()),
                 },
@@ -1200,6 +1226,20 @@ pub(crate) fn build_report(data: &StatusData) -> StatusReport {
         profiles,
         attention,
         conflicting_accounts: data.conflicts.clone(),
+        account_rekeys: data
+            .rekeys
+            .iter()
+            .map(|r| AccountRekeyEntry {
+                provider: r.provider.clone(),
+                from: r.from_email().to_string(),
+                to: r.to_email().to_string(),
+                rekeyed_at: utc(&r.rekeyed_at),
+                profile_name: r.profile_name.clone(),
+                sessions_moved: r.sessions_moved,
+                conversations_moved: r.conversations_moved,
+                sessions_merged: r.sessions_merged,
+            })
+            .collect(),
     }
 }
 
@@ -1382,7 +1422,8 @@ pub(crate) struct DetailData<'a> {
         &'a BTreeMap<String, ah_local_db::chat_history::ProviderMergeCounts>,
 }
 
-/// The detail view: the seven sections, in order.
+/// The detail view: its sections, in order (the eighth only when a re-key is
+/// recorded).
 pub(crate) fn render_details(
     report: &StatusReport,
     data: &StatusData,
@@ -1525,6 +1566,11 @@ pub(crate) fn render_details(
             c.provider_conversation_id
         ));
     }
+    if !report.conflicting_accounts.is_empty() {
+        // Removed with the procedure (Chat-History-Attribution-Repair.md §7).
+        out.push_str(REPAIR_PROCEDURE_LINE);
+        out.push('\n');
+    }
 
     out.push_str("\nOpen-time maintenance\n");
     if d.merged_duplicates.is_empty() {
@@ -1570,6 +1616,25 @@ pub(crate) fn render_details(
             out.push('\n');
         }
     }
+
+    // 8. The recorded re-keys of email changes, newest first; omitted when
+    // there are none.
+    if !report.account_rekeys.is_empty() {
+        out.push_str("\nAccount email changes\n");
+        for r in &report.account_rekeys {
+            out.push_str(&format!(
+                "  {} {} -> {} at {} (via {}): moved {}, {}, merged {}\n",
+                display_name(&r.provider),
+                r.from,
+                r.to,
+                local_time(&r.rekeyed_at, now),
+                r.profile_name,
+                count(r.conversations_moved, "conversation", "conversations"),
+                count(r.sessions_moved, "session", "sessions"),
+                r.sessions_merged
+            ));
+        }
+    }
     out
 }
 
@@ -1578,6 +1643,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[serial_test::parallel(env)]
     fn natural_order_compares_digit_runs_as_numbers() {
         let mut names = vec![
             "profile-12",
@@ -1603,6 +1669,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn profile_lists_stop_after_six() {
         let labels: Vec<String> = (1..=8).map(|i| format!("p{i}")).collect();
         assert_eq!(listed(&labels[..2]), "p1, p2");
@@ -1611,6 +1678,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn profile_labels_put_the_email_first() {
         let browser = Some(BrowserRef {
             browser: "Google Chrome".to_string(),

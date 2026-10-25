@@ -361,6 +361,12 @@ impl Proxy {
         let stderr_path = work.join("proxy.stderr");
         let child = Command::new(ah_test_paths::require_executable("llm-api-proxy"))
             .arg("serve-remote")
+            // The key stays in ca-key.pem (debug builds only): a test never
+            // touches the login Keychain or the Secret Service (RLP-AREQ3).
+            .env(ah_proxy_ca_custody::TEST_KEY_IN_FILE_ENV, "1")
+            // Nothing the proxy calls itself may reach a real provider: a host
+            // not routed to a simulator is refused (ah_credentials::outbound_guard).
+            .env(ah_credentials::outbound_guard::LOOPBACK_ONLY_ENV, "1")
             .args(["--listen", "127.0.0.1:0"])
             .args(public_names.iter().flat_map(|name| ["--public-name", name]))
             .arg("--state-dir")
@@ -440,6 +446,10 @@ impl Proxy {
 
     fn rotate_ca(&self, log: &mut TestLog) {
         let output = Command::new(ah_test_paths::require_executable("llm-api-proxy"))
+            .env(ah_proxy_ca_custody::TEST_KEY_IN_FILE_ENV, "1")
+            // Nothing the proxy calls itself may reach a real provider: a host
+            // not routed to a simulator is refused (ah_credentials::outbound_guard).
+            .env(ah_credentials::outbound_guard::LOOPBACK_ONLY_ENV, "1")
             .args(["serve-remote", "rotate-ca", "--state-dir"])
             .arg(&self.state_dir)
             .args(["--public-name", PUBLIC_NAME])
@@ -501,6 +511,8 @@ fn params() -> CaptureSessionParams {
         ah_session_id: "remote-proxy-client-test".to_string(),
         agent: "claude".to_string(),
         account: None,
+        associated_account: None,
+        llm_policy: None,
     }
 }
 

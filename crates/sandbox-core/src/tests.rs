@@ -2239,6 +2239,7 @@ except OSError:
                 own.to_string_lossy().to_string(),
             ],
             readonly_bind_mounts: Vec::new(),
+            hidden_paths: Vec::new(),
         };
         let uid = nix::unistd::getuid().as_raw();
         let gid = nix::unistd::getgid().as_raw();
@@ -2397,6 +2398,7 @@ fn test_sandbox_hides_root_run_daemons_in_every_posture() {
             static_mode,
             ipc_endpoint_dirs: Vec::new(),
             readonly_bind_mounts: Vec::new(),
+            hidden_paths: Vec::new(),
         };
         let uid = nix::unistd::getuid().as_raw();
         let gid = nix::unistd::getgid().as_raw();
@@ -2500,6 +2502,7 @@ except OSError:
             static_mode: false,
             ipc_endpoint_dirs: Vec::new(),
             readonly_bind_mounts: Vec::new(),
+            hidden_paths: Vec::new(),
         };
         let uid = nix::unistd::getuid().as_raw();
         let gid = nix::unistd::getgid().as_raw();
@@ -2579,6 +2582,7 @@ fn run_with_readonly_binds(
         static_mode,
         ipc_endpoint_dirs: Vec::new(),
         readonly_bind_mounts,
+        hidden_paths: Vec::new(),
     };
     let uid = nix::unistd::getuid().as_raw();
     let gid = nix::unistd::getgid().as_raw();

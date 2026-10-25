@@ -1917,6 +1917,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_wizard_initial_state() {
         let state = test_state();
         assert_eq!(state.phase, WizardPhase::Multiplexer);
@@ -1925,6 +1926,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_wizard_mux_navigation_skips_unavailable() {
         let mut state = test_state();
         // Cursor should start at 0 (tmux, available).
@@ -1940,6 +1942,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_wizard_mux_select_and_advance() {
         let mut state = test_state();
         // Select tmux.
@@ -1952,6 +1955,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_wizard_agent_toggle_and_confirm() {
         let mut state = test_state();
         state.phase = WizardPhase::Agents;
@@ -1973,6 +1977,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_wizard_agent_confirm_with_no_selection_shows_error() {
         let mut state = test_state();
         state.phase = WizardPhase::Agents;
@@ -1987,6 +1992,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_wizard_cancel() {
         let mut state = test_state();
         handle_key(&mut state, KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
@@ -1994,6 +2000,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_wizard_backspace_returns_to_mux_step() {
         let mut state = test_state();
         state.phase = WizardPhase::Agents;
@@ -2005,6 +2012,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_wizard_preselects_defaults() {
         let muxes = vec![
             DetectedMultiplexer {
@@ -2053,6 +2061,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_wizard_unauthenticated_agent_not_preselected() {
         let muxes = vec![DetectedMultiplexer {
             id: "tmux".into(),
@@ -2090,6 +2099,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_wizard_agent_navigation_skips_unauthenticated() {
         let muxes = vec![DetectedMultiplexer {
             id: "tmux".into(),
@@ -2141,6 +2151,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_wizard_toggle_unauthenticated_agent_does_nothing() {
         let muxes = vec![DetectedMultiplexer {
             id: "tmux".into(),
@@ -2228,6 +2239,7 @@ mod tests {
     // ---- Browser migration step tests ----------------------------------------
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_wizard_agents_advance_to_browser_migration_when_profiles_exist() {
         let mut state = test_state_with_browsers();
         state.phase = WizardPhase::Agents;
@@ -2249,6 +2261,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_wizard_agents_advance_to_complete_when_no_profiles() {
         // test_state() has no browser profiles, so agents → Complete directly.
         let mut state = test_state();
@@ -2267,6 +2280,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_wizard_browser_navigation() {
         let mut state = test_state_with_browsers();
         state.phase = WizardPhase::BrowserMigration;
@@ -2288,6 +2302,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_wizard_browser_toggle() {
         let mut state = test_state_with_browsers();
         state.phase = WizardPhase::BrowserMigration;
@@ -2311,6 +2326,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_wizard_browser_skip_with_no_selection() {
         let mut state = test_state_with_browsers();
         state.phase = WizardPhase::BrowserMigration;
@@ -2326,6 +2342,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_wizard_browser_backspace_returns_to_agents() {
         let mut state = test_state_with_browsers();
         state.phase = WizardPhase::BrowserMigration;
@@ -2338,6 +2355,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_wizard_browser_confirm_with_selection_advances_to_complete() {
         let mut state = test_state_with_browsers();
         state.phase = WizardPhase::BrowserMigration;
@@ -2361,6 +2379,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_wizard_browser_cancel_from_browser_step() {
         let mut state = test_state_with_browsers();
         state.phase = WizardPhase::BrowserMigration;
@@ -2370,6 +2389,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_wizard_step_titles_dynamic_count() {
         // With no browser profiles, step count should be 2.
         let state = test_state();
@@ -2383,6 +2403,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_wizard_render_does_not_panic() {
         // Smoke test: ensure render functions don't panic with a TestBackend.
         let state = test_state();
@@ -2392,6 +2413,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_wizard_render_agents_does_not_panic() {
         let mut state = test_state();
         state.phase = WizardPhase::Agents;
@@ -2402,6 +2424,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_wizard_render_complete_does_not_panic() {
         let mut state = test_state();
         state.phase = WizardPhase::Complete;
@@ -2413,6 +2436,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_wizard_render_browser_step_does_not_panic() {
         let mut state = test_state_with_browsers();
         state.phase = WizardPhase::BrowserMigration;
@@ -2424,6 +2448,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_wizard_render_complete_with_migration_results_does_not_panic() {
         let mut state = test_state_with_browsers();
         state.phase = WizardPhase::Complete;
@@ -2454,6 +2479,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_onboard_renders_unavailable_modes_as_disabled() {
         // Sign-in skipped: remote-tasks is shown, disabled, with the reason
         // that tells the user what would make it work — never hidden.
@@ -2501,6 +2527,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_onboard_step_count_adapts_to_skipped_steps() {
         // Already signed in, no modes on offer, no browser profiles: the two
         // required steps and nothing else.
@@ -2546,6 +2573,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn the_title_reports_the_step_out_of_the_steps_that_run() {
         // Three plan shapes, because a title test that only ever sees one
         // total cannot tell a computed total from a hardcoded one — the first
@@ -2592,6 +2620,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn advancing_past_the_last_step_completes_rather_than_wrapping() {
         let mut state = modes_state(both_modes_on_offer());
         state.advance();
@@ -2605,6 +2634,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn both_checkboxes_are_on_by_default_and_space_toggles_them() {
         let mut state = modes_state(both_modes_on_offer());
         assert_eq!(
@@ -2631,6 +2661,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn the_cursor_never_lands_on_a_checkbox_that_cannot_be_toggled() {
         let mut modes = both_modes_on_offer();
         modes.accept_remote_tasks = ModeStatus::unavailable(ModeUnavailable::NotSignedIn);
@@ -2650,6 +2681,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_onboard_reports_denied_enrollment_without_failing() {
         use ah_core::onboard::connection::EnrollmentSummary;
 
@@ -2688,6 +2720,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn a_machine_with_nothing_to_say_about_the_fleet_says_nothing() {
         // Signed out: no fleet line at all, rather than a reassuring guess.
         let state = {
@@ -2708,6 +2741,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn a_skipped_run_modes_step_reports_no_answer_rather_than_a_decline() {
         // "Not asked" and "asked and declined" must stay distinguishable:
         // applying a decline the user never made would switch off a mode they
@@ -2763,6 +2797,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn a_signed_out_machine_is_asked_to_connect_and_a_signed_in_one_is_not() {
         let state = signed_out_state();
         assert_eq!(
@@ -2779,6 +2814,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn skipping_sign_in_is_recorded_and_moves_on() {
         let mut state = signed_out_state();
         // Third choice is "Skip for now".
@@ -2805,6 +2841,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn choosing_a_different_server_edits_it_without_leaving_the_step() {
         let mut state = signed_out_state();
         handle_connect_key(&mut state, KeyEvent::from(KeyCode::Down));
@@ -2840,6 +2877,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn a_sign_in_in_flight_owns_the_step() {
         let mut state = signed_out_state();
         *state.connect.lock().unwrap() = ConnectProgress::AwaitingApproval {
@@ -2873,6 +2911,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn a_completed_sign_in_advances_and_records_the_account() {
         let mut state = signed_out_state();
         *state.connect.lock().unwrap() = ConnectProgress::Succeeded {
@@ -2889,6 +2928,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn a_failed_sign_in_offers_the_choices_again_rather_than_ending_onboarding() {
         let mut state = signed_out_state();
         *state.connect.lock().unwrap() = ConnectProgress::Failed("network unreachable".into());
@@ -2916,6 +2956,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn a_recorded_skip_stops_the_next_run_asking_again() {
         let connection = PlatformConnectionStatus::signed_out("agent-harbor.com", "test-machine");
         let mut base = inputs(

@@ -421,6 +421,7 @@ mod tests {
     /// @tag ah-cli
     /// @tag unit
     #[test]
+    #[serial_test::parallel(env)]
     fn test_the_run_outcome_is_derived_from_every_phase_not_the_reviewer_phase() {
         // The phase set is complete and its indices are its positions, which is
         // what makes the ledger's array and `all()` the same vocabulary.
@@ -648,6 +649,7 @@ mod tests {
     /// @tag ah-cli
     /// @tag unit
     #[test]
+    #[serial_test::parallel(env)]
     fn test_attempt_counts_and_the_remaining_budget_are_carried_on_the_run_record() {
         // Three children, costing three different things: one that exhausted
         // the budget, one that needed a single nudge, and one that got it right

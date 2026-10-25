@@ -727,6 +727,8 @@ impl PlanNewArgs {
             json,
             branch: None,
             final_message: None,
+            // This command takes no `--priority`; its session starts at normal.
+            priority: None,
         };
         crate::detach::run_detachable(work, self.run_in_this_process(config, ah_lib)).await
     }
@@ -1182,6 +1184,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parallel_tracks_flag_default() {
         let cli = TestCli::parse_from(["test", "Build a thing"]);
         assert!(!cli.plan.parallel_tracks);
@@ -1192,6 +1195,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parallel_tracks_flag_enabled() {
         let cli = TestCli::parse_from(["test", "--parallel-tracks", "Build a thing"]);
         assert!(cli.plan.parallel_tracks);
@@ -1202,6 +1206,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parallel_tracks_custom_tracks() {
         let cli = TestCli::parse_from([
             "test",
@@ -1215,6 +1220,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parallel_tracks_single_track() {
         let cli = TestCli::parse_from(["test", "--parallel-tracks", "--tracks", "backend", "Go"]);
         assert!(cli.plan.parallel_tracks);
@@ -1226,6 +1232,7 @@ mod tests {
     // =========================================================================
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parallel_track_prompt_contains_track_name() {
         let base_prompt = "Generate milestones for a web application.";
         let track = "backend";
@@ -1253,6 +1260,7 @@ mod tests {
     // =========================================================================
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_review_prompt_contains_plan_content() {
         let ah_lib = AhLib::embedded();
         let template = ah_lib
@@ -1287,6 +1295,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_review_output_saved_as_companion_file() {
         // Verify the path computation: .milestones.org -> .milestones.review.md
         let output_path = PathBuf::from("out/plan.milestones.org");
@@ -1304,6 +1313,7 @@ mod tests {
     // =========================================================================
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_fix_format_safety_check_different_milestone_count() {
         let original = "\
 ** M0: Setup
@@ -1343,6 +1353,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_fix_format_safety_check_same_milestone_count() {
         let original = "\
 ** M0: Setup
@@ -1387,6 +1398,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_fix_format_prompt_contains_file_content() {
         let ah_lib = AhLib::embedded();
         let template = ah_lib
@@ -1415,6 +1427,7 @@ mod tests {
     // =========================================================================
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parallel_tracks_generates_correct_filenames() {
         let tracks = vec![
             "backend".to_string(),
@@ -1433,6 +1446,7 @@ mod tests {
     // ------------------------------------------------------------------
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_plan_args_iterations_parse_single() {
         let cli = TestCli::try_parse_from(["test", "--iterations=1", "goal"])
             .expect("--iterations=1 should parse");
@@ -1444,6 +1458,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_plan_args_iterations_parse_auto() {
         let cli = TestCli::try_parse_from(["test", "--iterations=auto", "goal"])
             .expect("--iterations=auto should parse");
@@ -1454,6 +1469,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_plan_args_iterations_parse_fixed() {
         let cli = TestCli::try_parse_from(["test", "--iterations=3", "goal"])
             .expect("--iterations=3 should parse");
@@ -1464,6 +1480,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_plan_args_iterations_zero_rejected() {
         // The flag parses (clap accepts the string), but iteration_mode()
         // rejects `0` with a clear error.
@@ -1478,6 +1495,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_plan_args_default_is_auto() {
         let cli =
             TestCli::try_parse_from(["test", "goal"]).expect("bare `ah plan goal` should parse");
@@ -1497,6 +1515,7 @@ mod tests {
     /// --iterations {1|auto|N}` resolves to the existing `IterationMode`, and
     /// `--iterations 0` still errors.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_plan_new_bare_shortcut_and_iterations_alias() {
         // Bare form: no subcommand, goal lands on the flattened bare-new args.
         let bare = LifecycleCli::try_parse_from(["plan", "build a thing"])
@@ -1555,6 +1574,7 @@ mod tests {
     /// explicit `=false`, and still defaults true when omitted. Regression test
     /// for the M5 caveat fix (previously `ArgAction::Set` required `=true`).
     #[test]
+    #[serial_test::parallel(env)]
     fn test_until_converged_accepts_bare_and_explicit() {
         let refine_of = |args: &[&str]| -> PlanRefineArgs {
             let mut full = vec!["plan", "refine"];
@@ -1600,6 +1620,7 @@ mod tests {
     /// is spawned). Also asserts the delegation resolves `--auto-answer` to
     /// `all` under agent-harbor.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn test_plan_refine_dry_run_renders_prompt() {
         // Parse the refine subcommand with an explicit plan file under a
         // fresh temp git repo so repo-root inference is deterministic.
@@ -1690,6 +1711,7 @@ mod tests {
     /// non-dry-run launch uses) and that plan refinement now uses a positive
     /// max-relaunch budget (`SPEC_REFINE_MAX_RELAUNCHES`), not 0.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     // Asserts on `SPEC_REFINE_MAX_RELAUNCHES > 0` — a compile-time constant used
     // deliberately to document/guard the design invariant that plan refinement
     // reuses a positive relaunch budget.
@@ -1802,6 +1824,7 @@ mod tests {
     /// substitution helper depends on, and that both placeholders are
     /// substituted in the formatted output.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_plan_editor_hint_contains_placeholders() {
         assert!(
             PLAN_EDITOR_HINT.contains("{{INFERRED_OUTPUT_PATH}}"),
@@ -1831,6 +1854,7 @@ mod tests {
     /// exactly, both when the hint is preceded by a newline (common
     /// case after the user types a goal and saves) and when it is not.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_plan_editor_flow_strips_hint() {
         let hint = format_plan_editor_hint(None, None);
 
@@ -1864,8 +1888,9 @@ mod tests {
     /// exit code 1 via `anyhow::bail!`.
     #[cfg(unix)]
     #[test]
-    #[serial_test::serial]
+    #[serial_test::serial(env)]
     fn test_plan_editor_flow_empty_aborts() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let (_dir, script) = build_fake_editor("", 0);
 
         let prev_editor = std::env::var("EDITOR").ok();
@@ -1926,8 +1951,9 @@ mod tests {
     /// block stripped.
     #[cfg(unix)]
     #[test]
-    #[serial_test::serial]
+    #[serial_test::serial(env)]
     fn e2e_plan_editor_flow_produces_correct_goal() {
+        let _env = crate::test_env::EnvSnapshot::take();
         const GOAL: &str = "Add per-tenant Postgres sharding to the billing service.";
         let (_dir, script) = build_fake_editor(GOAL, 0);
 
@@ -1984,6 +2010,7 @@ mod tests {
     // ------------------------------------------------------------------
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_infer_output_path_strips_verbs() {
         // Each verb prefix listed in the spec must be removed from the
         // start of the kebab-cased name. Verbs do not appear as the
@@ -2036,6 +2063,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_infer_output_path_truncates_at_60_chars() {
         // A long, multi-word goal whose substantive-word join exceeds 60
         // characters must be truncated. The kebab-cased portion (the
@@ -2061,6 +2089,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_infer_output_path_collision_appends_suffix() {
         // When the inferred path already exists and neither `--output`
         // nor `--force` is set, `prepare_output_path` returns a name
@@ -2098,6 +2127,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_force_flag_moves_existing_to_bak() {
         // With `--force`, `prepare_output_path` moves the existing file
         // aside to `<output>.bak` and returns the original inferred

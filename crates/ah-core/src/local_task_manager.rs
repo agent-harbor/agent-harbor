@@ -2662,6 +2662,9 @@ impl GenericLocalTaskManager {
                         ah_rest_api_contract::types::SessionEvent::SessionAccountSwitched(_) => {
                             "SessionAccountSwitched".to_string()
                         }
+                        ah_rest_api_contract::types::SessionEvent::PriorityChanged(_) => {
+                            "PriorityChanged".to_string()
+                        }
                     };
                     tracing::trace!(
                         "Received session event from recorder for session {}: {}",
@@ -4178,6 +4181,16 @@ fn convert_api_session_event(
         | ApiSessionEvent::SessionWaitingForRateLimitReset(_)
         | ApiSessionEvent::SessionRateLimitWaitCompleted(_)
         | ApiSessionEvent::SessionAccountSwitched(_) => None,
+        // Bridged 1:1 so in-process consumers (the TUI) see priority changes
+        // the same way the REST SSE stream does.
+        // The contract stamps this event in milliseconds; decode it with the
+        // shared helper that tells milliseconds from legacy seconds.
+        ApiSessionEvent::PriorityChanged(event) => Some(SessionEvent::PriorityChanged {
+            from: event.from,
+            to: event.to,
+            by: String::from_utf8_lossy(&event.by).to_string(),
+            ts: crate::rest_task_manager::session_event_timestamp_to_datetime(event.timestamp),
+        }),
     }
 }
 
@@ -4523,6 +4536,7 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
+    #[serial_test::serial(env)]
     async fn task_workspace_rollback_executes_exact_production_cleanup_command() {
         use std::os::unix::fs::PermissionsExt as _;
 
@@ -4770,6 +4784,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(env)]
     fn resolve_user_shell_prefers_template() {
         let mut log = TestLog::new("resolve_user_shell_prefers_template");
         let _guard = EnvVarGuard::new("SHELL", Some("/bin/should-not-use"));
@@ -4783,6 +4798,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(env)]
     fn resolve_user_shell_falls_back_to_env() {
         let mut log = TestLog::new("resolve_user_shell_falls_back_to_env");
         let _guard = EnvVarGuard::new("SHELL", Some("/bin/fish"));
@@ -4823,6 +4839,7 @@ mod tests {
     /// home being writable — on NixOS CI runners, the passwd home may live
     /// on a read-only filesystem (error code 30, EROFS).
     #[test]
+    #[serial_test::serial(env)]
     #[cfg(unix)]
     fn prefer_user_bin_dirs_in_path_promotes_local_bin() {
         let mut log = TestLog::new("prefer_user_bin_dirs_in_path_promotes_local_bin");

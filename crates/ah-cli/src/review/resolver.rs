@@ -342,6 +342,7 @@ mod tests {
     /// the timeout the session is cancelled and `launch` fails, which is the
     /// failure path the conflict loop already falls back to `rigid` on.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn a_resolver_that_never_finishes_is_cancelled_at_the_timeout() {
         let (sdk, calls) = sdk_with_a_wedged_resolver().await;
         let mut resolver =
@@ -380,6 +381,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn resolver_timeouts_parse_in_the_units_an_operator_writes() {
         assert_eq!(parse_resolver_timeout("90s"), Ok(Duration::from_secs(90)));
         assert_eq!(

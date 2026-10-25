@@ -2345,6 +2345,7 @@ mod tests {
     /// for a read, a write or a listing.
     #[cfg(windows)]
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn a_junction_out_of_the_workspace_is_never_followed() {
         let outer = tempfile::tempdir().expect("outer");
         let workspace = outer.path().join("workspace");
@@ -2411,6 +2412,7 @@ mod tests {
     /// snapshot that contains it, and a fork holds the snapshot, not the
     /// workspace's later content.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn snapshots_belong_to_their_session_and_forks_hold_the_snapshot() {
         let outer = tempfile::tempdir().expect("outer");
         let workspace = outer.path().join("workspace");
@@ -2514,6 +2516,7 @@ mod tests {
     /// a file over the read limit), and a removal is a compare-and-set below
     /// `.ah/` that never acts on or through a link.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn a_hashed_listing_and_a_removal_are_confined_compare_and_sets() {
         let outer = tempfile::tempdir().expect("outer");
         let workspace = outer.path().join("workspace");
@@ -2671,6 +2674,7 @@ mod tests {
     /// acts on a link or goes through one.
     #[cfg(unix)]
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn a_removal_never_acts_on_or_through_a_link() {
         let outer = tempfile::tempdir().expect("outer");
         let workspace = outer.path().join("workspace");
@@ -2706,6 +2710,7 @@ mod tests {
     /// recordings directory, never by a path; a session it recorded nothing
     /// for has no turns; and the helper never reads a recording.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn a_session_conversation_comes_from_the_executors_own_recording() {
         let outer = tempfile::tempdir().expect("outer");
         let workspace = outer.path().join("workspace");
@@ -2801,6 +2806,7 @@ mod tests {
     /// branch (a fork already gone is no error), never following a link in
     /// the fork's place.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn snapshot_diffs_deletions_and_fork_discards_belong_to_their_session() {
         let outer = tempfile::tempdir().expect("outer");
         let workspace = outer.path().join("workspace");
@@ -2913,6 +2919,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn writes_reads_appends_and_lists_task_state() {
         let workspace = tempfile::tempdir().expect("workspace");
         let state = workspace_state(workspace.path());
@@ -2962,6 +2969,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn a_write_is_compare_and_set() {
         let workspace = tempfile::tempdir().expect("workspace");
         let state = workspace_state(workspace.path());
@@ -3032,6 +3040,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn paths_outside_the_workspace_or_task_state_are_refused() {
         let outer = tempfile::tempdir().expect("outer");
         let workspace = outer.path().join("workspace");
@@ -3083,6 +3092,7 @@ mod tests {
     /// stays a file below `.ah/`; nothing outside the workspace or outside
     /// `.ah/` is read, created or changed.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn platform_path_spellings_never_leave_the_workspace_or_task_state() {
         let outer = tempfile::tempdir().expect("outer");
         let workspace = outer.path().join("workspace");
@@ -3232,6 +3242,7 @@ mod tests {
     /// to the workspace (its agent, when the workspace's parent is its own)
     /// can put a link there; materializing must never follow it out.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn a_seek_or_fork_never_materializes_through_a_link_beside_the_workspace() {
         let outer = tempfile::tempdir().expect("outer");
         let workspace = outer.path().join("workspace");
@@ -3293,6 +3304,7 @@ mod tests {
     /// not for a read, not for a write through it, not by a listing.
     #[cfg(unix)]
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn a_link_out_of_the_workspace_is_never_followed() {
         let outer = tempfile::tempdir().expect("outer");
         let workspace = outer.path().join("workspace");
@@ -3431,6 +3443,7 @@ mod tests {
     /// it. Each is refused before anything is read, and the SVID key is never
     /// copied anywhere.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn the_daemons_own_directories_are_never_a_workspace_root() {
         let machine = DaemonMachine::new();
         let state = machine.state();
@@ -3496,6 +3509,7 @@ mod tests {
     /// it exists or not, for the workspace verb and for an agent's `cwd`; an
     /// executor that declares no roots refuses every root.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn a_root_outside_the_served_roots_is_refused() {
         let machine = DaemonMachine::new();
         let state = machine.state();
@@ -3564,6 +3578,7 @@ mod tests {
     /// diff of it runs none of them, and leaves the repository's index as it
     /// was (its `git add -N` stages into a private copy).
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn an_inspection_never_runs_the_repositorys_configured_programs() {
         let machine = DaemonMachine::new();
         let state = machine.state();
@@ -3654,6 +3669,7 @@ mod tests {
     /// a worktree the repository's own `git worktree add` put in the daemon's
     /// directory is refused.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn a_linked_worktree_in_the_daemons_directory_is_refused() {
         let machine = DaemonMachine::new();
         let state = machine.state();
@@ -3716,6 +3732,7 @@ mod tests {
     /// or a fork's own directory) is never followed either: the seek refuses
     /// it, and a fork onto an existing entry is a precondition failure.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn a_seek_or_fork_never_materializes_through_a_link_inside_the_area() {
         let machine = DaemonMachine::new();
         let state = machine.state();
@@ -3825,6 +3842,7 @@ mod tests {
     /// key replaces the default, the override variable replaces both, and a
     /// relative entry is never served.
     #[test]
+    #[serial_test::parallel(env)]
     fn the_default_served_directory_is_the_session_identitys_own_home() {
         let home = if cfg!(windows) {
             PathBuf::from(r"C:\Users\agent")
@@ -3889,6 +3907,7 @@ mod tests {
     /// 2.36, or none at all) is refused rather than letting the git-directory
     /// check silently not run.
     #[test]
+    #[serial_test::parallel(env)]
     fn an_inspection_needs_a_git_that_supports_its_checks() {
         assert!(check_hardened_git_version(Some((2, 36))).is_ok());
         assert!(check_hardened_git_version(Some((3, 0))).is_ok());
@@ -3908,6 +3927,7 @@ mod tests {
     /// of the directory, forward slashes, doubled separators and `.`
     /// components, a chain of links, and a link to its parent.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn no_spelling_of_the_daemons_directory_is_a_workspace_root() {
         let log = review_log("no-spelling-of-the-daemons-directory");
         let machine = DaemonMachine::new();
@@ -4030,6 +4050,7 @@ mod tests {
     /// `.git/info/attributes`, the default hooks directory): none runs during
     /// any inspection, and the repository's index is never written.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn an_inspection_runs_no_program_any_repository_configuration_names() {
         let log = review_log("an-inspection-runs-no-program");
         let machine = DaemonMachine::new();
@@ -4308,6 +4329,7 @@ mod tests {
     /// daemon's directory (`core.worktree`) is refused before any inspection
     /// lists or diffs the daemon's files.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn a_work_tree_the_repository_moves_into_the_daemons_directory_is_refused() {
         let log = review_log("a-work-tree-moved-into-the-daemons-directory");
         let machine = DaemonMachine::new();
@@ -4348,6 +4370,7 @@ mod tests {
     /// daemon runs as is refused for a workspace operation: run as the
     /// session identity, it would run with the daemon's privilege.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn a_workspace_whose_configuration_names_the_daemons_account_is_refused() {
         let log = review_log("workspace-names-the-daemons-account");
         let machine = DaemonMachine::new();
@@ -4383,6 +4406,7 @@ mod tests {
     /// so it refuses the workspace operation rather than performing it as
     /// itself (`specs/Executor-Enrollment.md` §2.3.3).
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn a_service_daemon_with_no_session_identity_refuses_workspace_operations() {
         let log = review_log("service-daemon-without-a-session-identity");
         #[cfg(unix)]

@@ -1378,11 +1378,46 @@ the machine and its last-seen time).
 - `POST /api/v1/sessions/{id}/pause`
 - `POST /api/v1/sessions/{id}/resume`
 
-#### Update Session (reserved)
+#### Update Session
 
-- `PUT /api/v1/sessions/{id}`
+- `PATCH /api/v1/sessions/{id}` with `UpdateSessionRequest` → the updated session (`200`, the same shape as `GET /api/v1/sessions/{id}`). `PUT` on the same path is accepted as an alias.
 
-> **Status: Reserved.** A handler exists at `handlers/sessions.rs::update_session` but currently returns `501 Not Implemented`. The endpoint is registered to lock in the canonical path for future session-metadata updates (e.g., labels, delivery configuration); request/response schema is not yet stable. Callers should not depend on it.
+  The fields a client may change. Today that is only `priority`
+  ([Inbox-Prioritization.md](../Inbox-Prioritization.md#session-priority)):
+
+  ```json
+  { "priority": "high" }
+  ```
+
+  A change is recorded on the session's timeline as a `priority_changed` event and
+  broadcast over the session's SSE stream, so every open view re-sorts:
+
+  ```json
+  {
+    "type": "priority_changed",
+    "from": "normal",
+    "to": "high",
+    "by": "user",
+    "timestamp": 1760000000000
+  }
+  ```
+
+  `by` is the authenticated user id when the request carried one, otherwise
+  `user`. Setting the level the session already has changes nothing and records
+  nothing.
+
+  Errors: `400` for an unknown level (`"critical"`), an unknown field or a body
+  that names no field — the session is left untouched and no event is recorded;
+  `404` for a session this tenant cannot see; `409` for a session that has no
+  session record to keep a level on (a direct local launch reconstructed from its
+  recording).
+
+  Every session object — in `GET /api/v1/sessions`, `GET /api/v1/sessions/{id}`
+  and task responses — carries `priority` (`urgent`, `high`, `normal` or `low`;
+  `normal` for a session created without one). `CreateTaskRequest.priority` sets
+  it at creation; a request without one starts at its `parentSessionId`'s level,
+  or at `normal`. A branch (`POST /api/v1/sessions/{id}/branch`) and an SDK
+  sub-session start at their parent's level and are independent afterwards.
 
 #### Task-level Pause / Resume / Stop
 
@@ -1472,6 +1507,47 @@ Response `200 OK`:
 Idempotent: a task that is already terminal keeps the status it reached and reports `changed: false`, so a retry after a dropped response cannot rewrite a `failed` run as `completed`. Response `404 Not Found` when the task does not exist or belongs to another tenant.
 
 **Authorization.** Normal REST authentication, and deliberately **not** part of the SDK allowlist: a task-scoped SDK token must not be able to terminate its own task, or a prompt-injected loop could revoke its supervisor's credential and abandon the work while the run still reported success.
+
+#### Cache Warmth
+
+Every session object in `GET /api/v1/sessions` and `GET /api/v1/sessions/{id}`
+carries `cacheWarmth` once the server has observed anything to estimate it from
+(a captured LLM request or an agent activity event): its prompt-cache warmth
+estimate ([Inbox-Prioritization.md](../Inbox-Prioritization.md#cache-warmth)).
+
+```json
+"cacheWarmth": {
+  "state": "warm",
+  "deadline": "2026-10-24T09:05:00Z",
+  "confidence": "exact",
+  "surface": "claude-code-short",
+  "ttlSecs": 300,
+  "anchor": "2026-10-24T09:00:00Z",
+  "prefixTokens": 30032,
+  "source": "capture"
+}
+```
+
+`state` is `warm`, `expiring`, `cold`, `neutral` or `unknown`; `confidence` is
+`exact`, `estimated` or `learned`; `source` is `agent`, `provider`, `capture`,
+`learned` or `activity`. `deadline`, `surface`, `ttlSecs`, `anchor`,
+`prefixTokens` and `source` are omitted when not known. The estimate's stake is
+internal and is never part of the response. Clients count down from `deadline`
+themselves.
+
+When the estimate's state or deadline changes, including the timed transitions
+to `expiring` and `cold`, the session's SSE stream
+(`GET /api/v1/sessions/{id}/events`) carries a frame of event type
+`cache_warmth`:
+
+```text
+event: cache_warmth
+data: {"sessionId":"01HVZ6K9T1N8S6M3V3Q3F0X5B7","cacheWarmth":{"state":"cold","deadline":"2026-10-24T09:05:00Z",...}}
+```
+
+The frame has no `id`: the estimate is derived state, not a timeline event, so
+it is not replayed after a reconnect (read the session for the current one), and
+a client that decodes only `session` frames skips it.
 
 #### Send Prompt to Existing Session
 
@@ -1857,6 +1933,41 @@ them identically:
   ```
 
   The handler also flushes any registered AHR event writer for the session. Response `501 Not Implemented` if the server has no recordings directory configured.
+
+- `POST /api/v1/sessions/import`
+
+  Register an agent-native session that Agent Harbor never recorded, converted to AHR on the host that holds it, as an _imported_ session; its recording then uploads through the two routes above. The full contract — the key `(origin_node, agent, native_session_id)`, the native-file check and its actions, links between sessions and the credentials — is [Fleet-Session-Archive.md §3](../Fleet-Session-Archive.md#3-import-flow).
+
+  Request (abridged):
+
+  ```json
+  {
+    "agent": "claude-code",
+    "native_session_id": "0f5c…",
+    "device_id": "…",
+    "converter_version": 1,
+    "native_len": 48213,
+    "native_sha256": "9f86d0…",
+    "native_prefix": { "len": 40110, "sha256": "2c26b4…" },
+    "prefix_stable": true
+  }
+  ```
+
+  Response `200 OK`:
+
+  ```json
+  {
+    "session_id": "6c1e…",
+    "action": "append",
+    "acknowledged_seq": 812,
+    "converter_version": 1,
+    "native_len": 48213,
+    "native_sha256": "9f86d0…",
+    "origin_node": "byo-…"
+  }
+  ```
+
+  `action` is `created`, `verify`, `unchanged`, `append` or `reimport`. Response `409 Conflict` for an older `converter_version` than the stored one, or when a concurrent registration of the same session won; `400` for a malformed registration; `403` for a credential that may not register (a user's credential on a multi-tenant server, which accepts only the executor's `session_import` token); `501` without a recordings directory.
 
 #### Paginated Event History
 
@@ -5226,14 +5337,14 @@ SHA-256, lowercase hex>", "not_after", "rotated_at", "name_constraints": {
 
 #### Account Limits
 
-The account limits dashboard's read-only routes
+The account limits dashboard's routes
 ([Account-Limits-Dashboard.md](../Account-Limits-Dashboard.md) § REST API,
 milestone AL3) live under `/api/v1/account-limits`, on the daemon and the open
 server (not the real-hosted branch, whose posture classifies the tables as
 unserved). They are an SDS5 **data endpoint** of the `account-limits` source
 ([Sensitive-Data-Sources.md](../Sensitive-Data-Sources.md) § Daemon
 authentication as implemented (SDS5)): a single-user daemon accepts the GUI
-token (`AhUiToken`), the WebUI's `ah_ui_session` cookie (`GET`), a validated
+token (`AhUiToken`), the WebUI's `ah_ui_session` cookie (`GET`; the refresh `POST`s below under their rule), a validated
 REST credential, or a session capability token whose grant lists
 `account-limits` (no grant does by default); anything else is `401`
 `data-auth-required`, and a session token without the grant `403`
@@ -5298,6 +5409,33 @@ types: `ah_rest_api_contract::account_limits`; TypeScript mirror and
   is `403` `device_identity_required` until a REST credential names an
   enrolled device (AL16); a write for an account outside the ledger is `403`
   and stores nothing of the batch.
+- `POST /api/v1/account-limits/{account_id}/refresh` (milestone AL11) → a
+  manual refresh of one account on the daemon's account limits refresh
+  scheduler, whether or not `credentials.account-limits.refresh-enabled` is
+  on. Optional body `AccountLimitsRefreshRequest` `{ "collectors"?: [id],
+"allow_browser"?: bool }` (empty is `{}`; `allow_browser` is reserved until
+  AL13). `202` `{ "refresh_id", "accounts": [account_id] }`: the provider
+  call runs in the background, and the event stream carries
+  `refresh_started` (`{refresh_id, account_id, now_ms}`) and
+  `refresh_finished` (`{refresh_id, account_id, outcome, collector?,
+windows, until_ms?, detail?, now_ms}`; `outcome` is `ok` or why no reading
+  was made). A POST for an account whose refresh is still running answers
+  that refresh's id. `409` `{ "reason", "until_ms", "detail"? }` when
+  nothing is called: `backoff` and `host_cap` (with `until_ms`),
+  `signed_out`/`invalid` (stopped until the credential changes),
+  `no_collector` (no collector supports the account), `credential_unavailable`
+  (`detail` `credential_encrypted`, `credential_missing`, …). `404` for an
+  account not in the registry; `503` on a server, which runs no scheduler.
+- `POST /api/v1/account-limits/refresh` (AL11) → the same for every registry
+  account, under the same pacing: always `202` `{ "refresh_id", "accounts",
+"skipped": [{account_id, reason, until_ms?, detail?}] }`.
+
+  Both refresh routes are data endpoints of the `account-limits` source. The
+  WebUI cookie is accepted on them only with `Sec-Fetch-Site: same-origin`
+  and `X-AH-Requested-With: webui` (Account-Limits-Dashboard.md § Open
+  Questions 1, Option A, behind `OPEN_QUESTION_1_WEBUI_COOKIE_ON_REFRESH_POSTS`);
+  the GUI token needs neither. `refreshAccountLimits` in `js-libs/rest-client`
+  sends the header.
 
 ### Authentication Examples
 

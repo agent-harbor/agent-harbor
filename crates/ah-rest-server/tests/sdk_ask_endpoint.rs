@@ -190,6 +190,7 @@ async fn create_task_with_agents_and_auth(
         requires: Vec::new(),
         origin: None,
         sub_session_launch: None,
+        priority: None,
     };
     let client = RestClient::from_url(&server.base_url, auth)?;
     let created: CreateTaskResponse = client.create_task(&request).await?;

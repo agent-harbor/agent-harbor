@@ -38,15 +38,32 @@
 //!    with the same boundary checks as a session's result — exiting 0 without
 //!    the declared result is `output_missing`, never success. The report, not
 //!    the session's in-process labels, is what every replica reads.
+//!
+//! A hosted deployment runs the same execution on one of the organization's
+//! executors (`specs/Graph-Workflows.md`, "Operation executions on an
+//! organization's executor"). The server then builds the executor's
+//! [`OperationExecutionRequest`] from the durable record ([`remote_request`]);
+//! the executor plans from that request ([`plan_remote`]), against its own
+//! workflow-command registry, and runs it with the very functions this module
+//! gives the local executor ([`prepare_run_files`], [`build_command`],
+//! [`outcome_of`]); its answer travels back as an [`OperationOutcome`]
+//! ([`remote_outcome`], [`outcome_from_remote`]) and is reported here by the
+//! dispatching replica, which holds the lease while the executor is connected
+//! (`crate::hosted_placement`).
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
 use ah_core::agent_executor::{ContainedCommand, ContainedOutcome};
+use ah_executor_control_proto::{
+    OperationExecutionRequest, OperationOutcome, OperationProgram, OperationSandbox,
+};
 use ah_local_db::{Database, TaskOperationStore, TenantContext};
 use ah_rest_api_contract::Session;
-use ah_rest_api_contract::workflow::{CreateOperationRequest, OperationStatus, bytes_digest};
+use ah_rest_api_contract::workflow::{
+    CreateOperationRequest, OperationStatus, ScriptInterpreter, bytes_digest,
+};
 use serde_json::Value;
 
 use crate::operation_registry::{OperationsConfig, program_digest};
@@ -133,6 +150,27 @@ impl ExecutionTarget {
         })())
     }
 
+    /// The identity the run's environment names.
+    pub fn identity(&self) -> RunIdentity {
+        RunIdentity {
+            operation_id: self.operation_id.clone(),
+            attempt: self.attempt,
+            task_id: self.task_id.clone(),
+        }
+    }
+
+    /// The target of the run an [`OperationExecutionRequest`] describes, for
+    /// the session's organization `tenant`.
+    pub fn from_request(request: &OperationExecutionRequest, tenant: TenantContext) -> Self {
+        Self {
+            session_id: request.session_id.clone(),
+            operation_id: request.operation_id.clone(),
+            attempt: request.attempt,
+            task_id: request.task_id.clone(),
+            tenant,
+        }
+    }
+
     async fn load(&self, db: &Database) -> anyhow::Result<StoredOperation> {
         let row = TaskOperationStore::new(db, &self.tenant)
             .get(&self.task_id, &self.operation_id)
@@ -146,6 +184,15 @@ impl ExecutionTarget {
             })?;
         StoredOperation::from_row(row).map_err(anyhow::Error::msg)
     }
+}
+
+/// What a run's environment says about the operation attempt it runs
+/// (`AH_OPERATION_ID`, `AH_OPERATION_ATTEMPT`, `AH_TASK_ID`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunIdentity {
+    pub operation_id: String,
+    pub attempt: u32,
+    pub task_id: String,
 }
 
 /// A script's text, written into the run's private directory before it runs.
@@ -200,83 +247,122 @@ fn script_file_name(asset_path: &str) -> String {
     }
 }
 
+/// Plan a script: its bytes must hash to the operation's pin, and to the
+/// digest the asset itself names.
+#[allow(clippy::too_many_arguments)]
+fn plan_script(
+    operation_key: &str,
+    path: &str,
+    interpreter: ScriptInterpreter,
+    content: &str,
+    asset_digest: &str,
+    pinned_digest: Option<&str>,
+    input: Value,
+    timeout: Option<Duration>,
+) -> Planned {
+    let actual = bytes_digest(content.as_bytes());
+    if actual != asset_digest || pinned_digest != Some(actual.as_str()) {
+        return Planned::Refused(ExecutionOutcome::AssetMismatch {
+            detail: format!(
+                "script '{path}' hashes to {actual}, but the operation pinned {}",
+                pinned_digest.unwrap_or("nothing")
+            ),
+        });
+    }
+    Planned::Run(ExecutionPlan {
+        operation_key: operation_key.to_string(),
+        program: interpreter.program().to_string(),
+        args: vec![SCRIPT_PLACEHOLDER.to_string()],
+        script: Some(ScriptFile {
+            file_name: script_file_name(path),
+            content: content.to_string(),
+        }),
+        input,
+        timeout,
+    })
+}
+
+/// Plan a registered workflow command from `operations`, the registry of
+/// whoever runs it (the server's own, or an organization executor's): the
+/// command must still be registered and its program must still hash to the
+/// operation's pin.
+fn plan_workflow(
+    operation_key: &str,
+    command_name: &str,
+    operations: &OperationsConfig,
+    pinned_digest: Option<&str>,
+    request_args: &[String],
+    input: Value,
+    request_timeout: Option<Duration>,
+) -> Planned {
+    let Ok(command) = operations.workflow_command(command_name) else {
+        return Planned::Refused(ExecutionOutcome::NotStarted {
+            detail: format!("workflow command '{command_name}' is no longer registered"),
+        });
+    };
+    match program_digest(&command.program) {
+        Ok(actual) if pinned_digest == Some(actual.as_str()) => {}
+        Ok(actual) => {
+            return Planned::Refused(ExecutionOutcome::AssetMismatch {
+                detail: format!(
+                    "registered command '{command_name}' ({}) hashes to {actual} now, but the \
+                     operation pinned {}",
+                    command.program.display(),
+                    pinned_digest.unwrap_or("nothing")
+                ),
+            });
+        }
+        Err(reason) => {
+            return Planned::Refused(ExecutionOutcome::AssetMismatch {
+                detail: format!(
+                    "registered command '{command_name}' cannot be verified against its pin: \
+                     {reason}"
+                ),
+            });
+        }
+    }
+    let program_path = command.program.to_string_lossy().into_owned();
+    let (program, mut args) = match command.interpreter {
+        Some(interpreter) => (interpreter.program().to_string(), vec![program_path]),
+        None => (program_path, Vec::new()),
+    };
+    args.extend(command.args.iter().cloned());
+    args.extend(request_args.iter().cloned());
+    Planned::Run(ExecutionPlan {
+        operation_key: operation_key.to_string(),
+        program,
+        args,
+        script: None,
+        input,
+        timeout: request_timeout.or(command.timeout),
+    })
+}
+
 /// Resolve what the operation runs and verify it against its pin.
 pub fn plan(stored: &StoredOperation, operations: &OperationsConfig) -> Result<Planned, String> {
     let request = stored.request()?;
-    let pinned = stored.record.pinned.as_ref();
+    let pinned = stored.record.pinned.as_ref().map(|pinned| pinned.digest.as_str());
+    let key = stored.record.key.as_str();
     Ok(match request {
-        CreateOperationRequest::Script(script) => {
-            let actual = bytes_digest(script.asset.content.as_bytes());
-            let pinned_digest = pinned.map(|pinned| pinned.digest.as_str());
-            if actual != script.asset.digest || pinned_digest != Some(actual.as_str()) {
-                return Ok(Planned::Refused(ExecutionOutcome::AssetMismatch {
-                    detail: format!(
-                        "script '{}' hashes to {actual}, but the operation pinned {}",
-                        script.asset.path,
-                        pinned_digest.unwrap_or("nothing")
-                    ),
-                }));
-            }
-            Planned::Run(ExecutionPlan {
-                operation_key: stored.record.key.clone(),
-                program: script.asset.interpreter.program().to_string(),
-                args: vec![SCRIPT_PLACEHOLDER.to_string()],
-                script: Some(ScriptFile {
-                    file_name: script_file_name(&script.asset.path),
-                    content: script.asset.content.clone(),
-                }),
-                input: script.input.clone().unwrap_or(Value::Null),
-                timeout: script.timeout_seconds.map(Duration::from_secs),
-            })
-        }
-        CreateOperationRequest::Workflow(workflow) => {
-            let Ok(command) = operations.workflow_command(&workflow.command) else {
-                return Ok(Planned::Refused(ExecutionOutcome::NotStarted {
-                    detail: format!(
-                        "workflow command '{}' is no longer registered",
-                        workflow.command
-                    ),
-                }));
-            };
-            let pinned_digest = pinned.map(|pinned| pinned.digest.as_str());
-            match program_digest(&command.program) {
-                Ok(actual) if pinned_digest == Some(actual.as_str()) => {}
-                Ok(actual) => {
-                    return Ok(Planned::Refused(ExecutionOutcome::AssetMismatch {
-                        detail: format!(
-                            "registered command '{}' ({}) hashes to {actual} now, but the \
-                             operation pinned {}",
-                            workflow.command,
-                            command.program.display(),
-                            pinned_digest.unwrap_or("nothing")
-                        ),
-                    }));
-                }
-                Err(reason) => {
-                    return Ok(Planned::Refused(ExecutionOutcome::AssetMismatch {
-                        detail: format!(
-                            "registered command '{}' cannot be verified against its pin: {reason}",
-                            workflow.command
-                        ),
-                    }));
-                }
-            }
-            let program_path = command.program.to_string_lossy().into_owned();
-            let (program, mut args) = match command.interpreter {
-                Some(interpreter) => (interpreter.program().to_string(), vec![program_path]),
-                None => (program_path, Vec::new()),
-            };
-            args.extend(command.args.iter().cloned());
-            args.extend(workflow.args.iter().cloned());
-            Planned::Run(ExecutionPlan {
-                operation_key: stored.record.key.clone(),
-                program,
-                args,
-                script: None,
-                input: workflow.input.clone().unwrap_or(Value::Null),
-                timeout: workflow.timeout_seconds.map(Duration::from_secs).or(command.timeout),
-            })
-        }
+        CreateOperationRequest::Script(script) => plan_script(
+            key,
+            &script.asset.path,
+            script.asset.interpreter,
+            &script.asset.content,
+            &script.asset.digest,
+            pinned,
+            script.input.clone().unwrap_or(Value::Null),
+            script.timeout_seconds.map(Duration::from_secs),
+        ),
+        CreateOperationRequest::Workflow(workflow) => plan_workflow(
+            key,
+            &workflow.command,
+            operations,
+            pinned,
+            &workflow.args,
+            workflow.input.clone().unwrap_or(Value::Null),
+            workflow.timeout_seconds.map(Duration::from_secs),
+        ),
         other => {
             return Err(format!(
                 "operation {} of kind {} has no execution",
@@ -284,6 +370,186 @@ pub fn plan(stored: &StoredOperation, operations: &OperationsConfig) -> Result<P
                 other.kind()
             ));
         }
+    })
+}
+
+/// The [`OperationExecutionRequest`] an organization's executor receives for
+/// `target`'s run of `stored` (a hosted deployment's execution session).
+///
+/// It is built from the operation's durable record and carries the PIN, not
+/// a verdict: the executor verifies the script's bytes, or its own
+/// registration's program, against it before anything runs
+/// ([`plan_remote`]). A workflow command carries only its name — the program
+/// is the executor's own registration — and the request's timeout; the
+/// registration's timeout applies when the request names none.
+pub fn remote_request(
+    stored: &StoredOperation,
+    target: &ExecutionTarget,
+    cwd: String,
+    sandbox: Option<OperationSandbox>,
+) -> Result<OperationExecutionRequest, String> {
+    let request = stored.request()?;
+    let pinned = stored
+        .record
+        .pinned
+        .as_ref()
+        .map(|pinned| pinned.digest.clone())
+        .ok_or_else(|| format!("operation {} pinned nothing to run", stored.record.id))?;
+    let (program, input, timeout_seconds) = match request {
+        CreateOperationRequest::Script(script) => (
+            OperationProgram::Script {
+                path: script.asset.path.clone(),
+                interpreter: script.asset.interpreter.as_str().to_string(),
+                content: script.asset.content.clone(),
+                digest: pinned,
+            },
+            script.input.clone(),
+            script.timeout_seconds,
+        ),
+        CreateOperationRequest::Workflow(workflow) => (
+            OperationProgram::Workflow {
+                command: workflow.command.clone(),
+                digest: pinned,
+                args: workflow.args.clone(),
+            },
+            workflow.input.clone(),
+            workflow.timeout_seconds,
+        ),
+        other => {
+            return Err(format!(
+                "operation {} of kind {} has no execution",
+                stored.record.id,
+                other.kind()
+            ));
+        }
+    };
+    Ok(OperationExecutionRequest {
+        session_id: target.session_id.clone(),
+        task_id: target.task_id.clone(),
+        operation_id: target.operation_id.clone(),
+        operation_key: stored.record.key.clone(),
+        attempt: target.attempt,
+        program,
+        input: input.unwrap_or(Value::Null),
+        cwd,
+        timeout_seconds,
+        sandbox,
+    })
+}
+
+/// Plan an [`OperationExecutionRequest`] on the executor that received it,
+/// against that executor's own workflow-command registry: the same checks the
+/// server's own executor applies to the durable record ([`plan`]).
+pub fn plan_remote(request: &OperationExecutionRequest, operations: &OperationsConfig) -> Planned {
+    let input = request.input.clone();
+    let timeout = request.timeout_seconds.map(Duration::from_secs);
+    match &request.program {
+        OperationProgram::Script {
+            path,
+            interpreter,
+            content,
+            digest,
+        } => {
+            let Ok(interpreter) =
+                serde_json::from_value::<ScriptInterpreter>(Value::String(interpreter.clone()))
+            else {
+                return Planned::Refused(ExecutionOutcome::NotStarted {
+                    detail: format!("script '{path}' names an unknown interpreter '{interpreter}'"),
+                });
+            };
+            if content.len() > ah_rest_api_contract::workflow::MAX_SCRIPT_ASSET_BYTES {
+                return Planned::Refused(ExecutionOutcome::NotStarted {
+                    detail: format!(
+                        "script '{path}' is {} bytes; the limit is {}",
+                        content.len(),
+                        ah_rest_api_contract::workflow::MAX_SCRIPT_ASSET_BYTES
+                    ),
+                });
+            }
+            plan_script(
+                &request.operation_key,
+                path,
+                interpreter,
+                content,
+                digest,
+                Some(digest),
+                input,
+                timeout,
+            )
+        }
+        OperationProgram::Workflow {
+            command,
+            digest,
+            args,
+        } => plan_workflow(
+            &request.operation_key,
+            command,
+            operations,
+            Some(digest),
+            args,
+            input,
+            timeout,
+        ),
+    }
+}
+
+/// The wire form of a run's outcome; `None` (the run was stopped) is
+/// [`OperationOutcome::Cancelled`].
+pub fn remote_outcome(outcome: Option<ExecutionOutcome>) -> OperationOutcome {
+    match outcome {
+        None => OperationOutcome::Cancelled,
+        Some(ExecutionOutcome::Exited { result }) => OperationOutcome::Exited { result },
+        Some(ExecutionOutcome::Failed { exit_code, detail }) => {
+            OperationOutcome::Failed { exit_code, detail }
+        }
+        Some(ExecutionOutcome::TimedOut { after_seconds }) => {
+            OperationOutcome::TimedOut { after_seconds }
+        }
+        Some(ExecutionOutcome::OutputInvalid { detail }) => {
+            OperationOutcome::OutputInvalid { detail }
+        }
+        Some(ExecutionOutcome::AssetMismatch { detail }) => {
+            OperationOutcome::AssetMismatch { detail }
+        }
+        Some(ExecutionOutcome::NotStarted { detail }) => OperationOutcome::NotStarted { detail },
+    }
+}
+
+/// The outcome an executor reported, as the operation records it; `None` for
+/// a cancelled run, which reports nothing (the stop is already the
+/// operation's outcome).
+///
+/// The executor is the organization's machine, so its answer is untrusted
+/// data: a result larger than [`MAX_EXECUTION_RESULT_BYTES`] is
+/// `output_invalid` here exactly as on a server's executor, and the boundary
+/// checks of [`record_report`] (schema, a missing result) apply to the rest.
+pub fn outcome_from_remote(outcome: OperationOutcome) -> Option<ExecutionOutcome> {
+    Some(match outcome {
+        OperationOutcome::Cancelled => return None,
+        OperationOutcome::Exited { result } => {
+            let size = result
+                .as_ref()
+                .map(|result| serde_json::to_vec(result).map(|bytes| bytes.len()).unwrap_or(0))
+                .unwrap_or(0);
+            if size > MAX_EXECUTION_RESULT_BYTES {
+                ExecutionOutcome::OutputInvalid {
+                    detail: format!(
+                        "the result is {size} bytes; the limit is {MAX_EXECUTION_RESULT_BYTES}"
+                    ),
+                }
+            } else {
+                ExecutionOutcome::Exited { result }
+            }
+        }
+        OperationOutcome::Failed { exit_code, detail } => {
+            ExecutionOutcome::Failed { exit_code, detail }
+        }
+        OperationOutcome::TimedOut { after_seconds } => {
+            ExecutionOutcome::TimedOut { after_seconds }
+        }
+        OperationOutcome::OutputInvalid { detail } => ExecutionOutcome::OutputInvalid { detail },
+        OperationOutcome::AssetMismatch { detail } => ExecutionOutcome::AssetMismatch { detail },
+        OperationOutcome::NotStarted { detail } => ExecutionOutcome::NotStarted { detail },
     })
 }
 
@@ -361,7 +627,7 @@ fn create_private_dir(dir: &Path) -> std::io::Result<()> {
 pub fn build_command(
     plan: &ExecutionPlan,
     files: &RunFiles,
-    target: &ExecutionTarget,
+    target: &RunIdentity,
     cwd: Option<&Path>,
     sandbox: Option<&SandboxWrap>,
 ) -> ContainedCommand {
@@ -443,18 +709,17 @@ pub fn build_command(
     }
 }
 
-/// The sandbox a run of `session` needs: `Some` when the task's sessions are
-/// sandboxed (its launch envelope turns the sandbox on, or the session carries
-/// a sandbox configuration). `Err` when one is needed but `ah sandbox` cannot
-/// be found — the run is then refused rather than run unsandboxed.
-pub fn sandbox_for(
+/// The sandbox a run of `session` needs, as the `ah sandbox` type and flags:
+/// `Some` when the task's sessions are sandboxed (its launch envelope turns
+/// the sandbox on, or the session carries a sandbox configuration).
+pub fn sandbox_spec(
     session: &Session,
     envelope: Option<&ah_rest_api_contract::SubSessionLaunchEnvelope>,
-) -> Result<Option<SandboxWrap>, String> {
+) -> Option<OperationSandbox> {
     let from_envelope = envelope.filter(|envelope| envelope.sandbox);
     let from_session = session.sandbox.as_ref();
     if from_envelope.is_none() && from_session.is_none() {
-        return Ok(None);
+        return None;
     }
     let mut flags = Vec::new();
     if let Some(config) = from_session {
@@ -475,19 +740,85 @@ pub fn sandbox_for(
             }
         }
     }
+    Some(OperationSandbox {
+        sandbox_type: from_envelope
+            .and_then(|envelope| envelope.sandbox_type.clone())
+            .unwrap_or_else(|| "local".to_string()),
+        flags,
+    })
+}
+
+/// Wrap a sandbox spec with THIS host's `ah` launcher, which provides
+/// `ah sandbox`. `Err` when it cannot be found — the run is then refused
+/// rather than run unsandboxed.
+pub fn sandbox_wrap(spec: &OperationSandbox) -> Result<SandboxWrap, String> {
     let ah_binary = ah_core::agent_executor::ah_full_path().map_err(|reason| {
         format!(
             "the task's sessions run sandboxed, so this execution must too, but the ah launcher \
              that provides `ah sandbox` cannot be found: {reason}"
         )
     })?;
-    Ok(Some(SandboxWrap {
+    Ok(SandboxWrap {
         ah_binary,
-        sandbox_type: from_envelope
-            .and_then(|envelope| envelope.sandbox_type.clone())
-            .unwrap_or_else(|| "local".to_string()),
-        flags,
-    }))
+        sandbox_type: spec.sandbox_type.clone(),
+        flags: spec.flags.clone(),
+    })
+}
+
+/// The sandbox a run of `session` needs on this host ([`sandbox_spec`],
+/// [`sandbox_wrap`]).
+pub fn sandbox_for(
+    session: &Session,
+    envelope: Option<&ah_rest_api_contract::SubSessionLaunchEnvelope>,
+) -> Result<Option<SandboxWrap>, String> {
+    sandbox_spec(session, envelope).as_ref().map(sandbox_wrap).transpose()
+}
+
+/// What a finished run produced: its outcome (`None` when it was stopped)
+/// and the tails of its output, which are LOG DATA only.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FinishedRun {
+    pub outcome: Option<ExecutionOutcome>,
+    pub stdout_tail: Option<String>,
+    pub stderr_tail: Option<String>,
+}
+
+/// Start a planned run contained: its private run directory under
+/// `run_root`, the command [`build_command`] builds, and
+/// [`ah_core::agent_executor::AgentProcessHandle::spawn_contained`]. The
+/// returned handle stops the run ([`AgentProcessHandle::abort`]); the
+/// receiver yields what it produced once the process is retired and its run
+/// directory removed.
+///
+/// [`AgentProcessHandle::abort`]: ah_core::agent_executor::AgentProcessHandle::abort
+pub fn start_run(
+    plan: &ExecutionPlan,
+    run_root: &Path,
+    identity: &RunIdentity,
+    cwd: &Path,
+    sandbox: Option<&SandboxWrap>,
+) -> std::io::Result<(
+    ah_core::agent_executor::AgentProcessHandle,
+    tokio::sync::oneshot::Receiver<FinishedRun>,
+)> {
+    let files = prepare_run_files(run_root, plan)?;
+    let command = build_command(plan, &files, identity, Some(cwd), sandbox);
+    let timeout = plan.timeout;
+    let (sender, receiver) = tokio::sync::oneshot::channel();
+    let handle = ah_core::agent_executor::AgentProcessHandle::spawn_contained(
+        command,
+        move |contained| async move {
+            let outcome = outcome_of(&contained, &files, timeout);
+            let _ = std::fs::remove_dir_all(&files.dir);
+            let _ = sender.send(FinishedRun {
+                outcome,
+                stdout_tail: contained.process.stdout_tail.clone(),
+                stderr_tail: contained.process.stderr_tail.clone(),
+            });
+            contained.process
+        },
+    );
+    Ok((handle, receiver))
 }
 
 /// What the finished process proves. `None` when it was stopped (cancelled):
@@ -616,20 +947,48 @@ pub async fn renew_lease(
 ) -> anyhow::Result<LeaseState> {
     let deadline = chrono::Utc::now()
         + chrono::Duration::from_std(settings.lease).unwrap_or(chrono::Duration::minutes(1));
-    let renewed = TaskOperationStore::new(db, &target.tenant)
-        .renew_execution_lease(
-            &target.task_id,
-            &target.operation_id,
-            &target.session_id,
-            &settings.owner,
-            &deadline.to_rfc3339(),
-            started_at,
-        )
-        .await?;
-    if renewed {
+    // Two rounds: the operation can come to bind this session between the
+    // renewal's conditional write and the read that explains its failure (the
+    // dispatch that created the session records it), and a session it binds
+    // is never fenced out — the renewal is simply made again.
+    for _ in 0..2 {
+        let renewed = TaskOperationStore::new(db, &target.tenant)
+            .renew_execution_lease(
+                &target.task_id,
+                &target.operation_id,
+                &target.session_id,
+                &settings.owner,
+                &deadline.to_rfc3339(),
+                started_at,
+            )
+            .await?;
+        if renewed {
+            return Ok(LeaseState::Held);
+        }
+        match lease_state(db, target).await? {
+            LeaseState::Held => continue,
+            other => return Ok(other),
+        }
+    }
+    // Bound to this session and running, yet the write kept missing: report
+    // it as held rather than fence out a run its operation binds; the next
+    // renewal writes the lease.
+    Ok(LeaseState::Held)
+}
+
+/// Whether the operation `target` executes still waits for this run, read
+/// WITHOUT renewing its lease: [`LeaseState::Held`] while it binds the session
+/// and runs, [`LeaseState::Unbound`] while its dispatch is still recording the
+/// session, [`LeaseState::Lost`] once it settled or moved to another attempt.
+/// A run whose executor is gone cannot renew, but must still learn that it
+/// was fenced out.
+pub async fn lease_state(db: &Database, target: &ExecutionTarget) -> anyhow::Result<LeaseState> {
+    let stored = target.load(db).await?;
+    if stored.record.status == OperationStatus::Running
+        && stored.record.session_id.as_deref() == Some(target.session_id.as_str())
+    {
         return Ok(LeaseState::Held);
     }
-    let stored = target.load(db).await?;
     let unbound = stored.record.status == OperationStatus::Pending
         && stored
             .dispatch_claim
@@ -640,6 +999,26 @@ pub async fn renew_lease(
     } else {
         LeaseState::Lost
     })
+}
+
+/// Why the operation `target` executes no longer waits for this run, for the
+/// session's log: its status, the session it binds and its dispatch claim.
+pub async fn fenced_reason(db: &Database, target: &ExecutionTarget) -> String {
+    match target.load(db).await {
+        Ok(stored) => format!(
+            "operation {} is {}, binds session {}, claims attempt {} (this run is attempt {})",
+            target.operation_id,
+            stored.record.status,
+            stored.record.session_id.as_deref().unwrap_or("none"),
+            stored
+                .dispatch_claim
+                .as_ref()
+                .map(|claim| claim.attempt.to_string())
+                .unwrap_or_else(|| "none".to_string()),
+            target.attempt
+        ),
+        Err(error) => format!("operation {} cannot be read: {error}", target.operation_id),
+    }
 }
 
 /// Record the run's outcome on its operation, and settle the operation when
@@ -759,7 +1138,7 @@ mod tests {
         let command = build_command(
             &plan(),
             &files(dir.path()),
-            &target(),
+            &target().identity(),
             Some(dir.path()),
             None,
         );
@@ -815,7 +1194,7 @@ mod tests {
         let command = build_command(
             &plan(),
             &files(dir.path()),
-            &target(),
+            &target().identity(),
             Some(dir.path()),
             Some(&wrap),
         );

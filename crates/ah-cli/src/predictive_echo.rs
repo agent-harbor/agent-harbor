@@ -473,6 +473,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn printable_ascii_renders_immediately_and_tracks_timestamp() {
         let mut echo = reducer();
         let now = Duration::from_millis(42);
@@ -493,6 +494,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn bracketed_paste_escape_and_rawish_modes_do_not_predict() {
         let mut echo = reducer();
         let now = Duration::from_millis(1);
@@ -526,6 +528,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn backspace_removes_last_pending_prediction() {
         let mut echo = reducer();
         let now = Duration::from_millis(1);
@@ -537,6 +540,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn matching_server_echo_promotes_prediction_without_duplication() {
         let mut echo = reducer();
         let now = Duration::from_millis(1);
@@ -549,6 +553,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn same_byte_at_different_cursor_position_does_not_confirm_prediction() {
         let mut echo = reducer();
         let now = Duration::from_millis(1);
@@ -562,6 +567,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn promoting_first_prediction_rerenders_remaining_predictions() {
         let mut echo = reducer();
         let now = Duration::from_millis(1);
@@ -579,6 +585,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn divergence_erases_predictions_and_renders_server_bytes() {
         let mut echo = reducer();
         let now = Duration::from_millis(1);
@@ -592,6 +599,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn stale_prediction_diverges_even_if_value_matches() {
         let mut echo = PredictiveEcho::new(
             true,
@@ -609,6 +617,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn auto_gate_requires_remote_transport_and_rtt_at_or_above_threshold() {
         let threshold = Duration::from_millis(15);
 

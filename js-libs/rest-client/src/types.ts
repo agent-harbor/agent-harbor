@@ -4105,6 +4105,166 @@ export interface RevenueMetrics {
 }
 
 // =============================================================================
+// Breakage Triage Types (Breakage-Ingestion-API.md, milestone BI6)
+// =============================================================================
+//
+// The response and request bodies of the operator triage routes
+// `/operator/v1/breakage/*` (specs/Breakage-Ingestion-API.md § Operator REST).
+// They mirror the serde types of
+// `platform/crates/ah-breakage-ingest/src/triage/model.rs` member for member
+// (snake_case, as on the wire). Every string a group carries is either a
+// member of the report contract's closed vocabulary, a version, a time, a
+// maintainer's own note, or an `https://` issue link: reports hold no free
+// text, so nothing else exists to display.
+
+/** A group's triage status (spec § Lifecycle). */
+export type BreakageGroupStatus = 'open' | 'acknowledged' | 'resolved' | 'ignored' | 'regressed';
+
+/** The list orders; every order is descending, ties broken by the group id. */
+export type BreakageSortKey = 'last_seen' | 'first_seen' | 'reporters' | 'occurrences';
+
+/** One changed field of a group's shape. */
+export interface BreakageChangedField {
+  /** The field path (registry-closed grammar, dynamic positions as `*`). */
+  path: string;
+  /** What the parser expected. */
+  expected: string;
+  /** What it observed. */
+  observed: string;
+}
+
+/** A breakage group as the list and the detail show it. */
+export interface BreakageGroupSummary {
+  /** The group id (a UUID). */
+  id: string;
+  subsystem: string;
+  provider: string;
+  collection_path: string;
+  surface: string;
+  variant: string;
+  error_class: string;
+  /** 32 hex digits identifying the shape (computable from `changed_fields`). */
+  shape_fingerprint: string;
+  changed_fields: BreakageChangedField[];
+  status: BreakageGroupStatus;
+  /** When the status last changed (RFC 3339, UTC). */
+  status_changed_at: string;
+  /** The operator subject that changed it; `null` when the service did. */
+  status_changed_by: string | null;
+  /** The first version carrying the fix, when resolved with one. */
+  fixed_in_version: string | null;
+  /** When an ignored group may reopen (RFC 3339, UTC). */
+  ignored_until: string | null;
+  /** The linked issue (`https://`, no query or fragment). */
+  issue_url: string | null;
+  regression_count: number;
+  /** The earliest reported hour (RFC 3339, UTC, a whole hour). */
+  first_seen_at: string;
+  /** The latest reported hour (RFC 3339, UTC, a whole hour). */
+  last_seen_at: string;
+  /** A lower bound: each report contributes a power of ten. */
+  occurrences_at_least: number;
+  /** Accepted reports. */
+  reports: number;
+  /** Distinct reporters of the current and previous epoch. */
+  distinct_reporters: number;
+  /** Of those, the ones registered at least 72 hours before they reported. */
+  distinct_established_reporters: number;
+}
+
+/** A page of groups: `{ items, next_cursor }`. */
+export interface BreakageGroupList {
+  items: BreakageGroupSummary[];
+  /** Pass as `cursor` for the next page; `null` on the last page. */
+  next_cursor: string | null;
+}
+
+/** One row of a group's per-day, per-version breakdown. */
+export interface BreakageDailyBreakdown {
+  /** The UTC day (`YYYY-MM-DD`). */
+  day: string;
+  app_version: string;
+  component: string;
+  os_family: string;
+  component_version: string | null;
+  /** A lower bound of the occurrences that day. */
+  occurrences_at_least: number;
+  reports: number;
+}
+
+/** A maintainer's note on a group. */
+export interface BreakageNote {
+  id: number;
+  /** The operator subject that wrote it. */
+  author: string;
+  body: string;
+  /** RFC 3339, UTC. */
+  created_at: string;
+}
+
+/** One maintainer status change, from the audit log. */
+export interface BreakageStatusChange {
+  at: string;
+  operator_id: string;
+  old_status: BreakageGroupStatus;
+  new_status: BreakageGroupStatus;
+  reason: string | null;
+}
+
+/** A distinct reporter of the current or previous epoch (`breakage.revoke` only). */
+export interface BreakageReporter {
+  /** 32 lower-case hex digits. */
+  reporter_hash: string;
+  epoch: number;
+  established: boolean;
+  /** `YYYY-MM-DD`. */
+  first_seen_on: string;
+}
+
+/** One group with everything the triage detail shows. */
+export interface BreakageGroupDetail extends BreakageGroupSummary {
+  /** The latest day first. */
+  daily: BreakageDailyBreakdown[];
+  /** Oldest first. */
+  notes: BreakageNote[];
+  /** Oldest first. */
+  history: BreakageStatusChange[];
+  /** Present only for a caller holding `breakage.revoke`. */
+  reporters?: BreakageReporter[];
+}
+
+/** The filters, sort and page of `GET /operator/v1/breakage/groups`. */
+export interface BreakageGroupQuery {
+  /** Any of these statuses (empty or absent: all). */
+  status?: BreakageGroupStatus[];
+  subsystem?: string;
+  provider?: string;
+  collection_path?: string;
+  surface?: string;
+  error_class?: string;
+  /** Groups with a report from this version. */
+  app_version?: string;
+  /** RFC 3339: groups whose latest reported hour is at or after it. */
+  seen_since?: string;
+  sort?: BreakageSortKey;
+  cursor?: string;
+  /** 1 to 100 (server default 50). */
+  limit?: number;
+}
+
+/**
+ * The body of `PATCH /operator/v1/breakage/groups/{id}`. `fixed_in_version`
+ * only with `status: 'resolved'`, `ignored_until` only with `status: 'ignored'`.
+ */
+export interface BreakageGroupPatch {
+  status?: BreakageGroupStatus;
+  fixed_in_version?: string;
+  ignored_until?: string;
+  /** A URL to set the link, `null` to clear it, absent to leave it. */
+  issue_url?: string | null;
+}
+
+// =============================================================================
 // Memory Types
 // =============================================================================
 
@@ -7932,6 +8092,27 @@ export interface AccountLimitCollector {
   last_success_at_ms: number | null;
   next_due_at_ms: number | null;
   backoff_until_ms: number | null;
+  /**
+   * What the collector's last run refused locally (the agent-screen
+   * collector's collection mode, milestone AL19), by host and path template.
+   * Absent for every other collector.
+   */
+  refused_requests?: AccountLimitRefusedRequest[];
+  /**
+   * The id of the known variant the collector's last parsed answer matched
+   * (a breakage-registry variant id such as `v1` or `claude_dom_meters_v1`),
+   * or `unknown` when none did; `null` until a run parsed an answer
+   * (milestone AL24). Optional for servers that predate it.
+   */
+  last_variant?: string | null;
+}
+
+/** One request a collection refused locally instead of sending it upstream. */
+export interface AccountLimitRefusedRequest {
+  host: string;
+  /** The path template: no query string, identifiers replaced by `{id}`. */
+  path: string;
+  count: number;
 }
 
 /** One account's limits. */
@@ -8008,11 +8189,70 @@ export interface AccountCredentialsUpdated {
   now_ms: number;
 }
 
+/**
+ * Body of the manual-refresh POSTs (AL11). Every field is optional.
+ * `allow_browser` is reserved until the browser collectors (AL13).
+ */
+export interface AccountLimitsRefreshRequest {
+  collectors?: string[];
+  allow_browser?: boolean;
+}
+
+/** An account a refresh of all accounts did not start, and why. */
+export interface AccountLimitsRefreshSkipped {
+  account_id: string;
+  /** `backoff`, `host_cap`, `no_collector`, `credential_unavailable`, … */
+  reason: string;
+  until_ms?: number;
+  detail?: string;
+}
+
+/** `202` reply to a refresh POST. */
+export interface AccountLimitsRefreshAccepted {
+  refresh_id: string;
+  accounts: string[];
+  skipped?: AccountLimitsRefreshSkipped[];
+}
+
+/** `409` reply to `POST /account-limits/{account_id}/refresh`. */
+export interface AccountLimitsRefreshRefused {
+  reason: string;
+  until_ms: number | null;
+  detail?: string;
+}
+
+/** What `refreshAccountLimits` resolves to: accepted (`202`) or refused (`409`). */
+export type AccountLimitsRefreshResult =
+  | { status: 'accepted'; accepted: AccountLimitsRefreshAccepted }
+  | { status: 'refused'; refused: AccountLimitsRefreshRefused };
+
+/** SSE `refresh_started` (AL11). */
+export interface AccountLimitsRefreshStarted {
+  refresh_id: string;
+  account_id: string;
+  now_ms: number;
+}
+
+/** SSE `refresh_finished` (AL11). */
+export interface AccountLimitsRefreshFinished {
+  refresh_id: string;
+  account_id: string;
+  /** `ok`, or why no reading was made (the refusal reasons, `throttled`, `drift`, …). */
+  outcome: string;
+  collector?: string;
+  windows: number;
+  until_ms?: number;
+  detail?: string;
+  now_ms: number;
+}
+
 /** One event of `GET /api/v1/account-limits/events`. */
 export type AccountLimitsEvent =
   | { type: 'snapshot'; data: AccountLimitsList }
   | { type: 'window_updated'; data: AccountLimitWindowUpdated }
-  | { type: 'credentials_updated'; data: AccountCredentialsUpdated };
+  | { type: 'credentials_updated'; data: AccountCredentialsUpdated }
+  | { type: 'refresh_started'; data: AccountLimitsRefreshStarted }
+  | { type: 'refresh_finished'; data: AccountLimitsRefreshFinished };
 
 /**
  * One window observation of `POST /api/v1/account-limits/observations:batch`

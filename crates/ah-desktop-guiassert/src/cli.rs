@@ -308,14 +308,7 @@ impl CliTransport {
                         "the GuiAssert binary `{}` is missing or not executable ({error})",
                         self.binary.display()
                     ),
-                    remedy: Some(
-                        format!(
-                            "enter the Agent Harbor Nix dev shell or install the `ah` package \
-                             (both provide `guiassert`), or point {} at a guiassert binary",
-                            crate::config::BIN_ENV
-                        )
-                        .into(),
-                    ),
+                    remedy: Some(crate::config::missing_binary_remedy().into()),
                 }
             }
             _ => GuiAssertError::Internal {

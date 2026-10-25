@@ -378,6 +378,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn adapter_maps_each_supported_agent_to_its_provider() {
         for agent in [
             AgentSoftware::Codex,
@@ -398,11 +399,13 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn adapter_absent_for_api_key_only_agents() {
         assert!(adapter_for_agent(AgentSoftware::Copilot).is_none());
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn service_adapter_selects_provider_by_service_name() {
         let figma = service_adapter("figma").expect("figma service adapter present");
         assert_eq!(figma.service(), "figma");
@@ -415,6 +418,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn service_adapter_drives_figma_login_and_returns_credential() {
         let minted = serde_json::json!({
             "name": "figma-pat",
@@ -445,6 +449,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn extract_via_primitive_drives_login_and_returns_credential() {
         let minted = serde_json::json!({
             "auth": { "access_token": "fresh-codex-token", "refresh_token": "rt-1" }

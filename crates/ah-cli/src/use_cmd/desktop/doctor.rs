@@ -47,6 +47,10 @@ pub struct DoctorArgs {
 pub struct CapabilityReport {
     pub host: String,
     pub execution_mode: String,
+    /// The desktop substrate that answered: `native` or `guiassert`
+    /// (specs/Computer-Use/Computer-Use.md § "Capability Discovery"), so a
+    /// caller can tell which implementation the platform default selected.
+    pub substrate: &'static str,
     pub capabilities: Vec<CapabilityEntry>,
 }
 
@@ -215,7 +219,6 @@ fn build_linux_report() -> CapabilityReport {
     let has_screenshot_capture =
         has_grim || (has_ffmpeg && ffmpeg_supports_input_format("x11grab"));
     let has_tesseract = has_binary("tesseract");
-    let has_rustdesk = has_binary("rustdesk");
     let has_wf_recorder = has_binary("wf-recorder");
 
     let compositor_ok = has_sway
@@ -248,18 +251,13 @@ fn build_linux_report() -> CapabilityReport {
         managed_appium_server_running,
     );
 
-    let caps = vec![
+    let mut caps = vec![
         // tree.read — requires AT-SPI + Appium
         tree_read,
         // tree.write — same service requirements as tree.read, plus a managed
         // sway session must expose input-capable seats for keyboard/pointer
         // commands.
         tree_write,
-        // script — requires compositor + node
-        build_entry(
-            "script",
-            &[("compositor", compositor_ok), ("node", has_node)],
-        ),
         // screenshot — requires compositor plus a capture backend implemented
         // by `ah desktop screenshot`.
         build_entry(
@@ -285,22 +283,58 @@ fn build_linux_report() -> CapabilityReport {
                 ("grim-or-ffmpeg-x11grab", has_screenshot_capture),
             ],
         ),
+    ];
+    // script, screen_reader, remote_view, browser_profile_login.
+    caps.extend(agent_harbor_policy_entries());
+
+    CapabilityReport {
+        host,
+        execution_mode,
+        substrate: super::substrate::DesktopSubstrate::Native.as_str(),
+        capabilities: caps,
+    }
+}
+
+/// The capabilities of the features Agent Harbor implements itself on every
+/// desktop substrate (`specs/Computer-Use/GuiAssert-Substrate.md` § "What
+/// Agent Harbor delegates and what it keeps"): `script` (Agent Harbor's script
+/// runner), `screen_reader` (Orca and speech capture), `remote_view` (the
+/// RustDesk provider) and `browser_profile_login` (agent-owned browser
+/// profiles). Shared by the native report and the GuiAssert substrate's
+/// doctor, so both report them the same way.
+#[cfg(target_os = "linux")]
+pub(crate) fn agent_harbor_policy_entries() -> Vec<CapabilityEntry> {
+    let has_node = has_binary("node");
+    let has_atspi = Command::new("pkg-config")
+        .args(["--exists", "atspi-2"])
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    let compositor_ok = has_binary("sway")
+        || std::env::var_os("WAYLAND_DISPLAY").is_some()
+        || std::env::var_os("DISPLAY").is_some();
+    vec![
+        // script — requires compositor + node
+        build_entry(
+            "script",
+            &[("compositor", compositor_ok), ("node", has_node)],
+        ),
         // screen_reader — requires AT-SPI
         build_entry("screen_reader", &[("atspi-2", has_atspi)]),
         // remote_view — requires rustdesk
-        build_entry("remote_view", &[("rustdesk", has_rustdesk)]),
+        build_entry("remote_view", &[("rustdesk", has_binary("rustdesk"))]),
         // browser_profile_login — requires compositor + node
         build_entry(
             "browser_profile_login",
             &[("compositor", compositor_ok), ("node", has_node)],
         ),
-    ];
+    ]
+}
 
-    CapabilityReport {
-        host,
-        execution_mode,
-        capabilities: caps,
-    }
+/// No Agent Harbor policy probes off Linux yet (the macOS report has none).
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn agent_harbor_policy_entries() -> Vec<CapabilityEntry> {
+    Vec::new()
 }
 
 #[cfg(target_os = "linux")]
@@ -414,6 +448,7 @@ pub(crate) fn render_human(report: &CapabilityReport) {
     println!("========================");
     println!("Host:            {}", report.host);
     println!("Execution mode:  {}", report.execution_mode);
+    println!("Substrate:       {}", report.substrate);
     println!();
     println!("{:<25} {:<14} DETAILS", "FEATURE", "STATE");
     println!("{}", "-".repeat(70));
@@ -461,6 +496,7 @@ impl DoctorArgs {
                 let report = CapabilityReport {
                     host: std::env::consts::OS.to_string(),
                     execution_mode: "native".to_string(),
+                    substrate: super::substrate::DesktopSubstrate::Native.as_str(),
                     capabilities: vec![],
                 };
                 println!("{}", serde_json::to_string_pretty(&report)?);
@@ -542,6 +578,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn ffmpeg_formats_parser_requires_input_demuxer_token() {
         let formats = "\
  D  x11grab         X11 screen capture\n\
@@ -561,6 +598,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn appium_driver_parser_requires_linux_driver_key() {
         assert!(appium_driver_list_has_linux_driver(
             r#"{"linux":{"pkgName":"selenium-webdriver-at-spi"}}"#
@@ -573,6 +611,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn tree_dependencies_report_linux_atspi_runtime_name() {
         let entry = build_entry(
             "tree.read",
@@ -597,6 +636,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn build_entry_reports_all_missing_dependencies() {
         let entry = build_entry(
             "screenshot",
@@ -612,6 +652,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn build_entry_reports_stopped_appium_server_as_service_not_running() {
         let entry = build_entry(
             "tree.read",
@@ -630,8 +671,9 @@ mod tests {
     }
 
     #[test]
-    #[serial_test::serial(desktop_doctor_env)]
+    #[serial_test::serial(env, desktop_doctor_env)]
     fn managed_desktop_session_satisfies_appium_server_probe() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let log = write_test_log(
             "managed-desktop-session-appium-probe",
             "verifies ah desktop doctor treats a live managed WebDriver endpoint as tree service availability\n",
@@ -686,8 +728,9 @@ mod tests {
     }
 
     #[test]
-    #[serial_test::serial(desktop_doctor_env)]
+    #[serial_test::serial(env, desktop_doctor_env)]
     fn managed_desktop_session_without_seat0_degrades_tree_write() {
+        let _env = crate::test_env::EnvSnapshot::take();
         use std::os::unix::fs::PermissionsExt;
 
         let log = write_test_log(
@@ -862,6 +905,7 @@ fn build_macos_report() -> CapabilityReport {
     CapabilityReport {
         host: "macos".to_string(),
         execution_mode: "local".to_string(),
+        substrate: super::substrate::DesktopSubstrate::Native.as_str(),
         capabilities,
     }
 }

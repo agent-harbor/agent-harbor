@@ -2965,6 +2965,7 @@ mod tests {
     /// any live resource stays (observed 2026-10-07: branches whose clones `rm`
     /// had destroyed kept appearing with a `terminated` row). Real SQLite.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn listings_omit_a_branch_whose_every_resource_is_terminated() {
         let db = ah_local_db::Database::open_in_memory().await.expect("db");
         let store = ResourceIntentStore::new(db.pool());
@@ -3019,6 +3020,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn branch_creation_cleanup_failure_remains_explicitly_retryable() {
         let log = test_log("branch-creation-cleanup-failure-remains-retryable");
         let _failure_log = FailureLog(&log);
@@ -3045,6 +3047,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn zfs_branch_rm_token_is_derived_from_exact_durable_intent_plan() {
         let log = test_log("zfs-branch-rm-token-from-durable-intent");
         let _failure_log = FailureLog(&log);
@@ -3114,7 +3117,9 @@ mod tests {
     /// claim: a grant refusal must not depend on, or leave a trace in, a store the
     /// floor makes irrelevant.
     #[tokio::test]
+    #[serial_test::serial(env)]
     async fn t_a_flag_or_env_hook_is_refused_under_a_third_party_grant() {
+        let _env = crate::test_env::EnvSnapshot::take();
         struct Guard(&'static str, Option<String>);
         impl Drop for Guard {
             fn drop(&mut self) {
@@ -3205,6 +3210,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn production_zfs_intent_precedes_substrate_allocation() {
         let log = test_log("production-zfs-intent-precedes-substrate-allocation");
         let _failure_log = FailureLog(&log);
@@ -3391,6 +3397,7 @@ mod tests {
     /// produced `sh` no matter what was configured. Asserted for a simulated
     /// POSIX host on every platform, so a Windows-only CI run still checks it.
     #[test]
+    #[serial_test::parallel(env)]
     fn shell_hook_runs_under_the_resolved_interpreter_not_the_login_shell() {
         use ah_starting_point::ShellHost;
 
@@ -3436,6 +3443,7 @@ mod tests {
     /// earlier on `PATH` would be preferred over the system one; `%ComSpec%` is
     /// the system's own absolute name for it.
     #[test]
+    #[serial_test::parallel(env)]
     fn windows_hook_uses_com_spec_and_honours_configuration() {
         use ah_config_types::command_execution::CommandExecutionConfig;
         use ah_starting_point::ShellHost;
@@ -3482,6 +3490,7 @@ mod tests {
     /// interpreter, whatever is configured — that is the entire reason the form
     /// exists (no word splitting, no metacharacter interpretation).
     #[test]
+    #[serial_test::parallel(env)]
     fn argv_hook_is_never_handed_to_an_interpreter() {
         use ah_config_types::command_execution::CommandExecutionConfig;
         use ah_starting_point::ShellHost;
@@ -3535,6 +3544,7 @@ mod tests {
     /// catch that: the corruption happens when the command line is rendered at
     /// spawn time, not when the argument is stored.
     #[test]
+    #[serial_test::parallel(env)]
     fn shell_hook_with_a_quoted_spaced_path_runs_on_this_host() {
         let log = test_log("shell-hook-quoted-spaced-path");
         let _failure_log = FailureLog(&log);
@@ -3591,6 +3601,7 @@ mod tests {
     /// The `AH_BRANCH_*` contract is exported to the hook regardless of which
     /// interpreter runs it — unifying the interpreter must not drop it.
     #[test]
+    #[serial_test::parallel(env)]
     fn branch_environment_is_exported_to_hooks() {
         let log = test_log("branch-env-exported-to-hooks");
         let _failure_log = FailureLog(&log);
@@ -3692,6 +3703,7 @@ mod tests {
     /// `--` is mandatory, and everything after it belongs to the command — which
     /// is the only way `ah`'s own global flags can stay out of `CMD`'s argv.
     #[test]
+    #[serial_test::parallel(env)]
     fn branch_exec_requires_double_dash_and_a_command() {
         let log = test_log("branch-exec-requires-double-dash");
         let _failure_log = FailureLog(&log);
@@ -3730,6 +3742,7 @@ mod tests {
     /// `enter`'s command is optional (it defaults to `$SHELL`), and bare
     /// `ah branch` parses to no subcommand at all.
     #[test]
+    #[serial_test::parallel(env)]
     fn branch_enter_command_is_optional_and_bare_branch_parses() {
         let log = test_log("branch-enter-command-optional");
         let _failure_log = FailureLog(&log);
@@ -3770,6 +3783,7 @@ mod tests {
     /// id-shaped name could never be resolved (ids match first), and a name with
     /// whitespace could not be typed or printed without quoting.
     #[test]
+    #[serial_test::parallel(env)]
     fn branch_exec_names_are_validated() {
         let log = test_log("branch-exec-names-are-validated");
         let _failure_log = FailureLog(&log);
@@ -3819,6 +3833,7 @@ mod tests {
     /// A catalog row keeps the launch cwd, but inherited sandbox identity must
     /// cover the complete workspace. Real directories exercise root detection.
     #[test]
+    #[serial_test::parallel(env)]
     #[cfg(target_os = "linux")]
     fn w6g_member_branch_view_covers_workspace() {
         let artifacts = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/ah-w6f");
@@ -3882,6 +3897,7 @@ mod tests {
 
     /// Real filesystem and SQL catalog; only provider allocation is omitted.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     #[cfg(target_os = "linux")]
     async fn w6h_recorded_root_survives_source_changes() {
         let artifacts = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/ah-w6f");
@@ -3953,6 +3969,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     #[cfg(target_os = "linux")]
     fn w6h_legacy_branch_with_missing_source_uses_clone() {
         let artifacts = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/ah-w6f");
@@ -3999,6 +4016,7 @@ mod tests {
     /// reports the deletion rather than "unknown" — which is what tells a user
     /// their branch is gone instead of mistyped.
     #[test]
+    #[serial_test::parallel(env)]
     fn branch_exec_name_resolution_reports_each_case() {
         let log = test_log("branch-exec-name-resolution");
         let _failure_log = FailureLog(&log);
@@ -4044,6 +4062,7 @@ mod tests {
     /// then `ah branch list` would have shown that server's branches, which is
     /// the confusion worth heading off.
     #[test]
+    #[serial_test::parallel(env)]
     fn branch_exec_unknown_branch_names_the_listing() {
         let log = test_log("branch-exec-unknown-names-listing");
         let _failure_log = FailureLog(&log);
@@ -4064,6 +4083,7 @@ mod tests {
     /// the order a user needs: deleted, being deleted, and fully reclaimed are
     /// three different situations with three different next steps.
     #[test]
+    #[serial_test::parallel(env)]
     fn branch_exec_refuses_branches_by_lifecycle_state() {
         let log = test_log("branch-exec-refuses-by-lifecycle");
         let _failure_log = FailureLog(&log);
@@ -4124,6 +4144,7 @@ mod tests {
     /// processes, so a plain launcher would write into the source: it is refused.
     /// An in-place branch has the same paths by definition and is allowed.
     #[test]
+    #[serial_test::parallel(env)]
     fn branch_exec_refuses_interposed_view_but_allows_in_place() {
         let log = test_log("branch-exec-refuses-interposed-view");
         let _failure_log = FailureLog(&log);
@@ -4158,6 +4179,7 @@ mod tests {
     /// A recorded working copy that is not on disk is refused with a hint about
     /// what most likely happened, per provider.
     #[test]
+    #[serial_test::parallel(env)]
     fn branch_exec_refuses_missing_working_copy() {
         let log = test_log("branch-exec-refuses-missing-working-copy");
         let _failure_log = FailureLog(&log);
@@ -4184,6 +4206,7 @@ mod tests {
     /// checked, or the command would run unisolated and report success.
     #[cfg(feature = "zfs")]
     #[test]
+    #[serial_test::parallel(env)]
     fn branch_exec_zfs_guard_requires_mounted_clone() {
         let log = test_log("branch-exec-zfs-guard");
         let _failure_log = FailureLog(&log);
@@ -4216,6 +4239,7 @@ mod tests {
     /// recorded is a distinct case, and the diagnostic lists what it owns so the
     /// id becomes actionable instead of just unusable.
     #[test]
+    #[serial_test::parallel(env)]
     fn branch_exec_refuses_unrecorded_ledger_branch() {
         let log = test_log("branch-exec-refuses-unrecorded");
         let _failure_log = FailureLog(&log);
@@ -4246,6 +4270,7 @@ mod tests {
     /// unambiguously — the property [`validate_branch_name`] protects by refusing
     /// id-shaped names.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn branch_exec_resolves_id_before_name() {
         let log = test_log("branch-exec-resolves-id-before-name");
         let _failure_log = FailureLog(&log);
@@ -4303,6 +4328,7 @@ mod tests {
     /// listing; a branch only the ledger knows fails as *unrecorded*. Both go
     /// through the real resolver against a real database.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn branch_exec_unknown_and_unrecorded_branches_are_distinguished() {
         let log = test_log("branch-exec-unknown-vs-unrecorded");
         let _failure_log = FailureLog(&log);
@@ -4339,6 +4365,7 @@ mod tests {
     /// could insert one would create an ownership root with no resources, which
     /// the abandonment listing would then report forever.
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn branch_exec_touching_activity_never_creates_a_branch() {
         let log = test_log("branch-exec-touch-activity");
         let _failure_log = FailureLog(&log);
@@ -4377,6 +4404,7 @@ mod branch_in_use_hint_tests {
     /// live must say what to do; any other reclaim failure must not be
     /// blamed on a session.
     #[test]
+    #[serial_test::parallel(env)]
     fn a_busy_workspace_points_at_the_session_holding_it() {
         let busy = anyhow::anyhow!(
             "Failed to delete ZFS dataset tank/home-ah_branch_x: cannot destroy \

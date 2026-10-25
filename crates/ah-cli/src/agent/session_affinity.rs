@@ -251,6 +251,7 @@ impl LaunchAccountAffinity {
         record: &SessionRecord,
         account: &Account,
         policy: Option<&EffectiveRepoLlmPolicy>,
+        governing: &[ah_domain_types::DataSourceGovernance],
     ) -> Result<()> {
         let Some(store) = self.store() else {
             return Ok(());
@@ -260,12 +261,38 @@ impl LaunchAccountAffinity {
             .await
             .context("reading the session's account affinity")?
             .unwrap_or_else(|| record.account_affinity());
-        let updated = launch_affinity(current, account, provider_of(account), policy, now_ms());
+        let mut updated = launch_affinity(current, account, provider_of(account), policy, now_ms());
+        // SDS7: the directories granted at launch join the governing set; the
+        // store refuses the binding if one of them does not allow it.
+        for governance in governing {
+            if !updated.governing_data_sources.contains(governance) {
+                updated.governing_data_sources.push(governance.clone());
+            }
+        }
         store
             .record_account_affinity(&record.id, &updated)
             .await
             .context("recording the session's account binding")?;
         Ok(())
+    }
+
+    /// Record the remote LLM proxy host's account `account` of `agent` as
+    /// the session's associated account when the session has none yet
+    /// (`RAR-AREQ6`; `specs/Remote-LLM-Proxy-Account-Selection.md`
+    /// § Affinity). A later proxy-side switch is not mirrored here; the
+    /// proxy's own affinity record follows it. SDS7: the directories granted
+    /// at launch (`governing`) join the governing set with the binding, as
+    /// in [`Self::record_launch`], so the store refuses a proxy-host account
+    /// one of them does not allow.
+    pub async fn record_remote_launch(
+        &self,
+        record: &SessionRecord,
+        account: &str,
+        agent: AgentSoftware,
+        governing: &[ah_domain_types::DataSourceGovernance],
+    ) -> Result<()> {
+        let account = Account::new(account.to_string(), agent);
+        self.record_launch(record, &account, None, governing).await
     }
 
     /// Complete `Resuming` → `Live` for a continuation this launch resumed.
@@ -295,12 +322,50 @@ pub fn persisted_permits(persisted: Option<&SessionAccountAffinity>, account: &A
         .is_none_or(|affinity| affinity.permits(&account.name, provider_of(account).as_deref()))
 }
 
+/// SDS7: refuse a launch whose LLM account a data source granted at launch
+/// does not allow, or that runs on ambient credentials (`account` is `None`)
+/// while such a source restricts accounts or providers: neither can be shown
+/// to satisfy the source (`disjoint-data-source-policy`).
+///
+/// # Errors
+///
+/// Naming the source and the account.
+pub fn refuse_account_outside_governance(
+    governing: &[ah_domain_types::DataSourceGovernance],
+    account: Option<&Account>,
+) -> Result<()> {
+    for governance in governing {
+        let permitted = match account {
+            Some(account) => {
+                governance.permits(Some(&account.name), provider_of(account).as_deref())
+            }
+            None => !governance.restricts(),
+        };
+        if !permitted {
+            anyhow::bail!(
+                "{}: the session is granted {}, which does not allow {}; choose an account it \
+                 allows with --account",
+                ah_domain_types::DISJOINT_DATA_SOURCE_POLICY_CODE,
+                governance.source,
+                account.map_or_else(
+                    || "a launch on ambient credentials".to_string(),
+                    |account| format!("the LLM account {}", account.name)
+                ),
+            );
+        }
+    }
+    Ok(())
+}
+
 /// Whether a session's persisted policy restricts anything (so ambient,
 /// unregistered credentials cannot stand in for a permitted account).
 pub fn persisted_restricts(persisted: Option<&SessionAccountAffinity>) -> bool {
     persisted.is_some_and(|affinity| {
         affinity.effective_allowed_accounts.is_some()
             || affinity.effective_allowed_providers.is_some()
+            // SDS7: a data source in the governing set that restricts
+            // accounts or providers restricts the session as well.
+            || affinity.governing_data_sources.iter().any(|source| source.restricts())
     })
 }
 
@@ -359,7 +424,97 @@ fn now_ms() -> u64 {
 mod tests {
     use super::*;
 
+    /// SDS7 on the remote LLM proxy launch path: the proxy host's account is
+    /// recorded through `record_remote_launch`, and the directories granted
+    /// at launch go with it. (a) A directory that allows the proxy host's
+    /// account joins the session's governing set together with the binding.
+    /// (b) A directory that excludes it makes the store refuse the binding,
+    /// leaving the row unbound with an empty governing set, and the launch
+    /// itself is refused (`refuse_account_outside_governance`, which runs
+    /// next on that path, where the credentials are the proxy's and not a
+    /// local account).
+    ///
+    /// No mocks: a real SQLite daemon database opened through
+    /// `LaunchAccountAffinity::open`, the production store and its gate.
+    /// Accounts, directories and session ids are invented.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn test_a_proxy_host_binding_carries_the_launch_directory_grants() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("daemon.sqlite");
+        let db = Database::open_sqlite_path(&path, &ah_local_db::PoolConfig::default())
+            .await
+            .expect("create the daemon database");
+        let store = SessionStore::for_database(&db, &TenantContext::default());
+        for id in ["sds7-remote-allowed", "sds7-remote-excluded"] {
+            store
+                .insert(&SessionRecord::new(id, "running", "2026-10-23T08:00:00Z"))
+                .await
+                .expect("insert the session row");
+        }
+        let directory = |accounts: &[&str]| ah_domain_types::DataSourceGovernance {
+            source: "directory:fixture-notes".to_string(),
+            allowed_providers: None,
+            allowed_accounts: Some(accounts.iter().map(|a| a.to_string()).collect()),
+        };
+
+        // (a) The directory allows the proxy host's account.
+        let allowing = vec![directory(&["claude:fixture-proxy-account"])];
+        let launch = LaunchAccountAffinity::open(Some(&path), Some("sds7-remote-allowed")).await;
+        let record = launch.record().await.expect("the row");
+        launch
+            .record_remote_launch(
+                &record,
+                "fixture-proxy-account",
+                AgentSoftware::Claude,
+                &allowing,
+            )
+            .await
+            .expect("the binding is recorded");
+        let row = store.get("sds7-remote-allowed").await.unwrap().expect("row");
+        assert_eq!(
+            row.associated_account.as_deref(),
+            Some("fixture-proxy-account")
+        );
+        assert_eq!(
+            row.governing_data_sources, allowing,
+            "the granted directory joins the governing set with the binding"
+        );
+
+        // (b) The directory excludes the proxy host's account.
+        let excluding = vec![directory(&["claude:fixture-home-account"])];
+        let launch = LaunchAccountAffinity::open(Some(&path), Some("sds7-remote-excluded")).await;
+        let record = launch.record().await.expect("the row");
+        let refused = launch
+            .record_remote_launch(
+                &record,
+                "fixture-proxy-account",
+                AgentSoftware::Claude,
+                &excluding,
+            )
+            .await
+            .expect_err("the store refuses the binding");
+        assert!(
+            refused.chain().any(|cause| matches!(
+                cause.downcast_ref::<ah_local_db::Error>(),
+                Some(ah_local_db::Error::DataSourcePolicy(_))
+            )),
+            "{refused:#}"
+        );
+        let row = store.get("sds7-remote-excluded").await.unwrap().expect("row");
+        assert_eq!(row.associated_account, None, "no binding is left behind");
+        assert!(row.governing_data_sources.is_empty());
+        // The launch on the proxy host's credentials is refused as well.
+        let launch_refusal =
+            refuse_account_outside_governance(&excluding, None).expect_err("the launch is refused");
+        assert!(
+            launch_refusal.to_string().contains("disjoint-data-source-policy"),
+            "{launch_refusal}"
+        );
+    }
+
     #[test]
+    #[serial_test::parallel(env)]
     fn launch_affinity_binds_first_launch_and_accumulates_history() {
         let account = Account::new("corp".to_string(), AgentSoftware::Claude);
         let first = launch_affinity(
@@ -383,5 +538,47 @@ mod tests {
         );
         assert!(persisted_permits(None, &other));
         assert!(!persisted_restricts(Some(&again)));
+    }
+
+    /// SDS7: a directory granted at launch narrows which accounts the launch
+    /// may run on (the persisted policy the account resolution honours), and a
+    /// launch outside it, or on ambient credentials, is refused.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn test_a_granted_directory_confines_the_launch_account() {
+        let allowed = Account::new("home-acct".to_string(), AgentSoftware::Claude);
+        let other = Account::new("work-acct".to_string(), AgentSoftware::Claude);
+        let governing = vec![ah_domain_types::DataSourceGovernance {
+            source: "directory:finance".to_string(),
+            allowed_providers: None,
+            allowed_accounts: Some(vec!["claude:home-acct".to_string()]),
+        }];
+        let persisted = SessionAccountAffinity {
+            governing_data_sources: governing.clone(),
+            ..Default::default()
+        };
+        assert!(persisted_permits(Some(&persisted), &allowed));
+        assert!(!persisted_permits(Some(&persisted), &other));
+        assert!(
+            persisted_restricts(Some(&persisted)),
+            "ambient credentials are refused"
+        );
+        refuse_account_outside_governance(&governing, Some(&allowed)).expect("allowed");
+        let refused = refuse_account_outside_governance(&governing, Some(&other))
+            .expect_err("outside the directory's accounts");
+        assert!(
+            refused.to_string().contains("disjoint-data-source-policy"),
+            "{refused}"
+        );
+        assert!(refuse_account_outside_governance(&governing, None).is_err());
+        // Negative control: an unrestricted directory admits ambient credentials.
+        let open = vec![ah_domain_types::DataSourceGovernance::unrestricted(
+            "directory:notes",
+        )];
+        refuse_account_outside_governance(&open, None).expect("unrestricted");
+        assert!(!persisted_restricts(Some(&SessionAccountAffinity {
+            governing_data_sources: open,
+            ..Default::default()
+        })));
     }
 }

@@ -618,6 +618,7 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
+    #[serial_test::parallel(env)]
     async fn inproc_runner_shutdown_joins_thread_and_cleans_runtime_files() {
         let tmp = tempfile::tempdir().expect("footprint runner tmpdir");
         let pid_file = tmp.path().join("daemon.pid");
@@ -657,6 +658,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn footprint_report_round_trips_through_serde() {
         let report = FootprintReport {
             cold: PhaseFootprint {

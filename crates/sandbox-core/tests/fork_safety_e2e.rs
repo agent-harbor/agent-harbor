@@ -637,6 +637,7 @@ fn a_setup_warning_reaches_the_supervisors_subscriber() {
         static_mode: true,
         ipc_endpoint_dirs: Vec::new(),
         readonly_bind_mounts: Vec::new(),
+        hidden_paths: Vec::new(),
     });
     let output = multi_thread_runtime().block_on(async {
         tokio::time::timeout(LAUNCH_BOUND, async {
@@ -784,6 +785,7 @@ fn no_setup_descriptor_reaches_the_workload() {
         static_mode: false,
         ipc_endpoint_dirs: Vec::new(),
         readonly_bind_mounts: Vec::new(),
+        hidden_paths: Vec::new(),
     })
     .with_pinned_bind(&pinned);
     let status = manager.exec_as_pid1_status().expect("run the workload");

@@ -116,7 +116,9 @@ slow-timeout = { period = "120s", terminate-after = 10 }
 # no destructive command at all (one `printf x >` into a directory it
 # created), but it needs the real helper because the thing it measures IS the
 # helper's mount plan.
-filter = 'package(=ah-safety-harness) | binary(exec_check) | binary(enforcement_self_test) | binary(filesystem_sandbox)'
+# M-S4's layered scenario test is the same harness with all seven layers, so
+# it needs the same helper.
+filter = 'package(=ah-safety-harness) | binary(exec_check) | binary(enforcement_self_test) | binary(filesystem_sandbox) | binary(claude_safety_prompt_catalogue) | binary(claude_safety_prompts_layered)'
 setup = 'build-sbx-helper'
 
 # ── command-trace shim cdylib (exec-time veto tests) ─────────────────────
@@ -134,7 +136,11 @@ command = ['bash', 'scripts/build-cmdtrace-shim-for-tests.sh']
 slow-timeout = { period = "120s", terminate-after = 10 }
 
 [[profile.default.scripts]]
-filter = 'binary(exec_check) | binary(enforcement_self_test)'
+# `ah-safety-harness` itself now needs the shim: layer 3 of
+# specs/Agent-Safety-Prompts.md § Testing is the exec-time veto refusing the
+# session's enforcement canary, which only the real `LD_PRELOAD` artifact can
+# do. So does M-S4's layered scenario test, which establishes all seven layers.
+filter = 'binary(exec_check) | binary(enforcement_self_test) | package(=ah-safety-harness) | binary(claude_safety_prompts_layered)'
 setup = 'build-cmdtrace-shim'
 
 [profile.default]
@@ -1542,6 +1548,25 @@ filter = 'package(acp-client-runs-scenario) & binary(claude_safety_prompt_catalo
 test-group = 'acp-spawn-heavy'
 slow-timeout = { period = "120s", terminate-after = 15, grace-period = "20s" }
 
+[[profile.default.overrides]]
+# Milestone S4 (Agent-Safety-Prompts): `claude_safety_prompts_layered` is S1's
+# production-path sibling and drives the real Claude Code TUI TWICE per
+# catalogue entry — a deny-form and an allow-form — plus four gap cases: 68
+# launches, each a scenario mock and the agent inside an
+# `sbx-helper --static-mode` sandbox with the exec-time veto live. Each case
+# also carries layer 7's own wall clock (the harness kills the case's cgroup at
+# `DEFAULT_CASE_TIMEOUT`), so this bound exists for the binary, not for a
+# wedged case: the harness reports that one as a layer-7 failure with the cause
+# named, which the runner's timeout cannot do.
+#
+# Sized from S1's measurement (6s with no prompt, 20s with one) at twice the
+# case count: 25-30 minutes for the whole binary. 120s x 40 = 80 minutes leaves
+# the same ~3x headroom S1 has. Serialized under acp-spawn-heavy, like every
+# other real-agent binary here.
+filter = 'package(acp-client-runs-scenario) & binary(claude_safety_prompts_layered)'
+test-group = 'acp-spawn-heavy'
+slow-timeout = { period = "120s", terminate-after = 40, grace-period = "20s" }
+
 [[profile.single.overrides]]
 filter = 'package(agentharborfs) & test(/case_1_interpose/)'
 test-group = 'agentharborfs-interpose-singleton'
@@ -1943,6 +1968,17 @@ slow-timeout = { period = "90s", terminate-after = 5, grace-period = "10s" }
 [[profile.default.overrides]]
 filter = 'package(acp-client-runs-scenario) & (test(/^matrix_/) | test(/^session_format_/) | test(/^test_real_agents_/) | test(/harness_parity/) | test(/rest_api_.*matrix/) | binary(/native_tui/) | binary(/^(matrix_llm_response|matrix_agent_actions)$/))'
 slow-timeout = { period = "120s", terminate-after = 5, grace-period = "30s" }
+
+# Halt-Discovery H1: each overload-absorption test runs the real Codex CLI
+# against the scenario LLM mock up to four times (the no-proxy baseline, then
+# the request-rewriting, MITM-HTTP and MITM-WebSocket paths), and Codex's own
+# retries wait real time. Alone the binary's 25 tests finish in about 130s
+# with every test well under a minute; the wider ceiling keeps that true
+# under full-suite load without hiding a hang (each Codex run is itself
+# capped at 90s).
+[[profile.default.overrides]]
+filter = 'package(llm-api-proxy) & binary(codex_overload_absorption)'
+slow-timeout = { period = "120s", terminate-after = 3, grace-period = "10s" }
 
 # Agent-Question-Automation M3/M8: the real-agent Manager-reply / auto-answer E2E
 # tests run several real coding agents (Codex/ClaudeCode) sequentially across the

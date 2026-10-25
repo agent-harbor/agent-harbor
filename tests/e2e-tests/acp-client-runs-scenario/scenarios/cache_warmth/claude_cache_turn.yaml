@@ -1,0 +1,21 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# Inbox Prioritization M2: one Claude Code turn whose response bills a
+# prompt-cache write, as the Anthropic API does when it stores the prefix the
+# request marked with `cache_control`. Driven by
+# `tests/e2e-tests/acp-client-runs-scenario/tests/rest_cache_warmth.rs`, which
+# reads the REST server's `cacheWarmth` estimate of the session afterwards.
+name: cache_warmth_claude_turn
+timeline:
+  - userInputs:
+      - relativeTime: 0
+        input: 'CACHE-WARMTH-TURN-1'
+  - llmResponse:
+      - assistant:
+          - relativeTime: 10
+            content: 'WARMTH-ANSWER-1'
+      - usage:
+          inputTokens: 24
+          outputTokens: 8
+          cacheWrite5mTokens: 30000

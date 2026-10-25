@@ -29,6 +29,13 @@ use tempfile::TempDir;
 
 static LOG_COUNTER: AtomicUsize = AtomicUsize::new(0);
 
+/// These are the native desktop-session tests (Agent Harbor's own sway
+/// bootstrap, its `mock` backend, Appium endpoints): they select the native
+/// substrate explicitly, because GuiAssert is the Linux default (GA5a) and
+/// refuses the `mock` backend. The GuiAssert session tests are
+/// `desktop_guiassert_routing.rs`.
+const NATIVE: (&str, &str) = ("AH_DESKTOP_SUBSTRATE", "native");
+
 struct TestEnv {
     _tmp: TempDir,
     runtime_dir: PathBuf,
@@ -74,6 +81,7 @@ impl TestEnv {
             .env("AH_HOME", &self.ah_home)
             .env("AH_DAEMON_DB_PATH", self.ah_home.join("daemon.sqlite"))
             .env("AH_DESKTOP_SESSION_BACKEND", "mock")
+            .env(NATIVE.0, NATIVE.1)
             .env_remove("AH_DESKTOP_SESSION");
         cmd
     }
@@ -84,6 +92,7 @@ impl TestEnv {
             .env("AH_HOME", &self.ah_home)
             .env("AH_DAEMON_DB_PATH", self.ah_home.join("daemon.sqlite"))
             .env_remove("AH_DESKTOP_SESSION_BACKEND")
+            .env(NATIVE.0, NATIVE.1)
             .env_remove("AH_DESKTOP_SESSION");
         cmd
     }
@@ -154,6 +163,7 @@ impl TestEnv {
             .env("AH_BIN", &self.ah_bin)
             .env("AH_AUTOMATION_SESSIONS_DIR", &self.runtime_dir)
             .env("AH_DESKTOP_SESSION_BACKEND", "mock")
+            .env(NATIVE.0, NATIVE.1)
             .env_remove("AH_DESKTOP_SESSION")
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());

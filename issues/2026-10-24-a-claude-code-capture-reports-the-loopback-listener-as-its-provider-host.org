@@ -1,0 +1,39 @@
+#+TITLE: A Claude Code capture reports the loopback listener as its provider host
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-24
+  :observed_in: agent-harbor @ 0edc309dc11 plus the uncommitted M2 work of the Inbox Prioritization plan (e2e run of =e2e_rest_cache_warmth_follows_captured_turns=)
+  :area: crates/ah-cli/src/agent_launchers.rs (=append_loopback_mitm_route=, the =ANTHROPIC_BASE_URL={mitm_url}= child-env template); crates/llm-api-proxy/src/mitm.rs (=LlmApiCallData.provider_host= from =capture.origin_host=)
+  :END:
+
+* Observed
+
+  A transparently captured Claude Code launch is pointed at the capture's loopback
+  listener (=ANTHROPIC_BASE_URL={mitm_url}=), and its =api.anthropic.com= route is copied
+  to a =127.0.0.1= route. The listener records the request's =Host= header as the
+  capture's origin host, so every captured request reaches the session as an =LlmRequest=
+  whose =capture.providerHost= is =127.0.0.1=, not =api.anthropic.com=. In the run named
+  above, =request-capture/captures.ndjson= held
+  ={"origin_host":"127.0.0.1","upstream_url":"http://127.0.0.1:<mock>/v1/messages?beta=true",...}=.
+
+* Expected
+
+  [[file:../specs/LLM-Request-Capture.md][LLM-Request-Capture.md]] and the contract's
+  =SessionLlmRequestCapture.provider_host=: "The provider host the request was captured for
+  (=api.anthropic.com=)". The cost reports and the prompt-cache warmth estimate
+  ([[file:../specs/Inbox-Prioritization.md][Inbox-Prioritization.md]] § "Surface
+  identification") identify the provider by it.
+
+* Workaround in place
+
+  The REST server's warmth tracker (=crates/ah-rest-server/src/cache_warmth.rs=,
+  =is_loopback_mitm_alias=) reads a bare loopback provider host as Agent Harbor's own
+  listener and falls back to the session's configured or agent provider host.
+
+* Suggested direction
+
+  Carry the provider the loopback route stands for in the route itself (for example
+  =127.0.0.1=<upstream>,backend=<backend>,provider=api.anthropic.com=) and report it as
+  =provider_host= when the request arrived on the alias.
