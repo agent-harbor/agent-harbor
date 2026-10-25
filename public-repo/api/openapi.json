@@ -5951,6 +5951,109 @@
           }
         }
       },
+      "EndpointApproval": {
+        "type": "object",
+        "description": "A pending operation on an authenticated endpoint.",
+        "required": [
+          "id",
+          "sessionId",
+          "source",
+          "protocol",
+          "operation",
+          "readOnly"
+        ],
+        "properties": {
+          "id": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Request id, unique within the session.",
+            "minimum": 0
+          },
+          "operation": {
+            "type": "string",
+            "description": "The operation's canonical text: a SQL statement without comments, an\nHTTP request's `METHOD /path`, or a gRPC method path."
+          },
+          "protocol": {
+            "type": "string",
+            "description": "`postgres`, `http` or `grpc`."
+          },
+          "readOnly": {
+            "type": "boolean",
+            "description": "Whether the broker classified the operation as read-only (a gRPC call\nnever is: the protocol does not say)."
+          },
+          "sessionId": {
+            "type": "string",
+            "description": "The session asking."
+          },
+          "source": {
+            "type": "string",
+            "description": "The endpoint source (`endpoint:<name>`)."
+          }
+        }
+      },
+      "EndpointApprovalListResponse": {
+        "type": "object",
+        "description": "Response body for `GET /api/v1/sessions/{id}/endpoint-approvals`.",
+        "required": [
+          "items"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/EndpointApproval"
+            },
+            "description": "Pending requests, ordered by id."
+          }
+        }
+      },
+      "EndpointDecision": {
+        "oneOf": [
+          {
+            "type": "object",
+            "required": [
+              "action"
+            ],
+            "properties": {
+              "action": {
+                "type": "string",
+                "enum": [
+                  "allow"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "action"
+            ],
+            "properties": {
+              "action": {
+                "type": "string",
+                "enum": [
+                  "allow-for-session"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "action"
+            ],
+            "properties": {
+              "action": {
+                "type": "string",
+                "enum": [
+                  "deny"
+                ]
+              }
+            }
+          }
+        ],
+        "description": "A human's answer to a pending endpoint operation."
+      },
       "EnrollFactor": {
         "type": "string",
         "description": "A hard-credential factor AH enrolls so it can re-authenticate unattended.",
@@ -11916,6 +12019,39 @@
           }
         }
       },
+      "ResolveEndpointApprovalRequest": {
+        "type": "object",
+        "description": "Request body for\n`POST /api/v1/sessions/{id}/endpoint-approvals/{rid}/decision`.",
+        "required": [
+          "decision"
+        ],
+        "properties": {
+          "decision": {
+            "$ref": "#/components/schemas/EndpointDecision",
+            "description": "The decision."
+          }
+        }
+      },
+      "ResolveEndpointApprovalResponse": {
+        "type": "object",
+        "description": "Response body for the endpoint-approval decision route.",
+        "required": [
+          "id",
+          "resolved"
+        ],
+        "properties": {
+          "id": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The request id.",
+            "minimum": 0
+          },
+          "resolved": {
+            "type": "boolean",
+            "description": "Whether a pending request with this id was resolved."
+          }
+        }
+      },
       "ResolvePathRequest": {
         "type": "object",
         "description": "Request body for the on-demand fallback endpoint\n`POST /api/v1/sessions/{id}/resolve-path` (for manually selected text).\n\nThe broker forwards this to the executor that owns the workspace; the\nexecutor resolves it with the same index behind `list_session_files`\n(`specs/Click-To-Open-File.md` §Transport).",
@@ -16867,6 +17003,13 @@
               "null"
             ],
             "format": "double"
+          },
+          "format": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`ahr` answers with the session's `events.ahr` exactly as the server\nstores it ([`SESSION_RECORDING_AHR_CONTENT_TYPE`]), the input an AHR\nimport resumes from (Fleet-Session-Archive.md §5). Absent: the JSON\nplayback document. `startTime` and `endTime` do not apply to `ahr`."
           },
           "startTime": {
             "type": [

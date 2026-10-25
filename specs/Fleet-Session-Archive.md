@@ -45,7 +45,7 @@ so the body is in the session that opened the PR.
 | Server: imported-session registration + recording upload               | ✓      | FSA4                                                        |
 | Server: full-content session index and `GET /api/v1/search/sessions`   | ☐      | Planned (FSA5)                                              |
 | Bulk and incremental import from a host (`ah session import --upload`) | ☐      | Planned (FSA6)                                              |
-| Resume an archived session on any executor (`resume-ahr`)              | ☐      | Planned (FSA7)                                              |
+| Resume an archived session on any executor (`resume-ahr`)              | ☐      | In progress (FSA7): this executor only; see §5              |
 | Resume a native session in place on the executor that holds it         | ☐      | Planned (FSA7b)                                             |
 | Fleet backfill and periodic import                                     | ☐      | Planned (FSA8)                                              |
 
@@ -647,21 +647,90 @@ session.
 ## 5. Resume
 
 - **Archived session on any executor:**
-  `ah session resume <server-session-id> --agent claude-code|codex [--executor <e>]`.
+  `ah session resume <server-session-id> --agent claude-code|codex [--executor local]`.
   It fetches the AHR and writes a native session for the target agent
   through its `AgentSessionWriter`. Claude Code and Codex use the import
   mode `native`; the other agents use `structured_context`.
   `AhrImportCapability` is the contract of Agent-Session-Supervision.md
-  §7.3; the code has its mode enum (`AhrImportMode`) but no capability type
-  yet. The agent is then launched with its resume flag, under
-  `ah agent record`, so the continuation is recorded as a new session
-  linked by `continues_from`.
+  §7.3 (`crates/ah-agents/src/ahr_import.rs`). The agent is then launched
+  with its resume flag, under `ah agent record`, so the continuation is
+  recorded as a new session linked by `continues_from`. Built in FSA7:
+  1. **Fetch.** `GET /api/v1/sessions/{id}/recording?format=ahr` answers the
+     session's `events.ahr` byte for byte (`application/vnd.ah.ahr`), read
+     under the session's events lock after flushing its writer, so the copy
+     ends at a block boundary. `404` names the session when it is not the
+     tenant's, and says when it has no recording; any other `format` is
+     `400`. The JSON playback document stays the default.
+  2. **Read.** The AHR is read into an `ObservedEventTimeline` by the reader
+     `ah session export` uses. A `ToolResult` completes the `ToolUse` whose
+     `tool_execution_id` it carries, so the writer emits the call with its
+     output; a result whose call is not in the recording is kept on its own.
+     A `Thought` is thinking only when its `reasoning` is the recorder's
+     `session-file:thinking` marker, and otherwise assistant text. The
+     import's session information gives the native session id and cwd, and
+     its raw native records are not written to the target. The read reports
+     its coverage: the agent events read, the covered AHR sequence (the
+     highest `event_idx`), the paired and unpaired results, the raw native
+     records, and the `SessionEvent` types that map to no timeline event. The
+     import is lossless only when nothing was left out.
+  3. **Write.** The session gets a fresh native id (`--session-id` in
+     `resume-ahr` overrides it), so it never takes the id the original has in
+     some store, and is installed without replacing anything:
+     `$CLAUDE_CONFIG_DIR/projects/<slug>/<id>.jsonl` (an id taken anywhere in
+     the store is refused) or `$CODEX_HOME/sessions/YYYY/MM/DD/rollout-<ts>-<thread>.jsonl`
+     (a thread with a rollout under any date is refused), written to an
+     owner-only temporary file and moved into place. The working directory is
+     `--cwd`, else the recording's, and must exist on this executor unless
+     `--allow-missing-cwd`. The version stamped is the installed agent's, as
+     for `ah session migrate`.
+  4. **Launch.** This executable's `ah agent record --headless` runs the
+     agent's resume in the session's cwd: `claude --resume <id> [prompt]` or
+     `codex resume <thread> [prompt]`, and with `--non-interactive` one turn
+     of `claude -p --resume <id> <prompt>` or
+     `codex exec resume <thread> <prompt>`. The agent's store variable is
+     passed to the recorder too. `--no-launch` stops after the write and
+     prints the resume command.
+  5. **Register.** After the run, `POST /api/v1/sessions/{id}/continuations`
+     registers the continuation: a new `sessions` row with
+     `continues_from = {id}`, the terminal status of the run (`completed`, or
+     `failed` when the agent failed), the agent, version and cwd, no
+     placement and an empty-prompt `task_launch_params` row, in one signed
+     tenant transaction of the request's tenant. `{id}` must be a session of
+     that tenant (`404` naming it otherwise). The route takes the caller's
+     ordinary credentials in both deployment modes: whoever may read the
+     session may continue it. The continuation is registered after the run,
+     never as `queued` or `running`, because no executor must claim it and
+     nothing must relaunch it. Its recording is then uploaded through the
+     standard `recording/append` (frames numbered from 1) and
+     `recording/finalize` routes. When the registration or upload fails, the
+     local recording is kept and its path is printed.
+  - **Executor targeting.** `--executor <e>` names the executor on which
+    the native session is written and the agent runs; this is part of FSA7.
+    Resuming on a _different_ executor than the one running the command
+    needs a server-to-executor request over the enrollment control channel
+    (`PullRpcRequest`) that fetches the AHR, writes the session and launches
+    the agent there. That request is not yet built (FSA7 follow-up). Until
+    it is, `--executor local` (this machine, the default) is the only value
+    accepted, and any other is refused with an error that says to run the
+    command on that executor.
+  - **The continuation's recording** must hold the continuation's turns as
+    conversation events, like any recorded session. As built so far it is
+    the terminal recording `ah agent record` makes, plus its session
+    metadata: the recorder's session-file watcher does not follow a native
+    transcript that existed before the agent started (`recorder_ingest.rs`,
+    the pre-spawn baseline), and a resumed session's transcript always
+    does. Recording those turns is not yet built (FSA7 follow-up).
   - `ah session resume <id>` already exists: it resumes an Agent Harbor
     session through `POST /api/v1/sessions/{id}/resume`. FSA7 adds
-    `--agent` and `--executor` to that command rather than adding a new one.
-  - `ah session resume-ahr` is the local form of the same operation. Today
-    it is a stub that only reports that local resume is not implemented
-    (FSA7).
+    `--agent` and `--executor` to that command rather than adding a new one;
+    without `--agent` it behaves as before.
+  - `ah session resume-ahr <AHR> --agent <agent>` is the local form of the
+    same operation, for an AHR file on this machine: steps 2 to 4, and no
+    registration (the continuation's recording is written beside the AHR, or
+    to `--record-to`). It takes every agent with a capability: for a
+    `structured_context` agent (goose, opencode, Gemini CLI, Qwen Code, Grok
+    Build) it writes the agent's session file to `--output` and launches
+    nothing. `ah session resume --agent` takes only the two `native` agents.
 - **Native session in place:** `ah session resume --native <agent>:<native-id> --executor <e>`.
   It asks executor `e` over the enrollment control channel to run the
   agent's own resume (`claude --resume`, `codex resume`) in the session's
@@ -1029,8 +1098,21 @@ names what does not exist yet and the milestone that builds it.
   route `handlers::sessions::resume_session`; `ah agent record` is
   `ah_tui::record::RecordArgs`. The enrollment control channel is
   `PullRpcRequest` in `crates/ah-executor-control-proto/src/lib.rs`.
-  _Not there:_ `resume-ahr` (FSA7), `--agent`/`--executor` on
-  `ah session resume` (FSA7), `--native` and its executor request (FSA7b).
+  Archived resume (FSA7): `ahr_import_capability` in
+  `crates/ah-agents/src/ahr_import.rs`; `CodexSessionStore` in
+  `crates/ah-agents/src/codex_session/session_store.rs` beside
+  `ClaudeSessionStore` (`claude_code/session_store.rs`); the AHR reader
+  `ahr_events_to_timeline_with_coverage` and `AhrReadCoverage` in
+  `crates/ah-cli/src/session_file_cmd.rs`; `resume-ahr` and the `--agent`
+  form of `ah session resume` in `crates/ah-cli/src/session_resume_archived.rs`;
+  the raw download in `handlers::sessions::download_session_recording`
+  (`AhrEventWriterRegistry::read_session_file`); the continuation route
+  `handlers::session_continuation::register_continuation` with
+  `SessionContinuationRequest` / `SessionContinuationResponse` in
+  `crates/ah-rest-api-contract/src/recording.rs`. _Not there:_ the
+  server-to-executor request that resumes an archived session on another
+  executor and the recording of a continuation's turns (both FSA7), and
+  `--native` and its executor request (FSA7b).
 
 ## 8. Open Questions
 

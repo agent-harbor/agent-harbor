@@ -21,7 +21,10 @@ records the fact in the store: `llm-proxy-store.json` (mode `0600`),
 ```
 
 A store whose marker names this host's own vault device is a **proxy
-store**. The marker is the one addition this design makes, and the smallest
+store**. The proxy host therefore has to be an enrolled device of the vault;
+a host that holds the vault only as a copied `vault/umk.json` becomes one
+with `ah credentials device enroll`
+([§ The proxy host's vault device](#the-proxy-hosts-vault-device), Q49). The marker is the one addition this design makes, and the smallest
 one that works: no existing configuration on the `ah` side says that a
 credential store serves a proxy (`serve-remote` is configured by its own
 flags only), and asking the server from every `add` and `import` would put a
@@ -59,7 +62,11 @@ codex work` on the proxy host. The login exists nowhere else. Because the
   a vault) is handed over by a plain `push` too, because sealing it under
   the UMK again would give every device a copy. A login that was never
   opted in is skipped as today, with a note that `--include-rotating` hands
-  it over. For each login it hands over, `push`
+  it over. With no such registration, `--include-rotating` refuses the
+  login instead of sealing it for every device (§ Sync of held logins, Q50).
+  The device's roster must list the proxy host's device
+  ([§ The proxy host's vault device](#the-proxy-hosts-vault-device)). For
+  each login it hands over, `push`
   1. refuses while an Agent Harbor session that uses the account is running
      on the device (the daemon's session registry counts it live; the agent
      holds the token in memory and could refresh it);
@@ -139,6 +146,52 @@ device from reviving a retired copy of the removed login; a later login
 under the same name replaces it. The proxy stops serving the account on its
 next connection and pushes `held_accounts` without it.
 
+## The proxy host's vault device
+
+Custody needs the proxy host to be an **enrolled device** of the vault: the
+store marker names its device id (`vault/this-device.json`), a handover is
+sealed to its device key, and only a device whose roster lists it can hand a
+login over (the roster entry carries the X25519 public key the handover is
+wrapped to). A device learns another device's key only from an approval:
+`ah credentials device approve` adds the new device to the approver's roster,
+and the new device receives that roster in its grant. Rosters are not
+synced otherwise.
+
+The one supported way for a host to become a device is `ah credentials
+device enroll`, approved on an enrolled device (Q49). That includes a host
+whose vault came as a **copy of another device's `vault/umk.json`** (copied by
+hand, or by an older setup). Such a host holds the vault key but has no
+device record of its own, so `serve-remote` writes no store marker and `pull`
+cannot open a handover. On it, `device enroll`:
+
+1. says that the host holds a copy of the vault (its fingerprint) and is not
+   one of its devices;
+2. posts the enrollment request exactly as on a new host and waits for the
+   approval (`device approve <FINGERPRINT>` on an enrolled device, typically
+   the device that will hand logins over, so that its roster lists the
+   proxy host);
+3. accepts only a grant **of the vault the copy belongs to** (the grant's
+   identity public keys equal those of the copied `umk.json`, as if
+   `--vault-fingerprint` named it); a grant of another vault is refused before
+   anything is written, the request is removed from the relay and the copy
+   stays as it was;
+4. joins: the copied `umk.json` is replaced by this device's own wrapping of
+   the grant's UMK under the passphrase given now (`--passphrase`,
+   `AH_VAULT_PASSPHRASE` or a prompt), and the device record and the
+   grant's roster are written. The sealed objects, an existing sync ledger
+   (`vault/sync-state.toml`) and the credential registry are kept; then it
+   pulls as on a new host.
+
+A host that already has a device record is refused as before (`ah
+credentials unlock` opens its vault). The approval on the trusted device is
+the confirmation; there is no other flag. After the enrollment the next
+`serve-remote` start marks the store, and the proxy's registration names the
+new device.
+
+A separate `AH_HOME` for the proxy's store, enrolled as a device of its own
+(the interim layout of the first fleet deployment), is not required, and it
+remains valid: it is a proxy store of its own device like any other.
+
 ## Retiring the other copies
 
 A copy is found by the SHA-256 of its refresh token, recorded when custody
@@ -209,6 +262,27 @@ launch:
   when the device has a Codex ChatGPT or Grok OIDC login to seal; when it
   cannot be read, those logins are skipped with the reason and the rest of
   the push proceeds.
+- **`push` never seals a rotating login for every device** (Q50). A
+  rotating login (`credential_kind` `rotating-token` or `browser-session`,
+  or a payload whose provider rotates refresh tokens) that has no vault
+  object yet (a tombstone of a removed or handed-over account under the same
+  name does not count: the login stored since is a new one) is sealed only
+  as a handover to the single custodian, the proxy
+  store of § How a login reaches the proxy host. `--include-rotating` is the
+  request to hand such logins over; it never means "seal for the fleet".
+  When there is no handover target (the server has no proxy registration, it
+  names another vault's proxy, it names this device, or it cannot be read)
+  or the login is not one the proxy can hold, `push --include-rotating`
+  **refuses** the login: nothing is sealed or uploaded for it, the local copy
+  is left as it was, and it is reported with the outcome `refused` and the
+  reason `rotating_login_has_no_custodian`, naming `ah credentials add` on
+  the proxy host. As every policy refusal, it does not make the command exit
+  non-zero (the rest of the push proceeds). Without `--include-rotating` such
+  a login is skipped ("not yet opted into sync"), as before. A rotating
+  login that already has a vault object (sealed by `add` or `mint` on a
+  device with a vault, [Credential-Minting-and-Sync.md](Credential-Minting-and-Sync.md)
+  § Minting or adding a rotating login) is handed over when there is a
+  target and otherwise re-sealed as before; that opt-in is unchanged here.
 - **Names match within one vault only.** `held_accounts` names accounts by
   agent and account name, and account names are a namespace of one vault
   (the vault object id is derived from them). A device compares names only
@@ -260,11 +334,37 @@ simulated providers these tests share
   custody, leaves tombstones and serves the login. `add` and `import` on a
   proxy store take custody directly; `import` without a terminal changes
   nothing.
+- **Q49. A copied vault becomes a device.** A host holding only a copy of
+  another device's `umk.json` enrolls with `ah credentials device enroll`
+  approved by an enrolled device: it gets its own device record (the id a
+  proxy store marker names), the approver's roster lists it, the copied key
+  file is replaced by its own wrapping under its own passphrase, and it
+  pulls; a host holding a copy of another vault refuses that vault's grant
+  and keeps its copy (`crates/ah-cli/tests/fleet_credentials_m7.rs`,
+  `test_host_with_a_copied_vault_enrolls_as_a_device`; the vault rules in
+  `crates/ah-vault/tests/join_and_projection.rs`,
+  `a_host_holding_a_copied_vault_joins_that_vault`,
+  `a_host_holding_a_copied_vault_refuses_a_grant_of_another_vault`).
+- **Q50. No rotating login without a custodian.** `push --include-rotating`
+  on a device whose server's proxy registration names another vault's proxy
+  refuses a Codex ChatGPT login with `rotating_login_has_no_custodian`,
+  uploads nothing and seals nothing
+  (`include_rotating_never_seals_a_rotating_login_without_a_custodian`);
+  with no registration at all, Codex and grok imports are refused the same
+  way (`crates/ah-cli/tests/vault_sync_e2e.rs`,
+  `e2e_imported_rotating_logins_never_fan_out_without_a_custodian`;
+  `crates/ah-cli/tests/credentials_sync_policy_m21.rs`); the reconcile
+  refuses a rotating Claude Code login and still re-seals one that `add`
+  sealed (`vault_bridge.rs`,
+  `reconcile_never_fans_out_a_rotating_credential_that_was_not_opted_in`),
+  and a tombstone under the login's name is no opt-in
+  (`a_tombstone_does_not_opt_a_rotating_login_into_sync`).
+  Each of these sealed the login for every device before Q50.
 
 ## Decisions
 
 Resolved open questions of this part. The index of every decision
-(Q1-Q32) is in [Remote-LLM-Proxy.md § Decisions](Remote-LLM-Proxy.md#decisions).
+(Q1-Q52) is in [Remote-LLM-Proxy.md § Decisions](Remote-LLM-Proxy.md#decisions).
 
 - **How a login reaches the proxy host.**
 
@@ -330,3 +430,58 @@ credentials remove`. Moving custody to another proxy host is the same
   is never projected into an AH-managed agent home, because the agent there
   would refresh it too. Sessions on the proxy host use the proxy like any
   device (`[llm-proxy] url` pointing at it).
+
+- **How a host whose vault is a copied `umk.json` becomes the proxy's vault
+  device.** The first fleet deployment's proxy host had its vault as a copy of
+  another device's `vault/umk.json`. `ah credentials device enroll` refused it
+  ("already has a vault"), and nothing else defined how it could become the
+  enrolled device custody needs; the interim workaround was a separate
+  `AH_HOME` enrolled as a device of its own.
+
+  _Resolved (Q49, 2026-10-25):_ `ah credentials device enroll` accepts a host
+  that holds a vault without a device record of its own, and runs the
+  ordinary approval flow: an enrolled device approves the request by
+  fingerprint, the grant must be of the vault the copy belongs to (anything
+  else is refused before anything is written), and the join replaces the
+  copied `umk.json` with this device's own wrapping, keeping the sealed
+  objects, the sync ledger and the registry. No new flag. A separate
+  `AH_HOME` is not needed and stays valid
+  ([§ The proxy host's vault device](#the-proxy-hosts-vault-device)).
+
+  _Rationale._ The host already holds the UMK, so it could authorize itself:
+  wrap the UMK to a fresh device key and add itself to its own roster. That
+  would not make custody work, because a device can hand a login over only
+  to a device in its **own** roster, and rosters change only by an approval
+  (there is no roster sync); no other device would learn the self-made
+  device's key. The approval by the handing-over device is therefore needed
+  anyway, and with it the copied host is enrolled exactly like a new one.
+  Blessing the separate `AH_HOME` instead would make every proxy host carry
+  two Agent Harbor homes and would leave the copied vault, which is a
+  vault-key holder outside the device roster, in place.
+
+- **`push --include-rotating` without a handover target.** With no proxy
+  registration of this vault, `push --include-rotating` sealed a rotating
+  login under the UMK, so every device of the vault could pull it; two
+  holders of one rotating refresh token invalidate each other at the first
+  refresh (the refresh-token reuse incident of 18 Oct).
+
+  _Resolved (Q50, 2026-10-25):_ `push` never seals a rotating login that has
+  no vault object for every device. `--include-rotating` hands it over to
+  the proxy store (unchanged); with no handover target, or for a login the
+  proxy cannot hold, it is refused (`refused`,
+  `rotating_login_has_no_custodian`): nothing is sealed or uploaded and the
+  local copy is unchanged; the push of the other credentials proceeds and
+  the exit status is that of the rest, as for every policy refusal
+  ([§ Sync of held logins](#sync-of-held-logins)).
+
+  _Rationale._ Refusing is the only behaviour that cannot produce a second
+  holder: "seal only to the custodian" is the handover, which already
+  applies when a custodian exists, and without one there is nobody to seal
+  to. A refusal rather than an error keeps a bulk push (the other
+  credentials of the device) working, matching how the sync policy reports
+  a device-bound session. The opt-in of a rotating login sealed by `add` or
+  `mint` on a vault-enrolled device is a separate rule of
+  [Credential-Minting-and-Sync.md](Credential-Minting-and-Sync.md) and is
+  not changed by this decision. Without a proxy host of the vault, a plain
+  `push` still uploads such a login for every device; that stays open as
+  [Remote-LLM-Proxy-Coverage.md](Remote-LLM-Proxy-Coverage.md) G15.

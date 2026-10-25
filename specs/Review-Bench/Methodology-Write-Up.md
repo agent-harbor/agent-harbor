@@ -15,29 +15,33 @@ for the version a snapshot was computed under:
 - **that the operator board does not rest on a formal benchmark**, what that
   costs a reader, and the operator's reasons
   ([Data sources § The criticism](Data-Sources.md#the-criticism-and-the-operators-reasons));
-- how reviewers were assigned (rotated, panel or operator-chosen), and what
+- how reviewers were assigned (rotated or operator-chosen), and what
   operator-chosen assignment confounds;
-- the review plans and prompts measured, and how panel runs keep inputs
-  identical;
+- the review plans and prompts measured, and how slots of one role are shown
+  to have faced the same inputs;
 - the adjudication: the review supervisor as judge, the definitions of valid
   and invalid and the decision vocabulary (in full) with its version, how
   duplicates and undecided findings are treated and why
   ([Adjudication](Adjudication.md)), and the supervisor checks: blinding, the
-  mechanical re-run, the relatedness measure and rotation, replays, planted
-  findings and canaries, check judges, later outcomes, and the role of
-  optional gold labels;
+  mechanical re-run, the randomized presentation order, the randomized
+  family-match effect and what was done about it, later outcomes, and the
+  role of optional gold labels;
+- **that measurement spends no tokens of its own**, the checks that principle
+  rules out, and what their absence costs a reader
+  ([Rejected for now](Rejected-For-Now.md));
+- the match comparisons: the grading scale and its wording, how ratings are
+  fitted, and why defects found later are not attributed to earlier reviews
+  ([Match ratings](Match-Ratings.md));
 - **that adjudication is fully automated**, and what that cannot settle
   ([Literature § Limits](Literature.md#limits-this-design-cannot-remove));
 - the scoring: every formula, $\lambda$ and the range over which the
-  orderings hold, the corrections, the bootstrap, the thresholds for
+  orderings hold, the bootstrap, the thresholds for
   `insufficient` and `degraded`, and the ordering rule;
 - the measured quality of each supervisor configuration for that version:
   its check results and undecided rates;
 - the [integrity rules](Leaderboards.md#integrity-rules), and for the global
   board the noise sources it cannot remove;
-- a changelog: what changed between methodology versions and why. Retired
-  held-out splits, check-judge prompts and canaries are attached when they
-  retire.
+- a changelog: what changed between methodology versions and why.
 
 Each snapshot records the methodology version it was computed under. A board
 page shows that version beside the link. A change that affects scores (decision

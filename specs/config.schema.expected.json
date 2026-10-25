@@ -83,8 +83,25 @@
               "null"
             ]
           },
+          "allow-dynamic": {
+            "description": "Let a human approve an operation outside the allowlist (default `false`). Inspectable endpoints only.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
           "allowed-accounts": {
             "description": "The LLM accounts the source's content may reach (`personal`, `claude:personal`, `custom:<id>`). Absent: unrestricted.",
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "allowed-operations": {
+            "description": "Glob allowlist of the operations admitted without approval. Inspectable endpoints only.",
             "items": {
               "type": "string"
             },
@@ -100,6 +117,20 @@
             },
             "type": [
               "array",
+              "null"
+            ]
+          },
+          "auth-header": {
+            "description": "For `http` and `grpc` endpoints: the header that carries the credential (default `authorization`).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "credential": {
+            "description": "The credential the broker presents upstream, as a reference (`vault:<name>`), never a value. Endpoints only.",
+            "type": [
+              "string",
               "null"
             ]
           },
@@ -124,6 +155,21 @@
           },
           "path": {
             "description": "A directory source's path (`~` is the home directory). Directories only, and only from the user's own layers.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "protocol": {
+            "description": "An endpoint's protocol (`postgres`, `http`, `grpc`, `tls`). Endpoints only, and only from the user's own layers.",
+            "enum": [
+              "postgres",
+              "mysql",
+              "redis",
+              "http",
+              "grpc",
+              "tls"
+            ],
             "type": [
               "string",
               "null"
@@ -154,6 +200,15 @@
                 ],
                 "description": "Content bytes served per hour (`\"2MiB\"` or a bare integer)."
               },
+              "rows-per-hour": {
+                "description": "Result rows an agent session reads from a `postgres` endpoint per hour. Endpoints only.",
+                "format": "uint64",
+                "minimum": 0.0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
               "sessions-per-hour": {
                 "description": "Session transcripts fetched per hour.",
                 "format": "uint64",
@@ -175,6 +230,38 @@
             },
             "type": [
               "object",
+              "null"
+            ]
+          },
+          "read-only": {
+            "description": "Refuse every operation that may write (default `true`). Inspectable endpoints only (not `tls`).",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "upstream": {
+            "description": "Where an endpoint's broker connects, never a credential. Endpoints only, and only from the user's own layers.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "upstream-ca": {
+            "description": "An extra trust anchor (absolute path to a PEM file) for the upstream's certificate. Endpoints only.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "upstream-tls": {
+            "description": "TLS on the broker's upstream connection. Endpoints only.",
+            "enum": [
+              "verify",
+              "disable"
+            ],
+            "type": [
+              "string",
               "null"
             ]
           },

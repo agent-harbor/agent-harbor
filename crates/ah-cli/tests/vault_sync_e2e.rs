@@ -622,11 +622,14 @@ fn pushed_ids(report: &Value) -> Vec<String> {
 /// `ah credentials import` of an OAuth login whose provider rotates refresh
 /// tokens (Codex's ChatGPT login, `grok login`) records it as a rotating
 /// credential and does not seal it, even when the device has a vault. A plain
-/// `push` therefore leaves it on the device, and `push --include-rotating`
-/// uploads it. Two machines refreshing one such token can invalidate it
-/// (refresh-token reuse detection), so syncing it must be an explicit choice.
+/// `push` therefore leaves it on the device. Two machines refreshing one such
+/// token invalidate it (refresh-token reuse detection), so it is never sealed
+/// for every device: `push --include-rotating` hands it over to the LLM proxy
+/// host only, and with no proxy registered (this relay has none) it refuses it
+/// with `rotating_login_has_no_custodian` and uploads nothing (decision Q50;
+/// before, it sealed both logins under the UMK for every device).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn e2e_imported_rotating_logins_stay_local_until_include_rotating() {
+async fn e2e_imported_rotating_logins_never_fan_out_without_a_custodian() {
     let log = bridge_test_log();
     let mock = start_mock().await;
     let dev = tempdir().expect("tempdir");
@@ -726,7 +729,8 @@ async fn e2e_imported_rotating_logins_stay_local_until_include_rotating() {
         );
     }
 
-    // An explicit --include-rotating uploads both.
+    // --include-rotating with no LLM proxy host to hand them over to refuses
+    // both (the policy working: the push itself succeeds) and uploads nothing.
     let (out, _) = check(
         "push --include-rotating",
         run_ah_isolated_logins(
@@ -742,13 +746,24 @@ async fn e2e_imported_rotating_logins_stay_local_until_include_rotating() {
         ),
     );
     let report: Value = serde_json::from_str(out.trim()).expect("push json");
-    let mut expected = vec![codex_id.clone(), grok_id.clone()];
-    expected.sort();
-    assert_eq!(
-        pushed_ids(&report),
-        expected,
-        "--include-rotating uploads both: {out}"
+    assert!(
+        pushed_ids(&report).is_empty(),
+        "--include-rotating must never seal a rotating login for every device: {out}"
     );
+    let refused = report["registry"]["refused"].to_string();
+    for label in ["codex-login/codex", "grok-login/grok"] {
+        assert!(
+            refused.contains(&format!("{label}: rotating_login_has_no_custodian")),
+            "{label} must be refused for want of a custodian: {out}"
+        );
+    }
+    for id in [&codex_id, &grok_id] {
+        assert!(
+            ah_vault::Vault::open(&creds).read_sealed_object(id).expect("read").is_none(),
+            "nothing was sealed ({id}); log: {}",
+            log.display()
+        );
+    }
 
     mock.stop().await;
     let _ = std::fs::remove_file(&log);

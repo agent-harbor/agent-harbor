@@ -70,10 +70,12 @@ pub mod recording;
 pub mod recording_rpc;
 pub mod remote_view;
 pub mod repositories;
+pub mod session_continuation;
 pub mod session_import;
 // SC32 — RemoteRunningAgent REST endpoints (input/model/permissions).
 // `/sessions/{id}/stop` already exists; this module only adds the new ones.
 pub mod domain_approvals;
+pub mod endpoint_approvals;
 pub mod llm_proxy;
 pub mod operations;
 pub mod running_agent;

@@ -472,8 +472,8 @@ pub enum CredentialCommands {
         /// unlock the vault so pulled objects can be decrypted/verified.
         #[arg(long)]
         passphrase: Option<String>,
-        /// Also seal rotating OAuth accounts that were never opted into sync
-        /// (see `ah credentials push --help`).
+        /// Hand rotating OAuth accounts that were never opted into sync over
+        /// to the LLM proxy host (see `ah credentials push --help`).
         #[arg(long)]
         include_rotating: bool,
     },
@@ -484,10 +484,12 @@ pub enum CredentialCommands {
     /// Before uploading, every registry account whose sealed object is missing
     /// or out of date is (re)sealed, so credentials minted, imported or
     /// refreshed since are included. Rotating OAuth accounts (refresh-token
-    /// based, e.g. an imported Claude/Codex/agy login) are only sealed once
-    /// opted in — by `mint`/`add` on a device with a vault, or by
-    /// `--include-rotating` (an imported rotating login always needs it) —
-    /// because two machines refreshing one such token can invalidate it.
+    /// based, e.g. an imported Claude/Codex/grok login) are only sealed once
+    /// opted in by `mint`/`add` on a device with a vault, because two
+    /// machines refreshing one such token invalidate it. `--include-rotating`
+    /// hands one that was never opted in over to the LLM proxy host of this
+    /// vault, and refuses it (never sealing it for every device) when there
+    /// is none or the proxy cannot hold it.
     Push {
         /// Server (NAME from the `[servers.<name>]` catalog or a raw http(s)
         /// URL); defaults to the same resolution `ah login` uses.
@@ -499,7 +501,9 @@ pub enum CredentialCommands {
         /// Preview the push without changing anything.
         #[arg(long)]
         dry_run: bool,
-        /// Also seal rotating OAuth accounts that were never opted into sync.
+        /// Hand rotating OAuth accounts that were never opted into sync over
+        /// to the LLM proxy host of this vault; without one they are refused,
+        /// never sealed for every device.
         #[arg(long)]
         include_rotating: bool,
     },
@@ -742,7 +746,9 @@ pub enum DeviceCommands {
     /// relay for an approval, wait for you to approve it on an enrolled device
     /// (`device approve <FINGERPRINT>`), then join, unlock and pull. Needs
     /// `ah login` (or a catalog server) first. The vault stays protected by a
-    /// passphrase of this device's own.
+    /// passphrase of this device's own. A host holding only a copy of the
+    /// vault (`umk.json`, no device record) enrolls into that vault the same
+    /// way.
     Enroll {
         /// Server to enroll against (a `[servers.<name>]` entry or URL)
         #[arg(long)]
@@ -2784,7 +2790,13 @@ async fn add_account(
             .await;
         }
     }
-    record_google_oauth_client(config, &acquisition.account, passphrase).await;
+    record_google_oauth_client(
+        config,
+        &acquisition.account,
+        passphrase,
+        RecordGoogleClient::Always,
+    )
+    .await;
 
     // `add` seals whatever the kind: running a fresh login for Agent Harbor
     // on a vault-enrolled device is the opt-in into sync, as it is for `mint`
@@ -3093,7 +3105,7 @@ async fn import_account(
 
     let credential_file =
         write_account_credentials(config, &account, &credentials, passphrase, kdf).await?;
-    record_google_oauth_client(config, &account, passphrase).await;
+    record_google_oauth_client(config, &account, passphrase, RecordGoogleClient::Always).await;
 
     // Seal the imported credential for sync when this device has a vault,
     // unless it is executor-scoped (a rotating OAuth login). Sealing it here
@@ -4606,42 +4618,56 @@ fn proxy_store_device_for(config: &CredentialsConfig, agent: AgentSoftware) -> O
     ah_credentials::proxy_store::proxy_store_device(config)
 }
 
-/// On the proxy's credential store, record the Google OAuth client of a
-/// stored agy `consumer` login or Gemini CLI "Sign in with Google" login (its
-/// secret candidates, read from the installed agy binary or Gemini CLI
-/// package), so the remote proxy can refresh the Google access token without
-/// a hard-coded secret (`specs/Remote-LLM-Proxy-Google-Logins.md`, decisions
-/// Q32 and Q48). A no-op unless this is a proxy store and the stored login
-/// is a servable Google login. Never fails the command: when no installed
-/// agent or secret is found it prints a diagnostic and leaves the login
-/// stored (the proxy then answers `remote_proxy_google_login_needs_login`,
-/// reason `oauth_client_unavailable`, until the client is recorded).
-async fn record_google_oauth_client(
+/// When [`record_google_oauth_client`] writes the client.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RecordGoogleClient {
+    /// Always, replacing a recorded one (`add`, `import`: the login was just
+    /// acquired with the installed agent, whose client it belongs to).
+    Always,
+    /// Only when none is recorded (`pull` on the proxy store: a login pushed
+    /// from a device keeps the client the device recorded).
+    IfMissing,
+}
+
+/// Record the Google OAuth client of a stored agy `consumer` login or Gemini
+/// CLI "Sign in with Google" login (its secret candidates, read from the
+/// installed agy binary or Gemini CLI package) in the login's payload, so the
+/// remote proxy can refresh the Google access token without a hard-coded
+/// secret (`specs/Remote-LLM-Proxy-Google-Logins.md` § Where the OAuth client
+/// comes from, decisions Q32, Q48 and Q51). It is recorded on every store,
+/// not only the proxy's: the client then travels with the login when `push`
+/// seals it, so a login pushed from another device can be refreshed on the
+/// proxy host. A no-op unless the stored login is a servable Google login.
+/// Never fails the command: when no installed agent or secret is found it
+/// prints a diagnostic and leaves the login stored (the proxy then answers
+/// `remote_proxy_google_login_needs_login`, reason `oauth_client_unavailable`,
+/// until the client is recorded).
+pub(crate) async fn record_google_oauth_client(
     config: &CredentialsConfig,
     account: &ah_credentials::Account,
     passphrase: Option<&str>,
+    when: RecordGoogleClient,
 ) {
     let (name, binary_var) = match account.agent {
         AgentSoftware::AntiGravity => ("agy", "AH_AGY_BINARY"),
         AgentSoftware::Gemini => ("gemini", "AH_GEMINI_BINARY"),
         _ => return,
     };
-    if ah_credentials::proxy_store::proxy_store_device(config).is_none() {
-        return;
-    }
+    let proxy_store = ah_credentials::proxy_store::proxy_store_device(config).is_some();
     let Ok(mut payload) = read_account_credentials(config, account, passphrase).await else {
         return;
     };
     // Only a servable Google login needs the client; an agy `gcp` login or a
     // Gemini API key is not one, and recording a secret on it would be
     // misleading.
-    if !matches!(
-        ah_credentials::google_login::GoogleLogin::of(account.agent, &payload),
-        Some(Ok(_))
-    ) {
+    let Some(Ok(login)) = ah_credentials::google_login::GoogleLogin::of(account.agent, &payload)
+    else {
+        return;
+    };
+    if when == RecordGoogleClient::IfMissing && login.has_client() {
         return;
     }
-    if account.encrypted {
+    if account.encrypted && proxy_store {
         eprintln!(
             "  Note: the remote LLM proxy cannot open an encrypted account, so this {name} login \
              cannot be served through it"
@@ -4652,27 +4678,74 @@ async fn record_google_oauth_client(
         AgentSoftware::Gemini => ah_agents::gemini::gemini_google_oauth_client(),
         _ => ah_agents::antigravity::agy_google_oauth_client(),
     };
+    let label = vault_bridge::account_label(&account.name, &account.agent);
     match client {
         Some(client) => {
             client.record_into(&mut payload);
-            let kdf = config.kdf_params().ok().filter(|_| account.encrypted);
+            let kdf = if account.encrypted {
+                match config.kdf_params() {
+                    Ok(kdf) => Some(kdf),
+                    Err(error) => {
+                        eprintln!("  Note: could not record the {name} OAuth client: {error}");
+                        return;
+                    }
+                }
+            } else {
+                None
+            };
             if let Err(error) =
                 write_account_credentials(config, account, &payload, passphrase, kdf).await
             {
                 eprintln!("  Note: could not record the {name} OAuth client: {error}");
+            } else if proxy_store {
+                eprintln!(
+                    "  Recorded the {name} Google OAuth client of {label} from the installed \
+                     {name}, so the remote LLM proxy can refresh this login."
+                );
             } else {
                 eprintln!(
-                    "  Recorded the {name} Google OAuth client from the installed {name}, so the \
-                     remote LLM proxy can refresh this login."
+                    "  Recorded the {name} Google OAuth client of {label} from the installed \
+                     {name}; it travels with the login, so the remote LLM proxy can refresh it \
+                     once the login is pushed there."
                 );
             }
         }
-        None => eprintln!(
-            "  Note: could not read the {name} Google OAuth client secret from an installed \
-             {name} (set {binary_var}, or run `ah credentials import {name}` where {name} is \
-             installed). The remote LLM proxy will report it needs a login until the client is \
-             recorded."
+        None if proxy_store => eprintln!(
+            "  Note: could not read the {name} Google OAuth client secret of {label} from an \
+             installed {name} (set {binary_var}, or install {name} on this host and run `ah \
+             credentials pull`). The remote LLM proxy will report that no OAuth client is \
+             recorded for this login until it is."
         ),
+        None => eprintln!(
+            "  Note: could not read the {name} Google OAuth client secret of {label} from an \
+             installed {name} (set {binary_var}). If the login is pushed to the remote LLM \
+             proxy host, install {name} there and run `ah credentials pull` to record it."
+        ),
+    }
+}
+
+/// On the proxy's credential store, record the Google OAuth client of every
+/// servable Google login that has none (decision Q51): a login pushed from a
+/// device before it recorded its client, or from one without the agent
+/// installed. Run by `pull`; a no-op on any other store.
+pub(crate) async fn record_missing_google_oauth_clients(
+    config: &CredentialsConfig,
+    passphrase: Option<&str>,
+) {
+    if ah_credentials::proxy_store::proxy_store_device(config).is_none() {
+        return;
+    }
+    let Ok(registry) = ah_credentials::storage::load_registry(config).await else {
+        return;
+    };
+    for account in registry.accounts.iter().filter(|account| {
+        matches!(
+            account.agent,
+            AgentSoftware::AntiGravity | AgentSoftware::Gemini
+        ) && account.status != ah_credentials::AccountStatus::Retired
+    }) {
+        record_google_oauth_client(config, account, passphrase, RecordGoogleClient::IfMissing)
+            .await;
     }
 }
 

@@ -3,7 +3,7 @@
 > Part of the [Remote LLM Proxy](Remote-LLM-Proxy.md) specification: which agents and launch paths the proxy serves, measured against
 > [RLP-AREQ1](Remote-LLM-Proxy.md#rlp-areq1-every-agent-ah-launches-is-covered).
 >
-> **Status:** audit of the code as of decisions Q1-Q48 (2026-10-24). The design
+> **Status:** audit of the code as of decisions Q1-Q52 (2026-10-25). The design
 > directions of G5 (OpenCode) and G6 (Amp) rest on research of the real binaries and
 > OpenCode's source (E19, E20); G5 follows decision Q39 and is implemented (E21), and G6
 > is implemented except for a verified Amp turn (E22). G2 (Claude Code's subscription
@@ -19,6 +19,11 @@
 > proxy host, the device's exchange answered locally) and Q46 (Cursor logins without
 > custody) and is closed on Linux (E26); the Cursor GUI is refused in remote mode (Q47)
 > and stays a gap.
+> The fleet-deployment fixes Q49-Q52 apply to every row (E28-E31): the proxy host may
+> hold its vault as a copied `umk.json` and still become the vault device custody
+> needs, `push --include-rotating` never seals a rotating login for every device, a
+> Google login (G8, agy) pushed from another device carries its OAuth client, and the
+> Linux packages keep proxy CA keys in the Secret Service where one runs.
 > Requirement ([RLP-AREQ1](Remote-LLM-Proxy.md#rlp-areq1-every-agent-ah-launches-is-covered)): credential
 > management, account selection and rollover work for **every** provider and
 > agent that `ah` launches. Every case the remote
@@ -463,6 +468,25 @@ rotate-ca`.
 - **G14. `cloud-*` agents.** Refused: browser automation has no provider
   traffic on the device (E10). Not a proxy gap: their sessions belong to
   browser-profile management.
+- **G15. A rotating login `add` or `mint` sealed still fans out without a
+  custodian (every agent with a rotating login: `codex`, `grok`, `claude`,
+  `amp`).** Open. Q50 closes `push --include-rotating`, but `add` and `mint`
+  on a vault-enrolled device seal a rotating login under the UMK at once
+  (the opt-in rule of
+  [Credential-Minting-and-Sync.md](Credential-Minting-and-Sync.md) § Minting
+  or adding a rotating login). When the server names a proxy host of this
+  vault, the next plain `push` hands that login over and tombstones the
+  object (E29), so it ends with one holder. When it names none, the next
+  plain `push` uploads the object and every device's `pull` materializes the
+  login: two holders of one refresh token, the failure Q50 exists to
+  prevent. The live M15 soft-credential gate
+  (`crates/ah-cli/tests/e2e_live_soft_credentials_m15.rs`) relies on exactly
+  this path to seed a CI executor with a minted rotating lineage.
+  _Fix direction:_ a decision on that opt-in rule, not a proxy change:
+  either a rotating login is never sealed under the UMK unless it is a
+  handover to the custodian (then `add` / `mint` on a device seal nothing
+  and the M15 gate needs another seeding path), or the opt-in stays and the
+  single-holder rule is documented as the operator's responsibility for it.
 
 ## Evidence
 
@@ -724,3 +748,44 @@ rotate-ca`.
   tests `gemini_google_login_and_api_key_are_served_on_their_own_hosts`
   and the two `e2e_real_gemini_*` tests (E7), run against the real 0.64.0
   and 0.40.1 inside a loopback-only network namespace.
+- **E28** Q49 (a copied vault becomes the vault device):
+  `ah_vault::Vault::join_with_grant` (a host that is initialized but not a
+  device, `Vault::is_device`, joins only the vault of its copy) and
+  `ah-cli` `credentials::device_enrollment` (`join_vault`, `run_enroll`).
+  Tests: `crates/ah-cli/tests/fleet_credentials_m7.rs`,
+  `test_host_with_a_copied_vault_enrolls_as_a_device` (the real `ah` against a
+  real `ah-rest-server` relay; before Q49 `device enroll` refused the host);
+  `crates/ah-vault/tests/join_and_projection.rs`,
+  `a_host_holding_a_copied_vault_joins_that_vault`,
+  `a_host_holding_a_copied_vault_refuses_a_grant_of_another_vault`.
+- **E29** Q50 (no rotating login without a custodian): `ah-cli`
+  `credentials::vault_bridge::reconcile_registry_into_vault_except`
+  (`ROTATING_LOGIN_HAS_NO_CUSTODIAN`) after `credentials::sync`'s handover.
+  Tests: `crates/ah-cli/tests/held_login_custody_e2e.rs`,
+  `include_rotating_never_seals_a_rotating_login_without_a_custodian` (a
+  registration of another vault's proxy); `crates/ah-cli/tests/vault_sync_e2e.rs`,
+  `e2e_imported_rotating_logins_never_fan_out_without_a_custodian` (no
+  registration); `crates/ah-cli/tests/credentials_sync_policy_m21.rs`; the
+  unit tests `reconcile_never_fans_out_a_rotating_credential_that_was_not_opted_in` and
+  `a_tombstone_does_not_opt_a_rotating_login_into_sync`.
+  Each asserted, or would have observed, the login sealed for every device
+  before Q50.
+- **E30** Q51 (a Google login carries its OAuth client): `ah-cli`
+  `credentials::commands::record_google_oauth_client` (every store) and
+  `record_missing_google_oauth_clients` (run by `pull` on the proxy store),
+  `ah_credentials::google_login::GoogleFailure::message` and the refresher's
+  handling of a missing client. Tests:
+  `crates/ah-cli/tests/held_login_custody_e2e.rs`,
+  `an_agy_login_pushed_from_a_device_is_served_by_the_proxy_host`;
+  `crates/ah-credentials/src/google_login.rs`,
+  `a_login_without_an_oauth_client_is_not_reported_as_a_google_rejection`;
+  the message checks in `crates/llm-api-proxy/tests/remote_google_login.rs`
+  (`google_login_failures_and_the_per_host_ca_rule`).
+- **E31** Q52 (the Linux secret store of proxy CA keys): `nix/packages.nix`
+  (`linuxSecretServiceFeatures` on `ah-binary` and `ah-binary-unwrapped`),
+  `ah_vault::install_native_keystore` (the Secret Service under the
+  `native_keystore` cfg), `llm_api_proxy::remote::state` (the fallback and its
+  warning) and `ah-cli` `health::proxy_trust` (the cause in the problem
+  text). Test: `health_reports_a_file_key_on_linux_without_a_secret_service`
+  (`crates/ah-cli/src/health/proxy_trust/tests.rs`). The headless-host
+  question stays open ([Remote-LLM-Proxy.md § Open Questions](Remote-LLM-Proxy.md#open-questions)).

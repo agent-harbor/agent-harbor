@@ -270,9 +270,27 @@ verification.
   runs the `serve-remote` binary sets `AH_TEST_PROXY_CA_KEY_IN_FILE=1`, which
   keeps the key in `ca-key.pem`; only a debug build reads that variable, so
   a release build cannot be told to keep a CA key in a file.
-- **Linux builds.** The Secret Service is reached only by a build that links
-  it (`ah`'s `vault-os-keychain` feature, as for the chat-history key); a
-  build without it behaves as a host without a Secret Service.
+- **Linux builds** (Q52). The promised Linux secret store is the **Secret
+  Service** (the freedesktop.org D-Bus API, as provided by GNOME Keyring or
+  KWallet), reached only by a build that links it (`ah`'s
+  `vault-os-keychain` feature, `ah-vault`'s `os-keychain-native`, as for the
+  chat-history key and the vault's `os-keychain` unlock). The Nix packages
+  for Linux (`ah-binary`, `ah-binary-unwrapped` in `nix/packages.nix`) build
+  `ah` and `llm-api-proxy` with it; the static musl builds (`ah-musl`,
+  `llm-api-proxy-musl`) and a plain `cargo build` do not. A build without it
+  behaves as a host without a Secret Service.
+- **The fallback, as it stands.** Where the Secret Service cannot be used
+  (a build without it, no session bus, no Secret Service on the bus, as on a
+  headless proxy host without a keyring daemon), `serve-remote` keeps the
+  CA key in `ca-key.pem` in its state directory (mode `0600`, owner-only),
+  warns at every start, and `ah health --proxy-state-dir <DIR>` reports the
+  entry with `key_storage: file` and the cause in its problem text (the
+  store's own reason: "this build does not link a native OS keystore …" or
+  the D-Bus connection error), so a build without the store is told apart
+  from a host without one. On such a host RLP-AREQ3 does not hold (any
+  process of the user can read the file); whether a headless Linux proxy
+  host must meet RLP-AREQ3 by other means is an open question owned by the
+  operator ([Remote-LLM-Proxy.md § Open Questions](Remote-LLM-Proxy.md#open-questions)).
 - **Launch check.** A remote-mode launch of `agy` on macOS reads the system
   trust of the verified remote CA (admin, then user trust domain) after the
   CA is verified and before the agent starts, and fails naming
@@ -415,3 +433,27 @@ Resolved open questions of this part. The index of every decision
   ([§ Certificate distribution](#certificate-distribution), with the
   rationale). The auth hosts and LLM hosts stay permitted as intercepted
   hosts.
+
+- **The Linux secret store of the proxy CA key.** The Nix build did not link
+  the Secret Service on Linux, so `serve-remote` always kept its CA key in a
+  `0600` file, and `ah health` blamed the host ("this host has no OS secret
+  store") even where a Secret Service was running.
+
+  _Resolved (Q52, 2026-10-25):_ the promised Linux store is the Secret
+  Service, and the Nix packages for Linux link it (`ah-cli`'s
+  `vault-os-keychain` feature, in the same cargo invocation that builds
+  `llm-api-proxy`, so both binaries get it; its libdbus is vendored, so no
+  system library is added). The owner-only file stays the fallback where
+  the store cannot be used, and `ah health` names the store's own reason,
+  telling a build without the store from a host without one
+  ([§ CA trust and key custody](#-ca-trust-and-key-custody), "Linux builds"
+  and "The fallback, as it stands"). This decision records the current
+  state only: whether RLP-AREQ3 must also hold on a headless Linux proxy
+  host is left open for the operator
+  ([Remote-LLM-Proxy.md § Open Questions](Remote-LLM-Proxy.md#open-questions)).
+
+  _Rationale._ The dependency was already in the lock file and behind a
+  feature for exactly this purpose; enabling it in the packaged build is the
+  smallest change that makes the specified store reachable. The static musl
+  builds are left without it because the vendored libdbus has not been
+  verified against static musl linking.

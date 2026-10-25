@@ -234,12 +234,29 @@ pub const STEP_UP_PATH: &str = "/api/v1/auth/step-up";
 /// The data-source audit view (`ah audit data-sources`, the WebUI).
 pub const DATA_SOURCE_AUDIT_PATH: &str = "/api/v1/audit/data-sources";
 
+/// The segment of a session's endpoint-approval routes (SDS10):
+/// `/api/v1/sessions/{id}/endpoint-approvals[/…]`. Approving is a human's
+/// act, so an agent's session token (or any other non-UI caller) never
+/// reaches them, and an agent cannot approve its own request.
+pub const ENDPOINT_APPROVALS_SEGMENT: &str = "endpoint-approvals";
+
 /// Whether `path` is a route only a human UI credential may call.
 pub fn is_human_ui_route(path: &str) -> bool {
-    [STEP_UP_PATH, DATA_SOURCE_AUDIT_PATH].iter().any(|prefix| {
+    let prefixed = [STEP_UP_PATH, DATA_SOURCE_AUDIT_PATH].iter().any(|prefix| {
         path.strip_prefix(prefix)
             .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
-    })
+    });
+    prefixed || is_endpoint_approval_route(path)
+}
+
+/// Whether `path` is under `/api/v1/sessions/{id}/endpoint-approvals`.
+fn is_endpoint_approval_route(path: &str) -> bool {
+    let Some(rest) = path.strip_prefix("/api/v1/sessions/") else {
+        return false;
+    };
+    let mut segments = rest.split('/');
+    let session = segments.next().unwrap_or_default();
+    !session.is_empty() && segments.next() == Some(ENDPOINT_APPROVALS_SEGMENT)
 }
 
 /// A UI credential's identity: the SHA-256 digest of its secret, which is the
@@ -1258,6 +1275,8 @@ pub struct SessionCapabilities {
     /// (`agent-access = "granted"`). A grant naming any other source is
     /// dropped from the token.
     policy: std::sync::Arc<ah_config_types::data_sources::DataAccessPolicy>,
+    /// SDS10: the brokers of granted endpoint sources.
+    endpoint_brokers: Option<std::sync::Arc<crate::endpoint_brokers::EndpointBrokers>>,
 }
 
 impl std::fmt::Debug for SessionCapabilities {
@@ -1279,6 +1298,7 @@ impl SessionCapabilities {
             issuer,
             session_url: session_listener.map(|addr| format!("http://{addr}/api/v1")),
             policy: std::sync::Arc::default(),
+            endpoint_brokers: None,
         }
     }
 
@@ -1289,6 +1309,17 @@ impl SessionCapabilities {
         policy: ah_config_types::data_sources::DataAccessPolicy,
     ) -> Self {
         self.policy = std::sync::Arc::new(policy);
+        self
+    }
+
+    /// SDS10: start a broker for every endpoint source a launch's token lists
+    /// (see [`crate::endpoint_brokers`]), whose URL the session gets as
+    /// `AH_ENDPOINT_<NAME>_URL`.
+    pub fn with_endpoint_brokers(
+        mut self,
+        brokers: std::sync::Arc<crate::endpoint_brokers::EndpointBrokers>,
+    ) -> Self {
+        self.endpoint_brokers = Some(brokers);
         self
     }
 
@@ -1335,6 +1366,25 @@ impl SessionCapabilities {
         ));
         if let Some(url) = &self.session_url {
             env.push((SESSION_URL_ENV.to_string(), url.clone()));
+        }
+        // SDS10: every granted endpoint gets its broker and its secret-free
+        // URL. A launch whose endpoint cannot be brokered fails, rather than
+        // start a session without what it was granted.
+        let endpoints: Vec<&String> =
+            sources.iter().filter(|source| source.starts_with("endpoint:")).collect();
+        match &self.endpoint_brokers {
+            Some(brokers) => {
+                let urls = brokers
+                    .start_for_session(session_id, None, &sources)
+                    .map_err(ServerError::BadRequest)?;
+                env.extend(urls);
+            }
+            None if !endpoints.is_empty() => {
+                return Err(ServerError::BadRequest(
+                    "the session is granted an endpoint, and this daemon brokers none".to_string(),
+                ));
+            }
+            None => {}
         }
         Ok(env)
     }

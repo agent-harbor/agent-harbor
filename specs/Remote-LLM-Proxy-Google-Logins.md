@@ -66,8 +66,9 @@ committed credential, which the campaign rules and secret-scanning push
 protection forbid. Instead the client is **recorded alongside the login** in
 the account's stored payload (`google_oauth_client` =
 `{"client_id", "client_secret"}`, the secret one value or an array of
-candidates). `ah credentials add` / `import` of an agy `consumer` login on a
-proxy store records it, scanning the installed agy binary for the secret
+candidates). `ah credentials add` / `import` of an agy `consumer` login
+records it on **every** store, not only on the proxy's (Q51), scanning the
+installed agy binary for the secret
 (`ah_agents::antigravity::agy_google_oauth_client`, which locates agy by
 `AH_AGY_BINARY` else `PATH` and reads the `client_secret` pattern Google
 issues: the installed-app prefix and 28 characters, cut at that length
@@ -80,11 +81,31 @@ when the record names none. Because nothing in the binary reliably pairs a
 secret with a client id and a release may embed several, the record carries
 every secret candidate and the proxy's refresher tries each, caching the one
 the provider accepts (a wrong one answers `invalid_client`, which consumes no
-token). When no client is recorded and none can be sourced, the login cannot
-be refreshed: the proxy answers `remote_proxy_google_login_needs_login` with
-the reason `oauth_client_unavailable`, and the fix is to run `ah credentials
-import agy` on the proxy host where agy is installed. An operator may also
-record the client by hand in the payload (for a host without an agy binary).
+token).
+
+**The client travels with the login** (Q51). It is part of the account's
+stored payload, so it is inside everything that carries the login: the
+sealed registry object a `push` uploads (an agy login is not rotating, so a
+plain `push` seals it) and, for a rotating login, the handover object. A
+login imported on a device where agy is installed therefore reaches the proxy
+host with its client, and the proxy host needs no agy of its own. Where the
+login arrives without one (a device without agy, or a release before Q51),
+`ah credentials pull` **on the proxy store** records the client from the agy
+installed on the proxy host for every servable Google login that has none;
+it never replaces a recorded client. The secret is never in source: it is
+always read at run time from an installed agy binary. `add` / `import` on a
+device without agy print a note that the client was not recorded.
+
+When no client is recorded, the login cannot be refreshed: the proxy answers
+`remote_proxy_google_login_needs_login` with the reason
+`oauth_client_unavailable`, and **no refresh is attempted**. Its message says
+so ("has no Google OAuth client recorded with it … no refresh was attempted")
+and names the fix: install agy on the proxy host and run `ah credentials
+pull` there, or push the login again from a device whose `import` recorded
+it. It is never the message of a rejection ("Google rejected the refresh"),
+and it is not remembered like one: once the client is recorded the next
+connection refreshes. An operator may also record the client by hand in the
+payload.
 
 - **When.** Before a request is injected, when the cached access token
   expires within five minutes (agy itself, a Go `oauth2.TokenSource`,
@@ -113,7 +134,9 @@ credentials reauth`). The rejection is remembered for that refresh token,
   unreachable endpoint, a `5xx` or an unparseable answer is
   `remote_proxy_google_login_refresh_unavailable` (`503` with `Retry-After`),
   retried at most once per 30 seconds per account. Both refuse the capture
-  session too, so a launch fails before agy starts.
+  session too, so a launch fails before agy starts. A login with no
+  recorded OAuth client has the code of a rejection but its own message, and
+  sends no grant (§ Where the OAuth client comes from, Q51).
 - **Hosts.** The access token is presented, as `Authorization: Bearer` in
   place of the placeholder, to agy's Cloud Code hosts
   (`cloudcode-pa.googleapis.com`, `daily-cloudcode-pa.googleapis.com`,
@@ -248,17 +271,19 @@ secret its open-source code embeds as `OAUTH_CLIENT_SECRET` (the source
 says such a secret "is obviously not treated as a secret"). The operator
 rule "never commit secrets" (and secret-scanning push protection) applies
 to it all the same, so it is sourced at run time like agy's: `ah
-credentials add` / `import gemini` on a proxy store records it
-(`google_oauth_client`) from the Gemini CLI installed on the proxy host
+credentials add` / `import gemini` records it on every store
+(`google_oauth_client`) from the Gemini CLI installed on that host
 (`ah_agents::gemini::gemini_google_oauth_client`: the executable named by
 `AH_GEMINI_BINARY`, else `gemini` on `PATH`; the scripts a wrapper names and
 their sibling chunks, a `bundle/` directory, and the core package's
 `dist/src/code_assist/oauth2.js`, which covers the npm bundle, the Nix
 0.40 bundle and the Nix 0.64 unbundled packages; only a file that also
-contains the client id contributes a secret). Without a recorded client the
-proxy answers `remote_proxy_google_login_needs_login`
-(`oauth_client_unavailable`), and its message names `ah credentials import
-gemini`. Gemini CLI refreshes five minutes before `expiry_date`
+contains the client id contributes a secret). It travels with the login, and
+`pull` on the proxy store records a missing one, as for agy (Q51). Without a
+recorded client the proxy answers `remote_proxy_google_login_needs_login`
+(`oauth_client_unavailable`) without attempting a refresh, and its message
+says so and names `ah credentials pull` on the proxy host. Gemini CLI
+refreshes five minutes before `expiry_date`
 (`eagerRefreshThresholdMillis`) and, with an `expiry_date` set, never after
 a `401`; the proxy's own margin and `401` rule are agy's.
 
@@ -430,10 +455,26 @@ carrying the proxy host's key. The relay refused only
 `play.googleapis.com` (telemetry), which did not keep Gemini CLI from
 completing either turn.
 
+The client travels with a pushed login (Q51).
+`crates/ah-cli/tests/held_login_custody_e2e.rs`,
+`an_agy_login_pushed_from_a_device_is_served_by_the_proxy_host`: `import agy`
+on a device records the client from the device's agy (a stand-in binary
+embedding a fake secret built at run time), a plain `push` carries it inside
+the sealed login, and the proxy host, with no agy installed, serves the
+pulled login and refreshes it once with that client; a login pushed from a
+device without agy is answered `remote_proxy_google_login_needs_login`
+(`oauth_client_unavailable`) with the message naming the missing client and
+no grant sent, and after `pull` on the proxy host with agy installed records
+the client, the same login is served. Before Q51 the pushed login was never
+served and the message said Google had rejected the refresh. The message
+itself: `a_login_without_an_oauth_client_is_not_reported_as_a_google_rejection`
+(`crates/ah-credentials/src/google_login.rs`) and the `agy-no-client` and
+rejection checks of `google_login_failures_and_the_per_host_ca_rule`.
+
 ## Decisions
 
 Resolved open questions of this part. The index of every decision
-(Q1-Q48) is in [Remote-LLM-Proxy.md § Decisions](Remote-LLM-Proxy.md#decisions).
+(Q1-Q52) is in [Remote-LLM-Proxy.md § Decisions](Remote-LLM-Proxy.md#decisions).
 
 - **agy's Google login through the proxy.** The proxy refused agy's Google
   OAuth login as rotating because it carries a refresh token, although
@@ -478,3 +519,32 @@ Resolved open questions of this part. The index of every decision
   `oauth2.googleapis.com` and forwards neither; remote launches remove
   Gemini CLI's endpoint, auth-type and home variables
   ([§ Gemini CLI](#gemini-cli)).
+
+- **A Google login pushed from another device.** The OAuth client was
+  recorded only by `add` / `import` on the proxy store, so an agy login
+  imported on a device and pushed reached the proxy host without it and was
+  never served; the proxy answered `remote_proxy_google_login_needs_login`
+  with a message saying Google had rejected a refresh that was never
+  attempted.
+
+  _Resolved (Q51, 2026-10-25):_ the client is recorded with the login on
+  every store, so it travels inside the sealed login (and a handover); `pull`
+  on the proxy store records it from the proxy host's installed agent for a
+  servable Google login that has none, never replacing one. The secret is
+  still never in source: it is read at run time from the installed agy
+  binary or Gemini CLI package. A login without a client keeps the code
+  `remote_proxy_google_login_needs_login` and the reason
+  `oauth_client_unavailable`, but its message says that no client is
+  recorded and no refresh was attempted, names the fix, and the failure is
+  not remembered as a rejection
+  ([§ Serving without custody](#serving-without-custody)).
+
+  _Rationale._ The client belongs to the login (a refresh token is bound to
+  the client it was issued to), and the device that imports the login is the
+  one that certainly has the agent installed; the proxy host may not. The
+  payload is already what every sync path carries, so recording the client
+  there needs no new object, field or flag. The pull-side fallback covers
+  logins pushed before this decision or from a device without the agent.
+  Keeping the code (rather than adding one) keeps the device's refusal
+  classification unchanged; only the message, which is what the operator
+  acts on, had to stop pointing at a provider rejection.

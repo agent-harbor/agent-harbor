@@ -421,13 +421,13 @@ start sessions immediately without running a cold-start login ceremony.
 
 ### 2.2 What Transfers, and How Each Kind Is Handled
 
-| Credential / Factor Kind                          | Tier | Transferable?                                | Behavior & Rationale                                                                                                                                                                                              |
-| ------------------------------------------------- | ---- | -------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `StaticKey`, `LongLivedIssuedToken`               | Soft | **✓ Shareable (default)**                    | One sealed object, valid fleet-wide; warms CLI and API sessions on the remote server immediately.                                                                                                                 |
-| `BrowserSession` (`SessionBundle`, `Migratable`)  | Soft | **✓ Shareable (default)**                    | Portable session bundle ([Browser-Session-Migration.md](Browser-Session-Migration.md)); warms the remote browser profile so web/chat sessions launch immediately without a login flow.                            |
-| `TOTP seed`, `SoftTokenCredential`, email chan.   | Hard | **✓ Shareable factors (default if present)** | Optional background renewal factors; let the remote server re-authenticate unattended when the synced soft credential expires.                                                                                    |
-| `RotatingToken` (Codex `auth.json`, OAuth)        | Soft | **⚠ Opt-in handoff (`--include-rotating`)** | Skipped by default in bulk transfer to prevent accidental concurrent refresh on two active executors; allowed on explicit opt-in with `rotating_credential_warning` for workstation-mint → single-server handoff. |
-| `BrowserSession` (`SessionBundle`, `DeviceBound`) | Soft | **✗ Never transferable (refused)**           | DBSC-bound sessions (e.g., Google/Gemini) are structurally refused at export with a recorded `DroppedItem` reason; the target server must authenticate directly.                                                  |
+| Credential / Factor Kind                          | Tier | Transferable?                                | Behavior & Rationale                                                                                                                                                                                                                                                                                                                                                            |
+| ------------------------------------------------- | ---- | -------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `StaticKey`, `LongLivedIssuedToken`               | Soft | **✓ Shareable (default)**                    | One sealed object, valid fleet-wide; warms CLI and API sessions on the remote server immediately.                                                                                                                                                                                                                                                                               |
+| `BrowserSession` (`SessionBundle`, `Migratable`)  | Soft | **✓ Shareable (default)**                    | Portable session bundle ([Browser-Session-Migration.md](Browser-Session-Migration.md)); warms the remote browser profile so web/chat sessions launch immediately without a login flow.                                                                                                                                                                                          |
+| `TOTP seed`, `SoftTokenCredential`, email chan.   | Hard | **✓ Shareable factors (default if present)** | Optional background renewal factors; let the remote server re-authenticate unattended when the synced soft credential expires.                                                                                                                                                                                                                                                  |
+| `RotatingToken` (Codex `auth.json`, OAuth)        | Soft | **⚠ Opt-in handoff (`--include-rotating`)** | Skipped by default in bulk transfer to prevent accidental concurrent refresh on two active executors; allowed on explicit opt-in (`mint`/`add` on a vault-enrolled device) with `rotating_credential_warning` for workstation-mint → single-server handoff; `--include-rotating` hands one only to the remote LLM proxy host and refuses it without one (Remote-LLM-Proxy Q50). |
+| `BrowserSession` (`SessionBundle`, `DeviceBound`) | Soft | **✗ Never transferable (refused)**           | DBSC-bound sessions (e.g., Google/Gemini) are structurally refused at export with a recorded `DroppedItem` reason; the target server must authenticate directly.                                                                                                                                                                                                                |
 
 ### 2.3 Transfer Envelope
 
@@ -483,7 +483,8 @@ plus a bulk **"Push accounts to platform"** button:
 - `DeviceBound` (DBSC) browser sessions are **structurally excluded** — the export/migration path
   refuses them and records the `DroppedItem` reason.
 - `RotatingToken` credentials are excluded from default bulk sync and require explicit opt-in
-  (minting/importing on a vault-enrolled device or `--include-rotating`), always accompanied by
+  (minting or adding on a vault-enrolled device; `--include-rotating` only hands one over to the
+  remote LLM proxy host, and refuses it without one, Remote-LLM-Proxy Q50), always accompanied by
   `rotating_credential_warning` so a developer never inadvertently splits a rotating lineage across
   two concurrently active executors.
 
@@ -562,7 +563,7 @@ Tracked in
   `import --from-browser` session and an enrolled TOTP factor round-trip push to pull into the
   target registry, vault, Agent Browser Profile and factor store; device-bound sessions are
   refused on push and on pull with recorded dropped items; imported rotating logins stay local
-  until `--include-rotating`.
+  and `--include-rotating` refuses them when no LLM proxy host can take them (Q50).
 - [`crates/ah-rest-server/tests/vault_objects_relay.rs`](../crates/ah-rest-server/tests/vault_objects_relay.rs):
   the open server relays vault objects blind (verbatim opaque ciphertext, owner scoping, optimistic
   concurrency).

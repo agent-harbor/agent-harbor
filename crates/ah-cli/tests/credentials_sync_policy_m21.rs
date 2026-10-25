@@ -23,8 +23,10 @@
 //! * [`test_device_bound_refused_and_rotating_gated_on_opt_in`] -- a device-bound
 //!   (Google, DBSC) session never reaches the relay, whether it came from
 //!   `import --from-browser`, a hand-made managed profile or an object an older
-//!   device delivered; an imported rotating login stays local on a bulk push
-//!   and syncs, with the concurrent-use warning, only with `--include-rotating`.
+//!   device delivered; an imported rotating login stays local on a bulk push,
+//!   and `--include-rotating` with no LLM proxy host to hand it over to
+//!   refuses it (decision Q50); one minted on a vault-enrolled device syncs
+//!   with the concurrent-use warning.
 //!
 //! # Mocks and substitutions (justification)
 //!
@@ -1025,7 +1027,9 @@ async fn test_device_bound_refused_and_rotating_gated_on_opt_in() {
         "sealed at mint, so push has nothing to re-seal: {report}"
     );
 
-    // --- push --include-rotating: the imported login now syncs; DBSC still refused -----
+    // --- push --include-rotating: no LLM proxy host to hand the imported login
+    // over to, so it is refused, never sealed for every device (decision Q50);
+    // DBSC still refused -----
     let report = source.must_json(
         &[
             "credentials",
@@ -1039,15 +1043,17 @@ async fn test_device_bound_refused_and_rotating_gated_on_opt_in() {
     );
     let uploaded = relay.listed_ids().await;
     assert!(
-        uploaded.contains(&rotating_import_object),
-        "--include-rotating uploads the imported login"
+        !uploaded.contains(&rotating_import_object),
+        "--include-rotating never uploads a rotating login without a custodian"
     );
+    let refused = outcome(&report, "codex-login/codex");
+    assert_eq!(refused["status"], "refused", "{refused}");
     assert!(
-        report["registry"]["warnings"]
-            .to_string()
-            .contains("codex-login/codex is a rotating OAuth credential"),
-        "the opt-in push warns about concurrent use: {}",
-        report["registry"]["warnings"]
+        refused["reason"]
+            .as_str()
+            .unwrap_or_default()
+            .starts_with("rotating_login_has_no_custodian"),
+        "{refused}"
     );
     assert_eq!(
         outcome(&report, &format!("{bound_profile}/browser-profile"))["status"],
@@ -1109,12 +1115,18 @@ async fn test_device_bound_refused_and_rotating_gated_on_opt_in() {
         !target.profiles_dir().join(legacy_profile).exists(),
         "a device-bound session is never materialized into a profile"
     );
-    // The legitimately synced credentials did arrive, the rotating one with the warning.
+    // The legitimately synced credentials did arrive, the rotating one minted
+    // on the source (its opt-in) with the warning; the imported rotating login,
+    // refused for want of a custodian, did not.
     assert!(target.profiles_dir().join(&claude_profile).join("metadata.json").is_file());
     assert_eq!(
-        outcome(&pulled, "codex-login/codex")["status"],
+        outcome(&pulled, "codex-minted/codex")["status"],
         "materialized",
         "{pulled}"
+    );
+    assert!(
+        !pulled["registry"]["outcomes"].to_string().contains("codex-login/codex"),
+        "the refused rotating login never reaches another device: {pulled}"
     );
     assert!(
         pulled["registry"]["warnings"].to_string().contains("rotating OAuth credential"),

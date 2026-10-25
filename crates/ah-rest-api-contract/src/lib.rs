@@ -12,6 +12,7 @@ pub mod bindings;
 pub mod channels;
 pub mod cross_agent_messaging;
 pub mod domain;
+pub mod endpoint;
 pub mod error;
 pub mod execution_profiles;
 pub mod fleet;
@@ -39,6 +40,7 @@ pub use bindings::*;
 pub use channels::*;
 pub use cross_agent_messaging::*;
 pub use domain::*;
+pub use endpoint::*;
 pub use error::*;
 pub use execution_profiles::*;
 pub use fleet::*;
@@ -564,6 +566,12 @@ pub fn openapi_schema() -> utoipa::openapi::OpenApi {
             DomainApprovalListResponse,
             ResolveDomainApprovalRequest,
             ResolveDomainApprovalResponse,
+            // Sensitive Data Sources SDS10 — authenticated endpoint approvals
+            EndpointDecision,
+            EndpointApproval,
+            EndpointApprovalListResponse,
+            ResolveEndpointApprovalRequest,
+            ResolveEndpointApprovalResponse,
             // Session-Leadership-Migration — POST /api/v1/sessions/{id}/switch-os
             ah_domain_types::OperatingSystem,
             switch_os::SwitchOsRequest,

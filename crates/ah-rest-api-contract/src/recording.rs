@@ -195,9 +195,94 @@ pub struct SessionImportResponse {
 /// `recording/append` and `recording/finalize` requests.
 pub const RECORDING_GENERATION_HEADER: &str = "x-ah-recording-generation";
 
+/// Body of `POST /api/v1/sessions/{id}/continuations`: register the
+/// continuation of a recorded session (imported or live) that an executor ran
+/// by resuming the session's archived recording in an agent
+/// (Fleet-Session-Archive.md §5, "Archived session on any executor").
+///
+/// The continuation is a new session whose `continues_from` is `{id}`. It is
+/// registered after the run, with a terminal status and no placement, and its
+/// recording uploads through the standard `recording/append` and
+/// `recording/finalize` routes.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct SessionContinuationRequest {
+    /// The agent that ran the continuation (`claude-code`, `codex`, …).
+    pub agent: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_version: Option<String>,
+    /// The working directory the continuation ran in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    /// The agent-native session id the continuation resumed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_session_id: Option<String>,
+    /// The executor's host name, for display.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin_host: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at: Option<chrono::DateTime<chrono::Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended_at: Option<chrono::DateTime<chrono::Utc>>,
+    /// How the run ended.
+    #[serde(default)]
+    pub outcome: SessionContinuationOutcome,
+}
+
+/// How a continuation's run ended; the session's terminal status.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum SessionContinuationOutcome {
+    /// The agent exited successfully (status `completed`).
+    #[default]
+    Completed,
+    /// The agent exited with a failure (status `failed`).
+    Failed,
+}
+
+impl SessionContinuationOutcome {
+    /// The stored session status.
+    pub fn status(self) -> &'static str {
+        match self {
+            Self::Completed => "completed",
+            Self::Failed => "failed",
+        }
+    }
+}
+
+/// Response of `POST /api/v1/sessions/{id}/continuations`.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct SessionContinuationResponse {
+    /// The continuation's session id; upload its recording under it.
+    pub session_id: String,
+    /// The session it continues.
+    pub continues_from: String,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The continuation's outcome defaults to `completed` and is spelled in
+    /// snake case, and the request round-trips.
+    #[test]
+    fn continuation_request_roundtrips_and_defaults_to_completed() {
+        let request: SessionContinuationRequest =
+            serde_json::from_value(serde_json::json!({"agent": "codex"})).expect("minimal");
+        assert_eq!(request.outcome, SessionContinuationOutcome::Completed);
+        assert_eq!(request.outcome.status(), "completed");
+        let request = SessionContinuationRequest {
+            outcome: SessionContinuationOutcome::Failed,
+            cwd: Some("/w".to_string()),
+            ..request
+        };
+        let json = serde_json::to_value(&request).expect("serialize");
+        assert_eq!(json["outcome"], "failed");
+        let back: SessionContinuationRequest = serde_json::from_value(json).expect("back");
+        assert_eq!(back, request);
+    }
 
     /// J1 — wire/contract round-trip for the append request/response.
     #[test]

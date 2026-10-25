@@ -165,20 +165,19 @@ applies to both.
 
 ## How plans meet measurement
 
-Serves: RVB-AREQ16, [RVB-AREQ1](../Review-Bench/Requirements.md#rvb-areq1-the-same-review-task-runs-through-several-models-in-parallel-reproducibly).
+Serves: RVB-AREQ16, [RVB-AREQ1](../Review-Bench/Requirements.md#rvb-areq1-one-review-run-can-put-several-models-on-the-same-subject-reproducibly).
 
-- **Panels share plans.** A panel run executes the same plan once per
-  contestant, replacing each entry's agent, model and effort that the plan does
-  not pin ([Panel runs](../Review-Bench/Panel-Runs.md)). Contestants face
-  identical plans, and the plan's digest is part of the recorded inputs.
-  Conditions are evaluated per contestant, so two contestants' runs of one plan
-  may execute different stages. The execution traces say so.
-- **Whole plans can be measured.** `ah review bench run --plans A,B` runs
-  several plans on the same tasks and scores each plan as a unit: distinct
-  valid clusters, precision, cost and wall time. This is how "sweep then
-  verify" is tested against "everything in parallel", against sequential
-  review, and against its own conditional variants. Each report also states how
-  often each condition fired.
+- **Plans name their contestants.** A plan entry may pin its agent, model and
+  effort, which is how one run puts several contestants on a subject
+  ([Contestants](../Review-Bench/Contestants.md#several-models-in-one-run)).
+  The plan's digest is part of the recorded inputs.
+- **Whole plans are reported, not benchmarked.** Each plan's production runs
+  are summarized as a unit: distinct valid clusters, precision, cost, wall
+  time, and how often each condition fired. Plans the operator chose for
+  different subjects are not comparable as an experiment, so the figures are
+  labelled operator-chosen. Running several plans on the same tasks only to
+  compare them would spend tokens on measurement alone, and is not done
+  ([Rejected for now](../Review-Bench/Rejected-For-Now.md#panel-runs-and-shadow-panels)).
 - **Findings are scored by executed stage position.** A reviewer in the second
   executed stage reviews a tree that the first already fixed, so its findings
   are not comparable with first-stage findings

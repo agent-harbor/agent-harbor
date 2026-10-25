@@ -29,7 +29,13 @@
 > launches ([RLP-AREQ1](#rlp-areq1-every-agent-ah-launches-is-covered)). 🚧 The
 > requirements RLP-AREQ2 to RLP-AREQ4 of 2026-10-23 are implemented and await
 > their verification on a Mac; ✓ RLP-AREQ6 is implemented; ☐ RLP-AREQ5 is
-> planned. Every decision is indexed in [§ Decisions](#decisions).
+> planned. ✓ Four gaps found deploying the proxy to a fleet are closed
+> (decisions Q49-Q52): a host whose vault is a copied `umk.json` becomes the
+> vault device by `device enroll`, `push --include-rotating` never seals a
+> rotating login for every device, an agy or Gemini CLI login pushed from
+> another device carries its OAuth client, and the Linux packages link the
+> Secret Service for proxy CA keys. Every decision is indexed in
+> [§ Decisions](#decisions).
 
 ## Overview
 
@@ -145,10 +151,14 @@ public names.
 - _Known limit:_ the Linux Secret Service does not bind an item to an
   application, so on Linux the outcome holds only as far as KC-AREQ1 does
   ([Sensitive-Store-Key-Custody.md § Local custody](Sensitive-Store-Key-Custody.md#local-custody-per-os-app-binding)).
-  Where no Secret Service exists (typically a headless proxy host), the
-  OS-store-first policy falls back to an owner-only key file that any
-  process of the same user can read; there the outcome does not hold, and
-  `ah health` reports the file (RLP-AREQ4).
+  Where no Secret Service exists (typically a headless proxy host), or the
+  build does not link it, the OS-store-first policy falls back to an
+  owner-only key file (`ca-key.pem`, `0600`) that any process of the same
+  user can read; there the outcome does not hold, and `ah health` reports
+  the file with the cause (RLP-AREQ4). The Nix packages for Linux link the
+  Secret Service (Q52); whether a headless Linux proxy host must meet this
+  requirement by other means is open, for the operator
+  ([§ Open Questions](#open-questions)).
 
 ### RLP-AREQ4: A privileged repair command, named by `ah health`
 
@@ -319,12 +329,27 @@ in the file named.
 | Q46 | A Cursor login is served without custody until its access token expires; its refresh token is never presented                 | [Cursor § Decisions](Remote-LLM-Proxy-Cursor.md#decisions)                                       |
 | Q47 | Remote mode refuses the Cursor GUI; `cursor-gui` sessions do not share `cursor-cli` accounts                                  | [Cursor § Decisions](Remote-LLM-Proxy-Cursor.md#decisions)                                       |
 | Q48 | The proxy serves Gemini CLI's Google login without custody, answering its token-info check and refresh of the placeholder     | [Google logins § Decisions](Remote-LLM-Proxy-Google-Logins.md#decisions)                         |
+| Q49 | A host holding a copied `umk.json` becomes the vault device by `device enroll`, approved by an enrolled device                | [Custody § Decisions](Remote-LLM-Proxy-Held-Login-Custody.md#decisions)                          |
+| Q50 | `push` never seals a rotating login for every device; without a custodian `--include-rotating` refuses it                     | [Custody § Decisions](Remote-LLM-Proxy-Held-Login-Custody.md#decisions)                          |
+| Q51 | A Google login carries its OAuth client when pushed; a missing client is named as such, never as a rejection                  | [Google logins § Decisions](Remote-LLM-Proxy-Google-Logins.md#decisions)                         |
+| Q52 | Linux packages link the Secret Service for proxy CA keys; the file fallback and its cause are reported                        | [Trust § Decisions](Remote-LLM-Proxy-Trust.md#decisions)                                         |
 
 ## Open Questions
 
-None open. Every question raised so far is resolved; the resolutions are
-indexed in [§ Decisions](#decisions) and kept, with their rationale, in the
-file each row names.
+One question is open, and it belongs to the operator; every other question
+raised so far is resolved, and the resolutions are indexed in
+[§ Decisions](#decisions) and kept, with their rationale, in the file each
+row names.
+
+- **RLP-AREQ3 on a headless Linux proxy host** (owner: the operator). A
+  proxy host without a Secret Service keeps its CA key in an owner-only
+  `ca-key.pem`, which any process of the same user can read, so
+  [RLP-AREQ3](#rlp-areq3-no-other-application-can-obtain-a-proxy-ca-private-key)
+  does not hold there. Whether such a host must meet RLP-AREQ3 by other
+  means (a keyring daemon started for the service user, the separate-uid
+  broker of [Sensitive-Store-Key-Custody.md](Sensitive-Store-Key-Custody.md#local-custody-per-os-app-binding),
+  or an accepted exception) is not decided. The current state is recorded by
+  Q52 ([Remote-LLM-Proxy-Trust.md § CA trust and key custody](Remote-LLM-Proxy-Trust.md#-ca-trust-and-key-custody)).
 
 ## Key Integration Tests
 
@@ -422,6 +447,14 @@ separate network namespaces, decision Q16):
 - agy's Google login is served through the proxy and refreshed there; agy's
   own refresh never reaches Google (Q32,
   [Remote-LLM-Proxy-Google-Logins.md § Verification](Remote-LLM-Proxy-Google-Logins.md#verification)).
+- Fleet deployment (Q49-Q51): a host holding a copied `umk.json` enrolls as
+  a vault device and refuses another vault's grant; `push
+--include-rotating` with no custodian seals and uploads no rotating login;
+  an agy login pushed from a device is served on the proxy host with the
+  OAuth client recorded on the device, and one without a client is named
+  so and served once `pull` records it
+  ([Custody § Verification](Remote-LLM-Proxy-Held-Login-Custody.md#verification),
+  [Google logins § Verification](Remote-LLM-Proxy-Google-Logins.md#verification)).
 - Gemini CLI's Google login is served and refreshed the same way, its
   token-info check and placeholder refresh answered by the proxy; a Gemini
   API key is presented on the Gemini API only; the real Gemini CLI completes
