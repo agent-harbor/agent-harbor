@@ -1416,9 +1416,35 @@ mod tests {
         }) else {
             panic!("no unprivileged second account (nobody/daemon/bin) on this host");
         };
-        let dir = tempfile::tempdir().expect("temp dir");
+        // The key's directory must be reachable by `other`, or the first
+        // check below passes for the wrong reason: the product checks search
+        // permission on every directory on the way (`unix_account_can`), and
+        // the usual temporary directory is often private to this user
+        // (macOS's per-user `$TMPDIR`, `nix develop`'s `/tmp/nix-shell.*`,
+        // both `0700`). So the fixture lives under the first candidate base
+        // that every account can traverse.
+        let searchable_by_others = |path: &std::path::Path| {
+            path.ancestors().all(|dir| {
+                std::fs::metadata(dir)
+                    .is_ok_and(|metadata| metadata.permissions().mode() & 0o001 != 0)
+            })
+        };
+        let base = [
+            std::env::temp_dir(),
+            PathBuf::from("/tmp"),
+            PathBuf::from("/var/tmp"),
+        ]
+        .into_iter()
+        .find(|base| searchable_by_others(base))
+        .expect("a temporary directory every account can traverse (/tmp)");
+        let dir = tempfile::tempdir_in(&base).expect("temp dir");
         std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755))
             .expect("chmod dir");
+        assert!(
+            searchable_by_others(dir.path()),
+            "precondition: {} is reachable by every account",
+            dir.path().display()
+        );
         let key = dir.path().join("identity.key");
         std::fs::write(&key, b"e1-svid-private-key").expect("key");
         let secrets = [DaemonSecret {
