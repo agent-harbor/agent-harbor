@@ -29,6 +29,12 @@
 //!   parsers (`read_page` over the `ah-cred-test-server` claude.ai body;
 //!   `read_screen` over the AL19 fixture agent's `/usage` screen), so the
 //!   windows, the variants and a drift are the parsers' own.
+//! * `HeldUsageApi` wraps the production usage collector unchanged and only
+//!   holds its first call open until the test lets it go, so that a second
+//!   refresh of the same account deterministically queues behind it on the
+//!   per-host lock (the fixture server answers at once, and a race left to
+//!   timing would pass or fail by luck). The call itself is the production
+//!   collector's, against the fixture.
 //! * `RecordingOutbox` stands in for the daemon's BI5b outbox behind an open
 //!   consent gate: the gate and the outbox are the Breakage Ingestion API's
 //!   and are exercised for real in `account_limits_breakage.rs` (AL22).
@@ -230,10 +236,22 @@ impl World {
         accounts: Vec<ScheduledAccount>,
         fallbacks: Vec<Arc<dyn AccountLimitCollector>>,
     ) -> AccountLimitsScheduler {
+        let primary: Arc<dyn AccountLimitCollector> = Arc::new(
+            AnthropicOauthUsageCollector::with_base_url(&self.provider.url),
+        );
+        self.scheduler_over(settings, accounts, primary, fallbacks)
+    }
+
+    /// [`Self::scheduler`] with `primary` as the usage-API collector.
+    fn scheduler_over(
+        &self,
+        settings: &Settings,
+        accounts: Vec<ScheduledAccount>,
+        primary: Arc<dyn AccountLimitCollector>,
+        fallbacks: Vec<Arc<dyn AccountLimitCollector>>,
+    ) -> AccountLimitsScheduler {
         let mut collectors: Vec<Arc<dyn AccountLimitCollector>> = vec![
-            Arc::new(AnthropicOauthUsageCollector::with_base_url(
-                &self.provider.url,
-            )),
+            primary,
             Arc::new(AnthropicUnifiedProbeCollector::with_base_url(
                 &self.provider.url,
             )),
@@ -686,4 +704,136 @@ async fn test_al26_a_setup_token_refresh_probes_only_after_the_page_fails_within
         assert_eq!(world.probes(), expected, "{class:?}: {report:?}");
         assert_eq!(report.probes, expected);
     }
+}
+
+/// The production usage collector with its first call held open until
+/// [`HeldUsageApi::release`] (see the module docs, "Mocks").
+struct HeldUsageApi {
+    inner: AnthropicOauthUsageCollector,
+    entered: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+    calls: std::sync::atomic::AtomicUsize,
+}
+
+impl HeldUsageApi {
+    fn new(base_url: &str) -> Self {
+        Self {
+            inner: AnthropicOauthUsageCollector::with_base_url(base_url),
+            entered: tokio::sync::Notify::new(),
+            release: tokio::sync::Notify::new(),
+            calls: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+
+    fn calls(&self) -> usize {
+        self.calls.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+#[async_trait]
+impl AccountLimitCollector for HeldUsageApi {
+    fn id(&self) -> ah_account_limits::CollectorId {
+        self.inner.id()
+    }
+    fn rank(&self) -> CollectorRank {
+        self.inner.rank()
+    }
+    fn supports(&self, account: &AccountRef) -> bool {
+        self.inner.supports(account)
+    }
+    fn host(&self, account: &AccountRef) -> String {
+        self.inner.host(account)
+    }
+    fn calls_per_collection(&self, account: &AccountRef) -> usize {
+        self.inner.calls_per_collection(account)
+    }
+    fn expected_windows(
+        &self,
+        account: &AccountRef,
+    ) -> Vec<(ah_account_limits::WindowKind, String)> {
+        self.inner.expected_windows(account)
+    }
+    fn min_spacing(&self) -> Option<Duration> {
+        self.inner.min_spacing()
+    }
+    async fn collect(
+        &self,
+        account: &AccountRef,
+        ctx: &ah_account_limits::CollectContext,
+    ) -> Result<ah_account_limits::CollectedLimits, ah_account_limits::CollectError> {
+        let call = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if call == 0 {
+            self.entered.notify_one();
+            self.release.notified().await;
+        }
+        self.inner.collect(account, ctx).await
+    }
+}
+
+/// Two overlapping active refreshes of one account (an operator's refresh
+/// and the daemon's stale turn) do not run a failing path twice: both read
+/// the usage API as callable, the first one's call answers 503 and leaves
+/// it backing off while the second waits on the per-host lock, and the
+/// second then passes the API over instead of calling it again. The browser
+/// page, paced, runs once for the two. The chain is bounded: every path is
+/// called at most once across both refreshes. Negative control: a refresh
+/// that starts after the first one ended reads the backoff up front and is
+/// refused without calling anything.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_al26_overlapping_refreshes_of_one_account_do_not_call_a_failing_path_twice() {
+    let world = World::new().await;
+    world.provider.reply(unavailable());
+    let settings = Settings::new(DeviceClass::Production);
+    let api = Arc::new(HeldUsageApi::new(&world.provider.url));
+    let page = Arc::new(PageFallback::new(&[ACCOUNT]).paced());
+    let scheduler = Arc::new(world.scheduler_over(
+        &settings,
+        vec![oauth_account()],
+        api.clone(),
+        vec![page.clone()],
+    ));
+
+    // The stale turn enters the usage API and is held there.
+    let stale = tokio::spawn({
+        let scheduler = scheduler.clone();
+        async move { scheduler.tick().await }
+    });
+    tokio::time::timeout(Duration::from_secs(30), api.entered.notified())
+        .await
+        .expect("the stale turn calls the usage API");
+    // The operator's refresh reads the API as callable (nothing recorded yet)
+    // and queues behind the held call on the host lock.
+    let manual = tokio::spawn({
+        let scheduler = scheduler.clone();
+        async move { scheduler.refresh_account(ACCOUNT).await }
+    });
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    api.release.notify_one();
+    let report = tokio::time::timeout(Duration::from_secs(30), stale)
+        .await
+        .expect("the stale turn ends")
+        .expect("joined");
+    let outcome = tokio::time::timeout(Duration::from_secs(30), manual)
+        .await
+        .expect("the operator's refresh ends")
+        .expect("joined");
+
+    assert_eq!(
+        api.calls(),
+        1,
+        "the failing usage API is called once: {report:?}, {outcome:?}"
+    );
+    assert_eq!(world.provider.calls(), 1);
+    assert_eq!(page.launches(), 1, "the paced page runs once for the two");
+    let row = world.state_of(ACCOUNT, "anthropic.oauth_usage").await.expect("a row");
+    assert_eq!(row.last_outcome, Some(CollectorOutcome::Error));
+    assert_eq!(row.consecutive_failures, 1, "one failure, not two");
+
+    // Negative control: a refresh after both ended is refused up front.
+    match scheduler.refresh_account(ACCOUNT).await {
+        ManualRefreshOutcome::Refused(RefreshRefusal::Backoff { .. }) => {}
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(api.calls(), 1);
+    assert_eq!(page.launches(), 1);
 }

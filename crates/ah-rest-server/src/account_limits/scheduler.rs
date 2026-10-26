@@ -2208,6 +2208,29 @@ impl AccountLimitsScheduler {
         // account (a POST storm, or a manual refresh racing a tick) all
         // passed it and queued here; only the first may run.
         let mut state = state;
+        // A path without its own pacing (the usage APIs) is judged again
+        // too, on an active refresh (milestone AL26): an operator's refresh
+        // and the account's stale turn can both have read the path as
+        // callable and queued here, and the first one's failure left it
+        // backing off. The second must not call it again before the backoff
+        // ends; it passes the turn on instead, as for a path it had found
+        // backing off. Only a run that another run of the path attempted in
+        // the meantime is affected (its `last_attempt_at_ms` moved).
+        if mode.walks_chain() && Self::spacing_of(collector, settings).is_none() {
+            if let Ok(fresh) = self.collector_state(account, collector).await {
+                let attempted_meanwhile = fresh.as_ref().and_then(|row| row.last_attempt_at_ms)
+                    != state.as_ref().and_then(|row| row.last_attempt_at_ms);
+                let backing_off = fresh
+                    .as_ref()
+                    .and_then(|row| row.backoff_until_ms)
+                    .filter(|until| *until > now_ms);
+                if let (true, Some(until)) = (attempted_meanwhile, backing_off) {
+                    end("backoff", 0, false);
+                    return (CallResult::Spaced(until), None);
+                }
+                state = fresh;
+            }
+        }
         if let Some(spacing) = Self::spacing_of(collector, settings) {
             state = match self.collector_state(account, collector).await {
                 Ok(fresh) => fresh,
