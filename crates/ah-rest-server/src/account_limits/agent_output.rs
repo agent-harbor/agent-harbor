@@ -21,7 +21,9 @@
 //! thoughts, tool calls and every other event are never looked at. The
 //! observer runs a cheap anchor test on the publishing task
 //! ([`ah_account_limits::text::may_hold_limit_message`]) and copies nothing
-//! else; a candidate goes to the observer's one worker task, in order.
+//! else; a candidate goes to the observer's one worker task, in order,
+//! through a bounded queue the publishing task never waits on
+//! ([`MAX_PENDING_CANDIDATES`]; a candidate beyond it is dropped).
 //!
 //! **What it records.** The worker reads the candidate with
 //! [`ah_account_limits::text::parse_agent_limit_message`] for the session's
@@ -73,6 +75,15 @@ pub const REPEAT_WINDOW_MS: i64 = 10 * 60 * 1000;
 /// The most of one event's text the observer copies to its worker. A limit
 /// message is a few lines; a longer event is the agent's prose.
 pub const MAX_CANDIDATE_BYTES: usize = 16 * 1024;
+
+/// The most candidates waiting for the worker. The publishing task never
+/// waits for the worker: a candidate beyond this many is dropped (and
+/// counted, [`AgentLimitMessageObserver::candidates_dropped`]), so a
+/// session that prints its limit message in a loop while the database is
+/// slow costs at most this many copies of at most [`MAX_CANDIDATE_BYTES`]
+/// each, never an unbounded queue. A real limit message is printed a few
+/// times; the repeat check records it once anyway.
+pub const MAX_PENDING_CANDIDATES: usize = 256;
 
 /// How far an event's own time may lie from the daemon's clock and still
 /// date the reading; beyond it the reading is dated when it is processed.
@@ -259,20 +270,21 @@ pub struct AgentLimitMessageObserver {
 struct Inner {
     deps: ObserverDeps,
     ledger: RwLock<Option<Arc<dyn SessionLedger>>>,
-    sender: mpsc::UnboundedSender<Command>,
-    receiver: Mutex<Option<mpsc::UnboundedReceiver<Command>>>,
+    sender: mpsc::Sender<Command>,
+    receiver: Mutex<Option<mpsc::Receiver<Command>>>,
     /// The last recorded reset of each window, and when it was recorded.
     recorded_windows: Mutex<HashMap<RecordedWindow, (i64, i64)>>,
     limiter: Mutex<ReportLimiter>,
     recorded: AtomicU64,
     reported: AtomicU64,
+    dropped: AtomicU64,
 }
 
 impl AgentLimitMessageObserver {
     /// An observer over `deps`. It reads sessions through the ledger
     /// [`Self::watch_store`] or [`Self::use_ledger`] installs.
     pub fn new(deps: ObserverDeps) -> Self {
-        let (sender, receiver) = mpsc::unbounded_channel();
+        let (sender, receiver) = mpsc::channel(MAX_PENDING_CANDIDATES);
         Self {
             inner: Arc::new(Inner {
                 deps,
@@ -283,6 +295,7 @@ impl AgentLimitMessageObserver {
                 limiter: Mutex::new(ReportLimiter::new()),
                 recorded: AtomicU64::new(0),
                 reported: AtomicU64::new(0),
+                dropped: AtomicU64::new(0),
             }),
         }
     }
@@ -315,19 +328,33 @@ impl AgentLimitMessageObserver {
             return;
         }
         let text = truncate_at_char_boundary(&text, MAX_CANDIDATE_BYTES);
-        self.send(Command::Candidate {
-            session_id: session_id.to_string(),
-            text,
-            at_ms: event_time_ms(event.timestamp()),
-        });
+        self.ensure_worker();
+        // Never wait on the publishing task: a full queue drops the
+        // candidate. A closed one cannot happen while `inner` holds the
+        // sender (the worker ends only when the observer is dropped).
+        if self
+            .inner
+            .sender
+            .try_send(Command::Candidate {
+                session_id: session_id.to_string(),
+                text,
+                at_ms: event_time_ms(event.timestamp()),
+            })
+            .is_err()
+        {
+            self.inner.dropped.fetch_add(1, Ordering::Relaxed);
+            debug!("agent output: the worker is behind; a candidate was dropped");
+        }
     }
 
     /// Resolve once every event handed over before has been handled (tests
     /// use it instead of sleeping).
     pub async fn settled(&self) {
         let (done, wait) = oneshot::channel();
-        self.send(Command::Barrier(done));
-        let _ = wait.await;
+        self.ensure_worker();
+        if self.inner.sender.send(Command::Barrier(done)).await.is_ok() {
+            let _ = wait.await;
+        }
     }
 
     /// How many observations were recorded.
@@ -340,11 +367,10 @@ impl AgentLimitMessageObserver {
         self.inner.reported.load(Ordering::Relaxed)
     }
 
-    fn send(&self, command: Command) {
-        self.ensure_worker();
-        // The receiver lives as long as the worker, which lives as long as
-        // the sender in `inner`.
-        let _ = self.inner.sender.send(command);
+    /// How many candidates were dropped because the worker was
+    /// [`MAX_PENDING_CANDIDATES`] behind.
+    pub fn candidates_dropped(&self) -> u64 {
+        self.inner.dropped.load(Ordering::Relaxed)
     }
 
     /// Start the worker once, inside the current tokio runtime. Outside one
@@ -369,7 +395,7 @@ impl SessionEventObserver for AgentLimitMessageObserver {
 /// The worker: one candidate at a time, in publication order. It holds the
 /// observer weakly and ends when the observer is dropped (its sender with
 /// it).
-async fn run_worker(inner: Weak<Inner>, mut receiver: mpsc::UnboundedReceiver<Command>) {
+async fn run_worker(inner: Weak<Inner>, mut receiver: mpsc::Receiver<Command>) {
     while let Some(command) = receiver.recv().await {
         match command {
             Command::Barrier(done) => {

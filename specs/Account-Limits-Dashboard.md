@@ -1275,7 +1275,9 @@ not the hosted plane. It reads only the agent's own output: a `log` event
 without a tool execution id (an agent message or the agent process's
 output) and an `error` event, never tool output, thoughts or tool calls. A
 cheap anchor test runs on the publishing task; a candidate (at most 16 KiB)
-goes to one worker task, in publication order.
+goes to one worker task, in publication order, through a queue of at most
+256 that the publishing task never waits on (a candidate beyond it is
+dropped and counted; the worker reads and writes the database).
 
 **Which account.** The observation is for the account the session's ledger
 shows **at the line's time**: the last entry of the session row's account

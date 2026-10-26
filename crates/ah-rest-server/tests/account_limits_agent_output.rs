@@ -589,3 +589,47 @@ async fn e2e_a_limit_message_never_moves_a_recorded_reset_earlier() {
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
 }
+
+/// Review of milestone AL19b: the observer runs on the task that publishes
+/// every session event, and its candidates wait for one worker that reads
+/// and writes the database. As implemented the queue was unbounded, so a
+/// session printing its limit message in a loop while the worker was behind
+/// grew it without limit (up to 16 KiB a candidate). The queue holds at
+/// most `MAX_PENDING_CANDIDATES`; publication never waits, and the excess is
+/// dropped and counted. Publishing from a thread outside any runtime keeps
+/// the worker from starting, which stands for a worker that is behind.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e2e_a_flood_of_limit_messages_is_bounded_and_never_blocks_publication() {
+    use ah_rest_server::account_limits::agent_output::MAX_PENDING_CANDIDATES;
+    let daemon = start_daemon().await;
+    let observer = AgentLimitMessageObserver::new(ObserverDeps {
+        database: Arc::clone(&daemon.db),
+        org_id: DEFAULT_TENANT_ID.to_string(),
+        device_id: DEVICE.to_string(),
+        clock: Arc::new(LocalMessageClock),
+        breakage: None,
+    });
+    let flood = MAX_PENDING_CANDIDATES + 100;
+    let publisher = observer.clone();
+    let started = std::time::Instant::now();
+    std::thread::spawn(move || {
+        let line = "You've hit your session limit \u{b7} resets 3pm (UTC)";
+        for _ in 0..flood {
+            publisher.observe_event("al19b-no-such-session", &agent_log(line, now_ms()));
+        }
+    })
+    .join()
+    .expect("the publishing thread");
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "publication waited for the worker"
+    );
+    assert_eq!(observer.candidates_dropped(), 100);
+    // Ordinary output is never queued, so it is never dropped either.
+    observer.observe_event("al19b-no-such-session", &agent_log("cargo test", now_ms()));
+    assert_eq!(observer.candidates_dropped(), 100);
+    // The queued candidates drain once the worker runs (the session is
+    // unknown, so they record nothing).
+    observer.settled().await;
+    assert_eq!(observer.observations_recorded(), 0);
+}
