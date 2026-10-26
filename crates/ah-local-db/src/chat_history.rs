@@ -423,7 +423,7 @@ const STOP_WORDS: &[&str] = &[
     "with", "you", "your",
 ];
 
-fn is_stop_word(word: &str) -> bool {
+pub(crate) fn is_stop_word(word: &str) -> bool {
     STOP_WORDS.binary_search(&word).is_ok()
 }
 
@@ -432,7 +432,7 @@ fn is_stop_word(word: &str) -> bool {
 /// words that remain after [`tokenize_words`] has blanked every secret the
 /// shared detectors ([`ah_domain_types::secret_patterns`]) recognize in the
 /// text, and catches what is only recognizable as a single word.
-fn looks_like_high_entropy_secret(word: &str) -> bool {
+pub(crate) fn looks_like_high_entropy_secret(word: &str) -> bool {
     if word.len() > 48 {
         return true;
     }
@@ -512,6 +512,22 @@ pub fn build_session_blind_index(
     title: &str,
     turns: &[ChatTurn],
 ) -> Vec<([u8; BLIND_TOKEN_HMAC_LEN], BlindTokenKind)> {
+    build_blind_index_over(
+        blind_index_key,
+        title,
+        turns.iter().map(|turn| turn.content.as_str()),
+    )
+}
+
+/// Build the deduplicated set of `(token_hmac, BlindTokenKind)` entries for a
+/// title and any sequence of body texts (SDS9: the history adapters' messages
+/// and the text extracted from their attachments), under the same caps and
+/// secret filtering as [`build_session_blind_index`].
+pub fn build_blind_index_over<'a>(
+    blind_index_key: &SymmetricKey,
+    title: &str,
+    bodies: impl IntoIterator<Item = &'a str>,
+) -> Vec<([u8; BLIND_TOKEN_HMAC_LEN], BlindTokenKind)> {
     let mut entries: BTreeSet<([u8; BLIND_TOKEN_HMAC_LEN], BlindTokenKind)> = BTreeSet::new();
     let mut word_count = 0usize;
     let mut trigram_count = 0usize;
@@ -541,9 +557,9 @@ pub fn build_session_blind_index(
         }
     }
 
-    // 2. Index turn content words + trigrams.
-    for turn in turns {
-        for word in tokenize_words(&turn.content) {
+    // 2. Index body words + trigrams.
+    for body in bodies {
+        for word in tokenize_words(body) {
             if word_count < MAX_WORDS_PER_SESSION {
                 entries.insert((
                     compute_blind_token(blind_index_key, BlindTokenKind::Word, &word),
@@ -1116,6 +1132,22 @@ pub struct UpsertChatSessionRequest {
     pub payload: ChatConversationPayload,
     /// The provider's raw payload. `None` keeps a previously stored capture.
     pub source: Option<ChatSourceCapture>,
+    /// The account the session belongs to (`specs/Chat-History-Sync-State.md`
+    /// §4.1): required for a chat session of a backfill provider, which
+    /// [`EncryptedChatHistoryStore::upsert_session`] refuses without one
+    /// (§4.4 invariant 1); `None` for every other session.
+    pub account: Option<ChatSessionAccount>,
+}
+
+/// The account of a chat session (`specs/Chat-History-Sync-State.md` §4.1).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChatSessionAccount {
+    /// `id:<provider account id>`, or `archived:<n>` for an archive account
+    /// (§4.1.4).
+    pub account_key: String,
+    /// The label to record when the store has no `chat_accounts` row for the
+    /// account yet (§4.1.3, §6.4). A stored account keeps its own label.
+    pub label: Option<String>,
 }
 
 /// Input parameters for indexing an Agent Harbor coding session (`.ahr` recording / task)
@@ -1150,6 +1182,12 @@ pub struct DecryptedChatSession {
     pub updated_at: String,
     pub summary: ChatSessionSummary,
     pub payload: ChatConversationPayload,
+    /// The session's account key (`specs/Chat-History-Sync-State.md` §4.1),
+    /// for a chat session of a backfill provider.
+    pub account_key: Option<String>,
+    /// The account's current label, the `account_email` column (§4.1.3).
+    /// Read only when [`Self::account_key`] is set.
+    pub account_label: Option<String>,
 }
 
 impl DecryptedChatSession {
@@ -1165,7 +1203,15 @@ impl DecryptedChatSession {
     }
 
     /// Return the associated account email (e.g. `alice@example.com`), if recorded.
+    ///
+    /// For a session with an account key this is the account's current
+    /// label, not the email sealed into the payload at capture
+    /// (`specs/Chat-History-Sync-State.md` §4.1.3), so `show`, search
+    /// results and `export` print the label the provider reports now.
     pub fn account_email(&self) -> Option<&str> {
+        if self.account_key.is_some() {
+            return self.account_label.as_deref().filter(|s| !s.is_empty());
+        }
         self.payload
             .extra_metadata
             .get("account_email")
@@ -1609,11 +1655,12 @@ impl EncryptedChatHistoryStore {
                 encrypted_payload_blob   BLOB NOT NULL
             )
             "#,
-            r#"
-            CREATE UNIQUE INDEX IF NOT EXISTS idx_chat_sessions_provider_conv
-                ON chat_sessions (provider, profile_name, provider_conversation_id)
-                WHERE provider_conversation_id IS NOT NULL
-            "#,
+            // HBR8 removed the unique index `idx_chat_sessions_provider_conv`
+            // on (provider, profile_name, provider_conversation_id), by
+            // operator decision (`specs/Chat-History-Sync-State.md` §4.2,
+            // §6.1): the profile is an attribute, and a conversation's
+            // uniqueness is its sync row's key (§6.4). The one-time migration
+            // drops it from the stores written before.
             r#"
             CREATE INDEX IF NOT EXISTS idx_chat_sessions_origin_updated
                 ON chat_sessions (origin_kind, updated_at DESC)
@@ -1669,19 +1716,32 @@ impl EncryptedChatHistoryStore {
             "ALTER TABLE chat_sessions ADD COLUMN source_uncompressed_bytes INTEGER",
             "ALTER TABLE chat_sessions ADD COLUMN source_compressed_bytes INTEGER",
             "CREATE INDEX IF NOT EXISTS idx_chat_sessions_kind_updated ON chat_sessions (session_kind, updated_at DESC)",
+            // HBR8: the session's account (`specs/Chat-History-Sync-State.md`
+            // §4.1, §4.2), appended after every earlier column, as the
+            // one-time migration appends it, so a new and a migrated store
+            // have the same column order.
+            "ALTER TABLE chat_sessions ADD COLUMN account_key TEXT",
         ] {
             let _ = sqlx::query(alter).execute(pool).await;
         }
+        // Not unique (§4.2): its exact text is the migration's.
+        sqlx::query(
+            "CREATE INDEX IF NOT EXISTS idx_chat_sessions_account_conv ON chat_sessions (provider, account_key, provider_conversation_id)",
+        )
+        .execute(pool)
+        .await?;
 
-        // HBR6: the per-conversation sync tables, appended (never edited in
-        // place, `specs/Chat-History-Sync-State.md` §6.1), then the
+        // HBR6: the per-conversation sync tables (edited in place only by
+        // HBR8, `specs/Chat-History-Sync-State.md` §6.1), then the
         // idempotent, key-free merge and seeding in one write transaction.
         for stmt in sync::SYNC_SCHEMA_STATEMENTS {
             sqlx::query(stmt).execute(pool).await?;
         }
-        // HBR7: the record of each automatic re-key of an email change
-        // (`specs/Chat-History-Sync-State.md` §4.1.2), an added table only.
-        sqlx::query(rekey::REKEY_SCHEMA_STATEMENT).execute(pool).await?;
+        // SDS8: the conversation model's per-source sync cursors
+        // (`crate::history`), an added table only.
+        for stmt in crate::history::HISTORY_SCHEMA_STATEMENTS {
+            sqlx::query(stmt).execute(pool).await?;
+        }
         sync::run_open_maintenance(pool).await
     }
 
@@ -1754,6 +1814,7 @@ impl EncryptedChatHistoryStore {
             },
             cipher: ChatAeadCipher::Aes256Gcm,
             source: None,
+            account: None,
             created_at: input.created_at.clone(),
             updated_at: input.updated_at.clone(),
             payload: ChatConversationPayload {
@@ -1772,11 +1833,16 @@ impl EncryptedChatHistoryStore {
     ///
     /// **Which row is written** (`specs/Chat-History-Sync-State.md` §6.4): a
     /// chat session of a backfill provider (`chatgpt`, `claude`, `gemini`,
-    /// `grok`) is matched by provider and conversation id, ignoring the
-    /// profile, after resolving a merged-away session id through
-    /// `chat_session_aliases`; a stored row of another non-null account email
-    /// is never matched. Any other session keeps the earlier rule: the same
-    /// `(provider, profile_name, provider_conversation_id)` or `session_id`.
+    /// `grok`) is matched by provider, account key and conversation id,
+    /// ignoring the profile, after resolving a merged-away session id through
+    /// `chat_session_aliases`; a stored row of another account is never
+    /// matched, and one holding the request's `session_id` makes the write an
+    /// error. Such a session must carry its account
+    /// ([`UpsertChatSessionRequest::account`], §4.4 invariant 1); the
+    /// account's `chat_accounts` row is created when the store has none, and
+    /// the `account_email` column holds the account's label (§4.1.3). Any
+    /// other session keeps the earlier rule: the same `(provider,
+    /// profile_name, provider_conversation_id)` or `session_id`.
     ///
     /// **Monotonic `AgentAsk` Origin Preservation:**
     /// If the matched row has `origin_kind = 'agent_ask'`, and the incoming
@@ -1841,6 +1907,34 @@ impl EncryptedChatHistoryStore {
             .get("account_email")
             .cloned()
             .filter(|s| !s.is_empty());
+        // §4.4 invariant 1: a chat session of a backfill provider belongs to
+        // an account, keyed `id:<provider account id>` or `archived:<n>`;
+        // no other kind of session carries one.
+        let keyed = session_kind == SessionKind::Chat && sync::is_sync_provider(&req.provider);
+        match (&req.account, keyed) {
+            (None, true) => {
+                return Err(ChatHistoryError::InvalidArgument(format!(
+                    "session {}: a {} chat session needs its account key \
+                     (specs/Chat-History-Sync-State.md §4.4 invariant 1)",
+                    req.session_id, req.provider
+                )));
+            }
+            (Some(account), true)
+                if !sync::is_valid_account_key(&req.provider, &account.account_key) =>
+            {
+                return Err(ChatHistoryError::InvalidArgument(format!(
+                    "session {}: {:?} is not an account key of {}",
+                    req.session_id, account.account_key, req.provider
+                )));
+            }
+            (Some(_), false) => {
+                return Err(ChatHistoryError::InvalidArgument(format!(
+                    "session {}: only chat sessions of the backfill providers carry an account",
+                    req.session_id
+                )));
+            }
+            _ => {}
+        }
 
         // Everything that does not depend on the stored row is prepared
         // before the write lock is taken.
@@ -1872,13 +1966,16 @@ impl EncryptedChatHistoryStore {
         prepared: &PreparedUpsert,
     ) -> ChatHistoryResult<SyncReadStored> {
         let is_chat = prepared.session_kind == SessionKind::Chat;
+        // `upsert_session_with` checked that a chat session of a backfill
+        // provider has one, and that no other session does.
+        let account_key = req.account.as_ref().map(|a| a.account_key.as_str());
         let write_identity = sync::WriteIdentity {
             session_id: &req.session_id,
             provider: &req.provider,
             profile_name: &req.profile_name,
             provider_conversation_id: req.provider_conversation_id.as_deref(),
             is_chat,
-            account_email: prepared.account_email.as_deref(),
+            account_key,
         };
         let existing_row = sync::resolve_write_target(conn, &write_identity).await?;
         let syncs = is_chat && sync::is_sync_provider(&req.provider);
@@ -1916,7 +2013,7 @@ impl EncryptedChatHistoryStore {
                     &req.provider,
                     req.provider_conversation_id.as_deref().unwrap_or_default(),
                     &existing.session_id,
-                    prepared.account_email.as_deref().or(existing.account_email.as_deref()),
+                    &read.account_key,
                     existing.has_source,
                     req.payload.turns.len(),
                 )
@@ -1927,7 +2024,6 @@ impl EncryptedChatHistoryStore {
             }
         }
 
-        let stored_email = existing_row.as_ref().and_then(|e| e.account_email.clone());
         let had_source = existing_row.as_ref().is_some_and(|e| e.has_source);
         let (effective_session_id, effective_origin) = if let Some(row) = existing_row {
             if row.origin_kind == "agent_ask"
@@ -1952,15 +2048,14 @@ impl EncryptedChatHistoryStore {
             }
         } else {
             // No row matches. One of another account may still hold this
-            // session id, or this profile's conversation key (spec §6.4:
-            // never matched); writing over it would replace that account's
-            // conversation, and the unique index forbids a second row. The
+            // session id (spec §6.4: never matched); writing over it would
+            // replace that account's conversation. The
             // bundle import plans such an entry as skipped with the same
             // check (`import_decision`), so an import reaches this only if
             // another writer changed the store after the import planned.
             if sync::unmatched_write_collides(conn, &write_identity).await? {
                 return Err(ChatHistoryError::InvalidArgument(format!(
-                    "session {} or its conversation is stored for another account; not overwriting it",
+                    "session {} is stored for another account; not overwriting it",
                     req.session_id
                 )));
             }
@@ -2037,6 +2132,25 @@ impl EncryptedChatHistoryStore {
         let created_at = normalize_chat_timestamp(&req.created_at);
         let updated_at = normalize_chat_timestamp(&req.updated_at);
 
+        // A keyed session's `account_email` is its account's label
+        // (spec §4.1.3), from the account's `chat_accounts` row, which is
+        // created here, in the write's transaction, when the store has none
+        // (§6.4). Any other session keeps the email its payload names.
+        let account_email = match &req.account {
+            Some(account) => {
+                let hint = account.label.as_deref().or(prepared.account_email.as_deref());
+                sync::ensure_account_row_in(
+                    conn,
+                    &req.provider,
+                    &account.account_key,
+                    hint,
+                    Utc::now(),
+                )
+                .await?
+            }
+            None => prepared.account_email.clone(),
+        };
+
         sqlx::query(
             r#"
             INSERT INTO chat_sessions (
@@ -2045,11 +2159,14 @@ impl EncryptedChatHistoryStore {
                 ahr_session_id, ahr_path, turn_count,
                 uncompressed_bytes, compressed_bytes, aead_alg, schema_version,
                 created_at, updated_at, last_synced_at,
-                content_hash, encrypted_summary_blob, encrypted_payload_blob
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                content_hash, encrypted_summary_blob, encrypted_payload_blob, account_key
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(session_id) DO UPDATE SET
                 session_kind             = excluded.session_kind,
-                account_email            = COALESCE(excluded.account_email, chat_sessions.account_email),
+                account_email            = CASE WHEN excluded.account_key IS NOT NULL
+                                                THEN excluded.account_email
+                                                ELSE COALESCE(excluded.account_email, chat_sessions.account_email) END,
+                account_key              = COALESCE(excluded.account_key, chat_sessions.account_key),
                 task_id                  = COALESCE(excluded.task_id, chat_sessions.task_id),
                 provider_conversation_id = excluded.provider_conversation_id,
                 origin_kind              = excluded.origin_kind,
@@ -2074,7 +2191,7 @@ impl EncryptedChatHistoryStore {
         .bind(prepared.session_kind.as_str())
         .bind(&req.provider)
         .bind(&req.profile_name)
-        .bind(&prepared.account_email)
+        .bind(&account_email)
         .bind(&task_id)
         .bind(&req.provider_conversation_id)
         .bind(origin_kind)
@@ -2094,6 +2211,7 @@ impl EncryptedChatHistoryStore {
         .bind(&prepared.content_hash[..])
         .bind(&encrypted_summary_blob)
         .bind(&encrypted_payload_blob)
+        .bind(account_key)
         .execute(&mut *conn)
         .await?;
 
@@ -2127,21 +2245,20 @@ impl EncryptedChatHistoryStore {
             .await?;
         }
 
-        if syncs {
-            if let Some(conversation) = req.provider_conversation_id.as_deref() {
-                let email = prepared.account_email.clone().or(stored_email);
-                sync::update_sync_after_write(
-                    conn,
-                    mode,
-                    &req.provider,
-                    conversation,
-                    &effective_session_id,
-                    email.as_deref(),
-                    had_source || req.source.is_some(),
-                    req.payload.turns.len(),
-                )
-                .await?;
-            }
+        if let (true, Some(conversation), Some(key)) =
+            (syncs, req.provider_conversation_id.as_deref(), account_key)
+        {
+            sync::update_sync_after_write(
+                conn,
+                mode,
+                &req.provider,
+                conversation,
+                &effective_session_id,
+                key,
+                had_source || req.source.is_some(),
+                req.payload.turns.len(),
+            )
+            .await?;
         }
 
         Ok(SyncReadStored::Written {
@@ -2282,7 +2399,7 @@ impl EncryptedChatHistoryStore {
                    provider_conversation_id, origin_kind, surface, in_agent_shell, incognito,
                    ahr_session_id, ahr_path, turn_count,
                    uncompressed_bytes, compressed_bytes, aead_alg, schema_version,
-                   created_at, updated_at,
+                   created_at, updated_at, account_key,
                    encrypted_summary_blob, encrypted_payload_blob
             FROM chat_sessions
             WHERE session_id = ?
@@ -2330,7 +2447,7 @@ impl EncryptedChatHistoryStore {
                    provider_conversation_id, origin_kind, surface, in_agent_shell, incognito,
                    ahr_session_id, ahr_path, turn_count,
                    uncompressed_bytes, compressed_bytes, aead_alg, schema_version,
-                   created_at, updated_at,
+                   created_at, updated_at, account_key,
                    encrypted_summary_blob, encrypted_payload_blob
             FROM chat_sessions
             ORDER BY updated_at DESC
@@ -2394,6 +2511,9 @@ impl EncryptedChatHistoryStore {
         let provider: String = row.try_get("provider")?;
         let profile_name: String = row.try_get("profile_name")?;
         let account_email_col: Option<String> = row.try_get("account_email").ok().flatten();
+        // HBR8: the session's account, and with it the label as the session's
+        // account email (spec §4.1.3).
+        let account_key: Option<String> = row.try_get("account_key")?;
         let task_id_col: Option<String> = row.try_get("task_id").ok().flatten();
         let provider_conversation_id: Option<String> = row.try_get("provider_conversation_id")?;
         let origin_kind: String = row.try_get("origin_kind")?;
@@ -2455,6 +2575,7 @@ impl EncryptedChatHistoryStore {
         if let Some(kind_str) = session_kind_col {
             payload.extra_metadata.entry("session_kind".to_string()).or_insert(kind_str);
         }
+        let account_label = account_key.as_ref().and(account_email_col.clone());
         if let Some(email) = account_email_col {
             if !email.is_empty() {
                 payload.extra_metadata.entry("account_email".to_string()).or_insert(email);
@@ -2480,6 +2601,8 @@ impl EncryptedChatHistoryStore {
             updated_at,
             summary,
             payload,
+            account_key,
+            account_label,
         })
     }
 
@@ -2618,6 +2741,65 @@ impl EncryptedChatHistoryStore {
         Ok(hits)
     }
 
+    /// SDS8: the sessions whose blind index holds every character 3-gram of
+    /// every word in `words`, the candidate set the history search verifies
+    /// with FTS5 (`crate::history`); `None` when no word has a 3-gram, so the
+    /// index cannot narrow the search. The words are lowercased and never
+    /// leave the process; only their keyed HMACs reach the database.
+    pub(crate) async fn trigram_candidates(
+        &self,
+        words: &[String],
+    ) -> ChatHistoryResult<Option<BTreeSet<String>>> {
+        let hmacs: BTreeSet<[u8; BLIND_TOKEN_HMAC_LEN]> = words
+            .iter()
+            .flat_map(|word| extract_word_trigrams(word))
+            .map(|tri| {
+                compute_blind_token(self.keys.blind_index_key(), BlindTokenKind::Trigram, &tri)
+            })
+            .collect();
+        if hmacs.is_empty() {
+            return Ok(None);
+        }
+        let hmacs: Vec<_> = hmacs.into_iter().collect();
+        Ok(Some(
+            self.intersect_blind_tokens(&hmacs, BlindTokenKind::Trigram).await?,
+        ))
+    }
+
+    /// SDS8: the plaintext classification columns of every session (no
+    /// content), the most recently updated first: id, kind, provider,
+    /// account, profile and last update. The history store classifies
+    /// sessions into sources with them before it decrypts any, and counts the
+    /// sources summary from them.
+    pub(crate) async fn session_index_rows(&self) -> ChatHistoryResult<Vec<SessionIndexRow>> {
+        let rows = sqlx::query(
+            "SELECT session_id, session_kind, provider, profile_name, account_email, task_id, \
+                    updated_at \
+             FROM chat_sessions ORDER BY updated_at DESC, session_id ASC",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        let mut out = Vec::with_capacity(rows.len());
+        for row in &rows {
+            out.push(SessionIndexRow {
+                session_id: row.try_get("session_id")?,
+                session_kind: row.try_get::<Option<String>, _>("session_kind").ok().flatten(),
+                provider: row.try_get("provider")?,
+                profile_name: row.try_get("profile_name")?,
+                account_email: row.try_get::<Option<String>, _>("account_email").ok().flatten(),
+                task_id: row.try_get::<Option<String>, _>("task_id").ok().flatten(),
+                updated_at: row.try_get("updated_at")?,
+            });
+        }
+        Ok(out)
+    }
+
+    /// SDS8: the database pool, for the history store's own tables
+    /// (`crate::history`).
+    pub(crate) fn pool(&self) -> &AnyPool {
+        &self.pool
+    }
+
     async fn intersect_blind_tokens(
         &self,
         hmacs: &[[u8; BLIND_TOKEN_HMAC_LEN]],
@@ -2662,7 +2844,7 @@ impl EncryptedChatHistoryStore {
                    provider_conversation_id, origin_kind, surface, in_agent_shell, incognito,
                    ahr_session_id, ahr_path, turn_count,
                    uncompressed_bytes, compressed_bytes, aead_alg, schema_version,
-                   created_at, updated_at,
+                   created_at, updated_at, account_key,
                    encrypted_summary_blob, encrypted_payload_blob
             FROM chat_sessions
             ORDER BY updated_at ASC
@@ -3185,6 +3367,19 @@ fn rank_decrypted_candidates(
     hits
 }
 
+/// The plaintext classification columns of one stored session (SDS8: the
+/// history sources summary reads these without decrypting content).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SessionIndexRow {
+    pub session_id: String,
+    pub session_kind: Option<String>,
+    pub provider: String,
+    pub profile_name: String,
+    pub account_email: Option<String>,
+    pub task_id: Option<String>,
+    pub updated_at: String,
+}
+
 /// Order sessions by last activity, newest first.
 ///
 /// Rows written before timestamps were stored canonically can mix `Z`,
@@ -3251,28 +3446,23 @@ struct PreparedUpsert {
 
 // Per-conversation sync state (HBR6), kept in its own file.
 mod sync;
+pub(crate) use sync::ImmediateTx;
 pub use sync::{
-    CompleteListing, EnvelopeInput, EnvelopePage, GoneOutcome, ItemComparison, MAX_READ_ATTEMPTS,
-    OpenMaintenanceReport, PageComparison, ProviderMergeCounts, SYNC_PROVIDERS, SyncAccountState,
-    SyncBodyState, SyncFailureKind, SyncQueueItem, SyncQueueOptions, SyncReadFailure,
-    SyncReadStored, SyncReadWrite, SyncStatusBlock, account_key_for_email, canonical_remote_time,
-    email_of_account_key, envelope_aad, final_backoff_secs, is_sync_provider, sync_conversation_id,
-    time_is_newer,
+    AccountSighting, CompleteListing, EnvelopeInput, EnvelopePage, GoneOutcome, ItemComparison,
+    MAX_READ_ATTEMPTS, OpenMaintenanceReport, PageComparison, ProviderMergeCounts, SYNC_PROVIDERS,
+    SyncAccountState, SyncBodyState, SyncFailureKind, SyncQueueItem, SyncQueueOptions,
+    SyncReadFailure, SyncReadStored, SyncReadWrite, SyncStatusBlock, account_key_for_id,
+    canonical_remote_time, envelope_aad, final_backoff_secs, is_archived_account_key,
+    is_sync_provider, is_valid_account_key, is_valid_provider_account_id,
+    provider_account_id_of_key, sync_conversation_id, time_is_newer,
 };
 
 // What `ah chat-history status` reads (HBR7), kept in its own file.
 mod status;
 pub use status::{
     AccountSyncSummary, AccountThrottleRow, BackfillOutcomeRecord, BackfillProfileStatus,
-    ChatSessionCount, ConflictingConversation, ConflictingSession, ERROR_DETAIL_MAX_CHARS,
-    SweepReason, error_detail,
-};
-
-// The automatic re-key of an email change (HBR7), kept in its own file.
-mod rekey;
-pub use rekey::{
-    AccountEmailChange, AccountRekeyOutcome, AccountRekeyRecord, AccountRekeyRequest,
-    AccountRekeyResult, RekeyAmbiguity,
+    ChatAccountRow, ChatSessionCount, ConflictingConversation, ConflictingSession,
+    ERROR_DETAIL_MAX_CHARS, SweepReason, error_detail,
 };
 
 // The throttle window a browser profile shares with the account limits
@@ -3297,6 +3487,21 @@ pub use bundle::{
 mod tests {
     use super::*;
     use crate::Database;
+
+    /// An invented account of `provider`, of its id shape
+    /// (`specs/Chat-History-Sync-State.md` §4.1.2): a chat session of a
+    /// backfill provider is written only with its account.
+    fn test_account(provider: &str) -> Option<ChatSessionAccount> {
+        let id = match provider {
+            "chatgpt" => "user-Ex4mpleAcc0untId00000001",
+            "gemini" => "123456789012345678901",
+            _ => "0e0e0e0e-1111-4222-8333-944444444444",
+        };
+        Some(ChatSessionAccount {
+            account_key: sync::account_key_for_id(id),
+            label: None,
+        })
+    }
 
     fn sample_turns() -> Vec<ChatTurn> {
         vec![
@@ -3607,6 +3812,7 @@ mod tests {
                     surface: ChatSurface::SlintUi,
                 },
                 cipher: ChatAeadCipher::Aes256Gcm,
+                account: test_account("claude"),
                 source: None,
                 created_at: "2026-10-15T10:00:00Z".to_string(),
                 updated_at: "2026-10-15T10:05:00Z".to_string(),
@@ -3635,6 +3841,7 @@ mod tests {
                     ahr_path: Some("/var/ah/sessions/ahr-run-77/events.ahr".to_string()),
                 },
                 cipher: ChatAeadCipher::XChaCha20Poly1305,
+                account: test_account("chatgpt"),
                 source: None,
                 created_at: "2026-10-15T11:00:00Z".to_string(),
                 updated_at: "2026-10-15T11:01:00Z".to_string(),
@@ -3705,6 +3912,7 @@ mod tests {
                     surface: ChatSurface::Backfill,
                 },
                 cipher: ChatAeadCipher::Aes256Gcm,
+                account: test_account("chatgpt"),
                 source: None,
                 created_at: "2026-10-15T11:00:00Z".to_string(),
                 updated_at: "2026-10-15T11:05:00Z".to_string(),
@@ -3795,6 +4003,7 @@ mod tests {
                     surface: ChatSurface::Backfill,
                 },
                 cipher: ChatAeadCipher::Aes256Gcm,
+                account: test_account("gemini"),
                 source: None,
                 created_at: "2026-10-15T15:00:00Z".to_string(),
                 updated_at: "2026-10-15T15:05:00Z".to_string(),
@@ -3938,6 +4147,97 @@ mod tests {
         );
     }
 
+    /// HBR8 (`specs/Chat-History-Sync-State.md` §4.4 invariant 1, §6.4): a
+    /// chat session of a backfill provider is written only with its account
+    /// key, of `id:<provider account id>` or `archived:<n>` form; a session of
+    /// any other kind carries none. A written session creates its account's
+    /// `chat_accounts` row, labelled with the request's label, and its
+    /// `account_email` column is the account's label from then on.
+    #[tokio::test]
+    async fn test_upsert_requires_a_valid_account_key_for_backfill_chats() {
+        let db = Database::open_in_memory().await.unwrap();
+        let store = EncryptedChatHistoryStore::open_with_master_key(
+            db.pool().clone(),
+            SymmetricKey::generate(),
+        )
+        .await
+        .unwrap();
+        let t = "2026-10-20T08:00:00Z";
+        let mut req = backfill_request("conv-k", t, t);
+        req.account = None;
+        assert!(
+            matches!(
+                store.upsert_session(&req).await,
+                Err(ChatHistoryError::InvalidArgument(_))
+            ),
+            "a backfill provider's chat session needs its account key"
+        );
+        for bad in [
+            "email:avery@example.test",
+            "",
+            "id:user-Ex4mpleAcc0untId00000001",
+            "archived:0",
+        ] {
+            req.account = Some(ChatSessionAccount {
+                account_key: bad.to_string(),
+                label: None,
+            });
+            assert!(
+                matches!(
+                    store.upsert_session(&req).await,
+                    Err(ChatHistoryError::InvalidArgument(_))
+                ),
+                "{bad:?} is not a gemini account key"
+            );
+        }
+        let count = |sql: &'static str| {
+            let pool = db.pool().clone();
+            async move { sqlx::query(sql).fetch_one(&pool).await.unwrap().try_get::<i64, _>(0).unwrap() }
+        };
+        assert_eq!(
+            count("SELECT COUNT(*) FROM chat_sessions").await,
+            0,
+            "nothing was written"
+        );
+
+        req.account = Some(ChatSessionAccount {
+            account_key: "id:123456789012345678901".to_string(),
+            label: Some("Avery@Example.TEST".to_string()),
+        });
+        let id = store.upsert_session(&req).await.unwrap();
+        let session = store.get_session(&id).await.unwrap().unwrap();
+        assert_eq!(
+            session.account_key.as_deref(),
+            Some("id:123456789012345678901")
+        );
+        assert_eq!(session.account_email(), Some("avery@example.test"));
+        assert_eq!(
+            count(
+                "SELECT COUNT(*) FROM chat_accounts WHERE provider = 'gemini' \
+                 AND account_key = 'id:123456789012345678901' \
+                 AND provider_account_id = '123456789012345678901' \
+                 AND email = 'avery@example.test' AND archived_at IS NULL"
+            )
+            .await,
+            1
+        );
+
+        let mut coding = backfill_request("conv-coding", t, t);
+        coding
+            .payload
+            .extra_metadata
+            .insert("session_kind".to_string(), "coding".to_string());
+        assert!(
+            matches!(
+                store.upsert_session(&coding).await,
+                Err(ChatHistoryError::InvalidArgument(_))
+            ),
+            "only chat sessions of the backfill providers carry an account"
+        );
+        coding.account = None;
+        store.upsert_session(&coding).await.expect("a coding session needs no account");
+    }
+
     fn backfill_request(
         conv_id: &str,
         created_at: &str,
@@ -3952,6 +4252,7 @@ mod tests {
                 surface: ChatSurface::Backfill,
             },
             cipher: ChatAeadCipher::Aes256Gcm,
+            account: test_account("gemini"),
             source: None,
             created_at: created_at.to_string(),
             updated_at: updated_at.to_string(),
@@ -3998,6 +4299,7 @@ mod tests {
         store.upsert_session(&backfill_request("conv-scraped", t, t)).await.unwrap();
         let mut other_provider = with_source(backfill_request("conv-b", t, t));
         other_provider.provider = "chatgpt".to_string();
+        other_provider.account = test_account("chatgpt");
         other_provider.session_id = "chatgpt:work:conv-b".to_string();
         store.upsert_session(&other_provider).await.unwrap();
 
@@ -4198,6 +4500,8 @@ mod tests {
                 turns: Vec::new(),
                 extra_metadata: BTreeMap::new(),
             },
+            account_key: None,
+            account_label: None,
         };
         // Text order would put "+00:00" after "Z" within the same second and
         // rank "2026-10-16T03:00:00+02:00" (01:00 UTC) above 02:00 UTC.

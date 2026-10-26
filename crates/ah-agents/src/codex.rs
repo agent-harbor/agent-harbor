@@ -120,16 +120,51 @@ fn codex_interactive_daemon_args(supports_no_daemon: bool) -> &'static [&'static
 /// underneath it. The configured path alone (often the bare name `codex`, or a
 /// profile symlink) stays the same across such a change. So the cache key is
 /// the file the path resolves to after `PATH` lookup and symlink resolution,
-/// plus its size and modification time (and inode on Unix). A Nix upgrade
-/// moves the canonical path into a new store path; an in-place reinstall
-/// changes the metadata. Either way the next launch probes again.
+/// plus its size, modification time and (on Unix) device, inode and status
+/// change time. A Nix upgrade moves the canonical path into a new store path;
+/// an in-place reinstall changes the metadata. Either way the next launch
+/// probes again.
+///
+/// Timestamps alone cannot tell two writes apart that land within one tick of
+/// the file system's clock (Linux stamps files from a coarse clock, a few
+/// milliseconds per tick), and an in-place rewrite of the same length keeps
+/// the size and inode. So a file of at most [`CODEX_IDENTITY_DIGEST_LIMIT`]
+/// bytes — the shell and Node shims that are rewritten in place — is also
+/// identified by a SHA-256 of its content: a changed shim is always probed
+/// again, and an unchanged one may keep its answer. A larger (native) binary
+/// is identified by its metadata only; it is replaced by a new file (a new
+/// inode) or a rewrite that changes the status change time.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct CodexBinaryIdentity {
     canonical_path: PathBuf,
     len: u64,
     modified: Option<std::time::SystemTime>,
     #[cfg(unix)]
+    device: u64,
+    #[cfg(unix)]
     inode: u64,
+    #[cfg(unix)]
+    changed: (i64, i64),
+    content_digest: Option<[u8; 32]>,
+}
+
+/// Files up to this size are identified by their content as well as their
+/// metadata (see [`CodexBinaryIdentity`]).
+const CODEX_IDENTITY_DIGEST_LIMIT: u64 = 1024 * 1024;
+
+/// SHA-256 of `path`'s content when it is at most `limit` bytes; `None` for a
+/// larger or unreadable file.
+fn small_file_digest(path: &Path, limit: u64) -> Option<[u8; 32]> {
+    use sha2::Digest as _;
+    use std::io::Read as _;
+    let file = std::fs::File::open(path).ok()?;
+    let mut content = Vec::new();
+    // One byte past the limit tells a file that grew past it while being read.
+    file.take(limit + 1).read_to_end(&mut content).ok()?;
+    if content.len() as u64 > limit {
+        return None;
+    }
+    Some(sha2::Sha256::digest(&content).into())
 }
 
 impl CodexBinaryIdentity {
@@ -146,12 +181,24 @@ impl CodexBinaryIdentity {
         };
         let canonical_path = std::fs::canonicalize(&located).ok()?;
         let metadata = std::fs::metadata(&canonical_path).ok()?;
+        let content_digest = if metadata.len() <= CODEX_IDENTITY_DIGEST_LIMIT {
+            small_file_digest(&canonical_path, CODEX_IDENTITY_DIGEST_LIMIT)
+        } else {
+            None
+        };
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt as _;
         Some(Self {
             #[cfg(unix)]
-            inode: std::os::unix::fs::MetadataExt::ino(&metadata),
-            canonical_path,
+            device: metadata.dev(),
+            #[cfg(unix)]
+            inode: metadata.ino(),
+            #[cfg(unix)]
+            changed: (metadata.ctime(), metadata.ctime_nsec()),
             len: metadata.len(),
             modified: metadata.modified().ok(),
+            content_digest,
+            canonical_path,
         })
     }
 }
@@ -1262,7 +1309,7 @@ impl CodexAgent {
         }
         cmd.arg("--help");
 
-        match cmd.output().await {
+        match crate::installed_version::bounded_probe_output(cmd, CODEX_HELP_PROBE_TIMEOUT).await {
             Ok(output) => {
                 let stdout = String::from_utf8_lossy(&output.stdout);
                 let stderr = String::from_utf8_lossy(&output.stderr);
@@ -1296,31 +1343,36 @@ impl CodexAgent {
         }
 
         let mut cmd = crate::binary_resolver::agent_command(&self.binary_path);
-        cmd.arg("--help").stdin(Stdio::null()).kill_on_drop(true);
+        cmd.arg("--help");
         // Ask for plain text: clap honours `NO_COLOR`, and `CLICOLOR_FORCE`
         // would otherwise wrap option names in escape sequences.
         // `codex_help_lists_flag` strips those as well, in case a future
         // release colours regardless.
         cmd.env_remove("CLICOLOR_FORCE").env("NO_COLOR", "1");
-        let output = match tokio::time::timeout(CODEX_HELP_PROBE_TIMEOUT, cmd.output()).await {
-            Ok(Ok(output)) => output,
-            Ok(Err(error)) => {
-                warn!(
-                    error = %error,
-                    binary = %self.binary_path,
-                    "Failed to probe Codex CLI help; launching without --no-daemon"
-                );
-                return false;
-            }
-            Err(_) => {
-                warn!(
-                    binary = %self.binary_path,
-                    timeout_secs = CODEX_HELP_PROBE_TIMEOUT.as_secs(),
-                    "Codex CLI help probe timed out; launching without --no-daemon"
-                );
-                return false;
-            }
-        };
+        // Bounded, and on a timeout the probe's whole process group is killed
+        // (an npm shim's payload too).
+        let output =
+            match crate::installed_version::bounded_probe_output(cmd, CODEX_HELP_PROBE_TIMEOUT)
+                .await
+            {
+                Ok(output) => output,
+                Err(ah_proc_contain::bounded_output::BoundedOutputError::TimedOut(_)) => {
+                    warn!(
+                        binary = %self.binary_path,
+                        timeout_secs = CODEX_HELP_PROBE_TIMEOUT.as_secs(),
+                        "Codex CLI help probe timed out; launching without --no-daemon"
+                    );
+                    return false;
+                }
+                Err(error) => {
+                    warn!(
+                        error = %error,
+                        binary = %self.binary_path,
+                        "Failed to probe Codex CLI help; launching without --no-daemon"
+                    );
+                    return false;
+                }
+            };
 
         let supported = codex_help_lists_flag(
             &String::from_utf8_lossy(&output.stdout),
@@ -3939,12 +3991,19 @@ Options:
     /// identity, as an upgrade or downgrade would.
     #[cfg(unix)]
     fn write_fake_codex(dir: &Path, help: &str) -> PathBuf {
-        use std::os::unix::fs::PermissionsExt as _;
+        write_fake_codex_build(dir, help, "")
+    }
+
+    /// [`write_fake_codex`] whose script also carries `build` (a comment), so
+    /// two builds answering the same help are still different executables.
+    #[cfg(unix)]
+    fn write_fake_codex_build(dir: &Path, help: &str, build: &str) -> PathBuf {
         let script = dir.join("codex");
-        std::fs::write(
+        ah_test_process_tree::write_executable(
             &script,
             format!(
                 "#!/bin/sh\n\
+                 # build: {build}\n\
                  [ \"$1\" = --help ] || exit 0\n\
                  echo \"NO_COLOR=${{NO_COLOR-unset}} CLICOLOR_FORCE=${{CLICOLOR_FORCE-unset}}\" >> '{probes}'\n\
                  if [ -n \"${{CLICOLOR_FORCE-}}\" ] && [ -z \"${{NO_COLOR-}}\" ]; then\n\
@@ -3957,8 +4016,6 @@ Options:
             ),
         )
         .expect("write fake codex script");
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
-            .expect("make fake codex executable");
         script
     }
 
@@ -4058,6 +4115,9 @@ Options:
             binary_path: binary.to_string_lossy().into_owned(),
         };
 
+        // Each change installs a different build (the script names its step),
+        // as a real upgrade does: the upgraded build answers the same help as
+        // the first one, but is not the executable that was probed then.
         for (step, help, expect_flag) in [
             ("supporting", CODEX_0_159_HELP_EXCERPT, true),
             ("supporting-again", CODEX_0_159_HELP_EXCERPT, true),
@@ -4065,7 +4125,7 @@ Options:
             ("upgraded", CODEX_0_159_HELP_EXCERPT, true),
         ] {
             if step != "supporting-again" {
-                write_fake_codex(fake_dir.path(), help);
+                write_fake_codex_build(fake_dir.path(), help, step);
             }
             log.append(format!("step={step}"));
             let args = prepare_interactive_args(&agent, &log).await;
@@ -4087,6 +4147,55 @@ Options:
             log.failure_hint()
         );
         log.append("result=ok");
+    }
+
+    /// Regression: a shim rewritten in place with content of the same length
+    /// within one tick of the file system's clock kept its path, inode, size
+    /// and modification time, so the cached `--no-daemon` answer of the old
+    /// content was reused for the new one. The content is part of a small
+    /// executable's identity; the modification time is reset here to stand
+    /// for the same tick deterministically.
+    #[test]
+    #[serial_test::parallel(env)]
+    #[cfg(unix)]
+    fn a_same_length_in_place_rewrite_in_one_clock_tick_is_a_different_binary() {
+        let fake_dir = tempfile::TempDir::new().unwrap();
+        let binary = write_fake_codex_build(fake_dir.path(), CODEX_0_159_HELP_EXCERPT, "aaaa");
+        let path = binary.to_string_lossy().into_owned();
+        let before = CodexBinaryIdentity::resolve(&path).expect("resolve the first build");
+        let modified = std::fs::metadata(&binary).unwrap().modified().unwrap();
+
+        write_fake_codex_build(fake_dir.path(), CODEX_0_159_HELP_EXCERPT, "bbbb");
+        std::fs::File::options()
+            .write(true)
+            .open(&binary)
+            .unwrap()
+            .set_modified(modified)
+            .unwrap();
+        let after = CodexBinaryIdentity::resolve(&path).expect("resolve the second build");
+
+        assert_eq!(
+            (before.inode, before.len, before.modified),
+            (after.inode, after.len, after.modified),
+            "the rewrite must keep inode, size and modification time for this test to mean anything"
+        );
+        assert_ne!(
+            before, after,
+            "an in-place rewrite with different content is a different binary"
+        );
+        // Resetting the modification time changes the status change time
+        // too (unless it lands in the same tick); the content tells the two
+        // builds apart regardless of any timestamp.
+        assert_ne!(before.content_digest, after.content_digest);
+
+        // Rewriting the same content again keeps the content identity.
+        write_fake_codex_build(fake_dir.path(), CODEX_0_159_HELP_EXCERPT, "bbbb");
+        let again = CodexBinaryIdentity::resolve(&path).expect("resolve the rewrite");
+        assert_eq!(after.content_digest, again.content_digest);
+        assert!(
+            after.content_digest.is_some(),
+            "a shim is identified by its content"
+        );
     }
 
     #[cfg(unix)]
@@ -4565,7 +4674,6 @@ Options:
     #[serial_test::parallel(env)]
     #[cfg(unix)]
     async fn supervised_codex_exec_exits_after_parent_task_complete_when_child_hangs() {
-        use std::os::unix::fs::PermissionsExt as _;
         use tempfile::TempDir;
 
         let temp_dir = TempDir::new().unwrap();
@@ -4573,7 +4681,7 @@ Options:
         let log_path = temp_dir.path().join("supervised-codex-exec-hanging-child.log");
         std::fs::write(&log_path, "starting supervised Codex exec test\n").unwrap();
         let fake_codex = temp_dir.path().join("fake-codex.sh");
-        std::fs::write(
+        ah_test_process_tree::write_executable(
             &fake_codex,
             r#"#!/bin/sh
 set -eu
@@ -4605,9 +4713,6 @@ exit 17
 "#,
         )
         .unwrap();
-        let mut permissions = std::fs::metadata(&fake_codex).unwrap().permissions();
-        permissions.set_mode(0o755);
-        std::fs::set_permissions(&fake_codex, permissions).unwrap();
 
         let mut cmd = Command::new(&fake_codex);
         cmd.env("CODEX_HOME", &codex_home)
@@ -4664,47 +4769,11 @@ exit 17
     #[tokio::test(flavor = "current_thread")]
     #[serial_test::parallel(env)]
     async fn test_prepare_launch_does_not_log_prompt_content() {
-        use std::io;
-        use std::sync::{Arc, Mutex};
         use tempfile::TempDir;
-        use tracing_subscriber::fmt::MakeWriter;
 
-        #[derive(Clone, Default)]
-        struct SharedLog(Arc<Mutex<Vec<u8>>>);
-
-        struct SharedLogWriter(Arc<Mutex<Vec<u8>>>);
-
-        impl<'a> MakeWriter<'a> for SharedLog {
-            type Writer = SharedLogWriter;
-
-            fn make_writer(&'a self) -> Self::Writer {
-                SharedLogWriter(Arc::clone(&self.0))
-            }
-        }
-
-        impl io::Write for SharedLogWriter {
-            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-                self.0.lock().unwrap().extend_from_slice(buf);
-                Ok(buf.len())
-            }
-
-            fn flush(&mut self) -> io::Result<()> {
-                Ok(())
-            }
-        }
-
-        let logs = SharedLog::default();
-        let subscriber = tracing_subscriber::fmt()
-            .with_max_level(tracing::Level::INFO)
-            .with_writer(logs.clone())
-            .without_time()
-            // Disable ANSI styling: otherwise the captured buffer interleaves
-            // escape codes (`\x1b[3mprompt_present\x1b[0m\x1b[2m=\x1b[0mtrue`)
-            // and the literal `prompt_present=true` substring check never
-            // matches the formatted field.
-            .with_ansi(false)
-            .finish();
-        let _subscriber_guard = tracing::subscriber::set_default(subscriber);
+        // Unstyled, so the literal `prompt_present=true` check matches the
+        // formatted field.
+        let logs = crate::test_support::CapturedLogs::start(tracing::Level::INFO);
 
         let agent = CodexAgent {
             binary_path: "true".to_string(),
@@ -4726,7 +4795,7 @@ exit 17
             .await
             .unwrap();
 
-        let output = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+        let output = logs.contents();
         assert!(
             !output.contains("sk-proj-CODEXSECRET"),
             "Codex launch logs must not expose secret-looking prompt content: {output}"

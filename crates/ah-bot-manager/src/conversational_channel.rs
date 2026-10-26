@@ -23,18 +23,13 @@ use std::collections::HashMap;
 
 use serde::{Deserialize, Serialize};
 
-/// The conversation unit a network exposes: a sliding-window stream of
-/// messages (Telegram/Slack/Discord/Zulip) versus a bounded thread
-/// (GitHub/Jira/Linear issues).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum ConversationUnit {
-    /// Recent messages in a room/channel form a sliding window the
-    /// dispatcher tails and buffers.
-    SlidingWindow,
-    /// A discrete container (issue, PR, page) with a body + an
-    /// append-only list of comments.
-    BoundedThread,
-}
+/// The normalized conversation shapes ([`ConversationUnit`], [`InboundMessage`],
+/// [`BoundedThread`]) live in `ah_domain_types::conversation` since SDS8, so the
+/// history store, which this crate depends on, can extend them
+/// (`specs/Sensitive-Data-Sources.md` § "History adapters on the conversation
+/// model"). They are re-exported here unchanged, through `ah-local-db` (this
+/// crate does not depend on `ah-domain-types` directly).
+pub use ah_local_db::history::conversation::{BoundedThread, ConversationUnit, InboundMessage};
 
 /// Outbound body format the dispatcher must render the agent's
 /// canonical reply into before sending.
@@ -346,29 +341,6 @@ pub struct OrgInstall {
     pub extra: HashMap<String, serde_json::Value>,
 }
 
-/// Network-agnostic inbound message shape.  Mirrors the M0
-/// `ah_core::communication::InboundMessage` but explicitly carries the
-/// `channel_type` so cross-network dispatch is trivial.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct InboundMessage {
-    /// Network identifier.
-    pub channel_type: String,
-    /// Platform-side message id (string form).
-    pub platform_message_id: String,
-    /// Where the message came from (chat id / room id).
-    pub platform_chat_id: String,
-    /// Who sent it.
-    pub platform_user_id: String,
-    /// Best-effort author handle / display name.
-    pub author_display: Option<String>,
-    /// Message body in the network's native body format.
-    pub body: String,
-    /// Unix-seconds timestamp.
-    pub timestamp: i64,
-    /// Optional thread / parent message id when the network threads.
-    pub thread_ref: Option<String>,
-}
-
 /// Network-agnostic outbound message shape.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OutboundMessage {
@@ -378,32 +350,6 @@ pub struct OutboundMessage {
     pub body: String,
     /// Optional thread / reply-to context.
     pub thread_ref: Option<String>,
-}
-
-/// Snapshot of a bounded thread (issue / PR / page).  Filled by
-/// adapters whose [`ConversationUnit`] is [`ConversationUnit::BoundedThread`].
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct BoundedThread {
-    /// Title / subject.
-    pub title: String,
-    /// Body of the thread.
-    pub body: String,
-    /// Append-only list of comments (most-recent last by convention).
-    pub comments: Vec<InboundMessage>,
-    /// Per-platform metadata (state, author, labels, URLs, ...).
-    /// Adapter-defined string→string map; the agent treats values as
-    /// opaque hints in its prompt.  GitHub populates `state`,
-    /// `author`, `html_url`, `created_at`, plus the thread kind
-    /// (`"issue"` | `"pull_request"` | `"discussion"`).
-    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
-    pub metadata: HashMap<String, String>,
-    /// Platform id of the comment that triggered the current
-    /// invocation, when known.  The dispatcher uses this so the agent
-    /// can resolve "which comment am I responding to" deterministically
-    /// across truncation; in the M1 truncation policy this comment is
-    /// preserved even when older comments are dropped.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub latest_message: Option<String>,
 }
 
 /// Reference identifying a bounded thread.  Opaque to the dispatcher;

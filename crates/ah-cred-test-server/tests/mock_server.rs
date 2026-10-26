@@ -503,14 +503,16 @@ async fn consent_page_issues_a_token_that_names_the_accounts_organization() {
     handle.abort();
 }
 
-/// Account Limits Dashboard AL8: the usage fixtures answer their default
-/// bodies to a bearer credential and 401 without one, answer a scripted
-/// drifted, throttled or gzip-encoded reply, and count calls per endpoint.
+/// Account Limits Dashboard AL8 (and AL14, AL20 for their endpoints): the
+/// usage fixtures answer their default bodies to a bearer credential and 401
+/// without one, answer a scripted drifted, throttled or gzip-encoded reply,
+/// and count calls per endpoint.
 #[tokio::test]
 async fn usage_fixtures_serve_scripted_usage_bodies() {
     use ah_cred_test_server::usage::{
         UsageFixture, UsageReply, UsageScript, anthropic_usage_body, chatgpt_usage_body,
-        copilot_user_body, gemini_load_code_assist_body, gemini_quota_body, openrouter_key_body,
+        copilot_user_body, deepseek_balance_body, gemini_load_code_assist_body, gemini_quota_body,
+        moonshot_balance_body, openrouter_key_body, zai_quota_limit_body,
     };
     use std::io::Read as _;
 
@@ -529,6 +531,9 @@ async fn usage_fixtures_serve_scripted_usage_bodies() {
                 .json(&serde_json::json!({"metadata": {"pluginType": "GEMINI"}})),
             UsageFixture::Copilot => client.get(format!("{base}/copilot_internal/user")),
             UsageFixture::OpenRouter => client.get(format!("{base}/api/v1/key")),
+            UsageFixture::DeepSeek => client.get(format!("{base}/user/balance")),
+            UsageFixture::Moonshot => client.get(format!("{base}/v1/users/me/balance")),
+            UsageFixture::Zai => client.get(format!("{base}/api/monitor/usage/quota/limit")),
         };
         let request = if bearer {
             request.bearer_auth("invented-usage-credential")
@@ -548,6 +553,9 @@ async fn usage_fixtures_serve_scripted_usage_bodies() {
         ),
         (UsageFixture::Copilot, copilot_user_body()),
         (UsageFixture::OpenRouter, openrouter_key_body()),
+        (UsageFixture::DeepSeek, deepseek_balance_body()),
+        (UsageFixture::Moonshot, moonshot_balance_body()),
+        (UsageFixture::Zai, zai_quota_limit_body()),
     ] {
         let response = call(fixture, true).await;
         assert_eq!(response.status(), 200, "{fixture:?}");

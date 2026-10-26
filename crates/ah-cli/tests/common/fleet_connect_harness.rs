@@ -794,20 +794,14 @@ impl UserHost {
         }
         let shim = root.join("ah-shim");
         let invocations = root.join("ah-invocations.log");
-        std::fs::write(
-            &shim,
-            format!(
-                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$AH_INVOCATION_LOG\"\nexec \"{}\" \"$@\"\n",
-                ah_bin().display()
-            ),
-        )
-        .context("write the ah shim")?;
+        let shim_script = format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$AH_INVOCATION_LOG\"\nexec \"{}\" \"$@\"\n",
+            ah_bin().display()
+        );
         #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o755))
-                .context("chmod the ah shim")?;
-        }
+        ah_test_process_tree::write_executable(&shim, shim_script).context("write the ah shim")?;
+        #[cfg(not(unix))]
+        std::fs::write(&shim, shim_script).context("write the ah shim")?;
         std::fs::write(&invocations, b"").context("create the invocation log")?;
 
         Ok(Self {

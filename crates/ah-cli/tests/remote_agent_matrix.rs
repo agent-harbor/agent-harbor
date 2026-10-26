@@ -4841,14 +4841,7 @@ fn write_mock_native_tui(dir: &Path, marker_rel: &str) -> PathBuf {
         marker = marker_rel
     );
     let path = dir.join("mock-native-tui.sh");
-    std::fs::write(&path, script).expect("write mock native TUI script");
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mut perms = std::fs::metadata(&path).expect("stat script").permissions();
-        perms.set_mode(0o755);
-        std::fs::set_permissions(&path, perms).expect("chmod script");
-    }
+    ah_test_process_tree::write_executable(&path, script).expect("write mock native TUI script");
     path
 }
 

@@ -593,6 +593,15 @@ impl Server {
                 );
                 dependency_tasks.push(deriver.abort_handle());
             }
+            // Account limits (AL18): prune the history to the retention
+            // tiers, on a daemon and on a server alike, holding back this
+            // device's observations no sync server has acknowledged yet.
+            let retention = crate::account_limits::retention::spawn_history_retention(
+                std::sync::Arc::clone(&state.db),
+                config.account_limits_device_id.clone(),
+                config.account_limits_sync.clone(),
+            );
+            dependency_tasks.push(retention.abort_handle());
         }
         let mut state = state;
         state.scheduled_tasks_wakeup_tx = Some(scheduled_tasks_wakeup_tx);
@@ -1663,6 +1672,25 @@ impl Server {
                 "/sessions/import",
                 post(handlers::session_import::import_session),
             )
+            // Fleet-Session-Archive FSA7 — register the continuation of a
+            // session resumed from its archived recording; the recording
+            // uploads through the two routes below.
+            .route(
+                "/sessions/:id/continuations",
+                post(handlers::session_continuation::register_continuation),
+            )
+            // Fleet-Session-Archive FSA7 — resume a session's archived recording
+            // on one of the caller's enrolled executors.
+            .route(
+                "/sessions/:id/continuations/launch",
+                post(handlers::session_continuation::launch_continuation),
+            )
+            // Fleet-Session-Archive FSA7b — resume a native session in place on
+            // the enrolled executor whose store holds it.
+            .route(
+                "/native-sessions/resume",
+                post(handlers::session_continuation::resume_native_session),
+            )
             // M10 — AHR upstream streaming
             .route(
                 "/sessions/:id/recording/append",
@@ -2124,6 +2152,25 @@ impl Server {
             .route(
                 "/chat-history/facets",
                 get(handlers::chat_history::get_facets),
+            )
+            // SDS8: the history conversation model, per source
+            // (`ah history`, `ah mcp history`).
+            .route("/history/sources", get(handlers::history::get_sources))
+            // SDS9: run the history adapters of the configured accounts
+            // (human UIs only; `ah history sync`).
+            .route("/history/sync", post(handlers::history::post_sync))
+            .route(
+                "/history/conversations",
+                get(handlers::history::list_conversations),
+            )
+            .route("/history/search", get(handlers::history::search))
+            .route(
+                "/history/conversations/:id",
+                get(handlers::history::get_conversation),
+            )
+            .route(
+                "/history/conversations/:id/thread",
+                get(handlers::history::get_thread),
             )
             // Delta application (M46: cross-environment delta transfer)
             .route("/delta/apply", post(handlers::delta::apply_delta_handler))
@@ -2593,6 +2640,17 @@ impl Server {
                 .route(
                     "/audit/data-sources",
                     get(crate::data_access::handlers::list_audit),
+                )
+                // SDS10: answering an endpoint's dynamic operations. Human-UI-only
+                // (`crate::data_auth::is_human_ui_route`), so a session cannot
+                // approve its own request.
+                .route(
+                    "/sessions/:id/endpoint-approvals",
+                    get(handlers::endpoint_approvals::list_endpoint_approvals),
+                )
+                .route(
+                    "/sessions/:id/endpoint-approvals/:rid/decision",
+                    post(handlers::endpoint_approvals::resolve_endpoint_approval),
                 )
         } else {
             api_routes
@@ -3899,6 +3957,12 @@ fn account_limits_routes() -> Router<AppState> {
             "/account-limits/events",
             get(handlers::account_limits::account_limits_events),
         )
+        // The pull of a synchronizing device (AL16): the stored latest rows.
+        // `sync` names no account (an account id always holds `:`).
+        .route(
+            "/account-limits/sync/windows",
+            get(handlers::account_limits::sync_account_limit_windows),
+        )
         // `POST /account-limits/observations:batch` (AL15) shares the
         // `{account_id}` pattern: an account id always holds `:`, so the
         // ingest's segment names no account (see the handler).
@@ -3917,6 +3981,11 @@ fn account_limits_routes() -> Router<AppState> {
         .route(
             "/account-limits/:account_id/refresh",
             post(handlers::account_limits::refresh_account_limits),
+        )
+        // One window's stored history (AL18), a read like the others.
+        .route(
+            "/account-limits/:account_id/history",
+            get(handlers::account_limits::account_limit_history),
         )
 }
 

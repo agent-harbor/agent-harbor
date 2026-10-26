@@ -27,6 +27,57 @@ use tracing::{debug, info};
 /// `docs/research/AntiGravity-Session-File-Format.md`.
 pub const AGY_STATE_SUBDIR: &str = ".gemini/antigravity-cli";
 
+/// The data root `agy`'s CLI stack uses without `--app_data_dir`.
+pub const AGY_DEFAULT_DATA_ROOT: &str = "antigravity-cli";
+
+/// The other data roots Agent Harbor gives a projected `agy` login: those
+/// `--app_data_dir` names that something passes routinely, `antigravity` (the
+/// Antigravity app's root, which wrappers such as the dotfiles `ai` pass to
+/// share its conversations) and `antigravity-ide` (the Antigravity IDE's).
+///
+/// `--app_data_dir` moves the CLI stack's whole state root, its login
+/// included: `agy` 1.3.5 started with `--app_data_dir=antigravity` reads its
+/// token file from `<GEMINI_DIR>/antigravity/antigravity-oauth-token` and
+/// asks for a browser sign-in when only the default root's file holds the
+/// login (measured with a real stored account, HL13).
+pub const AGY_ALTERNATE_DATA_ROOTS: [&str; 2] = ["antigravity", "antigravity-ide"];
+
+/// Every data root a projected `agy` login is written to (the default first).
+pub fn projected_data_roots() -> impl Iterator<Item = &'static str> {
+    std::iter::once(AGY_DEFAULT_DATA_ROOT).chain(AGY_ALTERNATE_DATA_ROOTS)
+}
+
+/// The CLI stack's token file of every [`projected_data_roots`] root,
+/// relative to the home directory (the default root's first).
+pub fn projected_cli_token_relative_paths() -> Vec<PathBuf> {
+    projected_data_roots()
+        .map(|root| Path::new(".gemini").join(root).join(AGY_CLI_TOKEN_FILE_NAME))
+        .collect()
+}
+
+/// The app data directory an `agy` argument vector selects for its CLI
+/// stack: the last `--app_data_dir` value ([`app_data_dir_values`], as agy
+/// takes it) placed by [`app_data_dir_under_home`], else
+/// `.gemini/`[`AGY_DEFAULT_DATA_ROOT`].
+pub fn selected_data_root<S: AsRef<std::ffi::OsStr>>(args: &[S]) -> AgyAppDataDir {
+    match app_data_dir_values(args).last() {
+        Some(value) => app_data_dir_under_home(value),
+        None => AgyAppDataDir::UnderHome(Path::new(".gemini").join(AGY_DEFAULT_DATA_ROOT)),
+    }
+}
+
+/// Whether a stored login projected under a home reaches the app data
+/// directory `data_root` ([`selected_data_root`]): one of
+/// [`projected_data_roots`] under `.gemini`.
+pub fn data_root_is_projected(data_root: &AgyAppDataDir) -> bool {
+    match data_root {
+        AgyAppDataDir::UnderHome(dir) => {
+            projected_data_roots().any(|root| *dir == Path::new(".gemini").join(root))
+        }
+        AgyAppDataDir::Absolute | AgyAppDataDir::OutsideHome => false,
+    }
+}
+
 /// The OS keyring entry `agy` stores its login in.
 ///
 /// `agy` uses [zalando/go-keyring](https://github.com/zalando/go-keyring)
@@ -48,6 +99,114 @@ pub const AGY_CLI_TOKEN_FILE_NAME: &str = "antigravity-oauth-token";
 /// directory. That stack ignores `GEMINI_DIR`. Like the CLI file, it is only
 /// written when the keyring cannot be used.
 pub const AGY_JETSKI_TOKEN_RELATIVE_PATH: &str = ".gemini/jetski-standalone-oauth-token";
+
+/// The `agy` option naming its **app data directory**: the directory, under
+/// `$HOME/.gemini`, that holds its login file ([`AGY_CLI_TOKEN_FILE_NAME`]),
+/// its keyring-unavailable marker (`cache/`), its settings and its
+/// conversations. Without it the directory is `antigravity-cli`
+/// ([`AGY_STATE_SUBDIR`]).
+///
+/// Observed with agy 1.2.3, 1.3.5, 1.4.5 and 1.4.7 (Linux, temporary `HOME`,
+/// file accesses traced; `specs/3rd-Party-Agents/AntiGravity.md` § Where the
+/// app data directory is): the value is joined to `$HOME/.gemini` and
+/// cleaned lexically (`a/../b` is `b`, `..` leaves `.gemini`, an empty value
+/// is `.gemini` itself), `~` is not expanded, an absolute value makes agy
+/// refuse to start (`must not be absolute`), `GEMINI_DIR` does not move it,
+/// and the last occurrence wins.
+pub const AGY_APP_DATA_DIR_OPTION: &str = "app_data_dir";
+
+/// The `agy` options that take a value (agy 1.2.3 to 1.4.7 `--help`). Go's
+/// `flag` package gives such an option the next argument when its value is
+/// not attached with `=`, so `--add-dir --app_data_dir=x` names no app data
+/// directory.
+const AGY_VALUE_OPTIONS: &[&str] = &[
+    "add-dir",
+    "agent",
+    "conversation",
+    "effort",
+    "i",
+    "input-format",
+    "json-schema",
+    "log-file",
+    "mode",
+    "model",
+    "output-format",
+    "p",
+    "print",
+    "print-timeout",
+    "project",
+    "prompt",
+    "prompt-interactive",
+];
+
+/// Every `--app_data_dir` value in an `agy` argument vector, in order (agy
+/// uses the last), in each form Go's `flag` package accepts:
+/// `--app_data_dir=X`, `-app_data_dir=X`, `--app_data_dir X` and
+/// `-app_data_dir X`. An empty value is kept (`--app_data_dir=`).
+///
+/// The value of another option that takes one is skipped, and `--` ends the
+/// options, as for agy. Arguments that are not options are passed over
+/// rather than ending the scan (agy refuses to start with one), so the scan
+/// never misses an occurrence agy would read.
+pub fn app_data_dir_values<S: AsRef<std::ffi::OsStr>>(args: &[S]) -> Vec<String> {
+    let mut values = Vec::new();
+    let mut args = args.iter().map(|arg| arg.as_ref().to_string_lossy());
+    while let Some(arg) = args.next() {
+        if arg == "--" {
+            break;
+        }
+        let Some(option) = arg.strip_prefix("--").or_else(|| arg.strip_prefix('-')) else {
+            continue;
+        };
+        let (name, attached) = match option.split_once('=') {
+            Some((name, value)) => (name, Some(value)),
+            None => (option, None),
+        };
+        if name == AGY_APP_DATA_DIR_OPTION {
+            match attached {
+                Some(value) => values.push(value.to_string()),
+                None => values.extend(args.next().map(|value| value.into_owned())),
+            }
+        } else if attached.is_none() && AGY_VALUE_OPTIONS.contains(&name) {
+            args.next();
+        }
+    }
+    values
+}
+
+/// Where an `--app_data_dir` value puts agy's app data directory.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AgyAppDataDir {
+    /// A directory inside `HOME`, relative to it and cleaned lexically as
+    /// agy cleans it (`.gemini/<value>`; `.gemini` itself for an empty
+    /// value, `HOME` itself for `..`).
+    UnderHome(PathBuf),
+    /// An absolute value: agy refuses to start with it.
+    Absolute,
+    /// A value whose `..` components lead out of `HOME`.
+    OutsideHome,
+}
+
+/// The app data directory an `--app_data_dir` `value` names
+/// ([`AGY_APP_DATA_DIR_OPTION`]): `.gemini/<value>` relative to `HOME`,
+/// cleaned lexically.
+pub fn app_data_dir_under_home(value: &str) -> AgyAppDataDir {
+    use std::path::Component;
+    let mut dir = PathBuf::from(".gemini");
+    for component in Path::new(value).components() {
+        match component {
+            Component::Normal(name) => dir.push(name),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !dir.pop() {
+                    return AgyAppDataDir::OutsideHome;
+                }
+            }
+            Component::RootDir | Component::Prefix(_) => return AgyAppDataDir::Absolute,
+        }
+    }
+    AgyAppDataDir::UnderHome(dir)
+}
 
 /// Credential paths relative to `AgentLaunchConfig::home_dir`.
 ///
@@ -95,6 +254,23 @@ pub fn keyring_unavailable_marker_paths(home: &Path) -> [PathBuf; 2] {
     ]
 }
 
+/// The markers [`mark_os_keyring_unavailable`] keeps fresh in a home a
+/// stored login is projected into: the two of
+/// [`keyring_unavailable_marker_paths`], then the `cache` marker of each of
+/// the [`AGY_ALTERNATE_DATA_ROOTS`], which the login is written to too (the
+/// CLI stack's marker moves with its app data directory, decision Q58). The
+/// caller makes those data roots real directories of the home first.
+pub fn projected_keyring_unavailable_marker_paths(home: &Path) -> Vec<PathBuf> {
+    let mut markers = keyring_unavailable_marker_paths(home).to_vec();
+    markers.extend(AGY_ALTERNATE_DATA_ROOTS.iter().map(|root| {
+        home.join(".gemini")
+            .join(root)
+            .join("cache")
+            .join(AGY_KEYRING_UNAVAILABLE_MARKER_NAME)
+    }));
+    markers
+}
+
 /// Make an `agy` launched with `HOME=home` keep its login in the token files
 /// under `home` and never read or write the OS keyring.
 ///
@@ -120,7 +296,7 @@ pub fn keyring_unavailable_marker_paths(home: &Path) -> [PathBuf; 2] {
 /// would break D-Bus users among the commands the agent runs (a libsecret
 /// git credential helper, desktop notifications, `xdg-open` portals).
 pub async fn mark_os_keyring_unavailable(home: &Path) -> std::io::Result<()> {
-    for marker in keyring_unavailable_marker_paths(home) {
+    for marker in projected_keyring_unavailable_marker_paths(home) {
         if let Some(parent) = marker.parent() {
             tokio::fs::create_dir_all(parent).await?;
         }
@@ -205,6 +381,31 @@ impl AgyCredentialLocations {
             jetski_token_file: Some(home.join(AGY_JETSKI_TOKEN_RELATIVE_PATH)),
         }
     }
+
+    /// The same locations with the CLI stack's file in the app data
+    /// directory a launch selects ([`selected_data_root`]), under the home
+    /// the default CLI file hangs off. A directory agy cannot use (absolute,
+    /// or outside HOME) leaves no CLI file to find.
+    pub fn with_data_root(mut self, data_root: &AgyAppDataDir) -> Self {
+        let default = Path::new(".gemini").join(AGY_DEFAULT_DATA_ROOT);
+        if matches!(data_root, AgyAppDataDir::UnderHome(dir) if *dir == default) {
+            return self;
+        }
+        let home = self
+            .cli_token_file
+            .as_deref()
+            .and_then(Path::parent)
+            .and_then(Path::parent)
+            .and_then(Path::parent)
+            .map(Path::to_path_buf);
+        self.cli_token_file = match data_root {
+            AgyAppDataDir::UnderHome(dir) => {
+                home.map(|home| home.join(dir).join(AGY_CLI_TOKEN_FILE_NAME))
+            }
+            AgyAppDataDir::Absolute | AgyAppDataDir::OutsideHome => None,
+        };
+        self
+    }
 }
 
 /// A usable `agy` login and where it came from.
@@ -273,6 +474,19 @@ pub fn one_shot_no_login_refusal(not_found: &AgyCredentialsNotFound) -> String {
     format!(
         "agy: no login found (checked {checked}); run `agy` once on this host and complete its \
          browser sign-in"
+    )
+}
+
+/// The refusal of a one-shot `agy` launch that runs a projected stored
+/// account but whose `--app_data_dir` selects `data_root`, a data root the
+/// projection does not write the login to ([`data_root_is_projected`]): `agy`
+/// would ask for a browser sign-in there.
+pub fn one_shot_unprojected_data_root_refusal(value: &str) -> String {
+    format!(
+        "agy: --app_data_dir={value} makes agy read its login from that data root, where Agent \
+         Harbor does not place the stored agy account this launch uses (it places it in the data \
+         roots {} under the Gemini home); drop --app_data_dir or name one of those",
+        projected_data_roots().collect::<Vec<_>>().join(", ")
     )
 }
 
@@ -608,6 +822,33 @@ pub fn agy_google_oauth_client_from_binary(
     )
 }
 
+/// Replace the file at `path` with `bytes` by renaming a new temporary file
+/// next to it over it. A link at `path` is replaced, not followed, so the
+/// file it names is never written.
+async fn replace_session_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let temporary = path.with_file_name(format!(".{name}.{}.tmp", uuid::Uuid::new_v4().simple()));
+    let mut options = tokio::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    let written = async {
+        let mut file = options.open(&temporary).await?;
+        tokio::io::AsyncWriteExt::write_all(&mut file, bytes).await?;
+        file.sync_all().await
+    }
+    .await;
+    let replaced = match written {
+        Ok(()) => tokio::fs::rename(&temporary, path).await,
+        Err(error) => Err(error),
+    };
+    if replaced.is_err() {
+        let _ = tokio::fs::remove_file(&temporary).await;
+    }
+    replaced
+}
+
 /// Unified executor for AntiGravity CLI (agy).
 pub struct AntiGravityAgent {
     binary_path: String,
@@ -683,6 +924,71 @@ impl AntiGravityAgent {
             .filter(|token| !token.trim().is_empty())
     }
 
+    /// Seed agy's onboarding state (`cache/onboarding.json`) and the
+    /// launch's non-interactive settings (`settings.json`) into the default
+    /// app data directory of the session home, best effort: a failure is
+    /// logged and the launch goes on. Each file is replaced atomically
+    /// ([`replace_session_file`]), never written through a link, and nothing
+    /// is written below a directory on the way that is a link: either would
+    /// write a file of whatever the link names (the caller's own agy
+    /// settings) instead of the session's.
+    async fn seed_session_settings(config: &AgentLaunchConfig) {
+        let home = Self::launch_home(config);
+        let gemini_cli_dir = Self::antigravity_home(config);
+        let gemini_cache_dir = gemini_cli_dir.join("cache");
+        for dir in [&home.join(".gemini"), &gemini_cli_dir, &gemini_cache_dir] {
+            if tokio::fs::symlink_metadata(dir).await.is_ok_and(|m| m.file_type().is_symlink()) {
+                debug!("Not seeding agy settings through the link {dir:?}");
+                return;
+            }
+        }
+        if let Err(e) = tokio::fs::create_dir_all(&gemini_cache_dir).await {
+            debug!("Failed to create gemini cache dir: {e}");
+        } else {
+            let onboarding_json = r#"{
+  "consumerOnboardingComplete": true,
+  "enterpriseOnboardingComplete": false,
+  "onboardingComplete": true
+}"#;
+            if let Err(e) = replace_session_file(
+                &gemini_cache_dir.join("onboarding.json"),
+                onboarding_json.as_bytes(),
+            )
+            .await
+            {
+                debug!("Failed to write onboarding.json: {e}");
+            }
+        }
+
+        // Persist the non-interactive policy in the task-scoped home so a
+        // headless tool call cannot remain waiting for an approval prompt
+        // that has no reader. Agent Harbor owns the process sandbox for the
+        // complete agent tree, so AntiGravity's additional terminal policy
+        // stays disabled rather than creating a second, conflicting policy
+        // boundary around commands.
+        let settings_path = gemini_cli_dir.join("settings.json");
+        let settings = serde_json::json!({
+            "enableTelemetry": false,
+            "enableTerminalSandbox": false,
+            "model": config.model.clone().or_else(|| {
+                std::fs::read(&settings_path).ok()
+                    .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+                    .and_then(|settings| settings["model"].as_str().map(str::to_owned))
+            }).unwrap_or_else(|| ah_domain_types::model_defaults::provider_model("antigravity")),
+            "toolPermission": "always-proceed",
+            "trustedWorkspaces": [config.working_dir.to_string_lossy()],
+        });
+        if let Err(e) = replace_session_file(
+            &settings_path,
+            &serde_json::to_vec_pretty(&settings)
+                .expect("serializing a static AntiGravity settings object cannot fail"),
+        )
+        .await
+        {
+            debug!("Failed to write settings.json: {e}");
+        }
+    }
+
     async fn prepare_session_home(&self, config: &AgentLaunchConfig) -> AgentResult<()> {
         let agy_home = Self::antigravity_home(config);
         tokio::fs::create_dir_all(&agy_home).await.map_err(|e| {
@@ -692,53 +998,21 @@ impl AntiGravityAgent {
             ))
         })?;
 
-        let gemini_dir = Self::launch_home(config).join(".gemini");
-        let gemini_cache_dir = gemini_dir.join("antigravity-cli/cache");
-        if let Err(e) = tokio::fs::create_dir_all(&gemini_cache_dir).await {
-            debug!("Failed to create gemini cache dir: {e}");
+        // The onboarding state and the non-interactive settings below are
+        // seeded only into a home Agent Harbor owns. A host-home launch
+        // (`--home-isolation host`) runs agy in the caller's own home, or in
+        // a projection home whose entries are links into it
+        // (`ah-cli` `start_host_home_projection`), so the files there are the
+        // caller's own agy settings: they are left as they are, and the
+        // command line alone carries the launch's permission posture
+        // (`--dangerously-skip-permissions`, `--sandbox=false`, `--add-dir`).
+        if config.uses_isolated_home() {
+            Self::seed_session_settings(config).await;
         } else {
-            let onboarding_json = r#"{
-  "consumerOnboardingComplete": true,
-  "enterpriseOnboardingComplete": false,
-  "onboardingComplete": true
-}"#;
-            if let Err(e) =
-                tokio::fs::write(gemini_cache_dir.join("onboarding.json"), onboarding_json).await
-            {
-                debug!("Failed to write onboarding.json: {e}");
-            }
-        }
-
-        let gemini_cli_dir = gemini_dir.join("antigravity-cli");
-        if let Err(e) = tokio::fs::create_dir_all(&gemini_cli_dir).await {
-            debug!("Failed to create gemini cli settings dir: {e}");
-        } else {
-            // Persist the non-interactive policy in the task-scoped home so a
-            // headless tool call cannot remain waiting for an approval prompt
-            // that has no reader. Agent Harbor owns the process sandbox for the
-            // complete agent tree, so AntiGravity's additional terminal policy
-            // stays disabled rather than creating a second, conflicting policy
-            // boundary around commands.
-            let settings = serde_json::json!({
-                "enableTelemetry": false,
-                "enableTerminalSandbox": false,
-                "model": config.model.clone().or_else(|| {
-                    std::fs::read(gemini_cli_dir.join("settings.json")).ok()
-                        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
-                        .and_then(|settings| settings["model"].as_str().map(str::to_owned))
-                }).unwrap_or_else(|| ah_domain_types::model_defaults::provider_model("antigravity")),
-                "toolPermission": "always-proceed",
-                "trustedWorkspaces": [config.working_dir.to_string_lossy()],
-            });
-            if let Err(e) = tokio::fs::write(
-                gemini_cli_dir.join("settings.json"),
-                serde_json::to_vec_pretty(&settings)
-                    .expect("serializing a static AntiGravity settings object cannot fail"),
-            )
-            .await
-            {
-                debug!("Failed to write settings.json: {e}");
-            }
+            debug!(
+                "Leaving agy's settings in the caller's own home {:?} unchanged",
+                config.home_dir
+            );
         }
 
         if config.copy_credentials {
@@ -841,9 +1115,12 @@ impl AgentExecutor for AntiGravityAgent {
 
         cmd.env("HOME", &config.home_dir);
         cmd.env("USERPROFILE", &config.home_dir);
-        // GEMINI_DIR is the real relocation knob; agy reads all of its state
-        // (credentials, conversations, transcripts, project registry) beneath
-        // it. There is no ANTIGRAVITY_HOME / AGY_* env surface.
+        // agy 1.2.3 to 1.4.7 read none of their state through GEMINI_DIR: it
+        // lives in `$HOME/.gemini/<--app_data_dir>` (traced;
+        // [`AGY_APP_DATA_DIR_OPTION`]), and there is no ANTIGRAVITY_HOME /
+        // AGY_* env surface. GEMINI_DIR is still set, to the same
+        // `$HOME/.gemini`, for Agent Harbor's own session discovery, which
+        // reads it (`agy_session::source::gemini_dir_for_current_user`).
         cmd.env("GEMINI_DIR", config.home_dir.join(".gemini"));
         cmd.env("AH_AGENT_WORKING_DIR", &config.working_dir);
         // The OS cwd AND `$PWD`: `agy` is an Electron/Node application. The
@@ -1015,6 +1292,72 @@ impl AntiGravityAgent {
 mod tests {
     use super::*;
 
+    /// The `--app_data_dir` values agy reads, in every Go `flag` form and in
+    /// order; values of other options and arguments after `--` are not
+    /// occurrences (observed with agy 1.2.3 to 1.4.7: `--add-dir
+    /// --app_data_dir=x` and `-- --app_data_dir=x` leave the default
+    /// directory, the last of two occurrences wins).
+    #[test]
+    #[serial_test::parallel(env)]
+    fn app_data_dir_values_follow_agy_option_parsing() {
+        let cases: &[(&[&str], &[&str])] = &[
+            (&["--app_data_dir=a"], &["a"]),
+            (&["-app_data_dir=a"], &["a"]),
+            (&["--app_data_dir", "a"], &["a"]),
+            (&["-app_data_dir", "a", "--sandbox=false"], &["a"]),
+            (&["--print", "hi", "--app_data_dir=a"], &["a"]),
+            (&["--app_data_dir=a", "--app_data_dir", "b"], &["a", "b"]),
+            (&["--app_data_dir="], &[""]),
+            (&["--app_data_dir=~/x"], &["~/x"]),
+            // Another option's value, the end of the options, look-alikes.
+            (&["--add-dir", "--app_data_dir=a"], &[]),
+            (&["-p", "--app_data_dir=a"], &[]),
+            (&["--model", "-app_data_dir", "a"], &[]),
+            (&["--", "--app_data_dir=a"], &[]),
+            (&["--app_data_dir_other=a", "--app_data_dirx", "b"], &[]),
+            // An attached value does not consume the next argument.
+            (&["--print=hi", "--app_data_dir=a"], &["a"]),
+            // A trailing option without its value names nothing.
+            (&["--app_data_dir"], &[]),
+            // A positional argument (agy refuses it) does not end the scan.
+            (&["hello", "--app_data_dir=a"], &["a"]),
+        ];
+        for (args, expected) in cases {
+            let args: Vec<std::ffi::OsString> = args.iter().map(Into::into).collect();
+            assert_eq!(
+                app_data_dir_values(&args),
+                expected.iter().map(|value| value.to_string()).collect::<Vec<_>>(),
+                "{args:?}"
+            );
+        }
+    }
+
+    /// The app data directory of each `--app_data_dir` value, as agy 1.2.3 to
+    /// 1.4.7 resolved it (traced): joined to `$HOME/.gemini` and cleaned
+    /// lexically, `~` literal, absolute values refused.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn app_data_dir_resolves_under_the_home_as_agy_resolves_it() {
+        let under = |dir: &str| AgyAppDataDir::UnderHome(PathBuf::from(dir));
+        for (value, expected) in [
+            ("antigravity", under(".gemini/antigravity")),
+            ("foo/", under(".gemini/foo")),
+            ("./rel", under(".gemini/rel")),
+            ("sub/dir", under(".gemini/sub/dir")),
+            ("a/../b", under(".gemini/b")),
+            ("~/tilde", under(".gemini/~/tilde")),
+            ("", under(".gemini")),
+            (".", under(".gemini")),
+            ("../up", under("up")),
+            ("..", under("")),
+            ("../../out", AgyAppDataDir::OutsideHome),
+            ("a/../../../x", AgyAppDataDir::OutsideHome),
+            ("/srv/agy", AgyAppDataDir::Absolute),
+        ] {
+            assert_eq!(app_data_dir_under_home(value), expected, "{value:?}");
+        }
+    }
+
     #[test]
     #[serial_test::parallel(env)]
     fn test_antigravity_agent_name() {
@@ -1088,12 +1431,14 @@ mod tests {
     async fn antigravity_keyring_markers_are_created_and_refreshed() {
         let fx = ResolverFixture::new("keyring-markers");
         let home = fx._dir.path();
-        let markers = keyring_unavailable_marker_paths(home);
+        let markers = projected_keyring_unavailable_marker_paths(home);
         assert_eq!(
             markers,
             [
                 home.join(".gemini/antigravity-cli/cache/antigravity-keyring-unavailable"),
                 home.join(".gemini/cache/antigravity-keyring-unavailable"),
+                home.join(".gemini/antigravity/cache/antigravity-keyring-unavailable"),
+                home.join(".gemini/antigravity-ide/cache/antigravity-keyring-unavailable"),
             ]
         );
 
@@ -1684,6 +2029,180 @@ mod tests {
         assert!(
             err.to_string().contains("does not implement ACP"),
             "unexpected error: {err}"
+        );
+    }
+
+    /// A host-home launch (`--home-isolation host`) runs agy in the caller's
+    /// own home: its agy settings and onboarding state are the caller's, and
+    /// the launch leaves them byte for byte as they were. (It used to replace
+    /// `~/.gemini/antigravity-cli/settings.json` with the session's.) The
+    /// caller's home here is a temporary stand-in (`HOME` and
+    /// `_AH_TEST_HOME`), never the real one.
+    #[tokio::test]
+    #[serial_test::serial(env)]
+    async fn agy_launch_in_the_callers_own_home_leaves_its_settings_unchanged() {
+        let host_home = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let _home = crate::test_support::EnvVarGuard::set_home(host_home.path());
+        let agy_dir = host_home.path().join(AGY_STATE_SUBDIR);
+        std::fs::create_dir_all(agy_dir.join("cache")).unwrap();
+        let settings = "{\"model\":\"the-callers-model\",\"trustedWorkspaces\":[\"/src\"]}";
+        let onboarding = "{\"onboardingComplete\":false,\"theirs\":1}";
+        std::fs::write(agy_dir.join("settings.json"), settings).unwrap();
+        std::fs::write(agy_dir.join("cache/onboarding.json"), onboarding).unwrap();
+        let config = AgentLaunchConfig::new(host_home.path())
+            .working_dir(workspace.path())
+            .prompt("hello");
+        assert!(!config.uses_isolated_home());
+
+        AntiGravityAgent::new().prepare_launch(config).await.expect("prepare_launch");
+
+        assert_eq!(
+            std::fs::read_to_string(agy_dir.join("settings.json")).unwrap(),
+            settings
+        );
+        assert_eq!(
+            std::fs::read_to_string(agy_dir.join("cache/onboarding.json")).unwrap(),
+            onboarding
+        );
+    }
+
+    /// In a home Agent Harbor owns, the session's settings and onboarding
+    /// state replace links rather than writing through them, and nothing is
+    /// seeded below a directory on the way that is a link: the files those
+    /// links name (another home's agy settings) are never written.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn agy_session_settings_never_write_through_a_link() {
+        let elsewhere = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let theirs = elsewhere.path().join("antigravity-cli");
+        std::fs::create_dir_all(theirs.join("cache")).unwrap();
+        let settings = "{\"model\":\"theirs\"}";
+        let onboarding = "{\"theirs\":1}";
+        std::fs::write(theirs.join("settings.json"), settings).unwrap();
+        std::fs::write(theirs.join("cache/onboarding.json"), onboarding).unwrap();
+        let unchanged = || {
+            assert_eq!(
+                std::fs::read_to_string(theirs.join("settings.json")).unwrap(),
+                settings
+            );
+            assert_eq!(
+                std::fs::read_to_string(theirs.join("cache/onboarding.json")).unwrap(),
+                onboarding
+            );
+        };
+
+        // The files are links: replaced by the session's own.
+        let session = tempfile::tempdir().unwrap();
+        let agy_dir = session.path().join(AGY_STATE_SUBDIR);
+        std::fs::create_dir_all(agy_dir.join("cache")).unwrap();
+        std::os::unix::fs::symlink(theirs.join("settings.json"), agy_dir.join("settings.json"))
+            .unwrap();
+        std::os::unix::fs::symlink(
+            theirs.join("cache/onboarding.json"),
+            agy_dir.join("cache/onboarding.json"),
+        )
+        .unwrap();
+        let config = AgentLaunchConfig::new(session.path()).working_dir(workspace.path());
+        AntiGravityAgent::new().prepare_launch(config).await.expect("prepare_launch");
+        unchanged();
+        for file in ["settings.json", "cache/onboarding.json"] {
+            let metadata = std::fs::symlink_metadata(agy_dir.join(file)).unwrap();
+            assert!(metadata.is_file(), "{file} is the session's own file");
+        }
+        let seeded: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(agy_dir.join("settings.json")).unwrap()).unwrap();
+        assert_eq!(seeded["toolPermission"], "always-proceed");
+        // The model of the settings the link named is still read.
+        assert_eq!(seeded["model"], "theirs");
+
+        // A directory on the way is a link: nothing is seeded through it.
+        for linked in [".gemini", AGY_STATE_SUBDIR, ".gemini/antigravity-cli/cache"] {
+            let session = tempfile::tempdir().unwrap();
+            let link = session.path().join(linked);
+            let target = match linked {
+                ".gemini" => elsewhere.path().to_path_buf(),
+                AGY_STATE_SUBDIR => theirs.clone(),
+                _ => theirs.join("cache"),
+            };
+            std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+            std::os::unix::fs::symlink(&target, &link).unwrap();
+            let config = AgentLaunchConfig::new(session.path()).working_dir(workspace.path());
+            AntiGravityAgent::new().prepare_launch(config).await.expect("prepare_launch");
+            unchanged();
+            let leftovers: Vec<_> = std::fs::read_dir(&theirs)
+                .unwrap()
+                .chain(std::fs::read_dir(theirs.join("cache")).unwrap())
+                .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+                .filter(|name| name.ends_with(".tmp"))
+                .collect();
+            assert!(leftovers.is_empty(), "{linked}: {leftovers:?}");
+        }
+    }
+
+    /// HL13: the data root an `agy` argument vector selects, in every form
+    /// Go's `flag` accepts, and where its CLI token file is then read.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn agy_data_root_follows_app_data_dir() {
+        let args = |list: &[&str]| list.iter().map(|arg| (*arg).to_string()).collect::<Vec<_>>();
+        let under = |dir: &str| AgyAppDataDir::UnderHome(PathBuf::from(dir));
+        for (argv, root) in [
+            (args(&["-p", "hi"]), under(".gemini/antigravity-cli")),
+            (
+                args(&["--app_data_dir=antigravity", "-p", "hi"]),
+                under(".gemini/antigravity"),
+            ),
+            (
+                args(&["-app_data_dir", "antigravity-ide", "-p", "hi"]),
+                under(".gemini/antigravity-ide"),
+            ),
+            (
+                args(&["--app_data_dir=x", "--app_data_dir", "custom"]),
+                under(".gemini/custom"),
+            ),
+            (args(&["--app_data_dir=/abs/root"]), AgyAppDataDir::Absolute),
+        ] {
+            assert_eq!(selected_data_root(&argv), root, "{argv:?}");
+        }
+        for (root, projected) in [
+            (under(".gemini/antigravity-cli"), true),
+            (under(".gemini/antigravity"), true),
+            (under(".gemini/antigravity-ide"), true),
+            (under(".gemini/custom"), false),
+            (AgyAppDataDir::Absolute, false),
+            (AgyAppDataDir::OutsideHome, false),
+        ] {
+            assert_eq!(data_root_is_projected(&root), projected, "{root:?}");
+        }
+        let home = Path::new("/h");
+        let cli = |root: AgyAppDataDir| {
+            AgyCredentialLocations::under_home(home).with_data_root(&root).cli_token_file
+        };
+        assert_eq!(
+            cli(under(".gemini/antigravity-cli")),
+            Some(home.join(".gemini/antigravity-cli/antigravity-oauth-token"))
+        );
+        assert_eq!(
+            cli(under(".gemini/antigravity")),
+            Some(home.join(".gemini/antigravity/antigravity-oauth-token"))
+        );
+        assert_eq!(cli(AgyAppDataDir::Absolute), None);
+        assert_eq!(
+            AgyCredentialLocations::under_home(home)
+                .with_data_root(&under(".gemini/antigravity"))
+                .jetski_token_file,
+            Some(home.join(".gemini/jetski-standalone-oauth-token")),
+            "the login stack's file does not move with the data root"
+        );
+        assert_eq!(
+            projected_cli_token_relative_paths(),
+            [
+                PathBuf::from(".gemini/antigravity-cli/antigravity-oauth-token"),
+                PathBuf::from(".gemini/antigravity/antigravity-oauth-token"),
+                PathBuf::from(".gemini/antigravity-ide/antigravity-oauth-token"),
+            ]
         );
     }
 

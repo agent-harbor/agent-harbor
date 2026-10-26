@@ -47,6 +47,7 @@ testing = []
 
 [dependencies]
 ah-mux-core = { workspace = true }
+ah-proc-contain = { workspace = true }
 async-trait = "0.1"
 crossterm = { workspace = true }
 regex = "1.0"

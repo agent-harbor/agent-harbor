@@ -12,6 +12,7 @@ repository.workspace = true
 
 [dependencies]
 ah-cloud-bootstrap = { workspace = true }
+ah-proc-contain = { workspace = true }
 # SC22 C1d: `image_created_at` exposes per-image creation timestamps so
 # `ah vm gc --older-than <DUR>` can prune by age.
 chrono = { workspace = true }

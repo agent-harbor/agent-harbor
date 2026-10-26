@@ -823,6 +823,8 @@ async fn run() -> Result<()> {
         }
         Some(Commands::Threads(args)) => args.run(&config_result).await,
         Some(Commands::ChatHistory(args)) => args.run(cli.json, &config_result).await,
+        Some(Commands::History(args)) => args.run(cli.json).await,
+        Some(Commands::Mcp(args)) => args.run().await,
         Some(Commands::Research(args)) => args.run(&config_result.config, &ah_lib).await,
         Some(Commands::Spec(args)) => {
             args.with_repo_flag(cli.repo.clone())

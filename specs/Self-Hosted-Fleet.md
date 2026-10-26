@@ -263,9 +263,15 @@ enrollment, the SVID its fleet connection to the hub is authenticated with
    scheme of its own. A single-user hub accepts the scheme on exactly the two
    recording routes of the session the token names, and the handlers re-check
    at use time that the session is still placed on the executor the token was
-   issued to. Any other route, any other session, or a session placed
-   elsewhere since, is refused. The hosted platform does not accept this
-   scope (the `session_import` scope below is accepted in both modes).
+   issued to. One more route admits it, for a continuation the hub placed on
+   the executor to resume an archived session (Fleet-Session-Archive.md §5,
+   "Executor targeting"): `GET /api/v1/sessions/{id}/recording?format=ahr`
+   of the one session that continuation continues (`continues_from`), while
+   the continuation is still placed on that executor and its run has not
+   ended. Any other route, any
+   other session, or a session placed elsewhere since, is refused. The hosted
+   platform does not accept this scope (the `session_import` scope below is
+   accepted in both modes).
 4. When the hub refuses an expired token (or after a hub restart), the
    uploader asks for a new one over the enrollment's connection that is live
    then, and retries once. A refused request is terminal for that session's

@@ -26,7 +26,6 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use ah_account_limits::UsageBodyError;
 use ah_account_limits::bodies::{
     LOAD_CODE_ASSIST_VARIANT, UsageBody, UsageEndpoint, read_load_code_assist, read_usage_body,
 };
@@ -265,6 +264,21 @@ fn known_fixtures() -> Vec<(&'static str, &'static str, Input)> {
             Input::Body(OpenRouterKey, parse(body!("openrouter.key", "v1.json"))),
         ),
         (
+            "v1",
+            "deepseek v1",
+            Input::Body(DeepSeekBalance, parse(body!("deepseek.balance", "v1.json"))),
+        ),
+        (
+            "v1",
+            "moonshot v1",
+            Input::Body(MoonshotBalance, parse(body!("moonshot.balance", "v1.json"))),
+        ),
+        (
+            "v1",
+            "zai v1",
+            Input::Body(ZaiQuotaLimit, parse(body!("zai.quota_limit", "v1.json"))),
+        ),
+        (
             "p_usage_v1",
             "claude p_usage_max",
             screen(ClaudePrintUsage, screen!("claude", "p_usage_max.txt")),
@@ -412,6 +426,27 @@ fn unknown_fixtures() -> Vec<(&'static str, Input)> {
             Input::Body(
                 OpenRouterKey,
                 parse(body!("openrouter.key", "unknown.json")),
+            ),
+        ),
+        (
+            "deepseek unknown",
+            Input::Body(
+                DeepSeekBalance,
+                parse(body!("deepseek.balance", "unknown.json")),
+            ),
+        ),
+        (
+            "moonshot unknown",
+            Input::Body(
+                MoonshotBalance,
+                parse(body!("moonshot.balance", "unknown.json")),
+            ),
+        ),
+        (
+            "zai unknown",
+            Input::Body(
+                ZaiQuotaLimit,
+                parse(body!("zai.quota_limit", "unknown.json")),
             ),
         ),
         (
@@ -700,6 +735,30 @@ fn test_drift_in_a_known_variant_records_no_partial_window() {
             None,
             FieldClass::MissingField,
         ),
+        (
+            DeepSeekBalance,
+            parse(body!("deepseek.balance", "v1.json")),
+            2,
+            vec!["balance_infos", "1", "total_balance"],
+            None,
+            FieldClass::MissingField,
+        ),
+        (
+            MoonshotBalance,
+            parse(body!("moonshot.balance", "v1.json")),
+            1,
+            vec!["data", "voucher_balance"],
+            Some(json!(-1.0)),
+            FieldClass::OutOfRange,
+        ),
+        (
+            ZaiQuotaLimit,
+            parse(body!("zai.quota_limit", "v1.json")),
+            3,
+            vec!["data", "limits", "2", "percentage"],
+            None,
+            FieldClass::MissingField,
+        ),
     ];
     assert_eq!(cases.len(), UsageEndpoint::ALL.len(), "every endpoint");
     for (endpoint, intact, windows, path, replacement, class) in cases {
@@ -716,16 +775,14 @@ fn test_drift_in_a_known_variant_records_no_partial_window() {
         }
         let bytes = serde_json::to_vec(&broken).expect("serialize");
         let result = endpoint.read(&bytes, NOW_MS);
-        assert_eq!(
-            result,
-            Err(UsageBodyError::Drift {
-                surface: endpoint.surface(),
-                error: VariantError::Parse {
-                    variant: "v1",
-                    class,
-                },
-            }),
-            "{endpoint:?}: the other windows parsed, none is returned"
+        let drift = result.as_ref().expect_err("the other windows parsed, none is returned");
+        assert_eq!(drift.surface(), endpoint.surface());
+        assert!(
+            matches!(
+                drift.variant_error(),
+                VariantError::Parse { variant: "v1", class: got, field: Some(_) } if *got == class
+            ),
+            "{endpoint:?}: the recognised variant, the class and the member that failed: {drift:?}"
         );
         let error = result.expect_err("drift");
         assert_eq!(error.variant(), "v1");

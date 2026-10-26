@@ -289,6 +289,34 @@ auth and **draws the account's shared subscription usage pool** (same request po
 Agents), so AH can treat it as a **shareable long-lived** credential rather than the opaque rotating
 GUI session. Cross-agent comparison: [Agent-Subscription-Auth.md](../Agent-Subscription-Auth.md).
 
+### Credential switching
+
+Cross-agent design, methods M1-M6 and the decision rules: [Credential-Switching.md](Credential-Switching.md) (ACS-AREQ1); protocol and record format: [Credential-Switching-Measurement.md](Credential-Switching-Measurement.md).
+
+**Native login rewritten:** `~/.config/cursor/auth.json` (`accessToken`, `refreshToken`). **Routing:** `HTTPS_PROXY` + `NODE_EXTRA_CA_CERTS`, and one routing setting, `network.useHttp1ForAgent` in `~/.cursor/cli-config.json`: the agent turn is an HTTP/2 bidirectional stream the listener cannot carry. Connect RPCs answered by `llm-api-proxy test-server`. **Sessions:** `cursor-agent --trust -p` and the TUI.
+
+Measured with `just probe-agent-credential-switch-versions` (every pinned version) and `just probe-agent-credential-switch-methods` (the default version and the versions installed on the measuring host); records in `agent-credential-switching/cursor.jsonl`. Cells: the account the retries carried (`B` = the new login; "kept A (n retries)" = every retry carried the old one), or for _next turn_ the account of the session's next turn after the switch; "turn failed" when the agent gave up the turn; in parentheses what else the run showed (a refresh grant, a revocation). Faults are the agent's retryable status, `401`, and none (next turn).
+
+| Versions                                | native-file, 503                | native-file, 401       | native-file, next turn |
+| --------------------------------------- | ------------------------------- | ---------------------- | ---------------------- |
+| 2026.09.10-fd3934a – 2026.10.14-941492e | kept A (3 retries), turn failed | no retry (turn failed) | kept A                 |
+
+| Versions                                | second-session-login, 503       | second-session-login, 401 | second-session-login, next turn | ui-login, 503                   | ui-login, 401          |
+| --------------------------------------- | ------------------------------- | ------------------------- | ------------------------------- | ------------------------------- | ---------------------- |
+| 2026.09.28-64d2043 – 2026.10.14-941492e | kept A (3 retries), turn failed | no retry (turn failed)    | kept A                          | kept A (3 retries), turn failed | no retry (turn failed) |
+
+Measured 2026-10-26.
+
+**What the runs show:**
+
+- Cursor caches its access token (`cachedAccessToken`): no retry of a `503` and no next turn carries the rewritten login; a `401` fails the turn. Its reconnect back-off outlasts the 150 s run ("turn failed").
+- **Second-session login** (`cursor-agent login` with `NO_OPEN_BROWSER`, which polls `/auth/poll`): completes; the running session keeps the old login.
+- **UI login** (`/login` while the turn is pending): queued as a follow-up.
+
+**Selected strategy:** Every measured version: **M6**.
+
+**Needs a real test account:** The browser approval of `cursor-agent login`.
+
 ### Agent Harbor Output Options Mapping
 
 Cursor CLI has comprehensive support for different output modes.

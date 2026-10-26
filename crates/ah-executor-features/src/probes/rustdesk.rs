@@ -18,7 +18,9 @@ async fn read_version() -> Option<String> {
         return None;
     }
     use tokio::process::Command;
-    let out = Command::new("rustdesk").arg("--version").output().await.ok()?;
+    let mut command = Command::new("rustdesk");
+    command.arg("--version");
+    let out = super::tool_output(command, super::TOOL_COMMAND_TIMEOUT).await?;
     if !out.status.success() {
         return None;
     }

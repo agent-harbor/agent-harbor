@@ -723,6 +723,21 @@ pub enum ControlMessage {
     /// gateway answers with [`ControlMessage::RecordingUploadTokenIssued`] or
     /// [`ControlMessage::RecordingUploadTokenRefused`].
     IssueSessionImportToken(IssueSessionImportToken),
+
+    /// Executor→server: store one batch of this executor's account-limit
+    /// observations (Account Limits AL17). The gateway answers on the same
+    /// stream with [`ControlMessage::AccountLimitObservationsReported`] or
+    /// [`ControlMessage::AccountLimitObservationsRefused`], and stores the
+    /// observations under the connection's SVID-proven executor id and
+    /// organization, never under an id the payload names. See
+    /// [`ah_executor_control_proto::account_limits`].
+    ReportAccountLimitObservations(ah_executor_control_proto::ReportAccountLimitObservations),
+
+    /// Server→executor: the batch is committed (the cumulative ack).
+    AccountLimitObservationsReported(ah_executor_control_proto::AccountLimitObservationsReported),
+
+    /// Server→executor: nothing of the batch was stored.
+    AccountLimitObservationsRefused(ah_executor_control_proto::AccountLimitObservationsRefused),
 }
 
 /// Redeem the single-use credential reference an `ExecuteAgent` command
@@ -929,6 +944,11 @@ impl ControlMessage {
             ControlMessage::RecordingUploadTokenIssued(_) => None,
             ControlMessage::RecordingUploadTokenRefused(_) => None,
             ControlMessage::IssueSessionImportToken(_) => None,
+            // Bound to the connection's validated SVID, like a redemption: the
+            // gateway stores the observations under the SVID's organization.
+            ControlMessage::ReportAccountLimitObservations(_) => None,
+            ControlMessage::AccountLimitObservationsReported(_) => None,
+            ControlMessage::AccountLimitObservationsRefused(_) => None,
         }
     }
 
@@ -985,6 +1005,9 @@ impl ControlMessage {
             ControlMessage::RecordingUploadTokenIssued(_) => Ok(()),
             ControlMessage::RecordingUploadTokenRefused(_) => Ok(()),
             ControlMessage::IssueSessionImportToken(_) => Ok(()),
+            ControlMessage::ReportAccountLimitObservations(_) => Ok(()),
+            ControlMessage::AccountLimitObservationsReported(_) => Ok(()),
+            ControlMessage::AccountLimitObservationsRefused(_) => Ok(()),
         }
     }
 }
@@ -1088,6 +1111,49 @@ mod tests {
         );
         assert_eq!(ask.org_id(), None);
         assert!(ask.validate_tenant("any-org").is_ok());
+    }
+
+    /// Account Limits AL17: the executor's report and its two answers keep
+    /// their wire tags and carry no tenant (the connection's SVID is the only
+    /// authority for the organization and the device).
+    #[test]
+    fn account_limit_report_messages_round_trip_without_a_tenant() {
+        let report = ControlMessage::ReportAccountLimitObservations(
+            ah_executor_control_proto::ReportAccountLimitObservations {
+                executor_id: "exec-1".to_string(),
+                batch: serde_json::json!({"sent_at_ms": 5, "observations": []}),
+            },
+        );
+        let json = serde_json::to_string(&report).expect("serialize");
+        assert!(
+            json.contains("\"type\":\"report-account-limit-observations\""),
+            "{json}"
+        );
+        assert_eq!(
+            serde_json::from_str::<ControlMessage>(&json).expect("decode"),
+            report
+        );
+        assert_eq!(report.org_id(), None);
+        assert!(report.validate_tenant("any-org").is_ok());
+        let reported = ControlMessage::AccountLimitObservationsReported(
+            ah_executor_control_proto::AccountLimitObservationsReported {
+                acked_through_seq: 3,
+                clock_skew_ms: -40,
+            },
+        );
+        let json = serde_json::to_string(&reported).expect("serialize");
+        assert_eq!(
+            json,
+            r#"{"type":"account-limit-observations-reported","ackedThroughSeq":3,"clockSkewMs":-40}"#
+        );
+        let refused = ControlMessage::AccountLimitObservationsRefused(
+            ah_executor_control_proto::AccountLimitObservationsRefused::local_seq_conflict(9),
+        );
+        let json = serde_json::to_string(&refused).expect("serialize");
+        assert_eq!(
+            serde_json::from_str::<ControlMessage>(&json).expect("decode"),
+            refused
+        );
     }
 
     #[test]

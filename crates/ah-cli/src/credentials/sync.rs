@@ -30,6 +30,7 @@ use serde_json::json;
 use crate::config::ConfigResult;
 use std::collections::{BTreeMap, BTreeSet};
 
+use crate::credentials::adoption;
 use crate::credentials::custody;
 use crate::credentials::sync_policy;
 use crate::credentials::vault_bridge;
@@ -53,8 +54,12 @@ pub struct SyncArgs {
     pub passphrase: Option<String>,
     /// Emit JSON.
     pub json: bool,
-    /// Also seal rotating OAuth credentials that were never opted into sync.
+    /// Hand rotating OAuth credentials over to the LLM proxy host; without
+    /// one they are refused (decisions Q50, Q59).
     pub include_rotating: bool,
+    /// `--account <ACCOUNT>`: limit the push direction to these registry
+    /// accounts (`<agent>:<name>` or `<name>`; empty: every account).
+    pub accounts: Vec<String>,
 }
 
 impl SyncArgs {
@@ -91,16 +96,45 @@ pub async fn run_sync_command(
     let (server, transport) = sync_transport(args.server.as_deref(), config, &credentials_dir)?;
     let client = VaultSyncClient::new(transport);
 
+    // `--account`: the registry accounts the push direction looks at, and the
+    // vault objects it uploads (theirs only). Resolved before any preview, so
+    // `--status` / `--dry-run` show what the limited push would upload, and a
+    // name that matches no account fails before anything changes.
+    let selection = adoption::AccountSelection::parse(&args.accounts)?;
+    let previews_push =
+        args.status || matches!(args.direction(), SyncDirection::Push | SyncDirection::Both);
+    let upload_only: Option<BTreeSet<String>> = if previews_push && !selection.is_all() {
+        let registry = ah_credentials::storage::load_registry(credentials_config)
+            .await
+            .context("load the credential registry")?;
+        selection.ensure_all_match(&registry.accounts)?;
+        Some(selection.object_ids(&registry.accounts))
+    } else {
+        None
+    };
+
     // --status: read-only report against the current local/remote versions.
     if args.status {
-        let report = client.dry_run(&vault, SyncDirection::Both).await?;
-        return print_report(&report, None, &server, args.json, "status");
+        let mut report = client.dry_run(&vault, SyncDirection::Both).await?;
+        let withheld = preview_withheld(
+            &mut vault,
+            args.passphrase.clone(),
+            &mut report,
+            upload_only.as_ref(),
+        );
+        return print_report(&report, None, &[], &withheld, &server, args.json, "status");
     }
 
     // --dry-run: preview the actions in the requested direction.
     if args.dry_run {
-        let report = client.dry_run(&vault, args.direction()).await?;
-        return print_report(&report, None, &server, args.json, "dry-run");
+        let mut report = client.dry_run(&vault, args.direction()).await?;
+        let withheld = preview_withheld(
+            &mut vault,
+            args.passphrase.clone(),
+            &mut report,
+            upload_only.as_ref(),
+        );
+        return print_report(&report, None, &[], &withheld, &server, args.json, "dry-run");
     }
 
     // A real sync needs an unlocked vault on both sides of the registry bridge:
@@ -138,26 +172,65 @@ pub async fn run_sync_command(
     let mut skipped_profiles: Vec<String> = Vec::new();
     // Same for the enrolled hard factors the factor store could not be read for.
     let mut skipped_factors: Vec<String> = Vec::new();
+    let mut adopted = adoption::AdoptionPass::default();
     if pushes {
         if vault.is_unlocked() {
-            let (skip, handed_over) = hand_over_held_logins(
+            // On the LLM proxy's own store, `--include-rotating` adopts the
+            // rotating logins already stored here (decision Q80).
+            let mut skip = BTreeMap::new();
+            if args.include_rotating {
+                if let Some(device) =
+                    ah_credentials::proxy_store::proxy_store_device(credentials_config)
+                {
+                    adopted = adoption::adopt_on_custodian(
+                        config,
+                        credentials_config,
+                        &mut vault,
+                        &client,
+                        args.server.as_deref(),
+                        &selection,
+                        &device,
+                    )
+                    .await?;
+                    skip.extend(adopted.skip.clone());
+                }
+            }
+            let (handover_skip, handed_over) = hand_over_held_logins(
                 config,
                 credentials_config,
                 &mut vault,
                 &args,
+                &selection,
+                &adopted.skip,
                 passphrase.as_deref(),
             )
             .await?;
-            bridge = vault_bridge::reconcile_registry_into_vault_except(
+            for (key, reason) in handover_skip {
+                skip.entry(key).or_insert(reason);
+            }
+            bridge = vault_bridge::reconcile_registry_into_vault_selected(
                 &mut vault,
                 credentials_config,
                 passphrase.as_deref(),
                 args.include_rotating,
                 &skip,
+                &|account| selection.selects(account),
             )
             .await
             .context("seal registry credentials into the vault before pushing")?;
             bridge.sealed.extend(handed_over);
+        } else {
+            bridge.warnings.push(
+                "vault is locked, so credentials added or refreshed since they were last sealed \
+                 were not sealed; pass --passphrase or set AH_VAULT_PASSPHRASE to include them"
+                    .to_string(),
+            );
+        }
+    }
+    // Browser profiles and factors are not accounts: a push limited by
+    // `--account` leaves them alone.
+    if pushes && vault.is_unlocked() && selection.is_all() {
+        {
             let bp_report = agent_browser_profiles::resolve_base_dir()
                 .map_err(|e| {
                     format!("browser profiles: cannot resolve the profiles directory: {e}")
@@ -193,12 +266,6 @@ pub async fn run_sync_command(
                     bridge.skipped.push(reason);
                 }
             }
-        } else {
-            bridge.warnings.push(
-                "vault is locked, so credentials added or refreshed since they were last sealed \
-                 were not sealed; pass --passphrase or set AH_VAULT_PASSPHRASE to include them"
-                    .to_string(),
-            );
         }
     }
 
@@ -211,7 +278,24 @@ pub async fn run_sync_command(
         Default::default()
     };
 
-    let report = client.sync_once(&mut vault, direction).await?;
+    let (report, withheld) =
+        sync_pass(&client, &mut vault, direction, upload_only.as_ref()).await?;
+    if withheld.locked && !withheld.ids.is_empty() {
+        bridge.warnings.push(
+            "vault is locked, so no agent login was uploaded (whether one is a rotating login, \
+             which is never uploaded, is known only once its object is opened); pass \
+             --passphrase or set AH_VAULT_PASSPHRASE to upload the others"
+                .to_string(),
+        );
+    }
+    let withheld = withheld.ids;
+    // Each login adopted by this push is refreshed once, after the upload
+    // replaced its sealed copy on the relay (decision Q80).
+    let verification = if vault.is_unlocked() {
+        adoption::verify_adopted(credentials_config, &mut adopted).await
+    } else {
+        Ok(())
+    };
 
     // Service credentials (static keys) are sealed when they are added and are
     // read from the vault at launch, so the registry bridge never sees them;
@@ -246,14 +330,39 @@ pub async fn run_sync_command(
         bridge.merge(applied.bridge);
         if let Some(error) = applied.failure {
             vault.lock();
-            print_report(&report, Some(&bridge), &server, args.json, "sync")?;
+            print_report(
+                &report,
+                Some(&bridge),
+                &adopted.outcomes,
+                &withheld,
+                &server,
+                args.json,
+                "sync",
+            )?;
             return Err(error);
         }
+        // On the proxy's store, a Google login pulled without its OAuth
+        // client (pushed by a device that did not record it) gets the one of
+        // the agent installed here, so the proxy can refresh it (Q51).
+        crate::credentials::commands::record_missing_google_oauth_clients(
+            credentials_config,
+            passphrase.as_deref(),
+        )
+        .await;
     }
     vault.lock();
 
-    print_report(&report, Some(&bridge), &server, args.json, "sync")?;
+    print_report(
+        &report,
+        Some(&bridge),
+        &adopted.outcomes,
+        &withheld,
+        &server,
+        args.json,
+        "sync",
+    )?;
     ensure_no_skipped_profiles(&skipped_profiles)?;
+    verification?;
     if !skipped_factors.is_empty() {
         anyhow::bail!(
             "hard factors were not pushed:\n  {}",
@@ -284,12 +393,15 @@ async fn hand_over_held_logins(
     credentials_config: &CredentialsConfig,
     vault: &mut Vault,
     args: &SyncArgs,
+    selection: &adoption::AccountSelection,
+    adoption_skip: &BTreeMap<(String, String), String>,
     passphrase: Option<&str>,
 ) -> Result<(BTreeMap<(String, String), String>, Vec<String>)> {
     let mut skip = BTreeMap::new();
-    let registry = ah_credentials::storage::load_registry(credentials_config)
+    let mut registry = ah_credentials::storage::load_registry(credentials_config)
         .await
         .context("load the credential registry")?;
+    registry.accounts.retain(|account| selection.selects(account));
     let this_device = ah_credentials::held::this_host_device_id(credentials_config);
     let mut candidates = Vec::new();
     for account in &registry.accounts {
@@ -339,7 +451,15 @@ async fn hand_over_held_logins(
         this_device.as_deref(),
         |device| roster.contains(device),
     );
-    custody::refuse_held_copies(&registry.accounts, &view)?;
+    // An account the adoption pass refused (on the proxy store) is reported
+    // there and never sealed or uploaded; it does not fail the push.
+    let unreported: Vec<ah_credentials::Account> = registry
+        .accounts
+        .iter()
+        .filter(|account| !adoption_skip.contains_key(&custody::key_of(account)))
+        .cloned()
+        .collect();
+    custody::refuse_held_copies(&unreported, &view)?;
     let Some(target) = view.handover_target.clone() else {
         return Ok((skip, Vec::new()));
     };
@@ -370,6 +490,89 @@ async fn hand_over_held_logins(
         .map(|label| format!("{label} (handover to device {target})"))
         .collect();
     Ok((skip, handed_over))
+}
+
+/// The local objects a [`sync_pass`] did not upload
+/// ([`vault_bridge::withheld_from_upload`]).
+pub struct Withheld {
+    /// Their ids.
+    pub ids: Vec<String>,
+    /// Whether the vault was locked, so every agent login was withheld.
+    pub locked: bool,
+}
+
+/// One sync pass in `direction`, as [`VaultSyncClient::sync_once`], except
+/// that the push never uploads a sealed copy of a single-holder (rotating)
+/// login, whoever sealed it and whatever the store, the LLM proxy's own
+/// included (`specs/Remote-LLM-Proxy-Held-Login-Custody.md` § Sync of held
+/// logins, decisions Q59 and Q60). Such a login moves only as a handover
+/// object sealed to the custodian, which is uploaded like any other object.
+/// The pull is unchanged: what it installs is materialized (or refused) by
+/// [`vault_bridge::materialize_into_registry`].
+/// `only` (`push --account`) limits the upload to the objects of those
+/// account object ids ([`adoption::AccountSelection::selects_object`]).
+pub async fn sync_pass(
+    client: &VaultSyncClient,
+    vault: &mut Vault,
+    direction: SyncDirection,
+    only: Option<&BTreeSet<String>>,
+) -> Result<(SyncReport, Withheld)> {
+    let mut report = SyncReport::default();
+    let mut withheld = Withheld {
+        ids: Vec::new(),
+        locked: false,
+    };
+    if matches!(direction, SyncDirection::Push | SyncDirection::Both) {
+        let (ids, locked) = vault_bridge::withheld_from_upload(vault)?;
+        let to_push: Vec<String> = vault
+            .read_sync_state()?
+            .objects
+            .keys()
+            .filter(|id| !ids.contains(id))
+            .filter(|id| {
+                only.is_none_or(|only| adoption::AccountSelection::selects_object(only, id))
+            })
+            .cloned()
+            .collect();
+        client.push_objects(vault, &to_push, &mut report).await?;
+        let ids = ids
+            .into_iter()
+            .filter(|id| {
+                only.is_none_or(|only| adoption::AccountSelection::selects_object(only, id))
+            })
+            .collect();
+        withheld = Withheld { ids, locked };
+    }
+    if matches!(direction, SyncDirection::Pull | SyncDirection::Both) {
+        client.pull(vault, &mut report).await?;
+    }
+    Ok((report, withheld))
+}
+
+/// Remove from a `--dry-run` / `--status` preview the objects a real push
+/// would not upload, and return them. The vault is unlocked for it only
+/// without a prompt (an explicit passphrase, `AH_VAULT_PASSPHRASE`, the
+/// passphrase file or the OS keystore); a locked vault withholds every agent
+/// login, as the real push does. `only` (`--account`) limits the upload as
+/// [`sync_pass`] does: objects of other accounts are not shown as pushed or
+/// withheld; what would be pulled is shown unchanged.
+fn preview_withheld(
+    vault: &mut Vault,
+    passphrase: Option<String>,
+    report: &mut SyncReport,
+    only: Option<&BTreeSet<String>>,
+) -> Vec<String> {
+    let _ = vault_unlock::try_unlock_vault(vault, passphrase, vault_unlock::PromptPolicy::Never);
+    let withheld = vault_bridge::withheld_from_upload(vault)
+        .map(|(ids, _)| ids)
+        .unwrap_or_default();
+    vault.lock();
+    let selected =
+        |id: &String| only.is_none_or(|only| adoption::AccountSelection::selects_object(only, id));
+    report.pushed.retain(|id| !withheld.contains(id) && selected(id));
+    report.unchanged.retain(|id| !withheld.contains(id));
+    report.conflicts.retain(|id| !withheld.contains(id));
+    withheld.into_iter().filter(selected).collect()
 }
 
 /// What the pull side of custody did.
@@ -428,7 +631,9 @@ pub async fn run_background_pass(
     } else {
         SyncDirection::Pull
     };
-    let sync = client.sync_once(vault, direction).await?;
+    // The daemon never uploads a single-holder login's sealed copy either
+    // (decisions Q59, Q60): the same pass as `ah credentials sync`.
+    let (sync, _withheld) = sync_pass(client, vault, direction, None).await?;
     let mut bridge = vault_bridge::BridgeReport::default();
     if unlocked {
         // Re-apply EVERY registry envelope the vault holds, not only the objects
@@ -700,10 +905,13 @@ pub(crate) fn resolve_sync_target(
 }
 
 /// Print a [`SyncReport`] (plus the registry-bridge summary, when a real sync
-/// ran) as human text or JSON.
+/// ran) as human text or JSON. `withheld` lists the local objects the push
+/// did not upload (single-holder logins, decision Q59).
 fn print_report(
     report: &SyncReport,
     bridge: Option<&vault_bridge::BridgeReport>,
+    adoption: &[adoption::AdoptionOutcome],
+    withheld: &[String],
     server: &str,
     json: bool,
     action: &str,
@@ -716,9 +924,13 @@ fn print_report(
             "pulled": report.pulled,
             "conflicts": report.conflicts,
             "unchanged": report.unchanged,
+            "withheld": withheld,
         });
         if let Some(bridge) = bridge {
             value["registry"] = serde_json::to_value(bridge)?;
+        }
+        if !adoption.is_empty() {
+            value["adoption"] = serde_json::to_value(adoption)?;
         }
         println!("{}", serde_json::to_string_pretty(&value)?);
     } else {
@@ -735,6 +947,27 @@ fn print_report(
                 "  conflicts resolved (last-writer-wins): {}",
                 report.conflicts.join(", ")
             );
+        }
+        if !withheld.is_empty() {
+            println!(
+                "  not uploaded (rotating logins are never uploaded for every device): {}",
+                withheld.join(", ")
+            );
+        }
+        if !adoption.is_empty() {
+            println!("  adoption by the LLM proxy on this host:");
+            for outcome in adoption {
+                let word = match outcome.outcome {
+                    adoption::AdoptionStatus::Adopted => "adopted",
+                    adoption::AdoptionStatus::AlreadyHeld => "already held",
+                    adoption::AdoptionStatus::Refused => "REFUSED",
+                };
+                print!("    {word:<12} {}", outcome.label);
+                if let Some(reason) = &outcome.reason {
+                    print!(" ({reason})");
+                }
+                println!(" - {}", outcome.message);
+            }
         }
         if let Some(bridge) = bridge {
             for (label, items) in [

@@ -2135,10 +2135,13 @@ impl TaskExecutor {
             capabilities
                 .environment(session_id, &contract_data_source_grant(contract))
                 .map_err(|error| anyhow::anyhow!("mint the session capability token: {error}"))?;
+        // SDS10: nor an endpoint URL, which would point the session at a
+        // broker the daemon did not start for it.
         env_vars.retain(|(key, _)| {
             key != crate::data_auth::SESSION_TOKEN_ENV
                 && key != crate::data_auth::SESSION_URL_ENV
                 && key != crate::data_auth::DATA_SOURCE_GRANT_ENV
+                && !ah_config_types::data_sources::endpoints::is_endpoint_url_env(key)
         });
         env_vars.extend(entries);
         Ok(())
@@ -18475,22 +18478,19 @@ mod tests {
         ah_core::observed_events::ObservedEventTimeline,
         InternalSession,
     )> {
-        use std::os::unix::fs::PermissionsExt;
-
         let stand_in = bin_dir.join(format!("stand-in-{}", software.cli_arg()));
         // The stand-in leaves a marker once it has answered, so the session
         // below finishes only after the probe could have heard it: a
         // finished session waits for its probe only a few seconds, and under
         // a loaded test run starting `/bin/sh` alone can take longer.
         let answered = bin_dir.join(format!("stand-in-{}.answered", software.cli_arg()));
-        std::fs::write(
+        ah_test_process_tree::write_executable(
             &stand_in,
             format!(
                 "#!/bin/sh\necho '{version_output}'\n: > '{}'\n",
                 answered.display()
             ),
         )?;
-        std::fs::set_permissions(&stand_in, std::fs::Permissions::from_mode(0o755))?;
         let _binary = EnvVarGuard::set(binary_env, &stand_in);
 
         let db = Arc::new(Database::open_in_memory().await?);
@@ -18817,21 +18817,18 @@ mod tests {
     async fn tearing_down_a_session_does_not_wait_for_its_version_probe(
         cancel: bool,
     ) -> anyhow::Result<()> {
-        use std::os::unix::fs::PermissionsExt;
-
         let socket_dir = tempfile::tempdir()?;
         let bin_dir = tempfile::tempdir()?;
         let pid_file = bin_dir.path().join("version-probe.pid");
         let hanging = bin_dir.path().join("hanging-codex");
         // `exec`, so the pid it records is the process the probe waits on.
-        std::fs::write(
+        ah_test_process_tree::write_executable(
             &hanging,
             format!(
                 "#!/bin/sh\necho $$ > '{}'\nexec sleep 120\n",
                 pid_file.display()
             ),
         )?;
-        std::fs::set_permissions(&hanging, std::fs::Permissions::from_mode(0o755))?;
         let _binary = EnvVarGuard::set("AH_CODEX_BINARY", &hanging);
 
         let db = Arc::new(Database::open_in_memory().await?);

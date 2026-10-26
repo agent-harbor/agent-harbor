@@ -1,0 +1,19 @@
+{
+  "description": "A version this validator cannot read is the only diagnostic: the rest might mean something else.",
+  "definition": {
+    "id": "w",
+    "schemaVersion": 2,
+    "body": {
+      "kind": "lambda",
+      "id": "x"
+    }
+  },
+  "expect": {
+    "diagnostics": [
+      {
+        "code": "unsupported_schema_version",
+        "field": "schemaVersion"
+      }
+    ]
+  }
+}

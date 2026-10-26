@@ -384,10 +384,7 @@ impl World {
             sibling_binary("mock-agent-usage").display(),
             script_path.display()
         );
-        std::fs::write(&front, text).expect("write the agent front");
-        use std::os::unix::fs::PermissionsExt as _;
-        std::fs::set_permissions(&front, std::fs::Permissions::from_mode(0o755))
-            .expect("chmod the agent front");
+        ah_test_process_tree::write_executable(&front, text).expect("write the agent front");
         let _ = std::fs::remove_file(self.keylog(agent));
         let _ = std::fs::remove_file(self.launch_log(agent));
         let _ = std::fs::remove_file(self.helper_pid(agent));
@@ -1053,16 +1050,13 @@ async fn test_agent_screen_collector_paces_and_honours_its_switch() {
     let started = std::time::Instant::now();
     assert_eq!(
         collector.collect(&gemini, &ctx).await,
-        Err(CollectError::Transport { code: "timeout" })
+        Err(CollectError::transport("timeout"))
     );
     assert!(
         started.elapsed() < Duration::from_secs(15),
         "killed at the bound"
     );
-    assert_eq!(
-        CollectError::Transport { code: "timeout" }.code(),
-        "timeout"
-    );
+    assert_eq!(CollectError::transport("timeout").code(), "timeout");
     assert_eq!(world.scratch_left(), 0);
 }
 
@@ -1302,4 +1296,314 @@ async fn e2e_real_agents_read_their_screens_against_the_fixture_provider() {
         assert!(result.is_ok(), "{agent:?}: {result:?}");
     }
     assert_eq!(world.provider.inference_calls(), 0);
+}
+
+/// One account of `world`, `claude:work-a`.
+struct OnlyClaude(ah_rest_server::account_limits::scheduler::ScheduledAccount);
+
+#[async_trait::async_trait]
+impl ah_rest_server::account_limits::scheduler::AccountSource for OnlyClaude {
+    async fn accounts(
+        &self,
+    ) -> anyhow::Result<Vec<ah_rest_server::account_limits::scheduler::ScheduledAccount>> {
+        Ok(vec![self.0.clone()])
+    }
+}
+
+/// Milestone AL23 (spec § Collector health, "Fallback exercise"): with the
+/// real agent-screen collector and the fixture agent as the fallback, the
+/// production Anthropic usage collector as the primary, at ratio 1 one
+/// scheduled refresh starts the fixture agent once, the two readings agree,
+/// and only the primary's windows are recorded; at ratio 0 the agent is
+/// never started (negative control). No model is reached either way.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_fallback_exercise_runs_the_fixture_agent_and_discards_its_reading() {
+    use ah_account_limits::AnthropicOauthUsageCollector;
+    use ah_account_limits::exercise::ExerciseOutcome;
+    use ah_rest_server::account_limits::scheduler::{ScheduledAccount, SeededExerciseDraw};
+
+    let world = World::new().await;
+    let account = ScheduledAccount {
+        account: world.reference(AgentSoftware::Claude, "work-a").await,
+        credential_generation: 1,
+        credential_changed_at_ms: None,
+        credential_unusable: None,
+    };
+    for (leg, ratio) in [("ratio 0", 0.0), ("ratio 1", 1.0)] {
+        let _ = std::fs::remove_file(world.launch_log("claude"));
+        let mut settings = AccountLimitsSettings {
+            refresh_enabled: true,
+            collectors: vec![
+                AccountLimitsCollectorKind::ProviderApi,
+                AccountLimitsCollectorKind::AgentScreen,
+            ],
+            agent_screen_enabled: true,
+            ..AccountLimitsSettings::default()
+        };
+        settings.fallback_exercise.ratio = ratio;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let database = Arc::new(
+            Database::open_sqlite_path(&dir.path().join("daemon.sqlite"), &Default::default())
+                .await
+                .expect("open the daemon database"),
+        );
+        let scheduler = AccountLimitsScheduler::new(SchedulerDeps {
+            database: database.clone(),
+            org_id: DEFAULT_TENANT_ID.to_string(),
+            device_id: DEVICE.to_string(),
+            settings: Arc::new(move || Ok(settings.clone())),
+            accounts: Arc::new(OnlyClaude(account.clone())),
+            sessions: Arc::new(DatabaseSessionActivity::new(
+                database.clone(),
+                DEFAULT_TENANT_ID,
+            )),
+            collectors: vec![
+                Arc::new(AnthropicOauthUsageCollector::with_base_url(
+                    &world.provider.url,
+                )),
+                world.collector(),
+            ],
+            clock: Arc::new(ManualClock::new(now_ms())),
+            jitter: Arc::new(FixedJitter(0.0)),
+        })
+        .with_exercise_draw(Arc::new(SeededExerciseDraw::new(23)));
+        let usage_before = world.provider.usage_calls("anthropic");
+        let report = scheduler.tick().await;
+        let store = AccountLimitStore::for_database(&database);
+        let latest = store
+            .latest_windows(DEFAULT_TENANT_ID, Some("claude:work-a"))
+            .await
+            .expect("latest windows");
+        assert!(
+            !latest.is_empty()
+                && latest.iter().all(|row| row.values.source == LimitSource::ProviderApi),
+            "{leg}: only the primary's windows: {latest:#?}"
+        );
+        let screen_state = store
+            .collector_state(
+                DEFAULT_TENANT_ID,
+                "claude:work-a",
+                AGENT_SCREEN_COLLECTOR.as_str(),
+            )
+            .await
+            .expect("collector state");
+        if ratio == 0.0 {
+            assert_eq!(
+                (report.calls, report.exercises),
+                (1, 0),
+                "{leg}: {report:?}"
+            );
+            assert!(
+                !world.launch_log("claude").exists(),
+                "{leg}: the agent never started"
+            );
+            assert_eq!(world.provider.usage_calls("anthropic"), usage_before + 1);
+            assert_eq!(screen_state, None);
+        } else {
+            assert_eq!(
+                (report.calls, report.exercises),
+                (1, 1),
+                "{leg}: {report:?}"
+            );
+            let launch = read_json(&world.launch_log("claude"));
+            assert_eq!(launch["argv"], json!(["-p", "/usage"]), "{leg}");
+            // The primary's call and the fixture agent's own usage call.
+            assert_eq!(world.provider.usage_calls("anthropic"), usage_before + 2);
+            let state = screen_state.expect("the fallback's state");
+            assert_eq!(state.last_outcome, Some(CollectorOutcome::Ok));
+            assert_eq!(state.last_variant.as_deref(), Some("p_usage_v1"));
+            assert_eq!(
+                state.exercise.last_outcome,
+                Some(ExerciseOutcome::Agree),
+                "{state:?}"
+            );
+            assert_eq!(
+                state.exercise.last_primary.as_deref(),
+                Some("anthropic.oauth_usage")
+            );
+        }
+        assert_eq!(world.provider.inference_calls(), 0, "{leg}: no model");
+    }
+    assert_eq!(world.scratch_left(), 0, "every throwaway home is gone");
+}
+
+/// Milestone AL26 (spec § "The fallback chain of an active refresh"), with
+/// the real collectors on the chain: the production Anthropic usage
+/// collector as the primary, against a second fixture provider whose usage
+/// endpoint answers 503, and the real agent-screen collector with the
+/// fixture agent as the fallback (the agent's own usage call reaches the
+/// world's provider, which answers). Both an operator's refresh and the
+/// account's stale turn are served by the agent screen in the same turn:
+/// the windows are `agent_output`, the record lists the API's
+/// `status_5xx` and then the screen, and no model is reached. Negative
+/// control: with the primary answering, the agent is never started.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_al26_a_failing_usage_api_falls_back_to_the_real_agent_screen() {
+    use ah_account_limits::AnthropicOauthUsageCollector;
+    use ah_rest_server::account_limits::scheduler::{RefreshTrigger, ScheduledAccount};
+
+    let world = World::new().await;
+    let failing = Provider::start().await;
+    failing.state.set_usage_script(UsageScript::default().with(
+        UsageFixture::Anthropic,
+        UsageReply {
+            status: 503,
+            ..UsageReply::json(json!({"error": {"type": "overloaded_error"}}))
+        },
+    ));
+    let account = ScheduledAccount {
+        account: world.reference(AgentSoftware::Claude, "work-a").await,
+        credential_generation: 1,
+        credential_changed_at_ms: None,
+        credential_unusable: None,
+    };
+    for (leg, primary_fails, stale) in [
+        ("operator, primary failing", true, false),
+        ("stale turn, primary failing", true, true),
+        ("operator, primary answering", false, false),
+    ] {
+        let _ = std::fs::remove_file(world.launch_log("claude"));
+        let settings = AccountLimitsSettings {
+            refresh_enabled: false,
+            collectors: vec![
+                AccountLimitsCollectorKind::ProviderApi,
+                AccountLimitsCollectorKind::AgentScreen,
+            ],
+            agent_screen_enabled: true,
+            ..AccountLimitsSettings::default()
+        };
+        let dir = tempfile::tempdir().expect("tempdir");
+        let database = Arc::new(
+            Database::open_sqlite_path(&dir.path().join("daemon.sqlite"), &Default::default())
+                .await
+                .expect("open the daemon database"),
+        );
+        let primary_url = if primary_fails {
+            failing.url.clone()
+        } else {
+            world.provider.url.clone()
+        };
+        let scheduler = AccountLimitsScheduler::new(SchedulerDeps {
+            database: database.clone(),
+            org_id: DEFAULT_TENANT_ID.to_string(),
+            device_id: DEVICE.to_string(),
+            settings: Arc::new(move || Ok(settings.clone())),
+            accounts: Arc::new(OnlyClaude(account.clone())),
+            sessions: Arc::new(DatabaseSessionActivity::new(
+                database.clone(),
+                DEFAULT_TENANT_ID,
+            )),
+            collectors: vec![
+                Arc::new(AnthropicOauthUsageCollector::with_base_url(&primary_url)),
+                world.collector(),
+            ],
+            clock: Arc::new(ManualClock::new(now_ms())),
+            jitter: Arc::new(FixedJitter(0.0)),
+        });
+        let failing_before = failing.usage_calls("anthropic");
+        let world_before = world.provider.usage_calls("anthropic");
+        if stale {
+            let report = scheduler.tick().await;
+            assert_eq!(
+                report.stale_calls, 2,
+                "{leg}: the API, then the screen: {report:?}"
+            );
+        } else {
+            let outcome = scheduler.refresh_account("claude:work-a").await;
+            match outcome {
+                ManualRefreshOutcome::Called {
+                    collector, outcome, ..
+                } => {
+                    let expected = if primary_fails {
+                        AGENT_SCREEN_COLLECTOR.as_str()
+                    } else {
+                        "anthropic.oauth_usage"
+                    };
+                    assert_eq!(
+                        (collector, outcome),
+                        (expected, CollectorOutcome::Ok),
+                        "{leg}"
+                    );
+                }
+                other => panic!("{leg}: {other:?}"),
+            }
+        }
+        let latest = AccountLimitStore::for_database(&database)
+            .latest_windows(DEFAULT_TENANT_ID, Some("claude:work-a"))
+            .await
+            .expect("latest windows");
+        let records = scheduler.refresh_records();
+        let (last, fallback) = records.get("claude:work-a").expect("a record");
+        let attempts: Vec<(&str, &str, Option<&str>)> = last
+            .attempts
+            .iter()
+            .map(|attempt| {
+                (
+                    attempt.collector,
+                    attempt.outcome,
+                    attempt.error_code.as_deref(),
+                )
+            })
+            .collect();
+        if !primary_fails {
+            assert!(
+                !world.launch_log("claude").exists(),
+                "{leg}: the agent never started"
+            );
+            assert!(
+                latest.iter().all(|row| row.values.source == LimitSource::ProviderApi),
+                "{leg}: {latest:#?}"
+            );
+            assert_eq!(
+                attempts,
+                vec![("anthropic.oauth_usage", "ok", None)],
+                "{leg}"
+            );
+            assert!(fallback.is_none(), "{leg}");
+            continue;
+        }
+        assert_eq!(
+            failing.usage_calls("anthropic"),
+            failing_before + 1,
+            "{leg}"
+        );
+        // The fixture agent's own usage call, through the capture proxy.
+        assert_eq!(
+            world.provider.usage_calls("anthropic"),
+            world_before + 1,
+            "{leg}"
+        );
+        let launch = read_json(&world.launch_log("claude"));
+        assert_eq!(launch["argv"], json!(["-p", "/usage"]), "{leg}");
+        assert!(
+            !latest.is_empty()
+                && latest.iter().all(|row| row.values.source == LimitSource::AgentOutput),
+            "{leg}: the screen's windows: {latest:#?}"
+        );
+        assert_eq!(
+            attempts,
+            vec![
+                ("anthropic.oauth_usage", "error", Some("status_5xx")),
+                (AGENT_SCREEN_COLLECTOR.as_str(), "ok", None),
+            ],
+            "{leg}"
+        );
+        assert_eq!(
+            last.served_by,
+            Some(AGENT_SCREEN_COLLECTOR.as_str()),
+            "{leg}"
+        );
+        assert_eq!(
+            last.trigger,
+            if stale {
+                RefreshTrigger::Stale
+            } else {
+                RefreshTrigger::Manual
+            },
+            "{leg}"
+        );
+        assert_eq!(fallback.as_ref(), Some(last), "{leg}: the last fallback");
+    }
+    assert_eq!(world.provider.inference_calls(), 0, "no model is reached");
+    assert_eq!(failing.inference_calls(), 0);
 }

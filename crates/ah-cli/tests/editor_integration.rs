@@ -268,8 +268,6 @@ fn editor_install_emacs_refuses_nix_store_config_symlink() {
 #[serial]
 fn editor_install_emacs_melpa_package_install_has_bounded_timeout() {
     use std::ffi::OsString;
-    use std::io::Write;
-    use std::os::unix::fs::PermissionsExt;
     use std::time::{Duration, Instant};
 
     struct EnvVarGuard {
@@ -296,19 +294,12 @@ fn editor_install_emacs_melpa_package_install_has_bounded_timeout() {
 
     let temp = tempfile::tempdir().expect("tempdir");
     let fake_emacs = temp.path().join("fake-emacs");
-    // Flush the script and drop the writable file descriptor before chmod +
-    // exec, otherwise `install_emacs` racing in below trips ETXTBSY ("Text
-    // file busy", os error 26): the kernel refuses to execve(2) a file
-    // whose inode still has an open writable FD. The drop must happen
-    // BEFORE `install_emacs` is called.
-    {
-        let mut file = std::fs::File::create(&fake_emacs).expect("fake emacs");
-        writeln!(file, "#!/bin/sh\nexec sleep 30\n").expect("write fake emacs");
-        file.sync_all().expect("sync fake emacs");
-    }
-    let mut permissions = std::fs::metadata(&fake_emacs).expect("metadata").permissions();
-    permissions.set_mode(0o755);
-    std::fs::set_permissions(&fake_emacs, permissions).expect("chmod fake emacs");
+    // `install_emacs` below executes the script at once. Written with
+    // `write_executable`, no process (this one or a child another test
+    // thread forks) holds a writable descriptor of it, which would make
+    // execve(2) fail with ETXTBSY ("Text file busy", os error 26).
+    ah_test_process_tree::write_executable(&fake_emacs, "#!/bin/sh\nexec sleep 30\n\n")
+        .expect("write fake emacs");
 
     let args = EditorInstallEmacsArgs {
         method: Some(EmacsInstallMethod::Melpa),

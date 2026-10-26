@@ -178,6 +178,32 @@ pub const MIGRATION_0003_SQL: &str =
 pub const MIGRATION_0004_SQL: &str =
     include_str!("../migrations/0004_agent_session_reader_cursors.sql");
 
+/// Every migration file this crate embeds, as `(path relative to the crate,
+/// SQL)`, in the order the runner applies them. A file added to
+/// `migrations/` belongs here and in the runner; `tests/embedded_set.rs`
+/// fails until it is, because the set digest of this list must equal
+/// [`NOTIFICATION_EMBEDDED_SET`], the digest `build.rs` computes from the tree
+/// (specs/Database-Promotion-Gates.md § Rules, rule 4).
+pub const MIGRATION_FILES: [(&str, &str); 4] = [
+    ("migrations/0001_notifications.sql", MIGRATION_SQL),
+    (
+        "migrations/0002_agent_notification_channel.sql",
+        MIGRATION_0002_SQL,
+    ),
+    (
+        "migrations/0003_agent_session_events_retraction_events.sql",
+        MIGRATION_0003_SQL,
+    ),
+    (
+        "migrations/0004_agent_session_reader_cursors.sql",
+        MIGRATION_0004_SQL,
+    ),
+];
+
+// `NOTIFICATION_EMBEDDED_SET`: the root, head version, file count and set
+// digest of `migrations/`, computed by `build.rs` from the files on disk.
+include!(concat!(env!("OUT_DIR"), "/embedded_migration_sets.rs"));
+
 const MIGRATION_STATE_SQL: &str = r#"
     SELECT
         EXISTS(

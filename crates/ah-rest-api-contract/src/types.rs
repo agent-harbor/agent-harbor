@@ -12500,7 +12500,21 @@ pub struct SessionRecordingQuery {
     pub start_time: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub end_time: Option<f64>,
+    /// `ahr` answers with the session's `events.ahr` exactly as the server
+    /// stores it ([`SESSION_RECORDING_AHR_CONTENT_TYPE`]), the input an AHR
+    /// import resumes from (Fleet-Session-Archive.md §5). Absent: the JSON
+    /// playback document. `startTime` and `endTime` do not apply to `ahr`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub format: Option<String>,
 }
+
+/// The `format` value of [`SessionRecordingQuery`] that downloads the raw
+/// recording.
+pub const SESSION_RECORDING_FORMAT_AHR: &str = "ahr";
+
+/// The content type of a raw `events.ahr` download: the AHR file format of
+/// `ah-recorder` (Brotli-compressed blocks of length-prefixed records).
+pub const SESSION_RECORDING_AHR_CONTENT_TYPE: &str = "application/vnd.ah.ahr";
 
 /// One event in the session recording download response.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

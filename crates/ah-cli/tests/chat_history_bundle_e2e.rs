@@ -330,6 +330,19 @@ fn session_id(provider: &str, conversation: &str) -> String {
     format!("{provider}:{PROFILE}:{conversation}")
 }
 
+/// The account of the invented sessions of `provider` (HBR8,
+/// `specs/Chat-History-Sync-State.md` §4.1): an invented id of the
+/// provider's shape (§4.1.2).
+fn account_key(provider: &str) -> String {
+    let id = match provider {
+        "chatgpt" => "user-Ex4mpleAcc0untId0000000a",
+        "gemini" => "123456789012345678901",
+        "claude" => "0e0e0e0e-1111-4222-8333-94444444444a",
+        _ => "0e0e0e0e-1111-4222-8333-94444444444b",
+    };
+    format!("id:{id}")
+}
+
 /// A human, backfilled chat session. `captured` adds a source capture, as a
 /// read through the provider's endpoint has; without it the session is a
 /// page-scraped copy.
@@ -390,6 +403,9 @@ fn session(
             captured_at: "2026-10-01T09:00:00.000Z".to_string(),
             body: format!("{{\"raw\":\"{text} {SENTINEL}\"}}"),
         }),
+        account_key: Some(account_key(provider)),
+        account_email: Some(PROFILE.to_string()),
+        account_archived: false,
     }
 }
 
@@ -908,4 +924,219 @@ fn chat_history_bundle_import_idempotent_and_precedence() {
     assert_eq!(second["skipped"]["older"], 1, "{second}");
     assert_eq!(second["skipped"]["keptCaptured"], 1, "{second}");
     assert_eq!(b.dump(), after_first, "a second import wrote");
+}
+
+/// One row of a device's `chat_accounts`, as text: `(account key, provider
+/// account id, label, archived)`.
+fn accounts_of(device: &Device) -> Vec<(String, Option<String>, Option<String>, bool)> {
+    let db = rusqlite::Connection::open_with_flags(
+        device.db_path(),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .expect("open daemon.sqlite read-only");
+    let mut statement = db
+        .prepare(
+            "SELECT provider || ' ' || account_key, provider_account_id, email, archived_at IS NOT NULL \
+             FROM chat_accounts ORDER BY provider, account_key",
+        )
+        .expect("prepare");
+    statement
+        .query_map([], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+        })
+        .expect("query")
+        .map(|r| r.expect("row"))
+        .collect()
+}
+
+/// Spec `Chat-History-Sync-State.md` §9 test 30 (HBR8,
+/// `specs/Encrypted-Chat-History-Database.md` "Moving history between
+/// devices", format version 2): a round trip between two devices of one
+/// vault preserves each session's account key, label and archive state,
+/// creates the `chat_accounts` rows the importing store lacks (an archive
+/// account among them) and keeps the importing store's own label of an
+/// account it has; it matches a stored session by provider, account key and
+/// conversation id whatever its session id. An entry whose session id
+/// another account's session holds is `account-conflict`. A version 1 bundle
+/// is refused (`unsupported-version`) and writes nothing: the version byte is
+/// checked before anything else (step 1), so the test makes one by setting
+/// the byte of a version 2 bundle, which no other part of the import reads
+/// first.
+#[test]
+fn e2e_bundle_round_trip_carries_the_account_key_and_refuses_version_1() {
+    let mut log = FailureLog::new(
+        SUITE,
+        "e2e_bundle_round_trip_carries_the_account_key_and_refuses_version_1",
+    );
+    let dir = TempDir::new().expect("tempdir");
+    let a = Device::new(7);
+    a.create_vault(&mut log, "device-a");
+    let b = Device::new(9);
+    b.join_vault_of(&a);
+
+    // Device A: a live account's session, an archive account's session, and
+    // a session whose id device B holds for another account.
+    let live = session(
+        "chatgpt",
+        "conv-live",
+        "2026-10-02T10:00:00.000Z",
+        "live",
+        true,
+    );
+    let mut archived = session(
+        "claude",
+        "conv-old",
+        "2026-10-03T10:00:00.000Z",
+        "old",
+        true,
+    );
+    archived.account_key = Some("archived:1".to_string());
+    archived.account_email = Some("b.lee@example.org".to_string());
+    archived.account_archived = true;
+    let held = session(
+        "chatgpt",
+        "conv-held",
+        "2026-10-04T10:00:00.000Z",
+        "held",
+        true,
+    );
+    // Device B: the live account under its own label, holding conv-live
+    // under another session id; and another account holding conv-held's id.
+    let mut b_live = session(
+        "chatgpt",
+        "conv-live",
+        "2026-09-01T10:00:00.000Z",
+        "b's older copy",
+        true,
+    );
+    b_live.session_id = format!("chatgpt:{}:conv-live", account_key("chatgpt"));
+    b_live.profile_name = "b-profile".to_string();
+    b_live.account_email = Some("avery.label-on-b@example.test".to_string());
+    let mut b_other = session(
+        "chatgpt",
+        "conv-held",
+        "2026-09-01T10:00:00.000Z",
+        "another account",
+        true,
+    );
+    b_other.account_key = Some("id:user-Ex4mpleAcc0untId0000000z".to_string());
+    a.seed(&[live.clone(), archived.clone(), held.clone()]);
+    b.seed(&[b_live.clone(), b_other.clone()]);
+
+    let bundle = dir.path().join("v2.ahh");
+    let report = a.export(&mut log, &bundle);
+    assert_eq!(report["sessionCount"], 3, "{report}");
+    let bytes = std::fs::read(&bundle).expect("read bundle");
+    assert_eq!(bytes[4], 2, "format version 2");
+
+    // A version 1 bundle writes nothing.
+    let v1 = dir.path().join("v1.ahh");
+    let mut old = bytes.clone();
+    old[4] = 1;
+    std::fs::write(&v1, &old).expect("write v1");
+    let before = b.dump();
+    assert_eq!(
+        b.import_failing(&mut log, "import v1", &v1),
+        "unsupported-version"
+    );
+    assert_eq!(b.dump(), before, "a refused bundle writes nothing");
+
+    let imported = b.import(&mut log, "import v2", &bundle);
+    let decisions: BTreeMap<String, String> = imported["sessions"]
+        .as_array()
+        .expect("sessions")
+        .iter()
+        .map(|s| {
+            (
+                s["sessionId"].as_str().unwrap_or_default().to_string(),
+                format!(
+                    "{}:{}",
+                    s["action"].as_str().unwrap_or_default(),
+                    s["reason"].as_str().unwrap_or_default()
+                ),
+            )
+        })
+        .collect();
+    assert_eq!(
+        decisions,
+        BTreeMap::from([
+            (live.session_id.clone(), "updated:".to_string()),
+            (archived.session_id.clone(), "inserted:".to_string()),
+            (
+                held.session_id.clone(),
+                "skipped:account-conflict".to_string()
+            ),
+        ]),
+        "{imported}"
+    );
+    let entries = b.entries();
+    // Matched by account and conversation: B's own row was updated.
+    let updated = &entries[&b_live.session_id];
+    assert!(
+        !entries.contains_key(&live.session_id),
+        "no second row for conv-live"
+    );
+    assert_eq!(
+        updated.payload.turns[1].content,
+        live.payload.turns[1].content
+    );
+    assert_eq!(
+        updated.account_key.as_deref(),
+        Some(account_key("chatgpt").as_str())
+    );
+    assert_eq!(
+        updated.account_email.as_deref(),
+        Some("avery.label-on-b@example.test"),
+        "the importing store keeps its own label"
+    );
+    let copy = &entries[&archived.session_id];
+    assert_eq!(copy.account_key.as_deref(), Some("archived:1"));
+    assert_eq!(copy.account_email.as_deref(), Some("b.lee@example.org"));
+    assert!(copy.account_archived);
+    assert_eq!(
+        entries[&held.session_id].payload.turns[1].content, b_other.payload.turns[1].content,
+        "the other account's session is unchanged"
+    );
+    assert_eq!(
+        accounts_of(&b),
+        vec![
+            (
+                format!("chatgpt {}", account_key("chatgpt")),
+                Some(account_key("chatgpt")[3..].to_string()),
+                Some("avery.label-on-b@example.test".to_string()),
+                false
+            ),
+            (
+                "chatgpt id:user-Ex4mpleAcc0untId0000000z".to_string(),
+                Some("user-Ex4mpleAcc0untId0000000z".to_string()),
+                Some(PROFILE.to_string()),
+                false
+            ),
+            (
+                "claude archived:1".to_string(),
+                None,
+                Some("b.lee@example.org".to_string()),
+                true
+            ),
+        ],
+        "the missing accounts were recorded"
+    );
+    // The archive account is listed as archived.
+    let status = b.run_json(&mut log, "status", &["chat-history", "status", "--json"]);
+    let archive = status["summary"]["accounts"]
+        .as_array()
+        .expect("accounts")
+        .iter()
+        .find(|a| a["accountKey"] == "archived:1")
+        .cloned()
+        .unwrap_or_else(|| panic!("no archive account: {status}"));
+    assert_eq!(archive["archived"], true, "{status}");
+    assert_eq!(archive["storedConversations"], 1, "{status}");
+
+    // A second import changes nothing.
+    let before = b.dump();
+    let again = b.import(&mut log, "import again", &bundle);
+    assert_eq!(again["inserted"], 0, "{again}");
+    assert_eq!(again["updated"], 0, "{again}");
+    assert_eq!(b.dump(), before, "a re-import writes nothing");
 }

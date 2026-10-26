@@ -120,7 +120,7 @@ pub type EnvLookup<'a> = &'a dyn Fn(&str) -> Option<OsString>;
 /// treated as unset, as the code that creates these directories does for the
 /// XDG variables (a relative XDG value is invalid per the XDG Base Directory
 /// specification, <https://specifications.freedesktop.org/basedir-spec/latest/>).
-fn absolute_var(env: EnvLookup<'_>, key: &str) -> Option<PathBuf> {
+pub(crate) fn absolute_var(env: EnvLookup<'_>, key: &str) -> Option<PathBuf> {
     env(key)
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
@@ -281,11 +281,21 @@ pub fn agent_harbor_sensitive_paths(platform: StatePlatform, env: EnvLookup<'_>)
 /// worktree's build must not see another's. Only entries that exist are added
 /// for these subdirectories, so a root's unrelated subdirectories
 /// (`recordings/` itself, log directories) contribute nothing.
+///
+/// SDS9: the set also holds the local stores of the mail and chat clients
+/// ([`crate::client_stores::communication_client_stores`]), which hold the
+/// same history the daemon's adapters serve through the governed path; every
+/// consumer of this function (the Linux mount backend, the Seatbelt deny
+/// rules, every resolved `SandboxSpec`) hides them with Agent Harbor's own
+/// state.
 pub fn agent_harbor_sensitive_paths_on_host(
     platform: StatePlatform,
     env: EnvLookup<'_>,
 ) -> Vec<PathBuf> {
     let mut out = agent_harbor_sensitive_paths(platform, env);
+    for store in crate::client_stores::communication_client_stores(platform, env) {
+        push_unique(&mut out, store);
+    }
     for root in agent_harbor_state_roots(platform, env).state_roots {
         let Ok(children) = std::fs::read_dir(&root) else {
             continue;

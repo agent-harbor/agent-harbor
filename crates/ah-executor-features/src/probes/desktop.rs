@@ -73,7 +73,9 @@ async fn detect_appium_version() -> Option<String> {
         return None;
     }
     use tokio::process::Command;
-    let out = Command::new("appium").arg("--version").output().await.ok()?;
+    let mut command = Command::new("appium");
+    command.arg("--version");
+    let out = super::tool_output(command, super::TOOL_COMMAND_TIMEOUT).await?;
     if !out.status.success() {
         return None;
     }

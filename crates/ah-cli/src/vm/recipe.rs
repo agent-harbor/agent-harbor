@@ -13397,22 +13397,16 @@ mod tests { fn actual_test() {} }
             std::process::id()
         ));
         let runtime_path = tmp.path().join("fake-container-runtime.sh");
-        write_file(
-            &runtime_path,
-            &format!(
-                "#!/bin/sh\nprintf 'CALL:' >> '{}'\nprintf '%s ' \"$@\" >> '{}'\nprintf '\\n' >> '{}'\ncase \"$1\" in\n  create) echo fake-container ;;\n  start|exec|rm) exit 0 ;;\n  *) exit 64 ;;\nesac\n",
-                log_path.display(),
-                log_path.display(),
-                log_path.display()
-            ),
+        let runtime_script = format!(
+            "#!/bin/sh\nprintf 'CALL:' >> '{}'\nprintf '%s ' \"$@\" >> '{}'\nprintf '\\n' >> '{}'\ncase \"$1\" in\n  create) echo fake-container ;;\n  start|exec|rm) exit 0 ;;\n  *) exit 64 ;;\nesac\n",
+            log_path.display(),
+            log_path.display(),
+            log_path.display()
         );
         #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mut perms = std::fs::metadata(&runtime_path).unwrap().permissions();
-            perms.set_mode(0o755);
-            std::fs::set_permissions(&runtime_path, perms).unwrap();
-        }
+        ah_test_process_tree::write_executable(&runtime_path, runtime_script).unwrap();
+        #[cfg(not(unix))]
+        write_file(&runtime_path, &runtime_script);
         let _guard = EnvGuard::set("AH_VM_CONTAINER_RUNTIME", &runtime_path);
 
         let orch = Arc::new(DockerShellOrchestrator);

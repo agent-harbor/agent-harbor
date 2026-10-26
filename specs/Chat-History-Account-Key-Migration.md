@@ -2,13 +2,14 @@
 
 # Chat History Account-Key Migration: A One-Time Procedure
 
-**Status:** ☐ Planned (HBR8). A one-time procedure for the operator's
-stores. It is not part of any Agent Harbor release, and no `ah` command runs
+**Status:** ☐ Planned (HBR8; its rehearsal, §11, is implemented and
+passes since 2026-10-25, the operator run is not done). A one-time procedure
+for the operator's stores. It is not part of any Agent Harbor release, and no `ah` command runs
 it. It is retired once the operator's stores are migrated and verified
-(§10). It replaces the attribution repair of
-[`Chat-History-Attribution-Repair.md`](./Chat-History-Attribution-Repair.md),
-which was never run and is folded into this procedure (§6, the `repair`
-rules).  
+(§10). It replaces the attribution repair procedure of 2026-10-23
+(`specs/Chat-History-Attribution-Repair.md`, deleted by HBR8 with its
+rehearsal), which was never run and is folded into this procedure (§6, the
+`repair` rules).  
 **Related Specs:** [`Chat-History-Sync-State.md`](./Chat-History-Sync-State.md)
 (§4.1 the account key, §4.1.3 the email label, §4.1.4 archive accounts,
 §4.2 the tables, §6.3 the duplicate merge, §7.1 status),

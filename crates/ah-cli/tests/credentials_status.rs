@@ -128,6 +128,16 @@ impl Fixture {
         self.daemon.home()
     }
 
+    /// Turn the staleness trigger (milestone AL25) off in this namespace's
+    /// user configuration, for tests that count a manual refresh's calls.
+    fn without_auto_refresh(&self) {
+        std::fs::write(
+            self.home().join("config.toml"),
+            "[credentials.account-limits]\nauto-refresh = false\n",
+        )
+        .expect("write the user configuration");
+    }
+
     /// `ah credentials status <args>` in this namespace.
     fn command(&self, args: &[&str]) -> tokio::process::Command {
         self.ah_command(&["credentials", "status"], args, None)
@@ -1310,13 +1320,23 @@ impl UsageProvider {
             .and_then(|first| first.checked_add_months(chrono::Months::new(1)))
             .expect("the first of next month");
         copilot["quota_reset_date"] = next_month.format("%Y-%m-%d").to_string().into();
+        // Z.ai (AL20): the five-hour window resets in two hours, the weekly
+        // one in three days (a reset further ahead than its window is drift),
+        // the MCP quota in three weeks; Unix milliseconds.
+        let mut zai = ah_cred_test_server::usage::zai_quota_limit_body();
+        let ms_from_now =
+            |hours: i64| (chrono::Utc::now() + chrono::Duration::hours(hours)).timestamp_millis();
+        for (index, hours) in [2, 72, 21 * 24].into_iter().enumerate() {
+            zai["data"]["limits"][index]["nextResetTime"] = ms_from_now(hours).into();
+        }
         use ah_cred_test_server::usage::{UsageFixture, UsageReply, UsageScript};
         state.set_usage_script(
             UsageScript::default()
                 .with(UsageFixture::Anthropic, UsageReply::json(body))
                 .with(UsageFixture::Chatgpt, UsageReply::json(chatgpt))
                 .with(UsageFixture::Gemini, UsageReply::json(gemini))
-                .with(UsageFixture::Copilot, UsageReply::json(copilot)),
+                .with(UsageFixture::Copilot, UsageReply::json(copilot))
+                .with(UsageFixture::Zai, UsageReply::json(zai)),
         );
         Self {
             state,
@@ -1353,6 +1373,9 @@ async fn e2e_refresh_usage_alias_runs_one_manual_pass() {
     let mut log = TestLog::new("refresh_usage_alias");
     let provider = UsageProvider::start().await;
     let fixture = Fixture::new("ah-al11-r-").await;
+    // These tests count the manual refresh's calls exactly; the staleness
+    // trigger (AL25) of the daemon the command starts would add its own.
+    fixture.without_auto_refresh();
     let alias_args = ["work-a", "--once", "--timeout-seconds", "90"];
     let alias = fixture
         .run_command(
@@ -1581,6 +1604,9 @@ async fn e2e_manual_refresh_reaches_the_chatgpt_and_gemini_fixtures() {
     let mut log = TestLog::new("manual_refresh_chatgpt_and_gemini");
     let provider = UsageProvider::start().await;
     let fixture = Fixture::new("ah-al12b-r-").await;
+    // These tests count the manual refresh's calls exactly; the staleness
+    // trigger (AL25) of the daemon the command starts would add its own.
+    fixture.without_auto_refresh();
     seed_al12b_registry(fixture.home()).await;
 
     let chatgpt_args = [
@@ -1809,6 +1835,9 @@ async fn e2e_manual_refresh_reaches_the_copilot_and_openrouter_fixtures() {
     let mut log = TestLog::new("manual_refresh_copilot_and_openrouter");
     let provider = UsageProvider::start().await;
     let fixture = Fixture::new("ah-al14-r-").await;
+    // These tests count the manual refresh's calls exactly; the staleness
+    // trigger (AL25) of the daemon the command starts would add its own.
+    fixture.without_auto_refresh();
     seed_al14_registry(fixture.home()).await;
     let command = |args: &'static [&'static str]| {
         fixture.ah_command(&["credentials", "status"], args, Some(&provider.url))
@@ -1971,6 +2000,248 @@ async fn e2e_manual_refresh_reaches_the_copilot_and_openrouter_fixtures() {
             "part of a credential was printed"
         );
         assert_no_token_shaped_word("al14 refresh", &run.stdout);
+    }
+}
+
+/// The invented keys of the AL20 accounts: an OpenCode DeepSeek, Kimi and
+/// Z.ai Coding Plan key. The `sk-` prefixes are ones the operator's leak
+/// count catches; every key is also searched for by its marker.
+const AL20_MARKERS: [&str; 3] = [
+    "sk-AL20MARKER-opencode-work-d-key-1a2b",
+    "sk-AL20MARKER-opencode-work-k-key-3c4d",
+    "AL20MARKER-opencode-work-z-key-5e6f",
+];
+
+/// Adds the AL20 accounts to the namespace's registry, all OpenCode:
+/// `opencode:work-d` (`auth.json` `deepseek`), `opencode:work-k`
+/// (`moonshotai`) and `opencode:work-z` (`zai-coding-plan`), each `{type:
+/// "api", key}`.
+async fn seed_al20_registry(home: &Path) {
+    let credentials = CredentialsConfig {
+        ah_home_override: Some(home.to_path_buf()),
+        ..CredentialsConfig::default()
+    };
+    let mut registry = ah_credentials::storage::load_registry(&credentials)
+        .await
+        .expect("read the fixture registry");
+    let accounts = [
+        ("work-d", "deepseek", AL20_MARKERS[0]),
+        ("work-k", "moonshotai", AL20_MARKERS[1]),
+        ("work-z", "zai-coding-plan", AL20_MARKERS[2]),
+    ];
+    for (name, _, _) in accounts {
+        registry.add_account(Account::new(name.to_string(), AgentSoftware::Opencode));
+    }
+    ah_credentials::storage::save_registry(&credentials, &registry)
+        .await
+        .expect("write the fixture registry");
+    for (name, entry, key) in accounts {
+        let account = Account::new(name.to_string(), AgentSoftware::Opencode);
+        let mut data = serde_json::Map::new();
+        data.insert(
+            entry.to_string(),
+            serde_json::json!({ "type": "api", "key": key }),
+        );
+        ah_credentials::storage::write_account_credentials(
+            &credentials,
+            &account,
+            &serde_json::Value::Object(data),
+            None,
+            None,
+        )
+        .await
+        .expect("write fixture credentials");
+    }
+}
+
+/// Milestone AL20: the operator's commands against the daemon they start,
+/// with the DeepSeek, Kimi and Z.ai collectors pointed at the fixture
+/// provider (the daemon's own collector list, through the `test-support`
+/// base-URL overrides). The first refresh selects the OpenCode accounts by
+/// agent (before their first window their rows name no provider) and calls
+/// each balance or quota endpoint once; then `--refresh --provider deepseek`
+/// (and `moonshot`, `zai`, the NEEDS-LIVE step's commands) refresh only
+/// that account and list its windows as `provider_api`: the DeepSeek
+/// balances in `cny` and `usd`, the Kimi balance in `usd`, Z.ai's
+/// `rolling_5h` and `weekly` windows with the plan. No inference or token
+/// endpoint is called, and no output carries a key or fails the operator's
+/// leak count.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e2e_manual_refresh_reaches_the_deepseek_kimi_and_zai_fixtures() {
+    let mut log = TestLog::new("manual_refresh_deepseek_kimi_and_zai");
+    let provider = UsageProvider::start().await;
+    let fixture = Fixture::new("ah-al20-r-").await;
+    // The calls are counted exactly; the staleness trigger (AL25) would add
+    // its own.
+    fixture.without_auto_refresh();
+    seed_al20_registry(fixture.home()).await;
+    let command = |args: &'static [&'static str]| {
+        fixture.ah_command(&["credentials", "status"], args, Some(&provider.url))
+    };
+
+    const FIRST_ARGS: &[&str] = &[
+        "--refresh",
+        "--agent",
+        "opencode",
+        "--timeout-seconds",
+        "90",
+    ];
+    let first = fixture.run_command(command(FIRST_ARGS), FIRST_ARGS, &mut log).await;
+    assert!(
+        first.success,
+        "status --refresh --agent opencode failed; see {}",
+        log.path.display()
+    );
+    for (key, account) in [
+        ("deepseek", "opencode:work-d"),
+        ("moonshot", "opencode:work-k"),
+        ("zai", "opencode:work-z"),
+    ] {
+        assert_eq!(provider.calls_of(key), 1, "one {key} call");
+        assert!(
+            first.stderr.contains(&format!(
+                "refresh {account}: refreshed from the provider API"
+            )),
+            "{account} is refreshed: {}",
+            first.stderr
+        );
+    }
+
+    const DEEPSEEK_ARGS: &[&str] = &[
+        "--refresh",
+        "--provider",
+        "deepseek",
+        "--json",
+        "--timeout-seconds",
+        "90",
+    ];
+    const MOONSHOT_ARGS: &[&str] = &[
+        "--refresh",
+        "--provider",
+        "moonshot",
+        "--json",
+        "--timeout-seconds",
+        "90",
+    ];
+    const ZAI_ARGS: &[&str] = &[
+        "--refresh",
+        "--provider",
+        "zai",
+        "--json",
+        "--timeout-seconds",
+        "90",
+    ];
+    let mut runs = vec![first];
+    for (args, key, account_id, expected) in [
+        (
+            DEEPSEEK_ARGS,
+            "deepseek",
+            "opencode:work-d",
+            &[("credits", "cny"), ("credits", "usd")][..],
+        ),
+        (
+            MOONSHOT_ARGS,
+            "moonshot",
+            "opencode:work-k",
+            &[("credits", "")][..],
+        ),
+        (
+            ZAI_ARGS,
+            "zai",
+            "opencode:work-z",
+            &[("rolling_5h", ""), ("weekly", ""), ("other", "mcp")][..],
+        ),
+    ] {
+        let run = fixture.run_command(command(args), args, &mut log).await;
+        assert!(
+            run.success,
+            "status --refresh --provider {key} failed; see {}",
+            log.path.display()
+        );
+        assert_eq!(provider.calls_of(key), 2, "a second {key} call");
+        let list: AccountLimitsList =
+            serde_json::from_str(&run.stdout).expect("--json prints the list alone on stdout");
+        assert_eq!(list.accounts.len(), 1, "--provider narrows the list");
+        let account = &list.accounts[0];
+        assert_eq!(account.account_id, account_id);
+        assert_eq!(account.limit_provider, key);
+        assert!(!account.no_limit_source, "{key}");
+        let kinds: std::collections::BTreeSet<(String, String)> = account
+            .windows
+            .iter()
+            .map(|window| (window.window_kind.clone(), window.scope.clone()))
+            .collect();
+        for (kind, scope) in expected {
+            assert!(
+                kinds.contains(&(kind.to_string(), scope.to_string())),
+                "{key}: {kind}/{scope} in {kinds:?}"
+            );
+        }
+        assert!(
+            account.windows.iter().all(|window| window.source == "provider_api"),
+            "{key}"
+        );
+        match key {
+            "deepseek" => {
+                for (currency, balance) in [("cny", 110.0), ("usd", 4.5)] {
+                    let window = account
+                        .windows
+                        .iter()
+                        .find(|window| window.scope == currency)
+                        .expect("a balance per currency");
+                    assert_eq!(window.unit.as_deref(), Some(currency));
+                    assert_eq!(window.limit_value, Some(balance));
+                }
+            }
+            "moonshot" => {
+                assert_eq!(account.windows[0].unit.as_deref(), Some("usd"));
+                assert_eq!(account.windows[0].limit_value, Some(49.58894));
+            }
+            _ => {
+                assert_eq!(account.plan_tier.as_deref(), Some("pro"));
+                let weekly = account
+                    .windows
+                    .iter()
+                    .find(|window| window.window_kind == "weekly")
+                    .expect("the weekly window");
+                assert_eq!(weekly.used_percent, Some(25.0));
+            }
+        }
+        runs.push(run);
+    }
+    // Each `--provider` refresh reached only its own account.
+    for key in ["deepseek", "moonshot", "zai"] {
+        assert_eq!(provider.calls_of(key), 2, "{key}");
+    }
+
+    let all_args = ["--json"];
+    let all = fixture
+        .run_command(
+            fixture.ah_command(&["credentials", "status"], &all_args, Some(&provider.url)),
+            &all_args,
+            &mut log,
+        )
+        .await;
+    assert!(
+        all.success,
+        "status --json failed; see {}",
+        log.path.display()
+    );
+    assert_eq!(leak_count(&all.stdout), 0, "the operator's leak count");
+    for key in [
+        ah_cred_test_server::usage::OPENAI_OAUTH_TOKEN_CALLS,
+        ah_cred_test_server::usage::ANTHROPIC_OAUTH_TOKEN_CALLS,
+        ah_cred_test_server::usage::GOOGLE_OAUTH_TOKEN_CALLS,
+    ] {
+        assert_eq!(provider.calls_of(key), 0, "no call counted under {key}");
+    }
+    runs.push(all);
+    for run in &runs {
+        assert!(
+            !run.stdout.contains("AL20MARKER") && !run.stderr.contains("AL20MARKER"),
+            "part of a key was printed"
+        );
+        assert_no_token_shaped_word("al20 refresh", &run.stdout);
     }
 }
 
@@ -2155,5 +2426,403 @@ async fn e2e_a_setup_token_that_served_a_turn_after_a_failed_verify_is_not_inval
     assert!(account.credentials.iter().all(|facts| facts.signed_in == "signed_in"));
     for text in [&table.stdout, &single.stdout, &json.stdout] {
         assert_eq!(leak_count(text), 0, "a token-shaped string was printed");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Staleness-triggered refresh and the setup-token probe (milestone AL25)
+// ---------------------------------------------------------------------------
+
+/// The invented setup token of the AL25 probe test's account.
+const PROBE_SETUP_TOKEN: &str = "sk-ant-oat01-AL25MARKER-cli-setup-probe-3e9f";
+
+/// Add a Claude setup-token account `name` holding `token` to the fixture's
+/// registry, as `ah credentials mint` stores one.
+async fn add_setup_token_account(home: &Path, name: &str, token: &str) {
+    let credentials = CredentialsConfig {
+        ah_home_override: Some(home.to_path_buf()),
+        ..CredentialsConfig::default()
+    };
+    let mut registry = ah_credentials::storage::load_registry(&credentials)
+        .await
+        .expect("load the registry");
+    let account = Account::new(name.to_string(), AgentSoftware::Claude);
+    registry.add_account(account.clone());
+    ah_credentials::storage::save_registry(&credentials, &registry)
+        .await
+        .expect("write the registry");
+    ah_credentials::storage::write_account_credentials(
+        &credentials,
+        &account,
+        &serde_json::json!({ "CLAUDE_CODE_OAUTH_TOKEN": token, "token_kind": "setup-token" }),
+        None,
+        None,
+    )
+    .await
+    .expect("write the setup token");
+}
+
+/// Milestone AL25: `ah credentials status <setup-token account> --refresh`
+/// reads the account through the daemon's bounded probe, against
+/// `ah-cred-test-server`'s Messages API (justified on `UsageProvider`): one
+/// request of one output token, whose unified headers become the account's
+/// `proxy` windows, though unattended probes are off (a production device).
+/// A second refresh within the account's `probe.min-interval` is refused in
+/// plain words and sends nothing. No token is printed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e2e_status_refresh_probes_a_setup_token_account() {
+    let mut log = TestLog::new("refresh_probe");
+    let provider = UsageProvider::start().await;
+    let fixture = Fixture::new("ah-al25-p-").await;
+    add_setup_token_account(fixture.home(), "setup-p", PROBE_SETUP_TOKEN).await;
+    let now_secs = now_ms() / 1000;
+    let mut script = ah_cred_test_server::inference::InferenceScript::default();
+    script.by_credential.insert(
+        PROBE_SETUP_TOKEN.to_string(),
+        ah_cred_test_server::inference::InferenceReply::ok(
+            ah_cred_test_server::inference::unified_headers(&[
+                ah_cred_test_server::inference::UnifiedWindow {
+                    label: "5h",
+                    utilization: 0.37,
+                    reset_unix_secs: now_secs + 2 * 3600,
+                    status: "allowed",
+                },
+                ah_cred_test_server::inference::UnifiedWindow {
+                    label: "7d",
+                    utilization: 0.64,
+                    reset_unix_secs: now_secs + 3 * 24 * 3600,
+                    status: "allowed",
+                },
+            ]),
+        )
+        .for_account("setup-p"),
+    );
+    provider.state.set_inference_script(script);
+
+    let args = ["claude:setup-p", "--refresh", "--timeout-seconds", "90"];
+    let first = fixture
+        .run_command(
+            fixture.ah_command(&["credentials", "status"], &args, Some(&provider.url)),
+            &args,
+            &mut log,
+        )
+        .await;
+    assert!(
+        first.success,
+        "status --refresh failed; see {}",
+        log.path.display()
+    );
+    assert!(
+        first.stderr.contains(
+            "refresh claude:setup-p: refreshed by a one-token probe of the Messages API (2 windows)"
+        ),
+        "{}",
+        first.stderr
+    );
+    let requests = provider.state.messages_requests();
+    assert_eq!(requests.len(), 1, "{requests:?}");
+    assert_eq!(requests[0].account, "setup-p");
+    assert_eq!(requests[0].max_tokens, Some(1));
+    assert_eq!(requests[0].messages, Some(1));
+    assert!(first.stdout.contains("37% ↺"), "{}", first.stdout);
+    assert!(first.stdout.contains("64% ↺"), "{}", first.stdout);
+    assert!(first.stdout.contains("(proxy, "), "{}", first.stdout);
+
+    let second = fixture
+        .run_command(
+            fixture.ah_command(&["credentials", "status"], &args, Some(&provider.url)),
+            &args,
+            &mut log,
+        )
+        .await;
+    assert!(
+        second.success,
+        "the second refresh failed; see {}",
+        log.path.display()
+    );
+    assert!(
+        second.stderr.contains(
+            "refresh claude:setup-p: not refreshed: probed recently; next probe allowed at "
+        ),
+        "{}",
+        second.stderr
+    );
+    assert_eq!(
+        provider.state.messages_requests().len(),
+        1,
+        "nothing sent within min-interval"
+    );
+    for text in [&first.stdout, &first.stderr, &second.stdout, &second.stderr] {
+        assert!(!text.contains(PROBE_SETUP_TOKEN), "the token was printed");
+        assert_eq!(leak_count(text), 0, "a token-shaped string was printed");
+    }
+}
+
+/// Milestone AL25: with no flag and `refresh-enabled` off, the daemon that
+/// `ah credentials status --watch --json` starts refreshes the stale Claude
+/// OAuth account through its free usage API on its own: the watch prints a
+/// `window_updated` with source `provider_api` for it, and the unattended
+/// run's `refresh_started` and `refresh_finished` carry `trigger: stale`.
+/// The fixture provider is `UsageProvider` (justified there).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e2e_a_stale_account_is_refreshed_without_a_flag() {
+    let mut log = TestLog::new("auto_refresh");
+    let provider = UsageProvider::start().await;
+    let fixture = Fixture::new("ah-al25-a-").await;
+    let now = now_ms();
+    // Read three hours ago and never since: stale.
+    fixture
+        .record(Window {
+            account_id: "claude:work-a",
+            agent: "claude",
+            provider: LimitProvider::Anthropic,
+            kind: WindowKind::Rolling5h,
+            status: WindowStatus::Ok,
+            used_percent: 20.0,
+            reset_at_ms: now + 2 * HOUR_MS,
+            observed_at_ms: now - 3 * HOUR_MS,
+        })
+        .await;
+
+    let args = ["--watch", "--json"];
+    let mut child = fixture
+        .ah_command(&["credentials", "status"], &args, Some(&provider.url))
+        .spawn()
+        .expect("spawn the watch");
+    let stdout = child.stdout.take().expect("stdout");
+    let mut lines = BufReader::new(stdout).lines();
+    let snapshot = next_json_line(&mut lines, &mut log).await;
+    assert_eq!(snapshot["event"], "snapshot");
+
+    // The daemon's scheduler refreshes the stale account as soon as it
+    // starts, which can be before the watch reads its snapshot: then the
+    // snapshot already holds the provider's reading and no update follows
+    // (AL16 review: waiting for an update made this test fail whenever the
+    // refresh won that race, about one run in five under parallel load).
+    let provider_window_in_snapshot = snapshot["data"]["accounts"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|account| account["account_id"] == "claude:work-a")
+        .flat_map(|account| account["windows"].as_array().into_iter().flatten())
+        .find(|window| window["source"] == "provider_api")
+        .cloned();
+    let mut events = Vec::new();
+    let refreshed = match provider_window_in_snapshot {
+        Some(window) => serde_json::json!({ "event": "snapshot", "data": { "window": window } }),
+        None => loop {
+            let line = next_json_line(&mut lines, &mut log).await;
+            let is_update = line["event"] == "window_updated"
+                && line["data"]["account_id"] == "claude:work-a"
+                && line["data"]["window"]["source"] == "provider_api";
+            events.push(line["event"].as_str().unwrap_or_default().to_string());
+            if line["event"] == "refresh_started" || line["event"] == "refresh_finished" {
+                assert_eq!(line["data"]["trigger"], "stale", "{line}");
+            }
+            if is_update {
+                break line;
+            }
+            assert!(events.len() < 50, "no provider reading after {events:?}");
+        },
+    };
+    assert_eq!(
+        refreshed["data"]["window"]["freshness"], "fresh",
+        "{refreshed}"
+    );
+    assert!(provider.calls() >= 1, "the usage API was called");
+    assert_eq!(
+        provider.state.messages_requests().len(),
+        0,
+        "a quota-free path: no inference request"
+    );
+    let _ = child.kill().await;
+}
+
+// ---------------------------------------------------------------------------
+// History (milestone AL18)
+// ---------------------------------------------------------------------------
+
+/// The observation times of a `--history --json` answer, in order.
+fn history_times(history: &ah_rest_api_contract::AccountLimitHistory) -> Vec<i64> {
+    history.rows.iter().map(|row| row.observed_at_ms).collect()
+}
+
+/// `ah credentials status <account> --history weekly --since 7d` against the
+/// daemon it starts, which answers it through the history route: the seeded
+/// weekly rows of the last seven days come back oldest first (a row nine
+/// days old and the 5-hour window's rows do not), `--limit` bounds them to
+/// the newest with `truncated`, the table prints one line per row, and the
+/// offline reading of the database answers the same rows. A name several
+/// agents share, a missing ACCOUNT, an unknown window and `--watch` are
+/// refused, and no output carries a byte of a stored credential.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e2e_account_limits_history_route_and_cli() {
+    let mut log = TestLog::new("history");
+    let fixture = Fixture::new("ah-al18-h-").await;
+    let now = now_ms();
+    fixture.seed_windows(now).await;
+    let weekly = |used: f64, at: i64| Window {
+        account_id: "claude:work-a",
+        agent: "claude",
+        provider: LimitProvider::Anthropic,
+        kind: WindowKind::Weekly,
+        status: WindowStatus::Ok,
+        used_percent: used,
+        reset_at_ms: now + 3 * DAY_MS,
+        observed_at_ms: at,
+    };
+    // Outside `--since 7d`.
+    fixture.record(weekly(5.0, now - 9 * DAY_MS)).await;
+    let mut expected = Vec::new();
+    for (used, at) in [
+        (10.0, now - 6 * DAY_MS),
+        (20.0, now - 4 * DAY_MS),
+        (30.0, now - 2 * DAY_MS),
+        (40.0, now - DAY_MS),
+        (50.0, now - 3 * HOUR_MS),
+    ] {
+        fixture.record(weekly(used, at)).await;
+        expected.push(at);
+    }
+    // The seeded weekly reading (limited, five minutes old) is the newest.
+    expected.push(now - 5 * MINUTE_MS);
+    let since = ["work-a", "--history", "weekly", "--since", "7d"];
+
+    let json = fixture.run(&[&since[..], &["--json"]].concat(), &mut log).await;
+    assert!(
+        json.success,
+        "the --json run failed; see {}",
+        log.path.display()
+    );
+    assert!(!json.stderr.contains(status_note()), "the daemon answered");
+    assert!(
+        fixture.daemon.pid_file().exists(),
+        "the command started the daemon"
+    );
+    let history: ah_rest_api_contract::AccountLimitHistory =
+        serde_json::from_str(&json.stdout).expect("--json prints the history shape");
+    assert_eq!(history.account_id, "claude:work-a");
+    assert_eq!(history.window_kind, "weekly");
+    assert_eq!(
+        history_times(&history),
+        expected,
+        "the rows of the last 7 days, in order"
+    );
+    assert!(!history.truncated);
+    assert_eq!(history.rows[0].used_percent, Some(10.0));
+    assert_eq!(history.rows.last().expect("rows").status, "limited");
+
+    let bounded = fixture
+        .run(
+            &[&since[..], &["--json", "--limit", "2"]].concat(),
+            &mut log,
+        )
+        .await;
+    assert!(
+        bounded.success,
+        "the --limit run failed; see {}",
+        log.path.display()
+    );
+    let bounded: ah_rest_api_contract::AccountLimitHistory =
+        serde_json::from_str(&bounded.stdout).expect("JSON");
+    assert_eq!(
+        history_times(&bounded),
+        expected[4..],
+        "the newest two, oldest first"
+    );
+    assert!(bounded.truncated, "older rows were left out");
+    assert_eq!(bounded.limit, 2);
+
+    // `5h` names the 5-hour window, which has one row of its own.
+    let five_hour = fixture.run(&["claude:work-a", "--history", "5h", "--json"], &mut log).await;
+    assert!(
+        five_hour.success,
+        "the 5h run failed; see {}",
+        log.path.display()
+    );
+    let five_hour: ah_rest_api_contract::AccountLimitHistory =
+        serde_json::from_str(&five_hour.stdout).expect("JSON");
+    assert_eq!(five_hour.window_kind, "rolling_5h");
+    assert_eq!(five_hour.rows.len(), 1);
+
+    let table = fixture.run(&since, &mut log).await;
+    assert!(
+        table.success,
+        "the table run failed; see {}",
+        log.path.display()
+    );
+    let lines: Vec<&str> = table.stdout.lines().collect();
+    assert!(
+        lines[0].contains("claude:work-a") && lines[0].contains("weekly"),
+        "{}",
+        lines[0]
+    );
+    for column in ["OBSERVED", "USED", "STATUS", "RESET", "SOURCE", "DEVICE"] {
+        assert!(lines[1].contains(column), "column {column} in {}", lines[1]);
+    }
+    let rows: Vec<&str> = lines[2..].to_vec();
+    assert_eq!(
+        rows.len(),
+        expected.len(),
+        "one line per row:\n{}",
+        table.stdout
+    );
+    assert!(
+        rows[0].contains("10%") && rows[0].contains("proxy"),
+        "{}",
+        rows[0]
+    );
+    assert!(
+        rows.last().expect("rows").contains("limited"),
+        "{}",
+        table.stdout
+    );
+
+    // The database read-only, with no daemon: the same rows.
+    fixture.daemon.stop();
+    let mut offline = fixture.command(&[&since[..], &["--json"]].concat());
+    offline.env("AH_DAEMON_INPROC", "1");
+    let offline = fixture.run_command(offline, &["(offline)"], &mut log).await;
+    assert!(
+        offline.success,
+        "the offline run failed; see {}",
+        log.path.display()
+    );
+    assert!(offline.stderr.contains(status_note()), "the offline note");
+    let offline: ah_rest_api_contract::AccountLimitHistory =
+        serde_json::from_str(&offline.stdout).expect("JSON");
+    assert_eq!(
+        history_times(&offline),
+        expected,
+        "the offline reading answers the same rows"
+    );
+
+    for (args, why) in [
+        (&["--history", "weekly"][..], "no ACCOUNT"),
+        (
+            &["work-a", "--history", "fortnightly"][..],
+            "an unknown window",
+        ),
+        (&["work-a", "--history", "weekly", "--watch"][..], "--watch"),
+        (
+            &["work-a", "--history", "weekly", "--since", "soon"][..],
+            "an unreadable --since",
+        ),
+        (
+            &["work-a", "--history", "weekly", "--limit", "5001"][..],
+            "a limit above 5000",
+        ),
+    ] {
+        let mut command = fixture.command(args);
+        command.env("AH_DAEMON_INPROC", "1");
+        let refused = fixture.run_command(command, args, &mut log).await;
+        assert!(!refused.success, "{why} is refused");
+    }
+
+    for run in [&json, &table] {
+        for (stream, text) in [("stdout", &run.stdout), ("stderr", &run.stderr)] {
+            assert_no_secret(&format!("--history {stream}"), text);
+            assert_no_token_shaped_word(&format!("--history {stream}"), text);
+        }
     }
 }

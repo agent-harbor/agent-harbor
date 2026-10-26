@@ -29,7 +29,7 @@ import { createHash } from 'node:crypto';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { appendFileSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   CONTRACT_ERROR_CODES,
@@ -40,6 +40,8 @@ import {
   inferScriptInterpreter,
   isContractErrorBody,
   pinScriptAsset,
+  readScriptAsset,
+  ScriptAssetError,
   type OperationKind,
   type OperationRecord,
   type StartOperationRequest,
@@ -227,6 +229,44 @@ describe('script-asset pinning', () => {
       interpreter: 'python',
       content,
     });
+  });
+
+  it('pinScriptAsset never reads outside the asset root, symlinks included', async () => {
+    const { mkdir, symlink } = await import('node:fs/promises');
+    const outside = await mkdtemp(join(tmpdir(), 'agent-harbor-ts-sdk-outside-'));
+    try {
+      await writeFile(join(outside, 'secret.py'), 'print("secret")\n', 'utf8');
+      await mkdir(join(assetRoot, 'links'));
+      // A symlink inside the root whose target is outside it, a symlinked
+      // directory leading out, and a `..` path: all refused, none read.
+      await symlink(join(outside, 'secret.py'), join(assetRoot, 'links', 'escape.py'));
+      await symlink(outside, join(assetRoot, 'links', 'out'));
+      const up = `../${basename(outside)}/secret.py`;
+      for (const path of [
+        'links/escape.py',
+        'links/out/secret.py',
+        up,
+        join(outside, 'secret.py'),
+      ]) {
+        const error = await pinScriptAsset(path, { assetRoot }).catch((err: unknown) => err);
+        expect(error, path).toBeInstanceOf(ScriptAssetError);
+        expect((error as ScriptAssetError).reason, path).toBe('outside_root');
+      }
+      // A missing file is unreadable, not outside.
+      const error = await readScriptAsset('links/missing.py', { assetRoot }).catch(
+        (err: unknown) => err,
+      );
+      expect((error as ScriptAssetError).reason).toBe('unreadable');
+      // A symlink that stays inside the root is followed.
+      await writeFile(join(assetRoot, 'inside.py'), 'print("in")\n', 'utf8');
+      await symlink(join(assetRoot, 'inside.py'), join(assetRoot, 'links', 'alias.py'));
+      await expect(pinScriptAsset('links/alias.py', { assetRoot })).resolves.toMatchObject({
+        path: 'links/alias.py',
+        content: 'print("in")\n',
+      });
+    } finally {
+      await rm(outside, { recursive: true, force: true });
+    }
   });
 
   it('passes an inline asset through untouched', async () => {

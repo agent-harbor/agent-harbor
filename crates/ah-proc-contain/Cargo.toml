@@ -12,14 +12,22 @@ description = "Process containment traits and types for the anti-halting system"
 
 [features]
 default = []
+# `bounded_output::output_within_async` / `probe_output_async`: bounded probes
+# of a `tokio::process::Command`.
+tokio = ["dep:tokio"]
 
 [dependencies]
 serde = { workspace = true }
 thiserror = { workspace = true }
+tokio = { workspace = true, optional = true }
 
 [dev-dependencies]
 serde_json = { workspace = true }
+serial_test = { workspace = true }
 tempfile = { workspace = true }
+# The `tokio` feature's code is also compiled for unit tests (`cfg(test)`), so
+# a plain `cargo test -p ah-proc-contain` covers it.
+tokio = { workspace = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = { workspace = true }

@@ -55,7 +55,7 @@ use uuid::Uuid;
 use super::{
     DEFAULT_POLL_INTERVAL, EntryParseFailures, IgnoredRecordReason, IncrementalJsonlParser,
     ParentChainGate, SessionEntryType, SessionFileEvent, SessionFileWatcher, SessionWatcherError,
-    SessionWatcherResult, byte_offset_reached_end, reopen_session_file_if_size_changed,
+    SessionWatcherResult, WatchStart, byte_offset_reached_end, reopen_session_file_if_size_changed,
 };
 
 // Re-export Claude session entry types for parsing
@@ -882,7 +882,7 @@ impl ClaudeCodeSessionWatcher {
         watcher: ClaudeCodeSessionWatcher,
         event_tx: mpsc::Sender<SessionFileEvent>,
         mut shutdown_rx: mpsc::Receiver<()>,
-        start_from_end: bool,
+        start: WatchStart,
     ) {
         let session_path = watcher.session_path.clone();
         let running = Arc::clone(&watcher.running);
@@ -934,8 +934,31 @@ impl ClaudeCodeSessionWatcher {
             }
         };
 
-        // If starting from end, seek to end of file
-        if start_from_end {
+        // A watch from a given offset leaves every byte before it unread, and
+        // the gate learns the `uuid`s of that prefix, as for a watch from the
+        // end: the first appended records thread onto it.
+        if let WatchStart::Offset(start_offset) = start {
+            match file.seek(SeekFrom::Start(start_offset)).await {
+                Ok(pos) => {
+                    offset.store(pos, Ordering::Relaxed);
+                    parser.reset(pos);
+                    Self::seed_gate_from_prefix(&session_path, pos, &mut gate).await;
+                    debug!("ClaudeCodeSessionWatcher: Starting at offset {}", pos);
+                }
+                Err(e) => {
+                    // Never fall back to another position: the prefix is not
+                    // this watch's to read.
+                    warn!(
+                        "ClaudeCodeSessionWatcher: Error seeking to offset {} in {}: {}",
+                        start_offset,
+                        session_path.display(),
+                        e
+                    );
+                    running.store(false, Ordering::Relaxed);
+                    return;
+                }
+            }
+        } else if start == WatchStart::End {
             match file.seek(SeekFrom::End(0)).await {
                 Ok(pos) => {
                     offset.store(pos, Ordering::Relaxed);
@@ -1130,6 +1153,18 @@ impl SessionFileWatcher for ClaudeCodeSessionWatcher {
         &mut self,
         start_from_end: bool,
     ) -> SessionWatcherResult<mpsc::Receiver<SessionFileEvent>> {
+        self.start_at(if start_from_end {
+            WatchStart::End
+        } else {
+            WatchStart::Beginning
+        })
+        .await
+    }
+
+    async fn start_at(
+        &mut self,
+        start: WatchStart,
+    ) -> SessionWatcherResult<mpsc::Receiver<SessionFileEvent>> {
         if self.running.load(Ordering::Relaxed) {
             return Err(SessionWatcherError::Io(std::io::Error::new(
                 std::io::ErrorKind::AlreadyExists,
@@ -1142,11 +1177,16 @@ impl SessionFileWatcher for ClaudeCodeSessionWatcher {
 
         self.running.store(true, Ordering::Relaxed);
         self.shutdown_tx = Some(shutdown_tx);
+        if let WatchStart::Offset(start_offset) = start {
+            // Progress is measured from the offset at once, before the task
+            // has seeked: nothing before it is this watch's to read.
+            self.offset.store(start_offset, Ordering::Relaxed);
+        }
 
         let watcher = self.shared_handle();
 
         tokio::spawn(async move {
-            Self::watch_loop(watcher, event_tx, shutdown_rx, start_from_end).await;
+            Self::watch_loop(watcher, event_tx, shutdown_rx, start).await;
         });
 
         debug!(

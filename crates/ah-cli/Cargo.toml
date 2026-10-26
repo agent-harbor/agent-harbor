@@ -301,6 +301,15 @@ embeddings = ["ah-rest-server/embeddings", "ah-semantic-index/fastembed"]
 # On Linux `fuser` is always linked regardless of this feature.
 agentharborfs-import-fuse = ["ah-rest-server/agentharborfs-import-fuse"]
 test-support = []
+# Account Limits AL25 review: the `ah` that `just build-rust-test-binaries`
+# builds for the other packages tests (a plain `cargo build`, without this
+# package dev-dependencies) must be built as `cargo test` builds it, with
+# `ah-account-limits/test-support`: its daemon collectors then call only a
+# loopback fixture, or an unreachable loopback port, never a real provider.
+# The staleness trigger refreshes registry accounts with no flag, so a test
+# daemon holding an invented credential would otherwise send it to the
+# provider. Never enabled by a release or Nix package build.
+account-limits-test-support = ["ah-account-limits/test-support"]
 
 # Voice backends. These re-expose the corresponding `ah-voice` Cargo features
 # so a release `ah.exe` can be built with voice support compiled in. They are
@@ -455,6 +464,8 @@ ah-background-proc = { workspace = true }
 # WA2: the plain Git project materializer `ah` serves as its built-in
 # `plain-git` (`ah __project-materializer plain-git`).
 ah-git-materializer = { workspace = true }
+# SDS9: `ah history sync` reports and the Apple Messages store reader.
+ah-history-adapters = { workspace = true }
 ah-llm-cost = { workspace = true }
 ah-mux = { workspace = true, features = ["ah-native"] }
 ah-mux-core = { workspace = true }
@@ -682,6 +693,9 @@ ah-cred-test-server = { path = "../ah-cred-test-server" }
 # Yahoo playbook against the hermetic mock in the hidden `FormBrowser`.
 ah-credentials = { workspace = true, features = ["test-support"] }
 ah-credentials-tests = { path = "../ah-credentials-tests" }
+# SDS10: `e2e_endpoint_broker_hides_credential_and_enforces_read_only` runs a
+# password-requiring PostgreSQL cluster for the endpoint broker.
+ah-endpoint-broker = { workspace = true, features = ["test-support"] }
 # Task-Resource-Management M12: the live Tart+Incus container substrate for the
 # two-replica non-cooperative-crash cell gate (macOS-via-Tart / Linux-direct).
 ah-m15-substrate = { workspace = true }
@@ -781,6 +795,9 @@ tonic = { version = "0.14", features = ["transport", "codegen"] }
 tonic-prost = "0.14"
 tower = "0.5"
 tui-testing = { workspace = true }
+# SDS9: `history_adapters_e2e` serves the Slack Web API and the Gmail API
+# documented shapes on loopback for the daemon's real adapters.
+wiremock = "0.6"
 x509-parser = "0.16"
 
 # `cfg(feature = "clap")` is used as a no-op gate by an alias attribute on

@@ -139,6 +139,8 @@ pub struct ServerClient {
     base_url: reqwest::Url,
     service_token: ServiceToken,
     http: reqwest::Client,
+    /// Whether a refused limit observations batch was logged (sink (c)).
+    limits_refusal_logged: Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// Errors building a [`ServerClient`].
@@ -239,6 +241,7 @@ impl ServerClient {
             base_url,
             service_token,
             http,
+            limits_refusal_logged: Arc::default(),
         })
     }
 
@@ -307,6 +310,53 @@ impl ServerClient {
             .json::<LlmProxyRegistration>()
             .await
             .map_err(|error| format!("registration answer is malformed: {error}"))
+    }
+}
+
+/// Sink (c) of the limit recorder (`specs/Account-Limits-Dashboard.md`
+/// § "Rank 1: passive recording in the proxy", "Sink"; milestone AL17): the
+/// remote proxy posts the limit windows of the responses it serves to the
+/// server's `POST /api/v1/account-limits/observations:batch` with its
+/// service token. The server stores them under the device
+/// `proxy:<service token id>` only when the token carries the
+/// `account-limits:write` scope (`ah servers proxy service-token mint --scope
+/// account-limits:write`); without it every batch is `403`, which
+/// [`crate::account_limits::IngestBufferSink`] drops and counts. The first
+/// such refusal is logged at warn level, naming the scope, since the proxy
+/// then reports nothing.
+impl crate::account_limits::IngestPoster for ServerClient {
+    fn post<'a>(
+        &'a self,
+        batch: &'a ah_rest_api_contract::AccountLimitObservationsBatch,
+    ) -> BoxFuture<'a, anyhow::Result<crate::account_limits::IngestAnswer>> {
+        use anyhow::Context as _;
+        Box::pin(async move {
+            let response = self
+                .http
+                .post(self.url(&format!(
+                    "/api/v1{}",
+                    ah_rest_api_contract::ACCOUNT_LIMIT_OBSERVATIONS_BATCH_PATH
+                )))
+                .header(reqwest::header::AUTHORIZATION, self.service_token.bearer())
+                .json(batch)
+                .send()
+                .await
+                // reqwest's error text names the URL, never a header or body.
+                .context("post limit observations to the Agent Harbor server")?;
+            let answer = crate::account_limits::read_ingest_answer(response).await?;
+            if matches!(
+                answer,
+                crate::account_limits::IngestAnswer::Status(401 | 403)
+            ) && !self.limits_refusal_logged.swap(true, Ordering::Relaxed)
+            {
+                tracing::warn!(
+                    answer = ?answer,
+                    "the Agent Harbor server refuses this proxy's limit observations; mint its \
+                     service token with --scope account-limits:write to report them"
+                );
+            }
+            Ok(answer)
+        })
     }
 }
 

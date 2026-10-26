@@ -306,7 +306,7 @@ fn write_stand_in_claude(dir: &Path) -> (PathBuf, PathBuf) {
     // command-trace shim the wrapper preloads before it starts the
     // interpreter (as the monitor-bootstrap harness's stand-in does): the
     // stand-in reaches the wrapper through its address, not the shim.
-    std::fs::write(
+    ah_test_process_tree::write_executable(
         &program,
         format!(
             "#!/bin/sh\n\
@@ -318,14 +318,7 @@ fn write_stand_in_claude(dir: &Path) -> (PathBuf, PathBuf) {
         ),
     )
     .expect("write the stand-in");
-    make_executable(&program);
     (program, out)
-}
-
-fn make_executable(path: &Path) {
-    use std::os::unix::fs::PermissionsExt as _;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))
-        .unwrap_or_else(|error| panic!("chmod {}: {error}", path.display()));
 }
 
 /// The workspace's `llm-api-proxy` next to `ah`, and the command-trace shim
@@ -358,7 +351,7 @@ fn llm_api_proxy_and_shim() -> (PathBuf, PathBuf) {
 /// `argv_file`, NUL-separated, and `exec`s the real binary with it unchanged.
 fn write_recording_proxy_front(dir: &Path, proxy: &Path, argv_file: &Path) -> PathBuf {
     let front = dir.join("llm-api-proxy-front");
-    std::fs::write(
+    ah_test_process_tree::write_executable(
         &front,
         format!(
             "#!/bin/sh\nprintf '%s\\0' \"$@\" > {argv}\nexec {proxy} \"$@\"\n",
@@ -367,7 +360,6 @@ fn write_recording_proxy_front(dir: &Path, proxy: &Path, argv_file: &Path) -> Pa
         ),
     )
     .expect("write the recording front");
-    make_executable(&front);
     front
 }
 

@@ -98,6 +98,10 @@ duplicate measures of
 [reviewer coordination](../Code-Review-Agents/Reviewer-Coordination.md#measuring-duplicated-effort).
 The supervisor's duplicate links also form the defect clusters
 ([Scoring § Clustering](Scoring.md#clustering-unique-and-shared-findings)).
+When it combines parts of several fixes, the base fix's finding is `accepted`
+and the others `duplicate`. Which fix was better is recorded separately, as a
+graded comparison that never changes these outcomes
+([Match ratings](Match-Ratings.md#fix-comparisons)).
 
 **Warnings are advisory.** A `warnings` entry claims no confirmed defect and
 carries no demonstrating test. The supervisor may accept or reject it, and it
@@ -149,14 +153,12 @@ longer unrelated to it. A `record-missing` rate above a floor marks the
 supervisor configuration as erratic
 ([Supervisor checks § 2](Supervisor-Checks.md#2-the-supervisors-evidence-is-re-run-mechanically)).
 
-## Panel runs are supervised too
+## Several contestants, one supervisor
 
-A [panel run](Panel-Runs.md) never lands anything, but its findings still need
-a supervisor's decisions. Each contestant's reviewer branches are therefore
-merged by the supervisor onto that contestant's own coordinator branch
-(`ah-review/<run-id>/<contestant-slug>`), which never lands on the subject.
-The same supervisor configuration decides for every contestant of a panel, so
-contestants differ only in what they produced.
+When a run fills its slots with different contestants
+([Contestants](Contestants.md#several-models-in-one-run)), one supervisor
+configuration decides for all of them in that run, so contestants of one run
+differ only in what they produced.
 
 **Production findings keep their evidence.** A production review's reviewer
 branches are retained until the supervisor checks have run on them

@@ -3338,10 +3338,8 @@ mod google_oauth_tests {
     }
 
     fn executable(path: &Path, text: &str) {
-        use std::os::unix::fs::PermissionsExt as _;
         std::fs::create_dir_all(path.parent().expect("parent")).expect("dir");
-        std::fs::write(path, text).expect("write");
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        ah_test_process_tree::write_executable(path, text).expect("write");
     }
 
     /// The unbundled layout behind a shell wrapper (as Nix packages Gemini

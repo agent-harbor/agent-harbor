@@ -20,6 +20,7 @@ import {
   type GuiCredential,
   type HeaderHook,
   dataEndpointPatterns,
+  guiTokenWithWebuiUrlEnabled,
   installDaemonAuthorization,
   isDataEndpointRequest,
   obtainGuiCredential,
@@ -293,5 +294,22 @@ test.describe('installDaemonAuthorization', () => {
     expect(isDataEndpointRequest(CREDENTIAL, list)).toBe(false);
     expect(fake.send('http://127.0.0.1:3001/api/v1/credentialsx')).toEqual({});
     expect(fake.send(list, {}, { webContentsId: GUI_WEB_CONTENTS_ID + 1 })).toEqual({});
+  });
+});
+
+test.describe("guiTokenWithWebuiUrlEnabled (the Electron tests' seam)", () => {
+  test('is honoured in an unpackaged build only', () => {
+    const env = { AH_GUI_TOKEN_WITH_WEBUI_URL: '1' };
+    expect(guiTokenWithWebuiUrlEnabled(env, false)).toBe(true);
+    // A packaged app never signs a WEBUI_URL page's requests with the token.
+    expect(guiTokenWithWebuiUrlEnabled(env, true)).toBe(false);
+  });
+
+  test('needs exactly 1', () => {
+    for (const value of [undefined, '', '0', 'true', 'yes', ' 1']) {
+      const env = { AH_GUI_TOKEN_WITH_WEBUI_URL: value };
+      expect(guiTokenWithWebuiUrlEnabled(env, false), String(value)).toBe(false);
+    }
+    expect(guiTokenWithWebuiUrlEnabled({}, false)).toBe(false);
   });
 });

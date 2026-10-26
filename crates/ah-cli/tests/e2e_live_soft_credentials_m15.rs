@@ -1,4 +1,4 @@
-// Copyright 2026 Schelling Point Labs Inc
+// Copyright 2026 Schelling Point Lab Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
 // Tests print SKIP/diagnostic lines via eprintln!.
@@ -33,8 +33,8 @@
 //!    mode, API-key auth) serving the M21 blind vault-object relay
 //!    (`/api/v1/vault/objects`, opaque ciphertext only — CM4).
 //! 2. **Source host** — an isolated `AH_HOME`: `ah credentials init`, then each
-//!    soft credential is sealed through the real CLI: setup tokens and opted-in
-//!    rotating lineages with `ah credentials mint --from-stdin`, static keys
+//!    shareable soft credential is sealed through the real CLI: setup tokens
+//!    with `ah credentials mint --from-stdin`, static keys
 //!    with `ah credentials add --service` (secret via `AH_SERVICE_SECRET`, never
 //!    argv), and each browser session is normalized into a `SessionBundle`,
 //!    checked `Migratable`, and written as an Agent Browser Profile (metadata +
@@ -47,6 +47,11 @@
 //!    the source's wrapped UMK (the device-2 enrollment equivalent the M4/M21
 //!    sync e2e uses) and runs `ah credentials pull`, which materializes the
 //!    tokens into the registry and the sessions into Agent Browser Profiles.
+//!    A **rotating lineage** (`*-consumer-lineage`) never travels: a rotating
+//!    login is never sealed for every device of a vault (decision Q59 of
+//!    `specs/Remote-LLM-Proxy.md`), so the run asserts that no object of it
+//!    reached the relay and mints it on the target itself (`ah credentials
+//!    mint --from-stdin`), which is its single holder.
 //! 4. **Verify** — every propagated credential is read back from the TARGET's
 //!    registry / vault / profile cookie DB and presented to its provider by an
 //!    authenticated probe (redirects are never followed: a 3xx is a login
@@ -192,7 +197,10 @@ enum SoftMaterial {
         account: String,
         token: String,
     },
-    /// An opted-in rotating lineage (`auth.json` content) minted the same way.
+    /// A rotating lineage (`auth.json` content). It has a single holder, the
+    /// target executor: it is minted there with `ah credentials mint
+    /// --from-stdin` and never crosses the relay (decision Q59 of
+    /// `specs/Remote-LLM-Proxy.md`).
     RotatingLineage {
         provider: &'static str,
         account: String,
@@ -278,6 +286,8 @@ struct PipelineOutcome {
     pulled: Vec<String>,
     materialized: Vec<String>,
     refused_device_bound: Vec<String>,
+    /// Rotating lineages minted on the target executor, their single holder.
+    seeded_on_target: Vec<String>,
     verified_by_probe: Vec<String>,
     verified_by_ask: Vec<String>,
 }
@@ -569,8 +579,48 @@ fn write_session_profile(profiles_dir: &Path, profile: &str, bundle: &SessionBun
         .expect("write profile cookies");
 }
 
-/// Seal every spec on `source`. Returns the labels of device-bound sessions
-/// that were structurally refused (never written, never pushed).
+/// Mint every rotating lineage of `specs` on `target`, the executor that
+/// uses it and its single holder, with `ah credentials mint --from-stdin`.
+/// A rotating login is never sealed for every device of a vault, so it cannot
+/// travel through the relay (decision Q59 of `specs/Remote-LLM-Proxy.md`);
+/// seeding it on the executor is the supported route. Returns the labels.
+fn seed_on_target(target: &Host, specs: &[SoftCredentialSpec], log: &TestLog) -> Vec<String> {
+    let mut seeded = Vec::new();
+    for spec in specs {
+        let SoftMaterial::RotatingLineage {
+            provider,
+            account,
+            auth_json,
+        } = &spec.material
+        else {
+            continue;
+        };
+        let args = [
+            "credentials",
+            "mint",
+            "--provider",
+            provider,
+            "--account",
+            account,
+            "--from-stdin",
+        ];
+        let (ok, _) = target.run(
+            target.ah(&args),
+            &format!("mint rotating {provider}/{account} on its executor"),
+            Some(auth_json),
+            CLI_TIMEOUT,
+            log,
+            false,
+        );
+        assert!(ok, "seed {} failed; {}", spec.label, log.context());
+        seeded.push(spec.label.clone());
+    }
+    seeded
+}
+
+/// Seal every spec on `source` except the rotating lineages, which only the
+/// target holds ([`seed_on_target`]). Returns the labels of device-bound
+/// sessions that were structurally refused (never written, never pushed).
 fn seal_on_source(source: &Host, specs: &[SoftCredentialSpec], log: &TestLog) -> Vec<String> {
     let mut refused = Vec::new();
     for spec in specs {
@@ -599,30 +649,9 @@ fn seal_on_source(source: &Host, specs: &[SoftCredentialSpec], log: &TestLog) ->
                 );
                 assert!(ok, "seal {} failed; {}", spec.label, log.context());
             }
-            SoftMaterial::RotatingLineage {
-                provider,
-                account,
-                auth_json,
-            } => {
-                let args = [
-                    "credentials",
-                    "mint",
-                    "--provider",
-                    provider,
-                    "--account",
-                    account,
-                    "--from-stdin",
-                ];
-                let (ok, _) = source.run(
-                    source.ah(&args),
-                    &format!("mint rotating {provider}/{account}"),
-                    Some(auth_json),
-                    CLI_TIMEOUT,
-                    log,
-                    false,
-                );
-                assert!(ok, "seal {} failed; {}", spec.label, log.context());
-            }
+            // A rotating lineage has one holder, the target executor; the
+            // source never holds it ([`seed_on_target`]).
+            SoftMaterial::RotatingLineage { .. } => {}
             SoftMaterial::StaticKey {
                 service,
                 credential,
@@ -913,7 +942,6 @@ fn file_names_under(dir: &Path) -> Vec<String> {
 /// path) on any failure; never green-washes a skipped verification.
 async fn propagate_and_verify(
     specs: &[SoftCredentialSpec],
-    include_rotating: bool,
     ask: &AskPlan,
     witness: Option<&dyn CeremonyWitness>,
     log: &TestLog,
@@ -933,10 +961,7 @@ async fn propagate_and_verify(
     );
     outcome.refused_device_bound = seal_on_source(&source, specs, log);
     relay.register_on(&source, log);
-    let mut push = vec!["credentials", "--json", "push", "--server", RELAY_NAME];
-    if include_rotating {
-        push.push("--include-rotating");
-    }
+    let push = ["credentials", "--json", "push", "--server", RELAY_NAME];
     let report = json_stdout(&source.must(&push, log), "push", log);
     outcome.pushed = string_list(&report["pushed"]);
     assert!(
@@ -1002,6 +1027,24 @@ async fn propagate_and_verify(
         "the target must pull exactly what was pushed; {}",
         log.context()
     );
+
+    // A rotating lineage never travels: no object of its account was pushed
+    // or pulled, and the target executor, its single holder, mints it itself.
+    for spec in specs {
+        if let SoftMaterial::RotatingLineage {
+            provider, account, ..
+        } = &spec.material
+        {
+            let id = ah_vault::object_id(account, provider);
+            assert!(
+                !outcome.pushed.contains(&id) && !outcome.pulled.contains(&id),
+                "{} reached the relay; {}",
+                spec.label,
+                log.context()
+            );
+        }
+    }
+    outcome.seeded_on_target = seed_on_target(&target, specs, log);
 
     // The target registry lists the token accounts; device-bound sessions were
     // never materialized as profiles.
@@ -1307,8 +1350,6 @@ async fn e2e_live_cached_soft_credentials_propagate_and_serve_ah_ask() {
         "live soft refs: {:?}",
         specs.iter().map(|s| s.label.as_str()).collect::<Vec<_>>()
     ));
-    let include_rotating =
-        specs.iter().any(|s| matches!(s.material, SoftMaterial::RotatingLineage { .. }));
     let ask = AskPlan {
         prompt: Some(
             std::env::var("AH_CRED_LIVE_ASK_PROMPT")
@@ -1317,11 +1358,12 @@ async fn e2e_live_cached_soft_credentials_propagate_and_serve_ah_ask() {
     };
     // Against real providers the witness is the probes themselves (a redirect
     // to a login page fails the run) plus the registry staying unchanged.
-    let outcome = propagate_and_verify(&specs, include_rotating, &ask, None, &log).await;
+    let outcome = propagate_and_verify(&specs, &ask, None, &log).await;
     eprintln!(
-        "Tier 2a live: pushed {} object(s); verified by probe {:?}, by ah ask {:?}; \
-         refused device-bound {:?}",
+        "Tier 2a live: pushed {} object(s); seeded on the executor {:?}; verified by probe {:?}, \
+         by ah ask {:?}; refused device-bound {:?}",
         outcome.pushed.len(),
+        outcome.seeded_on_target,
         outcome.verified_by_probe,
         outcome.verified_by_ask,
         outcome.refused_device_bound
@@ -1482,8 +1524,7 @@ async fn e2e_hermetic_cached_soft_credentials_propagate_without_login_ceremony()
     state.set_soft_credentials(acceptance);
 
     let witness = MockWitness(state.clone());
-    let outcome =
-        propagate_and_verify(&specs, true, &AskPlan::default(), Some(&witness), &log).await;
+    let outcome = propagate_and_verify(&specs, &AskPlan::default(), Some(&witness), &log).await;
 
     // Every non-device-bound fixture authenticated on the target through its
     // probe, each counted once against its invented account.
@@ -1526,6 +1567,23 @@ async fn e2e_hermetic_cached_soft_credentials_propagate_without_login_ceremony()
         outcome.pushed.iter().all(|id| !id.contains("gemini")),
         "a device-bound session reached the relay: {:?}",
         outcome.pushed
+    );
+    // The rotating lineage never left its executor: it was minted on the
+    // target, and the source pushed (and the target pulled) no copy of it
+    // (decision Q59; before it, the source minted it and pushed it here).
+    assert_eq!(
+        outcome.seeded_on_target,
+        vec!["fixture-codex-consumer-lineage"]
+    );
+    assert!(
+        outcome.pushed.iter().all(|id| !id.contains("codex")),
+        "a rotating lineage reached the relay: {:?}",
+        outcome.pushed
+    );
+    assert!(
+        !outcome.materialized.iter().any(|label| label.contains("codex")),
+        "the target materialized a rotating lineage from the relay: {:?}",
+        outcome.materialized
     );
     eprintln!(
         "Tier 2a hermetic: pushed/pulled {} object(s) {:?}; materialized {:?}; verified by probe \

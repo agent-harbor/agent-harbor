@@ -12,6 +12,7 @@ pub mod bindings;
 pub mod channels;
 pub mod cross_agent_messaging;
 pub mod domain;
+pub mod endpoint;
 pub mod error;
 pub mod execution_profiles;
 pub mod fleet;
@@ -30,6 +31,7 @@ pub mod switch_os;
 pub mod types;
 pub mod validation;
 pub mod workflow;
+pub mod workflow_graph;
 
 pub use account_limits::*;
 pub use ah_domain_types::{
@@ -39,6 +41,7 @@ pub use bindings::*;
 pub use channels::*;
 pub use cross_agent_messaging::*;
 pub use domain::*;
+pub use endpoint::*;
 pub use error::*;
 pub use execution_profiles::*;
 pub use fleet::*;
@@ -564,6 +567,12 @@ pub fn openapi_schema() -> utoipa::openapi::OpenApi {
             DomainApprovalListResponse,
             ResolveDomainApprovalRequest,
             ResolveDomainApprovalResponse,
+            // Sensitive Data Sources SDS10 — authenticated endpoint approvals
+            EndpointDecision,
+            EndpointApproval,
+            EndpointApprovalListResponse,
+            ResolveEndpointApprovalRequest,
+            ResolveEndpointApprovalResponse,
             // Session-Leadership-Migration — POST /api/v1/sessions/{id}/switch-os
             ah_domain_types::OperatingSystem,
             switch_os::SwitchOsRequest,
@@ -602,6 +611,7 @@ pub fn openapi_schema() -> utoipa::openapi::OpenApi {
             account_limits::AccountLimitRefusedRequest,
             account_limits::AccountLimits,
             account_limits::AccountCredentialSummary,
+            account_limits::AccountRefreshing,
             account_limits::AgentCredentialSummary,
             account_limits::SoftCredentialSummary,
             account_limits::HardCredentialSummary,
@@ -611,12 +621,23 @@ pub fn openapi_schema() -> utoipa::openapi::OpenApi {
             account_limits::AccountLimitObservationsBatch,
             account_limits::AccountLimitObservationUpload,
             account_limits::AccountLimitObservationsAck,
+            account_limits::AccountLimitObservationsConflict,
+            account_limits::AccountLimitsSyncStatus,
+            account_limits::AccountLimitsSyncWindowsQuery,
+            account_limits::AccountLimitSyncWindow,
+            account_limits::AccountLimitsSyncWindows,
+            account_limits::AccountLimitHistoryQuery,
+            account_limits::AccountLimitHistoryRow,
+            account_limits::AccountLimitHistory,
             account_limits::AccountLimitsRefreshRequest,
             account_limits::AccountLimitsRefreshAccepted,
             account_limits::AccountLimitsRefreshSkipped,
             account_limits::AccountLimitsRefreshRefused,
             account_limits::AccountLimitsRefreshStarted,
-            account_limits::AccountLimitsRefreshFinished
+            account_limits::AccountLimitsRefreshFinished,
+            account_limits::AccountRefreshAttempt,
+            account_limits::AccountLastRefresh,
+            account_limits::AccountLimitsRefreshRecorded
         ))
     )]
     struct ApiDoc;

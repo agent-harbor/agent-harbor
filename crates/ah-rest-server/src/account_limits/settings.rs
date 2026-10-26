@@ -53,6 +53,25 @@ pub fn settings_from_resolved_json(
     AccountLimitsSettings::resolve(account_limits.as_ref(), usage_refresh.as_ref())
 }
 
+/// The settings of a resolved configuration whose layers are known: as
+/// [`settings_from_resolved_json`], with the fallback exercise's
+/// security-critical keys resolved from the per-layer tables through the
+/// policy floor (`ah_config_types::account_limits::resolve_fallback_exercise`;
+/// milestone AL23), so that a repository's `.agents/config.toml` cannot
+/// raise the exercise ratio. `layers` are lowest precedence first, each
+/// with its loaded trust tier; `enforced` is the pinned dotted keys.
+pub fn settings_from_resolved_layers(
+    resolved: &serde_json::Value,
+    layers: &[ah_config_types::account_limits::FallbackExerciseLayer],
+    enforced: &std::collections::BTreeSet<String>,
+) -> Result<AccountLimitsSettings, String> {
+    Ok(
+        settings_from_resolved_json(resolved)?.with_fallback_exercise(
+            ah_config_types::account_limits::resolve_fallback_exercise(layers, enforced),
+        ),
+    )
+}
+
 /// The settings of one configuration file, read through `config-core`'s layer
 /// reader (the TOML parser and the configuration schema of a full
 /// resolution). A missing file is the defaults.
@@ -103,5 +122,38 @@ mod tests {
         );
         let bad = serde_json::json!({"credentials": {"account-limits": {"refresh-enabled": 3}}});
         assert!(settings_from_resolved_json(&bad).is_err());
+    }
+
+    /// Milestone AL23: with the layers known, a repository's exercise keys go
+    /// through the policy floor, although the merged document holds them.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn resolved_layers_put_the_exercise_keys_through_the_floor() {
+        use ah_config_types::account_limits::{DeviceClass, FallbackExerciseLayer};
+        use ah_config_types::policy_floor::{ConfigScopeTier, ScopeRef};
+        let repo_document = serde_json::json!({
+            "credentials": {"account-limits": {"fallback-exercise": {
+                "device-class": "development", "ratio": 1.0
+            }}}
+        });
+        let layers = vec![
+            FallbackExerciseLayer::from_layer_document(
+                ScopeRef::new("repo", ConfigScopeTier::Untrusted),
+                &repo_document,
+            )
+            .expect("valid")
+            .expect("present"),
+        ];
+        // The merged document alone would read the repository's values.
+        let merged = settings_from_resolved_json(&repo_document).expect("valid");
+        assert_eq!(merged.fallback_exercise.ratio, 1.0);
+        let floored = settings_from_resolved_layers(&repo_document, &layers, &Default::default())
+            .expect("valid");
+        assert_eq!(
+            floored.fallback_exercise.device_class,
+            DeviceClass::Production
+        );
+        assert_eq!(floored.fallback_exercise.ratio, 0.0);
+        assert_eq!(floored.fallback_exercise.problems.len(), 2);
     }
 }

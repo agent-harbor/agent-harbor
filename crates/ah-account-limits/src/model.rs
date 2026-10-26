@@ -369,6 +369,15 @@ stored_enum! {
         OpenRouter => "openrouter",
         /// Amp's own API (`ampcode.com`): the Amp account's key or login.
         Amp => "amp",
+        /// DeepSeek's API (`api.deepseek.com`): a DeepSeek API key. Like the
+        /// two below it has no `ProviderKind` (the proxy presents none of
+        /// them); only the collectors' own reading of an OpenCode payload
+        /// gives it (`account_ref_for` in `ah-credentials`; milestone AL20).
+        DeepSeek => "deepseek",
+        /// The Kimi platform's API (`api.moonshot.ai`): a Kimi API key.
+        Moonshot => "moonshot",
+        /// Z.ai's API (`api.z.ai`): a Z.ai (GLM Coding Plan) API key.
+        Zai => "zai",
     }
 }
 
@@ -445,6 +454,23 @@ pub fn limit_provider_for(agent: AgentSoftware, shape: Option<CredentialShape>) 
             Some(CredentialShape {
                 family: F::GitHub, ..
             }) if agent == AgentSoftware::Opencode => LimitProvider::GithubCopilot,
+            // OpenCode's DeepSeek, Kimi and Z.ai provider keys (milestone
+            // AL20; `auth.json` `deepseek`, `moonshotai`, `zai-coding-plan`
+            // or `zai`, read for the collectors only). OpenCode only, as for
+            // Copilot: nothing gives another agent's credential these
+            // families.
+            Some(CredentialShape {
+                family: F::DeepSeek,
+                auth: ApiKey,
+            }) if agent == AgentSoftware::Opencode => LimitProvider::DeepSeek,
+            Some(CredentialShape {
+                family: F::Moonshot,
+                auth: ApiKey,
+            }) if agent == AgentSoftware::Opencode => LimitProvider::Moonshot,
+            Some(CredentialShape {
+                family: F::Zai,
+                auth: ApiKey,
+            }) if agent == AgentSoftware::Opencode => LimitProvider::Zai,
             Some(CredentialShape {
                 family: F::Anthropic,
                 auth: ApiKey,
@@ -813,6 +839,26 @@ mod tests {
             );
         }
         assert_eq!(limit_provider_for(A::Goose, None), LimitProvider::Unknown);
+        // Milestone AL20: OpenCode's DeepSeek, Kimi and Z.ai keys; the same
+        // families of another agent, or not as an API key, name no provider.
+        for (family, provider) in [
+            (F::DeepSeek, LimitProvider::DeepSeek),
+            (F::Moonshot, LimitProvider::Moonshot),
+            (F::Zai, LimitProvider::Zai),
+        ] {
+            assert_eq!(
+                limit_provider_for(A::Opencode, Some(api_key(family))),
+                provider
+            );
+            assert_eq!(
+                limit_provider_for(A::Opencode, Some(oauth(family))),
+                LimitProvider::Unknown
+            );
+            assert_eq!(
+                limit_provider_for(A::Goose, Some(api_key(family))),
+                LimitProvider::Unknown
+            );
+        }
         assert_eq!(limit_provider_for(A::Amp, None), LimitProvider::Unknown);
         assert_eq!(
             limit_provider_for(A::CloudJules, None),

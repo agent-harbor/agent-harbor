@@ -779,6 +779,7 @@ ah servers proxy [--server <NAME|URL>] devices revoke <DEVICE_ID> [--reason <TEX
 ah servers proxy [--server <NAME|URL>] devices allow <DEVICE_ID>
 ah servers proxy [--server <NAME|URL>] service-token mint --name <NAME> [--output <FILE>]
                                                           [--ttl <DURATION>]
+                                                          [--scope account-limits:write]...
 
 DESCRIPTION
   The remote LLM proxy's authority on an Agent Harbor server
@@ -823,6 +824,13 @@ DESCRIPTION
                   Mint the proxy's service token (`ahps_...`) for
                   `llm-api-proxy serve-remote --token-verifier server:<URL>
                   --server-service-token-file <FILE>` (owner/operator).
+                  --scope (repeatable) grants more than introspection and
+                  registration; the one scope is `account-limits:write`, with
+                  which the proxy reports the limit windows of the responses
+                  it serves to the server
+                  ([Account-Limits-Dashboard.md § Multi-device synchronization](../Account-Limits-Dashboard.md#multi-device-synchronization));
+                  without it the server refuses them (403) and the proxy
+                  logs one warning. Any other value is refused.
 
   A token value is in the server's issue response only (the server keeps its
   SHA-256). With --output it is written to a new file with mode 0600 and not
@@ -841,6 +849,10 @@ EXAMPLES
   # On an operator's machine: mint the proxy's service token, then copy the
   # file to the proxy host (it must stay mode 0600 there).
   ah servers proxy --server home service-token mint --name proxy-1 --output proxy-1.token
+
+  # The same, for a proxy that reports account limits to the server.
+  ah servers proxy --server home service-token mint --name proxy-1 \
+    --scope account-limits:write --output proxy-1.token
 
   # On a device: issue its proxy token into the store launches read.
   ah servers proxy --server home register

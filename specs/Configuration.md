@@ -385,6 +385,17 @@ Configuration keys are therefore split into two classes:
     subsystems, never turn it on, and its `endpoint`, which would receive the
     installation token, is ignored (see
     [`[breakage-reports]`](#breakage-reports-section)).
+  - `[credentials.account-limits.fallback-exercise] device-class` and `ratio`
+    — a raised exercise ratio means more unattended provider traffic from the
+    operator's accounts, so a repository may only set the class
+    `production`, and its `ratio` is ignored (see
+    [`[credentials.account-limits]`](#credentialsaccount-limits-section)).
+  - `[credentials.account-limits.probe] enabled`, `min-interval`,
+    `stale-after`, `max-per-day` and `exclude-accounts` — the setup-token probe
+    spends model quota, so a repository may turn `enabled` off (never on), may
+    only add accounts to `exclude-accounts`, and its values of the other three
+    are ignored (see
+    [`[credentials.account-limits]`](#credentialsaccount-limits-section)).
 
 **Monotonic evaluation.** For a security-critical key, the effective value is the
 **most restrictive** value across the scopes that are permitted to set it, and then
@@ -1562,10 +1573,12 @@ routing_layers_from_resolved}`.
 The account limits dashboard's refresh scheduler
 ([Account-Limits-Dashboard.md](Account-Limits-Dashboard.md) § "Refresh
 scheduler"). It runs only in a **device daemon** (a workstation or an executor),
-never in `ah server start`, and it is **off by default**: with
-`refresh-enabled = false` the daemon makes no unattended provider call. The
-passive collectors (limit headers and usage bodies recorded by the LLM API proxy)
-do not depend on it.
+never in `ah server start`. Its adaptive schedule is **off by default**
+(`refresh-enabled = false`); since milestone AL25 a **stale** reading is still
+refreshed through the account's quota-free usage API (`auto-refresh`, on by
+default), so with both keys off the daemon makes no unattended provider call.
+The passive collectors (limit headers and usage bodies recorded by the LLM API
+proxy) do not depend on either.
 
 ```toml
 [credentials.account-limits]
@@ -1577,6 +1590,20 @@ collectors = ["provider_api", "agent_screen", "browser_page"]   # collector clas
 browser-enabled = false        # the browser collector also needs this
 agent-screen-enabled = false   # the agent-screen collector also needs this
 sync-server = ""               # a [servers.<name>] to sync with (empty = none)
+auto-refresh = true            # a stale reading triggers a quota-free refresh (AL25)
+auto-refresh-after = "15m"     # the trigger's age, and the least time between tries
+
+[credentials.account-limits.fallback-exercise]
+device-class = "production"    # or "development"; set explicitly, never inferred
+# ratio = 0.0                  # unset: 0.0 on production, 0.2 on development
+max-per-day = 12               # exercise runs per device per rolling day
+
+[credentials.account-limits.probe]   # the setup-token probe; spends model quota (AL25)
+# enabled = false              # unattended probes; unset: false production, true development
+# min-interval = "1h"          # per account, every probe; unset: 1h / 15m
+# stale-after = "6h"           # unattended threshold; unset: 6h / 1h
+# max-per-day = 4              # unattended, per device per rolling day; unset: 4 / 48
+exclude-accounts = []          # never probed, not even on an explicit refresh
 ```
 
 - **Re-read on every tick.** The daemon reads this table at the start of every
@@ -1614,9 +1641,51 @@ sync-server = ""               # a [servers.<name>] to sync with (empty = none)
   fallback: it runs for an account only when the provider API collector cannot
   serve it, at most one run at a time per device, and at most once every 15
   minutes per account.
+- **The fallback exercise** (milestone AL23; Account-Limits-Dashboard.md
+  § "Fallback exercise"). With probability `ratio`, a successful _scheduled_
+  refresh also runs one lower-ranked fallback (the agent-screen or browser
+  collector, each still bound by its own keys above, its pacing and the per-host
+  cap) for the same account, compares the two readings and discards the
+  fallback's: it never reaches the windows or the history. A manual refresh
+  never exercises. `device-class` is the only thing that makes a device a
+  development machine; `ratio` overrides its default, and a value outside
+  `[0, 1]` (or not a number) is reported and resolves to 0. Both are
+  **security-critical** (see "Security-critical keys and the monotonic policy
+  floor"): `device-class` is the ladder `development` < `production`, so a
+  repository's `.agents/config.toml` may only set `production`, and `ratio` is
+  `TrustedScopesOnly`, so a repository's value is ignored and reported.
+  `max-per-day` is an ordinary key (a value that is not a whole number is
+  reported and 12 applies).
+- **Staleness-triggered refresh** (milestone AL25; Account-Limits-Dashboard.md
+  § "Staleness-triggered refresh and the setup-token probe"). With
+  `auto-refresh` on (the default), every tick also refreshes each account whose
+  reading is stale (or that has none) and whose newest window is at least
+  `auto-refresh-after` old, through its quota-free collectors, whether or not
+  `refresh-enabled` is on. A collector is tried again for an account no sooner
+  than `auto-refresh-after`, and backoff, the signed-out stop, pacing and the
+  per-host cap apply. The status call never waits for it; the account shows
+  `refreshing` meanwhile. Both are ordinary keys: they spend no model quota.
+- **The setup-token probe** (milestone AL25). A Claude account that holds only a
+  setup token has no quota-free source, so its active path is one minimal
+  inference request (`max_tokens` 1) whose `anthropic-ratelimit-unified-*`
+  response headers are recorded. It spends quota, so: unattended probes run only
+  when `probe.enabled` resolves true (unset: `false` on a production device,
+  `true` on a development device, by `fallback-exercise.device-class`), the
+  account's newest window is at least `probe.stale-after` old, and fewer than
+  `probe.max-per-day` ran on this device in the last 24 hours; every probe,
+  explicit refreshes included, waits `probe.min-interval` per account and skips
+  the accounts of `probe.exclude-accounts` (`claude:<name>` or a bare name). An
+  explicit refresh (`ah credentials status --refresh`, `refresh-usage`, the
+  WebUI button) may probe even with `enabled = false`. `enabled`,
+  `min-interval`, `stale-after` and `max-per-day` are **security-critical**: a
+  repository may turn `enabled` off but not on, and its values of the other
+  three are ignored and reported; `exclude-accounts` is too, and a repository
+  may only add to it.
 - **Types.** `ah_config_types::account_limits::{AccountLimitsConfig,
-UsageRefreshAliasConfig}` (carried by `credential_storage::CredentialsConfig`),
-  resolved by `AccountLimitsSettings::resolve`; the scheduler reads them through
+UsageRefreshAliasConfig, FallbackExerciseConfig, ProbeConfig}` (carried by
+  `credential_storage::CredentialsConfig`), resolved by
+  `AccountLimitsSettings::resolve` (the exercise keys from every layer through
+  the policy floor by `resolve_fallback_exercise`); the scheduler reads them through
   `ah_rest_server::account_limits::settings`.
 
 ### `[starting-point]` Section
@@ -2217,6 +2286,8 @@ kind = "devcontainer"   # a named sandbox profile; see Sandboxing/Sandbox-Profil
 Catalog keys are written in `snake_case` (`auth_mode`, `api_key`, `api_key_file`, `user_id`) by `ah servers add`; the kebab-case spellings (`auth-mode`, `api-key`, `api-key-file`, `user-id`) are accepted too. `api_key_file` has the same semantics as `[[llm-provider]] api-key-file`: `~` is expanded, surrounding whitespace is trimmed, a missing or unreadable file is an error, and it takes precedence over an inline `api_key`.
 
 `ah servers add <name> <url> --api-key-file <path>` records the reference. `ah servers add <name> <url> --api-key <key>` writes the key inline into a plain config file, but when the user config is a symlink (or sits in a symlinked directory) — i.e. it is managed by dotfiles tooling and may be committed — the key is instead stored in `<config dir>/keys/<name>.apikey` (mode `0600`, directory `0700`; the directory of the link, not of its target) and referenced via `api_key_file`. `ah servers list` never prints key material.
+
+The resident daemon keeps one persistent connection to every enabled entry (`specs/Remote-Mode.md` §3.1). It follows the catalog without a restart: `ah servers add|remove` signal its `servers` config reload, and it also re-reads the file every few seconds, so a hand edit (for example `enabled = false`) takes effect too. `ah servers status [--json]` prints the running daemon's connection to each enabled server — state (`connecting`, `online`, `offline`), protocol, consecutive failures and the last error — over its control socket; it never starts a daemon and never prints key material. With no daemon running it prints `no daemon running: no upstream server connections` and exits 0 (not running is an answer, not an error); it exits non-zero only when a running daemon cannot be asked. `--json` prints one document shape in both cases, `{"daemon": "running", "servers": [<row>, ...]}` or `{"daemon": "not_running", "servers": []}`, where each row is the control socket's `GetServerConnections` row (`name`, `url`, `state`, `protocol`, `stream`, `online_since`, `last_seen`, `probe_rtt_ms`, `consecutive_failures`, `next_retry_ms`, `connects`, `last_failure`, `last_error`; unknown optional fields are omitted).
 
 Flags and mapping:
 

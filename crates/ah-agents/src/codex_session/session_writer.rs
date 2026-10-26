@@ -1911,11 +1911,10 @@ mod tests {
     #[test]
     #[serial_test::parallel(env)]
     fn a_fork_writer_probing_a_stand_in_codex_stamps_its_version() {
-        use std::os::unix::fs::PermissionsExt;
         let temp = tempfile::tempdir().expect("temp dir");
         let codex = temp.path().join("codex");
-        std::fs::write(&codex, "#!/bin/sh\necho 'codex-cli 0.177.0'\n").expect("write codex");
-        std::fs::set_permissions(&codex, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        ah_test_process_tree::write_executable(&codex, "#!/bin/sh\necho 'codex-cli 0.177.0'\n")
+            .expect("write codex");
         let writer = CodexSessionWriter::for_forks_with_installed_version(move || {
             crate::installed_version::version_of_blocking(
                 &codex,

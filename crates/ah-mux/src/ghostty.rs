@@ -30,11 +30,9 @@ impl GhosttyMultiplexer {
     #[instrument]
     pub fn is_available() -> bool {
         debug!("Checking if Ghostty is available");
-        let available = Command::new("ghostty")
-            .arg("--version")
-            .output()
-            .map(|output| output.status.success())
-            .unwrap_or(false);
+        let mut probe = Command::new("ghostty");
+        probe.arg("--version");
+        let available = crate::utils::probe_succeeds(probe);
 
         if available {
             debug!("Ghostty is available");
@@ -81,30 +79,28 @@ impl Multiplexer for GhosttyMultiplexer {
         // Run ghostty --version to get version
         // Output format may vary, e.g., "ghostty 1.0.0", "Ghostty 1.0.0", or just "1.0.0"
         // We extract only the numerical version part
-        std::process::Command::new("ghostty")
-            .arg("--version")
-            .output()
-            .ok()
-            .and_then(|output| {
-                if output.status.success() {
-                    let version_str = String::from_utf8_lossy(&output.stdout);
-                    let trimmed = version_str.trim();
+        let mut probe = std::process::Command::new("ghostty");
+        probe.arg("--version");
+        crate::utils::probe_output(probe).and_then(|output| {
+            if output.status.success() {
+                let version_str = String::from_utf8_lossy(&output.stdout);
+                let trimmed = version_str.trim();
 
-                    // If output contains whitespace, extract the numeric part
-                    // (similar to tilix parsing logic)
-                    if trimmed.contains(char::is_whitespace) {
-                        trimmed
-                            .split_whitespace()
-                            .find(|s| s.chars().next().is_some_and(|c| c.is_numeric()))
-                            .map(|s| s.to_string())
-                    } else {
-                        // If no whitespace, the whole output is likely the version
-                        Some(trimmed.to_string())
-                    }
+                // If output contains whitespace, extract the numeric part
+                // (similar to tilix parsing logic)
+                if trimmed.contains(char::is_whitespace) {
+                    trimmed
+                        .split_whitespace()
+                        .find(|s| s.chars().next().is_some_and(|c| c.is_numeric()))
+                        .map(|s| s.to_string())
                 } else {
-                    None
+                    // If no whitespace, the whole output is likely the version
+                    Some(trimmed.to_string())
                 }
-            })
+            } else {
+                None
+            }
+        })
     }
 
     fn open_window(&self, opts: &WindowOptions) -> Result<WindowId, MuxError> {

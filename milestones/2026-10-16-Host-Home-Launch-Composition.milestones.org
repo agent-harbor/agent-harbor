@@ -5,7 +5,7 @@
   :next_steps: The deferred interactive work: HL7 (ESC reaches the agent), then the rest of HL9 (the viewer status row on a terminal and the direct-launcher flag documentation). HL10 waits until a launch needs an explicit encrypted --account or a daemon-synced account.
   :last_updated: 2026-10-25
   :current_milestone: HL7
-  :executive_summary: HL1-HL6 and HL8 done: arguments after `--` reach all agents verbatim, captured Codex keeps its own login, capture is on by default and reported truthfully, each permission bypass is emitted once and OpenCode's policy model needs a credential, and claude, codex, grok, opencode and amp launch with the host HOME on their own login or a projected stored account that never touches the HOME, while agy keeps its host login and refuses an explicit --account (until HL12). The non-interactive half of HL9 (`ai --ah-lite <agent> -p hi` for all six agents) is verified. Deferred: HL7, HL9's terminal/viewer checks and flag documentation, and HL10. HL11 (from the first fleet matrix) makes one-shot launches fail fast: no mock key reaches OpenAI, codex and agy with no login are refused before they start, agy and amp login prompts stop the launch, and opencode says when it falls back to OpenCode Zen. HL12 (from the second fleet matrix): one-shot launches get no monitor bootstrap, proxy note or TUI injection, so `claude -p` ends after its answer; agy gets stored accounts with the host HOME through a mirrored HOME (explicit --account no longer refused); a one-shot opencode silent for 120 s is stopped and fails.
+  :executive_summary: HL1-HL6 and HL8 done: arguments after `--` reach all agents verbatim, captured Codex keeps its own login, capture is on by default and reported truthfully, each permission bypass is emitted once and OpenCode's policy model needs a credential, and claude, codex, grok, opencode and amp launch with the host HOME on their own login or a projected stored account that never touches the HOME, while agy keeps its host login and refuses an explicit --account (until HL12). The non-interactive half of HL9 (`ai --ah-lite <agent> -p hi` for all six agents) is verified. Deferred: HL7, HL9's terminal/viewer checks and flag documentation, and HL10. HL11 (from the first fleet matrix) makes one-shot launches fail fast: no mock key reaches OpenAI, codex and agy with no login are refused before they start, agy and amp login prompts stop the launch, and opencode says when it falls back to OpenCode Zen. HL12 (from the second fleet matrix): one-shot launches get no monitor bootstrap, proxy note or TUI injection, so `claude -p` ends after its answer; agy gets stored accounts with the host HOME through a mirrored HOME (explicit --account no longer refused); a one-shot opencode silent for 120 s is stopped and fails. HL13 (AGYFIX, from the HL12 pin on a fleet host): `ai` runs agy with `--app_data_dir=antigravity`, which moves agy's token file out of `antigravity-cli`; the projected login is now in every routinely used data root, the pre-launch check follows `--app_data_dir`, and a refused launch releases its projection.
   :END:
 
 * Introduction
@@ -1760,6 +1760,196 @@
     - crates/ah-agents/src/one_shot.rs - Silence verdicts.
     - crates/ah-tui/src/record.rs - Stopping a silent streaming one-shot agent.
     - crates/ah-agents/src/antigravity.rs - Session files under the launch HOME.
+
+*** Outstanding Tasks
+    - None.
+
+** HL13: agy reads the projected stored account in the data root its --app_data_dir selects (AGYFIX, from the HL12 pin on a fleet host)
+   :PROPERTIES:
+   :status: completed
+   :depends_on: HL12
+   :complexity: small
+   :END:
+
+   With the HL12 pin (=d14855afa=) on a fleet host that has no agy login of
+   its own but an active stored agy account in its registry,
+   =ai --ah-lite -p '...' agy= (=ah agy --no-sandbox --working-copy in-place
+   --fs-snapshots disable --home-isolation host -- ... -p '...'=, stdin not a
+   terminal) still failed: agy printed "authentication failed or timed out",
+   then the output watch said "ah: agy has no login on this host; run `agy`
+   once on this host ...". HL12 had been tested with stand-ins only. No new
+   flag, subcommand or environment variable.
+
+   Root cause (reproduced with a real stored agy account and the real
+   agy 1.3.5 on a workstation; the fleet host was not reachable
+   non-interactively, so nothing was read there). Selection, material and the
+   carrier all work: the HL12 projection was chosen without a prompt, agy ran
+   with the mirrored HOME, and with the launch's arguments minus
+   =--app_data_dir= the same launch answered "hi". The account's token had
+   expired five days earlier; agy refreshed it with its built-in OAuth client
+   and wrote the refreshed token back, so the OAuth client that only
+   add/import records (FC8's gap) is not needed here. The fleet host's
+   output is consistent with the projection having happened there too: with
+   no stored account projected and no host login, the pre-launch check
+   refuses before agy starts (HL11), whereas there agy started and printed
+   its own failure, i.e. the check found the projected =antigravity-cli=
+   file (unless that host's keyring answered "unknown", which the check also
+   lets through). What breaks it is =ai=: it runs agy with
+   =--app_data_dir=antigravity= (to share the Antigravity app's
+   conversations), and that flag moves agy's CLI state root, token file
+   included, from =~/.gemini/antigravity-cli= to =~/.gemini/antigravity=.
+   The projection wrote the login only to =antigravity-cli= and the jetski
+   file, and linked the caller's =~/.gemini/antigravity= (which has no login),
+   so agy found none and asked for a browser sign-in. Measured directly on
+   agy 1.3.5 with no session bus: the token only in
+   =antigravity-cli/antigravity-oauth-token= (with or without the jetski file
+   and =GEMINI_DIR=) plus =--app_data_dir=antigravity= gives "Authentication
+   required. Please visit the URL to log in" and, at the end, "error:
+   authentication failed or timed out"; the same token in
+   =antigravity/antigravity-oauth-token= answers. The pre-launch check
+   (HL11/HL12) looked at the =antigravity-cli= file, found the projected
+   login and let the launch start.
+
+   Found while verifying: a host-home agy launch rewrote the caller's
+   =~/.gemini/antigravity-cli/settings.json= (and =cache/onboarding.json=)
+   with Agent Harbor's launch settings, replacing the caller's trusted
+   workspaces and dropping their other keys: with the host login directly,
+   and with a projected account through the mirror's link to the caller's
+   file. The same defect was fixed upstream meanwhile (Q58, =3599081d285=:
+   the adapter seeds only a home Agent Harbor owns and never writes through
+   a link); HL13's own fix for it was dropped in the rebase in favour of
+   that one.
+
+*** Deliverables
+    - [X] The projection writes the login to every data root agy is
+      routinely run in: =antigravity-cli= and the
+      =ah_agents::antigravity::AGY_ALTERNATE_DATA_ROOTS= (=antigravity=, which
+      =ai= and the Antigravity app use, and =antigravity-ide=). They are
+      further mirror paths of agy's credential
+      (=agent_home_credential_mirror_relative_paths=), so the same copy goes to
+      managed homes, host-home projections and remote executors, and a token
+      agy refreshes in any of them is re-imported by the existing
+      freshest-copy rule. In the host-home mirror they are rebuilt as real
+      directories (token file 0600, a fresh keyring marker in each data
+      root's =cache=), the caller's entries in them are linked, and what agy
+      creates there is moved into the caller's HOME at release.
+    - [X] The one-shot pre-launch agy check reads the CLI token file in the
+      data root the launch's =--app_data_dir= selects (also for the host
+      login). A launch with a stored account whose =--app_data_dir= names a
+      data root the account is not placed in is refused before agy starts
+      with a message naming =--app_data_dir= and the data roots that work,
+      and any refused one-shot launch releases its projection at once.
+    - [X] Specs: specs/Credentials-Management.md §"Stored accounts with the
+      host HOME" (data roots), specs/CLI/direct-launchers.md
+      §"One-shot launches fail fast" (the check follows =--app_data_dir=,
+      the refusal), specs/3rd-Party-Agents/AntiGravity.md (the token file
+      moves with the data root; the "projected into antigravity-cli only"
+      limitation narrowed to other =--app_data_dir= values) and
+      specs/Remote-LLM-Proxy-Coverage.md (the same open item).
+    - [X] Separate gap filed:
+      issues/2026-10-25-agy-launches-without-a-native-model-choice-fail-on-the-antigravity-model-default.org
+      (an agy whose settings name no model is given =--model
+      gemini-3.1-pro-high=, which agy 1.3.5 refuses; the native-choice check
+      reads only =antigravity-cli='s settings). The fleet's =ai= settings name
+      a model, so =ai --ah-lite= is not expected to hit it.
+
+*** Verification
+    - Real binaries (agy 1.3.5, the dev-built =ah=, a real stored agy account
+      copied into a scratch =AH_HOME=, a scratch caller HOME with no agy login
+      given as =HOME= and =_AH_TEST_HOME=, no session bus, no SSH variables,
+      stdin =/dev/null=), the exact =ai --ah-lite= launch
+      (=-- --dangerously-skip-permissions --app_data_dir=antigravity -p
+      'Reply with exactly the word: hi'=): before the fix it ends with agy's
+      "error: authentication failed or timed out" and "ah: agy has no login on
+      this host; ..." (exit 1), as on the fleet host; after it agy answers
+      "hi" (exit 0), the account holds the token agy refreshed, the caller's
+      HOME has agy's conversation state in =.gemini/antigravity= and no token
+      file or marker anywhere, the caller's settings in both data roots are
+      byte-identical, and the projection is gone. Without =--app_data_dir= it
+      answers too; =--app_data_dir=custom-root= is refused before agy starts.
+    - test_name: agy_host_home_launch_reaches_the_data_root_app_data_dir_selects
+      description: Through `ah agy ... --home-isolation host [--account] -- --dangerously-skip-permissions --app_data_dir[=| ]antigravity -p hi`, stdin not a terminal, no D-Bus session bus, one stored account and no host login: the launch succeeds, the stand-in agy (which now honours `--app_data_dir`) reads the account from its data root's token file with that root's marker, the caller's settings in both roots are unchanged, the caller gains no agy login, agy's state in its data root reaches the caller's, the rotated token is re-imported and the projection is gone; `--app_data_dir=custom-root` is refused before agy starts with the message naming `--app_data_dir`, and the projection is gone.
+      file: crates/ah-command-trace-e2e-tests/tests/host_home_credential_capture.rs
+      status: passing 2026-10-25 (rerun after the rebase, see below); fails with the alternate data roots removed from agy's mirror paths (the token file in agy's data root is empty and nothing is re-imported), and with the release on a refused launch removed (the projection is left behind)
+    - test_name: agy_data_root_follows_app_data_dir
+      description: The last `--app_data_dir` (Q58's parser and lexical placement) selects the app data directory (default `.gemini/antigravity-cli`); which are projected (not an absolute or out-of-HOME value); the CLI token file follows it while the jetski file does not.
+      file: crates/ah-agents/src/antigravity.rs
+      status: passing 2026-10-25
+    - Updated for the new paths: =antigravity_keyring_markers_are_created_and_refreshed=
+      (crates/ah-agents/src/antigravity.rs, four markers),
+      =agent_home_credential_paths_for_agy_and_unchanged_for_other_agents=,
+      the remote agy credential-files test and HL6's
+      =host_home_account_projection_covers_agy_opencode_amp=
+      (crates/ah-cli/src/agent/start_tests.rs: the alternate data roots'
+      token files are projected and sent). HL12's
+      =agy_host_home_launch_projects_a_stored_account_when_the_host_has_no_login=
+      passes unchanged with the stand-in's new =--app_data_dir= handling.
+
+*** Implementation Details
+    Run: =just test-rust-package-focused ah-command-trace-e2e-tests agy_host_home_launch_=,
+    =just test-rust-package-focused ah-agents antigravity::= and
+    =just test-rust-package-focused ah-cli agy=.
+
+    - =crates/ah-agents/src/antigravity.rs=: =AGY_DEFAULT_DATA_ROOT=,
+      =AGY_ALTERNATE_DATA_ROOTS=, =projected_data_roots=,
+      =projected_cli_token_relative_paths=, =selected_data_root=,
+      =data_root_is_projected=, =AgyCredentialLocations::with_data_root=,
+      =one_shot_unprojected_data_root_refusal= (on Q58's
+      =app_data_dir_values= / =app_data_dir_under_home=); markers in each
+      alternate data root.
+    - =crates/ah-cli/src/agent/start.rs=: the alternate data roots' token
+      files as agy mirror paths; the pre-launch check follows
+      =--app_data_dir=; a refused one-shot launch releases its projection.
+    - =crates/ah-cli/src/agent/start_host_home_projection.rs=:
+      =agy_rebuilt_dirs= covers every projected data root;
+      =unlink_agy_own_entries= (before the login is written and before the
+      mirror is built); the state return covers every rebuilt directory but
+      the caches.
+    - The operator's real =~/.gemini= on the workstation was written by the
+      first (pre-fix) reproduction runs, because a host-home launch's caller
+      HOME is the passwd home, not =$HOME=: the conversation state and the
+      empty data-root files they created were removed and
+      =antigravity-cli/settings.json= was restored from the dotfiles copy;
+      =agy.log=, =conversation_summaries.db= and =cache/onboarding.json= keep
+      that run's updates. Later runs set =_AH_TEST_HOME=. No token file or
+      keyring entry of the operator was written.
+    - Package suites (2026-10-25/26, =just test-rust-package <crate>= in the
+      dev shell, =CARGO_BUILD_JOBS=8=, =--test-threads 8=): ah-agents
+      1801/1803 before the rebase (the two known =sandbox_integration=
+      tests; =antigravity::= 26/26 after it). After the rebase onto
+      =7a14e736cd5=: ah-command-trace-e2e-tests 85/86, the failure being
+      =amp_launch_reports_capture_capability_truthfully= (failing on the
+      HL12 baseline too); ah-cli focused =agy= 32/33, =host_home_= 7/7,
+      =held_placeholder= 15/15; ah-cli 5122/5178. Of the 56 ah-cli failures,
+      52 are in the families classified under HL4, HL5, HL8, HL11 and HL12
+      (live anti-halting, ZFS =branch_exec=, AgentHarborFS interpose, SSH
+      remote-agent matrix, launched sub-session notifications, review detach,
+      =review_recursive_executable=, single-user executor, VM recipe,
+      milestone-lint docs, =background_proc_cli=, =branch_view_live_ah_state=,
+      =chat_history_backfill_outcomes_e2e=, =complete_rest_m18_cli=,
+      session-recording, session-new, task-scenario, unsandboxed-stop). Of the
+      other four, =held_login_custody_e2e::an_agy_login_pushed_from_a_device_is_served_by_the_proxy_host=
+      ("the missing client is named, not a rejection": the proxy says
+      =oauth_client_unavailable= as a rejection) and
+      =browser_profile_email_names_accepted_everywhere= (backfill fails) also
+      fail alone on the baseline =7a14e736cd5=;
+      =sandbox_keeps_symlink_git_dir_isolated= passes alone; and
+      =test_cli_renews_oss_session_with_refresh_token= passes 2 of 3 alone
+      (the HL12 flake). Clippy (=-D warnings=, all targets) on ah-agents,
+      ah-cli and ah-command-trace-e2e-tests and rustfmt are clean.
+    - Unverified: the fleet host itself (its agy build, its settings, its
+      registry entry and launch log were not read: no non-interactive SSH
+      access); that agy 1.4.x reads its login from the selected data root in
+      the same way and honours a keyring marker in an alternate data root's
+      =cache= (inferred from the cache moving with the root; with no session
+      bus, as on the fleet hosts' SSH sessions, the keyring is skipped
+      anyway); a host with a working keyring. The next FC9 matrix run
+      re-checks these.
+
+*** Key Source Files
+    - crates/ah-agents/src/antigravity.rs - Data roots, the data-root-aware login locations.
+    - crates/ah-cli/src/agent/start.rs - agy mirror paths, the pre-launch check, release on refusal.
+    - crates/ah-cli/src/agent/start_host_home_projection.rs - The mirror's data roots.
 
 *** Outstanding Tasks
     - None.

@@ -385,7 +385,8 @@ fn test_agent_screen_parsers_read_every_known_variant() {
         changed,
         VariantError::Parse {
             variant: "tui_model_usage_v1",
-            class: ah_account_limits::variants::FieldClass::MissingField
+            class: ah_account_limits::variants::FieldClass::MissingField,
+            field: None,
         }
     );
 

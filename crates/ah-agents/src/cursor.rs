@@ -2471,29 +2471,6 @@ mod tests {
     #[test]
     #[serial_test::parallel(env)]
     fn test_cursor_token_lookup_never_logs_token_material() {
-        use std::io;
-        use std::sync::{Arc, Mutex};
-        use tracing_subscriber::fmt::MakeWriter;
-
-        #[derive(Clone, Default)]
-        struct SharedLog(Arc<Mutex<Vec<u8>>>);
-        struct SharedLogWriter(Arc<Mutex<Vec<u8>>>);
-        impl<'a> MakeWriter<'a> for SharedLog {
-            type Writer = SharedLogWriter;
-            fn make_writer(&'a self) -> Self::Writer {
-                SharedLogWriter(Arc::clone(&self.0))
-            }
-        }
-        impl io::Write for SharedLogWriter {
-            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-                self.0.lock().expect("log lock").extend_from_slice(buf);
-                Ok(buf.len())
-            }
-            fn flush(&mut self) -> io::Result<()> {
-                Ok(())
-            }
-        }
-
         // Invented tokens. The short one is under 20 bytes, which the old
         // prefix/suffix slicing could not handle.
         let cases = [
@@ -2532,25 +2509,16 @@ mod tests {
             .expect("insert invented token");
             drop(conn);
 
-            let logs = SharedLog::default();
-            let subscriber = tracing_subscriber::fmt()
-                .with_max_level(tracing::Level::TRACE)
-                .with_writer(logs.clone())
-                .without_time()
-                .with_ansi(false)
-                .finish();
-            let found = tracing::subscriber::with_default(subscriber, || {
-                CursorAgent::cursor_login_token_for_home(home.path())
-            })
-            .expect("lookup");
+            let logs = crate::test_support::CapturedLogs::start(tracing::Level::TRACE);
+            let found = CursorAgent::cursor_login_token_for_home(home.path()).expect("lookup");
             assert_eq!(
                 found.as_deref(),
                 Some(token),
                 "{key}: the token is returned"
             );
 
-            let log =
-                String::from_utf8(logs.0.lock().expect("log lock").clone()).expect("utf-8 log");
+            let log = logs.contents();
+            drop(logs);
             assert!(log.contains(message), "{key}: the lookup was logged");
             assert!(
                 log.contains(&format!("length={}", token.len())),

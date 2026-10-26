@@ -1,4 +1,4 @@
-3519
+3545
 "Fran\xE7ois"
 "fa\xE7ade"
 AAAAC
@@ -100,6 +100,7 @@ CDLL
 CHACHA
 CHANGEDSINCE
 CHLD
+CKPT
 CLOEXEC
 CLOUDHV
 CLSCTX
@@ -150,6 +151,8 @@ DACL
 DALL
 DATAGRAM
 DATAW
+DBCONFIG
+DBISO
 DBSC
 DCOM
 DDTHHMMSS
@@ -285,6 +288,7 @@ Frontmatter
 Futhermore
 GARM
 GBRP
+GENAI
 GETFL
 GETINFO
 GETLK
@@ -299,6 +303,8 @@ GOPROXY
 GOSTI
 GPUI
 GROQ
+GSSAPI
+GSSENC
 GUIs
 Gbps
 Genspark
@@ -352,6 +358,7 @@ IPBT
 IPPROTO
 IPSW
 IREAD
+ITPM
 IWRITE
 Ilib
 Imagen
@@ -512,6 +519,7 @@ OPENROUTER
 OPFS
 OSID
 OSVM
+OTPM
 OUTOFMEMORY
 OVMF
 Ollama
@@ -536,6 +544,7 @@ PGDATA
 PGDATABASE
 PGHOST
 PGID
+PGOPTIONS
 PGPASSWORD
 PGPORT
 PGRP
@@ -691,6 +700,7 @@ SQLWAL
 SRUN
 SSHFS
 SSLEEP
+SSPI
 SSTOP
 STACKFRAME
 STARTTLS
@@ -790,6 +800,7 @@ UCRT
 UDID
 UDZO
 UEFI
+UESCAPE
 UIDVALIDITY
 UILIMIT
 UIPC
@@ -823,6 +834,7 @@ VAAPI
 VCPUS
 VCROOT
 VDOM
+VERTEXAI
 VFIO
 VFORK
 VHDX
@@ -886,6 +898,7 @@ Xqpgv
 Xwayland
 YXNXRXTGP
 YYYYMMDDTHHMMSSZ
+Yyqf
 ZDOTDIR
 Zameer
 Zaqar
@@ -1252,6 +1265,7 @@ compgen
 compiletests
 compinit
 condvar
+confi
 configmap
 configurator
 configurer
@@ -1289,6 +1303,7 @@ createfilew
 createrepo
 createrole
 creds
+credstore
 critcmp
 crosshairs
 crossread
@@ -1328,6 +1343,7 @@ datetime
 datname
 daytona
 dbghelp
+dblink
 dbname
 dbus
 dealias
@@ -1895,6 +1911,7 @@ kevent
 kevents
 kexec
 kexts
+keyctl
 keygrip
 keyid
 keymap
@@ -2242,6 +2259,7 @@ newwin
 newword
 nexe
 nextest
+nextval
 nfpm
 nftables
 nimcache
@@ -2358,6 +2376,7 @@ openhands
 openprocess
 openpt
 openpty
+openshell
 openstackclient
 openstacksdk
 openzfsonosx
@@ -2420,6 +2439,7 @@ pathlib
 pathspec
 pathspecs
 pbzx
+pcrs
 pdpe
 peekable
 peft
@@ -2528,6 +2548,8 @@ procs
 productbuild
 productionizes
 progname
+prolite
+promax
 prometheuscommunity
 promptingguide
 promtail
@@ -2611,6 +2633,7 @@ rdbg
 rdev
 rdisk
 readahead
+readback
 readdirchangesw
 readelf
 readlines
@@ -2852,6 +2875,7 @@ setshortname
 setsid
 setsockopt
 setuid
+setval
 setxattr
 severalfold
 sgamp
@@ -3120,6 +3144,7 @@ tlsv
 tmpfiles
 tmpfs
 tmuxinator
+tokeninfo
 tokenisation
 tokenise
 tokenised
@@ -3136,6 +3161,7 @@ topnav
 touchpoint
 touchpoints
 tpmdev
+tpmrm
 tpmstate
 tqdm
 tracee

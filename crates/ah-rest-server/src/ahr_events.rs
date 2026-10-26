@@ -633,6 +633,45 @@ impl AhrEventWriterRegistry {
         }
     }
 
+    /// The bytes of a session's `events.ahr`, `None` when it has none.
+    ///
+    /// Read under the session's events lock after flushing its cached
+    /// writer, so the copy ends at a block boundary: every block a writer
+    /// had buffered is in it, and no append lands half-way through it. Not
+    /// gated on the storage policy: an uploaded recording
+    /// ([`Self::write_raw_record`]) is stored whatever the policy says.
+    pub fn read_session_file(&self, session_id: &str) -> Result<Option<Vec<u8>>> {
+        anyhow::ensure!(
+            is_safe_session_id_component(session_id),
+            "refusing to read AHR events for unsafe session_id"
+        );
+        // Checked before locking, which would create the session's directory:
+        // a read never creates anything. A writer that has not flushed its
+        // first block has not created the file yet either.
+        let has_writer = self.writers.lock().is_ok_and(|writers| writers.contains_key(session_id));
+        if !has_writer && !events_ahr_path(&self.recordings_dir, session_id).exists() {
+            return Ok(None);
+        }
+        let _file_lock = self.lock_session_events(session_id)?;
+        if let Ok(writers) = self.writers.lock() {
+            if let Some(cached) = writers.get(session_id) {
+                if let Ok(mut writer) = cached.writer.lock() {
+                    writer.flush_current_block().with_context(|| {
+                        format!("flushing the AHR writer of session {session_id}")
+                    })?;
+                }
+            }
+        }
+        let events_path = events_ahr_path(&self.recordings_dir, session_id);
+        match std::fs::read(&events_path) {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => {
+                Err(anyhow::Error::new(error).context(format!("reading {}", events_path.display())))
+            }
+        }
+    }
+
     /// Empty a session's `events.ahr` so its recording can be uploaded again
     /// from the first frame (Fleet-Session-Archive.md §3, "The key": a
     /// re-import truncates the recording).

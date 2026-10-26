@@ -862,6 +862,8 @@ This differs from Grok runtime precedence intentionally: AH discovery favors exp
 
 #### Credential reload behavior (Fault-Injection matrix)
 
+The vanilla measurement of every pinned version (its own configuration and `auth.json`, `HTTPS_PROXY` routing), method by method, is in [§ Credential switching](#credential-switching); this subsection records the legacy probe.
+
 M18 added `grok` to `scripts/probe_agent_credential_reload.py`,
 `just probe-agent-credential-reload-all`, and `just probe-agent-fault-matrix`. The focused probe
 seeds `$GROK_HOME/auth.json` with an xAI OAuth bearer in Grok's native provider-entry shape, routes
@@ -899,6 +901,39 @@ Per [Credentials Management §AH-managed agent homes](../Credentials-Management.
 | `GROK_AUTH_EARLY_INVALIDATION_SECS`        | Proactive refresh window (default 300)     |
 
 ---
+
+### Credential switching
+
+Cross-agent design, methods M1-M6 and the decision rules: [Credential-Switching.md](Credential-Switching.md) (ACS-AREQ1); protocol and record format: [Credential-Switching-Measurement.md](Credential-Switching-Measurement.md).
+
+**Native login rewritten:** `~/.grok/auth.json` (the `https://auth.x.ai::<client-id>` entry). **Routing:** `HTTPS_PROXY` + `SSL_CERT_FILE`. **Sessions:** `grok -p` and the TUI. grok sends a parallel title request (`/v1/responses`) and a status-line request beside the turn (`/v1/chat/completions`); the probe answers both and holds the turn's own request.
+
+Measured with `just probe-agent-credential-switch-versions` (every pinned version) and `just probe-agent-credential-switch-methods` (the default version and the versions installed on the measuring host); records in `agent-credential-switching/grok.jsonl`. Cells: the account the retries carried (`B` = the new login; "kept A (n retries)" = every retry carried the old one), or for _next turn_ the account of the session's next turn after the switch; "turn failed" when the agent gave up the turn; in parentheses what else the run showed (a refresh grant, a revocation). Faults are the agent's retryable status, `401`, and none (next turn).
+
+| Versions        | native-file, 503   | native-file, 401   | native-file, next turn |
+| --------------- | ------------------ | ------------------ | ---------------------- |
+| 0.2.82          | kept A (4 retries) | B on the 1st retry | not measured           |
+| 1.0.44 – 1.0.52 | kept A (4 retries) | B on the 1st retry | kept A                 |
+
+| Versions        | second-session-login, 503 | second-session-login, 401 | second-session-login, next turn | programmatic, 503  | programmatic, 401  | programmatic, next turn | ui-login, 503      | ui-login, 401                                 |
+| --------------- | ------------------------- | ------------------------- | ------------------------------- | ------------------ | ------------------ | ----------------------- | ------------------ | --------------------------------------------- |
+| 0.2.82          | kept A (4 retries)        | B on the 1st retry        | not measured                    | kept A (4 retries) | B on the 1st retry | not measured            | not measured       | not measured                                  |
+| 1.0.46 – 1.0.52 | kept A (4 retries)        | B on the 1st retry        | kept A                          | kept A (4 retries) | B on the 1st retry | kept A                  | kept A (4 retries) | kept A (3 retries), turn failed (refreshed A) |
+
+Measured 2026-10-26.
+
+**What the runs show:**
+
+- No version re-reads `auth.json` for a retry of a `503`, nor for the next turn, whether the file is renamed over or rewritten in place. grok's bundled user guide says it picks up a changed `auth.json` on the next API call; no measured run showed it (Credential-Switching.md Q2).
+- A `401` makes grok reload its login; the first retry carries the new account. With the file unchanged (the UI-login runs), the same `401` makes grok refresh the old login.
+- **Second-session login** (`grok login --device-auth`): completes against the fake endpoints ("Signed in as …"); the running session then behaves as for a rewritten file.
+- **Programmatic** (the documented external auth provider, `GROK_AUTH_PROVIDER_COMMAND`, not vanilla): grok runs it at start and again after a `401`, so the new account is used after a `401` only.
+- **UI login** (`/login` while the turn is pending): the sign-in screen opens over the pending turn ("A browser window will open … Paste your token here"); a pasted code did not complete a login against the fake endpoints, so completing it needs a real account.
+- grok 0.2.82 (the dev shell's, outside the window) runs headless, but its TUI stops at "A subscription is required" with the probe's fake account, so its next-turn cells are not measured.
+
+**Selected strategy:** Every measured version: **M1′** (rewrite the file, answer `401`) in the pending turn and after.
+
+**Needs a real test account:** The browser sign-in of `/login` and `grok login`; whether the documented `auth.json` watcher reacts to a real `grok login` write.
 
 ### API Endpoint Overrides (LLM API Proxy)
 

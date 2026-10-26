@@ -46,9 +46,12 @@ import type {
   AccountLimits,
   AccountLimitsList,
   AccountLimitsRefreshAccepted,
+  AccountLastRefresh,
   AccountLimitsRefreshFinished,
+  AccountLimitsRefreshRecorded,
   AccountLimitsRefreshRefused,
   AccountLimitsRefreshStarted,
+  AccountLimitsSyncStatus,
   CredentialLimitsSummary,
 } from '@agent-harbor/rest-client';
 
@@ -86,16 +89,90 @@ export interface AccountLimitsState {
   accounts: AccountLimits[];
   /** `server now_ms - local Date.now()` when the newest list or event arrived. */
   clockOffsetMs: number;
+  /** The device daemon's server synchronization (AL16), when it reports one. */
+  syncStatus?: AccountLimitsSyncStatus;
+  /**
+   * The refreshes this page saw start and not yet finish, by account, then by
+   * `refresh_id`, with their start (server ms; AL26). Two runs of one account
+   * can overlap (an operator's refresh and the daemon's stale turn), so the
+   * card's mark goes only when the last of them finishes. A fresh list resets
+   * it: the list's `refreshing` is the server's own account of what runs.
+   */
+  refreshRuns?: Readonly<Record<string, Readonly<Record<string, number>>>>;
 }
 
 /** The state of a freshly received list (`GET` or the SSE `snapshot`). */
 export function stateFromList(list: AccountLimitsList, receivedAtMs: number): AccountLimitsState {
-  return { accounts: list.accounts, clockOffsetMs: list.now_ms - receivedAtMs };
+  return {
+    accounts: list.accounts,
+    clockOffsetMs: list.now_ms - receivedAtMs,
+    ...(list.sync_status ? { syncStatus: list.sync_status } : {}),
+  };
 }
 
 /** The server's time now, from this browser's clock and the recorded offset. */
 export function serverNowMs(state: AccountLimitsState, localNowMs: number): number {
   return localNowMs + state.clockOffsetMs;
+}
+
+/** Apply an SSE `sync_status` (AL16): the daemon's synchronization state. */
+export function applySyncStatus(
+  state: AccountLimitsState,
+  status: AccountLimitsSyncStatus,
+): AccountLimitsState {
+  return { ...state, syncStatus: status };
+}
+
+/** The header line saying where the merged state comes from (AL16). */
+export interface SyncLineModel {
+  /** `ok` (merged from the server), `warning` (unreachable), `muted` (local or connecting). */
+  tone: 'ok' | 'warning' | 'muted';
+  text: string;
+}
+
+/**
+ * The dashboard's sync line (spec § WebUI dashboard, "Sync status"): "Merged
+ * from server hub, last sync 12s ago", "Server hub unreachable since 13:02 —
+ * showing this device's data", or "This device's data only (no sync
+ * server)". `null` without a status (a server, an older daemon). The CLI
+ * prints the same sentences (`ah credentials status`).
+ */
+export function toSyncLine(
+  status: AccountLimitsSyncStatus | undefined,
+  nowMs: number,
+  clock: ClockFormat = {},
+): SyncLineModel | null {
+  if (!status) return null;
+  const server = status.server ?? '?';
+  switch (status.state) {
+    case 'local':
+      return { tone: 'muted', text: "This device's data only (no sync server)" };
+    case 'connected': {
+      const last =
+        status.last_sync_at_ms === undefined
+          ? ''
+          : `, last sync ${formatAge(Math.max(0, nowMs - status.last_sync_at_ms))}`;
+      return { tone: 'ok', text: `Merged from server ${server}${last}` };
+    }
+    case 'unreachable': {
+      const since =
+        status.unreachable_since_ms === undefined
+          ? ''
+          : ` since ${formatClockTime(status.unreachable_since_ms, nowMs, clock)}`;
+      const reason =
+        status.reason === 'device_identity_required'
+          ? " (it refused this device's credential)"
+          : status.reason === 'not_configured'
+            ? ' (not in the [servers] catalog)'
+            : '';
+      return {
+        tone: 'warning',
+        text: `Server ${server} unreachable${since}${reason} — showing this device's data`,
+      };
+    }
+    default:
+      return { tone: 'muted', text: `Connecting to server ${server} — showing this device's data` };
+  }
 }
 
 /** What applying an SSE update did. */
@@ -133,7 +210,7 @@ export function applyWindowUpdated(
   const accounts = state.accounts.slice();
   accounts[index] = { ...account, availability: update.availability, windows };
   return {
-    state: { accounts, clockOffsetMs: update.now_ms - receivedAtMs },
+    state: { ...state, accounts, clockOffsetMs: update.now_ms - receivedAtMs },
     applied: true,
   };
 }
@@ -159,9 +236,125 @@ export function applyCredentialsUpdated(
     ...(update.credential_summary ? { credential_summary: update.credential_summary } : {}),
   };
   return {
-    state: { accounts, clockOffsetMs: update.now_ms - receivedAtMs },
+    state: { ...state, accounts, clockOffsetMs: update.now_ms - receivedAtMs },
     applied: true,
   };
+}
+
+// =============================================================================
+// Live refresh activity (AL26; spec § "The fallback chain of an active
+// refresh", "The WebUI refreshes live")
+// =============================================================================
+//
+// The daemon's stale turn is the page's auto-refresh: the page never asks
+// for a refresh on its own (a POST is an operator's refresh, outside AL25's
+// unattended bounds). It follows every refresh from the stream instead:
+// `refresh_started` marks the account as refreshing, `refresh_finished`
+// clears the mark, and `refresh_recorded` replaces its last refresh and last
+// fallback. Each returns a new state; the input is not modified.
+
+/** Replace one account of `state` by `change(account)`; unknown accounts are not applied. */
+function withAccount(
+  state: AccountLimitsState,
+  accountId: string,
+  change: (account: AccountLimits) => AccountLimits,
+): UpdateResult {
+  const index = state.accounts.findIndex(account => account.account_id === accountId);
+  if (index < 0) return { state, applied: false };
+  const accounts = state.accounts.slice();
+  accounts[index] = change(state.accounts[index]!);
+  return { state: { ...state, accounts }, applied: true };
+}
+
+/** `state` with account `accountId`'s open refresh runs replaced by `runs`. */
+function withRefreshRuns(
+  state: AccountLimitsState,
+  accountId: string,
+  runs: Readonly<Record<string, number>>,
+): AccountLimitsState {
+  const { [accountId]: _previous, ...others } = state.refreshRuns ?? {};
+  const refreshRuns = Object.keys(runs).length > 0 ? { ...others, [accountId]: runs } : others;
+  return { ...state, refreshRuns };
+}
+
+/**
+ * The stream's `refresh_started`, of any refresh (an operator's or the
+ * daemon's own): the card shows "Refreshing… (started 4s ago)" at once. A
+ * mark that started earlier is kept (the server serves the earliest run).
+ * The run is remembered by its `refresh_id` until its `refresh_finished`.
+ */
+export function applyRefreshActivityStarted(
+  state: AccountLimitsState,
+  event: AccountLimitsRefreshStarted,
+): UpdateResult {
+  const result = withAccount(state, event.account_id, account => {
+    if (account.refreshing && account.refreshing.started_at_ms <= event.now_ms) return account;
+    return {
+      ...account,
+      refreshing: {
+        started_at_ms: event.now_ms,
+        ...(event.collector !== undefined ? { collector: event.collector } : {}),
+        trigger: event.trigger ?? 'manual',
+      },
+    };
+  });
+  if (!result.applied) return result;
+  const runs = {
+    ...(state.refreshRuns?.[event.account_id] ?? {}),
+    [event.refresh_id]: event.now_ms,
+  };
+  return { state: withRefreshRuns(result.state, event.account_id, runs), applied: true };
+}
+
+/**
+ * The stream's `refresh_finished`: the run ended, so the card's mark goes,
+ * unless another run of the account that this page saw start is still open
+ * (an operator's refresh overlapping the daemon's stale turn); the mark then
+ * shows the earliest open run's start. The next path of a fallback chain
+ * announces itself with its own `refresh_started`. The windows it read
+ * arrive as `window_updated`.
+ */
+export function applyRefreshActivityFinished(
+  state: AccountLimitsState,
+  event: AccountLimitsRefreshFinished,
+): UpdateResult {
+  const { [event.refresh_id]: _ended, ...open } = state.refreshRuns?.[event.account_id] ?? {};
+  const earliest = Object.values(open).reduce<number | null>(
+    (min, started) => (min === null || started < min ? started : min),
+    null,
+  );
+  const result = withAccount(state, event.account_id, account => {
+    if (account.refreshing === undefined) return account;
+    if (earliest !== null) {
+      return { ...account, refreshing: { ...account.refreshing, started_at_ms: earliest } };
+    }
+    const { refreshing: _done, ...rest } = account;
+    return rest;
+  });
+  if (!result.applied) return result;
+  return { state: withRefreshRuns(result.state, event.account_id, open), applied: true };
+}
+
+/** The stream's `refresh_recorded`: the account's last refresh and last fallback. */
+export function applyRefreshRecorded(
+  state: AccountLimitsState,
+  event: AccountLimitsRefreshRecorded,
+  receivedAtMs: number,
+): UpdateResult {
+  const result = withAccount(state, event.account_id, account => {
+    const { last_fallback: _previous, ...rest } = account;
+    return {
+      ...rest,
+      last_refresh: event.last_refresh,
+      ...(event.last_fallback ? { last_fallback: event.last_fallback } : {}),
+    };
+  });
+  return result.applied
+    ? {
+        state: { ...result.state, clockOffsetMs: event.now_ms - receivedAtMs },
+        applied: true,
+      }
+    : result;
 }
 
 // =============================================================================
@@ -617,6 +810,28 @@ export interface AccountCardModel {
   /** Collector problems: `Backoff until 14:20 (provider throttled)`. */
   collectorNotes: string[];
   /**
+   * A refresh in flight (AL25): `Refreshing… (started 12s ago)`; `null` when
+   * none runs. The stored reading stays on the card meanwhile.
+   */
+  refreshing: string | null;
+  /**
+   * The account's last refresh (AL26): which path served it and what the
+   * paths before it answered; `null` until a refresh ran in this daemon (and
+   * always from a server).
+   */
+  lastRefresh: RefreshRecordModel | null;
+  /**
+   * The account's most recent refresh that fell back (AL26), when it is not
+   * the last refresh itself; `null` otherwise.
+   */
+  lastFallback: RefreshRecordModel | null;
+  /**
+   * How a setup-token account is kept current (AL25): by a bounded one-token
+   * probe, where an OAuth login would be refreshed for free; `null` for any
+   * other credential.
+   */
+  refreshNote: string | null;
+  /**
    * The Refresh button and its outcome (AL11b); `null` for an account with no
    * limit source, which no refresh can read.
    */
@@ -638,6 +853,8 @@ export interface DashboardModel {
   totalAccounts: number;
   shownAccounts: number;
   providers: Array<{ provider: string; label: string }>;
+  /** Where the merged state comes from (AL16); `null` without a sync status. */
+  syncLine: SyncLineModel | null;
 }
 
 /** Options of {@link toAccountCardModel} and {@link toDashboardModel}. */
@@ -645,6 +862,8 @@ export interface RenderOptions {
   clock?: ClockFormat;
   /** Each account's manual refresh, as the page tracks it (AL11b). */
   refreshStates?: RefreshStates;
+  /** The daemon's server synchronization (AL16). */
+  syncStatus?: AccountLimitsSyncStatus;
 }
 
 const WINDOW_KIND_ORDER = [
@@ -989,7 +1208,100 @@ export function collectorNote(
   }
   if (outcome === 'drift') return 'Collector needs update (drift)';
   if (outcome && outcome !== 'ok') return `Collector: ${reason}`;
+  // AL23: a fallback whose last three or more exercises in a row disagreed
+  // with the primary collector's reading.
+  if (collector.disagrees_with) {
+    return `${collector.collector}: disagrees with ${collector.disagrees_with}`;
+  }
   return null;
+}
+
+/** One path of a refresh record, for the card's details (AL26; AL-WEBUI-DENSE's rows). */
+export interface RefreshAttemptModel {
+  collector: string;
+  /** `provider API`, `browser`, `agent output`, `proxy` (the setup-token probe). */
+  sourceLabel: string;
+  /** The outcome in words (`ok`, `error`, `provider throttled`, …). */
+  outcomeLabel: string;
+  /** The failure's fixed code (`status_5xx`), never a message. */
+  errorCode: string | null;
+  /** False for a path passed over (backing off or stopped after a failure). */
+  called: boolean;
+}
+
+/**
+ * An account's last refresh or last fallback, as the card shows it (AL26;
+ * spec § "The fallback chain of an active refresh", "The record of a
+ * refresh"): which path served, and what the paths before it answered.
+ */
+export interface RefreshRecordModel {
+  /** `Last refresh 2m ago via browser, after provider API: error (status_5xx)`. */
+  text: string;
+  /** `ok` when a path served, `warning` when none did. */
+  tone: 'ok' | 'warning';
+  /** The serving path's source label, or `null` when none served. */
+  source: string | null;
+  /** The serving collector, or `null`. */
+  servedBy: string | null;
+  fellBack: boolean;
+  /** `scheduled`, `stale` or `manual`. */
+  trigger: string;
+  finishedAtMs: number;
+  attempts: RefreshAttemptModel[];
+}
+
+function attemptOutcomeLabel(outcome: string): string {
+  return outcome === 'ok' ? 'ok' : (COLLECTOR_OUTCOME_LABELS[outcome] ?? outcome);
+}
+
+/** What a path answered, in words: `provider API: error (status_5xx)`. */
+function attemptPhrase(attempt: RefreshAttemptModel): string {
+  const code = attempt.errorCode ? ` (${attempt.errorCode})` : '';
+  const passed = attempt.called ? '' : ', passed over';
+  return `${attempt.sourceLabel}: ${attempt.outcomeLabel}${code}${passed}`;
+}
+
+/**
+ * The card's model of a refresh record (`label` is `Last refresh` or `Last
+ * fallback`). Only identifiers, outcomes, codes and times are copied.
+ */
+export function toRefreshRecordModel(
+  record: AccountLastRefresh,
+  label: string,
+  nowMs: number,
+): RefreshRecordModel {
+  const attempts: RefreshAttemptModel[] = record.attempts.map(attempt => ({
+    collector: attempt.collector,
+    sourceLabel: sourceLabel(attempt.source),
+    outcomeLabel: attemptOutcomeLabel(attempt.outcome),
+    errorCode: attempt.error_code ?? null,
+    called: attempt.called,
+  }));
+  const age = formatAge(Math.max(0, nowMs - record.finished_at_ms));
+  const served = record.served_by !== undefined && record.source !== undefined;
+  const source = served ? sourceLabel(record.source!) : null;
+  // The paths before the one that served: what the fallback was taken for.
+  const servedIndex = served
+    ? attempts.findIndex(attempt => attempt.called && attempt.collector === record.served_by)
+    : -1;
+  const before = (servedIndex >= 0 ? attempts.slice(0, servedIndex) : attempts).map(attemptPhrase);
+  let text: string;
+  if (served) {
+    text = `${label} ${age} via ${source}`;
+    if (record.fell_back && before.length > 0) text += `, after ${before.join('; ')}`;
+  } else {
+    text = `${label} ${age}: no path served (${before.join('; ') || attemptOutcomeLabel(record.outcome)})`;
+  }
+  return {
+    text,
+    tone: served ? 'ok' : 'warning',
+    source,
+    servedBy: record.served_by ?? null,
+    fellBack: record.fell_back,
+    trigger: record.trigger,
+    finishedAtMs: record.finished_at_ms,
+    attempts,
+  };
 }
 
 /** Build the card of `account` at `nowMs`. Copies only whitelisted fields. */
@@ -1046,6 +1358,22 @@ export function toAccountCardModel(
     credential: devices[0] ?? null,
     otherDevices: devices.slice(1),
     collectorNotes,
+    refreshing:
+      account.refreshing === undefined
+        ? null
+        : `Refreshing… (started ${formatAge(Math.max(0, nowMs - account.refreshing.started_at_ms))})`,
+    lastRefresh: account.last_refresh
+      ? toRefreshRecordModel(account.last_refresh, 'Last refresh', nowMs)
+      : null,
+    lastFallback:
+      account.last_fallback &&
+      !(
+        account.last_refresh?.fell_back &&
+        account.last_refresh.finished_at_ms === account.last_fallback.finished_at_ms
+      )
+        ? toRefreshRecordModel(account.last_fallback, 'Last fallback', nowMs)
+        : null,
+    refreshNote: isSetupToken(account) ? SETUP_TOKEN_REFRESH_NOTE : null,
     refresh: account.no_limit_source
       ? null
       : toRefreshButtonModel(
@@ -1099,6 +1427,7 @@ export function toDashboardModel(
     totalAccounts: accounts.length,
     shownAccounts: shown.length,
     providers: providerOptions(accounts),
+    syncLine: toSyncLine(options.syncStatus, nowMs, options.clock),
   };
 }
 
@@ -1263,6 +1592,15 @@ export function applyRefreshStarted(
   states: RefreshStates,
   event: AccountLimitsRefreshStarted,
 ): RefreshStates {
+  // An unattended refresh (AL25) never takes over an operator's refresh
+  // that is being requested or running.
+  const current = states[event.account_id];
+  if (
+    event.trigger !== undefined &&
+    (current?.phase === 'requesting' || current?.phase === 'running')
+  ) {
+    return states;
+  }
   return runningUnlessFinished(states, event.account_id, event.refresh_id, event.now_ms);
 }
 
@@ -1271,6 +1609,16 @@ export function applyRefreshFinished(
   states: RefreshStates,
   event: AccountLimitsRefreshFinished,
 ): RefreshStates {
+  // An unattended refresh (AL25: `trigger` set) shows as running while it
+  // runs, and leaves no outcome behind: nobody pressed the button.
+  if (event.trigger !== undefined) {
+    const current = states[event.account_id];
+    if (current?.phase === 'running' && current.refreshId === event.refresh_id) {
+      const { [event.account_id]: _ended, ...rest } = states;
+      return rest;
+    }
+    return states;
+  }
   return withState(states, event.account_id, {
     phase: 'finished',
     refreshId: event.refresh_id,
@@ -1306,6 +1654,14 @@ export interface RefreshButtonModel {
   tone: RefreshTone | null;
 }
 
+/**
+ * The card note of a setup-token account (AL25; spec § "Staleness-triggered
+ * refresh and the setup-token probe").
+ */
+export const SETUP_TOKEN_REFRESH_NOTE =
+  'Kept current by a bounded one-token probe; a Claude Code /login (OAuth) credential is ' +
+  'refreshed for free';
+
 /** Whether the account's agent credential is a Claude setup token. */
 function isSetupToken(account: AccountLimits): boolean {
   return account.credential_summary?.agent_credential.kind === 'setup_token';
@@ -1329,16 +1685,32 @@ export function refreshPhrase(
   const until = untilMs === null ? '' : ` until ${formatClockTime(untilMs, nowMs, clock)}`;
   switch (code) {
     case 'ok':
+      // A setup token's only active path is the probe (AL25).
+      if (isSetupToken(account)) {
+        return {
+          text: `Refreshed by a one-token probe of the Messages API (${windows} ${windows === 1 ? 'window' : 'windows'})`,
+          tone: 'ok',
+        };
+      }
       return {
         text: `Refreshed from the provider API (${windows} ${windows === 1 ? 'window' : 'windows'})`,
         tone: 'ok',
       };
     case 'no_collector':
+      if (detail === 'probe_excluded') {
+        return {
+          text:
+            'Not refreshed: probes are turned off for this account ' +
+            '(credentials.account-limits.probe.exclude-accounts)',
+          tone: 'info',
+        };
+      }
       return isSetupToken(account)
         ? {
             text:
-              "No refresh source: a Claude setup token can't read the usage API. Its limits " +
-              "appear when the proxy carries the account's traffic.",
+              "No refresh source: a Claude setup token can't read the usage API, and this " +
+              'daemon runs no setup-token probe. Its limits appear when the proxy carries the ' +
+              "account's traffic.",
             tone: 'info',
           }
         : { text: 'No refresh source yet for this account', tone: 'info' };
@@ -1363,10 +1735,18 @@ export function refreshPhrase(
             ? "The stored credential is encrypted and the daemon can't open it"
             : detail === 'credential_missing'
               ? 'No credential is stored for this account'
-              : "The stored credential can't be used for a refresh",
+              : detail === 'credential_unhealthy'
+                ? 'Not probed: the registry reports this credential unhealthy; run ah credentials verify'
+                : "The stored credential can't be used for a refresh",
         tone: 'info',
       };
     case 'backoff':
+      if (detail === 'probe_min_interval') {
+        return {
+          text: `Probed recently; next probe allowed${untilMs === null ? ' later' : ` at ${formatClockTime(untilMs, nowMs, clock)}`}`,
+          tone: 'warning',
+        };
+      }
       return { text: `Backing off${until}`, tone: 'warning' };
     case 'host_cap':
       return {

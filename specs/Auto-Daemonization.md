@@ -808,7 +808,7 @@ To eliminate ambiguity across commands and daemon behavior, the system discrimin
 
 When the user has one or more remote servers configured under `[servers]`:
 
-1. **Single Persistent Upstream Connection Per Server**: The daemon constructs and manages exactly **one persistent authenticated connection** for each enabled server (using `RestClient::from_url`, persistent SSE, or QUIC).
+1. **Single Persistent Upstream Connection Per Server**: The daemon constructs and manages exactly **one persistent authenticated connection** for each enabled server (using `RestClient::from_url`, persistent SSE, or QUIC). Implemented by Federated-Remote-Daemon M1 as the daemon's upstream connection pool (`ah_server::server_pool`): one HTTP/2 connection per server carrying its requests and one long-lived event stream (the tray feed), health probes, jittered exponential-backoff reconnects, presence notifications, and a `GetServerConnections` control-socket RPC (`ah servers status`); see [`Remote-Mode.md`](Remote-Mode.md) §3.1.
 2. **Adaptive Traffic Throttling (Smart Subscriptions)**:
    - **Coarse baseline**: In the ambient state, the daemon subscribes only to high-level lifecycle events (`SessionCreated`, `SessionStatusChanged`, `SessionCompleted`, token rates).
    - **Dynamic elevation**: When a local UI surface (TUI dashboard, WebUI tab, or `ah session attach` CLI process) focuses or inspects a remote session, the daemon dynamically elevates the subscription for that session to receive fine-grained PTY frames and telemetry.

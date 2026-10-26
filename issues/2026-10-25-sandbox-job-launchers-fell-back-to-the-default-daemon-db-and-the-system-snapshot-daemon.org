@@ -1,0 +1,49 @@
+#+TITLE: Sandbox job launchers fell back to the default daemon database and the system snapshot daemon
+
+* Issue
+  :PROPERTIES:
+  :status: resolved
+  :recorded: 2026-10-25
+  :resolved: 2026-10-25
+  :observed_in: agent-harbor sensitive-data-sources @ c38f240343; a run of crates/ah-cli/tests/sandbox_jobs_rest.rs on 2026-10-24
+  :area: crates/ah-rest-server/src/sandbox_jobs/mod.rs (job environment), crates/ah-cli/src/sandbox_jobs.rs (open_daemon_manager), crates/ah-cli/tests/sandbox_jobs_rest.rs
+  :END:
+
+* Observed
+
+  The per-user daemon runs each =local-sandbox= job as a second =ah sandbox=
+  process whose environment is cleared to the server allowlist (=PATH=,
+  =HOME=, =XDG_RUNTIME_DIR=, …) plus the REST request's variables
+  (=process_backend.rs=: =env_clear().envs(&spec.env)=). A job posted over raw
+  REST carries none of the daemon's identity, so its launcher resolved
+  =ah_local_db::Database::default_daemon_path()= (no =AH_DAEMON_DB_PATH=, no
+  =AH_HOME=) to the user's real =~/.local/share/agent-harbor/daemon.sqlite=,
+  and =DaemonClient::new()= (no =AH_FS_SNAPSHOTS_DAEMON_SOCKET=, no
+  =AH_DEV_MODE=) to the machine-wide =/run/agentharborfsd= socket, whose
+  daemon snapshotted the dataset holding the job's working directory (the
+  cargo target on =/home=).
+
+  The test's isolated daemon and its CLI path were unaffected: =ah sandbox
+  --via-daemon= sends the caller's whole environment as the request env. The
+  =systemd-run --user --scope= relaunch is not the cause: a scope runs the
+  command as the client's child with its environment. Nor did c38f240343 fix
+  it: =Sandbox::with_agent_harbor_daemon_dir= only names the directory whose
+  configuration the sandbox protects.
+
+* Resolution
+
+  =SandboxJobConfig::pinned_env= holds variables the server owns, applied to
+  the launcher's environment after the request's. The daemon pins its
+  resolved, absolute database path, the snapshot socket it resolves itself,
+  and its =AH_HOME=, =AH_DAEMON_CONTROL_SOCK=, =AH_DAEMON_PID_FILE= and
+  =AH_DEV_MODE= (removed when the daemon has none), and refuses to open the
+  job manager when the database path cannot be resolved or is relative.
+
+  =sandbox_jobs_rest.rs= now runs every =ah= with a fixture =HOME=, pins the
+  checkout's own snapshot daemon socket (refusing to run on the machine-wide
+  one), and ends every test by checking that nothing but the daemon log
+  appeared under the fixture home's default state and that no new
+  =ah_snapshot_branch= snapshot appeared on the host.
+  =t_ah_rest_job_launcher_runs_with_its_daemons_identity= replaces the
+  launcher with a recording script (no sandbox, no snapshot daemon), and fails
+  with the pinning reverted.

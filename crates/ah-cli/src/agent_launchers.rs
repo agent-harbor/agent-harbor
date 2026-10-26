@@ -2873,14 +2873,14 @@ impl AgentLaunch {
             self.common.cwd.as_deref(),
             self.common.llm_api_proxy_url.as_deref(),
             agent,
-            matches!(
+            crate::agent::start::guest_network_for(
                 crate::agent::start::ExecutionTarget::resolve(
                     !self.common.no_sandbox,
-                    &self.common.sandbox_type
+                    &self.common.sandbox_type,
                 ),
-                crate::agent::start::ExecutionTarget::Devcontainer
-                    | crate::agent::start::ExecutionTarget::Vm
-            ),
+                &self.common.vm_orchestrator,
+            )
+            .as_ref(),
             &session_id,
             self.common.account.as_deref(),
         )
@@ -2935,6 +2935,7 @@ impl AgentLaunch {
             session_id: Some(session_id.clone()),
             agent_software: Some(agent.cli_arg().to_string()),
             agent_model,
+            follow_native_session: None,
             process_timeouts_mode: None,
             rows: None,
             headless,

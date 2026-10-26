@@ -181,7 +181,7 @@ pub fn injection_hosts(agent: AgentSoftware, provider: ProviderKind) -> Vec<&'st
         ProviderKind::Google => &["generativelanguage.googleapis.com"],
         ProviderKind::Cursor => &["api2.cursor.sh"],
         // A GitHub token goes to Copilot's API only (OpenCode's Copilot
-        // login; the `copilot` agent does not route it, G9), never to
+        // login, a `copilot` account; decision Q55), never to
         // `api.github.com`.
         ProviderKind::GitHub => &[ah_domain_types::REMOTE_PROXY_GITHUB_COPILOT_HOST],
         ProviderKind::OpenRouter => &[],
@@ -287,6 +287,7 @@ pub fn has_injection_rule(host: &str) -> bool {
                 .iter()
                 .any(|audience| audience.hosts(*agent).contains(&host.as_str()))
         })
+        || endpoint_key_hosts().contains(&host.as_str())
 }
 
 /// Which account a device wants its requests presented as.
@@ -1597,11 +1598,127 @@ impl RegistryCredentialSource {
     }
 }
 
+/// The hosts an endpoint-bound key of `agent` may be presented on: the
+/// endpoint's host, when it is one of the agent's own backend-serviced
+/// production hosts (`ah_credentials::endpoint_keys`, G9).
+fn endpoint_hosts(agent: AgentSoftware, host: &str) -> Vec<&'static str> {
+    agent
+        .provider_model()
+        .production_redirect_hosts()
+        .filter(|provider_host| !provider_host.forward_only && provider_host.host == host)
+        .map(|provider_host| provider_host.host)
+        .collect()
+}
+
+/// Every host an endpoint-bound key (a Goose provider key, a Qwen Code key)
+/// can be presented on ([`endpoint_hosts`]), for [`has_injection_rule`].
+fn endpoint_key_hosts() -> Vec<&'static str> {
+    use ah_credentials::endpoint_keys::{GooseProvider, QWEN_ENDPOINTS, qwen_endpoint_host};
+    GooseProvider::ALL
+        .iter()
+        .flat_map(|provider| endpoint_hosts(AgentSoftware::Goose, provider.host()))
+        .chain(
+            QWEN_ENDPOINTS.iter().flat_map(|endpoint| {
+                endpoint_hosts(AgentSoftware::Qwen, qwen_endpoint_host(endpoint))
+            }),
+        )
+        .collect()
+}
+
+/// G9 (decisions Q53 and Q54): the credential of a Goose or Qwen Code
+/// account, an API key presented on its provider's or endpoint's host only,
+/// with the descriptor that points the device's agent there. `None` for
+/// another agent.
+fn endpoint_key_credential(
+    account: &Account,
+    payload: &serde_json::Value,
+) -> Option<Result<UpstreamCredential, InjectionError>> {
+    use ah_credentials::endpoint_keys::{goose_key, is_model_id, qwen_key};
+    use ah_credentials::provider_headers::CredentialInfo;
+    let unsupported = || InjectionError::UnsupportedCredential {
+        account: account.name.clone(),
+    };
+    let (provider, key, host, placeholder) = match account.agent {
+        AgentSoftware::Goose => {
+            let Some(key) = goose_key(payload) else {
+                return Some(Err(unsupported()));
+            };
+            let placeholder = PlaceholderDescriptor::GooseKey {
+                provider: key.provider.id().to_string(),
+                model: key.model.filter(|model| is_model_id(model)),
+            };
+            (
+                key.provider.header_provider(),
+                key.key,
+                key.provider.host(),
+                placeholder,
+            )
+        }
+        AgentSoftware::Qwen => {
+            let key = match qwen_key(payload) {
+                Ok(key) => key,
+                Err(error) => {
+                    tracing::info!(
+                        account = %account.name,
+                        reason = %error,
+                        "a Qwen Code account the remote proxy does not serve"
+                    );
+                    return Some(Err(unsupported()));
+                }
+            };
+            let host = key.host();
+            let placeholder = PlaceholderDescriptor::QwenKey {
+                base_url: key.base_url.to_string(),
+                model: key.model.filter(|model| is_model_id(model)),
+            };
+            (ProviderKind::OpenAi, key.key, host, placeholder)
+        }
+        _ => return None,
+    };
+    let hosts = endpoint_hosts(account.agent, host);
+    if hosts.is_empty() {
+        return Some(Err(InjectionError::ProviderNotRouted {
+            account: account.name.clone(),
+            provider: provider.name(),
+        }));
+    }
+    let mut headers: Vec<(String, String)> =
+        provider_headers(provider.name(), &CredentialInfo::api_key(key))
+            .into_iter()
+            .collect();
+    headers.sort();
+    Some(Ok(UpstreamCredential {
+        account_name: account.name.clone(),
+        agent: account.agent,
+        provider,
+        auth_mode: AuthMode::ApiKey,
+        headers,
+        hosts,
+        refreshed: None,
+        placeholder: Some(placeholder),
+        mirror_request_header: false,
+    }))
+}
+
 /// The upstream credential a stored `account` payload presents.
 fn credential_from_payload(
     account: &Account,
     payload: &serde_json::Value,
 ) -> Result<UpstreamCredential, InjectionError> {
+    if let Some(credential) = endpoint_key_credential(account, payload) {
+        return credential;
+    }
+    // G9 (decision Q55): a Copilot account is a GitHub token Copilot CLI
+    // presents itself; one it would refuse (a classic or an expiring token)
+    // is not served either.
+    if account.agent == AgentSoftware::Copilot
+        && ah_credentials::copilot_login::stored_token(payload)
+            .is_none_or(|token| ah_credentials::copilot_login::servable_token(&token).is_err())
+    {
+        return Err(InjectionError::UnsupportedCredential {
+            account: account.name.clone(),
+        });
+    }
     let (provider, credential) = credential_info_from_stored(account.agent, payload).ok_or(
         InjectionError::UnsupportedCredential {
             account: account.name.clone(),
@@ -1616,7 +1733,12 @@ fn credential_from_payload(
         &credential,
     )?;
     upstream.placeholder = opencode_placeholder(account.agent, provider, audience, payload)
-        .or_else(|| amp_placeholder(account.agent, payload));
+        .or_else(|| amp_placeholder(account.agent, payload))
+        .or_else(|| {
+            // The device's Copilot runs with the placeholder token; the
+            // descriptor names the session-scoped host its relay forwards.
+            (account.agent == AgentSoftware::Copilot).then_some(PlaceholderDescriptor::Copilot {})
+        });
     Ok(upstream)
 }
 
@@ -2286,12 +2408,18 @@ impl UpstreamRequestHooks for ConnectionInjection {
         // account's, whichever agent's session met them (decision Q39).
         let credential = self.credential();
         let account = credential.account_name().to_string();
-        self.accounts.book.observe_headers(
+        let observations = self.accounts.book.observe_headers(
             credential.agent(),
             &account,
             headers.iter().map(|(name, value)| (name.as_str(), value.as_str())),
             chrono::Utc::now().timestamp_millis(),
         );
+        // Sink (c), milestone AL17: every proxied response's windows reach
+        // the server, except those of a response that refused the
+        // credential (AL-INVALID-FIX), as on every other sink.
+        if !crate::account_limits::response_refuses_credential(status) {
+            self.accounts.book.report(observations);
+        }
         if status < 400 {
             let held = self.holding.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).take();
             if let Some(held) = held {
@@ -2466,7 +2594,12 @@ mod tests {
                 );
             }
         }
-        assert!(injection_hosts(AgentSoftware::Copilot, ProviderKind::GitHub).is_empty());
+        // A `copilot` account's GitHub token goes to Copilot's API only (G9,
+        // decision Q55).
+        assert_eq!(
+            injection_hosts(AgentSoftware::Copilot, ProviderKind::GitHub),
+            vec!["api.githubcopilot.com"]
+        );
         // Every injection host is one the remote proxy intercepts.
         let intercepted = ah_domain_types::remote_proxy_intercept_hosts();
         for agent in AgentSoftware::all() {

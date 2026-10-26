@@ -6185,13 +6185,132 @@ pub async fn summarize_session(
     }))
 }
 
+/// Fail with `404` naming `session_id` unless it is a session of the
+/// request's tenant. Unlike [`require_tenant_session`] it loads none of the
+/// session's events.
+pub(crate) async fn require_tenant_session_row(
+    state: &AppState,
+    tenant_ctx: &TenantContext,
+    session_id: &str,
+) -> ServerResult<()> {
+    let found = state
+        .session_store
+        .get_session_for_tenant(
+            session_id,
+            &tenant_id_string(tenant_ctx),
+            allow_unscoped_sessions(state),
+        )
+        .await?
+        .is_some();
+    if found || legacy_session_material_exists(state, tenant_ctx, session_id).await? {
+        Ok(())
+    } else {
+        Err(ServerError::SessionNotFound(session_id.to_string()))
+    }
+}
+
+/// `GET /api/v1/sessions/{id}/recording?format=ahr`: the session's
+/// `events.ahr`, byte for byte, for a client that converts it itself (an AHR
+/// import, Fleet-Session-Archive.md §5). `404` names the session when it is
+/// not the tenant's, or when it has no recording.
+async fn download_session_recording_ahr(
+    state: &AppState,
+    tenant_ctx: &TenantContext,
+    session_id: &str,
+) -> ServerResult<Response> {
+    // The id becomes a path under the recordings directory, so an unsafe one
+    // is refused before anything derives a path from it, the tenant check's
+    // legacy-material probe included.
+    if !ahr_events::is_safe_session_id_component(session_id) {
+        return Err(ServerError::SessionNotFound(session_id.to_string()));
+    }
+    require_tenant_session_row(state, tenant_ctx, session_id).await?;
+    let bytes = match (
+        state.ahr_event_writers.as_ref(),
+        state.config.recordings_dir.as_ref(),
+    ) {
+        (Some(registry), _) => registry.read_session_file(session_id),
+        (None, Some(recordings_dir)) => {
+            let path = ahr_events::events_ahr_path(recordings_dir, session_id);
+            match std::fs::read(&path) {
+                Ok(bytes) => Ok(Some(bytes)),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                Err(error) => Err(anyhow::Error::new(error)),
+            }
+        }
+        (None, None) => {
+            return Err(ServerError::NotImplemented(
+                "recordings_dir not configured on this server".into(),
+            ));
+        }
+    }
+    .map_err(|error| {
+        ServerError::Internal(format!(
+            "failed to read the recording of session {session_id}: {error:#}"
+        ))
+    })?
+    .ok_or_else(|| ServerError::NotFound(format!("session {session_id} has no recording")))?;
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        CONTENT_TYPE,
+        HeaderValue::from_static(ah_rest_api_contract::SESSION_RECORDING_AHR_CONTENT_TYPE),
+    );
+    headers.insert(
+        CONTENT_DISPOSITION,
+        named_header_value(
+            "content-disposition",
+            format!("attachment; filename=\"session-{session_id}.ahr\""),
+        )?,
+    );
+    headers.insert(
+        "x-ah-session-id",
+        named_header_value("x-ah-session-id", session_id)?,
+    );
+    headers.insert("x-ah-recording-format", HeaderValue::from_static("ahr"));
+    Ok((StatusCode::OK, headers, Body::from(bytes)).into_response())
+}
+
 /// Download durable session recording data reconstructed from AHR events.
 pub async fn download_session_recording(
     Extension(tenant_ctx): Extension<TenantContext>,
     State(state): State<AppState>,
     Path(session_id): Path<String>,
     Query(query): Query<SessionRecordingQuery>,
+    upload_auth: Option<Extension<crate::recording_upload_auth::RecordingUploadAuthorization>>,
 ) -> ServerResult<Response> {
+    // An executor's recording credential reaches one download: the AHR of the
+    // session its continuation continues (Fleet-Session-Archive.md §5,
+    // "Executor targeting"). The tenant middleware admitted the route; the
+    // continuation's link and placement are checked here, at use time.
+    if let Some(Extension(authorization)) = upload_auth.as_ref() {
+        if query.format.as_deref() != Some(ah_rest_api_contract::SESSION_RECORDING_FORMAT_AHR) {
+            return Err(ServerError::Forbidden(
+                "an executor's recording credential downloads only the AHR of the session its \
+                 continuation continues"
+                    .to_string(),
+            ));
+        }
+        crate::recording_upload_auth::authorize_continuation_source_download(
+            state.db.as_ref(),
+            &tenant_ctx,
+            authorization,
+            &session_id,
+        )
+        .await?;
+    }
+    match query.format.as_deref() {
+        None => {}
+        Some(ah_rest_api_contract::SESSION_RECORDING_FORMAT_AHR) => {
+            return download_session_recording_ahr(&state, &tenant_ctx, &session_id).await;
+        }
+        Some(other) => {
+            return Err(ServerError::BadRequest(format!(
+                "unknown recording format {other:?}; the formats are the default JSON document \
+                 and `{}`",
+                ah_rest_api_contract::SESSION_RECORDING_FORMAT_AHR
+            )));
+        }
+    }
     let data = build_timeline_data(&state, &tenant_ctx, &session_id).await?;
     let events = data
         .events

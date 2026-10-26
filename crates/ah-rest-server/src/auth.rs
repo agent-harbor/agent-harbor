@@ -353,6 +353,13 @@ impl AuthConfig {
     /// - Invalid signature gets "Invalid JWT signature"
     /// - Missing required claims get specific messages
     pub fn validate_jwt(&self, token: &str) -> Result<Claims, ServerError> {
+        self.validate_key_bound_jwt(token).map(|claims| claims.claims)
+    }
+
+    /// [`Self::validate_jwt`], keeping the [`API_KEY_NAME_CLAIM`] of a session
+    /// exchanged for a named API key: the client the session belongs to
+    /// (milestone AL16 binds a device to it).
+    pub fn validate_key_bound_jwt(&self, token: &str) -> Result<KeyBoundClaims, ServerError> {
         if let Some(secret) = &self.jwt_secret {
             let decoding_key = DecodingKey::from_secret(secret.as_ref());
 
@@ -401,7 +408,7 @@ impl AuthConfig {
                 }
             }
 
-            Ok(token_data.claims.claims)
+            Ok(token_data.claims)
         } else {
             Err(ServerError::Auth(
                 "JWT authentication not configured".to_string(),
@@ -424,6 +431,26 @@ impl AuthConfig {
         self.named_api_keys.as_ref().is_some_and(|keys| {
             keys.session_binding_is_current(name, binding, session_secret.as_bytes())
         })
+    }
+
+    /// The client a request's REST credential belongs to (milestone AL16):
+    /// the name of the named per-client API key it presents
+    /// (`ApiKey <key>`), or that the session it presents (`Bearer <jwt>`) was
+    /// exchanged for. `Ok(None)` for a valid credential that names no client:
+    /// the shared key, a per-user key, a session minted otherwise. An invalid
+    /// credential is an error. The credential is never logged.
+    pub fn client_name_of(&self, authorization: &str) -> Result<Option<String>, ServerError> {
+        let (scheme, credential) = authorization
+            .split_once(' ')
+            .ok_or_else(|| ServerError::Auth("malformed Authorization header".to_string()))?;
+        let credential = credential.trim();
+        match scheme {
+            "ApiKey" => Ok(self.authenticate_api_key(credential)?.key_name),
+            "Bearer" => Ok(self.validate_key_bound_jwt(credential)?.api_key_name),
+            _ => Err(ServerError::Auth(
+                "unsupported Authorization scheme".to_string(),
+            )),
+        }
     }
 
     /// Extract authentication headers for HTTP requests

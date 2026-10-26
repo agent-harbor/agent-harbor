@@ -1,0 +1,49 @@
+#+TITLE: A Codex usage_not_included 429 is classified as an account limit
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-25
+  :observed_in: agent-harbor @ 57e007a8561, by reading the code; no live account was used
+  :area: crates/ah-credentials/src/limit_reset.rs (classify_upstream_fault, classify_429)
+  :END:
+
+* Observed
+
+  Codex answers a plan that does not include Codex with =429= and
+  =error.type = usage_not_included=. =classify_429= recognizes an account
+  limit only through =USAGE_LIMIT_BODY_MARKERS= (=usage_limit_reached=,
+  =usage limit=, =quota=, ...) or a window header or body reset. The string
+  =usage_not_included= matches none of them (it contains neither =usage limit=
+  with a space nor =quota=). The answer therefore falls to the tail of
+  =classify_429=: =Overload= when it carries =Retry-After=, else a cached reset
+  (=TimeBoundedLimit=), else =LimitWithoutReset=. In the last two cases the
+  wait-out and the credential switcher treat an entitlement failure as a
+  usage limit that will end.
+
+  The proxy's own overload code already lists =usage_not_included= as a
+  non-transient class that is never retried
+  (=crates/llm-api-proxy/src/overload.rs=, the =non_transient_usage_not_included_unchanged=
+  case in =tests/codex_overload_absorption.rs=), so the two classifiers disagree.
+
+* Expected
+
+  =specs/Halt-Discovery.md= (the non-transient classes) and
+  =specs/3rd-Party-Agents/Fault-Injection-and-Credential-Switching.md=
+  (=usage_not_included= maps to =UsageNotIncluded= and halts) treat it as a
+  different class from =usage_limit_reached=. Not specified: which
+  =UpstreamFault= it becomes in Agent Harbor. Proposed: a distinct
+  entitlement-denial fault that is never waited out and is never a
+  =TimeBoundedLimit=; the entitlement design
+  (=specs/Credentials-Management.md= § Research findings, C3 and D1) needs it
+  as the =observed_denial= source.
+
+* Why it was not fixed
+
+  Found during the 2026-10-25 desk research on the model access and
+  entitlement design, which did not touch code.
+
+* Workaround
+
+  None; the switcher may rotate away from the account, which is harmless, but a
+  wait-out on it is a stall that cannot end.

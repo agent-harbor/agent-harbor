@@ -366,6 +366,36 @@ mod tests {
         }
     }
 
+    /// Gives `signal` its default disposition for the guard's life, then
+    /// restores the inherited one. The forwarding leaves an ignored signal
+    /// ignored (see `an_ignored_signal_stays_ignored`), and a test process can
+    /// inherit SIGINT ignored (a non-interactive shell's `cmd &`) or SIGHUP
+    /// ignored (`nohup`); a test of forwarding that signal sets the
+    /// precondition it relies on. Only under `serial(process_state)`.
+    struct DefaultDisposition(libc::c_int, libc::sigaction);
+
+    impl DefaultDisposition {
+        fn set(signal: libc::c_int) -> Self {
+            // SAFETY: an all-zero sigaction is valid; plain syscalls on this
+            // test's own process.
+            unsafe {
+                let mut action: libc::sigaction = std::mem::zeroed();
+                action.sa_sigaction = libc::SIG_DFL;
+                libc::sigemptyset(&mut action.sa_mask);
+                let mut previous: libc::sigaction = std::mem::zeroed();
+                assert_eq!(libc::sigaction(signal, &action, &mut previous), 0);
+                Self(signal, previous)
+            }
+        }
+    }
+
+    impl Drop for DefaultDisposition {
+        fn drop(&mut self) {
+            // SAFETY: restoring what sigaction returned.
+            unsafe { libc::sigaction(self.0, &self.1, std::ptr::null_mut()) };
+        }
+    }
+
     /// A child shell that appends a line per SIGTERM; in this process's
     /// group, or (with `own_group`) in one of its own.
     fn counter(path: &std::path::Path, own_group: bool) -> Owned {
@@ -395,7 +425,9 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(process_state)]
     fn only_a_signal_the_command_did_not_receive_itself_is_forwarded() {
+        let _sigterm = DefaultDisposition::set(libc::SIGTERM);
         assert_eq!(
             std::mem::size_of::<Queued>(),
             std::mem::size_of::<libc::siginfo_t>()
@@ -461,7 +493,10 @@ mod tests {
     /// @tag unit
     /// @spec specs/CLI/server.md#signals-and-exit-status
     #[test]
+    #[serial_test::serial(process_state)]
     fn the_first_signal_received_while_forwarding_is_kept() {
+        let _sigint = DefaultDisposition::set(libc::SIGINT);
+        let _sigterm = DefaultDisposition::set(libc::SIGTERM);
         let dir = tempfile::tempdir().expect("temp dir");
         let count = dir.path().join("terms");
         let command = counter(&count, false);
@@ -510,7 +545,9 @@ mod tests {
     /// terminal hangup on to a command in its own group, followed by the
     /// SIGCONT the kernel pairs it with.
     #[test]
+    #[serial_test::serial(process_state)]
     fn a_session_leader_forwards_a_hangup_and_its_sigcont() {
+        let _sighup = DefaultDisposition::set(libc::SIGHUP);
         let dir = tempfile::tempdir().expect("temp dir");
         let log = dir.path().join("signals");
         let ready = log.with_extension("ready");
@@ -566,6 +603,7 @@ mod tests {
     /// Ctrl-C and Ctrl-\ reach the whole foreground group and are not
     /// forwarded again, session leader or not.
     #[test]
+    #[serial_test::parallel(process_state)]
     fn a_hangup_to_a_session_leading_launcher_is_forwarded() {
         let group = 4242;
         assert!(
@@ -603,6 +641,7 @@ mod tests {
     /// A launcher started under `nohup` keeps ignoring SIGHUP while it
     /// forwards the others.
     #[test]
+    #[serial_test::serial(process_state)]
     fn an_ignored_signal_stays_ignored() {
         // SAFETY: plain syscalls on this test's own process.
         unsafe { libc::signal(libc::SIGHUP, libc::SIG_IGN) };
@@ -634,7 +673,9 @@ mod tests {
     /// `128 + N`. This is what lets `ah agent start` wait for its
     /// request-capture wrapper in the agent's place.
     #[test]
+    #[serial_test::serial(process_state)]
     fn a_stand_in_passes_a_stop_on_and_reports_the_commands_code() {
+        let _sigterm = DefaultDisposition::set(libc::SIGTERM);
         let dir = tempfile::tempdir().expect("temp dir");
         let ready = dir.path().join("ready");
         let mut command = std::process::Command::new("sh");

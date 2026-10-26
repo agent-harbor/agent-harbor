@@ -1,8 +1,9 @@
 // Copyright 2026 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! HBR6 (`milestones/2026-10-18-History-Backfill-Robustness.milestones.org`):
-//! `ah chat-history backfill` over the per-conversation sync state
+//! HBR6 and HBR8 (`milestones/2026-10-18-History-Backfill-Robustness.milestones.org`):
+//! `ah chat-history backfill` over the per-conversation sync state, with
+//! accounts keyed by the provider's account id
 //! (`specs/Chat-History-Sync-State.md`, the tests of §9).
 //!
 //! Every test drives the real `ah` binary against the real chat history
@@ -21,11 +22,10 @@
 //! past instead of waiting hours, and the throttle tests wait out windows of
 //! one to three seconds.
 //!
-//! Stores "written by the current release" (the seeding and merge tests) are
+//! Stores holding duplicate sessions of one account (the merge tests) are
 //! written through the `ah-local-db` library with the device's key, with the
-//! HBR6 tables then dropped: the previous release's write path does not
-//! exist in this tree, and its on-disk state is exactly that (see
-//! `crates/ah-local-db/tests/chat_history_sync_state.rs`). The import test
+//! sync rows then deleted, as the one-time account-key migration leaves
+//! them (see `crates/ah-local-db/tests/chat_history_sync_state.rs`). The import test
 //! uses a real second device of the same vault (`ah credentials init`, then
 //! its `umk.json`), as the HBR4 bundle tests do.
 //!
@@ -42,8 +42,9 @@ use std::path::PathBuf;
 use std::process::{Command, Output};
 
 use ah_local_db::chat_history::{
-    ChatAeadCipher, ChatConversationPayload, ChatOrigin, ChatRole, ChatSourceCapture, ChatSurface,
-    ChatTurn, EncryptedChatHistoryStore, SymmetricKey, UpsertChatSessionRequest,
+    ChatAeadCipher, ChatConversationPayload, ChatOrigin, ChatRole, ChatSessionAccount,
+    ChatSourceCapture, ChatSurface, ChatTurn, EncryptedChatHistoryStore, SymmetricKey,
+    UpsertChatSessionRequest,
 };
 use ah_local_db::{Database, PoolConfig};
 use chrono::{DateTime, Duration, Utc};
@@ -58,7 +59,7 @@ use failure_log::FailureLog;
 mod sync_host;
 use sync_host::{
     Conv, SyncHost, chatgpt_pages, convs, empty_answer, failure_answer, grok_pages,
-    install_listing, sorted, thread_answer, whole_page,
+    install_listing, invented_account_id, invented_account_key, sorted, thread_answer, whole_page,
 };
 
 const SUITE: &str = "chat-history-sync-state";
@@ -727,6 +728,7 @@ fn e2e_sync_state_empty_conversation_is_not_reread() {
         page["accountEmail"] = json!(AVERY);
         page["contexts"] = json!(["org-0001"]);
         host.answer_list("work", "first", &page);
+        host.sign_in("work", AVERY);
     };
     install(&index);
     host.answer_fetch_default("work", &captured_template("claude"));
@@ -776,6 +778,7 @@ fn e2e_sync_state_unversioned_conversation_refreshed_only_after_interval() {
     page["accountEmail"] = json!(AVERY);
     page["contexts"] = json!(["default"]);
     host.answer_list("work", "first", &page);
+    host.sign_in("work", AVERY);
     // The reads carry the conversation's own times (as `hNvQHb` does), so
     // the stored payload depends only on the content.
     let timed = |answer: Value| {
@@ -1029,6 +1032,7 @@ fn e2e_sync_state_deleted_conversation_gone_only_after_complete_listing() {
         item.as_object_mut().expect("item").remove("updatedAt");
     }
     host.answer_list("work", "first", &page);
+    host.sign_in("work", AVERY);
     let from_page = device.sweep(
         &mut log,
         "run 3 (page listing)",
@@ -1211,21 +1215,20 @@ fn e2e_sync_state_kill_between_two_reads_loses_nothing() {
     assert_eq!(set(&read), expected, "no completed read is repeated");
 }
 
-/// A session as the previous release wrote it (captured or page-scraped).
-fn previous_release_session(
+/// A ChatGPT session of the account of `email` (captured or page-scraped),
+/// written through the store (`invented_account_key`, spec §4.1).
+fn stored_session(
     session_id: &str,
     profile: &str,
     conversation: &str,
-    email: Option<&str>,
+    email: &str,
     updated_at: &str,
     captured: bool,
     answer: &str,
 ) -> UpsertChatSessionRequest {
     let mut extra_metadata = BTreeMap::new();
     extra_metadata.insert("session_kind".to_string(), "chat".to_string());
-    if let Some(email) = email {
-        extra_metadata.insert("account_email".to_string(), email.to_string());
-    }
+    extra_metadata.insert("account_email".to_string(), email.to_string());
     UpsertChatSessionRequest {
         session_id: session_id.to_string(),
         provider: "chatgpt".to_string(),
@@ -1267,14 +1270,20 @@ fn previous_release_session(
             captured_at: "2026-10-01T09:00:00.000Z".to_string(),
             body: format!("{{\"answer\":\"{answer}\"}}"),
         }),
+        account: Some(ChatSessionAccount {
+            account_key: invented_account_key("chatgpt", email),
+            label: Some(email.to_string()),
+        }),
     }
 }
 
-/// Write `sessions` as the previous release left them: through the store,
-/// each under a temporary conversation id (so the HBR6 write path does not
-/// resolve it to an earlier row), then the real id set with SQL and the HBR6
-/// tables dropped.
-fn write_previous_release_store(device: &Device, sessions: &[UpsertChatSessionRequest]) {
+/// Write `sessions` as a store holding duplicates of one conversation of one
+/// account, as the one-time account-key migration leaves them for the next
+/// open to merge (`specs/Chat-History-Account-Key-Migration.md` §8): through
+/// the store, each under a temporary conversation id (so the write path does
+/// not resolve it to an earlier row), then the real id set with SQL and the
+/// sync rows deleted.
+fn write_store_with_duplicates(device: &Device, sessions: &[UpsertChatSessionRequest]) {
     block_on(async {
         let (db, store) = device.open_store().await;
         for (i, session) in sessions.iter().enumerate() {
@@ -1291,97 +1300,7 @@ fn write_previous_release_store(device: &Device, sessions: &[UpsertChatSessionRe
             session.session_id
         ));
     }
-    device.exec(
-        "DROP TABLE chat_sync_listings; DROP TABLE chat_sync_conversations; \
-         DROP TABLE chat_sync_accounts; DROP TABLE chat_sync_account_throttle; \
-         DROP TABLE chat_session_aliases;",
-    );
-}
-
-/// Spec §9 test 10: a store written by the current release (captured and
-/// page-scraped rows) is seeded per spec §6.2, and the first run re-reads only
-/// rows whose listed time is newer than their stored `updated_at` (and the
-/// page-scraped one, and what is new).
-#[test]
-fn e2e_sync_state_seeding_from_current_release_store() {
-    let mut log = FailureLog::new(SUITE, "e2e_sync_state_seeding_from_current_release_store");
-    let device = Device::new();
-    device.write_profile("work", None);
-    let host = SyncHost::new(device.root.path());
-    let t_a = base() - Duration::minutes(10);
-    let t_b = base() - Duration::minutes(40);
-    let t_c = base() - Duration::minutes(70);
-    write_previous_release_store(
-        &device,
-        &[
-            previous_release_session(
-                "chatgpt:work:conv-a",
-                "work",
-                "conv-a",
-                Some(AVERY),
-                &sync_host::iso(t_a),
-                true,
-                "a",
-            ),
-            previous_release_session(
-                "chatgpt:work:conv-b",
-                "work",
-                "conv-b",
-                Some(AVERY),
-                &sync_host::iso(t_b),
-                true,
-                "b",
-            ),
-            previous_release_session(
-                "chatgpt:work:conv-c",
-                "work",
-                "conv-c",
-                Some(AVERY),
-                &sync_host::iso(t_c),
-                false,
-                "c",
-            ),
-        ],
-    );
-
-    // Seeded on open: captured rows `fetched` (not yet compared), the
-    // page-scraped one `stale`, none listed yet.
-    let status = device.run_json(&mut log, "status", &["chat-history", "status", "--json"]);
-    let blocks = status["syncState"].as_array().expect("syncState");
-    assert_eq!(blocks.len(), 1, "{status}");
-    assert_eq!(blocks[0]["account"], format!("email:{AVERY}"), "{status}");
-    assert_eq!(blocks[0]["accountContext"], Value::Null, "{status}");
-    assert_eq!(blocks[0]["byState"]["fetched"], 2, "{status}");
-    assert_eq!(blocks[0]["byState"]["stale"], 1, "{status}");
-    assert_eq!(device.sync_row("conv-a")["fetched_remote_updated_at"], None);
-
-    // The provider: conv-a unchanged since capture, conv-b continued, conv-d new.
-    let index = vec![
-        Conv::new("conv-b", t_b + Duration::hours(2)),
-        Conv::new("conv-d", base()),
-        Conv::new("conv-a", t_a),
-        Conv::new("conv-c", t_c),
-    ];
-    install_chatgpt(&host, "work", AVERY, &index, 100);
-    host.answer_fetch_default("work", &captured_template("chatgpt"));
-    let report = device.sweep(&mut log, "first HBR6 run", &host, "chatgpt", "work", &[]);
-    assert_eq!(report["outcome"], "ok", "{report}");
-    assert_eq!(
-        set(&host.fetched_ids()),
-        ["conv-b", "conv-c", "conv-d"].map(String::from).into_iter().collect(),
-        "conv-a, unchanged since its capture, is not read"
-    );
-    let a = device.sync_row("conv-a");
-    assert_eq!(a["body_state"].as_deref(), Some("fetched"));
-    assert_eq!(
-        a["fetched_remote_updated_at"].as_deref(),
-        Some(sync_host::iso(t_a).as_str())
-    );
-    // The sessions read update the existing rows; nothing is duplicated.
-    assert_eq!(
-        device.scalar("SELECT COUNT(*) FROM chat_sessions").as_deref(),
-        Some("4")
-    );
+    device.exec("DELETE FROM chat_sync_listings; DELETE FROM chat_sync_conversations;");
 }
 
 /// Spec §9 test 11 (write side, §6.4): after a merge, a backfill by either
@@ -1413,23 +1332,23 @@ fn e2e_sync_state_writes_resolve_to_merged_row() {
     }
     let winner = "chatgpt:profile-a:conv-dup";
     let loser = "chatgpt:profile-b:conv-dup";
-    write_previous_release_store(
+    write_store_with_duplicates(
         &device,
         &[
-            previous_release_session(
+            stored_session(
                 winner,
                 "profile-a",
                 "conv-dup",
-                Some(AVERY),
+                AVERY,
                 "2026-10-10T10:00:00.000Z",
                 true,
                 "captured copy",
             ),
-            previous_release_session(
+            stored_session(
                 loser,
                 "profile-b",
                 "conv-dup",
-                Some(AVERY),
+                AVERY,
                 "2026-10-11T10:00:00.000Z",
                 false,
                 "scraped copy",
@@ -1492,11 +1411,11 @@ fn e2e_sync_state_writes_resolve_to_merged_row() {
     block_on(async {
         let (db, store) = other.open_store().await;
         store
-            .upsert_session(&previous_release_session(
+            .upsert_session(&stored_session(
                 loser,
                 "profile-b",
                 "conv-dup",
-                Some(AVERY),
+                AVERY,
                 "2026-12-01T10:00:00.000Z",
                 true,
                 "imported newer copy",
@@ -1549,7 +1468,7 @@ fn e2e_sync_state_writes_resolve_to_merged_row() {
 }
 
 /// Spec §6.4, writes that match no row: a bundle entry whose session id is
-/// held by another account's session (the email rule never matches it) is
+/// held by another account's session (the account rule never matches it) is
 /// reported as `skipped`, `account-conflict` by `--dry-run` and by the real
 /// import alike; the real import succeeds, writes the bundle's other entry,
 /// and leaves the other account's row byte-identical.
@@ -1582,11 +1501,11 @@ fn e2e_sync_state_import_skips_another_accounts_session() {
     block_on(async {
         let (db, store) = device.open_store().await;
         store
-            .upsert_session(&previous_release_session(
+            .upsert_session(&stored_session(
                 shared,
                 "profile-a",
                 "conv-shared",
-                Some(AVERY),
+                AVERY,
                 "2026-10-10T10:00:00.000Z",
                 true,
                 "avery's conversation",
@@ -1599,11 +1518,11 @@ fn e2e_sync_state_import_skips_another_accounts_session() {
         let (db, store) = other.open_store().await;
         for (id, conversation) in [(shared, "conv-shared"), (fresh, "conv-fresh")] {
             store
-                .upsert_session(&previous_release_session(
+                .upsert_session(&stored_session(
                     id,
                     "profile-a",
                     conversation,
-                    Some(BLAKE),
+                    BLAKE,
                     "2026-12-01T10:00:00.000Z",
                     true,
                     "blake's conversation",
@@ -1692,7 +1611,8 @@ fn e2e_sync_state_import_skips_another_accounts_session() {
 /// Spec §9 test 12: two profiles signed in to two different accounts of one
 /// provider (both in the `default` context) keep separate listings and
 /// completeness; a complete listing of one marks nothing of the other gone.
-/// A sweep with no resolvable account email is `error` and writes nothing.
+/// A sweep whose host reports no account id is `error`
+/// (`account-id-unavailable`) and writes nothing but its outcome (HBR8).
 #[test]
 fn e2e_sync_state_accounts_do_not_share_listings() {
     let mut log = FailureLog::new(SUITE, "e2e_sync_state_accounts_do_not_share_listings");
@@ -1716,9 +1636,19 @@ fn e2e_sync_state_accounts_do_not_share_listings() {
     assert_eq!(
         keys,
         vec![
-            vec![Some(format!("email:{AVERY}")), Some("10".to_string())],
-            vec![Some(format!("email:{BLAKE}")), Some("10".to_string())],
+            vec![
+                Some(invented_account_key("chatgpt", AVERY)),
+                Some("10".to_string())
+            ],
+            vec![
+                Some(invented_account_key("chatgpt", BLAKE)),
+                Some("10".to_string())
+            ],
         ]
+        .into_iter()
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect::<Vec<_>>()
     );
     assert_eq!(
         device
@@ -1766,7 +1696,7 @@ fn e2e_sync_state_accounts_do_not_share_listings() {
     );
     assert!(device.sync_row("conv-bl-0001")["gone_at"].is_some());
 
-    // No email from the host and none recorded: `error`, nothing written.
+    // No account id from the host: `error`, nothing written (§4.1.1).
     let mut anonymous = chatgpt_pages(&sorted(&convs("conv-anon", 3, base(), 2)), 100);
     anonymous[0].1["contexts"] = json!(["default"]);
     host.answer_list("anonymous-profile", "first", &anonymous[0].1);
@@ -1784,15 +1714,17 @@ fn e2e_sync_state_accounts_do_not_share_listings() {
     );
     assert!(
         !output.status.success(),
-        "an unknown account fails the run (see the test log)"
+        "a sweep without an account id fails the run (see the test log)"
     );
     let report: Value = serde_json::from_slice(&output.stdout).expect("JSON report");
     let swept = &report["sweeps"][0];
     assert_eq!(swept["outcome"], "error", "{report}");
     assert!(
-        swept["error"].as_str().unwrap_or_default().contains("account identity unknown"),
+        swept["error"].as_str().unwrap_or_default().contains("reported no account id"),
         "{report}"
     );
+    assert_eq!(swept["reason"], "account-id-unavailable", "{report}");
+    assert_eq!(swept["accountKey"], Value::Null, "{report}");
     assert!(host.fetched_ids().is_empty());
     assert_eq!(
         device.rows(
@@ -1800,22 +1732,25 @@ fn e2e_sync_state_accounts_do_not_share_listings() {
              (SELECT COUNT(*) FROM chat_sync_accounts), (SELECT COUNT(*) FROM chat_sync_account_throttle)",
         ),
         before,
-        "a sweep of an unknown account writes no account or sync state"
+        "a sweep without an account id writes no account or sync state"
     );
-    // HBR7 (§7.1): it still records its outcome for the profile.
+    // §7.1: it still records its outcome for the profile.
     assert_eq!(
         device.scalar(
             "SELECT last_reason FROM chat_backfill_cursors WHERE profile_name = 'anonymous-profile'"
         )
         .as_deref(),
-        Some("account-unknown")
+        Some("account-id-unavailable")
     );
 }
 
 /// Spec §9 test 14: two profiles signed in to one account: a throttle stop
 /// in a sweep through the first keeps a sweep through the second from
 /// starting until the account's window closes, and `--ignore-throttle`
-/// sweeps anyway.
+/// sweeps anyway. HBR8 (§4.2 "Throttle state"): the pre-start check reads
+/// the window of the profile's `last_account_key`; a profile that never swept
+/// the account starts its host once, and the sweep stops after the first
+/// listing page names the account, before any other request.
 #[test]
 fn e2e_sync_state_throttle_is_shared_by_profiles_of_one_account() {
     let mut log = FailureLog::new(
@@ -1823,11 +1758,23 @@ fn e2e_sync_state_throttle_is_shared_by_profiles_of_one_account() {
         "e2e_sync_state_throttle_is_shared_by_profiles_of_one_account",
     );
     let device = Device::new();
-    device.write_profile("first-profile", None);
-    device.write_profile("second-profile", Some(AVERY));
+    for profile in ["first-profile", "second-profile", "third-profile"] {
+        device.write_profile(profile, None);
+    }
     let host = SyncHost::new(device.root.path());
     let index = convs("conv", 6, base(), 2);
-    for profile in ["first-profile", "second-profile"] {
+    // The second profile's earlier sweep recorded the account as its
+    // `last_account_key` (§7.1).
+    install_chatgpt(&host, "second-profile", AVERY, &[], 100);
+    device.sweep(
+        &mut log,
+        "second profile (earlier sweep)",
+        &host,
+        "chatgpt",
+        "second-profile",
+        &[],
+    );
+    for profile in ["first-profile", "second-profile", "third-profile"] {
         install_chatgpt(&host, profile, AVERY, &index, 100);
         host.answer_fetch_default(profile, &captured_template("chatgpt"));
     }
@@ -1848,10 +1795,12 @@ fn e2e_sync_state_throttle_is_shared_by_profiles_of_one_account() {
     assert_eq!(first["outcome"], "throttled", "{report}");
     let retry = first["retryNotBefore"].as_str().expect("retryNotBefore").to_string();
     assert_eq!(
-        device.scalar(&format!(
-            "SELECT throttled_until FROM chat_sync_account_throttle WHERE account_key = 'email:{AVERY}'"
-        ))
-        .as_deref(),
+        device
+            .scalar(&format!(
+                "SELECT throttled_until FROM chat_sync_account_throttle WHERE account_key = '{}'",
+                invented_account_key("chatgpt", AVERY)
+            ))
+            .as_deref(),
         Some(retry.as_str()),
         "the window is the account's"
     );
@@ -1872,6 +1821,23 @@ fn e2e_sync_state_throttle_is_shared_by_profiles_of_one_account() {
         starts,
         "no host starts while the account is throttled"
     );
+
+    // A profile that never swept the account: its host starts, names the
+    // account on the first listing page, and nothing else is sent.
+    let third = device.sweep(
+        &mut log,
+        "third profile (inside the window, account not known before)",
+        &host,
+        "chatgpt",
+        "third-profile",
+        &[],
+    );
+    assert_eq!(third["outcome"], "throttled", "{third}");
+    assert_eq!(third["retryNotBefore"], retry.as_str(), "{third}");
+    assert_eq!(host.starts(), starts + 1);
+    assert_eq!(host.list_requests().len(), 1, "only the first listing page");
+    assert!(host.fetched_ids().is_empty());
+    let starts = host.starts();
 
     let forced = device.sweep(
         &mut log,
@@ -1924,6 +1890,7 @@ fn e2e_sync_state_user_activity_during_listing_is_not_a_shift() {
         with_account["accountEmail"] = json!(AVERY);
         with_account["contexts"] = json!(["default"]);
         host.answer_list("work", "first", &with_account);
+        host.sign_in("work", AVERY);
     };
 
     // Run 2: the user continues conv-0015 after page 1 was read.
@@ -1991,13 +1958,13 @@ fn e2e_sync_state_user_activity_during_listing_is_not_a_shift() {
     );
 }
 
-/// A ChatGPT listing of `items` whose first page reports `email` and
-/// `user_id` as the session gives them (either may be absent).
+/// A ChatGPT listing of `items` whose session reports `email` (when given)
+/// and the account id `account_id` (none when absent, HBR8 §4.1.1).
 fn install_chatgpt_identity(
     host: &SyncHost,
     profile: &str,
     email: Option<&str>,
-    user_id: Option<&str>,
+    account_id: Option<&str>,
     items: &[Conv],
 ) {
     host.clear_listing(profile);
@@ -2016,10 +1983,11 @@ fn install_chatgpt_identity(
     if let Some(email) = email {
         first["accountEmail"] = json!(email);
     }
-    if let Some(user_id) = user_id {
-        first["providerUserId"] = json!(user_id);
-    }
     host.answer_list(profile, "first", &first);
+    host.sign_out_ids(profile);
+    if let Some(id) = account_id {
+        host.sign_in_id(profile, "chatgpt", id);
+    }
     host.answer_fetch_default(profile, &captured_template("chatgpt"));
 }
 
@@ -2050,134 +2018,6 @@ impl Device {
         }
         std::fs::write(self.metadata_path(profile), value.to_string()).expect("write metadata");
     }
-}
-
-/// HBR7, `specs/Chat-History-Sync-State.md` §4.1.1: ChatGPT takes its email
-/// only from the provider session, or a recorded one when the session's
-/// provider user id is recorded for that email and no other; Gemini takes
-/// the login label, else the recorded email; the top-level `email` is never
-/// read, and only a reported email is recorded.
-#[test]
-fn e2e_sync_state_email_comes_only_from_the_provider_session() {
-    let mut log = FailureLog::new(
-        SUITE,
-        "e2e_sync_state_email_comes_only_from_the_provider_session",
-    );
-    let device = Device::new();
-    let host = SyncHost::new(device.root.path());
-    let items = convs("conv-id", 2, base(), 20);
-
-    // 1. No email from the session: neither the top-level `email` nor the
-    // Claude account's recorded email is taken (the cross-provider fallback).
-    device.write_profile("cross", None);
-    device.set_recorded_emails("cross", Some(AVERY), Some(json!({ "claude": AVERY })));
-    let before = std::fs::read(device.metadata_path("cross")).expect("metadata bytes");
-    install_chatgpt_identity(&host, "cross", None, None, &items);
-    let output = device.backfill(&mut log, "cross", &host, "chatgpt", "cross", &[]);
-    assert!(
-        !output.status.success(),
-        "an unknown account fails (see the test log)"
-    );
-    let report: Value = serde_json::from_slice(&output.stdout).expect("JSON report");
-    let swept = &report["sweeps"][0];
-    assert_eq!(swept["reason"], "account-unknown", "{report}");
-    assert_eq!(swept["accountEmail"], Value::Null, "{report}");
-    assert!(host.fetched_ids().is_empty(), "nothing is read");
-    assert_eq!(
-        device
-            .scalar("SELECT COUNT(*) FROM chat_sync_accounts WHERE provider = 'chatgpt'")
-            .as_deref(),
-        Some("0"),
-        "nothing is recorded for an unknown account"
-    );
-    assert_eq!(
-        std::fs::read(device.metadata_path("cross")).expect("metadata bytes"),
-        before,
-        "nothing is written back to metadata.json"
-    );
-
-    // 2. A sweep that reports BLAKE with a user id records both.
-    device.write_profile("recorder", None);
-    install_chatgpt_identity(
-        &host,
-        "recorder",
-        Some(BLAKE),
-        Some("user-invented-blake"),
-        &items,
-    );
-    let recorded = device.sweep(&mut log, "recorder", &host, "chatgpt", "recorder", &[]);
-    assert_eq!(recorded["outcome"], "ok", "{recorded}");
-    assert_eq!(
-        device.metadata("recorder")["providerEmails"]["chatgpt"],
-        BLAKE,
-        "a reported email is recorded"
-    );
-    assert_eq!(
-        device.metadata("recorder").get("email"),
-        None,
-        "the top-level email is no longer written"
-    );
-
-    // 3. No email from the session, but the user id is recorded for the
-    // profile's recorded email (and no other): the sweep proceeds, and the
-    // fallback is not written back.
-    device.write_profile("fallback", None);
-    device.set_recorded_emails("fallback", None, Some(json!({ "chatgpt": BLAKE })));
-    let before = std::fs::read(device.metadata_path("fallback")).expect("metadata bytes");
-    install_chatgpt_identity(&host, "fallback", None, Some("user-invented-blake"), &items);
-    let fallback = device.sweep(&mut log, "fallback", &host, "chatgpt", "fallback", &[]);
-    assert_eq!(fallback["outcome"], "ok", "{fallback}");
-    assert_eq!(fallback["accountEmail"], BLAKE, "{fallback}");
-    assert_eq!(
-        std::fs::read(device.metadata_path("fallback")).expect("metadata bytes"),
-        before,
-        "a fallback result is never written to providerEmails"
-    );
-
-    // 4. The user id is recorded for another email: the recorded email is
-    // not evidence of this session's account.
-    device.write_profile("mismatch", None);
-    device.set_recorded_emails("mismatch", None, Some(json!({ "chatgpt": AVERY })));
-    install_chatgpt_identity(&host, "mismatch", None, Some("user-invented-blake"), &items);
-    let output = device.backfill(&mut log, "mismatch", &host, "chatgpt", "mismatch", &[]);
-    let report: Value = serde_json::from_slice(&output.stdout).expect("JSON report");
-    assert_eq!(report["sweeps"][0]["reason"], "account-unknown", "{report}");
-
-    // 5. Gemini takes the login label, recorded for Gemini only; a later
-    // sweep whose label gives none falls back to it.
-    device.write_profile("gem", None);
-    device.set_recorded_emails("gem", Some(AVERY), Some(json!({ "chatgpt": AVERY })));
-    let gemini = convs("gem-conv", 2, base(), 20);
-    host.clear_listing("gem");
-    let mut first = whole_page(&gemini);
-    first["accountEmail"] = json!(BLAKE);
-    host.answer_list("gem", "first", &first);
-    host.answer_fetch_default("gem", &captured_template("gemini"));
-    let labelled = device.sweep(&mut log, "gem (label)", &host, "gemini", "gem", &[]);
-    assert_eq!(labelled["accountEmail"], BLAKE, "{labelled}");
-    let meta = device.metadata("gem");
-    assert_eq!(meta["providerEmails"]["gemini"], BLAKE);
-    assert_eq!(
-        meta["providerEmails"]["chatgpt"], AVERY,
-        "other providers stay"
-    );
-    assert_eq!(
-        meta["email"], AVERY,
-        "the top-level email is left as it was"
-    );
-    host.answer_list("gem", "first", &whole_page(&gemini));
-    let unlabelled = device.sweep(&mut log, "gem (no label)", &host, "gemini", "gem", &[]);
-    assert_eq!(unlabelled["accountEmail"], BLAKE, "{unlabelled}");
-
-    // 6. Gemini without a label and with only the top-level `email` (and
-    // another provider's record): the top-level `email` is never read.
-    device.write_profile("gem-top", None);
-    device.set_recorded_emails("gem-top", Some(AVERY), Some(json!({ "chatgpt": AVERY })));
-    host.clear_listing("gem-top");
-    host.answer_list("gem-top", "first", &whole_page(&gemini));
-    let output = device.backfill(&mut log, "gem-top", &host, "gemini", "gem-top", &[]);
-    let report: Value = serde_json::from_slice(&output.stdout).expect("JSON report");
-    assert_eq!(report["sweeps"][0]["reason"], "account-unknown", "{report}");
 }
 
 /// HBR7, `specs/Chat-History-Sync-State.md` §4.1.1 "Replacing a session
@@ -2284,7 +2124,7 @@ fn e2e_replacing_a_session_clears_the_recorded_email() {
         &host,
         "imported",
         Some(BLAKE),
-        None,
+        Some(&invented_account_id("chatgpt", BLAKE)),
         &convs("conv-new", 1, base(), 20),
     );
     let swept = device.sweep(
@@ -2303,951 +2143,545 @@ fn e2e_replacing_a_session_clears_the_recorded_email() {
 }
 
 // ===========================================================================
-// HBR7: the automatic re-key of an email change (§4.1.2, §9 tests 19 to 23)
+// HBR8: accounts keyed by the provider's account id (§4.1, §9 tests 26 to 28)
 // ===========================================================================
 
-/// The new email of an account whose email changed.
+/// The new email of an account whose email changed at the provider.
 const RENAMED: &str = "avery.renamed@example.org";
-/// The provider user id of that account, as the session reports it.
-const AVERY_ID: &str = "user-invented-avery";
 
-/// `profile` lists `items` (one page, every context in `contexts`) as the
-/// provider session reports `email` and `user_id` (either may be absent);
-/// every read is captured. Works for every provider: the stand-in answers the
-/// first request, and the context listings a paged provider asks for next.
-fn identity_listing(
-    host: &SyncHost,
-    provider: &str,
-    profile: &str,
-    email: Option<&str>,
-    user_id: Option<&str>,
-    contexts: &[&str],
-    items: &[Conv],
-) {
-    host.clear_listing(profile);
-    let listing = sorted(items);
-    let mut first = whole_page(&listing);
-    first["contexts"] = json!(contexts);
-    if let Some(email) = email {
-        first["accountEmail"] = json!(email);
+/// Every row of the account and sync tables, and the sessions' routing
+/// columns, as text: "nothing was written".
+fn account_and_sync_rows(device: &Device) -> Vec<Vec<Option<String>>> {
+    let mut out = Vec::new();
+    for sql in [
+        "SELECT 'accounts', COUNT(*) FROM chat_accounts",
+        "SELECT 'sync', COUNT(*) FROM chat_sync_conversations",
+        "SELECT 'listings', COUNT(*) FROM chat_sync_listings",
+        "SELECT 'listing state', COUNT(*) FROM chat_sync_accounts",
+        "SELECT 'throttle', COUNT(*) FROM chat_sync_account_throttle",
+        "SELECT 'sessions', COUNT(*) FROM chat_sessions",
+    ] {
+        out.extend(device.rows(sql));
     }
-    if let Some(user_id) = user_id {
-        first["providerUserId"] = json!(user_id);
-    }
-    host.answer_list(profile, "first", &first);
-    for context in contexts {
-        let own: Vec<Conv> = listing.iter().filter(|c| c.context == *context).cloned().collect();
-        host.answer_list(profile, &format!("{context}-0-start"), &whole_page(&own));
-        host.answer_list(profile, &format!("{context}-1-start"), &whole_page(&[]));
-    }
-    host.answer_fetch_default(profile, &captured_template(provider));
+    out
 }
 
-impl Device {
-    /// `ah chat-history backfill` without `--json` (the text report).
-    fn backfill_text(
-        &self,
-        log: &mut FailureLog,
-        label: &str,
-        host: &SyncHost,
-        service: &str,
-        profile: &str,
-    ) -> Output {
-        host.new_run();
-        let mut command = self.command(&[
-            "chat-history",
-            "backfill",
-            "--timeout",
-            "30",
-            "--request-spacing-ms",
-            "0",
-            "--service",
-            service,
-            "--browser-profile",
-            profile,
-        ]);
-        command
-            .env("AH_ELECTRON_PATH", &host.path)
-            .env("WAYLAND_DISPLAY", "ah-test-wayland");
-        let output = command.output().expect("spawn ah backfill");
-        log.output(label, &output);
-        output
-    }
-
-    /// Every row of every table except `skip`, each column `quote()`d.
-    fn dump_except(&self, skip: &[&str]) -> Vec<String> {
-        let tables: Vec<String> = self
-            .rows(
-                "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' \
-                 ORDER BY name",
-            )
-            .into_iter()
-            .filter_map(|r| r.into_iter().next().flatten())
-            .filter(|t| !skip.contains(&t.as_str()))
-            .collect();
-        let mut out = Vec::new();
-        for table in tables {
-            let columns: Vec<String> = self
-                .rows(&format!("SELECT name FROM pragma_table_info('{table}')"))
-                .into_iter()
-                .filter_map(|r| r.into_iter().next().flatten())
-                .collect();
-            let row = columns
-                .iter()
-                .map(|c| format!("quote(\"{c}\")"))
-                .collect::<Vec<_>>()
-                .join(" || '|' || ");
-            out.push(format!("== {table}"));
-            out.extend(
-                self.rows(&format!("SELECT {row} AS r FROM {table} ORDER BY r"))
-                    .into_iter()
-                    .filter_map(|r| r.into_iter().next().flatten()),
-            );
-        }
-        out
-    }
-
-    /// `(session id, updated_at, blind-index rows)` of `provider`'s sessions.
-    fn session_facts(&self, provider: &str) -> Vec<Vec<Option<String>>> {
-        self.rows(&format!(
-            "SELECT session_id, updated_at, \
-             (SELECT COUNT(*) FROM chat_blind_index b WHERE b.session_id = s.session_id) \
-             FROM chat_sessions s WHERE provider = '{provider}' ORDER BY session_id"
-        ))
-    }
-
-    fn column(&self, sql: &str) -> Vec<String> {
-        self.rows(sql)
-            .into_iter()
-            .filter_map(|r| r.into_iter().next().flatten())
-            .collect()
-    }
-
-    fn status_text(&self, log: &mut FailureLog, label: &str) -> String {
-        let output = self.run(log, label, &["chat-history", "status"]);
-        assert!(output.status.success(), "{label} failed (see the test log)");
-        String::from_utf8(output.stdout).expect("UTF-8 status")
-    }
-}
-
-/// Spec §9 test 19 (`specs/Chat-History-Sync-State.md` §4.1.2): a ChatGPT and
-/// a Claude account listed under `O` with a user id, then reported as `N`
-/// with the same id, are re-keyed, and the sweep goes on to list and read
-/// under `N`. Session ids, blind-index rows and `updated_at` are unchanged,
-/// the sealed payloads say `N` (`show`), envelopes open under `N`.
-/// `backfill --json` reports `accountRekeyed` (ChatGPT) and the text output
-/// its line (Claude). Another profile that listed `O` and records it in
-/// `providerEmails` records `N`; one that records `O` but never listed under
-/// it keeps `O`. `status` has no attention entry and names `O` nowhere but in
-/// `accountRekeys`.
+/// Spec §9 test 26, first half (§4.1.1 "No id, no sweep"): a host that
+/// answers `-32007` (`AccountIdUnavailable`), one whose result carries no
+/// account id, and one whose id has another shape each end the sweep
+/// `error` (`account-id-unavailable`). No `chat_accounts`, sync, listing or
+/// session row is written, the profile's outcome is, and the profile's
+/// `metadata.json` is byte-identical: there is no fallback to it.
 #[test]
-fn e2e_sync_state_email_change_rekeys_chatgpt_and_claude_and_continues() {
+fn e2e_sync_state_sweep_without_account_id_records_nothing() {
     let mut log = FailureLog::new(
         SUITE,
-        "e2e_sync_state_email_change_rekeys_chatgpt_and_claude_and_continues",
+        "e2e_sync_state_sweep_without_account_id_records_nothing",
     );
     let device = Device::new();
     let host = SyncHost::new(device.root.path());
-    for provider in ["chatgpt", "claude"] {
-        let (main, other, keeps) = (
-            format!("{provider}-main"),
-            format!("{provider}-other"),
-            format!("{provider}-keeps"),
+    // The store exists before the first sweep, so "nothing written" compares
+    // it.
+    device.run_json(
+        &mut log,
+        "status (creates the store)",
+        &["chat-history", "status", "--json"],
+    );
+    let index = convs("conv", 3, base(), 20);
+    // How each profile's host fails to name the account.
+    type Script = Box<dyn Fn(&SyncHost, &str)>;
+    let cases: [(&str, Script); 3] = [
+        (
+            "host-error",
+            Box::new(|host: &SyncHost, profile: &str| {
+                host.fail_profile(
+                    profile,
+                    &json!({
+                        "code": -32007,
+                        "message": "AccountIdUnavailable: the chatgpt session gave no valid account id",
+                        "data": { "check": "chatgpt-user-id-shape", "provider": "chatgpt" },
+                    }),
+                );
+            }),
+        ),
+        (
+            "no-id",
+            Box::new(|host: &SyncHost, profile: &str| host.sign_out_ids(profile)),
+        ),
+        (
+            "bad-shape",
+            Box::new(|host: &SyncHost, profile: &str| {
+                // A workspace id, as a host would wrongly report it.
+                host.sign_in_id(profile, "chatgpt", "0e0e0e0e-1111-4222-8333-944444444444");
+            }),
+        ),
+    ];
+    for (profile, script) in cases {
+        // The profile records an email for every provider: a label only.
+        device.write_profile(profile, Some(AVERY));
+        install_chatgpt(&host, profile, AVERY, &index, 100);
+        host.answer_fetch_default(profile, &captured_template("chatgpt"));
+        script(&host, profile);
+        let metadata = std::fs::read(device.metadata_path(profile)).expect("read metadata");
+        let before = account_and_sync_rows(&device);
+        let output = device.backfill(&mut log, profile, &host, "chatgpt", profile, &[]);
+        assert!(
+            !output.status.success(),
+            "{profile}: the sweep fails the run"
         );
-        for profile in [&main, &other, &keeps] {
-            device.write_profile(profile, None);
-        }
-        device.set_recorded_emails(&keeps, None, Some(json!({ provider: AVERY })));
-        let items = convs(&format!("{provider}-conv"), 3, base(), 20);
-        for profile in [&main, &other] {
-            identity_listing(
-                &host,
-                provider,
-                profile,
-                Some(AVERY),
-                Some(AVERY_ID),
-                &["default"],
-                &items,
-            );
-            let swept = device.sweep(
-                &mut log,
-                &format!("{profile} as O"),
-                &host,
-                provider,
-                profile,
-                &[],
-            );
-            assert_eq!(swept["outcome"], "ok", "{swept}");
-            assert_eq!(swept["accountRekeyed"], Value::Null, "{swept}");
-        }
-        let before = device.session_facts(provider);
-        assert_eq!(before.len(), 3, "{before:?}");
-
-        // The provider now reports N for the same user id, and one more
-        // conversation.
-        let mut renamed = items.clone();
-        renamed.push(Conv::new(
-            &format!("{provider}-conv-new"),
-            base() + Duration::minutes(5),
-        ));
-        identity_listing(
-            &host,
-            provider,
-            &main,
-            Some(RENAMED),
-            Some(AVERY_ID),
-            &["default"],
-            &renamed,
-        );
-        if provider == "chatgpt" {
-            let swept = device.sweep(&mut log, "chatgpt as N", &host, provider, &main, &[]);
-            assert_eq!(swept["outcome"], "ok", "{swept}");
-            assert_eq!(swept["accountEmail"], RENAMED, "{swept}");
-            assert_eq!(
-                swept["accountRekeyed"],
-                json!({
-                    "from": AVERY, "to": RENAMED,
-                    "sessionsMoved": 3, "conversationsMoved": 3, "sessionsMerged": 0,
-                }),
-                "{swept}"
-            );
-        } else {
-            let output = device.backfill_text(&mut log, "claude as N", &host, provider, &main);
-            assert!(
-                output.status.success(),
-                "claude as N failed (see the test log)"
-            );
-            let text = String::from_utf8(output.stdout).expect("UTF-8 report");
-            let lines: Vec<&str> = text.lines().collect();
-            let at = lines
-                .iter()
-                .position(|l| l.starts_with(&format!("  claude/{main}: ok ")))
-                .unwrap_or_else(|| panic!("no sweep line:\n{text}"));
-            assert_eq!(
-                lines.get(at + 1).copied(),
-                Some(
-                    format!(
-                        "    account email changed: {AVERY} -> {RENAMED}; moved 3 conversations"
-                    )
-                    .as_str()
-                ),
-                "{text}"
-            );
-        }
-        // It went on under N: the new conversation, and only it, was read.
-        assert_eq!(host.fetched_ids(), vec![format!("{provider}-conv-new")]);
+        let report: Value = serde_json::from_slice(&output.stdout).expect("JSON report");
+        let swept = &report["sweeps"][0];
+        assert_eq!(swept["outcome"], "error", "{profile}: {report}");
         assert_eq!(
-            device.column(&format!(
-                "SELECT DISTINCT account_key FROM chat_sync_conversations WHERE provider = '{provider}'"
+            swept["reason"], "account-id-unavailable",
+            "{profile}: {report}"
+        );
+        assert_eq!(swept["accountKey"], Value::Null, "{profile}: {report}");
+        assert!(host.fetched_ids().is_empty(), "{profile}: nothing is read");
+        assert_eq!(
+            account_and_sync_rows(&device),
+            before,
+            "{profile}: no account, sync, listing or session row"
+        );
+        assert_eq!(
+            std::fs::read(device.metadata_path(profile)).expect("read metadata"),
+            metadata,
+            "{profile}: metadata.json is byte-identical"
+        );
+        assert_eq!(
+            device.rows(&format!(
+                "SELECT last_reason, last_account_key FROM chat_backfill_cursors \
+                 WHERE provider = 'chatgpt' AND profile_name = '{profile}'"
             )),
-            vec![format!("email:{RENAMED}")]
+            vec![vec![Some("account-id-unavailable".to_string()), None]],
+            "{profile}: only the profile's outcome is recorded"
         );
-        assert_eq!(
-            device.column(&format!(
-                "SELECT DISTINCT account_key FROM chat_sync_listings WHERE provider = '{provider}'"
-            )),
-            vec![format!("email:{RENAMED}")]
-        );
-        assert_eq!(
-            device.column(&format!(
-                "SELECT account_key || '|' || provider_user_id FROM chat_sync_accounts WHERE provider = '{provider}'"
-            )),
-            vec![format!("email:{RENAMED}|{AVERY_ID}")]
-        );
-        assert_eq!(
-            device.column(&format!(
-                "SELECT account_key FROM chat_sync_account_throttle WHERE provider = '{provider}'"
-            )),
-            vec![format!("email:{RENAMED}")]
-        );
-        assert_eq!(
-            device.column(&format!(
-                "SELECT profile_name || '|' || last_account_email FROM chat_backfill_cursors \
-                 WHERE provider = '{provider}' ORDER BY profile_name"
-            )),
-            vec![format!("{main}|{RENAMED}"), format!("{other}|{RENAMED}")]
-        );
-        assert_eq!(
-            device.column(&format!(
-                "SELECT DISTINCT account_email FROM chat_sessions WHERE provider = '{provider}'"
-            )),
-            vec![RENAMED.to_string()]
-        );
-        // Session ids, updated_at and blind-index rows of the moved sessions
-        // are unchanged; the sealed payload says N.
-        let after = device.session_facts(provider);
-        for row in &before {
-            assert!(after.contains(row), "{row:?} changed: {after:?}");
-        }
-        let first_id = format!("{provider}:{main}:{provider}-conv-0001");
-        let shown = device.run_json(
-            &mut log,
-            "show",
-            &["chat-history", "show", &first_id, "--json"],
-        );
-        assert_eq!(shown["accountEmail"], RENAMED, "{shown}");
-        let title = block_on(async {
-            let (_db, store) = device.open_store().await;
-            store
-                .sync_envelope_title(
-                    provider,
-                    &format!("email:{RENAMED}"),
-                    &format!("{provider}-conv-0002"),
-                )
-                .await
-                .expect("open the envelope")
-        });
-        assert_eq!(
-            title.as_deref(),
-            Some(format!("Invented {provider}-conv-0002").as_str())
-        );
-        // Profile metadata: tied profiles record N; one that never listed O keeps it.
-        assert_eq!(device.metadata(&main)["providerEmails"][provider], RENAMED);
-        assert_eq!(device.metadata(&other)["providerEmails"][provider], RENAMED);
-        assert_eq!(device.metadata(&keeps)["providerEmails"][provider], AVERY);
     }
+    assert_eq!(
+        device.scalar("SELECT COUNT(*) FROM chat_accounts").as_deref(),
+        Some("0")
+    );
+}
 
-    let mut status = device.run_json(
+/// Spec §4.1.1 "A throttled id request" (review decision of 2026-10-25): a
+/// host whose request for the account id the provider refused by rate
+/// limiting answers `-32007` with `account-id-request-throttled` and the
+/// throttle stop. That is a throttle stop like any other: the sweep ends
+/// `throttled` (not `account-id-unavailable`, and the run does not fail),
+/// the profile's throttle window is recorded, and nothing of an account is
+/// written, since the sweep has none. The next sweep of the profile waits
+/// for the window without starting a host.
+#[test]
+fn e2e_sync_state_throttled_account_id_request_is_a_throttle_stop() {
+    let mut log = FailureLog::new(
+        SUITE,
+        "e2e_sync_state_throttled_account_id_request_is_a_throttle_stop",
+    );
+    let device = Device::new();
+    let host = SyncHost::new(device.root.path());
+    device.run_json(
+        &mut log,
+        "status (creates the store)",
+        &["chat-history", "status", "--json"],
+    );
+    device.write_profile("work", Some(AVERY));
+    host.fail_profile(
+        "work",
+        &json!({
+            "code": -32007,
+            "message": "No valid grok account id for this session (account-id-request-throttled)",
+            "data": {
+                "check": "account-id-request-throttled",
+                "provider": "grok",
+                "throttleStop": { "status": 429, "retryAfterSecs": 3600 },
+            },
+        }),
+    );
+    let before = account_and_sync_rows(&device);
+    let swept = device.sweep(&mut log, "throttled id request", &host, "grok", "work", &[]);
+    assert_eq!(swept["outcome"], "throttled", "{swept}");
+    assert_eq!(swept["reason"], "throttled", "{swept}");
+    assert_eq!(swept["accountKey"], Value::Null, "{swept}");
+    let retry = swept["retryNotBefore"].as_str().expect("retryNotBefore").to_string();
+    assert!(host.fetched_ids().is_empty(), "nothing is read");
+    assert_eq!(
+        account_and_sync_rows(&device),
+        before,
+        "no account, sync, listing, throttle or session row"
+    );
+    assert_eq!(
+        device.rows(
+            "SELECT last_outcome, last_reason, throttled_until, last_account_key \
+             FROM chat_backfill_cursors WHERE provider = 'grok' AND profile_name = 'work'"
+        ),
+        vec![vec![
+            Some("throttled".to_string()),
+            Some("throttled".to_string()),
+            Some(retry.clone()),
+            None
+        ]],
+        "the profile's window is recorded"
+    );
+
+    let starts = host.starts();
+    let waiting = device.sweep(&mut log, "inside the window", &host, "grok", "work", &[]);
+    assert_eq!(waiting["outcome"], "throttled", "{waiting}");
+    assert_eq!(waiting["retryNotBefore"], retry.as_str(), "{waiting}");
+    assert_eq!(host.starts(), starts, "no host starts inside the window");
+}
+
+/// Spec §9 test 26, second half (§4.1.1 "The account must not change during
+/// a sweep"): the host dies at the second read, and its replacement reports
+/// another account id. That result is not recorded, and the sweep ends
+/// `error` (`account-changed`); the listing and the first read, committed
+/// before, stay under the first id. The next sweep records the new account.
+#[test]
+fn e2e_sync_state_account_changed_mid_sweep_stops_and_keeps_committed_pages() {
+    let mut log = FailureLog::new(
+        SUITE,
+        "e2e_sync_state_account_changed_mid_sweep_stops_and_keeps_committed_pages",
+    );
+    let device = Device::new();
+    device.write_profile("work", None);
+    let host = SyncHost::new(device.root.path());
+    let index = convs("conv", 3, base(), 20);
+    install_chatgpt(&host, "work", AVERY, &index, 100);
+    host.answer_fetch_default("work", &captured_template("chatgpt"));
+    let first_key = invented_account_key("chatgpt", AVERY);
+    let other_id = invented_account_id("chatgpt", BLAKE);
+    host.new_run();
+    // This run's host is start `n + 1`; the replacement is `n + 2`.
+    host.sign_in_id_from_start("work", "chatgpt", host.starts() + 2, &other_id);
+    host.exit_at_fetch(2);
+    let output = device.backfill_hooked(&mut log, "sweep", &host, "chatgpt", "work", &[]);
+    assert!(!output.status.success(), "account-changed fails the run");
+    let report: Value = serde_json::from_slice(&output.stdout).expect("JSON report");
+    let swept = &report["sweeps"][0];
+    assert_eq!(swept["outcome"], "error", "{report}");
+    assert_eq!(swept["reason"], "account-changed", "{report}");
+    assert_eq!(swept["accountKey"], first_key.as_str(), "{report}");
+    assert_eq!(host.starts(), 2, "the host was replaced once");
+    let read = host.fetched_ids();
+    assert_eq!(
+        read.len(),
+        3,
+        "read 1, read 2 (died), read 2 again: {read:?}"
+    );
+
+    // What was committed before stays, under the first id.
+    assert_eq!(
+        device.rows(
+            "SELECT DISTINCT account_key FROM chat_sync_conversations \
+             UNION SELECT DISTINCT account_key FROM chat_sync_listings"
+        ),
+        vec![vec![Some(first_key.clone())]]
+    );
+    assert_eq!(
+        device.rows("SELECT session_id, account_key FROM chat_sessions"),
+        vec![vec![
+            Some(format!("chatgpt:{first_key}:{}", read[0])),
+            Some(first_key.clone())
+        ]],
+        "only the first read is stored"
+    );
+    assert_eq!(
+        device.state_of(&read[1]),
+        "discovered",
+        "the other account's read is not recorded"
+    );
+    assert_eq!(
+        device.rows("SELECT account_key FROM chat_accounts"),
+        vec![vec![Some(first_key.clone())]],
+        "the other account is not recorded"
+    );
+
+    // The next sweep of the profile records the new account.
+    host.sign_in_id("work", "chatgpt", &other_id);
+    let next = device.sweep(&mut log, "next sweep", &host, "chatgpt", "work", &[]);
+    assert_eq!(next["outcome"], "ok", "{next}");
+    assert_eq!(next["accountKey"], format!("id:{other_id}"), "{next}");
+    assert_eq!(
+        device.scalar(
+            "SELECT last_account_key FROM chat_backfill_cursors WHERE profile_name = 'work'"
+        ),
+        Some(format!("id:{other_id}"))
+    );
+}
+
+/// Spec §9 test 27, first half (§4.1, §4.2, §6.4): a first sweep creates the
+/// account's `chat_accounts` row (`id:<id>`, its label and
+/// `email_reported_at`) and keys every sync, listing, listing-state,
+/// throttle and session row by `id:<id>`, with new session ids
+/// `<provider>:<account_key>:<id>`. Two accounts reporting one email are
+/// two accounts, and `status` tells them apart by their ids.
+#[test]
+fn e2e_sync_state_rows_are_keyed_by_provider_account_id() {
+    let mut log = FailureLog::new(
+        SUITE,
+        "e2e_sync_state_rows_are_keyed_by_provider_account_id",
+    );
+    let device = Device::new();
+    for profile in ["first", "second"] {
+        device.write_profile(profile, None);
+    }
+    let host = SyncHost::new(device.root.path());
+    install_chatgpt(&host, "first", AVERY, &convs("conv-a", 3, base(), 20), 100);
+    host.answer_fetch_default("first", &captured_template("chatgpt"));
+    let id = invented_account_id("chatgpt", AVERY);
+    let key = format!("id:{id}");
+    let swept = device.sweep(&mut log, "first", &host, "chatgpt", "first", &[]);
+    assert_eq!(swept["outcome"], "ok", "{swept}");
+    assert_eq!(swept["accountKey"], key.as_str(), "{swept}");
+    assert_eq!(swept["accountEmail"], AVERY, "{swept}");
+
+    let account = device.rows(
+        "SELECT provider, account_key, provider_account_id, email, \
+         email_reported_at IS NOT NULL, first_seen_at IS NOT NULL, archived_at FROM chat_accounts",
+    );
+    assert_eq!(
+        account,
+        vec![vec![
+            Some("chatgpt".to_string()),
+            Some(key.clone()),
+            Some(id.clone()),
+            Some(AVERY.to_string()),
+            Some("1".to_string()),
+            Some("1".to_string()),
+            None,
+        ]]
+    );
+    for table in [
+        "chat_sync_conversations",
+        "chat_sync_listings",
+        "chat_sync_accounts",
+        "chat_sync_account_throttle",
+        "chat_sessions",
+    ] {
+        assert_eq!(
+            device.rows(&format!("SELECT DISTINCT account_key FROM {table}")),
+            vec![vec![Some(key.clone())]],
+            "{table} is keyed by the account id"
+        );
+    }
+    assert_eq!(
+        device.rows("SELECT session_id FROM chat_sessions ORDER BY session_id"),
+        ["conv-a-0001", "conv-a-0002", "conv-a-0003"]
+            .iter()
+            .map(|c| vec![Some(format!("chatgpt:{key}:{c}"))])
+            .collect::<Vec<_>>(),
+        "new session ids carry the account key"
+    );
+    assert_eq!(
+        device.scalar(
+            "SELECT last_account_key FROM chat_backfill_cursors WHERE profile_name = 'first'"
+        ),
+        Some(key.clone())
+    );
+
+    // Another account (another id) that reports the same email.
+    install_chatgpt(&host, "second", AVERY, &convs("conv-b", 2, base(), 20), 100);
+    let other_id = invented_account_id("chatgpt", BLAKE);
+    host.sign_in_id("second", "chatgpt", &other_id);
+    host.answer_fetch_default("second", &captured_template("chatgpt"));
+    let swept = device.sweep(&mut log, "second", &host, "chatgpt", "second", &[]);
+    assert_eq!(swept["accountKey"], format!("id:{other_id}"), "{swept}");
+    assert_eq!(
+        device.rows("SELECT account_key, email FROM chat_accounts ORDER BY account_key"),
+        {
+            let mut rows = vec![
+                vec![Some(key.clone()), Some(AVERY.to_string())],
+                vec![Some(format!("id:{other_id}")), Some(AVERY.to_string())],
+            ];
+            rows.sort();
+            rows
+        },
+        "two accounts with one email"
+    );
+    let status = device.run_json(
         &mut log,
         "status --json",
         &["chat-history", "status", "--json"],
     );
-    assert_eq!(
-        status["attention"],
-        json!([]),
-        "a re-key needs nothing from the user"
+    let accounts: Vec<&Value> = status["summary"]["accounts"]
+        .as_array()
+        .expect("accounts")
+        .iter()
+        .filter(|a| a["provider"] == "chatgpt" && a["accountKey"] != Value::Null)
+        .collect();
+    assert_eq!(accounts.len(), 2, "{status}");
+    assert!(
+        accounts.iter().all(|a| a["accountEmail"] == AVERY),
+        "{status}"
     );
-    let rekeys = status["accountRekeys"].as_array().cloned().unwrap_or_default();
-    assert_eq!(rekeys.len(), 2, "{status}");
-    for rekey in &rekeys {
-        assert_eq!(
-            (rekey["from"].as_str(), rekey["to"].as_str()),
-            (Some(AVERY), Some(RENAMED))
+    let text = device.run(&mut log, "status", &["chat-history", "status"]);
+    let text = String::from_utf8_lossy(&text.stdout).into_owned();
+    for account_id in [&id, &other_id] {
+        let tail: String = account_id.chars().skip(account_id.chars().count() - 6).collect();
+        assert!(
+            text.contains(&format!("{AVERY} (id \u{2026}{tail})")),
+            "the label is followed by the id's last six characters:\n{text}"
         );
     }
-    status.as_object_mut().expect("object").remove("accountRekeys");
-    assert!(!status.to_string().contains(AVERY), "O is named: {status}");
-    let text = device.status_text(&mut log, "status");
-    assert!(!text.contains(AVERY), "O is named:\n{text}");
-    assert!(!text.contains("Needs attention"), "{text}");
 }
 
-/// Spec §9 test 20: `N` already holds rows for two of `O`'s conversations:
-/// `conv-a` with a session under each email (and an email-less session an
-/// older release left), and `conv-b` with a session only under `O` (its `N`
-/// row failed to read). The re-key leaves one session per conversation by
-/// the §6.3 precedence, the email-less one merged in, aliases one hop and the
-/// FTS snapshot cleared. `O`'s listing rows move onto the `N` rows (for one
-/// profile and context the later `last_listed_at` is kept), and the account
-/// and throttle rows combine by §4.1.2 steps 3 and 4: the earlier watermark,
-/// the later throttle window. That window is open, so the sweep stops after
-/// the re-key (`throttled`), still reporting `accountRekeyed`.
+/// Spec §9 test 27, second half (§4.1.3): a new reported email updates
+/// `chat_accounts.email`, `email_reported_at` and every session's
+/// `account_email`, and nothing else (keys, sealed blobs and session ids are
+/// unchanged; `show` prints the new label). A sweep that reports no email
+/// keeps the label.
 #[test]
-fn e2e_sync_state_email_change_rekey_merges_collisions() {
-    let mut log = FailureLog::new(SUITE, "e2e_sync_state_email_change_rekey_merges_collisions");
+fn e2e_sync_state_email_label_follows_the_provider() {
+    let mut log = FailureLog::new(SUITE, "e2e_sync_state_email_label_follows_the_provider");
     let device = Device::new();
+    device.write_profile("work", None);
     let host = SyncHost::new(device.root.path());
-    for profile in ["old", "new"] {
-        device.write_profile(profile, None);
-    }
-    let all = convs("conv", 3, base(), 20);
-    let (conv_a, conv_b) = ("conv-0001", "conv-0002");
-    let old_key = format!("email:{AVERY}");
-    let new_key = format!("email:{RENAMED}");
-
-    // 1. `new` lists conv-a and conv-b as N (no user id); conv-b's read fails.
-    identity_listing(
-        &host,
-        "chatgpt",
-        "new",
-        Some(RENAMED),
-        None,
-        &["default"],
-        &all[..2],
-    );
-    host.answer_fetch("new", conv_b, &failure_answer(conv_b, 404, "not-found"));
-    device.sweep(&mut log, "new as N", &host, "chatgpt", "new", &[]);
-    // 2. `old` lists all three as O with the user id, and reads them.
-    identity_listing(
-        &host,
-        "chatgpt",
-        "old",
-        Some(AVERY),
-        Some(AVERY_ID),
-        &["default"],
-        &all,
-    );
-    let swept = device.sweep(&mut log, "old as O", &host, "chatgpt", "old", &[]);
-    assert_eq!(swept["outcome"], "ok", "{swept}");
-    // 3. `new` lists conv-a and conv-b as O too (no read), later than in 1.
+    let index = convs("conv", 3, base(), 20);
+    let id = invented_account_id("chatgpt", AVERY);
+    let key = format!("id:{id}");
+    install_chatgpt_identity(&host, "work", Some(AVERY), Some(&id), &index);
+    device.sweep(&mut log, "first", &host, "chatgpt", "work", &[]);
+    let sealed = || {
+        device.rows(
+            "SELECT session_id, account_key, hex(encrypted_payload_blob), hex(encrypted_summary_blob), \
+             hex(encrypted_source_blob), content_hash FROM chat_sessions ORDER BY session_id",
+        )
+    };
+    let keyed = || {
+        device.rows(
+            "SELECT account_key, provider_conversation_id, body_state, session_id FROM chat_sync_conversations \
+             UNION ALL SELECT account_key, provider_conversation_id, profile_name, account_context FROM chat_sync_listings \
+             ORDER BY 1, 2, 3",
+        )
+    };
+    let (sealed_before, keyed_before) = (sealed(), keyed());
+    let reported_at = || {
+        device.scalar(&format!(
+            "SELECT email_reported_at FROM chat_accounts WHERE account_key = '{key}'"
+        ))
+    };
+    let first_reported = reported_at();
+    assert!(first_reported.is_some());
     std::thread::sleep(std::time::Duration::from_millis(20));
-    identity_listing(
-        &host,
-        "chatgpt",
-        "new",
-        Some(AVERY),
-        Some(AVERY_ID),
-        &["default"],
-        &all[..2],
+
+    // The provider now reports another email for the same account id.
+    install_chatgpt_identity(&host, "work", Some(RENAMED), Some(&id), &index);
+    let swept = device.sweep(&mut log, "renamed", &host, "chatgpt", "work", &[]);
+    assert_eq!(swept["outcome"], "ok", "{swept}");
+    assert_eq!(swept["accountEmail"], RENAMED, "{swept}");
+    assert!(host.fetched_ids().is_empty(), "nothing is read again");
+    assert_eq!(
+        device.rows("SELECT account_key, email FROM chat_accounts"),
+        vec![vec![Some(key.clone()), Some(RENAMED.to_string())]]
     );
-    device.sweep(
+    let renamed_at = reported_at();
+    assert!(renamed_at > first_reported, "email_reported_at moves");
+    assert_eq!(
+        device.rows("SELECT DISTINCT account_email FROM chat_sessions"),
+        vec![vec![Some(RENAMED.to_string())]],
+        "every session's label follows"
+    );
+    assert_eq!(
+        sealed(),
+        sealed_before,
+        "no key, blob or session id changed"
+    );
+    assert_eq!(keyed(), keyed_before, "no sync or listing row moved");
+    let session = sealed_before[0][0].clone().expect("a session id");
+    let shown = device.run_json(
         &mut log,
-        "new as O",
-        &host,
-        "chatgpt",
-        "new",
-        &["--limit", "0"],
+        "show",
+        &["chat-history", "show", &session, "--json"],
     );
-    // 4. An email-less session of conv-a, as an older release stored it.
-    block_on(async {
-        let (db, store) = device.open_store().await;
-        let mut legacy = previous_release_session(
-            &format!("chatgpt:legacy:{conv_a}"),
-            "legacy",
-            conv_a,
-            None,
-            "2026-10-01T09:00:00.000Z",
-            false,
-            "an older answer",
-        );
-        legacy.provider_conversation_id = Some("staging-legacy".to_string());
-        store.upsert_session(&legacy).await.expect("write the email-less session");
-        db.pool().close().await;
-    });
-    device.exec(&format!(
-        "UPDATE chat_sessions SET provider_conversation_id = '{conv_a}' WHERE session_id = 'chatgpt:legacy:{conv_a}'; \
-         DELETE FROM chat_sync_conversations WHERE provider_conversation_id = 'staging-legacy';"
-    ));
-    // 5. Throttle rows: O's window is open, N's closed but updated later.
-    let open_until =
-        (Utc::now() + Duration::hours(1)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
-    device.exec(&format!(
-        "UPDATE chat_sync_account_throttle SET throttled_until = '{open_until}', deferred_count = 4, \
-         updated_at = '2026-10-01T00:00:00.000Z' WHERE account_key = '{old_key}'; \
-         UPDATE chat_sync_account_throttle SET throttled_until = '2026-09-01T00:00:00Z', deferred_count = 2, \
-         updated_at = '2026-10-02T00:00:00.000Z' WHERE account_key = '{new_key}'; \
-         INSERT INTO chat_fts_snapshots (snapshot_id, covered_up_to_updated_at, session_count, \
-         encrypted_snapshot_blob, created_at) VALUES ('sentinel', '2026-10-01T00:00:00.000Z', 1, X'00', \
-         '2026-10-01T00:00:00.000Z');"
-    ));
+    assert_eq!(shown["accountEmail"], RENAMED, "{shown}");
     assert_eq!(
-        device.column("SELECT COUNT(*) FROM chat_sessions"),
-        vec!["5".to_string()]
-    );
-    let listed_at = |key: &str, profile: &str, id: &str| {
-        device.scalar(&format!(
-            "SELECT last_listed_at FROM chat_sync_listings WHERE account_key = '{key}' \
-             AND profile_name = '{profile}' AND provider_conversation_id = '{id}'"
-        ))
-    };
-    let new_listed_under_o = listed_at(&old_key, "new", conv_a).expect("new listed conv-a as O");
-    assert!(
-        listed_at(&new_key, "new", conv_a).expect("new listed conv-a as N") < new_listed_under_o
-    );
-    let old_listed = listed_at(&old_key, "old", conv_a).expect("old listed conv-a");
-    let watermark = |key: &str| {
-        device.scalar(&format!(
-            "SELECT watermark FROM chat_sync_accounts WHERE account_key = '{key}'"
-        ))
-    };
-    let earlier = [watermark(&old_key), watermark(&new_key)].into_iter().flatten().min();
-
-    // 6. `old`'s session now reports N; its recorded email was cleared, so the
-    // sweep does not start from O's open window.
-    device.set_recorded_emails("old", None, None);
-    identity_listing(
-        &host,
-        "chatgpt",
-        "old",
-        Some(RENAMED),
-        Some(AVERY_ID),
-        &["default"],
-        &all,
-    );
-    let swept = device.sweep(&mut log, "old as N", &host, "chatgpt", "old", &[]);
-    assert_eq!(
-        swept["outcome"], "throttled",
-        "N's combined window is open: {swept}"
-    );
-    assert_eq!(
-        swept["accountRekeyed"],
-        json!({
-            "from": AVERY, "to": RENAMED,
-            "sessionsMoved": 3, "conversationsMoved": 3, "sessionsMerged": 2,
-        }),
-        "{swept}"
+        shown["payload"]["extra_metadata"]["account_email"], AVERY,
+        "the sealed payload keeps the email it was captured under: {shown}"
     );
 
-    // One session per conversation; conv-a's winner by §6.3 (both captured:
-    // the newer `updated_at`, `old`'s later read), the email-less one merged in.
+    // A sweep that reports no email keeps the label.
+    install_chatgpt_identity(&host, "work", None, Some(&id), &index);
+    let swept = device.sweep(&mut log, "no email", &host, "chatgpt", "work", &[]);
+    assert_eq!(swept["outcome"], "ok", "{swept}");
+    assert_eq!(swept["accountEmail"], RENAMED, "{swept}");
     assert_eq!(
-        device.column(
-            "SELECT session_id || '|' || account_email FROM chat_sessions ORDER BY session_id"
-        ),
-        vec![
-            format!("chatgpt:old:{conv_a}|{RENAMED}"),
-            format!("chatgpt:old:{conv_b}|{RENAMED}"),
-            format!("chatgpt:old:conv-0003|{RENAMED}"),
-        ]
+        device.rows("SELECT email FROM chat_accounts"),
+        vec![vec![Some(RENAMED.to_string())]]
     );
     assert_eq!(
-        device.column("SELECT old_session_id || '>' || session_id FROM chat_session_aliases ORDER BY old_session_id"),
-        vec![
-            format!("chatgpt:legacy:{conv_a}>chatgpt:old:{conv_a}"),
-            format!("chatgpt:new:{conv_a}>chatgpt:old:{conv_a}"),
-        ]
-    );
-    assert_eq!(
-        device.column(
-            "SELECT COUNT(*) FROM chat_session_aliases a WHERE a.old_session_id IN (SELECT session_id FROM chat_sessions) \
-             OR a.session_id NOT IN (SELECT session_id FROM chat_sessions)"
-        ),
-        vec!["0".to_string()],
-        "aliases stay one hop and never shadow a row"
-    );
-    assert!(
-        device
-            .column("SELECT snapshot_id FROM chat_fts_snapshots")
-            .iter()
-            .all(|s| s != "sentinel"),
-        "the FTS snapshot was cleared"
-    );
-    // Sync rows: all under N; conv-a links the winner, conv-b took O's session.
-    assert_eq!(
-        device.column(
-            "SELECT account_key || '|' || provider_conversation_id || '|' || COALESCE(session_id, '-') \
-             FROM chat_sync_conversations ORDER BY provider_conversation_id"
-        ),
-        vec![
-            format!("{new_key}|{conv_a}|chatgpt:old:{conv_a}"),
-            format!("{new_key}|{conv_b}|chatgpt:old:{conv_b}"),
-            format!("{new_key}|conv-0003|chatgpt:old:conv-0003"),
-        ]
-    );
-    // O's listing rows moved onto N's; for (new, default) the later one.
-    assert_eq!(
-        device.column(&format!(
-            "SELECT COUNT(*) FROM chat_sync_listings WHERE account_key = '{old_key}'"
-        )),
-        vec!["0".to_string()]
-    );
-    assert_eq!(listed_at(&new_key, "new", conv_a), Some(new_listed_under_o));
-    assert_eq!(listed_at(&new_key, "old", conv_a), Some(old_listed));
-    assert!(listed_at(&new_key, "old", conv_b).is_some());
-    // Account and throttle rows combined.
-    assert_eq!(
-        device.column("SELECT account_key || '|' || provider_user_id FROM chat_sync_accounts"),
-        vec![format!("{new_key}|{AVERY_ID}")]
-    );
-    assert_eq!(watermark(&new_key), earlier);
-    assert_eq!(
-        device.column(
-            "SELECT account_key || '|' || throttled_until || '|' || deferred_count || '|' || updated_at \
-             FROM chat_sync_account_throttle"
-        ),
-        vec![format!("{new_key}|{open_until}|4|2026-10-02T00:00:00.000Z")]
-    );
-    assert_eq!(
-        device.column("SELECT COUNT(*) FROM chat_account_rekeys"),
-        vec!["1".to_string()]
+        reported_at(),
+        renamed_at,
+        "no email reported, nothing moves"
     );
 }
 
-/// Spec §9 test 21: an ambiguous match does not re-key. Three stores: the
-/// user id recorded under two keys; `O` recorded for a second user id; `N`
-/// recorded for another user id. Each sweep ends `account-email-changed`,
-/// its message names the failed condition, the profile's outcome (§7.1) is
-/// the only change to the store (the FTS snapshot every backfill run
-/// rebuilds aside), and `status` shows kind 1 with its new remedy.
-///
-/// The first store's state (one user id under two keys) is set with SQL: no
-/// release in this tree writes it (each stops or re-keys first), but a store
-/// may hold it, and the re-key must refuse it.
+/// Spec §9 test 28 (§6.4): a profile signed in to a second account of the
+/// same provider lists the same conversation ids (as Gemini and Grok did on
+/// an email change, `issues/2026-10-23-gemini-and-grok-email-change-ends-every-sweep-store-error-on-the-first-read.org`):
+/// the sweep stores them under the second account as new rows with new
+/// session ids, ends `ok`, and leaves the first account's rows as they were.
 #[test]
-fn e2e_sync_state_ambiguous_user_id_does_not_rekey() {
-    let mut log = FailureLog::new(SUITE, "e2e_sync_state_ambiguous_user_id_does_not_rekey");
-    let items = convs("conv-amb", 2, base(), 20);
-    let cases: [(&str, &str); 3] = [
-        ("two-keys", "recorded under more than one email"),
-        (
-            "old-key-shared",
-            "is also recorded for another provider user id",
-        ),
-        (
-            "new-key-taken",
-            "the new email is already recorded for another provider user id",
-        ),
-    ];
-    for (case, condition) in cases {
-        let device = Device::new();
-        let host = SyncHost::new(device.root.path());
-        device.write_profile("main", None);
-        identity_listing(
-            &host,
-            "chatgpt",
-            "main",
-            Some(AVERY),
-            Some(AVERY_ID),
-            &["default"],
-            &items,
-        );
-        device.sweep(
-            &mut log,
-            &format!("{case}: main as O"),
-            &host,
-            "chatgpt",
-            "main",
-            &[],
-        );
-        match case {
-            "two-keys" => device.exec(&format!(
-                "INSERT INTO chat_sync_accounts (provider, account_key, account_context, provider_user_id) \
-                 VALUES ('chatgpt', 'email:{BLAKE}', 'default', '{AVERY_ID}')"
-            )),
-            "old-key-shared" => {
-                // Another account listed under O in another context.
-                device.write_profile("shared", None);
-                let mut theirs = convs("conv-shared", 1, base(), 20);
-                theirs[0].context = "acct-other".to_string();
-                identity_listing(&host, "chatgpt", "shared", Some(AVERY), Some("user-invented-other"), &["acct-other"], &theirs);
-                device.sweep(&mut log, "shared as O", &host, "chatgpt", "shared", &[]);
-            }
-            _ => {
-                device.write_profile("taken", None);
-                identity_listing(&host, "chatgpt", "taken", Some(RENAMED), Some("user-invented-other"), &["default"], &convs("conv-taken", 1, base(), 20));
-                device.sweep(&mut log, "taken as N", &host, "chatgpt", "taken", &[]);
-            }
-        }
-        let skip = ["chat_backfill_cursors", "chat_fts_snapshots"];
-        let before = device.dump_except(&skip);
-        let cursors_before = device.rows(
-            "SELECT * FROM chat_backfill_cursors WHERE profile_name <> 'main' ORDER BY provider, profile_name",
-        );
-        identity_listing(
-            &host,
-            "chatgpt",
-            "main",
-            Some(RENAMED),
-            Some(AVERY_ID),
-            &["default"],
-            &items,
-        );
-        let output = device.backfill(
-            &mut log,
-            &format!("{case}: main as N"),
-            &host,
-            "chatgpt",
-            "main",
-            &[],
-        );
-        assert!(
-            !output.status.success(),
-            "{case}: the sweep fails (see the test log)"
-        );
-        let report: Value = serde_json::from_slice(&output.stdout).expect("JSON report");
-        let swept = &report["sweeps"][0];
-        assert_eq!(swept["reason"], "account-email-changed", "{case}: {report}");
-        assert_eq!(swept["accountRekeyed"], Value::Null, "{case}: {report}");
-        let message = swept["error"].as_str().unwrap_or_default();
-        assert!(message.contains(condition), "{case}: {message}");
-        assert!(!message.contains("question 5"), "{case}: {message}");
-        assert!(host.fetched_ids().is_empty(), "{case}: nothing is read");
-        assert_eq!(
-            device.dump_except(&skip),
-            before,
-            "{case}: the store changed"
-        );
-        assert_eq!(
-            device.rows("SELECT * FROM chat_backfill_cursors WHERE profile_name <> 'main' ORDER BY provider, profile_name"),
-            cursors_before,
-            "{case}: another profile's outcome changed"
-        );
-        assert_eq!(
-            device
-                .scalar("SELECT last_reason FROM chat_backfill_cursors WHERE profile_name = 'main'")
-                .as_deref(),
-            Some("account-email-changed"),
-            "{case}"
-        );
-        let text = device.status_text(&mut log, &format!("{case}: status"));
-        assert!(
-            text.contains(&format!(
-                "ChatGPT account {AVERY} now reports the email {RENAMED} (main); nothing is synced for it\n     \
-                 It could not be moved to {RENAMED} automatically: the store's records of this account are \
-                 ambiguous; see ah chat-history status --details\n"
-            )),
-            "{case}:\n{text}"
-        );
-    }
-}
-
-/// Spec §9 test 22: Gemini and Grok report no user id, so a login label that
-/// changes from `O` to `N` makes `N` a new account: no re-key, no
-/// `account-email-changed`, no `chat_account_rekeys` row, and `O`'s rows are
-/// unchanged.
-#[test]
-fn e2e_sync_state_gemini_and_grok_email_change_is_a_new_account() {
+fn e2e_sync_state_second_account_on_one_profile_stores_same_conversation_ids() {
     let mut log = FailureLog::new(
         SUITE,
-        "e2e_sync_state_gemini_and_grok_email_change_is_a_new_account",
+        "e2e_sync_state_second_account_on_one_profile_stores_same_conversation_ids",
     );
     let device = Device::new();
+    device.write_profile("work", None);
     let host = SyncHost::new(device.root.path());
-    for provider in ["gemini", "grok"] {
-        let profile = format!("{provider}-label");
-        device.write_profile(&profile, None);
-        identity_listing(
+    let index = convs("conv", 3, base(), 20);
+    let install = |email: &str| {
+        host.clear_listing("work");
+        install_listing(
             &host,
-            provider,
-            &profile,
-            Some(AVERY),
-            None,
-            &["default"],
-            &convs(&format!("{provider}-old"), 2, base(), 20),
+            "work",
+            "default",
+            false,
+            &grok_pages(&sorted(&index), 100),
+            Some((email, &["default"])),
         );
-        device.sweep(
-            &mut log,
-            &format!("{provider} as O"),
-            &host,
-            provider,
-            &profile,
-            &[],
-        );
-        let old_rows = |device: &Device| {
-            let mut out = Vec::new();
-            for table in [
-                "chat_sync_conversations",
-                "chat_sync_listings",
-                "chat_sync_accounts",
-            ] {
-                out.extend(device.rows(&format!(
-                    "SELECT * FROM {table} WHERE provider = '{provider}' AND account_key = 'email:{AVERY}' \
-                     ORDER BY 1, 2, 3"
-                )));
-            }
-            out.extend(device.rows(&format!(
-                "SELECT session_id, account_email, hex(content_hash) FROM chat_sessions \
-                 WHERE provider = '{provider}' AND account_email = '{AVERY}' ORDER BY session_id"
-            )));
-            out
-        };
-        let before = old_rows(&device);
-        // The new account's own conversations (§4.1.2 "Gemini and Grok").
-        identity_listing(
-            &host,
-            provider,
-            &profile,
-            Some(RENAMED),
-            None,
-            &["default"],
-            &convs(&format!("{provider}-new"), 2, base(), 20),
-        );
-        let swept = device.sweep(
-            &mut log,
-            &format!("{provider} as N"),
-            &host,
-            provider,
-            &profile,
-            &[],
-        );
-        assert_eq!(swept["outcome"], "ok", "{swept}");
-        assert_eq!(swept["reason"], Value::Null, "{swept}");
-        assert_eq!(swept["accountRekeyed"], Value::Null, "{swept}");
-        assert_eq!(old_rows(&device), before, "{provider}: O's rows changed");
-        assert_eq!(
-            device.column(&format!(
-                "SELECT COUNT(*) FROM chat_sync_conversations WHERE provider = '{provider}' AND account_key = 'email:{RENAMED}'"
-            )),
-            vec!["2".to_string()]
-        );
-        assert_eq!(
-            device.metadata(&profile)["providerEmails"][provider],
-            RENAMED
-        );
-    }
-    assert_eq!(
-        device.column("SELECT COUNT(*) FROM chat_account_rekeys"),
-        vec!["0".to_string()]
-    );
-}
-
-/// Spec §9 test 23: a store write refused by a trigger during the re-key
-/// rolls all of it back (`store-error`), and the next sweep re-keys
-/// completely; a sweep after a re-key changes nothing and writes no second
-/// record; two sweeps of the account through two profiles, the second
-/// started while the first holds the write lock, re-key once.
-///
-/// The write lock is held by the test itself (`BEGIN IMMEDIATE` on its own
-/// connection) while both sweeps are between their first listing request
-/// and the re-key; the stand-in host's gate holds both first answers until
-/// the lock is taken.
-#[test]
-fn e2e_sync_state_rekey_is_atomic_and_idempotent() {
-    let mut log = FailureLog::new(SUITE, "e2e_sync_state_rekey_is_atomic_and_idempotent");
-    let items = convs("conv-at", 3, base(), 20);
-
-    // A refused write rolls the whole re-key back.
-    let device = Device::new();
-    let host = SyncHost::new(device.root.path());
-    device.write_profile("main", None);
-    identity_listing(
-        &host,
-        "chatgpt",
-        "main",
-        Some(AVERY),
-        Some(AVERY_ID),
-        &["default"],
-        &items,
-    );
-    device.sweep(&mut log, "main as O", &host, "chatgpt", "main", &[]);
-    device.exec(
-        "CREATE TRIGGER invented_refusal BEFORE INSERT ON chat_account_rekeys \
-         BEGIN SELECT RAISE(ABORT, 'invented store refusal'); END;",
-    );
-    let skip = ["chat_backfill_cursors", "chat_fts_snapshots"];
-    let before = device.dump_except(&skip);
-    identity_listing(
-        &host,
-        "chatgpt",
-        "main",
-        Some(RENAMED),
-        Some(AVERY_ID),
-        &["default"],
-        &items,
-    );
-    let output = device.backfill(&mut log, "refused re-key", &host, "chatgpt", "main", &[]);
-    assert!(
-        !output.status.success(),
-        "a refused re-key fails the sweep (see the test log)"
-    );
-    let report: Value = serde_json::from_slice(&output.stdout).expect("JSON report");
-    assert_eq!(report["sweeps"][0]["reason"], "store-error", "{report}");
-    assert_eq!(
-        device.dump_except(&skip),
-        before,
-        "the re-key was rolled back"
-    );
-    device.exec("DROP TRIGGER invented_refusal;");
-    let swept = device.sweep(&mut log, "re-key", &host, "chatgpt", "main", &[]);
-    assert_eq!(swept["accountRekeyed"]["sessionsMoved"], 3, "{swept}");
-    assert_eq!(swept["accountRekeyed"]["conversationsMoved"], 3, "{swept}");
-    assert_eq!(
-        device.column("SELECT DISTINCT account_email FROM chat_sessions"),
-        vec![RENAMED.to_string()]
-    );
-    let keys_sql = "SELECT 'c|' || account_key || '|' || provider_conversation_id || '|' || COALESCE(session_id, '-') \
-                    FROM chat_sync_conversations UNION ALL SELECT 'a|' || account_key || '|' || account_context \
-                    FROM chat_sync_accounts UNION ALL SELECT 's|' || session_id || '|' || account_email \
-                    FROM chat_sessions ORDER BY 1";
-    let rekeyed = device.column(keys_sql);
-    let again = device.sweep(&mut log, "after the re-key", &host, "chatgpt", "main", &[]);
-    assert_eq!(again["accountRekeyed"], Value::Null, "{again}");
-    assert_eq!(
-        device.column(keys_sql),
-        rekeyed,
-        "a second sweep moves nothing"
-    );
-    assert_eq!(
-        device.column("SELECT COUNT(*) FROM chat_account_rekeys"),
-        vec!["1".to_string()]
-    );
-
-    // Two profiles of the account, both past their first listing request
-    // while the test holds the write lock: one re-keys, the other finds it
-    // done and goes on.
-    let device = Device::new();
-    let host = SyncHost::new(device.root.path());
-    for profile in ["p1", "p2"] {
-        device.write_profile(profile, None);
-        identity_listing(
-            &host,
-            "chatgpt",
-            profile,
-            Some(AVERY),
-            Some(AVERY_ID),
-            &["default"],
-            &items,
-        );
-        device.sweep(
-            &mut log,
-            &format!("{profile} as O"),
-            &host,
-            "chatgpt",
-            profile,
-            &[],
-        );
-        identity_listing(
-            &host,
-            "chatgpt",
-            profile,
-            Some(RENAMED),
-            Some(AVERY_ID),
-            &["default"],
-            &items,
-        );
-        host.close_gate(profile);
-    }
-    host.new_run();
-    let spawn = |profile: &str| {
-        let mut command = device.command(&[
-            "chat-history",
-            "backfill",
-            "--timeout",
-            "120",
-            "--request-spacing-ms",
-            "0",
-            "--service",
-            "chatgpt",
-            "--browser-profile",
-            profile,
-            "--json",
-        ]);
-        command
-            .env("AH_ELECTRON_PATH", &host.path)
-            .env("WAYLAND_DISPLAY", "ah-test-wayland")
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped());
-        command.spawn().expect("spawn ah backfill")
+        host.answer_fetch_default("work", &captured_template("grok"));
     };
-    let children = [spawn("p1"), spawn("p2")];
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
-    while host.list_requests().len() < 2 {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "both sweeps request their first page"
-        );
-        std::thread::sleep(std::time::Duration::from_millis(50));
-    }
-    let lock = rusqlite::Connection::open(device.db_path()).expect("open the store");
-    lock.execute_batch("BEGIN IMMEDIATE;").expect("take the write lock");
-    host.open_gate("p1");
-    host.open_gate("p2");
-    // Both sweeps now check the change (a read) and wait for the lock.
-    std::thread::sleep(std::time::Duration::from_secs(2));
-    lock.execute_batch("COMMIT;").expect("release the write lock");
-    let mut rekeyed = 0;
-    for (profile, child) in ["p1", "p2"].iter().zip(children) {
-        let output = child.wait_with_output().expect("wait for ah backfill");
-        log.output(&format!("concurrent {profile}"), &output);
-        assert!(
-            output.status.success(),
-            "{profile} failed (see the test log)"
-        );
-        let report: Value = serde_json::from_slice(&output.stdout).expect("JSON report");
-        let swept = &report["sweeps"][0];
-        assert_eq!(swept["outcome"], "ok", "{profile}: {report}");
-        assert_eq!(swept["accountEmail"], RENAMED, "{profile}: {report}");
-        if !swept["accountRekeyed"].is_null() {
-            rekeyed += 1;
-        }
-    }
-    assert_eq!(rekeyed, 1, "exactly one sweep re-keyed");
+    install(AVERY);
+    let first = device.sweep(&mut log, "first account", &host, "grok", "work", &[]);
+    assert_eq!(first["outcome"], "ok", "{first}");
+    let first_key = invented_account_key("grok", AVERY);
+    let rows_of = |key: &str| {
+        device.rows(&format!(
+            "SELECT s.session_id, hex(s.encrypted_payload_blob), c.provider_conversation_id, c.body_state \
+             FROM chat_sessions s JOIN chat_sync_conversations c ON c.session_id = s.session_id \
+             WHERE s.account_key = '{key}' ORDER BY s.session_id"
+        ))
+    };
+    let first_rows = rows_of(&first_key);
+    assert_eq!(first_rows.len(), 3);
+
+    // The same profile, now signed in to another account that lists the same ids.
+    install(BLAKE);
+    let second = device.sweep(&mut log, "second account", &host, "grok", "work", &[]);
+    assert_eq!(second["outcome"], "ok", "{second}");
+    assert_eq!(second["syncedCount"], 3, "{second}");
+    let second_key = invented_account_key("grok", BLAKE);
+    assert_eq!(second["accountKey"], second_key.as_str(), "{second}");
+    let second_rows = rows_of(&second_key);
     assert_eq!(
-        device.column("SELECT COUNT(*) FROM chat_account_rekeys"),
-        vec!["1".to_string()]
+        second_rows.iter().map(|r| r[0].clone()).collect::<Vec<_>>(),
+        index
+            .iter()
+            .map(|c| Some(format!("grok:{second_key}:{}", c.id)))
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect::<Vec<_>>(),
+        "new rows with account-keyed session ids"
     );
     assert_eq!(
-        device.column("SELECT DISTINCT account_key FROM chat_sync_conversations"),
-        vec![format!("email:{RENAMED}")]
+        rows_of(&first_key),
+        first_rows,
+        "the first account's rows are unchanged"
     );
+    let status = device.run_json(
+        &mut log,
+        "status --json",
+        &["chat-history", "status", "--json"],
+    );
+    assert_eq!(status["conflictingAccountGroups"], 3, "{status}");
 }

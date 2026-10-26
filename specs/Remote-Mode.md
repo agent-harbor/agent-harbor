@@ -82,6 +82,16 @@ The **local resident daemon** (`ah-server`) owns all network transport between t
 - **No Per-Command Connection Storms**: Individual CLI commands (`ah session view`, `ah session stop`), local TUI dashboards, and background workers never open independent connections to remote servers. They connect strictly to the local daemon over the local IPC socket (`control_sock`).
 - **Resilience & Reconnection**: If an upstream connection drops, the local daemon manages exponential-backoff retries and diff-recovery replays. Local UI surfaces and CLI commands continue operating against cached state and receive seamless reconnection events.
 
+**As implemented (Federated-Remote-Daemon M1).** The pool is `ah_server::server_pool::ServerConnectionPool`, started by the daemon runtime (`crates/ah-cli/src/daemon/runtime.rs`, `crates/ah-cli/src/daemon/server_pool.rs`):
+
+- **Transport.** One `RestClient` per enabled entry, built for a single long-lived connection: HTTP/2 negotiated through ALPN over `https://`, HTTP/2 with prior knowledge (h2c, which every `ah server` accepts) over `http://`. A plaintext server that answers in HTTP/1.1 only gets HTTP/1.1 keep-alive for that connection attempt (the stream then holds one connection and requests share one more). Redirects are never followed, so the credential stays on the configured URL. Requests and the stream are multiplexed on the one HTTP/2 connection; callers take the pooled client per operation (`ServerConnectionPool::client`).
+- **Credential.** Resolved with the `--server <name>` resolution (`server_access::resolve_server_access`): the stored `ah login` session, renewed through the client's `CredentialRenewal` hook, else the catalog's API key; plus `user_id` attribution. Resolved again after the server refuses it.
+- **Stream and liveness.** The one long-lived stream is the server's tray feed (`GET /api/v1/metrics/tokens?scope=fleet`), read over the pooled connection; its frames feed the desktop tray's multi-server roll-up (§3.4 tray aggregation), which therefore no longer opens a subscription of its own. A server is offline when the stream ends or stays silent for 45 s, when the 15-second health probe (`GET /api/v1/healthz`) fails or takes over 10 s, or when an HTTP/2 PING goes unanswered. A server that does not serve the stream is kept online by the probe alone.
+- **Reconnect.** Exponential backoff from 1 s, doubling, jittered ±20 %, capped at 30 s. Connecting does not reset it: a connection resets the backoff only once it has proved stable, i.e. it delivered a stream frame or a successful health probe at least **10 s** after it came online (the _stability window_: five tray frames, and shorter than the probe interval, so a healthy server is recognized at its first frame after 10 s and a stream-less one at its first probe). A connection that drops sooner — a server that accepts and closes at once, or crashes on every connect — counts as one more failure, so the delay keeps doubling up to the cap instead of retrying about once a second forever. `consecutive_failures` in the status rows follows the same rule.
+- **Presence and status.** Online/offline changes are published to the pool's subscribers and observers (the tray marks the server offline). The control socket answers `GetServerConnections` with one row per server — state, negotiated protocol, whether the stream is up, last-seen and probe round-trip time, consecutive failures, pending retry delay, failure kind and a credential-free error — which `ah servers status` prints.
+- **Catalog changes.** The pool is reconciled at startup, by the `servers` config-reload subsystem (`ah servers add|remove`), and by a 5-second re-read of the catalog file, so adding, removing, enabling, disabling or editing an entry takes effect without a restart; an unchanged entry keeps its connection.
+- **Not yet.** Diff-recovery replay of missed lifecycle events comes with the coarse lifecycle subscription (Federated-Remote-Daemon M2).
+
 ### 3.2 Adaptive Traffic Throttling (Smart Subscriptions)
 
 To prevent network saturation, cloud egress charges, and excessive local CPU load across large fleets, the daemon employs an **adaptive subscription model**:
@@ -265,16 +275,16 @@ Implementation tracking and verification criteria for Remote Mode live in:
 - [`milestones/2026-09-24-Remote-Mode.milestones.org`](../milestones/2026-09-24-Remote-Mode.milestones.org) (Core CLI flags & tray rollup)
 - [`milestones/2026-09-25-Federated-Remote-Daemon.milestones.org`](../milestones/2026-09-25-Federated-Remote-Daemon.milestones.org) (Persistent connection pool, adaptive throttling, federated dashboard, CLI brokering, federated search)
 
-| Feature / Component                             | Status | Description                                                                                                           |
-| :---------------------------------------------- | :----: | :-------------------------------------------------------------------------------------------------------------------- |
-| **Direct API Base URL Flag (`--api-base-url`)** |   🚧   | Implement canonical `--api-base-url` (bypass local daemon; env: `AH_API_BASE_URL`).                                   |
-| **`[servers]` Configuration**                   |   ☐    | Add multi-server TOML schema (`[servers.<name>]`) to `config.toml`, deprecating scalar `remote-server`.               |
-| **Persistent Upstream Connection Pool**         |   ☐    | Local daemon maintains 1 persistent connection per server with auto-reconnect and diff recovery.                      |
-| **Adaptive Event Streaming**                    |   ☐    | Coarse lifecycle subscriptions by default; elevate to granular PTY/events only when local UI views session.           |
-| **Federated TUI Dashboard**                     |   ☐    | Multi-dashboard support; unified task card list with origin badges; multiplexer-aware local vs remote attach.         |
-| **Transparent CLI Brokering**                   |   ☐    | Route `ah session view/attach/stop/prompt` through local daemon to correct remote server via session routing table.   |
-| **Federated Search**                            |   ☐    | Parallel search broadcast across connected upstream servers and local database with merged results.                   |
-| **Multi-Server Tray Aggregator**                |   ☐    | Update `TokenRateAggregator` in `tray_metrics.rs` to subscribe to $N$ connected servers and merge activity snapshots. |
+| Feature / Component                             | Status | Description                                                                                                                      |
+| :---------------------------------------------- | :----: | :------------------------------------------------------------------------------------------------------------------------------- |
+| **Direct API Base URL Flag (`--api-base-url`)** |   🚧   | Implement canonical `--api-base-url` (bypass local daemon; env: `AH_API_BASE_URL`).                                              |
+| **`[servers]` Configuration**                   |   ☐    | Add multi-server TOML schema (`[servers.<name>]`) to `config.toml`, deprecating scalar `remote-server`.                          |
+| **Persistent Upstream Connection Pool**         |   🚧   | Done (FRD M1): 1 persistent connection per server, health probes, jittered backoff reconnect, status RPC. Diff recovery: FRD M2. |
+| **Adaptive Event Streaming**                    |   ☐    | Coarse lifecycle subscriptions by default; elevate to granular PTY/events only when local UI views session.                      |
+| **Federated TUI Dashboard**                     |   ☐    | Multi-dashboard support; unified task card list with origin badges; multiplexer-aware local vs remote attach.                    |
+| **Transparent CLI Brokering**                   |   ☐    | Route `ah session view/attach/stop/prompt` through local daemon to correct remote server via session routing table.              |
+| **Federated Search**                            |   ☐    | Parallel search broadcast across connected upstream servers and local database with merged results.                              |
+| **Multi-Server Tray Aggregator**                |   ☐    | Update `TokenRateAggregator` in `tray_metrics.rs` to subscribe to $N$ connected servers and merge activity snapshots.            |
 
 ---
 

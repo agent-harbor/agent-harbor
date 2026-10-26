@@ -1006,14 +1006,11 @@ async fn a_handoff_that_fails_settles_the_children_it_had_already_registered() {
 fn write_recorder_run_dir(run_dir: &Path, caller: &Path, workspace: &Path, log: &Path) -> PathBuf {
     std::fs::create_dir_all(run_dir).expect("create the run dir");
     let fake_ah = log.with_file_name("workspace-releaser");
-    std::fs::write(
+    ah_test_process_tree::write_executable(
         &fake_ah,
         format!("#!/bin/sh\necho \"$@\" >> {}\nexit 0\n", log.display()),
     )
     .expect("write the fake ah");
-    let mut permissions = std::fs::metadata(&fake_ah).expect("stat the fake ah").permissions();
-    std::os::unix::fs::PermissionsExt::set_mode(&mut permissions, 0o755);
-    std::fs::set_permissions(&fake_ah, permissions).expect("make the fake ah executable");
 
     let base = git(caller, &["rev-parse", "HEAD"]);
     let manifest = serde_json::json!([{
@@ -1152,14 +1149,11 @@ impl E2eFixture {
         let bin = self.root.path().join("slow-bin");
         std::fs::create_dir_all(&bin).expect("create the shim dir");
         let shim = bin.join("git");
-        std::fs::write(
+        ah_test_process_tree::write_executable(
             &shim,
             format!("#!/bin/sh\nsleep 0.6\nexec {} \"$@\"\n", real_git.display()),
         )
         .expect("write the git shim");
-        let mut permissions = std::fs::metadata(&shim).expect("stat the shim").permissions();
-        std::os::unix::fs::PermissionsExt::set_mode(&mut permissions, 0o755);
-        std::fs::set_permissions(&shim, permissions).expect("make the shim executable");
     }
 
     /// The `PATH` an `ah` invocation from this fixture gets: the shim directory

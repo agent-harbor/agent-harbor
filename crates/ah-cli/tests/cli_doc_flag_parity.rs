@@ -116,6 +116,16 @@ const COMMANDS: &[DocumentedCommand] = &[
         heading: "ah session migrate",
         argv: &["session", "migrate"],
     },
+    // Fleet-Session-Archive FSA7: resuming an archived session, from the
+    // server (`--agent`) and from a local AHR.
+    DocumentedCommand {
+        heading: "ah session resume",
+        argv: &["session", "resume"],
+    },
+    DocumentedCommand {
+        heading: "ah session resume-ahr",
+        argv: &["session", "resume-ahr"],
+    },
     DocumentedCommand {
         heading: "ah server autostart / ah server remote-tasks",
         argv: &["server", "autostart"],
@@ -185,10 +195,9 @@ const COMMANDS: &[DocumentedCommand] = &[
         heading: "ah agent kill",
         argv: &["agent", "kill"],
     },
-    // Account Limits AL4 and AL11. Pinned so the documented flags (AL11 adds
-    // `--refresh` and `--timeout-seconds`) are the ones the binary accepts,
-    // and the block's NOT IMPLEMENTED `--history` (AL18) stays refused until
-    // that milestone lands.
+    // Account Limits AL4, AL11 and AL18. Pinned so the documented flags (AL11
+    // adds `--refresh` and `--timeout-seconds`, AL18 `--history`, `--since`,
+    // `--scope` and `--limit`) are the ones the binary accepts.
     DocumentedCommand {
         heading: "ah credentials status",
         argv: &["credentials", "status"],
@@ -505,6 +514,11 @@ const DOCUMENTED_BUT_UNIMPLEMENTED: &[&str] = &[
     // specs/CLI/chat-history.md and Chat-History-Sync-State.md §6.5 as
     // Planned (milestone HBR7, f1df01b517) and not implemented yet.
     "ah chat-history reattribute",
+    // Local-database maintenance, specified in specs/CLI/db.md (approved
+    // 2026-10-25, Local-State-Isolation.md) and not implemented yet; the
+    // Local-State-Isolation milestones build it.
+    "ah db repair",
+    "ah db import",
 ];
 
 /// Every command the CLI specs give a heading to must exist.

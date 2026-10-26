@@ -1,0 +1,207 @@
+{
+  "description": "Paths into results, waits, loop variables and the input must be declared by their schemas.",
+  "definition": {
+    "id": "w",
+    "schemaVersion": 1,
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "repository": {
+          "type": "string"
+        },
+        "items": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "id": {
+                "type": "string"
+              }
+            }
+          }
+        },
+        "extra": {
+          "type": "object",
+          "additionalProperties": true
+        },
+        "map": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "object",
+            "properties": {
+              "n": {
+                "type": "integer"
+              }
+            }
+          }
+        }
+      }
+    },
+    "body": {
+      "kind": "sequence",
+      "id": "main",
+      "steps": [
+        {
+          "kind": "observe",
+          "id": "divergence",
+          "observation": "repository.branch-divergence",
+          "outputSchema": {
+            "type": "object",
+            "properties": {
+              "commitsAhead": {
+                "type": "integer"
+              }
+            }
+          }
+        },
+        {
+          "kind": "session",
+          "id": "review",
+          "role": "reviewer",
+          "prompt": "p",
+          "outputSchema": {
+            "type": "object",
+            "properties": {
+              "findings": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "file": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "kind": "wait",
+          "id": "waited",
+          "until": {
+            "on": "operation",
+            "node": "review"
+          }
+        },
+        {
+          "kind": "session",
+          "id": "consumer",
+          "role": "implementation",
+          "prompt": "p",
+          "input": {
+            "ok1": {
+              "op": "ref",
+              "path": "divergence.commitsAhead"
+            },
+            "typo": {
+              "op": "ref",
+              "path": "divergence.commitsAheda"
+            },
+            "scalar": {
+              "op": "ref",
+              "path": "input.repository.name"
+            },
+            "index": {
+              "op": "ref",
+              "path": "review.findings.0.file"
+            },
+            "badindex": {
+              "op": "ref",
+              "path": "review.findings.first"
+            },
+            "deep": {
+              "op": "ref",
+              "path": "review.findings.0.line"
+            },
+            "viaWait": {
+              "op": "ref",
+              "path": "waited.findings"
+            },
+            "viaWaitTypo": {
+              "op": "ref",
+              "path": "waited.finding"
+            },
+            "open": {
+              "op": "ref",
+              "path": "input.extra.anything.goes"
+            },
+            "mapped": {
+              "op": "ref",
+              "path": "input.map.someKey.n"
+            },
+            "mappedTypo": {
+              "op": "ref",
+              "path": "input.map.someKey.m"
+            }
+          }
+        },
+        {
+          "kind": "forEach",
+          "id": "each",
+          "items": {
+            "op": "ref",
+            "path": "input.items"
+          },
+          "as": "item",
+          "itemKey": "id",
+          "body": {
+            "kind": "session",
+            "id": "per",
+            "role": "reviewer",
+            "prompt": "p",
+            "input": {
+              "id": {
+                "op": "ref",
+                "path": "item.id"
+              },
+              "bad": {
+                "op": "ref",
+                "path": "item.name"
+              }
+            }
+          }
+        }
+      ]
+    }
+  },
+  "expect": {
+    "diagnostics": [
+      {
+        "code": "unknown_port",
+        "field": "body.steps[3].input.badindex.path",
+        "node": "consumer"
+      },
+      {
+        "code": "unknown_port",
+        "field": "body.steps[3].input.deep.path",
+        "node": "consumer"
+      },
+      {
+        "code": "unknown_port",
+        "field": "body.steps[3].input.mappedTypo.path",
+        "node": "consumer"
+      },
+      {
+        "code": "unknown_port",
+        "field": "body.steps[3].input.scalar.path",
+        "node": "consumer"
+      },
+      {
+        "code": "unknown_port",
+        "field": "body.steps[3].input.typo.path",
+        "node": "consumer"
+      },
+      {
+        "code": "unknown_port",
+        "field": "body.steps[3].input.viaWaitTypo.path",
+        "node": "consumer"
+      },
+      {
+        "code": "unknown_port",
+        "field": "body.steps[4].body.input.bad.path",
+        "node": "per"
+      }
+    ]
+  }
+}

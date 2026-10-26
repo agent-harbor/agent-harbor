@@ -668,6 +668,17 @@ async fn google_login_failures_and_the_per_host_ca_rule() {
             no_client.body_text()
         ),
     );
+    // Decision Q51: the message says what is missing, never that Google
+    // rejected a refresh that was not attempted.
+    log.check(
+        no_client.body_text().contains("has no Google OAuth client recorded")
+            && no_client.body_text().contains("no refresh was attempted")
+            && !no_client.body_text().contains("Google rejected"),
+        format!(
+            "the missing client is named as such: {}",
+            no_client.body_text()
+        ),
+    );
     log.check(
         google_grants(&sim).len() == grants_before,
         "a login without a client sends no grant",
@@ -700,6 +711,11 @@ async fn google_login_failures_and_the_per_host_ca_rule() {
     log.check(
         rejected.body_text().contains("ah credentials import agy"),
         "the refusal names the fix",
+    );
+    log.check(
+        rejected.body_text().contains("Google rejected the refresh")
+            && !rejected.body_text().contains("no refresh was attempted"),
+        format!("a real rejection says so: {}", rejected.body_text()),
     );
     let grants = google_grants(&sim).len();
     let again = device.open_session(&proxy, &ca_pem, "agy", AGY_ACCOUNT).await;

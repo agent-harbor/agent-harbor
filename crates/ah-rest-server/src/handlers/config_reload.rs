@@ -82,27 +82,18 @@ fn marketplace_registry_dir() -> ServerResult<PathBuf> {
     Ok(cwd.join(".ah/org/extras"))
 }
 
-/// Resolve the config file the connected-servers catalog is read from:
-/// `AH_SERVERS_CONFIG` when set (used by tests and non-standard deployments),
-/// else the standard user-scope config file discovered by `config_core`.
-fn servers_config_path() -> PathBuf {
-    if let Some(path) = std::env::var_os("AH_SERVERS_CONFIG") {
-        return PathBuf::from(path);
-    }
-    config_core::paths::discover_paths(None).user
-}
-
 /// The `servers` subsystem's reload: re-read the `[servers.<name>]` catalog from
 /// the config file (without a restart) and report the resulting entries.
 ///
 /// The daemon uses the refreshed catalog to (re)establish its connections to the
-/// enabled servers; here in M3 the reload re-reads the file and returns the
-/// current catalog as evidence. The reported `catalog` carries each server name
-/// with its URL in `title`.
+/// enabled servers (Federated-Remote-Daemon M1: its upstream connection pool,
+/// told through [`crate::connected_servers::ServersCatalogObserver`]). The
+/// reported `catalog` carries each server name with its URL in `title`.
 fn reload_servers(
     subscriber: Option<&std::sync::Arc<crate::tray_metrics::MultiServerSubscriber>>,
+    observer: Option<&std::sync::Arc<dyn crate::connected_servers::ServersCatalogObserver>>,
 ) -> ServerResult<ConfigReloadSubsystemEffect> {
-    let path = servers_config_path();
+    let path = crate::connected_servers::servers_config_path();
     let catalog = if path.exists() {
         let body = std::fs::read_to_string(&path).map_err(|err| {
             ServerError::Internal(format!(
@@ -135,8 +126,15 @@ fn reload_servers(
     // add|remove` (which triggers this reload) re-subscribes the tray without a
     // restart. Only meaningful on the resident daemon; a plain server carries no
     // subscriber and this is a no-op.
-    if let Some(subscriber) = subscriber {
-        subscriber.reconcile(&catalog);
+    //
+    // Federated-Remote-Daemon M1: a daemon with an upstream connection pool
+    // installs it as the observer. The pool owns the one connection per server
+    // and feeds the tray aggregator itself, so the subscriber must not open a
+    // second, independent subscription of its own.
+    match (observer, subscriber) {
+        (Some(observer), _) => observer.servers_catalog_changed(&catalog),
+        (None, Some(subscriber)) => subscriber.reconcile(&catalog),
+        (None, None) => {}
     }
 
     let entries: Vec<ConfigReloadCatalogEntry> = catalog
@@ -229,7 +227,10 @@ pub async fn config_reload(
                 subsystems.insert(MARKETPLACE_SUBSYSTEM.to_string(), effect);
             }
             SERVERS_SUBSYSTEM => {
-                let effect = reload_servers(state.multi_server_tray.as_ref())?;
+                let effect = reload_servers(
+                    state.multi_server_tray.as_ref(),
+                    state.servers_catalog_observer.as_ref(),
+                )?;
                 subsystems.insert(SERVERS_SUBSYSTEM.to_string(), effect);
             }
             other => {
@@ -531,7 +532,7 @@ enabled = false
         .unwrap();
 
         std::env::set_var("AH_SERVERS_CONFIG", &path);
-        let effect = reload_servers(None).expect("servers reload succeeds");
+        let effect = reload_servers(None, None).expect("servers reload succeeds");
         std::env::remove_var("AH_SERVERS_CONFIG");
 
         // Only the enabled server is reported; the disabled one is filtered out.
@@ -539,6 +540,45 @@ enabled = false
         let dev = &effect.catalog[0];
         assert_eq!(dev.name, "dev");
         assert_eq!(dev.title.as_deref(), Some("https://dev.harbor.corp"));
+    }
+
+    /// Federated-Remote-Daemon M1: the reload tells an installed observer (the
+    /// daemon's upstream connection pool) the whole validated catalog,
+    /// disabled entries included, so the pool can drop what was disabled.
+    #[test]
+    #[serial_test::serial(env)]
+    fn test_servers_subsystem_reload_notifies_the_catalog_observer() {
+        use std::sync::{Arc, Mutex};
+        struct Recorder(Mutex<Vec<Vec<(String, bool)>>>);
+        impl crate::connected_servers::ServersCatalogObserver for Recorder {
+            fn servers_catalog_changed(
+                &self,
+                catalog: &std::collections::BTreeMap<String, ah_config_types::server::ServerEntry>,
+            ) {
+                self.0.lock().unwrap().push(
+                    catalog.iter().map(|(name, entry)| (name.clone(), entry.enabled)).collect(),
+                );
+            }
+        }
+        let _env = crate::test_env::EnvSnapshot::take();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(
+            &path,
+            "[servers.a]\nurl = \"http://127.0.0.1:1\"\nauth_mode = \"header\"\n\n[servers.b]\nurl = \"http://127.0.0.1:2\"\nauth_mode = \"header\"\nenabled = false\n",
+        )
+        .unwrap();
+        std::env::set_var("AH_SERVERS_CONFIG", &path);
+        let recorder = Arc::new(Recorder(Mutex::new(Vec::new())));
+        let observer: Arc<dyn crate::connected_servers::ServersCatalogObserver> = recorder.clone();
+        let effect = reload_servers(None, Some(&observer)).expect("servers reload succeeds");
+        std::env::remove_var("AH_SERVERS_CONFIG");
+        assert_eq!(effect.catalog.len(), 1);
+        let calls = recorder.0.lock().unwrap();
+        assert_eq!(
+            *calls,
+            vec![vec![("a".to_string(), true), ("b".to_string(), false)]]
+        );
     }
 
     /// A missing catalog file is a clean empty reload, not an error.
@@ -549,7 +589,7 @@ enabled = false
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("does-not-exist.toml");
         std::env::set_var("AH_SERVERS_CONFIG", &path);
-        let effect = reload_servers(None).expect("missing catalog is empty, not an error");
+        let effect = reload_servers(None, None).expect("missing catalog is empty, not an error");
         std::env::remove_var("AH_SERVERS_CONFIG");
         assert!(effect.catalog.is_empty());
     }

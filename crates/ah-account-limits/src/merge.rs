@@ -72,6 +72,24 @@ pub fn is_future_skewed(observed_at_ms: i64, now_ms: i64) -> bool {
     observed_at_ms.saturating_sub(now_ms) > FUTURE_SKEW_TOLERANCE_MS
 }
 
+/// A clock skew at or below this magnitude is not corrected (spec § Clock
+/// skew, "Both sides apply the same correction": only `|skew| > 2 s`).
+pub const SKEW_CORRECTION_THRESHOLD_MS: i64 = 2_000;
+
+/// The correction a database applies for a device whose clock skew (this
+/// database's clock minus the device's) is `clock_skew_ms`: the skew itself
+/// above [`SKEW_CORRECTION_THRESHOLD_MS`], else `0`. The server applies it to
+/// an ingested observation (milestone AL15) and a device to its own
+/// observations with the skew the server acknowledged for them (milestone
+/// AL16), so both sides compute the same corrected times.
+pub fn skew_correction(clock_skew_ms: i64) -> i64 {
+    if clock_skew_ms.saturating_abs() > SKEW_CORRECTION_THRESHOLD_MS {
+        clock_skew_ms
+    } else {
+        0
+    }
+}
+
 /// Whether a row is *live limited*: the provider said the window is limited,
 /// and did not also say that the limit had already reset when it was
 /// observed. A limited row whose reset time is at or before its observation

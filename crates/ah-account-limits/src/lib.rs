@@ -40,7 +40,17 @@
 //! * [`screens`]: the agents' own usage screens, their pure parsers and the
 //!   collection-mode allow-lists the capture proxy enforces (AL19);
 //! * [`browser_pages`]: the browser collector's page surfaces, the captures
-//!   the usage runtime answers and their variants (AL13).
+//!   the usage runtime answers and their variants (AL13);
+//! * [`breakage`]: the drift detail a parser builds where it fails, the
+//!   reportable occurrences and the breakage events made of them (AL22);
+//! * [`exercise`]: the fallback exercise's comparison of a fallback's
+//!   reading with the primary's (AL23);
+//! * [`probe`]: the setup-token probe, the one collector that spends model
+//!   quota, bounded by the scheduler (AL25);
+//! * [`text`]: the agents' limit messages, the passive `agent_output`
+//!   source the daemon's session output subscriber feeds (AL19b);
+//! * [`sync_test_support`]: the device id and clock overrides a
+//!   `test-support` build gives multi-daemon synchronization tests (AL16).
 //!
 //! The storage is `ah_local_db::AccountLimitStore`, which depends on this
 //! crate. This crate depends on neither `ah-local-db` nor `ah-credentials`:
@@ -50,27 +60,36 @@
 
 pub mod api_collectors;
 pub mod bodies;
+pub mod breakage;
 pub mod browser_pages;
 pub mod collector;
 pub mod coverage;
+pub mod exercise;
 pub mod freshness;
 pub mod headers;
 pub mod merge;
 pub mod model;
+pub mod probe;
 pub mod schedule;
 pub mod screens;
+pub mod sync_test_support;
+pub mod text;
 pub mod variants;
 
 pub use api_collectors::{
     ANTHROPIC_OAUTH_USAGE, AnthropicOauthUsageCollector, ChatgptWhamUsageCollector,
-    GITHUB_COPILOT_COPILOT_INTERNAL_USER, GOOGLE_CODE_ASSIST_RETRIEVE_USER_QUOTA,
-    GithubCopilotUserCollector, GoogleCodeAssistQuotaCollector, OPENAI_CHATGPT_WHAM_USAGE,
-    OPENROUTER_KEY, OpenRouterKeyCollector,
+    DEEPSEEK_BALANCE, DeepSeekBalanceCollector, GITHUB_COPILOT_COPILOT_INTERNAL_USER,
+    GOOGLE_CODE_ASSIST_RETRIEVE_USER_QUOTA, GithubCopilotUserCollector,
+    GoogleCodeAssistQuotaCollector, MOONSHOT_BALANCE, MoonshotBalanceCollector,
+    OPENAI_CHATGPT_WHAM_USAGE, OPENROUTER_KEY, OpenRouterKeyCollector, ZAI_QUOTA_LIMIT,
+    ZaiQuotaLimitCollector,
 };
+pub use breakage::{Breakage, DriftDetail};
 pub use collector::{
     AccountHeaders, AccountLimitCollector, AccountRef, CollectContext, CollectError,
-    CollectedLimits, CollectorId, CollectorRank, RefusedRequest,
+    CollectedLimits, CollectorId, CollectorRank, HttpStatusClass, RefusedRequest,
 };
+pub use probe::{ANTHROPIC_UNIFIED_PROBE, AnthropicUnifiedProbeCollector};
 pub use schedule::{
     IntervalBounds, IntervalReason, NextCollection, exponential_backoff_ms, next_collection,
     parse_retry_after,
@@ -79,7 +98,9 @@ pub use schedule::{
 pub use bodies::{
     BodyWindow, UsageBodyError, UsageEndpoint, parse_anthropic_oauth_usage,
     parse_chatgpt_wham_plan_type, parse_chatgpt_wham_usage, parse_copilot_internal_user,
-    parse_copilot_plan, parse_gemini_retrieve_user_quota, parse_openrouter_key, parse_usage_body,
+    parse_copilot_plan, parse_deepseek_balance, parse_gemini_retrieve_user_quota,
+    parse_moonshot_balance, parse_openrouter_key, parse_usage_body, parse_zai_plan,
+    parse_zai_quota_limit,
 };
 pub use freshness::{
     Availability, AvailabilityEntry, AvailabilityReason, AvailabilityState, Freshness,
@@ -88,10 +109,13 @@ pub use freshness::{
     latest_held_window, peak_used_percent, signed_in_given_evidence, sort_by_availability,
     view_window,
 };
-pub use headers::{HeaderFamily, HeaderWindow, ObservedAccount, parse_limit_headers};
+pub use headers::{
+    HeaderDrift, HeaderFamily, HeaderReading, HeaderWindow, ObservedAccount, parse_limit_headers,
+    read_limit_headers,
+};
 pub use merge::{
-    FUTURE_SKEW_TOLERANCE_MS, FactsKey, MergeKey, facts_key, facts_replace, is_future_skewed,
-    is_live_limited, latest, merge_key, replaces,
+    FUTURE_SKEW_TOLERANCE_MS, FactsKey, MergeKey, SKEW_CORRECTION_THRESHOLD_MS, facts_key,
+    facts_replace, is_future_skewed, is_live_limited, latest, merge_key, replaces, skew_correction,
 };
 pub use model::{
     CollectorOutcome, CredentialAuth, CredentialFacts, CredentialFamily, CredentialKindFact,

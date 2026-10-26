@@ -40,11 +40,12 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use ah_proxy_ca_custody::{
-    CaKeyStore, CaKeyStoreError, CustodyPlatform, FIX_PROXY_TRUST_COMMAND, KeyAccess,
+    CA_KEY_CREDENTIAL_NAME, CaKeyStore, CaKeyStoreError, CustodyPlatform, FIX_PROXY_TRUST_COMMAND,
+    KeyAccess, SystemdCredential,
 };
 use llm_api_proxy::device_ca::{device_ca_dir, device_ca_state, platform_uses_device_ca};
 use llm_api_proxy::remote::ca;
-use llm_api_proxy::remote::{CaStateDir, KeyLocation};
+use llm_api_proxy::remote::{CaStateDir, CredentialEvidence, KeyLocation};
 use serde::Serialize;
 
 pub use production::{FixProxyTrustArgs, collect_for_health, run_fix_proxy_trust};
@@ -79,7 +80,11 @@ impl CaRole {
 pub enum KeyStorage {
     /// In the OS secret store only.
     OsStore,
-    /// In a key file (alone, or still beside a copy in the store).
+    /// In the systemd credential `agent-harbor.llm-proxy-ca-key` only
+    /// (decision Q62; a serve-remote CA on a headless Linux host).
+    SystemdCredential,
+    /// In a key file (alone, or still beside a copy in the store or the
+    /// systemd credential).
     File,
     /// Nowhere.
     Missing,
@@ -139,6 +144,10 @@ pub struct CaState {
     pub store_problem: Option<CaKeyStoreError>,
     /// Who may read the stored key.
     pub access: Option<KeyAccess>,
+    /// Why the key is believed to be in the systemd credential (Q62).
+    pub credential: Option<CredentialEvidence>,
+    /// What is wrong with the systemd credential this process can see.
+    pub credential_problem: Option<String>,
     /// The SSL trust setting (macOS, local and remote only).
     pub trust: Option<Result<TrustState, String>>,
     /// Agent Harbor trusted this CA earlier and it is no longer current.
@@ -158,6 +167,8 @@ impl CaState {
             key: None,
             store_problem: None,
             access: None,
+            credential: None,
+            credential_problem: None,
             trust: None,
             stale: false,
             inspect_error: None,
@@ -212,14 +223,24 @@ impl CaState {
             None if self.role != CaRole::Remote && !self.stale => KeyStorage::Missing,
             None => KeyStorage::None,
             Some(KeyLocation::OsStore) => KeyStorage::OsStore,
-            Some(KeyLocation::File | KeyLocation::OsStoreAndFile) => KeyStorage::File,
+            Some(KeyLocation::SystemdCredential) => KeyStorage::SystemdCredential,
+            Some(
+                KeyLocation::File
+                | KeyLocation::OsStoreAndFile
+                | KeyLocation::SystemdCredentialAndFile,
+            ) => KeyStorage::File,
             Some(KeyLocation::Missing) => KeyStorage::Missing,
         };
         if !self.stale && self.cert_pem.is_some() {
             match self.key {
+                // The cause names whether this build links no Secret Service
+                // or the host has none (decision Q52).
                 Some(KeyLocation::File) if self.store_unavailable() => problems.push(format!(
                     "the private key is kept in {key_file}, which any process of this user can \
-                     read, because this host has no OS secret store"
+                     read, because the OS secret store is not available ({}); on a headless \
+                     Linux host, keep it in the encrypted systemd credential \
+                     {CA_KEY_CREDENTIAL_NAME} instead (decision Q62)",
+                    self.store_problem.as_ref().map(ToString::to_string).unwrap_or_default()
                 )),
                 Some(KeyLocation::File) => problems.push(format!(
                     "the private key is kept in {key_file}, which any process of this user can \
@@ -227,6 +248,10 @@ impl CaState {
                 )),
                 Some(KeyLocation::OsStoreAndFile) => problems.push(format!(
                     "the private key is in {store_name}, and a copy remains in {key_file}"
+                )),
+                Some(KeyLocation::SystemdCredentialAndFile) => problems.push(format!(
+                    "the private key is in the systemd credential {CA_KEY_CREDENTIAL_NAME}, and \
+                     a copy remains in {key_file}, which any process of this user can read"
                 )),
                 Some(KeyLocation::Missing) => problems.push(match &self.store_problem {
                     Some(error) => format!(
@@ -237,7 +262,10 @@ impl CaState {
                              nor in a key file"
                         .to_string(),
                 }),
-                Some(KeyLocation::OsStore) | None => {}
+                Some(KeyLocation::OsStore | KeyLocation::SystemdCredential) | None => {}
+            }
+            if let Some(problem) = &self.credential_problem {
+                problems.push(problem.clone());
             }
             if let Some(problem) = self.access.as_ref().and_then(KeyAccess::problem) {
                 problems.push(problem);
@@ -313,6 +341,11 @@ pub struct ProxyTrustContext {
     pub remote: Option<Arc<dyn RemoteCaSource>>,
     /// `--proxy-state-dir`: a `serve-remote` state directory on this host.
     pub serve_remote_dir: Option<PathBuf>,
+    /// The CA key credential of the unit this command runs in, when it runs
+    /// with a `$CREDENTIALS_DIRECTORY` (decision Q62). Otherwise only
+    /// `serve-remote`'s own record (`ca-key-source.json`) tells that its key
+    /// is in a credential.
+    pub systemd_credential: Option<SystemdCredential>,
 }
 
 impl ProxyTrustContext {
@@ -330,10 +363,12 @@ impl ProxyTrustContext {
     /// platform's file fallback.
     pub fn serve_remote(&self) -> Option<CaStateDir> {
         self.serve_remote_dir.as_ref().map(|dir| {
-            CaStateDir::new(dir).with_key_store(
-                self.key_store.clone(),
-                self.platform.allows_key_file_fallback(),
-            )
+            CaStateDir::new(dir)
+                .with_key_store(
+                    self.key_store.clone(),
+                    self.platform.allows_key_file_fallback(),
+                )
+                .with_systemd_credential(self.systemd_credential.clone())
         })
     }
 
@@ -416,6 +451,8 @@ fn custody_state(
             state.key = Some(custody.key);
             state.store_problem = custody.store_problem.clone();
             state.access = custody.access.clone();
+            state.credential = custody.credential.clone();
+            state.credential_problem = custody.credential_problem.clone();
             state.cert_pem = Some(custody.cert_pem);
         }
         Err(error) => state.inspect_error = Some(error.to_string()),
@@ -475,6 +512,7 @@ pub fn format_human(checks: &[CaCheck]) -> String {
         let sha = check.sha256.as_deref().map(|sha| &sha[..sha.len().min(16)]).unwrap_or("none");
         let key = match check.key_storage {
             KeyStorage::OsStore => "key in the OS secret store",
+            KeyStorage::SystemdCredential => "key in a systemd credential",
             KeyStorage::File => "key in a file",
             KeyStorage::Missing => "key missing",
             KeyStorage::None => "no key on this device",

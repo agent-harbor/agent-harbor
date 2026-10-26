@@ -534,6 +534,12 @@ timestamp)` with their Ed25519 key** and re-wrap the new DEK to the Team Key.
 
 `ah credentials share <account> --team <team> --refresher <member>` sets the
 authorized refresher; omitting `--refresher` defaults it to the sharer.
+A rotating (single-holder) login is never shared: `share` refuses it with
+`single_holder_login_not_distributed`, because the authorized refresher restricts who signs
+a new version, not who refreshes the login, and the agent each member runs refreshes it
+itself, so two members invalidate each other (decision Q61 of
+[Remote-LLM-Proxy.md](Remote-LLM-Proxy.md#decisions)). A team shares a long-lived token or
+an API key.
 
 ## Sync Protocol
 

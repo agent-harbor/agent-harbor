@@ -1,0 +1,136 @@
+{
+  "description": "Reserved, dotted and duplicate ids, bad binding names, reserved loop variables, duplicate carried values.",
+  "definition": {
+    "id": "../escape",
+    "schemaVersion": 1,
+    "body": {
+      "kind": "sequence",
+      "id": "main",
+      "steps": [
+        {
+          "kind": "extension",
+          "id": "input",
+          "extension": "acme.x",
+          "version": "1"
+        },
+        {
+          "kind": "extension",
+          "id": "has.dot",
+          "extension": "acme.x",
+          "version": "1"
+        },
+        {
+          "kind": "extension",
+          "id": "dup",
+          "extension": "acme.x",
+          "version": "1"
+        },
+        {
+          "kind": "session",
+          "id": "dup",
+          "role": "reviewer",
+          "prompt": "p",
+          "input": {
+            "1x": {
+              "op": "literal",
+              "value": 1
+            }
+          }
+        },
+        {
+          "kind": "forEach",
+          "id": "f",
+          "items": {
+            "op": "literal",
+            "value": []
+          },
+          "as": "state",
+          "itemKey": "id",
+          "body": {
+            "kind": "extension",
+            "id": "x",
+            "extension": "acme.x",
+            "version": "1"
+          }
+        },
+        {
+          "kind": "repeatUntil",
+          "id": "r",
+          "maxIterations": 2,
+          "until": {
+            "op": "literal",
+            "value": false
+          },
+          "carried": [
+            {
+              "name": "n",
+              "initial": {
+                "op": "literal",
+                "value": 0
+              },
+              "next": {
+                "op": "literal",
+                "value": 1
+              }
+            },
+            {
+              "name": "n",
+              "initial": {
+                "op": "literal",
+                "value": 0
+              },
+              "next": {
+                "op": "literal",
+                "value": 1
+              }
+            }
+          ],
+          "body": {
+            "kind": "extension",
+            "id": "y",
+            "extension": "acme.x",
+            "version": "1"
+          }
+        }
+      ]
+    }
+  },
+  "expect": {
+    "diagnostics": [
+      {
+        "code": "invalid_identifier",
+        "field": "id"
+      },
+      {
+        "code": "invalid_identifier",
+        "field": "body.steps[0].id",
+        "node": "input"
+      },
+      {
+        "code": "invalid_identifier",
+        "field": "body.steps[1].id",
+        "node": "has.dot"
+      },
+      {
+        "code": "duplicate_id",
+        "field": "body.steps[3].id",
+        "node": "dup"
+      },
+      {
+        "code": "invalid_identifier",
+        "field": "body.steps[3].input.1x",
+        "node": "dup"
+      },
+      {
+        "code": "invalid_identifier",
+        "field": "body.steps[4].as",
+        "node": "f"
+      },
+      {
+        "code": "invalid_identifier",
+        "field": "body.steps[5].carried[1].name",
+        "node": "r"
+      }
+    ]
+  }
+}

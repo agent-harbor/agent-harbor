@@ -226,6 +226,15 @@ pub struct SandboxJobConfig {
     pub extra_labels: Vec<String>,
     /// Server environment variables passed to every job's launcher.
     pub base_env: BTreeMap<String, String>,
+    /// Variables the server owns outright, applied to the launcher's
+    /// environment **after** the request's, so a caller can neither drop nor
+    /// replace them: `Some` sets the server's value, `None` removes the
+    /// variable. The per-user daemon pins its own identity here (its
+    /// database, its home, the snapshot daemon it uses), because a job's
+    /// launcher is another `ah` process that would otherwise resolve those
+    /// from defaults and reach the user's real daemon database and the
+    /// machine-wide snapshot daemon.
+    pub pinned_env: BTreeMap<String, Option<String>>,
 }
 
 impl SandboxJobConfig {
@@ -243,6 +252,7 @@ impl SandboxJobConfig {
             idempotency_window: Duration::from_secs(24 * 3600),
             extra_labels: Vec::new(),
             base_env: base_env_from_process(),
+            pinned_env: BTreeMap::new(),
         }
     }
 }
@@ -266,6 +276,24 @@ pub const BASE_ENV_ALLOWLIST: &[&str] = &[
     "TEMP",
     "TMP",
 ];
+
+/// Apply [`SandboxJobConfig::pinned_env`] to a launcher environment: the
+/// server's values win over the request's, and a `None` removes the variable.
+pub fn apply_pinned_env(
+    env: &mut BTreeMap<String, String>,
+    pinned: &BTreeMap<String, Option<String>>,
+) {
+    for (key, value) in pinned {
+        match value {
+            Some(value) => {
+                env.insert(key.clone(), value.clone());
+            }
+            None => {
+                env.remove(key);
+            }
+        }
+    }
+}
 
 /// Collect [`BASE_ENV_ALLOWLIST`] from this process.
 pub fn base_env_from_process() -> BTreeMap<String, String> {
@@ -990,6 +1018,7 @@ impl SandboxJobManager {
             request_env.insert(JOB_NAME_ENV.into(), req.name.clone());
             let mut env = self.config.base_env.clone();
             env.extend(request_env.clone());
+            apply_pinned_env(&mut env, &self.config.pinned_env);
             Ok(SpawnSpec {
                 job_id: job_id.clone(),
                 name: req.name.clone(),

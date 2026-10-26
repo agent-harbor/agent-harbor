@@ -376,6 +376,7 @@ mod tests {
 
     /// Test extract_program_from_debug with various formats.
     #[test]
+    #[serial_test::parallel(process_state)]
     fn test_extract_program_from_debug() {
         // Standard Command debug output
         let debug = r#""/bin/sleep" "--" "10""#;
@@ -399,6 +400,7 @@ mod tests {
     /// Integration test for spawning in a cgroup.
     /// Requires actual cgroup v2 access.
     #[test]
+    #[serial_test::parallel(process_state)]
     #[ignore]
     fn test_spawn_in_cgroup_integration() {
         // This test requires actual cgroup v2 access

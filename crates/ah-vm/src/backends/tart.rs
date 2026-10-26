@@ -1214,12 +1214,15 @@ fn parse_tart_image_created_at(
 // ---------------------------------------------------------------------------
 
 fn resolve_tart_path() -> Result<String, VmError> {
-    let out = Command::new("tart")
-        .arg("--version")
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
-        .map_err(|_| VmError::NotAvailable("tart not found in PATH"))?;
+    let mut probe = Command::new("tart");
+    probe.arg("--version");
+    let out = super::tool_version_probe(probe).map_err(|error| {
+        if error.is_not_found() {
+            VmError::NotAvailable("tart not found in PATH")
+        } else {
+            VmError::NotAvailable("tart --version did not answer")
+        }
+    })?;
     if out.status.success() {
         Ok("tart".to_string())
     } else {

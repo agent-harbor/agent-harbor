@@ -39,6 +39,12 @@ GLOBAL OPTIONS
   --json     Emit machine-readable JSON (the same as each subcommand's --json).
 ```
 
+**Inside an agent session** (`AH_SESSION_TOKEN` is set) `list`, `search` and
+`show` are the `llm-chat-history` view of `ah history`: they read through the
+daemon with the session's token and print `ah history`'s output, and `export`
+is refused ([history.md](history.md#ah-chat-history-inside-a-session)). The
+rest of this document describes them outside a session.
+
 `list`, `search` and `show` are described with the backfill in the domain
 spec (§6) and in `ah chat-history <SUBCOMMAND> --help`. This page specifies
 the options and report fields of `backfill` and `status` that the
@@ -100,7 +106,7 @@ OUTPUT
                              timed-out sweep (planned), else null
            accountKey        the sweep's account, "id:<provider account
                              id>" (Chat-History-Sync-State.md §4.1;
-                             planned, HBR8), null when the sweep obtained
+                             HBR8), null when the sweep obtained
                              none; accountEmail is its label
          skippedExistingCount counts only conversations already read and
          unchanged; a queued conversation the sweep did not read is in
@@ -108,10 +114,13 @@ OUTPUT
 ```
 
 A sweep for which the provider session gives no valid account id
-(Chat-History-Sync-State.md §4.1.1 and §4.1.2; planned, HBR8) ends `error`
+(Chat-History-Sync-State.md §4.1.1 and §4.1.2; HBR8) ends `error`
 with the reason `account-id-unavailable` and records nothing but the
 profile's outcome; one whose account id changes during the sweep ends
-`account-changed`. An email the session reports is the account's label;
+`account-changed`. A signed-out page is `signed-out`, and a request for
+the account id that the provider refuses by rate limiting is a throttle
+stop like any other: the sweep ends `throttled` and records the profile's
+window (Chat-History-Sync-State.md §4.1.1). An email the session reports is the account's label;
 a new one updates the label and moves nothing. HBR7 phase 2 instead
 re-keyed a ChatGPT or Claude email change (`accountRekeyed`) and stopped
 an ambiguous one (`account-email-changed`); both are removed. A sweep whose
@@ -129,11 +138,11 @@ account opened it.
 > [Chat-History-Sync-State.md](../Chat-History-Sync-State.md) §7.1.
 > HBR7 phase 2 (2026-10-23) added kind 1's remedy line, the closing line of
 > detail section 5, detail section 8 and the JSON `accountRekeys`.
-> ☐ Planned (HBR8, 2026-10-25): accounts are keyed by provider account id
+> ✓ Implemented (HBR8, 2026-10-25): accounts are keyed by provider account id
 > and shown by their label. Kinds 1 to 3, detail sections 7 and 8, the JSON
 > `accountRekeys` and `backfillCursors`, the confirmed-account notion and
 > the legacy outcome mapping are removed; archive accounts are added. This
-> section describes the planned output; the review note of 2026-10-25
+> section describes the HBR8 output; the review note of 2026-10-25
 > lists the changes.
 
 ```text
@@ -253,9 +262,9 @@ never printed in the default output.
 | 10 `throttled`             | `<Provider> account <account> is rate-limited until <time> (<profiles>); <d> conversations deferred` | `Nothing to do: the next backfill after <time> resumes`                                                                       |
 
 HBR7's kinds 1 `account-email-changed`, 2 `conflicting-accounts` and 3
-`unconfirmed-account` served the email key and are removed (planned,
-HBR8): an email change is a label update, a conversation under two
-accounts is listed by `--details` only (section 5), and every account has
+`unconfirmed-account` served the email key and are removed (HBR8): an
+email change is a label update, a conversation under two accounts is
+listed by `--details` only (section 5), and every account has
 a provider id or is archived. `<account>` is the account's label, as in
 the provider blocks.
 
@@ -394,7 +403,7 @@ needed to answer "is history syncing?".
    (`mergedDuplicates`), per provider.
 
 HBR7's section 7 (the pre-HBR6 cursors) and section 8 (account email
-changes) are removed (planned, HBR8): the first printed values that exist
+changes) are removed (HBR8): the first printed values that exist
 only in stores written before HBR6, and the second listed the re-keys,
 which no longer exist (Chat-History-Sync-State.md §7.1).
 
@@ -413,9 +422,11 @@ which no longer exist (Chat-History-Sync-State.md §7.1).
          listing named them), "byState": {"discovered", "fetched",
          "stale", "empty", "failed", "unreadable"}, "gone",
          "lastCompleteListingAt", "listingTrusted", "nextAttemptAt"}]
-       byAccount: per (provider, account key), with the label.
+       byAccount: [{"provider", "accountKey" (null for sessions without
+         one), "accountEmail" (the label), "sessions"}], per (provider,
+         account key).
        backfillCursors (the pre-HBR6 columns, deprecated since HBR7) is
-         removed (planned, HBR8).
+         removed (HBR8).
 
   JSON (added): {
     "summary": {
@@ -450,7 +461,7 @@ of one conversation that this open of the store merged
 prints those counts on stderr. `conflictingAccountGroups` is the number of
 entries of `conflictingAccounts`.
 HBR7's `accountRekeys` and the `confirmed` and `accountSource` fields are
-removed (planned, HBR8). Account keys are printed in the JSON only; the
+removed (HBR8). Account keys are printed in the JSON only; the
 text output shows labels and, where two labels collide, the last six
 characters of the id.
 
@@ -475,7 +486,7 @@ DESCRIPTION
   The file is written through a 0600 temporary file and a rename.
 
   Each entry carries its session's account key and label, and whether the
-  account is archived (format version 2; planned, HBR8). Bundles written
+  account is archived (format version 2; HBR8). Bundles written
   before HBR8 are version 1, carry no account key, and are refused by
   import: there is no compatibility path, since the operator's bundles are
   exported again after the one-time migration
@@ -554,7 +565,7 @@ and `writtenBeforeFailure`).
 | --------------------- | ------- | ------------------------------------------------------------------- |
 | `too-large`           | both    | The bundle would exceed, or exceeds, 2 GiB (checked before reading) |
 | `not-a-bundle`        | import  | The file does not start with `AHH1`                                 |
-| `unsupported-version` | import  | A format version other than 2 (planned, HBR8; 1 before it)          |
+| `unsupported-version` | import  | A format version other than 2 (HBR8; 1 before it)                   |
 | `truncated`           | import  | The file ends before the lengths it declares                        |
 | `malformed`           | import  | Any other structural violation, including trailing bytes            |
 | `wrong-recipient`     | import  | Sealed to another vault's identity key                              |
@@ -641,8 +652,8 @@ ah chat-history import history.ahh
   (Chat-History-Sync-State.md §4.1.2, planned), which `backfill` reports
   as `accountRekeyed` with one text line. The wrong attributions that
   older releases stored are repaired once by
-  [Chat-History-Attribution-Repair.md](../Chat-History-Attribution-Repair.md),
-  outside the CLI.
+  `specs/Chat-History-Attribution-Repair.md` (superseded on 2026-10-25 and
+  deleted by HBR8), outside the CLI.
 - **Status.** Kind 1 keeps its first line. Its remedy (planned) says that
   the change could not be moved automatically, because the match is
   ambiguous once §4.1.2 exists. Kind 2's default line keeps the phase 1
@@ -679,3 +690,16 @@ for HBR8; the code still prints the HBR7 output.
 - **`export` and `import`:** entries carry the account key and label, as
   bundle format version 2; version 1 is refused (`unsupported-version`).
   This resolves Chat-History-Sync-State.md §10 question 8.
+
+### Review notes (2026-10-25, implementation of HBR8)
+
+- **`byAccount`** was left open ("per (provider, account key), with the
+  label"): it is a list of `{provider, accountKey, accountEmail, sessions}`,
+  with sessions that carry no account key (coding sessions, other
+  providers) under a null key.
+- **A signed-out page** whose session gives no account id at all is
+  `signed-out` (kind 1), not `account-id-unavailable`: the host checks the
+  login again before it answers (Chat-History-Sync-State.md, review note of
+  the same day). Kind 2 is a signed-in session without a valid id.
+- **Labels that collide** are told apart among the live accounts of a
+  provider; an archive account is already marked `(archived)`.

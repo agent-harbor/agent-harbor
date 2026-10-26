@@ -546,13 +546,62 @@ approve any `structured_context` or `replay` result that omits, summarizes, or
 changes the semantics of recorded context. Unsupported targets fail preflight
 before the source execution is quiesced or a fork obligation is allocated.
 
-The code has the import-mode enum (`AhrImportMode` in
-`crates/ah-domain-types/src/session_supervision.rs`) but no capability type
-yet. A native session imported into the server
-([Fleet Session Archive](Fleet-Session-Archive.md)) is an ordinary recorded
-session with an AHR, so resuming it on another executor goes through this
-capability: `native` for Claude Code and Codex, `structured_context` for the
-other agents (planned, FSA7 of that plan).
+**Implementation (FSA7 of the Fleet Session Archive plan).** The import-mode
+enum is `AhrImportMode` in `crates/ah-domain-types/src/session_supervision.rs`.
+The capability is `AhrImportCapability`, returned per agent by
+`ahr_import_capability` in `crates/ah-agents/src/ahr_import.rs`. It names the
+mode, whether the result is installed in the agent's own store, and that tool
+names are kept. It converts nothing itself: the conversion is the production
+`AgentSessionWriter` the session forker registers
+(`session_writer_registry.rs`), fed by the AHR reader of `ah session export`.
+
+| Agent                                              | Mode                 | Result                                                                                                  |
+| -------------------------------------------------- | -------------------- | ------------------------------------------------------------------------------------------------------- |
+| Claude Code                                        | `native`             | installed at `$CLAUDE_CONFIG_DIR/projects/<slug>/<id>.jsonl`; `claude --resume <id>`                    |
+| Codex                                              | `native`             | installed at `$CODEX_HOME/sessions/YYYY/MM/DD/rollout-<ts>-<thread>.jsonl`; `codex resume <thread>`     |
+| goose, opencode, Gemini CLI, Qwen Code, Grok Build | `structured_context` | the agent's own session file, its prior turns and tool results, written to a file; nothing is installed |
+| AntiGravity, and the read-only formats             | none                 | refused before anything is written                                                                      |
+
+What the two modes mean here:
+
+- `native`: Agent Harbor constructs the target-native session in the agent's
+  own store, under a fresh native id, and the agent resumes it by id.
+- `structured_context`: the history is handed over as the agent's structured
+  prior turns and tool results, in its own session format, and is not placed
+  in its store. goose and opencode keep one database for every session; Agent
+  Harbor writes into it only through the launcher that runs the agent
+  (`ah <agent> --resume-session-file`).
+
+AntiGravity is refused because `agy` resumes only from its own
+`conversations/<id>.db`. `replay` is offered by no agent.
+
+Each import reports its coverage (`AhrReadCoverage`, in
+`crates/ah-cli/src/session_file_cmd.rs`):
+
+- the covered AHR sequence (the highest `event_idx` read);
+- the `SessionEvent` types that map to no timeline event, with their counts;
+- the raw native records an imported AHR carries;
+- the tool results paired with their call by `tool_execution_id`, and those
+  whose call is not in the recording;
+- whether the import is lossless: only when nothing was left out.
+
+The context limit and compaction behavior are not modelled. No writer
+compacts, and no limit is checked.
+
+The consumer is `ah session resume <id> --agent claude-code|codex` and its
+local form `ah session resume-ahr`
+([Fleet Session Archive](Fleet-Session-Archive.md) §5). They run on the
+executor that is to resume the session: the machine running the command, or
+an enrolled executor that the server asks over the enrollment control channel
+(`PullRpcRequest::ResumeAgent`), where the same code runs. Either way the
+launch names the installed transcript to `ah agent record`, which follows it
+from its length at launch, so the resumed turns are recorded as conversation
+events and the imported history is not recorded again. They are not yet steps
+of the durable `SessionContinuationOperation`: there is no checkpoint, fencing
+or approval gate, and a resumed session is a new session linked by
+`continues_from`. A native session imported into the server is an ordinary
+recorded session with an AHR, so it resumes through this capability like any
+recorded one.
 
 ### 7.4 AHR continuation checkpoint
 

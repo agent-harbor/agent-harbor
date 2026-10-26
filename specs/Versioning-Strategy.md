@@ -21,11 +21,18 @@ enables identification of builds in logs, telemetry, and support requests.
 
 ### Version String Formats
 
-| Build Type  | Format                                 | Example                                       |
-| ----------- | -------------------------------------- | --------------------------------------------- |
-| Release     | `X.Y.Z (profile, date)`                | `0.1.0 (release, 2026-02-18)`                 |
-| Development | `X.Y.Z-dev+SHA.branch (profile, date)` | `0.1.0-dev+a1b2c3d.main (debug, 2026-02-18)`  |
-| Dirty       | `X.Y.Z-dev+SHA.dirty (profile, date)`  | `0.1.0-dev+a1b2c3d.dirty (debug, 2026-02-18)` |
+| Build Type  | Format                                            | Example                                                                           |
+| ----------- | ------------------------------------------------- | --------------------------------------------------------------------------------- |
+| Release     | `X.Y.Z (profile, date, channel C)`                | `0.1.0 (release, 2026-02-18, channel release)`                                    |
+| Development | `X.Y.Z-dev+SHA.branch (profile, date, channel C)` | `0.1.0-dev+a1b2c3d.main (debug, 2026-02-18, channel dev, checkout 0123456789ab)`  |
+| Dirty       | `X.Y.Z-dev+SHA.dirty (profile, date, channel C)`  | `0.1.0-dev+a1b2c3d.dirty (debug, 2026-02-18, channel dev, checkout 0123456789ab)` |
+
+The last field is the [build channel](Local-State-Channels.md#build-channels)
+(`release` or `dev`), followed for a `dev` build by its checkout id. The
+channel is independent of the build type above: every packaged build of a
+commit on a release ref is `channel release`, tagged or not. A build given
+neither the profile nor the date reports only the channel fields
+(`0.1.0-dev (channel dev, checkout 0123456789ab)`).
 
 ### Build Identification
 

@@ -158,7 +158,7 @@ impl AmbientCredentials {
         .expect("xdg config");
         // An askpass program answers the user name and the password.
         let askpass = h.join("askpass.sh");
-        std::fs::write(
+        ah_test_process_tree::write_executable(
             &askpass,
             format!(
                 "#!/bin/sh\ncase \"$1\" in *sername*) echo {USER} ;; *) echo {PASSWORD} ;; \
@@ -166,7 +166,6 @@ impl AmbientCredentials {
             ),
         )
         .expect("askpass");
-        make_executable(&askpass);
 
         let saved = AMBIENT_VARIABLES.iter().map(|name| (*name, std::env::var_os(name))).collect();
         let header = format!("Authorization: Basic {}", basic_credential());
@@ -205,11 +204,6 @@ impl Drop for AmbientCredentials {
             }
         }
     }
-}
-
-fn make_executable(path: &Path) {
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).expect("chmod");
 }
 
 fn tracked(workspace: &str, repository: &str, url: String) -> TrackedRepository {
@@ -387,7 +381,7 @@ async fn a_multi_tenant_sweeps_git_processes_carry_no_ambient_credentials() {
         let records = dir.path().join(format!("{name}-records"));
         std::fs::create_dir_all(&records).expect("records");
         let wrapper = dir.path().join(format!("{name}-git"));
-        std::fs::write(
+        ah_test_process_tree::write_executable(
             &wrapper,
             format!(
                 "#!/bin/sh\nprintf '%s\\0' \"$@\" > '{records}/args.'$$\n\
@@ -397,7 +391,6 @@ async fn a_multi_tenant_sweeps_git_processes_carry_no_ambient_credentials() {
             ),
         )
         .expect("wrapper");
-        make_executable(&wrapper);
         (wrapper, records)
     };
 

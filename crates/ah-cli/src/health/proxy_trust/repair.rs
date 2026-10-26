@@ -28,8 +28,9 @@ use serde::Serialize;
 use super::record::TrustRecord;
 use super::system_trust::TrustState;
 use super::{CaCheck, CaRole, CaState, ProxyTrustContext, checks, inspect, pem_to_der};
-use llm_api_proxy::remote::KeyLocation;
+use ah_proxy_ca_custody::CA_KEY_CREDENTIAL_NAME;
 use llm_api_proxy::remote::ca;
+use llm_api_proxy::remote::{CredentialEvidence, KeyLocation};
 
 /// A change the repair can make (`action` in the JSON).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
@@ -302,6 +303,8 @@ impl Run<'_> {
         let sha = state.sha256.clone();
         let store = self.ctx.key_store.store_name();
         let key_file = state.key_file().map(|path| path.display().to_string()).unwrap_or_default();
+        let state_dir =
+            state.dir.as_deref().map(|dir| dir.display().to_string()).unwrap_or_default();
         let ca_dir = match state.role {
             CaRole::Local => self.ctx.device_ca(),
             _ => match self.ctx.serve_remote() {
@@ -314,14 +317,13 @@ impl Run<'_> {
                 if state.store_unavailable() {
                     let why =
                         state.store_problem.as_ref().map(ToString::to_string).unwrap_or_default();
-                    self.impossible(
-                        state.role,
-                        sha.as_deref(),
-                        Action::MoveKeyToOsStore,
-                        format!(
-                            "this host has no OS secret store ({why}); the key stays in {key_file}"
-                        ),
+                    let mut detail = format!(
+                        "this host has no OS secret store ({why}); the key stays in {key_file}"
                     );
+                    if state.role == CaRole::ServeRemote {
+                        detail.push_str(&systemd_credential_steps(&key_file, &state_dir));
+                    }
+                    self.impossible(state.role, sha.as_deref(), Action::MoveKeyToOsStore, detail);
                     return;
                 }
                 let moved = self.propose(
@@ -342,7 +344,30 @@ impl Run<'_> {
                     self.delete_file(state, &ca_dir, &key_file);
                 }
             }
-            Some(KeyLocation::OsStoreAndFile) => self.delete_file(state, &ca_dir, &key_file),
+            Some(KeyLocation::SystemdCredentialAndFile)
+                if state.credential != Some(CredentialEvidence::Read) =>
+            {
+                // Only serve-remote's record says the credential holds the
+                // key; deleting the file on that alone could lose the only
+                // copy (decision Q62). The deletion runs where the credential
+                // is read again, as the unit's next start reads it.
+                self.impossible(
+                    state.role,
+                    sha.as_deref(),
+                    Action::DeleteKeyFile,
+                    format!(
+                        "serve-remote recorded loading this CA's key from the systemd credential \
+                         {CA_KEY_CREDENTIAL_NAME}, but this command cannot read the credential to \
+                         confirm it still holds the key, so {key_file} is kept. To delete it, \
+                         run this command where the credential is decrypted as at the unit's \
+                         start: {}",
+                        credential_context_command(&state_dir)
+                    ),
+                );
+            }
+            Some(KeyLocation::OsStoreAndFile | KeyLocation::SystemdCredentialAndFile) => {
+                self.delete_file(state, &ca_dir, &key_file);
+            }
             Some(KeyLocation::Missing) if state.role == CaRole::ServeRemote => self.impossible(
                 state.role,
                 sha.as_deref(),
@@ -390,14 +415,25 @@ impl Run<'_> {
         key_file: &str,
     ) {
         let store = self.ctx.key_store.store_name();
+        let holder = match &state.credential {
+            Some(CredentialEvidence::Read) => format!(
+                "the systemd credential {CA_KEY_CREDENTIAL_NAME} holds the identical key (read \
+                 again right before the file is deleted). Keep the encrypted credential: after \
+                 the deletion it is the only copy of the key"
+            ),
+            // A record alone never reaches here (see `key_custody`); with a
+            // store holding the key too, the store is what is checked.
+            Some(CredentialEvidence::Reported { .. }) | None => format!(
+                "{store} holds the identical key (checked again right before the file is deleted)"
+            ),
+        };
         self.propose(
             state.role,
             state.sha256.as_deref(),
             Action::DeleteKeyFile,
             &format!(
-                "Delete {key_file}: {store} holds the identical key (checked again right before \
-                 the file is deleted). Until it is deleted any process of this user can read the \
-                 key."
+                "Delete {key_file}: {holder}. Until it is deleted any process of this user can \
+                 read the key."
             ),
             "Delete the key file? [y/N] ",
             &mut || ca_dir.delete_key_file().map_err(|error| error.to_string()),
@@ -565,6 +601,38 @@ impl Run<'_> {
             },
         );
     }
+}
+
+/// How an operator keeps a serve-remote key on a headless Linux host as a
+/// systemd credential instead of `key_file` (decision Q62,
+/// `specs/Remote-LLM-Proxy-Trust.md` § CA trust and key custody, "A headless
+/// Linux proxy host"). The commands need root, which this command never
+/// obtains, so it only names them.
+fn systemd_credential_steps(key_file: &str, state_dir: &str) -> String {
+    format!(
+        ". On a headless Linux host, keep it as an encrypted systemd credential instead: as root, \
+         `systemd-creds encrypt --with-key=host+tpm2 --name={CA_KEY_CREDENTIAL_NAME} {key_file} \
+         /etc/credstore.encrypted/{CA_KEY_CREDENTIAL_NAME}` (`--with-key=host` without a TPM2), \
+         add `LoadCredentialEncrypted={CA_KEY_CREDENTIAL_NAME}:/etc/credstore.encrypted/\
+         {CA_KEY_CREDENTIAL_NAME}` to the serve-remote unit, restart it, and delete the file by \
+         running this command where the credential is decrypted as at the unit's start: {}",
+        credential_context_command(state_dir)
+    )
+}
+
+/// The command that runs `fix-proxy-trust` in the serve-remote unit's
+/// credential context (decision Q62): a transient unit with the same user
+/// and the same `LoadCredentialEncrypted=`, so the service manager decrypts
+/// the credential exactly as the next start of the unit will, and this
+/// command reads it before deleting `ca-key.pem`. `--pty` keeps the
+/// confirmation interactive.
+fn credential_context_command(state_dir: &str) -> String {
+    format!(
+        "as root, `systemd-run --pty --wait --collect -p User=<the unit's User=> -p \
+         LoadCredentialEncrypted={CA_KEY_CREDENTIAL_NAME}:/etc/credstore.encrypted/\
+         {CA_KEY_CREDENTIAL_NAME} ah health fix-proxy-trust --proxy-state-dir {state_dir}` (the \
+         same User= and LoadCredentialEncrypted= path as the unit)"
+    )
 }
 
 fn describe_action(action: Action) -> &'static str {

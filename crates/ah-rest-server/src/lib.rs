@@ -39,6 +39,7 @@ pub mod chat_install_state;
 pub mod chat_rbac;
 pub mod cloud_vm_image_launcher;
 pub mod config;
+pub mod connected_servers;
 pub mod conversation_dispatch;
 pub mod conversation_export;
 pub mod credentials_provider;
@@ -53,6 +54,7 @@ pub mod domain_approvals;
 pub mod durable_session_inspection;
 pub mod editor_retarget;
 pub mod email_inbound;
+pub mod endpoint_brokers;
 pub mod enrollment;
 pub mod error;
 pub mod executor;
@@ -71,6 +73,7 @@ pub mod gitlab_inbound;
 pub mod grantee_resolver;
 pub mod group_attention;
 pub mod handlers;
+pub mod history_sync;
 pub mod hosted_placement;
 pub mod hosted_share_backends;
 pub mod hosted_task_state_sync;
@@ -168,6 +171,10 @@ pub mod tray_metrics;
 pub mod vm_session_launcher;
 pub mod webui_assets;
 pub mod whatsapp_inbound;
+/// Graph-Workflows GW3 — the server's validation of workflow-graph
+/// definitions: the contract crate's validator with this server's JSON Schema
+/// compiler, contract and limits.
+pub mod workflow_graph;
 /// WA1 — workspace catalog events (a workspace deleted from the catalog).
 pub mod workspace_events;
 pub mod workspace_feed;

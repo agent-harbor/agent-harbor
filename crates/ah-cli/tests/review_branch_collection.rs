@@ -407,7 +407,7 @@ fn cleanup_refuses_to_release_a_workspace_whose_commits_were_not_collected() {
     // through it, so its log is the ground truth about what was destroyed.
     let invocations = root.path().join("workspace-cleanup-invocations.log");
     let fake_ah = root.path().join("workspace-releaser");
-    std::fs::write(
+    ah_test_process_tree::write_executable(
         &fake_ah,
         format!(
             "#!/bin/sh\necho \"$@\" >> {}\nexit 0\n",
@@ -415,9 +415,6 @@ fn cleanup_refuses_to_release_a_workspace_whose_commits_were_not_collected() {
         ),
     )
     .expect("write the fake ah");
-    let mut permissions = std::fs::metadata(&fake_ah).expect("stat the fake ah").permissions();
-    std::os::unix::fs::PermissionsExt::set_mode(&mut permissions, 0o755);
-    std::fs::set_permissions(&fake_ah, permissions).expect("make the fake ah executable");
 
     let manifest = serde_json::json!([
         {

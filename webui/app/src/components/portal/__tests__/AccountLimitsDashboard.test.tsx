@@ -373,3 +373,31 @@ describe('AccountLimitsDashboard Refresh buttons (AL11b)', () => {
     expect(refreshedAll()).toBe(1);
   });
 });
+
+describe('AccountLimitsDashboard sync line (AL16)', () => {
+  it('shows where the merged state comes from, and warns while the server is unreachable', () => {
+    const accounts = [account('claude:work-a')];
+    const setModel = renderDashboard(
+      toDashboardModel(accounts, 'provider', DEFAULT_FILTERS, NOW, {
+        ...UTC,
+        syncStatus: { state: 'connected', server: 'hub', last_sync_at_ms: NOW - 12 * SECOND },
+      }),
+    );
+    const line = screen.getByTestId('account-limits-sync-status');
+    expect(line.textContent).toBe('Merged from server hub, last sync 12s ago');
+    expect(line.getAttribute('data-tone')).toBe('ok');
+    setModel(
+      toDashboardModel(accounts, 'provider', DEFAULT_FILTERS, NOW, {
+        ...UTC,
+        syncStatus: { state: 'unreachable', server: 'hub', unreachable_since_ms: NOW - HOUR },
+      }),
+    );
+    const down = screen.getByTestId('account-limits-sync-status');
+    expect(down.textContent).toBe(
+      "Server hub unreachable since 11:00 — showing this device's data",
+    );
+    expect(down.getAttribute('data-tone')).toBe('warning');
+    setModel(toDashboardModel(accounts, 'provider', DEFAULT_FILTERS, NOW, UTC));
+    expect(screen.queryByTestId('account-limits-sync-status')).toBeNull();
+  });
+});

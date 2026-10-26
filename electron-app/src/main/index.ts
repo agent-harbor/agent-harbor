@@ -29,12 +29,15 @@ import {
   setWebuiConfigValue,
   resetWebuiConfig,
   getShortcutsConfig,
+  getGuiConfig,
+  onGuiConfigChange,
   type WebuiConfig,
 } from './config';
 import { registerGlobalShortcuts, unregisterGlobalShortcuts } from './shortcuts';
 import {
   parseAgentHarborUrl,
   getWebuiRoute,
+  ACCOUNT_LIMITS_ROUTE,
   PROTOCOL_SCHEME,
   type TaskUrlAction,
 } from './protocol-handler';
@@ -53,7 +56,13 @@ import {
 // NOTE: wizard-window is imported dynamically after userData is set (see below)
 import { createApplicationMenu } from './menu';
 import { routeWindowOpensToBrowser } from './external-links';
-import { installDaemonAuthorization, obtainGuiCredential } from './daemon-ui-token';
+import {
+  guiTokenWithWebuiUrlEnabled,
+  installDaemonAuthorization,
+  obtainGuiCredential,
+  type GuiCredential,
+} from './daemon-ui-token';
+import { AccountLimitsEventFeed, AccountLimitsNotifier } from './account-limits-notifications';
 
 // Expose automation shell for Playwright-driven automation (used by JS driver)
 (globalThis as any).automationShell = automationShell;
@@ -342,6 +351,56 @@ function restoreWindowState(): WindowState | null {
   return store.get('windowState') as WindowState | null;
 }
 
+/**
+ * The daemon credential the window was last authorized with; the account
+ * limits notifications read the daemon's stream with it. Never logged.
+ */
+let daemonCredential: GuiCredential | null = null;
+
+/**
+ * Optional notifications for pinned accounts (AL21,
+ * `account-limits-notifications.ts`): the decision follows the account limits
+ * stream, which is read only while they are turned on and something is pinned.
+ */
+const accountLimitsNotifier = new AccountLimitsNotifier();
+const accountLimitsFeed = !isAutomationMode
+  ? new AccountLimitsEventFeed(event => {
+      const gui = getGuiConfig();
+      const settings = {
+        enabled: gui.accountLimitsNotifications,
+        pinnedAccounts: gui.pinnedAccounts,
+      };
+      for (const notification of accountLimitsNotifier.handle(event, settings)) {
+        showNotification({
+          title: notification.title,
+          body: notification.body,
+          onClick: () => openAccountLimits(notification.accountId),
+        });
+      }
+    })
+  : null;
+
+/** Start or stop the account limits stream to match the settings and the credential. */
+function syncAccountLimitsNotifications(): void {
+  if (!accountLimitsFeed) return;
+  const gui = getGuiConfig();
+  if (daemonCredential && gui.accountLimitsNotifications && gui.pinnedAccounts.length > 0) {
+    accountLimitsFeed.start(daemonCredential);
+  } else if (accountLimitsFeed.isRunning()) {
+    accountLimitsFeed.stop();
+    accountLimitsNotifier.reset();
+  }
+}
+
+/**
+ * Test seam for the Electron integration tests: with `WEBUI_URL` (a mock
+ * server) the window normally gets no daemon credential. With
+ * `AH_GUI_TOKEN_WITH_WEBUI_URL=1`, in an unpackaged build only, it is obtained
+ * as in production (`ah webui --gui-token`, through `AH_BINARY`) before the
+ * first page load, so a test can see which requests carry it.
+ */
+const GUI_TOKEN_WITH_WEBUI_URL = guiTokenWithWebuiUrlEnabled(process.env, app.isPackaged);
+
 /** The in-flight GUI-token request, shared by concurrent callers. */
 let daemonAuthorizationInFlight: Promise<void> | null = null;
 
@@ -366,6 +425,8 @@ function authorizeMainWindowForDaemon(): Promise<void> {
           window.webContents.id,
         );
       }
+      daemonCredential = credential;
+      syncAccountLimitsNotifications();
     } catch (error) {
       console.warn(
         '[main] Could not obtain the daemon GUI token; history stays unavailable:',
@@ -417,6 +478,9 @@ function createMainWindow(): void {
       // Development override: use provided URL (e.g., mock server)
       webuiUrl = process.env.WEBUI_URL;
       console.log(`[main] Using WEBUI_URL override: ${webuiUrl}`);
+      if (GUI_TOKEN_WITH_WEBUI_URL) {
+        await authorizeMainWindowForDaemon();
+      }
     } else {
       // Check if autoStart is enabled in config
       const autoStart = getWebuiConfigValue('autoStart');
@@ -621,6 +685,23 @@ function navigateToRoute(route: string): void {
   mainWindow.loadURL(fullUrl).catch(err => {
     console.error('[main] Failed to navigate to route:', err);
   });
+}
+
+/**
+ * Show the main window on the account limits dashboard (the application
+ * menu's "Account limits", `agent-harbor://account-limits` from the Tier-1
+ * tray, and a click on an account limits notification, which marks that
+ * account: `#<account_id>`, percent-encoded, as the Credentials page links it).
+ */
+function openAccountLimits(accountId?: string): void {
+  if (!mainWindow) createMainWindow();
+  if (mainWindow) {
+    if (mainWindow.isMinimized()) mainWindow.restore();
+    mainWindow.show();
+    mainWindow.focus();
+  }
+  const fragment = accountId ? `#${encodeURIComponent(accountId)}` : '';
+  navigateToRoute(`${ACCOUNT_LIMITS_ROUTE}${fragment}`);
 }
 
 /**
@@ -974,7 +1055,10 @@ app.whenReady().then(async () => {
     createMainWindow();
 
     // Create application menu
-    createApplicationMenu();
+    createApplicationMenu({ openAccountLimits: () => openAccountLimits() });
+    // Turning account limits notifications on or off, or pinning an account,
+    // through the app takes effect at once.
+    onGuiConfigChange(syncAccountLimitsNotifications);
     console.log('[main] Application menu initialized');
 
     // The tray icon and launcher hotkeys live in the resident Tier-1
@@ -1097,6 +1181,7 @@ app.on('window-all-closed', () => {
 app.on('before-quit', () => {
   console.log('[main] App quitting, cleaning up resources...');
   launcherFeedbackFeed?.stop();
+  accountLimitsFeed?.stop();
   // Stop ah webui subprocess
   stopAhWebui();
 });

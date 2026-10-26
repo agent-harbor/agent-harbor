@@ -466,6 +466,12 @@ agentic` sits inside.
 - **Not**: a release _stage_ (alpha, beta), a run-time setting, or the "release build" of [Versioning-Strategy.md](Versioning-Strategy.md#build-identification) (a clean tree at an exact tag). `AH_DEV_MODE` does not select it.
 - **Notes**: See [Local-State-Channels.md § Build channels](Local-State-Channels.md#build-channels).
 
+**Checkout Id**
+
+- **Definition**: A compile-time constant of every `dev`-channel AH binary: the first 12 hex digits of the SHA-256 of the canonical path of the Cargo workspace root it was built from, or, for a Nix build, of the flake revision. It keeps the dev state of different worktrees apart. A `release` build has none.
+- **Not**: the git commit (`GIT_SHA`) or the `AH_DEV_MODE` worktree suffix, which is chosen at run time from the working directory.
+- **Notes**: Code: `ah_domain_types::CHECKOUT_ID`. See [Local-State-Channels.md § Build channels](Local-State-Channels.md#build-channels).
+
 **Fixture Set**
 
 - **Definition**: The populated daemon and state databases one release wrote through a scripted, synthetic workload, with what its own read paths returned for them. The promotion gate into `dev` upgrades every fixture set with the candidate (in place within a lineage, by reset and import across a flatten) and rolls the newest back with their own releases.

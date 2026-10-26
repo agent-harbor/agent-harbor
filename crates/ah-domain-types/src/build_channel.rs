@@ -1,0 +1,321 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! The build channel and the checkout id compiled into every binary
+//! ([Local-State-Channels.md § Build channels](../../../specs/Local-State-Channels.md#build-channels),
+//! DBISO-AREQ1, DBISO-AREQ2, DBISO-AREQ11).
+//!
+//! `crates/ah-domain-types/build.rs` validates the packaging variable
+//! `AH_BUILD_CHANNEL` (`release` or `dev`, `dev` when unset; anything else
+//! fails the build) and computes the checkout id of a `dev` build. The values
+//! become the constants below. Nothing here reads the environment, the
+//! working directory or git at run time: a launcher that strips variables
+//! cannot change the channel of a running binary.
+//!
+//! DBISO-M1 (rollout step 1 of
+//! [§ Rollout order](../../../specs/Local-State-Channels.md#rollout-order)):
+//! the channel is reported by `--version`, the daemon's PID file and the
+//! daemon handshake, but no state-path resolver reads it yet, so both
+//! channels still use the release roots.
+
+use std::fmt;
+
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+pub mod inputs;
+
+pub use inputs::BuildChannel;
+
+/// This binary's build channel, fixed at build time.
+pub const BUILD_CHANNEL: BuildChannel = match env!("AH_RESOLVED_BUILD_CHANNEL").as_bytes() {
+    b"release" => BuildChannel::Release,
+    b"dev" => BuildChannel::Dev,
+    // The build script emits only the two names; anything else means the
+    // constant was produced by something other than build.rs.
+    _ => panic!("AH_RESOLVED_BUILD_CHANNEL must be `release` or `dev`"),
+};
+
+/// This binary's checkout id: the first 12 hex digits of the SHA-256 of the
+/// canonical workspace root (a Cargo build) or of the flake revision (a Nix
+/// build). `None` for a `release` build.
+pub const CHECKOUT_ID: Option<&str> = {
+    let id = env!("AH_RESOLVED_CHECKOUT_ID");
+    if id.is_empty() { None } else { Some(id) }
+};
+
+impl Serialize for BuildChannel {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+/// The channel names a PID file or handshake may carry.
+const CHANNEL_NAMES: &[&str] = &[BuildChannel::Release.as_str(), BuildChannel::Dev.as_str()];
+
+impl<'de> Deserialize<'de> for BuildChannel {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let name = String::deserialize(deserializer)?;
+        BuildChannel::from_name(&name)
+            .ok_or_else(|| serde::de::Error::unknown_variant(&name, CHANNEL_NAMES))
+    }
+}
+
+/// The identity of a build as the daemon's PID file and handshake carry it:
+/// its channel and, for a `dev` build, its checkout id.
+///
+/// Serialized flat (`"channel": "dev", "checkout_id": "…"`), so it can be
+/// embedded with `#[serde(flatten)]` into the PID file.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct BuildIdentity {
+    pub channel: BuildChannel,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkout_id: Option<String>,
+}
+
+impl BuildIdentity {
+    /// The identity of the running binary.
+    pub fn current() -> Self {
+        BuildIdentity {
+            channel: BUILD_CHANNEL,
+            checkout_id: CHECKOUT_ID.map(str::to_owned),
+        }
+    }
+}
+
+/// `channel dev, checkout 0123456789ab` or `channel release`: the fields the
+/// version string appends after the build date.
+impl fmt::Display for BuildIdentity {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "channel {}", self.channel)?;
+        if let Some(checkout_id) = &self.checkout_id {
+            write!(f, ", checkout {checkout_id}")?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::ffi::OsStr;
+    use std::fs;
+
+    use super::inputs::*;
+    use super::*;
+
+    #[test]
+    fn unset_channel_is_dev_and_only_exact_names_parse() {
+        assert_eq!(parse_channel(None), Ok(BuildChannel::Dev));
+        assert_eq!(
+            parse_channel(Some(OsStr::new("release"))),
+            Ok(BuildChannel::Release)
+        );
+        assert_eq!(
+            parse_channel(Some(OsStr::new("dev"))),
+            Ok(BuildChannel::Dev)
+        );
+        for invalid in [
+            "integration",
+            "Release",
+            "DEV",
+            "",
+            " dev",
+            "dev\n",
+            "stable",
+        ] {
+            assert_eq!(
+                parse_channel(Some(OsStr::new(invalid))),
+                Err(BuildInputError::InvalidChannel {
+                    value: invalid.to_owned()
+                }),
+                "{invalid:?} must be refused"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn non_unicode_inputs_are_refused() {
+        use std::os::unix::ffi::OsStrExt;
+        let raw = OsStr::from_bytes(b"de\xffv");
+        assert_eq!(
+            parse_channel(Some(raw)),
+            Err(BuildInputError::NonUnicodeChannel)
+        );
+        assert_eq!(
+            parse_checkout_revision(Some(raw)),
+            Err(BuildInputError::NonUnicodeCheckoutRevision)
+        );
+    }
+
+    #[test]
+    fn invalid_channel_error_names_the_variable_and_value() {
+        let message = BuildInputError::InvalidChannel {
+            value: "integration".into(),
+        }
+        .to_string();
+        assert!(message.contains("AH_BUILD_CHANNEL"), "{message}");
+        assert!(message.contains("\"integration\""), "{message}");
+    }
+
+    #[test]
+    fn checkout_revisions_must_look_like_revisions() {
+        let rev = "0123456789abcdef0123456789abcdef01234567";
+        for valid in [
+            rev.to_owned(),
+            format!("{rev}-dirty"),
+            "sha256-AbC+/012=".to_owned(),
+        ] {
+            assert_eq!(
+                parse_checkout_revision(Some(OsStr::new(&valid))),
+                Ok(Some(valid.clone()))
+            );
+        }
+        assert_eq!(parse_checkout_revision(None), Ok(None));
+        for invalid in ["", "abc def", "abc\n", "a;b", &"a".repeat(257)] {
+            assert!(
+                matches!(
+                    parse_checkout_revision(Some(OsStr::new(invalid))),
+                    Err(BuildInputError::InvalidCheckoutRevision { .. })
+                ),
+                "{invalid:?} must be refused"
+            );
+        }
+    }
+
+    #[test]
+    fn checkout_id_is_the_sha256_prefix() {
+        // SHA-256("abc") = ba7816bf8f01cfea414140de5dae2223b00361a3...
+        // (FIPS 180-2, Appendix B.1).
+        assert_eq!(checkout_id_of(b"abc"), "ba7816bf8f01");
+        let id = checkout_id_of(b"/some/checkout");
+        assert_eq!(id.len(), CHECKOUT_ID_HEX_DIGITS);
+        assert!(id.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()));
+    }
+
+    #[test]
+    fn workspace_root_is_the_nearest_manifest_with_a_workspace_table() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("checkout");
+        let member = root.join("crates").join("member");
+        fs::create_dir_all(&member).unwrap();
+        fs::write(
+            root.join("Cargo.toml"),
+            "[workspace]\nmembers = [\"crates/*\"]\n",
+        )
+        .unwrap();
+        fs::write(member.join("Cargo.toml"), "[package]\nname = \"member\"\n").unwrap();
+        assert_eq!(find_workspace_root(&member), root);
+
+        // A package outside any workspace is its own root.
+        let lone = tmp.path().join("lone");
+        fs::create_dir_all(&lone).unwrap();
+        fs::write(lone.join("Cargo.toml"), "[package]\nname = \"lone\"\n").unwrap();
+        assert_eq!(find_workspace_root(&lone), lone);
+    }
+
+    #[test]
+    fn dev_checkout_id_follows_revision_else_canonical_workspace_root() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("checkout");
+        let member = root.join("crates").join("member");
+        fs::create_dir_all(&member).unwrap();
+        fs::write(root.join("Cargo.toml"), "[workspace]\n").unwrap();
+
+        let from_root = resolve(None, None, &member).unwrap();
+        let canonical = fs::canonicalize(&root).unwrap();
+        assert_eq!(
+            from_root,
+            ResolvedBuildInputs {
+                channel: BuildChannel::Dev,
+                checkout_id: Some(checkout_id_of(canonical.as_os_str().as_encoded_bytes())),
+            }
+        );
+
+        // Another worktree gets another id; the same worktree reached
+        // through a symlink keeps its id.
+        let other = tmp.path().join("other");
+        fs::create_dir_all(&other).unwrap();
+        fs::write(other.join("Cargo.toml"), "[workspace]\n").unwrap();
+        assert_ne!(resolve(None, None, &other).unwrap(), from_root);
+        #[cfg(unix)]
+        {
+            let link = tmp.path().join("link");
+            std::os::unix::fs::symlink(&root, &link).unwrap();
+            assert_eq!(resolve(None, None, &link).unwrap(), from_root);
+        }
+
+        let rev = "0123456789abcdef0123456789abcdef01234567";
+        assert_eq!(
+            resolve(None, Some(OsStr::new(rev)), &member).unwrap().checkout_id,
+            Some(checkout_id_of(rev.as_bytes()))
+        );
+    }
+
+    #[test]
+    fn release_builds_carry_no_checkout_id_but_still_validate_inputs() {
+        let tmp = tempfile::tempdir().unwrap();
+        assert_eq!(
+            resolve(Some(OsStr::new("release")), None, tmp.path()).unwrap(),
+            ResolvedBuildInputs {
+                channel: BuildChannel::Release,
+                checkout_id: None,
+            }
+        );
+        assert!(matches!(
+            resolve(
+                Some(OsStr::new("release")),
+                Some(OsStr::new("")),
+                tmp.path()
+            ),
+            Err(BuildInputError::InvalidCheckoutRevision { .. })
+        ));
+    }
+
+    #[test]
+    fn identity_serializes_flat_and_round_trips() {
+        let dev = BuildIdentity {
+            channel: BuildChannel::Dev,
+            checkout_id: Some("0123456789ab".into()),
+        };
+        let json = serde_json::to_value(&dev).unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({"channel": "dev", "checkout_id": "0123456789ab"})
+        );
+        assert_eq!(serde_json::from_value::<BuildIdentity>(json).unwrap(), dev);
+
+        let release = BuildIdentity {
+            channel: BuildChannel::Release,
+            checkout_id: None,
+        };
+        assert_eq!(
+            serde_json::to_value(&release).unwrap(),
+            serde_json::json!({"channel": "release"})
+        );
+        assert!(
+            serde_json::from_value::<BuildIdentity>(serde_json::json!({"channel": "integration"}))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn identity_display_is_the_version_string_suffix() {
+        let dev = BuildIdentity {
+            channel: BuildChannel::Dev,
+            checkout_id: Some("0123456789ab".into()),
+        };
+        assert_eq!(dev.to_string(), "channel dev, checkout 0123456789ab");
+        let release = BuildIdentity {
+            channel: BuildChannel::Release,
+            checkout_id: None,
+        };
+        assert_eq!(release.to_string(), "channel release");
+    }
+
+    #[test]
+    fn compiled_constants_are_consistent() {
+        // A dev build always has a checkout id and a release build never does.
+        assert_eq!(CHECKOUT_ID.is_some(), BUILD_CHANNEL == BuildChannel::Dev);
+        assert_eq!(BuildIdentity::current().channel, BUILD_CHANNEL);
+    }
+}

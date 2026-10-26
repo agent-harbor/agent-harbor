@@ -20,6 +20,9 @@ pub const TRAY_MENU_SHOW_ID: &str = "ah-background-show-window";
 pub const TRAY_MENU_NEW_TASK_ID: &str = "ah-background-new-task";
 pub const TRAY_MENU_NEW_CHAT_ID: &str = "ah-background-new-chat";
 pub const TRAY_MENU_OPEN_APP_ID: &str = "ah-background-open-app";
+/// "Account limits": the app's account limits dashboard
+/// (specs/Account-Limits-Dashboard.md § Electron app, AL21).
+pub const TRAY_MENU_ACCOUNT_LIMITS_ID: &str = "ah-background-account-limits";
 pub const TRAY_MENU_QUIT_ID: &str = "ah-background-quit";
 pub const TRAY_MENU_ALWAYS_ON_ID: &str = "ah-background-always-on-voice";
 /// Menu ids of rows that open a link: this prefix plus the URL.
@@ -182,6 +185,8 @@ pub enum TrayAction {
     NewChat,
     /// Open the full Agent Harbor app.
     OpenApp,
+    /// Open the app on its account limits dashboard.
+    OpenAccountLimits,
     /// Open a link from the menu (a feedback request's page).
     OpenLink(String),
     /// Turn always-on listening for the leader phrase on or off.
@@ -201,6 +206,9 @@ pub fn action_for_tray_input(input: &TrayInput) -> Option<TrayAction> {
         TrayInput::MenuItem { id } if id == TRAY_MENU_NEW_TASK_ID => Some(TrayAction::NewTask),
         TrayInput::MenuItem { id } if id == TRAY_MENU_NEW_CHAT_ID => Some(TrayAction::NewChat),
         TrayInput::MenuItem { id } if id == TRAY_MENU_OPEN_APP_ID => Some(TrayAction::OpenApp),
+        TrayInput::MenuItem { id } if id == TRAY_MENU_ACCOUNT_LIMITS_ID => {
+            Some(TrayAction::OpenAccountLimits)
+        }
         TrayInput::MenuItem { id } if id.starts_with(TRAY_MENU_OPEN_LINK_PREFIX) => Some(
             TrayAction::OpenLink(id[TRAY_MENU_OPEN_LINK_PREFIX.len()..].to_owned()),
         ),
@@ -1065,6 +1073,11 @@ fn build_tray_menu(
     push(
         &menu,
         &mut items,
+        MenuItem::with_id(TRAY_MENU_ACCOUNT_LIMITS_ID, "Account limits", true, None),
+    )?;
+    push(
+        &menu,
+        &mut items,
         MenuItem::with_id(TRAY_MENU_OPEN_APP_ID, "Open Agent Harbor", true, None),
     )?;
     separator(&menu)?;
@@ -1208,6 +1221,16 @@ mod model_tests {
             Some("http://127.0.0.1:3001/tasks/t1")
         );
         assert_eq!(sections.fleet[1].label, "builder — 1 agent");
+    }
+
+    #[test]
+    fn account_limits_menu_item_maps_to_its_action() {
+        let action = |id: &str| action_for_tray_input(&TrayInput::MenuItem { id: id.to_owned() });
+        assert_eq!(
+            action(TRAY_MENU_ACCOUNT_LIMITS_ID),
+            Some(TrayAction::OpenAccountLimits)
+        );
+        assert_eq!(action(TRAY_MENU_OPEN_APP_ID), Some(TrayAction::OpenApp));
     }
 
     #[test]

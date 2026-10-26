@@ -278,6 +278,85 @@ impl DaemonClient {
     }
 }
 
+/// The coordinates a capture wrapper on the host reports breakage with
+/// (Account Limits Dashboard AL22; `llm_api_proxy::breakage_outbox`): the
+/// running daemon's REST base URL and a GUI token bound to a control
+/// connection this lease holds. The daemon revokes the token when the
+/// connection closes, so it lives exactly as long as the launch holding the
+/// lease. Clones share the one connection.
+#[derive(Clone)]
+pub struct BreakageOutboxLease {
+    base_url: String,
+    token: Arc<Zeroizing<String>>,
+    /// The control connection the token is bound to; `None` only in tests
+    /// ([`BreakageOutboxLease::fixture`]), which hold no daemon.
+    _control: Option<Arc<std::sync::Mutex<ah_ipc::BoxedIpcStream>>>,
+}
+
+impl std::fmt::Debug for BreakageOutboxLease {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BreakageOutboxLease")
+            .field("base_url", &self.base_url)
+            .field("token", &"<redacted>")
+            .finish()
+    }
+}
+
+impl BreakageOutboxLease {
+    /// A lease of `base_url` and `token` bound to no control connection, for
+    /// tests of what a launch hands its wrapper or its proxy session.
+    #[cfg(test)]
+    pub(crate) fn fixture(base_url: &str, token: &str) -> Self {
+        Self {
+            base_url: base_url.to_string(),
+            token: Arc::new(Zeroizing::new(token.to_string())),
+            _control: None,
+        }
+    }
+
+    /// The wrapper's environment: the outbox URL and the token
+    /// (`AH_BREAKAGE_OUTBOX_URL`, `AH_BREAKAGE_OUTBOX_TOKEN`). The wrapper
+    /// removes both from its agent's environment.
+    pub fn wrapper_env(&self) -> Vec<(&'static str, String)> {
+        use llm_api_proxy::breakage_outbox::{BREAKAGE_OUTBOX_TOKEN_ENV, BREAKAGE_OUTBOX_URL_ENV};
+        vec![
+            (BREAKAGE_OUTBOX_URL_ENV, self.base_url.clone()),
+            (BREAKAGE_OUTBOX_TOKEN_ENV, self.token.as_str().to_string()),
+        ]
+    }
+
+    /// The same pair for a prepared session of the long-running proxy
+    /// (`/prepare-session`'s `session_account_binding.breakage_outbox`,
+    /// milestone AL26). The lease stays with the launch, so the daemon
+    /// revokes the token when the launch ends and the session's reporter
+    /// stops.
+    pub fn coordinates(&self) -> llm_api_proxy::breakage_outbox::BreakageOutboxCoordinates {
+        llm_api_proxy::breakage_outbox::BreakageOutboxCoordinates {
+            base_url: self.base_url.clone(),
+            token: self.token.as_str().to_string(),
+        }
+    }
+}
+
+/// The lease of a launch whose capture wrapper runs on the host, when
+/// reporting is on (the consent gate, as the daemon decides it: sending or
+/// dry-run) and a daemon runs. `None` otherwise: no daemon is started for
+/// it, and a wrapper without the coordinates builds no breakage event.
+pub async fn breakage_outbox_lease_for_launch() -> Option<BreakageOutboxLease> {
+    let config = crate::config::load_config(None, None, None).ok()?;
+    let gate = gate_from_config(&config).ok()?;
+    let record = state_store().ok().and_then(|store| store.load().ok().flatten());
+    if let GateMode::Off(_) = gate.decide(record.as_ref().map(|record| &record.consent)).mode() {
+        return None;
+    }
+    let client = DaemonClient::connect_running().await.ok().flatten()?;
+    Some(BreakageOutboxLease {
+        base_url: client.base.trim_end_matches('/').to_string(),
+        token: Arc::new(client.token),
+        _control: Some(Arc::new(std::sync::Mutex::new(client._control))),
+    })
+}
+
 /// The running daemon's preview, `None` when no daemon runs.
 async fn daemon_preview() -> Result<Option<Value>> {
     match DaemonClient::connect_running().await? {

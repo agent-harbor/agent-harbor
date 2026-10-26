@@ -243,14 +243,15 @@ async fn write_plaintext_account(ah_home: &std::path::Path, account: &str, paylo
         .expect("write credential file");
 }
 
+/// A shareable login (no refresh token): `ah credentials share` refuses a
+/// single-holder (rotating) login (decision Q61 of `specs/Remote-LLM-Proxy.md`).
 fn refreshed_payload(token: &str, last_refresh: &str) -> Value {
     json!({
         "agent": "codex",
         "account": "work",
         "auth": {
-            "type": "oauth",
+            "type": "api_key",
             "access_token": token,
-            "refresh_token": "rt_team_shared_001122",
             "token_type": "Bearer"
         },
         "expiresAt": "2026-12-31T23:59:59Z",
@@ -473,4 +474,96 @@ async fn e2e_share_then_refresh_propagates_to_members() {
     }
 
     mock.stop().await;
+}
+
+/// Decision Q61, regression: `ah credentials share` sealed any account for the
+/// team, so a rotating login (here a Codex ChatGPT login, then an OpenCode
+/// one whose refresh token sits under `refresh`) reached every member, each
+/// of whose agents refreshes it, revoking the token family. The share is now
+/// refused with `single_holder_login_not_distributed` before anything is
+/// sealed: no shared object, no refresher designation, no sync-state entry.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e2e_share_refuses_a_rotating_login() {
+    use ah_credentials::storage::write_account_credentials;
+    use ah_credentials::{Account, AccountRegistry, AgentSoftware};
+
+    let dev_a = tempdir().expect("tempdir A");
+    let creds_a = credentials_dir(dev_a.path());
+    {
+        let mut va = ah_vault::Vault::open(&creds_a);
+        va.create_first_device(PASSPHRASE_A, "device-a").expect("A creates vault");
+        let x = va.identity_x25519_public().expect("A identity x25519");
+        let e = va.identity_ed25519_public().expect("A identity ed25519");
+        va.create_team(TEAM, &[("alice".to_string(), x)]).expect("A creates team");
+        va.set_team_default_refresher(TEAM, "alice", e).expect("designate refresher");
+    }
+
+    let config = creds_config(dev_a.path());
+    let registry = AccountRegistry::new(config.clone());
+    registry.load().await.expect("load registry");
+    // Fake test values only.
+    let logins = [
+        (
+            "chatgpt",
+            AgentSoftware::Codex,
+            json!({
+                "auth_mode": "chatgpt",
+                "tokens": {
+                    "access_token": "fake-share-access-0001",
+                    "refresh_token": "fake-share-refresh-0001",
+                    "account_id": "fake-account",
+                },
+            }),
+        ),
+        (
+            "oc",
+            AgentSoftware::Opencode,
+            json!({
+                "openai": {
+                    "type": "oauth",
+                    "refresh": "fake-share-refresh-0002",
+                    "access": "fake-share-access-0002",
+                    "expires": 1,
+                },
+            }),
+        ),
+    ];
+    for (name, agent, login) in &logins {
+        let account = Account::new(name.to_string(), *agent);
+        registry.add_account(account.clone()).await.expect("add account");
+        registry.save().await.expect("save registry");
+        write_account_credentials(&config, &account, login, None, None)
+            .await
+            .expect("write credential file");
+    }
+
+    for (name, agent, _) in &logins {
+        let (ok, out, err) = run_ah(
+            dev_a.path(),
+            PASSPHRASE_A,
+            &["credentials", "--json", "share", name, "--team", TEAM],
+        );
+        assert!(
+            !ok && err.contains("single_holder_login_not_distributed"),
+            "sharing {name} is refused\nstdout:\n{out}\nstderr:\n{err}"
+        );
+        assert!(
+            !out.contains("fake-share-") && !err.contains("fake-share-"),
+            "no token is printed"
+        );
+        let object_id = ah_vault::object_id(name, agent.cli_arg());
+        let vault = ah_vault::Vault::open(&creds_a);
+        assert!(
+            vault.read_shared_object(&object_id).expect("read").is_none(),
+            "{name}: nothing was sealed for the team"
+        );
+        assert!(
+            !vault.read_sync_state().expect("sync state").objects.contains_key(&object_id),
+            "{name}: nothing was queued for sync"
+        );
+        assert!(
+            !vault.team_shares_object(TEAM, &object_id).expect("team"),
+            "{name}: no refresher was designated for it"
+        );
+    }
 }

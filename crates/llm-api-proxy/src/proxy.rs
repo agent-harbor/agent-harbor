@@ -2372,6 +2372,22 @@ impl LlmApiProxy {
             None => None,
         };
         let recorder = AccountLimitRecorder::for_session(binding.as_ref(), settings.agent);
+        // AL26: the recorder of a prepared session reports breakage over the
+        // daemon's outbox route when the launcher handed the coordinates,
+        // which it does only while the consent gate is on (AL22's capture
+        // wrapper rule; this process runs outside every sandbox). The
+        // reporter stops when the launch's token is revoked, and its poster
+        // ends with the recorder.
+        let recorder = recorder.map(|recorder| {
+            match binding
+                .as_ref()
+                .and_then(|binding| binding.breakage_outbox.as_ref())
+                .and_then(crate::breakage_outbox::BreakageOutboxCoordinates::reporter)
+            {
+                Some(reporter) => recorder.with_breakage(reporter),
+                None => recorder,
+            }
+        });
         let windows = AccountLimitWindows::for_session(binding.as_ref(), settings.agent);
         self.install_session_rate_limits(api_key, settings.policy(), binding, ledger)
             .await?;
@@ -3520,6 +3536,13 @@ impl LlmApiProxy {
         windows
             .exhausted_window(&account, i64::try_from(now_ms).unwrap_or(i64::MAX))
             .await
+    }
+
+    /// The limit recorder a prepared session's responses are recorded with
+    /// (Account Limits Dashboard AL2, AL26), when it has one: what the
+    /// response path uses, for diagnostics and tests.
+    pub async fn session_limit_recorder(&self, api_key: &str) -> Option<Arc<AccountLimitRecorder>> {
+        self.limit_recorders.read().await.get(api_key).cloned()
     }
 
     /// The session's limit-header recorder and the account its next request

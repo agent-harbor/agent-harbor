@@ -145,6 +145,15 @@ pub fn directory_exposure(
             exposure.hidden.push(directory.path.clone());
         }
     }
+    // SDS9: the exports and local stores the history adapters read hold the
+    // same history the daemon serves through the governed path; no grant
+    // exposes them, so every session has them hidden.
+    for path in policy.history_accounts().local_paths() {
+        let path = path.to_path_buf();
+        if !exposure.hidden.contains(&path) {
+            exposure.hidden.push(path);
+        }
+    }
     Ok(exposure)
 }
 
@@ -309,9 +318,40 @@ mod tests {
             directory_exposure(&policy, &["directory:finance".to_string()], &[]).is_err(),
             "a missing directory is not exposed"
         );
-        for bad in [Some("not json"), Some(r#"["endpoint:db"]"#)] {
+        for bad in [
+            Some("not json"),
+            Some(r#"["endpoint:Db"]"#),
+            Some(r#"["mail"]"#),
+        ] {
             assert!(launch_grant(&[], bad).is_err(), "{bad:?}");
         }
         assert!(launch_grant(&["email:".to_string()], None).is_err());
+    }
+
+    /// SDS9: the exports and local stores the history adapters read are
+    /// hidden from every session, granted or not; an API account has no
+    /// path to hide.
+    #[test]
+    fn history_account_paths_are_always_hidden() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let export = root.path().join("wa-export");
+        let store = root.path().join("chat.db");
+        let layer = serde_json::json!({"history-accounts": {
+            "family": {"platform": "whatsapp-export", "path": export.to_string_lossy(),
+                       "account": "fixture-phone"},
+            "texts": {"platform": "apple-messages", "path": store.to_string_lossy(),
+                      "account": "fixture-phone"},
+            "work": {"platform": "slack", "credential": "vault:work-slack"}
+        }});
+        let policy = DataAccessPolicy::from_resolved(&layer).expect("policy");
+        for grant in [Vec::new(), vec!["messages".to_string()]] {
+            let exposure = directory_exposure(&policy, &grant, &[]).expect("exposure");
+            assert_eq!(
+                exposure.hidden,
+                vec![export.clone(), store.clone()],
+                "{grant:?}"
+            );
+            assert!(!exposure.grants_any());
+        }
     }
 }

@@ -175,6 +175,7 @@ fn mac(store: Arc<dyn CaKeyStore>) -> Fixture {
         state_dir: temp.path().join("llm-proxy"),
         remote: None,
         serve_remote_dir: None,
+        systemd_credential: None,
     };
     Fixture {
         _temp: temp,
@@ -313,7 +314,20 @@ fn health_reports_a_file_key_on_linux_without_a_secret_service() {
     );
     let serve = check_of(&report, CaRole::ServeRemote);
     assert_eq!(serve.key_storage, KeyStorage::File);
-    assert!(any_problem(serve, "no OS secret store"), "{serve:?}");
+    assert!(
+        any_problem(serve, "the OS secret store is not available"),
+        "{serve:?}"
+    );
+    // Decision Q52: the entry names the cause (here the store's own reason),
+    // so a build without the Secret Service is told apart from a host
+    // without one.
+    assert!(
+        any_problem(
+            serve,
+            "(the Secret Service is not available on this host: no store exists on this host)"
+        ),
+        "{serve:?}"
+    );
 }
 
 #[test]
@@ -883,4 +897,167 @@ fn sha1_for_delete_certificate_is_uppercase_hex() {
     let sha1 = super::system_trust::sha1_hex(&der);
     assert_eq!(sha1.len(), 40);
     assert!(sha1.chars().all(|c| c.is_ascii_digit() || c.is_ascii_uppercase()));
+}
+
+// ---- A headless Linux proxy host: the systemd credential (Q62) -----------
+
+/// A Linux proxy host without a Secret Service (a headless host).
+fn headless_linux() -> Fixture {
+    let mut fixture = mac(Arc::new(KeyringCaKeyStore::new(
+        KeyringSource::Absent,
+        "the Secret Service",
+    )));
+    fixture.ctx.platform = CustodyPlatform::Linux;
+    fixture.ctx.system_trust = None;
+    fixture
+}
+
+/// What `serve-remote` does when its unit loads the credential: it reads
+/// the key from the credentials directory and records the source. The
+/// credentials directory is a temporary stand-in for the one the service
+/// manager creates (`0700`, the key at `0400`).
+#[cfg(unix)]
+fn serve_remote_loads_from_a_credential(
+    fixture: &Fixture,
+    dir: &std::path::Path,
+) -> ah_proxy_ca_custody::SystemdCredential {
+    use std::os::unix::fs::PermissionsExt as _;
+    let key = std::fs::read_to_string(dir.join("ca-key.pem")).expect("key file");
+    let credentials = fixture._temp.path().join("credentials");
+    std::fs::create_dir_all(&credentials).expect("mkdir");
+    std::fs::set_permissions(&credentials, std::fs::Permissions::from_mode(0o700)).expect("chmod");
+    let credential = ah_proxy_ca_custody::SystemdCredential::in_dir(&credentials);
+    std::fs::write(credential.path(), key).expect("write credential");
+    std::fs::set_permissions(credential.path(), std::fs::Permissions::from_mode(0o400))
+        .expect("chmod");
+    let state = CaStateDir::new(dir).with_systemd_credential(Some(credential.clone()));
+    let ca = state.load(&localhost()).expect("loads from the credential");
+    assert_eq!(
+        ca.key_source(),
+        llm_api_proxy::remote::KeySource::SystemdCredential
+    );
+    state.record_key_source(&ca).expect("record");
+    credential
+}
+
+/// The key in the credential, the file gone: the entry passes and says
+/// where the key is.
+#[cfg(unix)]
+#[test]
+#[serial_test::parallel(env)]
+fn health_reports_a_key_in_a_systemd_credential() {
+    let mut fixture = headless_linux();
+    let dir = legacy_serve_remote(&mut fixture);
+    serve_remote_loads_from_a_credential(&fixture, &dir);
+
+    let report = checks(&fixture.ctx, &inspect(&fixture.ctx));
+    let serve = check_of(&report, CaRole::ServeRemote);
+    assert_eq!(serve.key_storage, KeyStorage::File, "the file copy remains");
+    assert!(
+        any_problem(serve, "systemd credential agent-harbor.llm-proxy-ca-key"),
+        "{serve:?}"
+    );
+    assert!(any_problem(serve, "a copy remains"), "{serve:?}");
+
+    std::fs::remove_file(dir.join("ca-key.pem")).expect("remove the file");
+    let report = checks(&fixture.ctx, &inspect(&fixture.ctx));
+    let serve = check_of(&report, CaRole::ServeRemote);
+    assert_eq!(serve.key_storage, KeyStorage::SystemdCredential);
+    assert!(serve.passes(), "{serve:?}");
+    let human = super::format_human(&report);
+    assert!(human.contains("key in a systemd credential"), "{human}");
+    let json = serde_json::to_value(serve).expect("json");
+    assert_eq!(json["key_storage"], "systemd-credential");
+}
+
+/// On a headless host the file key cannot move into an OS store; the entry
+/// and the repair name the systemd credential instead.
+#[tokio::test]
+#[serial_test::parallel(env)]
+async fn a_headless_host_is_pointed_at_the_systemd_credential() {
+    let mut fixture = headless_linux();
+    legacy_serve_remote(&mut fixture);
+    let report = checks(&fixture.ctx, &inspect(&fixture.ctx));
+    let serve = check_of(&report, CaRole::ServeRemote);
+    assert!(any_problem(serve, "decision Q62"), "{serve:?}");
+
+    let mut operator = Operator::yes_to_all();
+    let report = repair(&fixture.ctx, &mut operator, Mode::Apply).await;
+    assert!(operator.asked.is_empty(), "nothing can be done here");
+    let change = &report.changes[0];
+    assert_eq!(change.action, Action::MoveKeyToOsStore);
+    assert_eq!(change.outcome, Outcome::Skipped);
+    let detail = change.detail.as_deref().unwrap_or_default();
+    assert!(
+        detail.contains(
+            "systemd-creds encrypt --with-key=host+tpm2 --name=agent-harbor.llm-proxy-ca-key"
+        ) && detail.contains("LoadCredentialEncrypted=agent-harbor.llm-proxy-ca-key:"),
+        "{detail}"
+    );
+}
+
+/// Migration: once `serve-remote` has loaded the key from the credential,
+/// its record alone does not delete the key file (the repair names the
+/// command that reads the credential instead); run with the credential
+/// readable, the repair deletes the file after the operator confirms,
+/// without an OS store, and declining keeps it.
+#[cfg(unix)]
+#[tokio::test]
+#[serial_test::parallel(env)]
+async fn the_key_file_is_deleted_once_the_credential_holds_the_key() {
+    let mut fixture = headless_linux();
+    let dir = legacy_serve_remote(&mut fixture);
+    let credential = serve_remote_loads_from_a_credential(&fixture, &dir);
+
+    // Outside the credential's context: only the record.
+    let mut outside = Operator::yes_to_all();
+    let report = repair(&fixture.ctx, &mut outside, Mode::Apply).await;
+    assert!(
+        outside.asked.is_empty(),
+        "nothing is proposed on the record alone"
+    );
+    assert!(
+        dir.join("ca-key.pem").exists(),
+        "the record alone deletes nothing"
+    );
+    let change = &report.changes[0];
+    assert_eq!(change.action, Action::DeleteKeyFile);
+    assert_eq!(change.outcome, Outcome::Skipped);
+    let detail = change.detail.as_deref().unwrap_or_default();
+    assert!(
+        detail.contains("systemd-run --pty")
+            && detail.contains("LoadCredentialEncrypted=agent-harbor.llm-proxy-ca-key:")
+            && detail.contains("health fix-proxy-trust --proxy-state-dir"),
+        "{detail}"
+    );
+    assert_eq!(report.exit_code(), 1);
+
+    // Inside it: the credential is read.
+    fixture.ctx.systemd_credential = Some(credential);
+    let mut declining = Operator::yes_to_all().answering(Action::DeleteKeyFile, false);
+    let report = repair(&fixture.ctx, &mut declining, Mode::Apply).await;
+    assert_eq!(declining.asked, vec![Action::DeleteKeyFile]);
+    assert!(
+        dir.join("ca-key.pem").exists(),
+        "a declined deletion keeps the file"
+    );
+    assert_eq!(report.exit_code(), 1);
+
+    let mut operator = Operator::yes_to_all();
+    let report = repair(&fixture.ctx, &mut operator, Mode::Apply).await;
+    assert_eq!(operator.asked, vec![Action::DeleteKeyFile]);
+    assert!(
+        operator.said.iter().any(|line| line.contains(
+            "the systemd credential agent-harbor.llm-proxy-ca-key holds the identical key"
+        )),
+        "{:?}",
+        operator.said
+    );
+    assert_eq!(report.changes[0].outcome, Outcome::Done);
+    assert!(!dir.join("ca-key.pem").exists());
+    assert_eq!(report.exit_code(), 0, "{:?}", report.checks);
+    assert_eq!(
+        check_of(&report.checks, CaRole::ServeRemote).key_storage,
+        KeyStorage::SystemdCredential
+    );
 }

@@ -60,6 +60,14 @@ the explanation only when nothing but known-not-entitled accounts remain. A host
 
 Serves: RLP-AREQ1, RAR-AREQ4, RAR-AREQ6.
 
+> ☐ **Proposed** (2026-10-26, Q86 of
+> [Vault-Account-Credentials-Operations.md](Vault-Account-Credentials-Operations.md#selection-and-limits-per-account-q86)):
+> when an account has credentials on several devices, the limit book also
+> reads the merged limits of the other devices (the custodian's sync writes
+> them for the proxy), live load counts the sessions every device reports for
+> the account, and switching and wait-out never treat another credential of
+> the same account as an alternate. Affinity stays to the account.
+
 In order; the first that applies wins:
 
 1. **A named account** (`account`). It must exist in the proxy host's
@@ -117,6 +125,15 @@ In order; the first that applies wins:
    off or limited, the least-loaded permitted active account is bound
    (ties: preference tier, then name), reason `load_fallback`. Load never
    refuses a session, as locally (`PolicyFallbackMostRecentlyUsed`).
+
+🚧 Proposed, pending operator: banked reset credits (Codex) add no step to this order. A reset-backed
+depleted account is supply for the planner and a candidate only after a claim completed
+([Credentials-Management.md § Banked reset credits](Credentials-Management.md#mas-reset-credits)). A claim
+is never traffic of a capture session (the capture allow-list refuses the reset-credit endpoints,
+[LLM-Request-Capture.md](LLM-Request-Capture.md)); it is a call of the account's **claim owner** (the
+planner owner), so a proxy host that holds the credential of an account whose claim owner is elsewhere
+only proposes a claim and never calls the consume endpoint (`MAS-INV24`, gap G1 double-claim race). The
+host's usage reads are passive: they never send the reserve header (`MAS-INV22`).
 
 An account chosen by steps 2-5 whose credential cannot be presented
 (a rotating login this host does not hold, an unsupported payload) is set

@@ -15,8 +15,6 @@
 //! `ah-sudo-broker` binary and a fake `sudo` injected via `AH_SUDO_REAL_SUDO`
 //! so no privilege is required.
 
-use std::io::Write;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 use ah_cli::agent::network::DomainSettings;
@@ -58,11 +56,7 @@ done
 [[ $# -eq 0 ]] && exit 0
 exec "$@"
 "#;
-    {
-        let mut f = std::fs::File::create(&path).unwrap();
-        f.write_all(script.as_bytes()).unwrap();
-    }
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    ah_test_process_tree::write_executable(&path, script).unwrap();
     path
 }
 

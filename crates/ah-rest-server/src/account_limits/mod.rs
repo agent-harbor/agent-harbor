@@ -11,7 +11,36 @@
 //!   never does.
 //! * [`settings`]: where the scheduler re-reads `[credentials.account-limits]`
 //!   on every tick.
+//! * [`breakage`]: the scheduler's breakage reporting into the daemon's
+//!   outbox (milestone AL22).
+//! * [`agent_output`]: the passive agent-output collector, the session
+//!   output subscriber that records the agents' limit messages in a device
+//!   daemon (milestone AL19b).
+//! * [`retention`]: the timer that prunes the history to the retention
+//!   tiers on every open server (milestone AL18).
 
+pub mod agent_output;
+pub mod breakage;
 pub mod manual;
+pub mod retention;
 pub mod scheduler;
 pub mod settings;
+pub mod sync;
+
+/// Whether `error` says this server's database login cannot reach the
+/// account-limit tables at all: PostgreSQL `insufficient_privilege` (42501)
+/// or `undefined_table` (42P01), SQLSTATE codes of
+/// <https://www.postgresql.org/docs/current/errcodes-appendix.html>.
+///
+/// A hosted server's logins hold no grant on these tables, which are unserved
+/// there (`ah-migrate`'s `UNSERVED_TENANT_TABLES`, and
+/// `specs/Hosted-Tenant-Isolation.md`): every later attempt fails the same,
+/// so a caller stops asking (an executor gateway answers `unavailable`, AL17;
+/// the retention timer stops, AL18) instead of retrying and logging each
+/// time.
+pub fn login_cannot_reach_tables(error: &ah_local_db::Error) -> bool {
+    let ah_local_db::Error::Database(sqlx::Error::Database(database)) = error else {
+        return false;
+    };
+    matches!(database.code().as_deref(), Some("42501" | "42P01"))
+}

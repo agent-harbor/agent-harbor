@@ -516,6 +516,8 @@ pub const AGENT_CREDENTIAL_ENV_VARS: &[&str] = &[
     "OPENAI_API_KEY",
     "OPENAI_API_KEY_FILE",
     "OPENCODE_API_KEY",
+    // Goose's OpenRouter provider (G9, decision Q53).
+    "OPENROUTER_API_KEY",
     "QWEN_API_KEY",
     "XAI_API_KEY",
     // `ah-cli`'s `agent::start::CREDENTIALS_STORAGE_OVERRIDE_ENV`: points a
@@ -544,6 +546,8 @@ pub fn preserved_credential_env_vars(agent_name: &str) -> Vec<&'static str> {
             "GOOSE_GEMINI_API_KEY",
             "GOOSE_OPENROUTER_API_KEY",
             "GOOSE_PROVIDER__API_KEY",
+            "XAI_API_KEY",
+            "OPENROUTER_API_KEY",
         ],
         "opencode" => &["GOOGLE_API_KEY", "GEMINI_API_KEY"],
         "qwen" => &["QWEN_API_KEY"],

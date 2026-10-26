@@ -23,6 +23,7 @@
 //! key from the hosted JWT secret; local/test deployments use ephemeral
 //! identity. See the per-module docs for each verification contract.
 
+pub mod account_limits;
 pub mod iid;
 pub mod persistent;
 pub mod pickup;

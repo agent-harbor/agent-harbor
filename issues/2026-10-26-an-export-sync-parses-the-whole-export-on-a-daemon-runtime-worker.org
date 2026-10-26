@@ -1,0 +1,38 @@
+#+TITLE: An export sync parses the whole export on a daemon runtime worker
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-26
+  :observed_in: agent-harbor, SDS9 review (code reading of =crates/ah-history-adapters/src/exports/mod.rs=; not reproduced by a test)
+  :area: crates/ah-history-adapters/src/exports/mod.rs (=ExportAdapter::fetch_page=, =ExportAdapter::parsed=), crates/ah-rest-server/src/handlers/history.rs (=post_sync=)
+  :END:
+
+* Observed
+
+  =ExportAdapter::fetch_page= is an =async fn= that calls the parser
+  synchronously: it reads every file of the export (each up to
+  =MAX_EXPORT_FILE_BYTES=, 512 MiB, an export up to =MAX_EXPORT_FILES= files)
+  and parses it into memory before it returns the first page. It runs inside
+  the =POST /api/v1/history/sync= handler's task, so a large Slack or Telegram
+  export holds one of the daemon's runtime worker threads for as long as the
+  parse takes, and the export's whole parsed form stays in memory for the
+  adapter's lifetime (its cache). The per-file bound exists; there is no bound
+  on the bytes of one export in all.
+
+* Expected
+
+  =specs/Sensitive-Data-Sources.md= § "History adapters as implemented
+  (SDS9)" ("Exports refuse symbolic links and files above 512 MiB") and the
+  SDS9 review's bound rule: hostile or merely large input must not exhaust
+  the daemon's time or memory, and a sync must not stall the daemon's other
+  requests.
+
+* Suggested direction
+
+  Run the parse on the blocking pool (=tokio::task::spawn_blocking=, with the
+  adapter's state behind an =Arc=), bound an export's total bytes (a
+  =MAX_EXPORT_BYTES= checked as files are read), and parse per conversation
+  directory where the layout allows (Slack, Discord) instead of the whole
+  export at once. SDS11's background scheduling makes this more pressing:
+  it will run syncs while sessions use the daemon.

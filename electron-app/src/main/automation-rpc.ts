@@ -97,20 +97,11 @@ import {
   type LoginStatus,
 } from './browser-automation/adapters';
 import {
+  AccountIdUnavailableError,
   BackfillListingError,
   BackfillNotAuthenticatedError,
-  backfillChatGpt,
-  backfillClaude,
-  backfillGrok,
-  backfillThroughPage,
   type BackfillContext,
-  type BackfillFailure,
-  type BackfillResult,
-  type BackfillThread,
-  type DiscoveredThread,
   MAX_REQUEST_SPACING_MS,
-  type ListingSource,
-  type ThrottleStop,
   fetchConversationReads,
   listEnvelopePage,
   SyncSession,
@@ -178,6 +169,14 @@ export enum JsonRpcErrorCode {
    * (specs/Encrypted-Chat-History-Database.md §6.5 "Reasons").
    */
   BrowserUnavailable = -32006,
+  /**
+   * A chat-history sync session could not establish a valid provider
+   * account id. `data` is `{ check, provider }`, `check` naming the failed
+   * check (`AccountIdCheck` in chat-history/backfill.ts;
+   * specs/Chat-History-Sync-State.md §4.1.1, §4.1.2). Equal to
+   * `ACCOUNT_ID_UNAVAILABLE_CODE`, which the error carries.
+   */
+  AccountIdUnavailable = -32007,
 }
 
 /**
@@ -741,7 +740,6 @@ export class AutomationRpcServer {
       ['awaitLogin', this.handleAwaitLogin.bind(this)],
       ['listThreads', this.handleListThreads.bind(this)],
       ['getThread', this.handleGetThread.bind(this)],
-      ['backfillThreads', this.handleBackfillThreads.bind(this)],
       ['listConversationEnvelopes', this.handleListConversationEnvelopes.bind(this)],
       ['fetchConversations', this.handleFetchConversations.bind(this)],
       ['setupBrowserOpen', params => this.runSetupCall(() => this.setupBrowsers.open(params))],
@@ -1604,106 +1602,10 @@ export class AutomationRpcServer {
   }
 
   /**
-   * Backfill conversation threads and their full turn history for a `(provider, profile)`
-   * within a SINGLE authenticated browser window.
-   */
-  private async handleBackfillThreads(params: unknown): Promise<{
-    provider: string;
-    accountEmail?: string;
-    username?: string;
-    discoveredThreads: DiscoveredThread[];
-    threads: BackfillThread[];
-    /** Listed conversations this call could not read (see backfill.ts). */
-    failures: BackfillFailure[];
-    throttledCount: number;
-    /** Listed conversations left unread because the call stopped early (§6.6). */
-    deferred: string[];
-    throttleStop?: ThrottleStop;
-    listingSource: ListingSource;
-  }> {
-    const startedAt = Date.now();
-    const req = this.validateBackfillThreadsRequest(params);
-    const timeoutMs = Math.max(30000, (req.timeout ?? 600) * 1000);
-    // No wait may cross this, so the call returns before the CLI's timeout
-    // for it: the reserve covers one request's own timeout and the reply.
-    const deadlineMs = startedAt + timeoutMs - Math.min(45_000, Math.floor(timeoutMs / 3));
-    const maxThreads = req.limit !== undefined && req.limit > 0 ? req.limit : 2000;
-    const skipSet = new Set<string>(req.skipSessionIds ?? []);
-    const adapter = this.createAdapter(req.provider);
-
-    const { instance, page } = await this.openBackfillPage(req, timeoutMs);
-
-    try {
-      const frame = page.mainFrame();
-
-      const authInfo = await this.requireAuthenticated(
-        adapter,
-        frame,
-        req.provider,
-        req.profilePath,
-      );
-      const labelEmail = emailInLoginLabel(authInfo.username);
-
-      const ctx: BackfillContext = {
-        frame,
-        page,
-        adapter,
-        maxThreads,
-        skip: skipSet,
-        checkLogin: () => this.pollLoginStatus(adapter, frame),
-        log: line => this.stdio.writeDiagnostic(line),
-        requestSpacingMs: req.requestSpacingMs,
-        throttledEarlier: req.throttledEarlier,
-        deadlineMs,
-      };
-      let result: BackfillResult;
-      try {
-        switch (req.provider) {
-          case 'chatgpt':
-            result = await backfillChatGpt(ctx);
-            break;
-          case 'claude':
-            result = await backfillClaude(ctx);
-            break;
-          case 'grok':
-            result = await backfillGrok(ctx);
-            break;
-          default:
-            result = await backfillThroughPage(ctx, req.provider);
-            break;
-        }
-      } catch (e) {
-        throw this.backfillRpcError(e, req.provider, frame, req.profilePath);
-      }
-      // §4.1.1: ChatGPT and Claude report only the session's email.
-      let accountEmail = reportedAccountEmail(req.provider, result.accountEmail, labelEmail);
-
-      // Gemini exposes the signed-in account only in the page chrome.
-      if (!accountEmail && req.provider === 'gemini') {
-        accountEmail = await this.geminiAccountEmailFromPage(frame);
-      }
-
-      return {
-        provider: req.provider,
-        accountEmail,
-        username: authInfo.username,
-        discoveredThreads: result.discovered,
-        threads: result.threads,
-        failures: result.failures,
-        throttledCount: result.throttledCount,
-        deferred: result.deferred,
-        throttleStop: result.throttleStop,
-        listingSource: result.listingSource,
-      };
-    } finally {
-      await this.closeBrowserInstanceById(instance.id).catch(() => undefined);
-    }
-  }
-
-  /**
-   * The JSON-RPC error of a failed backfill or sync call. The CLI decides
-   * the sweep outcome from the code (specs/Encrypted-Chat-History-Database.md
-   * §6.5): -32003 for a signed-out page, -32603 for a failed listing.
+   * The JSON-RPC error of a failed sync call. The CLI decides the sweep
+   * outcome from the code (specs/Encrypted-Chat-History-Database.md §6.5):
+   * -32003 for a signed-out page, -32007 for a session without a valid
+   * provider account id (with the failed check), -32603 for a failed listing.
    */
   private backfillRpcError(
     e: unknown,
@@ -1711,6 +1613,9 @@ export class AutomationRpcServer {
     frame: Frame,
     profilePath: string,
   ): unknown {
+    if (e instanceof AccountIdUnavailableError) {
+      return new RpcError(JsonRpcErrorCode.AccountIdUnavailable, e.message, e.data);
+    }
     if (e instanceof BackfillNotAuthenticatedError) {
       return new RpcError(
         JsonRpcErrorCode.AuthenticationFailed,
@@ -1725,26 +1630,6 @@ export class AutomationRpcServer {
       });
     }
     return e;
-  }
-
-  /** Gemini exposes the signed-in account only in the page chrome. */
-  private async geminiAccountEmailFromPage(frame: Frame): Promise<string | undefined> {
-    return frame
-      .evaluate(() => {
-        const emailRegex = /[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/;
-        // The account control's tag has changed across UI revisions
-        // (<button>, then <a>), so match the label on any element.
-        const candidates = Array.from(
-          document.querySelectorAll('[aria-label*="Google Account"], [data-email]'),
-        );
-        for (const el of candidates) {
-          const attr = el.getAttribute('data-email') || el.getAttribute('aria-label') || '';
-          const m = attr.match(emailRegex);
-          if (m) return m[0].toLowerCase();
-        }
-        return undefined;
-      })
-      .catch(() => undefined);
   }
 
   /**
@@ -1833,19 +1718,15 @@ export class AutomationRpcServer {
         frame,
         page,
         adapter,
-        // The sync never cuts a listing or a read batch at a count (§5.6).
-        maxThreads: Number.MAX_SAFE_INTEGER,
-        skip: new Set<string>(),
         checkLogin: () => this.pollLoginStatus(adapter, frame),
         log: line => this.stdio.writeDiagnostic(line),
         requestSpacingMs: req.requestSpacingMs,
         throttledEarlier: req.throttledEarlier,
       };
       const session = new SyncSession(ctx, req.provider);
+      // Grok's email label when its session reports none (§4.1.2); the
+      // other providers' labels come from the session or the page.
       session.loginEmail = emailInLoginLabel(authInfo.username);
-      if (!session.loginEmail && req.provider === 'gemini') {
-        session.loginEmail = await this.geminiAccountEmailFromPage(frame);
-      }
       return { instanceId: instance.id, session };
     } catch (e) {
       await this.closeBrowserInstanceById(instance.id).catch(() => undefined);
@@ -1853,7 +1734,7 @@ export class AutomationRpcServer {
     }
   }
 
-  /** The time budget of one sync request (as `backfillThreads` computes it, §6.6). */
+  /** The time budget of one sync request (§6.6): no wait may cross `deadlineMs`. */
   private static syncRequestBudget(timeoutSecs: number | undefined): {
     timeoutMs: number;
     deadlineMs: number;
@@ -1884,15 +1765,7 @@ export class AutomationRpcServer {
         archived: req.archived,
         pageCursor: req.pageCursor,
       });
-      return {
-        provider: req.provider,
-        ...page,
-        accountEmail: reportedAccountEmail(
-          req.provider,
-          page.accountEmail,
-          host.session.loginEmail,
-        ),
-      };
+      return { provider: req.provider, ...page };
     } catch (e) {
       throw this.backfillRpcError(e, req.provider, host.session.ctx.frame, req.profilePath);
     }
@@ -2027,34 +1900,6 @@ export class AutomationRpcServer {
       };
     });
     return { ...base, ...this.validatePacingParams(obj), items };
-  }
-
-  private validateBackfillThreadsRequest(params: unknown): {
-    provider: ProviderType;
-    profilePath: string;
-    limit?: number;
-    skipSessionIds?: string[];
-    timeout?: number;
-    requestSpacingMs?: number;
-    throttledEarlier?: boolean;
-  } {
-    const base = this.validateThreadsRequest(params, 'backfillThreads', false);
-    const obj = params as Record<string, unknown>;
-    let skipSessionIds: string[] | undefined;
-    if (obj.skipSessionIds !== undefined) {
-      if (
-        !Array.isArray(obj.skipSessionIds) ||
-        !obj.skipSessionIds.every(item => typeof item === 'string')
-      ) {
-        throw new RpcError(
-          JsonRpcErrorCode.InvalidParams,
-          'skipSessionIds must be an array of strings',
-        );
-      }
-      skipSessionIds = obj.skipSessionIds as string[];
-    }
-    // §6.6: the least time between two request starts, in milliseconds.
-    return { ...base, skipSessionIds, ...this.validatePacingParams(obj) };
   }
 
   /**
@@ -5464,24 +5309,6 @@ export function signInAdvice(
   return `Run 'ah browser-profiles import-cookies --profile ${profile}' to import a signed-in session from a browser.`;
 }
 
-/**
- * Providers whose account email comes only from the provider session
- * (`user.email`, `account.email_address`), never from the login label, which
- * for Claude is the free text of the user menu
- * (specs/Chat-History-Sync-State.md §4.1.1).
- */
-const SESSION_EMAIL_PROVIDERS: ReadonlySet<string> = new Set(['chatgpt', 'claude']);
-
-/** The account email a backfill answer reports: the session's, else (Gemini, Grok) the label's. */
-function reportedAccountEmail(
-  provider: string,
-  sessionEmail: string | undefined,
-  labelEmail: string | undefined,
-): string | undefined {
-  if (sessionEmail) return sessionEmail;
-  return SESSION_EMAIL_PROVIDERS.has(provider) ? undefined : labelEmail;
-}
-
 /** Where opening a backfill browser was when it failed (-32006 `stage`). */
 type BrowserStage = 'launch' | 'attach' | 'page-load';
 
@@ -5736,7 +5563,7 @@ export async function startAutomationRpcServer(
 }
 
 /**
- * The errors a failed backfill listing raises, mapped to the JSON-RPC answer
+ * The errors a failed sync request raises, mapped to the JSON-RPC answer
  * by `backfillRpcError`; exported so the host's tests can raise them.
  */
-export { BackfillNotAuthenticatedError, BackfillListingError };
+export { AccountIdUnavailableError, BackfillNotAuthenticatedError, BackfillListingError };

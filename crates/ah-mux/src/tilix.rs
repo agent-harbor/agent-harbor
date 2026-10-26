@@ -72,11 +72,9 @@ impl TilixMultiplexer {
 
     fn program_is_available(program: &OsStr) -> bool {
         debug!("Checking Tilix availability");
-        let available = Command::new(program)
-            .arg("--version")
-            .output()
-            .map(|output| output.status.success())
-            .unwrap_or(false);
+        let mut probe = Command::new(program);
+        probe.arg("--version");
+        let available = crate::utils::probe_succeeds(probe);
         debug!("Tilix availability: {}", available);
         available
     }
@@ -130,22 +128,20 @@ impl Multiplexer for TilixMultiplexer {
     fn version(&self) -> Option<String> {
         // Run tilix --version to get version
         // Output is like "Tilix 1.9.5" or similar
-        std::process::Command::new("tilix")
-            .arg("--version")
-            .output()
-            .ok()
-            .and_then(|output| {
-                if output.status.success() {
-                    let version_str = String::from_utf8_lossy(&output.stdout);
-                    // Extract version number from output like "Tilix X.Y.Z"
-                    version_str
-                        .split_whitespace()
-                        .find(|s| s.chars().next().is_some_and(|c| c.is_numeric()))
-                        .map(|s| s.to_string())
-                } else {
-                    None
-                }
-            })
+        let mut probe = std::process::Command::new("tilix");
+        probe.arg("--version");
+        crate::utils::probe_output(probe).and_then(|output| {
+            if output.status.success() {
+                let version_str = String::from_utf8_lossy(&output.stdout);
+                // Extract version number from output like "Tilix X.Y.Z"
+                version_str
+                    .split_whitespace()
+                    .find(|s| s.chars().next().is_some_and(|c| c.is_numeric()))
+                    .map(|s| s.to_string())
+            } else {
+                None
+            }
+        })
     }
 
     #[instrument(skip(opts))]

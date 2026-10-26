@@ -135,6 +135,9 @@ pub mod grok_session;
 // Production SessionForker writer registration
 pub mod session_writer_registry;
 
+// Which import mode each agent's session writer provides for an AHR
+pub mod ahr_import;
+
 // AntiGravity session writer
 pub mod agy_session;
 // Public re-exports
@@ -223,6 +226,10 @@ pub mod session_live_state;
 // Agent Harbor's own test sessions in real native stores
 // (specs/Fleet-Session-Archive.md §6, §7)
 pub mod session_pollution;
+
+// Whether a live process owns a native session, before it is resumed in place
+// (specs/Fleet-Session-Archive.md §5, FSA7b)
+pub mod native_session_owner;
 
 // Agent implementations (feature-gated)
 #[cfg(feature = "acp")]
@@ -401,7 +408,7 @@ pub use message_detector_integration::{
 pub use session_watchers::{
     ClaudeCodeSessionWatcher, CodexSessionWatcher, CopilotSessionWatcher, GooseSessionWatcher,
     IncrementalJsonlParser, SessionEntryType, SessionFileEvent, SessionFileWatcher,
-    SessionWatcherError, SessionWatcherResult, content_hash, create_watcher_for_path,
+    SessionWatcherError, SessionWatcherResult, WatchStart, content_hash, create_watcher_for_path,
     infer_agent_type_from_path,
 };
 
@@ -411,7 +418,7 @@ pub use session_watchers::recorder_ingest::{
     NativeSessionWatchPlan, agent_has_recorder_session_watcher,
     native_session_file_event_to_api_event, native_session_file_matches_launch_filters,
     native_session_file_matching_metadata, prepare_recorder_session_watcher,
-    spawn_recorder_session_watcher,
+    prepare_recorder_session_watcher_resuming, spawn_recorder_session_watcher,
 };
 
 // Convenience constructors for each agent

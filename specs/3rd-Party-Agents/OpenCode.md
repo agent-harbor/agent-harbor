@@ -278,6 +278,38 @@ Implemented for gap G5 of [Remote-LLM-Proxy-Coverage.md](../Remote-LLM-Proxy-Cov
   and `OPENCODE_DISABLE_SHARE`; `OPENCODE_DISABLE_DEFAULT_PLUGINS` must not be set, because it also
   disables the ChatGPT (`CodexAuthPlugin`) and SuperGrok plugins.
 
+### Credential switching
+
+Cross-agent design, methods M1-M6 and the decision rules: [Credential-Switching.md](Credential-Switching.md) (ACS-AREQ1); protocol and record format: [Credential-Switching-Measurement.md](Credential-Switching-Measurement.md).
+
+**Native login rewritten:** `~/.local/share/opencode/auth.json` (`openai`, `type: oauth`, the ChatGPT login). **Routing:** `HTTPS_PROXY` + `NODE_EXTRA_CA_CERTS`. **Sessions:** `opencode run` and the TUI. OpenCode sends a title request beside the turn; the probe answers it and holds the turn's own request.
+
+Measured with `just probe-agent-credential-switch-versions` (every pinned version) and `just probe-agent-credential-switch-methods` (the default version and the versions installed on the measuring host); records in `agent-credential-switching/opencode.jsonl`. Cells: the account the retries carried (`B` = the new login; "kept A (n retries)" = every retry carried the old one), or for _next turn_ the account of the session's next turn after the switch; "turn failed" when the agent gave up the turn; in parentheses what else the run showed (a refresh grant, a revocation). Faults are the agent's retryable status, `401`, and none (next turn).
+
+| Versions         | native-file, 503   | native-file, 401       | native-file, next turn |
+| ---------------- | ------------------ | ---------------------- | ---------------------- |
+| 1.14.31 – 1.19.0 | B on the 1st retry | no retry (turn failed) | B                      |
+
+| Versions | second-session-login, 503 | second-session-login, 401 | second-session-login, next turn | ui-login, 503          | ui-login, 401          |
+| -------- | ------------------------- | ------------------------- | ------------------------------- | ---------------------- | ---------------------- |
+| 1.14.31  | B on the 1st retry        | no retry (turn failed)    | B                               | no retry (turn failed) | no retry (turn failed) |
+| 1.18.31  | B on the 1st retry        | no retry (turn failed)    | B                               | no retry (turn failed) | no retry (turn failed) |
+| 1.19.0   | B on the 1st retry        | no retry (turn failed)    | B                               | no retry (turn failed) | no retry (turn failed) |
+
+Measured 2026-10-26.
+
+**What the runs show:**
+
+- OpenCode reads `auth.json` for every request, so the retry of a `503` already carries the new account, as does the next turn; only the `ChatGPT-Account-Id` header changes with it.
+- A `401` is not retried: the turn fails.
+- **Second-session login** (`opencode auth login`, OpenAI → "ChatGPT Pro/Plus (headless)", Codex's device-code endpoints): completes and writes `auth.json`; the running session's retry carries the new account.
+- **Programmatic:** the server's `PUT /auth/:id` writes the same `auth.json` the native-file switch rewrites.
+- **UI login** (`/connect` while the turn is pending): the dialog opens over the pending turn and the headless login completes, but the pending turn is not retried.
+
+**Selected strategy:** Every measured version: **M1** (rewrite the file, answer `503`).
+
+**Needs a real test account:** The ChatGPT device approval of the login methods.
+
 ### Agent Harbor Output Options Mapping
 
 OpenCode has partial support for different output modes.

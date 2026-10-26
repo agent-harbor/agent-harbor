@@ -2393,6 +2393,7 @@ mod tests {
                             preferred_accounts: Vec::new(),
                             device_id: None,
                             governing_data_sources: Vec::new(),
+                            breakage_outbox: None,
                         }),
                     )
                     .await

@@ -506,6 +506,24 @@ pub struct ServerConfig {
     /// memory only (`crate::data_access::step_up::StepUpFactorStore`).
     pub step_up_factors_path: Option<PathBuf>,
 
+    /// SDS10: where the endpoint brokers resolve an endpoint's credential
+    /// reference (`vault:<name>`). `None` uses the vault beside
+    /// [`ServerConfig::credential_registry`], unlocked with
+    /// `AH_VAULT_PASSPHRASE` or the OS keystore
+    /// (`crate::endpoint_brokers::VaultEndpointCredentials`); without either,
+    /// a launch granted an endpoint fails.
+    pub endpoint_credentials: Option<crate::endpoint_brokers::SharedEndpointCredentials>,
+
+    /// SDS9: the helper process that reads the Apple Messages store for its
+    /// history adapter (`ah history read-apple-messages`; the daemon never
+    /// opens that foreign database itself). `None` refuses an Apple Messages
+    /// account; the `ah` daemon names its own binary.
+    pub history_store_reader: Option<ah_history_adapters::apple_messages::HelperCommand>,
+
+    /// SDS10: how long an endpoint's dynamic operation waits for a human on
+    /// the Approval Bus before it is refused.
+    pub endpoint_approval_timeout: std::time::Duration,
+
     /// Event storage policy controlling how session events are persisted.
     ///
     /// - `AhrOnly`: Events in AHR files only (minimal storage)
@@ -543,6 +561,13 @@ pub struct ServerConfig {
     /// one the REST state carries. Empty by default: a server runs no
     /// scheduler, and its refresh routes answer `503`.
     pub account_limits_manual_refresh: crate::account_limits::manual::ManualRefresh,
+
+    /// The device daemon's server synchronization state (milestone AL16):
+    /// the sync worker publishes it, and `GET /api/v1/account-limits` and
+    /// its SSE stream serve it as `sync_status`. A shared handle, like
+    /// [`Self::account_limits_manual_refresh`]. Empty by default: a server
+    /// synchronizes with no one and serves no `sync_status`.
+    pub account_limits_sync: crate::account_limits::sync::SyncStatusHandle,
 
     /// The device daemon's breakage-report outbox (milestone BI5b,
     /// `specs/Breakage-Ingestion-API.md` § Architecture): the routes
@@ -1140,12 +1165,16 @@ impl Default for ServerConfig {
             sharing: SharingConfig::default(),
             chat_history_key_storage: ah_local_db::ChatHistoryKeyStorage::default(),
             data_access_policy: Default::default(),
+            endpoint_credentials: None,
+            history_store_reader: None,
+            endpoint_approval_timeout: crate::endpoint_brokers::DEFAULT_APPROVAL_TIMEOUT,
             step_up_factors_path: None,
             event_storage_policy: EventStoragePolicy::default(),
             recordings_dir: None,
             credential_registry: None,
             account_limits_device_id: None,
             account_limits_manual_refresh: Default::default(),
+            account_limits_sync: Default::default(),
             breakage_reports: None,
             rendezvous_url: None,
             workspace_root: None,

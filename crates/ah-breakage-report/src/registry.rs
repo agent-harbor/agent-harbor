@@ -106,8 +106,8 @@ const USAGE_BODY_PATHS: &[&str] = &["proxy_body", "provider_api"];
 
 /// The first subsystem (spec § Account limits handoff). The surfaces are
 /// added by the milestones that create their collectors (AL8, AL14, AL19,
-/// AL24 for AL13's pages), server first; the header parser has no variants
-/// and no surface.
+/// AL24 for AL13's pages, AL22 for the header table), server first; the
+/// header parser has no variants.
 pub const ACCOUNT_LIMITS: SubsystemSpec = SubsystemSpec {
     id: "account-limits",
     // `LimitProvider` spellings with `has_limit_source()` (every provider but
@@ -200,6 +200,32 @@ pub const ACCOUNT_LIMITS: SubsystemSpec = SubsystemSpec {
             collection_paths: AGENT_SCREEN_PATHS,
             variants: &["tui_model_usage_v1", "tui_model_no_usage_v1", "tui_auth_v1"],
         },
+        // The agents' limit messages, read passively from session output by
+        // the daemon (milestone AL19b; `ah_account_limits::text`, whose
+        // `MessageSurface::variant_ids` lists the same ids per surface). Only
+        // an anchored message that does not parse is reported.
+        SurfaceSpec {
+            id: "anthropic.claude_code_limit_message",
+            provider: "anthropic",
+            collection_paths: AGENT_SCREEN_PATHS,
+            variants: &["hit_your_limit_v1"],
+        },
+        SurfaceSpec {
+            id: "openai_chatgpt.codex_limit_message",
+            provider: "openai-chatgpt",
+            collection_paths: AGENT_SCREEN_PATHS,
+            variants: &[
+                "usage_limit_at_v2",
+                "usage_limit_in_v1",
+                "model_usage_limit_v1",
+            ],
+        },
+        SurfaceSpec {
+            id: "google_code_assist.gemini_cli_limit_message",
+            provider: "google-code-assist",
+            collection_paths: AGENT_SCREEN_PATHS,
+            variants: &["usage_limit_reached_v1"],
+        },
         // The browser collector's pages (milestones AL13 and AL24;
         // `ah_account_limits::browser_pages::BrowserService`, whose
         // `variant_ids` lists the same ids per surface): the in-page JSON
@@ -228,8 +254,61 @@ pub const ACCOUNT_LIMITS: SubsystemSpec = SubsystemSpec {
             collection_paths: BROWSER_PAGE_PATHS,
             variants: &["grok_json_v1"],
         },
+        // The proxy's limit-header table, one surface per header family it
+        // reads (milestone AL22; `ah_account_limits::HeaderFamily::surface`).
+        // The header parser has no variants: a header's name is its schema,
+        // so its reports name `unknown`.
+        SurfaceSpec {
+            id: "anthropic.ratelimit_unified_headers",
+            provider: "anthropic",
+            collection_paths: PROXY_HEADER_PATHS,
+            variants: &[],
+        },
+        SurfaceSpec {
+            id: "anthropic_api.ratelimit_headers",
+            provider: "anthropic-api",
+            collection_paths: PROXY_HEADER_PATHS,
+            variants: &[],
+        },
+        SurfaceSpec {
+            id: "openai_chatgpt.codex_headers",
+            provider: "openai-chatgpt",
+            collection_paths: PROXY_HEADER_PATHS,
+            variants: &[],
+        },
+        SurfaceSpec {
+            id: "openai_api.ratelimit_headers",
+            provider: "openai-api",
+            collection_paths: PROXY_HEADER_PATHS,
+            variants: &[],
+        },
+        // Milestone AL20: DeepSeek's and the Kimi platform's balances and
+        // Z.ai's Coding Plan quota (`UsageEndpoint::DeepSeekBalance`,
+        // `MoonshotBalance`, `ZaiQuotaLimit`). Appended, server first.
+        SurfaceSpec {
+            id: "deepseek.balance",
+            provider: "deepseek",
+            collection_paths: USAGE_BODY_PATHS,
+            variants: &["v1"],
+        },
+        SurfaceSpec {
+            id: "moonshot.balance",
+            provider: "moonshot",
+            collection_paths: USAGE_BODY_PATHS,
+            variants: &["v1"],
+        },
+        SurfaceSpec {
+            id: "zai.quota_limit",
+            provider: "zai",
+            collection_paths: USAGE_BODY_PATHS,
+            variants: &["v1"],
+        },
     ],
 };
+
+/// The header surfaces' collection path: the observations they yield carry
+/// `source = proxy_header` (milestone AL22).
+const PROXY_HEADER_PATHS: &[&str] = &["proxy_header"];
 
 /// The browser page surfaces' collection path: the observations they yield
 /// carry `source = browser_page` (milestone AL13).

@@ -160,6 +160,7 @@ fn make_daemon_closure(
                     fleet: None,
                     acp_sock: None,
                     task_manager_sock: None,
+                    build: None,
                 },
             )?;
             log.record("PID file published");
@@ -350,6 +351,7 @@ async fn stale_pid_replaces_file_and_spawns() {
         fleet: None,
         acp_sock: None,
         task_manager_sock: None,
+        build: None,
     };
     write_pid_file_atomic(&env.pid_file, &stale).expect("seed stale PID file");
 
@@ -417,6 +419,7 @@ async fn stale_socket_respawns_with_fresh_state() {
         fleet: None,
         acp_sock: None,
         task_manager_sock: None,
+        build: None,
     };
     write_pid_file_atomic(&env.pid_file, &stale).expect("seed stale PID file");
     std::fs::write(&env.control_sock, b"leftover-socket-stub").expect("seed leftover socket file");
@@ -486,6 +489,7 @@ async fn live_pid_missing_socket_triggers_respawn() {
         fleet: None,
         acp_sock: None,
         task_manager_sock: None,
+        build: None,
     };
     write_pid_file_atomic(&env.pid_file, &live_but_orphan).expect("seed live-but-orphan PID");
 
@@ -524,6 +528,7 @@ async fn live_pid_missing_socket_triggers_respawn() {
                         fleet: None,
                         acp_sock: None,
                         task_manager_sock: None,
+                        build: None,
                     },
                 )?;
                 log.record("replacement PID file published");

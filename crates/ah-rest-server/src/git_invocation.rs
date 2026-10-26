@@ -232,7 +232,21 @@ impl GitInvocation {
                 command.env_remove(name);
             },
         );
-        let output = command.output().ok()?;
+        // Bounded: a `git` wrapper that never answers must not hang the
+        // caller; it is killed (with its process group) and treated as an
+        // unknown version.
+        let output = match ah_proc_contain::bounded_output::probe_output(
+            command,
+            ah_proc_contain::bounded_output::VERSION_PROBE_TIMEOUT,
+        ) {
+            Ok(output) => output,
+            Err(error) => {
+                if !error.is_not_found() {
+                    tracing::warn!(error = %error, "git version probe failed");
+                }
+                return None;
+            }
+        };
         if !output.status.success() {
             return None;
         }

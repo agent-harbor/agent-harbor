@@ -304,6 +304,25 @@ impl RestTarget {
         Self::from_client(client)
     }
 
+    /// A target at `base_url` authenticated with an enrolled executor's
+    /// recording-upload token (`Authorization: AhRecordingToken`), renewed
+    /// through `renewal` when the hub refuses it
+    /// (Self-Hosted-Fleet.md §3.5, "The executor's recording credential").
+    pub(crate) fn with_recording_credential(
+        base_url: &str,
+        token: ah_rest_client::AuthMethod,
+        renewal: std::sync::Arc<dyn ah_rest_client::CredentialRenewal>,
+    ) -> Result<Self> {
+        let auth = AuthConfig {
+            method: token,
+            ..AuthConfig::default()
+        };
+        let client = RestClient::from_url(base_url, auth)
+            .with_context(|| format!("invalid REST base URL: {base_url}"))?
+            .with_credential_renewal(renewal);
+        Self::from_client(client)
+    }
+
     fn from_client(client: RestClient) -> Result<Self> {
         let base_url = client.base_url().clone();
         let http = reqwest::Client::builder()
@@ -420,6 +439,56 @@ impl RestTarget {
             })
             .await?;
         self.handle_json_response(response).await
+    }
+
+    /// `POST path` with a raw body of `content_type` and the extra `headers`,
+    /// decoding a JSON answer; for the binary recording upload
+    /// (`recording/append`, `application/vnd.ah.ahr-frames`).
+    pub async fn post_bytes_json<T: DeserializeOwned>(
+        &self,
+        path: &str,
+        bytes: Vec<u8>,
+        content_type: &str,
+        headers: &[(&str, String)],
+    ) -> Result<T> {
+        let url = self.url(path)?;
+        let response = self
+            .send_authorized(|auth| {
+                let mut request = self
+                    .http
+                    .post(url.clone())
+                    .headers(auth)
+                    .header(CONTENT_TYPE, content_type)
+                    .body(bytes.clone());
+                for (name, value) in headers {
+                    request = request.header(*name, value.as_str());
+                }
+                request
+            })
+            .await?;
+        self.handle_json_response(response).await
+    }
+
+    /// `GET path` returning the status and body whatever the status: the
+    /// [`Self::send_json_status`] of a binary download. An `Err` means no
+    /// HTTP answer was obtained.
+    pub async fn get_raw_with_status(&self, path: &str) -> Result<RawDocument> {
+        let url = self.url(path)?;
+        let response = self
+            .send_authorized(|headers| self.http.get(url.clone()).headers(headers))
+            .await?;
+        let status = response.status();
+        let content_type = response
+            .headers()
+            .get(CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .map(ToOwned::to_owned);
+        let bytes = response.bytes().await.context("failed to read REST response")?.to_vec();
+        Ok(RawDocument {
+            bytes,
+            status,
+            content_type,
+        })
     }
 
     pub async fn get_raw(&self, path: &str) -> Result<RawDocument> {
@@ -1480,6 +1549,7 @@ mod tests {
                 fleet: None,
                 acp_sock: None,
                 task_manager_sock: None,
+                build: None,
             },
         )
         .expect("write pid file");
@@ -1509,6 +1579,7 @@ mod tests {
                 fleet: None,
                 acp_sock: None,
                 task_manager_sock: None,
+                build: None,
             },
         )
         .expect("write pid file");
@@ -1541,6 +1612,7 @@ mod tests {
                 fleet: None,
                 acp_sock: None,
                 task_manager_sock: None,
+                build: None,
             },
         )
         .expect("write pid file");
@@ -1573,6 +1645,7 @@ mod tests {
                 fleet: None,
                 acp_sock: None,
                 task_manager_sock: None,
+                build: None,
             },
         )
         .expect("write pid file");
