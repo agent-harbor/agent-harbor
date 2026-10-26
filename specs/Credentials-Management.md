@@ -5286,6 +5286,12 @@ As of 2026-05-22, credential selection has four runtime layers:
    - **Fail closed**: Agent Harbor records the fault and surfaces a typed halt because no compatible
      or policy-permitted recovery path is known.
 
+   Which of these each agent and version supports is measured with the agent's vanilla
+   configuration, and the proposed in-agent shim that switches a session through the agent's own
+   login handling is specified, in
+   [3rd-Party-Agents/Credential-Switching.md](3rd-Party-Agents/Credential-Switching.md)
+   (ACS-AREQ1).
+
 As of 2026-05-21, account-backed proxy sessions also carry a dynamic credential source pointing at
 the resolved Agent Harbor credentials storage directory. The proxy still seeds the session with the
 compatible alternates known at launch, but before each credential switch it reloads the active
