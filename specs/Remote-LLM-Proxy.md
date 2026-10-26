@@ -28,8 +28,10 @@
 > management, account selection and rollover work for every agent `ah`
 > launches ([RLP-AREQ1](#rlp-areq1-every-agent-ah-launches-is-covered)). 🚧 The
 > requirements RLP-AREQ2 to RLP-AREQ4 of 2026-10-23 are implemented and await
-> their verification on a Mac; ✓ RLP-AREQ6 is implemented; ☐ RLP-AREQ5 is
-> planned. ✓ Four gaps found deploying the proxy to a fleet are closed
+> their verification on a Mac; ✓ RLP-AREQ6 is implemented; 🚧 RLP-AREQ5 is
+> implemented for host-network devcontainers and local QEMU VMs through a
+> per-session guest relay on the host (decisions Q63-Q66), verified in a real
+> container and a real QEMU/KVM guest. ✓ Four gaps found deploying the proxy to a fleet are closed
 > (decisions Q49-Q52): a host whose vault is a copied `umk.json` becomes the
 > vault device by `device enroll`, `push --include-rotating` never seals a
 > rotating login for every device, an agy or Gemini CLI login pushed from
@@ -98,7 +100,9 @@ decision ([Spec-Driven-Development.md § Authoritative Requirements vs. Design](
 [Remote-LLM-Proxy-Coverage.md § Gaps](Remote-LLM-Proxy-Coverage.md#gaps)
 (account selection and rollover through the proxy, G1, is closed for every
 agent the proxy has accounts for; Claude Code's subscription login, G2, is
-closed on Linux and its macOS run is part of G3).
+closed on Linux and its macOS run is part of G3; G11 is closed for
+host-network devcontainers and local QEMU VMs, and stays open for the guests
+and agents it refuses).
 
 Credential management, account selection and account rollover work for every
 provider and every agent that `ah` launches, including when remote mode is
@@ -194,7 +198,9 @@ administrator rights through the OS authorization prompt or `sudo`. Plain
 
 ### RLP-AREQ5: Devcontainer and VM guests are served by the relay on the host
 
-☐ Planned (G11). Design:
+🚧 Implemented for a host-network devcontainer and a local QEMU VM
+(decisions Q63-Q66); other guest channels and the agents listed there are
+refused. Design:
 [Remote-LLM-Proxy-Launch.md § Devcontainer and VM guests](Remote-LLM-Proxy-Launch.md#-devcontainer-and-vm-guests).
 
 An agent that `ah` runs in a devcontainer or VM guest is served by the remote
@@ -236,7 +242,7 @@ host satisfies the policy.
 | This file                                                                        | Requirements, the proxy service, the decision index, the key integration tests                                                                           |
 | [Remote-LLM-Proxy-Coverage.md](Remote-LLM-Proxy-Coverage.md)                     | Per agent and launch path, what the proxy serves; the gaps G1-G14 against RLP-AREQ1; the evidence E1-E18                                                 |
 | [Remote-LLM-Proxy-Trust.md](Remote-LLM-Proxy-Trust.md)                           | Device proxy tokens, CA distribution and the name constraints a device accepts, CA trust and key custody (RLP-AREQ2-4); decisions Q11, Q26, Q28-Q30, Q62 |
-| [Remote-LLM-Proxy-Launch.md](Remote-LLM-Proxy-Launch.md)                         | `ah <agent>` in remote mode: the device relay, per-agent scope, refusals, guests (RLP-AREQ5); decision Q31                                               |
+| [Remote-LLM-Proxy-Launch.md](Remote-LLM-Proxy-Launch.md)                         | `ah <agent>` in remote mode: the device relay, per-agent scope, refusals, guests (RLP-AREQ5); Q31, Q63-Q66                                               |
 | [Remote-LLM-Proxy-Held-Logins.md](Remote-LLM-Proxy-Held-Logins.md)               | Single-holder ownership of rotating logins: the holder record, the proxy's refresh and journal, failure codes; decisions Q10, Q17, Q21, Q23, Q24         |
 | [Remote-LLM-Proxy-Held-Login-Custody.md](Remote-LLM-Proxy-Held-Login-Custody.md) | How a login reaches the proxy host, retiring the other copies, sync of held logins; decisions Q18, Q19, Q22, Q25                                         |
 | [Remote-LLM-Proxy-Placeholder-Logins.md](Remote-LLM-Proxy-Placeholder-Logins.md) | What the device's agent runs with for a held login, the auth-host interception, how the agents refresh; decisions Q20, Q27                               |
@@ -357,13 +363,18 @@ in the file named.
 | Q60 | Rotating logins sealed for every device before Q59 are inert: never uploaded again, never materialized                                    | [Custody § Decisions](Remote-LLM-Proxy-Held-Login-Custody.md#decisions)                          |
 | Q61 | `ah credentials share` refuses a rotating login; a team-shared copy of one is never uploaded                                              | [Custody § Decisions](Remote-LLM-Proxy-Held-Login-Custody.md#decisions)                          |
 | Q62 | A headless Linux proxy host keeps the CA key as an encrypted systemd credential of a unit under its own user; the file stays the fallback | [Trust § Decisions](Remote-LLM-Proxy-Trust.md#decisions)                                         |
+| Q63 | A guest is served by a per-session guest relay on the host's loopback, reached over its executor's channel; other channels are refused    | [Launch § Decisions](Remote-LLM-Proxy-Launch.md#decisions)                                       |
+| Q64 | A guest presents a per-session guest key in its proxy URL; the relay refuses every request without it and never forwards it               | [Launch § Decisions](Remote-LLM-Proxy-Launch.md#decisions)                                       |
+| Q65 | A guest receives only the proxy URL, the public CA and placeholders; the host's credentials are not read; some agents are refused         | [Launch § Decisions](Remote-LLM-Proxy-Launch.md#decisions)                                       |
+| Q66 | A compromised guest can use its own session's scope while it lives; it cannot obtain the token or a credential, or widen its scope        | [Launch § Decisions](Remote-LLM-Proxy-Launch.md#decisions)                                       |
 
 ## Open Questions
 
 None. Every question raised so far is resolved; the resolutions are indexed
 in [§ Decisions](#decisions) and kept, with their rationale, in the file each
 row names. The last one, RLP-AREQ3 on a headless Linux proxy host, is
-answered by Q62.
+answered by Q62; RLP-AREQ5's guest channel and guest authentication by Q63
+and Q64.
 
 ## Key Integration Tests
 
@@ -528,3 +539,17 @@ separate network namespaces, decision Q16):
   migration steps and deletes the file after confirmation
   (`crates/ah-cli/src/health/proxy_trust/tests.rs`,
   `crates/ah-cli/tests/health_proxy_trust_e2e.rs`).
+- Devcontainer and VM guests (RLP-AREQ5, Q63-Q66): a guest relay serves a
+  connection only under its own capture session and with its own guest key,
+  refuses another session's key, no key and the device token, and is gone
+  with its open tunnels once its session ends
+  (`crates/llm-api-proxy/tests/guest_relay.rs`); the real `ah agent start`
+  serves a `--network host` container and a QEMU/KVM guest (user-mode
+  networking, `10.0.2.2`) through a guest relay, each guest's request served
+  under one capture session, and nothing the guest held, nor the launch
+  request, carries the device token, the capture session id, a real
+  credential or the CA's key; the real Claude Code in the container reaches
+  the provider through the relay; a bridged devcontainer and a Tart VM are
+  refused (`crates/ah-cli/tests/remote_llm_proxy_e2e.rs`, gated by
+  `AH_TEST_REQUIRE_DEVCONTAINER`, `AH_TEST_REQUIRE_KVM` and
+  `AH_TEST_REQUIRE_REAL_AGENTS`).

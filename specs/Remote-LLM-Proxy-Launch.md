@@ -118,8 +118,9 @@ The only direct launches in remote mode are the configured ones of
 § Which agents remote mode applies to (Q31), each announced on stderr.
 
 Remote mode applies with or without `--no-monitoring`. It refuses, with a
-diagnostic, the launches it cannot route: devcontainer and VM executors
-(☐ to be served by the relay on the host, RLP-AREQ5,
+diagnostic, the launches it cannot route: a devcontainer or VM guest without a
+channel to the host's loopback, or running an agent a guest is not yet
+served for (RLP-AREQ5,
 [§ Devcontainer and VM guests](#-devcontainer-and-vm-guests)), the ACP
 client, browser-automation agents and the Cursor GUI, whose window belongs to
 the running Cursor application (Q47,
@@ -139,47 +140,156 @@ satisfies it (`disjoint-repository-llm-policy`, never a direct launch;
 RLP-AREQ6,
 [Credentials-Management.md § Repository LLM policy in remote mode](Credentials-Management.md#-repository-llm-policy-in-remote-mode)).
 
-## ☐ Devcontainer and VM guests
+## 🚧 Devcontainer and VM guests
 
 _Serves: [RLP-AREQ5](Remote-LLM-Proxy.md#rlp-areq5-devcontainer-and-vm-guests-are-served-by-the-relay-on-the-host)._
-☐ Planned (gap G11 of
-[Remote-LLM-Proxy-Coverage.md](Remote-LLM-Proxy-Coverage.md#gaps)); today
-these launches are refused (evidence E14 in [Remote-LLM-Proxy-Coverage.md § Evidence](Remote-LLM-Proxy-Coverage.md#evidence)).
+🚧 Implemented for a host-network devcontainer and a local QEMU VM
+(decisions Q63-Q66, gap G11 of
+[Remote-LLM-Proxy-Coverage.md](Remote-LLM-Proxy-Coverage.md#gaps)); both
+are verified in real guests, a container and a QEMU/KVM guest (§ Tests
+below). Guests without a channel to the host's loopback, and some agents in a
+guest, stay refused.
 
-The proxy on the host serves the guest; the relay does not move into it.
-The device relay stays on the host with a per-session listener, and the
-executor exposes that listener to the guest over the channel it already
-sets up for the guest's enrollment daemon, or one it adds. It sets the guest
-agent's `HTTPS_PROXY` (or base URL) and CA bundle to point at it, through
-the credential files and environment the launch already ships to the guest
-(E14). The device token and every real credential stay on the host; the
-guest receives only placeholders in place of the credentials that launch
-ships today. The guest agent's traffic is attributed to the capture session
-by the per-session listener it reaches, not by a host process. The channels
-that exist today (E14):
+The proxy on the host serves the guest; the relay does not move into it. For
+each guest session, the `ah` process that launches it starts a **guest
+relay** on this host and keeps it serving for as long as it waits for the
+session (`agent::remote_llm_proxy::guest::start_guest_relay`). The relay holds
+the device token and the capture session, exactly as the relay of an agent on
+this host does; the guest receives neither. One guest session, one capture
+session, one relay listener, one guest key.
 
-- **Devcontainer:** `--network host` by default, so the guest dials the
-  host's loopback listener directly. With `AH_DEVCONTAINER_NETWORK=bridge`,
-  the operator's own port forwarding must cover the listener.
-- **Local QEMU VM:** user-mode networking reaches the host's loopback as
-  `10.0.2.2`. The launch already rewrites the guest's callback URLs to it.
-- **Other local VMs (Tart and others):** the guest dials the host on the
-  bridge address it is given (`AH_VM_SESSION_LAUNCH_URL`); the listener must
-  be bound where the guest can reach it.
-- **Remote and cloud VMs:** these work only through a forwarded channel. The
-  guest reaches only the fleet gateway, and the fleet QUIC `OpenTunnel`
-  stream runs from the access point **into** the executor, not from the
-  guest to the host. Until a guest-to-host stream exists, remote mode stays
-  refused there.
+**How the guest reaches the relay (Q63).** The relay listens on this host's
+loopback, on a port of its own, and the guest dials it over the channel its
+executor already gives it for its callbacks to the host:
 
-Required tests: a devcontainer launch and a VM launch through the proxy,
-each asserting that no device token or real credential is present in the
-guest. Add the refusal test now.
+| Executor                                                      | Channel to the host's loopback                                                   | The guest's proxy host |
+| ------------------------------------------------------------- | -------------------------------------------------------------------------------- | ---------------------- |
+| Devcontainer, `--network host` (the default)                  | the container shares the host's network namespace                                | `127.0.0.1`            |
+| Local QEMU VM (`--vm-orchestrator qemu`, `auto` on Linux)     | user-mode networking forwards the guest's gateway to the host's loopback         | `10.0.2.2`             |
+| Devcontainer with `AH_DEVCONTAINER_NETWORK` other than `host` | none                                                                             | refused                |
+| Tart and the other local VMs, remote and cloud VMs            | none (the fleet's `OpenTunnel` runs from the access point **into** the executor) | refused                |
+
+A refused channel fails the launch before the guest boots, naming the network
+and the channels that work. There is no fallback to direct provider access.
+
+Both channels lead to the loopback of the host the guest runs on, which is the
+host of the daemon that starts it. A launch whose `vm-sessions/launch`
+endpoint is overridden to a daemon on another host (`AH_VM_SESSION_LAUNCH_URL`
+naming anything but a loopback address or `localhost`) is refused the same
+way. The launching `ah` decides the devcontainer's network from its own
+`AH_DEVCONTAINER_NETWORK`, while the container is started by the daemon with
+the daemon's; the launch request does not carry the network. When they
+differ (a daemon started with `AH_DEVCONTAINER_NETWORK=bridge` serving an `ah`
+without it), or when "host network" is not this host's (Docker Desktop on
+macOS, whose host network is its Linux VM's), the guest's `127.0.0.1` is not
+this host's loopback: its connection to the relay is refused and its agent
+fails. That is fail-closed, not served: the guest holds only placeholders, the
+proxy URL and the public CA, so it has nothing to send a provider directly,
+and no other host's relay admits it without that relay's own guest key (Q64).
+The diagnostic is the agent's connection error rather than a refusal before
+boot; carrying the network in the launch request would turn it into one.
+
+**How the relay knows its guest (Q64).** A host-network container shares the
+loopback of every relay on the host, so a listener is not a capability by
+itself. Each guest session therefore gets a **guest access key**: 256 random
+bits generated on the host when the relay starts. The guest receives it as the
+credentials of its proxy URL,
+`HTTPS_PROXY=http://ah-guest:<key>@<proxy host>:<port>`, which HTTP clients
+send as `Proxy-Authorization: Basic` (RFC 7617). The relay answers every
+request without the key `407` (`remote_relay_guest_access_required`) before
+it looks at anything else, compares the key in constant time, and never
+forwards the guest's header: it builds its own `CONNECT` with the device
+credential, as for any agent. The key is useless anywhere but at that one
+listener: the remote proxy and the server never see it, and it does not
+outlive the session.
+
+**What the guest receives (Q65).** In remote mode the launch does not read
+the host's credentials at all: the scoped credential payload that the session
+ships to the guest (`credential_files` and `credential_env` of the
+`vm-sessions/launch` request, delivered over the enrollment channel's
+`ExecuteAgent`, never in the container's or VM's configuration) is the guest
+relay's, and holds only:
+
+- `HTTPS_PROXY` and `https_proxy` as above, and `NO_PROXY` limited to the
+  guest's loopback;
+- the verified CA certificate, and for OpenSSL-style clients a bundle of this
+  host's public roots and the CA, as files under
+  `.agent-harbor/remote-llm-proxy/` of the agent's home, with the agent's
+  trust variables (`NODE_EXTRA_CA_CERTS`, `SSL_CERT_FILE`, `CURL_CA_BUNDLE`,
+  `CODEX_CA_CERTIFICATE`, `GROK_EXTRA_CA_BUNDLE`, per
+  `TrustEnvFlags::for_agent`) naming them. The host cannot know the guest
+  agent's home, so a value starts with `${AH_AGENT_HOME}`, which the guest's
+  executor daemon replaces by the agent's home (and nothing else);
+- placeholders in the agent's own formats: the remote-mode placeholder in the
+  agent's credential variables, or for a login the proxy holds, its
+  placeholder login file where the agent reads it by default
+  (`.codex/auth.json`, `.grok/auth.json`, `.claude/.credentials.json`) and no
+  credential variable, or OpenCode's `OPENCODE_AUTH_CONTENT`;
+- `AH_REMOTE_LLM_PROXY_GUEST=1`, on which the guest's executor daemon starts
+  no capture proxy of its own (`AH_IN_VM_MITM_ENABLE`), whose `HTTPS_PROXY`
+  would take the agent around the relay.
+
+No device token, no capture session id, no real credential and no credential
+reference enters the guest. The guest's executor daemon builds the agent's
+arguments itself, so a guest serves the agents whose remote-mode launch is
+only variables and a login file: Claude Code, Codex, grok, OpenCode and Amp.
+The others are refused in a guest with a diagnostic naming the agent (Copilot
+needs `--disable-builtin-mcps`, Goose and Qwen Code their provider and
+endpoint arguments, cursor-agent, Gemini CLI and agy a session-scoped
+configuration directory). A login the proxy holds in another form (agy's and
+Gemini CLI's Google logins, Goose's) is refused the same way.
+
+**Teardown.** When the session ends (the launch's wait for it returns, or
+fails), the relay is shut down: its listener closes and every tunnel it
+carries ends. A guest that kept its proxy URL reaches nothing.
+
+**What a compromised guest can and cannot do (Q66).** It _can_ use its own
+session's scope while the session lives: send provider requests through the
+relay, which the proxy serves with the account the host's capture session is
+bound to, under the session's repository LLM policy and capture; and open
+tunnels to non-provider hosts from this host, which its network already
+allows (host network, user-mode networking). It _cannot_ obtain the device
+token, a real provider credential or the CA's private key (none is in the
+guest, and the relay sends the token only to the proxy, over TLS the guest
+does not terminate); use the key after the session (the listener is gone) or
+on another session's relay (each requires its own key); widen its scope
+(the account, policy and session-scoped hosts are fixed by the capture
+session the host opened, and a new capture session needs the token); or
+reach the proxy's listener directly with anything it holds. A process on the
+host that can read the guest agent's environment can use the session the
+same way while it lives, as it could already use a host agent's relay; that
+is no more than the key.
+
+**Tests.** `crates/llm-api-proxy/tests/guest_relay.rs` (hermetic, real
+`serve-remote`): a connection on guest A's relay is served under A's capture
+session only with A's key, and B's key, no key, the device token or the
+device credential are refused there; after A's session ends its endpoint is
+gone and its open tunnel closed, while B keeps serving.
+`crates/ah-cli/tests/remote_llm_proxy_e2e.rs` runs the real `ah agent start`
+in remote mode with `--sandbox-type devcontainer` and with
+`--sandbox-type vm --vm-orchestrator qemu` against the real server and proxy.
+The guest's executor is stood in for by a test endpoint at
+`AH_VM_SESSION_LAUNCH_URL` that installs the launch's payload as the guest's
+executor daemon does and runs the agent in a real guest: a `--network host`
+container (Docker or Podman, an image already present), and a QEMU/KVM guest
+with user-mode networking booted from the host's kernel and an initramfs. In
+each the guest's stand-in agent completes a request through the relay and the
+proxy, and the guest's environment, files and filesystem, the container's or
+VM's configuration, the guest console and the launch request hold neither the
+device token, the capture session id, a real credential nor the CA's key; the
+relay's port is closed once the launch returns. The same test runs the real
+Claude Code (from the Nix store) in the container, whose request reaches the
+provider through the relay with the guest key. A bridged devcontainer and a
+Tart VM are refused before anything is opened. `AH_TEST_REQUIRE_DEVCONTAINER=1`,
+`AH_TEST_REQUIRE_KVM=1` and `AH_TEST_REQUIRE_REAL_AGENTS=1` turn a missing
+container runtime, KVM guest (QEMU, `/dev/kvm`, a static `busybox` on `PATH` or
+in `AH_TEST_VM_BUSYBOX`, the running kernel and its e1000 module) or Claude Code
+into a failure instead of a recorded skip.
 
 ## Decisions
 
 Resolved open questions of this part. The index of every decision
-(Q1-Q32) is in [Remote-LLM-Proxy.md § Decisions](Remote-LLM-Proxy.md#decisions).
+(Q1-Q66) is in [Remote-LLM-Proxy.md § Decisions](Remote-LLM-Proxy.md#decisions).
 
 - **Agents the proxy cannot serve.** With `[llm-proxy] url` set fleet-wide,
   every agent the proxy has no account for failed its launch, so remote mode
@@ -197,3 +307,53 @@ Resolved open questions of this part. The index of every decision
   `remote_proxy_ca_rotation_required`) still fail the launch
   ([§ Which agents remote mode applies to](#which-agents-remote-mode-applies-to-decision-q31)).
   No flag is added.
+
+- **How a guest reaches the relay.** A devcontainer or VM guest starts its
+  agent itself, away from this host's relay, so remote mode refused it.
+
+  _Resolved (Q63, 2026-10-26):_ a guest relay on this host, one per guest
+  session, run by the `ah` process that waits for the session and shut down
+  (listener and tunnels) when it ends. It listens on the host's loopback and
+  the guest dials it over its executor's existing channel to the host: the
+  shared loopback of a host-network devcontainer, or `10.0.2.2` of a local
+  QEMU guest's user-mode networking. Other channels (a bridged devcontainer,
+  Tart, remote and cloud VMs) are refused before the guest boots
+  ([§ Devcontainer and VM guests](#-devcontainer-and-vm-guests)). Moving the
+  relay into the guest was rejected: it would put the device token there.
+
+- **How the relay authenticates the guest.** A host-network container shares
+  the loopback of every relay on the host, so a per-session listener alone
+  would let one guest use another session's scope.
+
+  _Resolved (Q64, 2026-10-26):_ a per-session guest access key (256 random
+  bits) in the guest's proxy URL, sent as `Proxy-Authorization: Basic
+ah-guest:<key>`, required on every request (`407`
+  `remote_relay_guest_access_required` otherwise) and never forwarded. It is
+  not a reusable secret: only that relay accepts it, the proxy and server
+  never see it, and it dies with the listener. A Unix socket into the guest
+  was rejected: neither QEMU's user-mode networking nor most agents'
+  `HTTPS_PROXY` handling carries one.
+
+- **What the guest receives.** The guest launch shipped the host's scoped
+  credentials, real ones included.
+
+  _Resolved (Q65, 2026-10-26):_ in remote mode the host's credentials are not
+  read; the payload is the guest relay's: the proxy URL with the key, the
+  public CA and a public-root bundle as files under the agent's home with
+  trust variables naming them through `${AH_AGENT_HOME}`, which the guest's
+  executor daemon expands, the agent's placeholders in its own formats, and
+  `AH_REMOTE_LLM_PROXY_GUEST=1`, on which the guest starts no capture proxy of
+  its own. Agents whose remote-mode launch needs adapter-built arguments or a
+  session-scoped configuration directory (Copilot, Goose, Qwen Code,
+  cursor-agent, Gemini CLI, agy) are refused in a guest.
+
+- **What a compromised guest can do.** The guest is less trusted than the
+  host.
+
+  _Resolved (Q66, 2026-10-26):_ it can use its own session's scope through
+  its relay while the session lives, and tunnel to non-provider hosts as its
+  network already allows. It cannot obtain the device token, a real
+  credential or the CA key, use its key after the session or at another
+  session's relay, or widen its scope (account, policy and session-scoped
+  hosts are fixed by the capture session the host opened; a new one needs
+  the token) ([§ Devcontainer and VM guests](#-devcontainer-and-vm-guests)).

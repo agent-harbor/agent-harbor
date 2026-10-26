@@ -55,6 +55,7 @@ use anyhow::Context as _;
 use crate::llm_proxy_client::{CaptureSessionParams, RemoteProxyClient};
 use ah_credentials::held_placeholder::PlaceholderDescriptor;
 
+pub mod guest;
 mod held_placeholder;
 
 /// A launch in remote mode: the proxy and its trust anchors, and the layered
@@ -343,11 +344,16 @@ pub(crate) fn require_system_trust(
 /// (`Ok(None)`); with `announce` the launch prints why on stderr (the
 /// recorded launcher passes `false`, so the launch it records prints the
 /// line once).
+///
+/// `guest` is the network of the devcontainer or VM guest the agent runs in,
+/// `None` for an agent on this host. A guest is served by a guest relay on
+/// this host (RLP-AREQ5, decisions Q63-Q66, [`guest`]); a guest that cannot
+/// reach it, or an agent the guest cannot yet be given, is refused here.
 pub fn resolve_for_launch(
     cwd: Option<&Path>,
     llm_api_proxy_url: Option<&str>,
     agent: AgentSoftware,
-    runs_in_guest: bool,
+    guest: Option<&guest::GuestNetwork>,
     announce: bool,
 ) -> anyhow::Result<Option<RemoteLlmProxyLaunch>> {
     let config = match load_config(cwd) {
@@ -391,14 +397,14 @@ pub fn resolve_for_launch(
         }
         return Ok(None);
     };
-    if runs_in_guest {
-        anyhow::bail!(
-            "remote LLM proxy mode ([llm-proxy] url {}) cannot serve an agent that runs in a \
-             devcontainer or VM guest: the guest starts the agent outside this device's relay. The \
-             launch is refused rather than sent to the provider directly; use the host or the \
-             local sandbox, or remove [llm-proxy] url.",
-            proxy.url
-        );
+    if let Some(network) = guest {
+        let url = proxy.url.origin().to_string();
+        network.require_reachable(&url)?;
+        guest::require_local_guest_executor(
+            std::env::var("AH_VM_SESSION_LAUNCH_URL").ok().as_deref(),
+            &url,
+        )?;
+        guest::require_guest_agent(agent, &url)?;
     }
     let unserved = section.map(|section| section.unserved_agents).unwrap_or_default();
     Ok(Some(RemoteLlmProxyLaunch {
@@ -736,14 +742,13 @@ pub async fn prepare_recorded_launch(
     cwd: Option<&Path>,
     llm_api_proxy_url: Option<&str>,
     agent: AgentSoftware,
-    runs_in_guest: bool,
+    guest: Option<&guest::GuestNetwork>,
     session_id: &str,
     account: Option<&str>,
 ) -> anyhow::Result<Option<String>> {
     // The launch the recorder runs makes the same decisions and prints the
     // Q31 lines, so they are not printed here.
-    let Some(launch) = resolve_for_launch(cwd, llm_api_proxy_url, agent, runs_in_guest, false)?
-    else {
+    let Some(launch) = resolve_for_launch(cwd, llm_api_proxy_url, agent, guest, false)? else {
         return Ok(None);
     };
     // The session's repository LLM policy goes with the capture session the

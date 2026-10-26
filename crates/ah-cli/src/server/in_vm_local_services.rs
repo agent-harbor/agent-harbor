@@ -1499,11 +1499,36 @@ async fn install_remote_extras_bundle(
     Ok(written)
 }
 
-fn scoped_credential_env(env: &[AgentCredentialEnv]) -> Vec<(String, String)> {
+/// The scoped credential variables of an `ExecuteAgent`, for an agent whose
+/// home is `agent_home`. A value starting with
+/// [`crate::agent::remote_llm_proxy::guest::AGENT_HOME_REFERENCE`] names a
+/// file of the request's credential files, whose path the host could not
+/// know; the reference is replaced by `agent_home` (RLP-AREQ5, decision Q65).
+pub(crate) fn scoped_credential_env(
+    env: &[AgentCredentialEnv],
+    agent_home: &Path,
+) -> Vec<(String, String)> {
     env.iter()
         .filter(|entry| !entry.name.trim().is_empty())
-        .map(|entry| (entry.name.clone(), entry.value.clone()))
+        .map(|entry| {
+            (
+                entry.name.clone(),
+                crate::agent::remote_llm_proxy::guest::expand_agent_home_reference(
+                    &entry.value,
+                    agent_home,
+                ),
+            )
+        })
         .collect()
+}
+
+/// Whether the scoped credential variables mark a session served by a guest
+/// relay on the host (RLP-AREQ5, decision Q65): the agent's `HTTPS_PROXY` is
+/// that relay, so this executor must not start a capture proxy of its own.
+pub(crate) fn is_remote_llm_proxy_guest_session(env: &[(String, String)]) -> bool {
+    env.iter().any(|(name, value)| {
+        name == crate::agent::remote_llm_proxy::guest::GUEST_SESSION_ENV && value == "1"
+    })
 }
 
 fn upsert_agent_env(env: &mut Vec<(String, String)>, key: &str, value: &str) {
@@ -5248,7 +5273,8 @@ impl LocalServices for InVmLocalServices {
                 );
             }
         }
-        let credential_env = scoped_credential_env(request.credential_env);
+        let credential_env = scoped_credential_env(request.credential_env, &agent_home);
+        let remote_llm_proxy_guest = is_remote_llm_proxy_guest_session(&credential_env);
         if !credential_env.is_empty() {
             env_vars.extend(credential_env);
             info!(
@@ -5407,7 +5433,11 @@ impl LocalServices for InVmLocalServices {
         // fallback for tools that bypass env vars but its key is
         // unrecoverable on the image, which is the security
         // contract documented in install-ah-mitm-ca.sh.
-        let mitm_enabled = std::env::var_os("AH_IN_VM_MITM_ENABLE").is_some_and(|v| v == "1");
+        // RLP-AREQ5: a session served by a guest relay on the host already
+        // has its `HTTPS_PROXY`; a capture proxy here would take the agent
+        // around the relay.
+        let mitm_enabled = std::env::var_os("AH_IN_VM_MITM_ENABLE").is_some_and(|v| v == "1")
+            && !remote_llm_proxy_guest;
         let (mitm_proxy_listen, mitm_proxy_env, mitm_proxy_handle) = match (
             mitm_enabled,
             mitm_proxy_listen,
@@ -11195,6 +11225,51 @@ touch '{}'
                 "path should be rejected: {path}"
             );
         }
+    }
+
+    /// RLP-AREQ5 (decision Q65): a guest-relay session's trust variables
+    /// name payload files under the agent's home, and the session is marked
+    /// so no in-guest capture proxy takes the agent around the relay.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn scoped_credential_env_expands_the_agent_home_and_marks_guest_sessions() {
+        let _log = create_test_log("scoped-credential-env-guest-relay");
+        let entry = |name: &str, value: &str| AgentCredentialEnv {
+            name: name.to_string(),
+            value: value.to_string(),
+        };
+        let env = scoped_credential_env(
+            &[
+                entry(
+                    "NODE_EXTRA_CA_CERTS",
+                    "${AH_AGENT_HOME}/.agent-harbor/remote-llm-proxy/remote-proxy-ca.pem",
+                ),
+                entry("ANTHROPIC_API_KEY", "ah-proxy-managed"),
+                entry("UNTOUCHED", "a${AH_AGENT_HOME}"),
+                entry(" ", "dropped"),
+            ],
+            Path::new("/home/agent"),
+        );
+        assert_eq!(
+            env,
+            vec![
+                (
+                    "NODE_EXTRA_CA_CERTS".to_string(),
+                    "/home/agent/.agent-harbor/remote-llm-proxy/remote-proxy-ca.pem".to_string()
+                ),
+                (
+                    "ANTHROPIC_API_KEY".to_string(),
+                    "ah-proxy-managed".to_string()
+                ),
+                ("UNTOUCHED".to_string(), "a${AH_AGENT_HOME}".to_string()),
+            ]
+        );
+        assert!(!is_remote_llm_proxy_guest_session(&env));
+        let marked = scoped_credential_env(
+            &[entry("AH_REMOTE_LLM_PROXY_GUEST", "1")],
+            Path::new("/home/agent"),
+        );
+        assert!(is_remote_llm_proxy_guest_session(&marked));
     }
 
     #[tokio::test]

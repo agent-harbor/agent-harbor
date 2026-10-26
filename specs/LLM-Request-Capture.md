@@ -1409,8 +1409,9 @@ and would need the CA in the login keychain, which a launch never modifies;
 ☐ served once installation trusts the CA, RLP-AREQ2);
 the ACP client and the browser-automation agents (no local agent process the
 relay could attribute); devcontainer and VM executors (the guest starts the
-agent outside this device's relay; ☐ served by the relay on the host,
-RLP-AREQ5); non-Unix hosts (no credential pipe); and a launch whose
+agent outside this device's relay) other than a host-network devcontainer
+and a local QEMU VM, which a guest relay on the host serves (RLP-AREQ5,
+[Remote-LLM-Proxy-Launch.md § Devcontainer and VM guests](Remote-LLM-Proxy-Launch.md#-devcontainer-and-vm-guests)); non-Unix hosts (no credential pipe); and a launch whose
 configuration cannot say whether `[llm-proxy]` is set because
 the configuration did not load, or a layer was dropped as invalid, while one of
 the sources it could not use mentions `llm-proxy`. When none of them does,

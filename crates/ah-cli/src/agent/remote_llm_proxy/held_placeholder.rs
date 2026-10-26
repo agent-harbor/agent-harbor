@@ -171,6 +171,57 @@ pub(crate) fn opencode_placeholder_env(
     )])
 }
 
+/// The placeholder login a devcontainer or VM guest's `agent` runs with for
+/// `descriptor`, at `now` (decision Q65,
+/// `specs/Remote-LLM-Proxy-Launch.md` § Devcontainer and VM guests): the
+/// login file's path relative to the guest agent's home and its contents.
+///
+/// The guest agent's home is fresh, so the placeholder goes where the agent
+/// reads its login by default (`.codex/auth.json`, `.grok/auth.json`,
+/// `.claude/.credentials.json`); no session-scoped directory is needed. Only
+/// Codex's ChatGPT, grok's OIDC and Claude Code's claude.ai logins have such
+/// a single-file form; every other login fails here and the guest launch is
+/// refused.
+pub(crate) fn guest_login_file(
+    agent: AgentSoftware,
+    descriptor: &PlaceholderDescriptor,
+    now: chrono::DateTime<chrono::Utc>,
+) -> anyhow::Result<(String, Vec<u8>)> {
+    descriptor.validate_for(agent).context(
+        "the remote LLM proxy described a held login this agent cannot use; the launch is \
+         refused",
+    )?;
+    let single_file = matches!(
+        (agent, descriptor),
+        (
+            AgentSoftware::Codex,
+            PlaceholderDescriptor::CodexChatgpt { .. }
+        ) | (AgentSoftware::Grok, PlaceholderDescriptor::GrokOidc { .. })
+            | (
+                AgentSoftware::Claude,
+                PlaceholderDescriptor::ClaudeAiOauth { .. }
+            )
+    );
+    let (_, default_dir) = config_dir_of(agent).filter(|_| single_file).ok_or_else(|| {
+        anyhow::anyhow!(
+            "remote LLM proxy mode cannot yet give `{}` its {} placeholder login in a \
+             devcontainer or VM guest; the launch is refused rather than sent to the provider \
+             directly",
+            agent.cli_arg(),
+            descriptor.shape()
+        )
+    })?;
+    let login = match placeholder_lifetime_override() {
+        Some(lifetime) => descriptor.native_login_expiring(now, lifetime),
+        None => descriptor.native_login(now),
+    };
+    let bytes = serde_json::to_vec_pretty(&login).context("serialise the placeholder login")?;
+    Ok((
+        format!("{default_dir}/{}", descriptor.native_login_file()),
+        bytes,
+    ))
+}
+
 /// The adapter configuration for a held login: no API key of any kind (not
 /// the remote-mode placeholder key either), no credential copying, and no
 /// settings-level credential helper (Claude Code's `apiKeyHelper` outranks
@@ -1735,5 +1786,48 @@ mod tests {
         let content: serde_json::Value = serde_json::from_str(&env[0].1).expect("json");
         assert_eq!(content["opencode"]["key"], PLACEHOLDER_REFRESH_TOKEN);
         assert!(opencode_placeholder_env(&PlaceholderDescriptor::agy_google(), now()).is_err());
+    }
+
+    /// RLP-AREQ5 (decision Q65): a guest's held login is a single placeholder
+    /// file where the agent reads its login by default, holding the
+    /// placeholder refresh token and nothing real; a login with no
+    /// single-file form in a guest is refused, naming the agent.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn guest_login_file_is_the_placeholder_at_the_default_login_path() {
+        let claude = PlaceholderDescriptor::ClaudeAiOauth {
+            scopes: vec!["user:inference".into()],
+            subscription_type: Some("max".into()),
+            rate_limit_tier: None,
+        };
+        let codex = PlaceholderDescriptor::CodexChatgpt {
+            account_id: Some("workspace-1".into()),
+            plan_type: None,
+        };
+        let grok = PlaceholderDescriptor::GrokOidc {
+            issuer: "https://auth.x.ai".into(),
+            client_id: "fake-client".into(),
+        };
+        for (agent, descriptor, path) in [
+            (AgentSoftware::Claude, &claude, ".claude/.credentials.json"),
+            (AgentSoftware::Codex, &codex, ".codex/auth.json"),
+            (AgentSoftware::Grok, &grok, ".grok/auth.json"),
+        ] {
+            let (relative, bytes) =
+                guest_login_file(agent, descriptor, now()).expect("guest login file");
+            assert_eq!(relative, path, "{agent}");
+            let login: serde_json::Value = serde_json::from_slice(&bytes).expect("json");
+            assert!(is_placeholder_login(agent, &login), "{agent}: {login}");
+        }
+        // A descriptor for another agent, and a login with no single-file
+        // form in a guest, are refused.
+        assert!(guest_login_file(AgentSoftware::Codex, &grok, now()).is_err());
+        let error = guest_login_file(
+            AgentSoftware::AntiGravity,
+            &PlaceholderDescriptor::agy_google(),
+            now(),
+        )
+        .expect_err("agy has no single-file guest login");
+        assert!(error.to_string().contains("agy"), "{error}");
     }
 }

@@ -32,6 +32,14 @@
 //! - **serves nothing else.** A request that is not `CONNECT` is answered
 //!   `405` (`remote_relay_connect_only`).
 //!
+//! A **guest relay** ([`DeviceRelay::bind_for_guest`]; RLP-AREQ5,
+//! `specs/Remote-LLM-Proxy-Launch.md` § Devcontainer and VM guests, decisions
+//! Q63-Q66) is the same relay run by `ah` on the host for one devcontainer or
+//! VM guest session, with no child: the guest dials it over its executor's
+//! channel to the host's loopback, and every request must present the
+//! session's [`GuestAccessKey`] ([`guest_proxy_env`]). Its
+//! [`RelayHandle`] ends the listener and every tunnel when the session ends.
+//!
 //! The credential reaches the relay through a pipe: a named pipe the launcher
 //! fills before it starts the relay ([`create_credential_fifo`],
 //! [`read_credential_fifo`]). An argument or an environment variable would be
@@ -436,12 +444,111 @@ struct RelayInner {
     /// The `Proxy-Authorization` value. Secret: never logged.
     authorization: String,
     intercept_hosts: BTreeSet<String>,
+    /// For a guest relay ([`DeviceRelay::bind_for_guest`]), the session's
+    /// guest access key every request must present; `None` for the relay an
+    /// agent on this device is started under.
+    guest_access: Option<GuestAccessKey>,
+}
+
+/// The `Proxy-Authorization` user name a guest presents to its guest relay,
+/// with the session's [`GuestAccessKey`] as the password
+/// (`specs/Remote-LLM-Proxy-Launch.md` § Devcontainer and VM guests, decision
+/// Q64).
+pub const GUEST_PROXY_USER: &str = "ah-guest";
+
+/// The per-session key a devcontainer or VM guest presents to the guest
+/// relay serving its session (decision Q64): 256 random bits, hex-encoded.
+///
+/// It authorises connections to **one** relay listener only. The remote
+/// proxy and the server never see it, so it is useless anywhere but at that
+/// listener, which exists only while the guest session runs. It is not the
+/// device token: a guest holding it can use its session's scope while the
+/// session lives, and nothing more. `Debug` never shows it.
+#[derive(Clone, PartialEq, Eq)]
+pub struct GuestAccessKey(String);
+
+impl std::fmt::Debug for GuestAccessKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("GuestAccessKey(<redacted>)")
+    }
+}
+
+impl GuestAccessKey {
+    /// A fresh key from the operating system's secure random source.
+    pub fn generate() -> Result<Self, RelayError> {
+        let mut bytes = [0_u8; 32];
+        aws_lc_rs::default_provider()
+            .secure_random
+            .fill(&mut bytes)
+            .map_err(|_| RelayError::Invalid("no secure random source".to_string()))?;
+        Ok(Self(hex::encode(bytes)))
+    }
+
+    /// The key, for the guest's proxy URL only.
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+
+    /// Whether `header`, a `Proxy-Authorization` value, presents this key as
+    /// `Basic base64(ah-guest:<key>)`. The comparison takes the same time
+    /// wherever the presented key first differs.
+    fn admits(&self, header: &str) -> bool {
+        let Some(encoded) = header
+            .trim()
+            .split_once(' ')
+            .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("basic"))
+            .map(|(_, encoded)| encoded.trim())
+        else {
+            return false;
+        };
+        let Ok(decoded) = base64::engine::general_purpose::STANDARD.decode(encoded) else {
+            return false;
+        };
+        let expected = format!("{GUEST_PROXY_USER}:{}", self.0);
+        decoded.len() == expected.len()
+            && decoded
+                .iter()
+                .zip(expected.as_bytes())
+                .fold(0_u8, |diff, (left, right)| diff | (left ^ right))
+                == 0
+    }
 }
 
 /// The loopback relay listener (see the module documentation).
 pub struct DeviceRelay {
     listener: TcpListener,
     inner: Arc<RelayInner>,
+}
+
+/// A relay serving in the background ([`DeviceRelay::spawn`]). Dropping it,
+/// or [`RelayHandle::shutdown`], closes the listener and ends every tunnel it
+/// carries, so nothing reaches the session's scope through it afterwards.
+pub struct RelayHandle {
+    addr: SocketAddr,
+    task: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl RelayHandle {
+    /// The address the relay listens on.
+    pub fn local_addr(&self) -> SocketAddr {
+        self.addr
+    }
+
+    /// Close the listener and every tunnel, and wait until they are gone.
+    pub async fn shutdown(mut self) {
+        if let Some(task) = self.task.take() {
+            task.abort();
+            let _ = task.await;
+        }
+    }
+}
+
+impl Drop for RelayHandle {
+    fn drop(&mut self) {
+        if let Some(task) = self.task.take() {
+            task.abort();
+        }
+    }
 }
 
 impl DeviceRelay {
@@ -468,11 +575,45 @@ impl DeviceRelay {
         .await
     }
 
+    /// A **guest relay** (decision Q63): [`DeviceRelay::bind`] for one
+    /// devcontainer or VM guest session. It admits only requests that present
+    /// `guest_access` ([`GuestAccessKey`], decision Q64) and answers every
+    /// other one `407` (`remote_relay_guest_access_required`). The listener
+    /// is on this host's loopback like any relay: a host-network container
+    /// shares that loopback, and QEMU's user-mode networking reaches it at the
+    /// guest's gateway address.
+    pub async fn bind_for_guest<S: AsRef<str>>(
+        listen: SocketAddr,
+        target: RelayTarget,
+        session_hosts: &[S],
+        guest_access: GuestAccessKey,
+    ) -> Result<Self, RelayError> {
+        Self::bind_inner(
+            listen,
+            target,
+            ah_domain_types::remote_proxy_relay_hosts(session_hosts)
+                .into_iter()
+                .map(str::to_string)
+                .collect(),
+            Some(guest_access),
+        )
+        .await
+    }
+
     /// [`DeviceRelay::bind`] with an explicit provider host set.
     pub async fn bind_with_hosts(
         listen: SocketAddr,
         target: RelayTarget,
         intercept_hosts: BTreeSet<String>,
+    ) -> Result<Self, RelayError> {
+        Self::bind_inner(listen, target, intercept_hosts, None).await
+    }
+
+    async fn bind_inner(
+        listen: SocketAddr,
+        target: RelayTarget,
+        intercept_hosts: BTreeSet<String>,
+        guest_access: Option<GuestAccessKey>,
     ) -> Result<Self, RelayError> {
         if !listen.ip().is_loopback() {
             return Err(RelayError::Invalid(format!(
@@ -516,6 +657,7 @@ impl DeviceRelay {
                     .into_iter()
                     .map(|host| host.to_ascii_lowercase())
                     .collect(),
+                guest_access,
             }),
         })
     }
@@ -525,10 +667,17 @@ impl DeviceRelay {
         self.listener.local_addr()
     }
 
-    /// Serve connections until the task is dropped.
+    /// Serve connections until the task is dropped. Connections are tasks of
+    /// this one, so dropping it ends every tunnel too, not only the listener.
     pub async fn run(self) {
+        let mut connections = tokio::task::JoinSet::new();
         loop {
-            let (stream, peer) = match self.listener.accept().await {
+            let accepted = tokio::select! {
+                accepted = self.listener.accept() => accepted,
+                // Reap finished connections so the set does not grow.
+                Some(_) = connections.join_next(), if !connections.is_empty() => continue,
+            };
+            let (stream, peer) = match accepted {
                 Ok(accepted) => accepted,
                 Err(error) => {
                     tracing::warn!(%error, "device relay accept failed");
@@ -537,13 +686,31 @@ impl DeviceRelay {
                 }
             };
             let inner = Arc::clone(&self.inner);
-            tokio::spawn(async move {
+            connections.spawn(async move {
                 if let Err(error) = handle_connection(&inner, stream).await {
                     tracing::debug!(%peer, %error, "device relay connection ended");
                 }
             });
         }
     }
+
+    /// Serve in the background until the returned handle is dropped or shut
+    /// down.
+    pub fn spawn(self) -> std::io::Result<RelayHandle> {
+        let addr = self.local_addr()?;
+        Ok(RelayHandle {
+            addr,
+            task: Some(tokio::spawn(self.run())),
+        })
+    }
+}
+
+/// The value of header `name` in a request head (the first one), if any.
+fn header_value<'a>(head: &'a [u8], name: &str) -> Option<&'a str> {
+    std::str::from_utf8(head).ok()?.split("\r\n").skip(1).find_map(|line| {
+        let (header, value) = line.split_once(':')?;
+        header.trim().eq_ignore_ascii_case(name).then(|| value.trim())
+    })
 }
 
 /// One parsed proxy request head.
@@ -621,10 +788,21 @@ async fn respond<S: AsyncWrite + Unpin>(
     code: &str,
     message: &str,
 ) -> std::io::Result<()> {
+    respond_with_headers(stream, status, "", code, message).await
+}
+
+/// [`respond`] with extra header lines, each ending in CRLF.
+async fn respond_with_headers<S: AsyncWrite + Unpin>(
+    stream: &mut S,
+    status: &str,
+    extra_headers: &str,
+    code: &str,
+    message: &str,
+) -> std::io::Result<()> {
     let body = serde_json::json!({ "error": code, "message": message }).to_string();
     let response = format!(
-        "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: \
-         close\r\n\r\n{body}",
+        "HTTP/1.1 {status}\r\n{extra_headers}content-type: application/json\r\ncontent-length: \
+         {}\r\nconnection: close\r\n\r\n{body}",
         body.len()
     );
     stream.write_all(response.as_bytes()).await?;
@@ -642,6 +820,22 @@ async fn handle_connection(inner: &RelayInner, mut agent: TcpStream) -> std::io:
         )
         .await;
     };
+    // Decision Q64: a guest relay serves only the guest holding its session's
+    // key, checked before anything else is answered. The guest's header is
+    // never forwarded: the relay builds its own `CONNECT` to the proxy.
+    if let Some(key) = &inner.guest_access {
+        if !header_value(&head, "proxy-authorization").is_some_and(|value| key.admits(value)) {
+            tracing::warn!("guest relay: refused a request without the session's guest key");
+            return respond_with_headers(
+                &mut agent,
+                "407 Proxy Authentication Required",
+                "proxy-authenticate: Basic realm=\"agent-harbor-guest-relay\"\r\n",
+                "remote_relay_guest_access_required",
+                "this relay serves one guest session; the session's proxy URL carries its key",
+            )
+            .await;
+        }
+    }
     if !request.method.eq_ignore_ascii_case("CONNECT") {
         return respond(
             &mut agent,
@@ -828,6 +1022,30 @@ async fn forward_to_remote(
 /// operator's `NO_PROXY` cannot exempt a provider host from the relay.
 pub fn agent_proxy_env(relay: SocketAddr) -> Vec<(&'static str, String)> {
     let url = format!("http://{relay}");
+    vec![
+        ("HTTPS_PROXY", url.clone()),
+        ("https_proxy", url),
+        ("NO_PROXY", NO_PROXY_HOSTS.to_string()),
+        ("no_proxy", NO_PROXY_HOSTS.to_string()),
+    ]
+}
+
+/// The proxy variables a devcontainer or VM guest's agent is started with
+/// (decision Q63): `HTTPS_PROXY` (both spellings) at the guest relay as the
+/// guest reaches it (`guest_host:port`), carrying the session's
+/// [`GuestAccessKey`] as the proxy URL's credentials (decision Q64), and
+/// `NO_PROXY` replaced by the guest's loopback only.
+pub fn guest_proxy_env(
+    guest_host: &str,
+    port: u16,
+    key: &GuestAccessKey,
+) -> Vec<(&'static str, String)> {
+    let host = if guest_host.contains(':') && !guest_host.starts_with('[') {
+        format!("[{guest_host}]")
+    } else {
+        guest_host.to_string()
+    };
+    let url = format!("http://{GUEST_PROXY_USER}:{}@{host}:{port}", key.expose());
     vec![
         ("HTTPS_PROXY", url.clone()),
         ("https_proxy", url),
@@ -1048,6 +1266,57 @@ mod tests {
         assert_eq!(head.target, "api.anthropic.com:443");
         assert!(parse_request_head(b"GARBAGE\r\n\r\n").is_none());
         assert!(parse_request_head(b"GET / HTTP/2\r\n\r\n").is_none());
+    }
+
+    #[test]
+    fn guest_access_key_admits_only_its_own_basic_credentials() {
+        let key = GuestAccessKey::generate().expect("key");
+        let other = GuestAccessKey::generate().expect("key");
+        assert_eq!(key.expose().len(), 64);
+        assert_ne!(key, other, "every session gets a fresh key");
+        let basic = |pair: &str| {
+            format!(
+                "Basic {}",
+                base64::engine::general_purpose::STANDARD.encode(pair)
+            )
+        };
+        assert!(key.admits(&basic(&format!("ah-guest:{}", key.expose()))));
+        assert!(key.admits(&format!(
+            "basic  {}",
+            base64::engine::general_purpose::STANDARD.encode(format!("ah-guest:{}", key.expose()))
+        )));
+        for refused in [
+            basic(&format!("ah-guest:{}", other.expose())),
+            basic(&format!("someone:{}", key.expose())),
+            basic(&format!("ah-guest:{}x", key.expose())),
+            basic("ah-guest:"),
+            format!("Bearer {}", key.expose()),
+            "Basic not-base64!".to_string(),
+            String::new(),
+        ] {
+            assert!(!key.admits(&refused), "{refused}");
+        }
+        assert!(!format!("{key:?}").contains(key.expose()));
+    }
+
+    #[test]
+    fn guest_proxy_env_carries_the_key_in_the_proxy_url() {
+        let key = GuestAccessKey::generate().expect("key");
+        let env = guest_proxy_env("10.0.2.2", 4321, &key);
+        let url = format!("http://ah-guest:{}@10.0.2.2:4321", key.expose());
+        assert!(env.contains(&("HTTPS_PROXY", url.clone())));
+        assert!(env.contains(&("https_proxy", url)));
+        assert!(env.contains(&("NO_PROXY", NO_PROXY_HOSTS.to_string())));
+        let env = guest_proxy_env("::1", 1, &key);
+        assert!(env[0].1.ends_with("@[::1]:1"), "{}", env[0].1);
+    }
+
+    #[test]
+    fn header_value_finds_a_header_case_insensitively() {
+        let head =
+            b"CONNECT a:443 HTTP/1.1\r\nHost: a:443\r\nproxy-AUTHORIZATION:  Basic x \r\n\r\n";
+        assert_eq!(header_value(head, "Proxy-Authorization"), Some("Basic x"));
+        assert_eq!(header_value(head, "missing"), None);
     }
 
     #[test]
