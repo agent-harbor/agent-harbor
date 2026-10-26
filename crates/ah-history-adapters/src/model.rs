@@ -97,9 +97,20 @@ pub struct DraftMessage {
     pub attachments: Vec<ah_domain_types::conversation::HistoryAttachment>,
 }
 
+/// The most characters of one message's body kept, whatever the platform:
+/// an export file may hold a message of hundreds of megabytes, and the store
+/// seals and every read decrypts a conversation whole.
+pub const MAX_MESSAGE_BODY_CHARS: usize = 256 * 1024;
+/// The most attachments of one message kept.
+pub const MAX_ATTACHMENTS_PER_MESSAGE: usize = 100;
+
 impl DraftMessage {
-    /// The model's message, in channel `chat` of `platform`.
-    pub fn into_history(self, platform: &str, chat: &str) -> HistoryMessage {
+    /// The model's message, in channel `chat` of `platform`, its body and
+    /// attachments bounded ([`MAX_MESSAGE_BODY_CHARS`],
+    /// [`MAX_ATTACHMENTS_PER_MESSAGE`]).
+    pub fn into_history(mut self, platform: &str, chat: &str) -> HistoryMessage {
+        let body = bounded(&self.body, MAX_MESSAGE_BODY_CHARS);
+        self.attachments.truncate(MAX_ATTACHMENTS_PER_MESSAGE);
         HistoryMessage {
             message: InboundMessage {
                 channel_type: platform.to_string(),
@@ -107,7 +118,7 @@ impl DraftMessage {
                 platform_chat_id: chat.to_string(),
                 platform_user_id: self.author_id,
                 author_display: self.author_name,
-                body: self.body,
+                body,
                 timestamp: self.at.timestamp(),
                 thread_ref: self.thread,
             },
@@ -150,9 +161,12 @@ pub fn assemble(
 ) -> ConversationTranscript {
     messages.sort_by(|a, b| a.at.cmp(&b.at).then_with(|| a.id.cmp(&b.id)));
     let mut participants = head.participants;
+    // A set beside the ordered list, so a day of many distinct authors is
+    // not quadratic.
+    let mut seen: std::collections::HashSet<String> = participants.iter().cloned().collect();
     for message in &messages {
         let name = message.author_name.clone().unwrap_or_else(|| message.author_id.clone());
-        if !name.is_empty() && !participants.contains(&name) {
+        if !name.is_empty() && seen.insert(name.clone()) {
             participants.push(name);
         }
     }
@@ -294,5 +308,21 @@ mod tests {
             decode_position::<Position>("fixture", Some("{\"other\":1}")),
             Err(AdapterError::Malformed { .. })
         ));
+    }
+
+    /// Whatever an export or a platform hands over, one message's body and
+    /// attachment list are bounded before they reach the store, which seals
+    /// and decrypts a conversation whole.
+    #[test]
+    fn a_message_is_bounded() {
+        let mut message = draft("huge", 1_792_483_200, None);
+        message.body = "x".repeat(MAX_MESSAGE_BODY_CHARS * 4);
+        message.attachments = (0..MAX_ATTACHMENTS_PER_MESSAGE * 3)
+            .map(|i| crate::attachments::attachment(&format!("f{i}.txt"), None, None, None))
+            .collect();
+        let history = message.into_history("slack", "C1");
+        assert!(history.message.body.chars().count() <= MAX_MESSAGE_BODY_CHARS + 8);
+        assert!(history.message.body.ends_with("[…]"));
+        assert_eq!(history.attachments.len(), MAX_ATTACHMENTS_PER_MESSAGE);
     }
 }

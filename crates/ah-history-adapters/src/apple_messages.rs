@@ -123,12 +123,15 @@ pub struct StorePage {
 
 /// An Apple time (`date` columns) as Unix seconds.
 fn apple_time(raw: i64) -> i64 {
-    let seconds = if raw.abs() > 1_000_000_000_000 {
+    // The column is the store's to write: any `i64` must decode without
+    // overflow (`i64::MIN` has no absolute value), so the helper never
+    // panics on a row; an instant out of range is dropped later instead.
+    let seconds = if raw.unsigned_abs() > 1_000_000_000_000 {
         raw / 1_000_000_000
     } else {
         raw
     };
-    seconds + APPLE_EPOCH_OFFSET
+    seconds.saturating_add(APPLE_EPOCH_OFFSET)
 }
 
 /// The string inside an `attributedBody` typedstream: the bytes after the
@@ -664,6 +667,9 @@ mod tests {
         let seconds = 1_792_483_200 - APPLE_EPOCH_OFFSET;
         assert_eq!(apple_time(seconds), 1_792_483_200);
         assert_eq!(apple_time(seconds * 1_000_000_000), 1_792_483_200);
+        for hostile in [i64::MIN, i64::MAX, -1_000_000_000_001] {
+            let _ = apple_time(hostile);
+        }
         assert_eq!(tapback(2001), Some(("liked", 1)));
         assert_eq!(tapback(3001), Some(("liked", -1)));
         assert_eq!(tapback(0), None);
