@@ -525,3 +525,103 @@ async fn test_al26_a_prepared_session_reports_breakage_over_the_outbox_route() {
         }
     }
 }
+
+/// Milestone AL26, the token's lifetime (the review's security finding): a
+/// prepared session's reporter holds the launch's connection-bound GUI token,
+/// which the daemon revokes when the launch's control connection closes
+/// (`ah_server::rpc::server` tests `a_connection_bound_token_dies_with_its_
+/// connection`). Once revoked, the session's drift reaches nothing: the
+/// daemon refuses the token and the reporter stops. Revocation is the real
+/// `UiAuth::revoke` the connection loop calls. Control: a session prepared
+/// with a token that is still live reports the same drift, so the daemon and
+/// its outbox accept events in this very test.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_al26_a_prepared_session_reports_nothing_once_the_launch_token_is_revoked() {
+    use ah_rest_server::data_auth::UiSecretId;
+    use llm_api_proxy::breakage_outbox::BreakageOutboxCoordinates;
+    use llm_api_proxy::proxy::{ExtendedProviderDefinition, ProviderDefinition};
+    use llm_api_proxy::rate_limit_wait::{RateLimitWaitSettings, SessionAccountBinding};
+    use llm_api_proxy::{LlmApiProxy, ProxyConfig};
+
+    let daemon = Daemon::start(json!({"enabled": true, "dry-run": true})).await;
+    let proxy = LlmApiProxy::new(ProxyConfig::default()).await.expect("proxy");
+    let revoked = daemon.ui_auth.mint(UiCredentialKind::GuiToken).expect("a GUI token");
+    let live = daemon.ui_auth.mint(UiCredentialKind::GuiToken).expect("a GUI token");
+    for (api_key, token) in [
+        ("sk-session-al26-ended-launch", &revoked),
+        ("sk-session-al26-live-launch", &live),
+    ] {
+        proxy
+            .prepare_session_extended(
+                api_key.to_string(),
+                vec![ExtendedProviderDefinition {
+                    provider: ProviderDefinition {
+                        name: "anthropic".into(),
+                        base_url: "http://127.0.0.1:9".into(),
+                        headers: std::collections::HashMap::new(),
+                        auth_mode: Default::default(),
+                        browser_backend: None,
+                    },
+                    alternate_credentials: vec![],
+                    dynamic_credential_source: None,
+                }],
+                vec![],
+                "anthropic".into(),
+                false,
+            )
+            .await
+            .expect("prepare the session");
+        proxy
+            .configure_session_rate_limits(
+                api_key,
+                &RateLimitWaitSettings {
+                    wait_out_session_limit_up_to_secs: Some(15 * 60),
+                    agent: Some(AgentSoftware::Claude),
+                },
+                Some(SessionAccountBinding {
+                    database: Some(daemon.dir.path().join("daemon.sqlite")),
+                    associated_account: Some("work-a".to_string()),
+                    provider: Some("anthropic".to_string()),
+                    device_id: Some("dev-al26-proxy".to_string()),
+                    breakage_outbox: Some(BreakageOutboxCoordinates {
+                        base_url: daemon.base.clone(),
+                        token: token.clone(),
+                    }),
+                    ..SessionAccountBinding::default()
+                }),
+            )
+            .await
+            .expect("configure the session");
+    }
+
+    // The launch ended: the daemon revokes its token, as the control
+    // connection's loop does when the connection closes.
+    assert_eq!(
+        daemon.ui_auth.revoke(&UiSecretId::of(&revoked)).expect("revoke"),
+        1,
+        "the live launch's token stays outstanding"
+    );
+    let ended = proxy
+        .session_limit_recorder("sk-session-al26-ended-launch")
+        .await
+        .expect("a recorder");
+    ended.record_response("work-a", None, drifted_headers());
+    // Long enough for the poster to ask the daemon, post and be refused.
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(daemon.open_keys(), 0, "a revoked token posts nothing");
+
+    let live_recorder = proxy
+        .session_limit_recorder("sk-session-al26-live-launch")
+        .await
+        .expect("a recorder");
+    live_recorder.record_response("work-a", None, drifted_headers());
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    while daemon.open_keys() < 2 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "{} of 2 events of the live launch reached the outbox",
+            daemon.open_keys()
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}

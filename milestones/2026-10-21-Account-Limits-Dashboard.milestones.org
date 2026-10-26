@@ -5161,6 +5161,35 @@
     5. The CLI is unchanged: it shows no last-refresh line (not requested;
        =--json= carries the fields through the shared contract type).
 
+    *Review (2026-10-26)*: four defects found and fixed, each with a test
+    shown red without its fix:
+    - R1 (security): =/prepare-session= answered a field that does not
+      parse with serde's message, which quotes the value; a malformed
+      =session_account_binding.breakage_outbox= echoed the outbox token
+      (=Invalid session_account_binding: invalid type: string "…"=), and a
+      malformed =providers= could echo a credential. The four parsed fields
+      now answer =Invalid <field>: <kind>= (=prepare_session_parse_error=).
+    - R2 (security): the launcher handed the GUI token to whatever
+      =--llm-api-proxy-url= named, in clear over HTTP. It now sends the
+      coordinates, and mints the lease, only for a loopback =http://= proxy
+      (=AgentStartArgs::proxy_may_report_breakage=, =is_loopback_http_url=).
+    - R3 (chain): overlapping active refreshes of one account (an
+      operator's and the stale turn) both called a failing usage API: the
+      second had read the path before the host lock and called it again
+      after the first left it backing off. =run_collector= now judges a
+      path without its own pacing again under the host lock on an active
+      refresh and passes it over when another run attempted it meanwhile
+      and left it backing off.
+    - R4 (WebUI): the card's mark cleared on the first =refresh_finished=
+      of two overlapping runs of the account; the view model now tracks the
+      open runs by =refresh_id= (=AccountLimitsState.refreshRuns=).
+    The token's lifetime is covered too: a revoked launch token makes the
+    prepared session report nothing (new proxy test; the daemon's revocation
+    on connection close is =ah-server='s
+    =a_connection_bound_token_dies_with_its_connection=). The token remains
+    a full connection-bound GUI token, not an outbox-only one (AL22's lease
+    kind); it never leaves the launcher's and the proxy's memory.
+
 *** Deliverables
     - [X] Issue recorded (search first; grounded in the AL25 hook and § WebUI dashboard).
     - [X] Spec: § "The fallback chain of an active refresh" (chain, falling back, the record, breakage of a fallback taken, the WebUI's live refresh); the AL25 hook paragraph points at it; REST, WebUI, "How it is wired" (prepared sessions), Implementation Status and Planned Changes; specs/REST-Service/API.md and specs/WebUI-PRD.md amended; hand-off issue items 10 and 11 appended.
@@ -5214,18 +5243,43 @@
       status: passing (3 of 3 in the file)
       negative_control: A session prepared without coordinates records but reports nothing (the outbox keeps two keys).
       falsifying_mutation: configure_session_rate_limits not attaching the reporter (red).
+    - test_name: test_al26_overlapping_refreshes_of_one_account_do_not_call_a_failing_path_twice
+      file: crates/ah-rest-server/tests/account_limits_fallback_chain.rs
+      description: (Review R3.) The stale turn's usage-API call is held open (HeldUsageApi wraps the production collector) while an operator's refresh of the same account reads the API as callable and queues on the host lock; the held call answers 503. The API is called once, its row has one failure, and the paced page runs once for the two.
+      status: passing
+      negative_control: A refresh after both ended is refused up front (Backoff) and calls nothing.
+      falsifying_mutation: the re-check under the host lock disabled (red: the API called twice).
+      allowed_mocks: ah-cred-test-server; HeldUsageApi (only holds the first call; justified in the file header); PageFallback.
+    - test_name: e2e_al26_a_failing_usage_api_falls_back_to_the_real_agent_screen
+      file: crates/ah-cli/tests/account_limits_agent_screen.rs
+      description: (Review, real collectors on the chain.) The production Anthropic usage collector against a second fixture provider answering 503, and the real agent-screen collector with the AL19 fixture agent through the real capture proxy: an operator's refresh and the stale turn are each served by the agent screen in the same turn (windows agent_output; record [oauth_usage error status_5xx, agent_screen ok]; the last fallback); no model is reached.
+      status: passing
+      negative_control: With the primary answering, the agent is never started and the record lists the API alone.
+      falsifying_mutation: RunMode::walks_chain false (red: the operator's refresh ended error on the API).
+      allowed_mocks: ah-cred-test-server (two instances); mock-agent-usage (AL19's fixture agent, justified in the file header).
+    - test_name: test_al26_prepare_session_parse_errors_never_quote_a_value
+      file: crates/llm-api-proxy/src/main.rs
+      description: (Review R1.) handle_prepare_session over a real LlmApiProxy, with a tracing capture at TRACE: a malformed session_account_binding (breakage_outbox a string; token not a string), providers, model_mappings and rate_limit_wait_out, each holding an invented marker. No response and no log line contains the marker; each refusal is a validation_error naming its field.
+      status: passing
+      negative_control: The capture saw the handler's own log line (it is not empty).
+      falsifying_mutation: serde's message restored (red: the response quoted the token marker).
+    - test_name: test_al26_a_prepared_session_reports_nothing_once_the_launch_token_is_revoked
+      file: crates/llm-api-proxy/tests/account_limits_breakage.rs
+      description: (Review, the token's lifetime.) A prepared session whose launch token the real UiAuth revoked posts nothing for its drift; a session with a live token posts the same drift in the same test.
+      status: passing
+      negative_control: The live session's two events reach the outbox.
     - test_name: test_al26_the_prepared_session_binding_carries_the_breakage_outbox_only_with_a_recorder
       file: crates/ah-cli/src/agent/start_tests.rs
       description: The real argument parser and binding builder: with a lease and a registry-tracked launch the binding carries the lease's coordinates, decodes in the proxy, and its Debug omits the token; an untracked launch (no device id) gets none; proxy_session_binding_carries_this_devices_id_for_limit_recording also asserts that without a lease the wire form has no breakage_outbox.
       status: passing
       negative_control: No lease (the gate off): no coordinates.
-      falsifying_mutation: the binding ignoring the lease (red).
+      falsifying_mutation: the binding ignoring the lease (red); (review R2) proxy_may_report_breakage always true (red: a remote proxy URL got the coordinates).
     - test_name: account-limits view model follows refreshes live and shows the last refresh and fallback (AL26)
       file: webui/app/src/viewmodel/__tests__/account-limits-vm.test.ts
       description: refresh_started of the daemon's own refresh marks the card ("Refreshing… (started just now)", collector and trigger), refresh_finished clears it, an operator's is marked manual, an unknown account is not applied; refresh_recorded gives "Last refresh 2m ago via browser, after provider API: error (status_5xx)" with the attempts, an earlier fallback stays as "Last fallback …" after a direct refresh, "no path served" names a path passed over, and only whitelisted fields reach the model.
-      status: passing (vitest, 77 of 77 in the file; tsc clean for the REST client and the WebUI app after rebuilding webui/shared)
+      status: passing (vitest, 78 of 78 in the file with the review's overlapping-runs test; tsc clean for the REST client and the WebUI app after rebuilding webui/shared)
       negative_control: No record without one (a server, or before any refresh).
-      falsifying_mutation: applyRefreshActivityFinished keeping the mark (red); the card ignoring last_refresh (red, two tests).
+      falsifying_mutation: applyRefreshActivityFinished keeping the mark (red); the card ignoring last_refresh (red, two tests); (review R4) the AL26 view model without refreshRuns (red: the overlapping test, the mark gone after the first finish).
     - test_name: subscribes to the account limits events and parses their data
       file: js-libs/rest-client/src/client.test.ts
       description: The client listens for refresh_recorded too (the existing listener test's expected list extended).
@@ -5233,6 +5287,7 @@
     - test_name: cargo nextest run -p ah-rest-server -p ah-rest-api-contract -p llm-api-proxy -p ah-cli (the AL26 regression set)
       description: The binaries this change touches.
       status: passing (2026-10-26) with only known failures: ah-rest-server lib account_limits/breakage/credentials and the account-limits, breakage-outbox binaries 106 of 110 (the known intermittent no-secret-bytes test, and three executor-report *_on_postgres tests that need DATABASE_URL, which pass 6 of 6 through scripts/with-ephemeral-postgres.sh); ah-rest-api-contract --all-features 321 of 321; llm-api-proxy --all-features 1053 of 1055 (the two known: t_binding_without_a_resolved_directory_creates_nothing, test_muse_capture_harness_records_first_inference_request); ah-cli account_limits_*, breakage_reports_cli, credentials_status binaries and the lib breakage_reports_cmd, account_limits, credentials::status and binding tests 85 of 85; clippy --all-targets -D warnings clean for ah-rest-server, ah-rest-api-contract, llm-api-proxy (--all-features) and ah-cli.
+      review_rerun: 2026-10-26, with the review's fixes: ah-rest-server account-limits, breakage-outbox and executor-report binaries plus the lib 1444 of 1449 (the two server::tests task-count tests, which fail identically on 09b11c83b2, and three *_on_postgres tests, which pass 6 of 6 through scripts/with-ephemeral-postgres.sh); ah-rest-api-contract --all-features 321 of 321; llm-api-proxy --all-features 1055 of 1057 (the two known); ah-cli account-limits, breakage and credentials-status binaries and lib selection 95 of 95; clippy --all-targets --all-features -D warnings clean for the four crates; vitest 78 of 78 (view model) and 197 of 197 (rest-client), tsc clean.
     - test_name: just test-rust-package ah-rest-server account_limits_fallback_chain
       description: The new scheduler tests through the just recipe.
       status: pending (not run: snapshot daemon restart pending operator sudo; the same tests pass under cargo nextest)

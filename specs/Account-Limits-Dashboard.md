@@ -2105,7 +2105,11 @@ under every rule that binds that path:
 In a stale turn the per-host cap of one path ends the turn, as in AL25; an
 operator's refresh goes on to the next path, as in AL11. Nothing is retried
 within the turn, and a failed path is not called again before its backoff
-ends.
+ends. That holds across overlapping refreshes of one account too (an
+operator's refresh and the stale turn): a path without its own pacing is
+judged again under the per-host lock, and when another run attempted it
+meanwhile and left it backing off, this run passes it over instead of
+calling it.
 
 A manual refresh walks the same chain. Its POST is accepted when any path
 can run now, the probe included (within its manual bounds) when it supports
@@ -2173,7 +2177,9 @@ refresh while it runs, and its result when it lands, from the SSE stream:
 
 - `refresh_started` sets the card's "Refreshing… (started 4s ago)"; for
   unattended runs the event now also carries the `collector`;
-- `refresh_finished` clears it;
+- `refresh_finished` clears it, unless another run of the account the page
+  saw start (by `refresh_id`) is still open, such as an operator's refresh
+  overlapping the stale turn; the mark then shows the earliest open run;
 - `window_updated` moves the meters;
 - `refresh_recorded` updates the card's last-refresh line.
 
@@ -2501,7 +2507,14 @@ BreakageOutboxCoordinates`, whose `Debug` never prints the token), and
   the session's recorder reports through the same reporter. The lease stays
   with the launch, so the daemon revokes the token when the launch ends and
   the reporter stops; the reporter's poster ends with the session. The proxy
-  runs outside every sandbox, so privacy rule 3 holds.
+  runs outside every sandbox, so privacy rule 3 holds. `/prepare-session` is
+  plain HTTP, so the launcher sends the coordinates, and mints the lease
+  for them, only to a proxy on this host (`http://` to a loopback address,
+  `llm_api_proxy::breakage_outbox::is_loopback_http_url`); a
+  `--llm-api-proxy-url` naming another machine gets the binding without
+  them. A `/prepare-session` field that does not parse is refused with the
+  field's name and the kind of failure, never serde's message, which quotes
+  the offending value.
 
 Privacy rules, which restate the Breakage Ingestion API's non-negotiable
 constraint (BI-AREQ2) in this subsystem's terms:
