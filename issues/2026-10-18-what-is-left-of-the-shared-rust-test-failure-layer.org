@@ -919,9 +919,20 @@
      needed -- it just took 25 s, i.e. the full 15 s grace and then some. That is consistent
      with either a real defect (the =SIGCONT= is late or ineffective, which is exactly what
      the test exists to catch) or with the trap being scheduled late on a saturated host.
-     Those two have opposite fixes, so this needs a run on an unloaded Linux box before
-     anything is changed. Do not widen the bound to make it green: the bound is the
-     assertion.
+     Run on an unloaded Linux box (32-core x86_64 NixOS, in the dev shell): it passes in
+     *0.03 s*. Against 25.009 s on CI that is a factor of about 800, so the =SIGCONT= path
+     is not defective -- this is the same budget-versus-load story as the rest of this
+     section, and the local run settles it.
+
+     Still NOT changed, deliberately. The bound is load-sensitive by construction: it is a
+     latency assertion sitting in the unit shard. Widening it to clear 25 s would make it
+     assert nothing, and the two obvious reframings both need a judgment I have not earned
+     yet. Worth noting for whoever takes it: a =SIGSTOP=ped process cannot run its =SIGTERM=
+     handler at all, so =marker.exists()= together with =report.killed.is_empty()= may
+     already prove "it was continued so it could act on SIGTERM" without any reference to
+     wall time -- which would make the elapsed bound a pure speed probe that the unit shard
+     is the wrong place for. That is a test-design call, not a timeout tweak, so it should be
+     made deliberately rather than folded into a CI-stabilisation pass.
    - =ah-proc-contain linux::process_tree::tests::only_processes_in_other_mount_namespaces...=
      -- panics with a bare =listed= at =tests.rs:434=, which is
      =listed.iter().find(|d| d.pid == pid).expect("listed")=: a process it had just spawned
@@ -933,6 +944,64 @@
      not fire, so namespaces were available: the gap is visibility of the pid, not the
      ability to create it.
 
+     Confirmed by the same local run: it passes in *0.03 s* on a host whose =/proc= is not
+     =hidepid=. So this is environmental and already answered elsewhere in this file, not a
+     new defect.
+
    Not mine and already budgeted: =ah-cli vm::recipe::tests::production_derived_layer4_...=
    timed out at *1800 s*, which is the budget its own override at =.config/nextest.toml=
    already grants it. That one really is slow, not starved.
+
+** The darwin =ah-agents= four are the same pattern, and this file already said so once
+
+   The other four darwin failures are =ah-agents=: one =amp=, three =codex=. All four hinge
+   on a *fake binary that never got to record anything*:
+
+   | test                                                 | evidence                        |
+   |------------------------------------------------------+---------------------------------|
+   | =no_daemon_probe_asks_for_plain_help_under_clicolor...= | =left: []= -- probe recorded nothing |
+   | =no_daemon_probe_is_redone_when_the_codex_binary_changes= | =left: false, right: true=   |
+   | =interactive_launch_passes_no_daemon_when_codex_supports_it= | \"must pass --no-daemon once\" |
+   | =test_prepare_launch_non_interactive_execute_observes_closed_stdin= | \"fake Amp remained blocked reading stdin instead of observing EOF\" |
+
+   The three =codex= ones took *5.089 s, 5.080 s and 5.084 s*. The constant they are running
+   against is =codex.rs:70=:
+
+   #+begin_src rust
+   const CODEX_HELP_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+   #+end_src
+
+   And the mechanism is already written down in the same file, at =codex.rs:4429=, where a
+   *different* deadline was raised from 5 s to 45 s for exactly this:
+
+   #+begin_quote
+   on macOS that means a cold =posix_spawn= + =execve= of the SIP-protected =/bin/sh=
+   (AMFI/syspolicyd signature validation) plus first-exec evaluation of a script created
+   milliseconds earlier. Under a saturated runner that routinely costs several seconds,
+   which is what made the previous 5s deadline fail here at 5.08s while the supervisor logic
+   was fine.
+   #+end_quote
+
+   Same platform, same 5 s, same 5.08 s. So this is not a new diagnosis -- it is the one
+   this file already made, biting a second constant that was not raised with the first.
+
+*** Why I did not simply raise it
+
+    =CODEX_HELP_PROBE_TIMEOUT= is a *production* bound, and its doc comment gives a real
+    reason to keep it short:
+
+    #+begin_quote
+    A timeout is not cached, so a binary that hangs costs this much on every launch; keep it
+    short.
+    #+end_quote
+
+    Raising it would make every launch behind a wedged =codex= pay the larger bound. The
+    right shape is a test seam, not a looser product default: read an override (defaulting to
+    5 s) and let the fake-binary tests set it, which is an idiom this file already uses --
+    =AH_CODEX_DISABLE_WEBSOCKETS= at =codex.rs:2011=. Three call sites: the constant at
+    =:70=, the =tokio::time::timeout= at =:1237=, and the diagnostic at =:1250=.
+
+    Left undone rather than half-done: it needs the fake-codex test helper to set the
+    override, and I could not verify a macOS-only spawn-latency fix on this machine within
+    this pass -- the local cargo target root went under the 20 GiB floor (exit 78), which is
+    the very condition the CI guard change in this campaign now handles.
