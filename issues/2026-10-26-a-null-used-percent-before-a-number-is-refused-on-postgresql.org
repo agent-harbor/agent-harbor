@@ -1,0 +1,68 @@
+#+TITLE: On PostgreSQL, a NULL share bound before a number on one connection makes every later observation insert on it fail
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-26
+  :observed_in: agent-harbor, branch account-limits, AL18 implementation (a PostgreSQL store test)
+  :area: crates/ah-local-db/src/account_limits.rs (bind_values, record_observation_on), sqlx-core 0.8.0 (src/any/arguments.rs)
+  :END:
+
+* Observed
+
+  An AL18 store test recorded, in one =record_batch= on PostgreSQL, a window
+  observation with =used_percent= NULL followed by two with a share. The
+  second insert failed with
+
+  #+begin_example
+  code 22P03: incorrect binary data format in bind parameter 8
+  #+end_example
+
+  (parameter 8 of the =account_limit_observations= insert is
+  =used_percent=). The same rows pass on SQLite, and a NULL share recorded
+  after a number on the same connection passes on PostgreSQL.
+
+  The cause is in sqlx-core 0.8.0, which the workspace pins:
+  =src/any/arguments.rs= converts an =Any= NULL of kind =Real= to
+  =Option<f64>::None= and one of kind =Double= to =Option<f32>::None=, the
+  two swapped. A =None::<f64>= is therefore bound as a =float4= NULL. When a
+  connection prepares the insert with that bind first, PostgreSQL types the
+  parameter =real=, the statement is cached, and every later =f64= value
+  (8 bytes of =float8= binary) sent to it on that connection is refused.
+
+  In production the first observation of a pooled connection can be a
+  credits window (=used_percent= NULL: Codex credits, an OpenRouter key's
+  balance) or any window without =used= or =limit_value= (both =f64=, NULL
+  for every percentage window). After it, that connection refuses the
+  insert of a reading that has the number. The PostgreSQL ingest of a server
+  (=POST /api/v1/account-limits/observations:batch=, AL15/AL16/AL17) would
+  then fail batches intermittently, depending on which pooled connection
+  serves them. =used= and =limit_value= have the same exposure as
+  =used_percent=.
+
+* Expected
+
+  specs/Account-Limits-Dashboard.md § Data model: every column is stored on
+  both backends; a NULL share, count or limit is a valid observation, and
+  the ingest stores any valid batch.
+
+  Proposed: upgrade sqlx to a release whose =Any= NULL conversion maps
+  =Double= to =f64= (later 0.8 releases do; to be confirmed against the
+  changelog), or, until then, bind the three columns with an explicit cast
+  in the statement (=CAST(? AS DOUBLE PRECISION)= on PostgreSQL) so the
+  prepared type no longer depends on the first bind. A regression test
+  records a NULL-share observation and then a share in one batch on
+  PostgreSQL.
+
+* Evidence
+
+  - The AL18 test =test_prune_history_never_drops_unacknowledged_or_merge_rows_on_both_backends=
+    (crates/ah-local-db/tests/account_limits_store.rs) failed with the error
+    above while its fixture recorded a credits row (NULL share) before two
+    5-hour rows; the fixture now records a daily window with a share
+    instead, with a comment that names this issue.
+  - A scratch PostgreSQL test (number first, then NULL, separately and in one
+    batch) passed, which matches the prepared-type explanation.
+  - sqlx-core-0.8.0/src/any/arguments.rs lines 75-76:
+    =AnyValueKind::Null(AnyTypeInfoKind::Real) => out.add(Option::<f64>::None)=,
+    =AnyValueKind::Null(AnyTypeInfoKind::Double) => out.add(Option::<f32>::None)=.
