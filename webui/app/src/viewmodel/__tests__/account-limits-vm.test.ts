@@ -1737,6 +1737,80 @@ describe('account-limits view model follows refreshes live and shows the last re
     ).toBe(false);
   });
 
+  it('keeps the mark until the last of two overlapping refreshes of the account finishes', () => {
+    // An operator's refresh (r-1) and the daemon's stale turn (unattended-7)
+    // of the same account overlap; the stale turn ends first.
+    const manual = applyRefreshActivityStarted(state(), {
+      refresh_id: 'r-1',
+      account_id: WORK_A,
+      now_ms: NOW,
+    }).state;
+    const both = applyRefreshActivityStarted(manual, {
+      refresh_id: 'unattended-7',
+      account_id: WORK_A,
+      now_ms: NOW + 2 * SECOND,
+      trigger: 'stale',
+      collector: 'anthropic.oauth_usage',
+    }).state;
+    const staleDone = applyRefreshActivityFinished(both, {
+      refresh_id: 'unattended-7',
+      account_id: WORK_A,
+      outcome: 'error',
+      collector: 'anthropic.oauth_usage',
+      windows: 0,
+      now_ms: NOW + 3 * SECOND,
+      trigger: 'stale',
+    });
+    expect(staleDone.applied).toBe(true);
+    expect(staleDone.state.accounts[0]!.refreshing?.started_at_ms).toBe(NOW);
+    expect(toAccountCardModel(staleDone.state.accounts[0]!, NOW + 4 * SECOND, UTC).refreshing).toBe(
+      'Refreshing… (started just now)',
+    );
+    // The operator's refresh ends: the mark goes, and nothing stays open.
+    const allDone = applyRefreshActivityFinished(staleDone.state, {
+      refresh_id: 'r-1',
+      account_id: WORK_A,
+      outcome: 'ok',
+      collector: 'browser_page',
+      windows: 2,
+      now_ms: NOW + 9 * SECOND,
+    }).state;
+    expect(allDone.accounts[0]!.refreshing).toBeUndefined();
+    expect(allDone.refreshRuns?.[WORK_A]).toBeUndefined();
+    // Finishing the earlier run first moves the mark to the later run's start.
+    const earlyDone = applyRefreshActivityFinished(both, {
+      refresh_id: 'r-1',
+      account_id: WORK_A,
+      outcome: 'ok',
+      windows: 2,
+      now_ms: NOW + 3 * SECOND,
+    }).state;
+    expect(earlyDone.accounts[0]!.refreshing?.started_at_ms).toBe(NOW + 2 * SECOND);
+    // A finish this page never saw start (the list's mark, from before the
+    // page opened) still clears it when no other run is open.
+    const listed = stateFromList(
+      {
+        now_ms: NOW,
+        accounts: [
+          account(WORK_A, {
+            refreshing: { started_at_ms: NOW - SECOND, trigger: 'stale' },
+          }),
+        ],
+      },
+      NOW,
+    );
+    expect(
+      applyRefreshActivityFinished(listed, {
+        refresh_id: 'unattended-1',
+        account_id: WORK_A,
+        outcome: 'ok',
+        windows: 1,
+        now_ms: NOW,
+        trigger: 'stale',
+      }).state.accounts[0]!.refreshing,
+    ).toBeUndefined();
+  });
+
   it('applies refresh_recorded and shows which path served and why it fell back', () => {
     const recorded = applyRefreshRecorded(
       state(),

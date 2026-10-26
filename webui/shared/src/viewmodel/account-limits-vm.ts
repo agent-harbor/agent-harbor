@@ -91,6 +91,14 @@ export interface AccountLimitsState {
   clockOffsetMs: number;
   /** The device daemon's server synchronization (AL16), when it reports one. */
   syncStatus?: AccountLimitsSyncStatus;
+  /**
+   * The refreshes this page saw start and not yet finish, by account, then by
+   * `refresh_id`, with their start (server ms; AL26). Two runs of one account
+   * can overlap (an operator's refresh and the daemon's stale turn), so the
+   * card's mark goes only when the last of them finishes. A fresh list resets
+   * it: the list's `refreshing` is the server's own account of what runs.
+   */
+  refreshRuns?: Readonly<Record<string, Readonly<Record<string, number>>>>;
 }
 
 /** The state of a freshly received list (`GET` or the SSE `snapshot`). */
@@ -258,16 +266,28 @@ function withAccount(
   return { state: { ...state, accounts }, applied: true };
 }
 
+/** `state` with account `accountId`'s open refresh runs replaced by `runs`. */
+function withRefreshRuns(
+  state: AccountLimitsState,
+  accountId: string,
+  runs: Readonly<Record<string, number>>,
+): AccountLimitsState {
+  const { [accountId]: _previous, ...others } = state.refreshRuns ?? {};
+  const refreshRuns = Object.keys(runs).length > 0 ? { ...others, [accountId]: runs } : others;
+  return { ...state, refreshRuns };
+}
+
 /**
  * The stream's `refresh_started`, of any refresh (an operator's or the
  * daemon's own): the card shows "Refreshing… (started 4s ago)" at once. A
  * mark that started earlier is kept (the server serves the earliest run).
+ * The run is remembered by its `refresh_id` until its `refresh_finished`.
  */
 export function applyRefreshActivityStarted(
   state: AccountLimitsState,
   event: AccountLimitsRefreshStarted,
 ): UpdateResult {
-  return withAccount(state, event.account_id, account => {
+  const result = withAccount(state, event.account_id, account => {
     if (account.refreshing && account.refreshing.started_at_ms <= event.now_ms) return account;
     return {
       ...account,
@@ -278,22 +298,41 @@ export function applyRefreshActivityStarted(
       },
     };
   });
+  if (!result.applied) return result;
+  const runs = {
+    ...(state.refreshRuns?.[event.account_id] ?? {}),
+    [event.refresh_id]: event.now_ms,
+  };
+  return { state: withRefreshRuns(result.state, event.account_id, runs), applied: true };
 }
 
 /**
- * The stream's `refresh_finished`: the run ended, so the card's mark goes
- * (the next path of a fallback chain announces itself with its own
- * `refresh_started`). The windows it read arrive as `window_updated`.
+ * The stream's `refresh_finished`: the run ended, so the card's mark goes,
+ * unless another run of the account that this page saw start is still open
+ * (an operator's refresh overlapping the daemon's stale turn); the mark then
+ * shows the earliest open run's start. The next path of a fallback chain
+ * announces itself with its own `refresh_started`. The windows it read
+ * arrive as `window_updated`.
  */
 export function applyRefreshActivityFinished(
   state: AccountLimitsState,
   event: AccountLimitsRefreshFinished,
 ): UpdateResult {
-  return withAccount(state, event.account_id, account => {
+  const { [event.refresh_id]: _ended, ...open } = state.refreshRuns?.[event.account_id] ?? {};
+  const earliest = Object.values(open).reduce<number | null>(
+    (min, started) => (min === null || started < min ? started : min),
+    null,
+  );
+  const result = withAccount(state, event.account_id, account => {
     if (account.refreshing === undefined) return account;
-    const { refreshing: _ended, ...rest } = account;
+    if (earliest !== null) {
+      return { ...account, refreshing: { ...account.refreshing, started_at_ms: earliest } };
+    }
+    const { refreshing: _done, ...rest } = account;
     return rest;
   });
+  if (!result.applied) return result;
+  return { state: withRefreshRuns(result.state, event.account_id, open), applied: true };
 }
 
 /** The stream's `refresh_recorded`: the account's last refresh and last fallback. */
