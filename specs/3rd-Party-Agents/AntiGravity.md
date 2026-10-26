@@ -420,3 +420,32 @@ These gaps are tracked in
   `agy_account_projects_token_files_and_keeps_agy_off_the_os_keyring`,
   `agy_account_reimports_a_token_rotated_into_either_file` and
   `remote_agy_credential_files_cover_both_token_paths`.
+
+### Credential switching
+
+Cross-agent design, methods M1-M6 and the decision rules: [Credential-Switching.md](Credential-Switching.md) (ACS-AREQ1); protocol and record format: [Credential-Switching-Measurement.md](Credential-Switching-Measurement.md).
+
+**Native login rewritten:** `~/.gemini/antigravity-cli/antigravity-oauth-token`, read only because agy's own keyring-unavailable marker is fresh (the run also hides the session bus). **Routing:** `HTTPS_PROXY` + `SSL_CERT_FILE`; Cloud Code, Unleash and the token endpoint answered by the probe and `llm-api-proxy test-server`. **Sessions:** `agy -p` and the TUI (theme and terms screens answered).
+
+Measured with `just probe-agent-credential-switch-versions` (every pinned version) and `just probe-agent-credential-switch-methods` (the default version and the versions installed on the measuring host); records in `agent-credential-switching/agy.jsonl`. Cells: the account the retries carried (`B` = the new login; "kept A (n retries)" = every retry carried the old one), or for _next turn_ the account of the session's next turn after the switch; "turn failed" when the agent gave up the turn; in parentheses what else the run showed (a refresh grant, a revocation). Faults are the agent's retryable status, `401`, and none (next turn).
+
+| Versions      | native-file, 503   | native-file, 401       | native-file, next turn |
+| ------------- | ------------------ | ---------------------- | ---------------------- |
+| 1.1.10        | kept A (1 retry)   | no retry (turn failed) | kept A                 |
+| 1.2.3 – 1.4.7 | kept A (4 retries) | no retry (turn failed) | kept A                 |
+
+| Versions      | ui-login, 503          | ui-login, 401          |
+| ------------- | ---------------------- | ---------------------- |
+| 1.2.3 – 1.4.7 | no retry (turn failed) | no retry (turn failed) |
+
+Measured 2026-10-26.
+
+**What the runs show:**
+
+- agy retries `503` (not `529`, which it treats as final) with the old login (1.1.10 once, later releases four times); a `401` fails the turn; the next turn keeps the old login.
+- **UI login** (`/logout` while the turn is pending): it **deletes the login file** and the pending turn fails.
+- **Second-session login:** none (agy signs in at start only when it has no login). **Programmatic:** no documented interface.
+
+**Selected strategy:** Every measured version: **M6**.
+
+**Needs a real test account:** The Google sign-in at start.

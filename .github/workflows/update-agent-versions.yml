@@ -245,6 +245,17 @@ jobs:
           else:
               print("- [x] No versions added; no archives to record.")
           print("- [ ] Run `just check-agent-archive-coverage` locally and confirm exit 0.")
+          if any_added:
+              print("- [ ] For each ADDED version of an agent the credential-switch probe")
+              print("      drives, measure it and update the agent's spec section")
+              print("      (specs/3rd-Party-Agents/Credential-Switching-Measurement.md):")
+              probed = {"claude-code", "codex", "grok", "agy", "opencode", "amp", "cursor", "gemini", "goose"}
+              for slug in AGENTS:
+                  if slug in probed and changes[slug][0]:
+                      agent = {"claude-code": "claude"}.get(slug, slug)
+                      versions = ",".join(changes[slug][0])
+                      print(f"    - `just probe-agent-credential-switch-versions {agent} {versions}`")
+          print("- [ ] Run `just check-agent-credential-switch-coverage` locally and confirm exit 0.")
           print("- [ ] Confirm the per-version record-side sub-tests")
           print("      (`session_file_agreement_<agent>::v<ver>`) pass on the CI shards")
           print("      (for agents wired into the matrix; see M4x).")
@@ -313,7 +324,13 @@ jobs:
             exit 1
           fi
 
-          git commit -m "chore(agents): refresh rolling-window versions
+          # The `credential-switch-coverage` hook fails on every added
+          # version until it is measured, which needs the real agent binary
+          # and is the reviewer's step (see the PR checklist). Failing here
+          # would open no PR at all; skipped here, the PR opens and the
+          # merge gate of agent-version-matrix.yml fails on it with the
+          # remedy, as the archive-coverage gate does.
+          SKIP=credential-switch-coverage git commit -m "chore(agents): refresh rolling-window versions
 
           Automated update by .github/workflows/update-agent-versions.yml.
           Details in the PR body."

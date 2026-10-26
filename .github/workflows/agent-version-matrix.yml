@@ -81,6 +81,16 @@ jobs:
       - name: Check agent-requests archive coverage (merge gate)
         run: just check-agent-archive-coverage
 
+      # Merge gate. Exits non-zero if any in-window version of an agent the
+      # credential-switch probe drives has no measurement in
+      # agent-credential-switching/<agent>.jsonl
+      # (specs/3rd-Party-Agents/Credential-Switching-Measurement.md). A
+      # pinned-version bump must run
+      # `just probe-agent-credential-switch-versions <agent> <ver>` and
+      # update the agent's spec section before it merges.
+      - name: Check credential-switch measurement coverage (merge gate)
+        run: just check-agent-credential-switch-coverage
+
   # ── HEAVY per-version matrix: nightly / dispatch / labelled PR only ────────
   agent-version-matrix:
     name: Per-version agreement matrix

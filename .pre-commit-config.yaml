@@ -379,6 +379,28 @@ repos:
         files: ^(?:\.pre-commit-config\.yaml|scripts/(?:parse-test-results|test_parse_test_results)\.py)$
         pass_filenames: false
 
+      - id: verify-credential-switch-probe
+        name: verify the credential-switch probe's classification and coverage gate
+        # The probe's verdicts (switched / kept the old login / no retry) are
+        # what the agent specs' credential-switching sections and the shim's
+        # per-agent strategy rest on; a regression in telling a retry from a
+        # parallel title request silently changes them.
+        entry: python3 -m unittest scripts/test_probe_agent_credential_switch.py
+        language: system
+        files: ^(?:\.pre-commit-config\.yaml|scripts/(?:probe_agent_credential_switch|test_probe_agent_credential_switch)\.py)$
+        pass_filenames: false
+
+      - id: credential-switch-coverage
+        name: every pinned agent version has its credential-switch measurement
+        # A pinned-version change (nix/agent-versions.nix) must come with the
+        # probe's measurements of the new versions
+        # (`just probe-agent-credential-switch-versions <agent> <ver>`;
+        # specs/3rd-Party-Agents/Credential-Switching-Measurement.md).
+        entry: python3 scripts/probe_agent_credential_switch.py check-coverage
+        language: system
+        files: ^(?:nix/agent-versions\.nix|agent-credential-switching/.*\.jsonl|scripts/probe_agent_credential_switch\.py)$
+        pass_filenames: false
+
       - id: verify-platform-runner
         name: verify platform tests require PostgreSQL
         entry: just test-platform-runner

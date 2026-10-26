@@ -5699,6 +5699,57 @@ probe-agent-credential-reload agent timeout="90" *args:
 probe-agent-credential-reload-list:
     ./scripts/probe_agent_credential_reload.py --list
 
+# specs/3rd-Party-Agents/Credential-Switching-Measurement.md: the agent's own
+# default configuration and native login file, HTTPS_PROXY routing to a
+# fault-injecting backend, fake accounts, a temporary HOME, and a network
+# namespace with only loopback.
+# Usage: just probe-agent-credential-switch claude
+#        just probe-agent-credential-switch claude --fault-status 401
+#        just probe-agent-credential-switch codex --method programmatic --session app-server
+#        just probe-agent-credential-switch grok --session interactive --fault-status 0
+# Measure how one vanilla agent reacts to a credential switch mid-session.
+probe-agent-credential-switch agent *args:
+    cargo build -q -p llm-api-proxy --bin llm-api-proxy
+    ./scripts/probe_agent_credential_switch.py run "{{agent}}" {{args}}
+
+# `versions` is `pinned` (the whole rolling window in nix/agent-versions.nix)
+# or a comma-separated list; the native-file switch with the required
+# faults, skipping versions already recorded; the records go to
+# agent-credential-switching/<agent>.jsonl. Run it for every version an
+# agent upgrade adds; `check-agent-credential-switch-coverage` names the
+# ones still missing.
+# Usage: just probe-agent-credential-switch-versions claude 2.1.290,2.1.291
+# Measure and record pinned versions of one agent.
+probe-agent-credential-switch-versions agent versions="pinned" *args:
+    cargo build -q -p llm-api-proxy --bin llm-api-proxy
+    ./scripts/probe_agent_credential_switch.py matrix --agents "{{agent}}" --versions "{{versions}}" --only-missing {{args}}
+
+# The re-run after an agent-version bump: every measurement the pinned
+# versions lack, for every agent.
+# Measure what the pinned versions of every agent still lack.
+probe-agent-credential-switch-changed *args:
+    cargo build -q -p llm-api-proxy --bin llm-api-proxy
+    ./scripts/probe_agent_credential_switch.py matrix --only-missing {{args}}
+
+# Second-session login, programmatic login and the agent's own UI, for the
+# default pinned version of each agent (or of one).
+# Usage: just probe-agent-credential-switch-methods claude
+# Measure the switch methods other than the native-file rewrite.
+probe-agent-credential-switch-methods agent="" *args:
+    cargo build -q -p llm-api-proxy --bin llm-api-proxy
+    ./scripts/probe_agent_credential_switch.py matrix {{ if agent != "" { "--agents " + agent } else { "" } }} --versions default --methods second-session-login,programmatic,ui-login {{args}}
+
+# The tables are the source of each agent spec's credential-switching section.
+# Print the stored measurements as per-version-range tables.
+probe-agent-credential-switch-render agent="":
+    ./scripts/probe_agent_credential_switch.py render {{ if agent != "" { "--agents " + agent } else { "" } }}
+
+# Offline; parses nix/agent-versions.nix and agent-credential-switching/.
+# Failing names the recipe that fixes it.
+# Merge gate: every pinned agent version has its credential-switch measurements.
+check-agent-credential-switch-coverage:
+    python3 "{{root-dir}}/scripts/probe_agent_credential_switch.py" check-coverage
+
 # Run all currently active credential reload probes.
 probe-agent-credential-reload-all timeout="90" *args:
     for agent in codex claude qwen gemini opencode goose cursor copilot grok; do echo "==> ${agent}"; ./scripts/probe_agent_credential_reload.py "${agent}" --timeout "{{timeout}}" {{args}}; done

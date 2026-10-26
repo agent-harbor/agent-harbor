@@ -438,6 +438,39 @@ servers and holds no OpenAI token on the device. The comparison, and what it cha
 Harbor, is in
 [Credential-Minting-and-Sync.md § ChatGPT Sign-In](../Credential-Minting-and-Sync.md#chatgpt-sign-in-codex-opencode-and-amp-compared).
 
+### Credential switching
+
+Cross-agent design, methods M1-M6 and the decision rules: [Credential-Switching.md](Credential-Switching.md) (ACS-AREQ1); protocol and record format: [Credential-Switching-Measurement.md](Credential-Switching-Measurement.md).
+
+**Native login rewritten:** `~/.codex/auth.json` (`auth_mode: chatgpt`, `tokens`). **Routing:** `HTTPS_PROXY` + `SSL_CERT_FILE`; Codex's Responses WebSocket fails through the listener (`502`) and Codex falls back to HTTPS after five reconnects (about 7 s), which is the probe's routing, not a credential effect. **Sessions:** `codex exec` (headless), the TUI, and `codex app-server` (JSON-RPC over stdio: `initialize`, `thread/start`, `turn/start`).
+
+Measured with `just probe-agent-credential-switch-versions` (every pinned version) and `just probe-agent-credential-switch-methods` (the default version and the versions installed on the measuring host); records in `agent-credential-switching/codex.jsonl`. Cells: the account the retries carried (`B` = the new login; "kept A (n retries)" = every retry carried the old one), or for _next turn_ the account of the session's next turn after the switch; "turn failed" when the agent gave up the turn; in parentheses what else the run showed (a refresh grant, a revocation). Faults are the agent's retryable status, `401`, and none (next turn).
+
+| Versions          | native-file, 503   | native-file, 401       | native-file, next turn |
+| ----------------- | ------------------ | ---------------------- | ---------------------- |
+| 0.137.0 – 0.162.1 | kept A (4 retries) | no retry (turn failed) | kept A                 |
+
+| Versions | second-session-login, 503            | second-session-login, 401                | second-session-login, next turn | programmatic, 503      | programmatic, 401      | programmatic, next turn |
+| -------- | ------------------------------------ | ---------------------------------------- | ------------------------------- | ---------------------- | ---------------------- | ----------------------- |
+| 0.154.0  | kept A (4 retries) (revoked a login) | no retry (turn failed) (revoked a login) | kept A (revoked a login)        | kept A (4 retries)     | no retry (turn failed) | B                       |
+| 0.162.1  | kept A (4 retries) (revoked a login) | no retry (turn failed) (revoked a login) | kept A (revoked a login)        | no retry (turn failed) | no retry (turn failed) | B                       |
+
+Measured 2026-10-26.
+
+**What the runs show:**
+
+- Codex never re-reads `auth.json` for a retry of a `503`.
+- A `401` makes Codex reload `auth.json` only if it names the same ChatGPT account (`reload_if_account_id_matches`, `codex-rs/login/src/auth/manager.rs`); another account fails the turn: "Your access token could not be refreshed because you have since logged out or signed in to another account. Please sign in again."
+- The TUI's next turn keeps the old login: Codex has no file watcher; an outside change is not observed until `reload()`.
+- **Second-session login** (`codex login --device-auth`): it **revokes the previous login first** (`POST auth.openai.com/oauth/revoke` with the old account's token), then completes the device-code login; the running session keeps the old login. With real accounts the revocation kills the old account's token family for every holder.
+- **Programmatic** (`account/login/start` `chatgptDeviceCode` on the session's own `app-server`): between turns the login completes, `account/updated` is sent, and the next turn carries the new account. Sent while a turn is pending, 0.162.1 fails that turn ("Fatal error: application network permission was revoked").
+- **UI login:** not available; the TUI has `/logout` only.
+- The Nix-built Codex 0.157.0 and later TUI exits at start ("this CLI has no complete local package") until started with `--no-daemon`, as its error says; those TUI runs record the flag in their `configuration.command`.
+
+**Selected strategy:** Every measured version: **M6** (proxy-side substitution) in the pending turn. From the next turn **M4** where Codex is embedded through `app-server` (no Agent Harbor launch does so today), else M6.
+
+**Needs a real test account:** Confirming that `codex login`'s revocation invalidates the previous ChatGPT login at the provider (two ChatGPT test accounts).
+
 ### Skill Files
 
 Codex discovers skill files from `.codex/skills/<skill-name>/SKILL.md` in the project directory or `~/.codex/skills/` in the user's home. Skill files use YAML frontmatter with `name` and `description` fields, matching the same format as Claude Code.
