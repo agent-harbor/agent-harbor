@@ -3313,8 +3313,8 @@
       (=agent_harbor_sensitive_paths_on_host= located from the real home)
       and =/private/var/db/dslocal=, =/etc/sudoers=, =/etc/sudoers.d=;
       write =/tmp=, =/private/tmp=, =/var/folders=, =/private/var/folders=,
-      =/dev=, the artifact directory, the working directory and =HOME=
-      unless it is the real home or one of its ancestors; execute =/bin=,
+      =/dev=, and the artifact directory, the working directory and =HOME=,
+      each unless it is =/=, the real home or one of its ancestors; execute =/bin=,
       =/usr/bin=, =/usr/local/bin=, =/usr/lib=, =/System/Library=,
       =/nix/store= (when present) and the agent program's directory as
       written and resolved; executable mappings allowed (the agent profile's
@@ -3353,6 +3353,22 @@
       beside the agent fronts on macOS (=fixture_agent_binary=), since the
       profile executes only from the program's directory; elsewhere they
       start it where it was built, as before.
+    - *Review (2026-10-26).* The profile order is sound: the listener
+      allowance is the last network rule, and nothing after it (process
+      information, fork, sysctl) touches the network. The macOS-only code
+      was type-checked and linted on Linux with the =cfg= arms swapped
+      (=cargo check= and =cargo clippy -D warnings= of =ah-sandbox-macos=
+      and =llm-api-proxy=, lib, bins and tests, then restored). One defect
+      fixed: the working and artifact directories were made writable
+      without HOME's real-home filter, so a launch started from =/= wrote
+      =(allow file-write* (subpath "/"))=; every launch directory now
+      follows the rule (test
+      =seatbelt_launch_directories_are_never_the_real_home_or_an_ancestor=).
+      A pre-existing builder defect outside AL19c's profile (its AF_UNIX
+      allowances precede =(deny network*)= and so never take effect) is
+      recorded in
+      issues/2026-10-26-seatbelt-unix-socket-allowances-are-overridden-by-the-later-network-deny.org;
+      the collection profile allows no AF_UNIX socket, so it is unaffected.
 
 *** Deliverables
     - [x] =ah_sandbox_macos=: =SbplBuilder= built on every platform, =allow_loopback_tcp_ports= and =loopback_port_allow_rules=; the profile-text tests run on Linux.
@@ -3395,6 +3411,11 @@
       description: HOME is writable when it is the collector's throwaway home, and not when it is the real home, an ancestor of it, or /.
       status: passing (2026-10-26, same run, Linux)
       falsifying_mutation: Dropping the real-home filter makes the real home writable and fails it.
+    - test_name: seatbelt_launch_directories_are_never_the_real_home_or_an_ancestor
+      file: crates/llm-api-proxy/src/collection_mode.rs
+      description: Added by the AL19c review. The working directory and the artifact directory follow HOME's rule: a launch started from / or from the real home (as working and artifact directory) gets no write allowance for /, the real home or its parent; a directory below the real home stays writable; with no real home known / is still refused; the throwaway home stays writable.
+      status: passing (2026-10-26, AH_TEST_RESOURCE_GUARD=1 cargo nextest run -p llm-api-proxy --lib inside scripts/nix-env.sh, Linux)
+      falsifying_mutation: Restoring the implementation's HOME-only filter emits (allow file-write* (subpath "/")) for a launch from / and fails it (run in the review).
     - test_name: seatbelt_confinement_refuses_what_it_cannot_write_safely
       file: crates/llm-api-proxy/src/collection_mode.rs
       description: A path holding a quote (which would end its SBPL literal and add a rule) or a backslash is refused by profile(); a relative program and listener port 0 are refused by new().

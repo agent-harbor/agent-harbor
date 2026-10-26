@@ -491,9 +491,9 @@ impl SeatbeltConfinement {
     /// * execute: the system directories, `/nix/store` when present, and the
     ///   directory of the agent's program, as written and resolved (a
     ///   symlinked install runs from its target's directory);
-    /// * write: the shared temporary directories, `/dev`, the artifact
-    ///   directory, the working directory, and `HOME` unless it is the real
-    ///   home or one of its ancestors (the operator's own home stays
+    /// * write: the shared temporary directories, `/dev`, and the artifact
+    ///   directory, the working directory and `HOME`, each unless it is `/`,
+    ///   the real home or one of its ancestors (the operator's own home stays
     ///   read-only, as in the agent profile), each as written and resolved;
     /// * never read: the real home's secrets, Agent Harbor's state and the
     ///   system's account databases (the agent profile's deny list).
@@ -518,18 +518,25 @@ impl SeatbeltConfinement {
             }
         }
 
-        let mut writable_dirs = Vec::new();
-        let home = paths.home.filter(|home| {
-            home.is_absolute()
-                && home.parent().is_some()
-                && !paths.real_home.as_deref().is_some_and(|real| {
-                    with_resolved(real)
-                        .iter()
-                        .any(|real| with_resolved(home).iter().any(|home| real.starts_with(home)))
+        // A launch directory is made writable only when it is absolute, not
+        // `/`, and neither the real home nor one of its ancestors: a write
+        // allowance is a subpath, so `/` or the operator's home as the
+        // working directory (a `--collection-mode` launch started from a
+        // shell there) would otherwise open every file under it for writing,
+        // shell start-up files and `~/.ssh` included (read denies do not
+        // cover writes). The collector's own directories are throwaway ones,
+        // so this only ever drops a launch's accidental ancestor.
+        let real_homes: Vec<PathBuf> =
+            paths.real_home.as_deref().map(with_resolved).unwrap_or_default();
+        let may_write = |dir: &Path| {
+            dir.is_absolute()
+                && with_resolved(dir).iter().all(|dir| {
+                    dir.parent().is_some() && !real_homes.iter().any(|real| real.starts_with(dir))
                 })
-        });
-        for dir in [Some(paths.out_dir), paths.cwd, home].into_iter().flatten() {
-            if dir.is_absolute() {
+        };
+        let mut writable_dirs = Vec::new();
+        for dir in [Some(paths.out_dir), paths.cwd, paths.home].into_iter().flatten() {
+            if may_write(&dir) {
                 for dir in with_resolved(&dir) {
                     push_unique(&mut writable_dirs, dir);
                 }
@@ -819,6 +826,52 @@ mod tests {
         assert!(!writable("/nonexistent-al19c/Users/fixture-operator"));
         assert!(!writable("/nonexistent-al19c/Users"));
         assert!(!writable("/"));
+    }
+
+    /// The working directory and the artifact directory follow `HOME`'s
+    /// rule (review of AL19c): a `--collection-mode` launch started from `/`
+    /// or from the operator's home must not make that whole tree writable,
+    /// which a subpath write allowance would (the read denies of `~/.ssh`
+    /// and the like do not cover writes). A directory below the real home
+    /// stays writable, and with no real home known `/` is still refused.
+    #[test]
+    fn seatbelt_launch_directories_are_never_the_real_home_or_an_ancestor() {
+        let rules = |cwd: &str, out_dir: &str, real_home: Option<&str>| {
+            let mut paths = fixture_paths();
+            paths.cwd = Some(PathBuf::from(cwd));
+            paths.out_dir = PathBuf::from(out_dir);
+            paths.real_home = real_home.map(PathBuf::from);
+            let profile = SeatbeltConfinement::new(41733, paths)
+                .expect("confinement")
+                .profile()
+                .expect("profile");
+            profile
+                .lines()
+                .filter(|line| line.starts_with("(allow file-write*"))
+                .map(String::from)
+                .collect::<Vec<_>>()
+        };
+        let write = |dir: &str| format!("(allow file-write* (subpath \"{dir}\"))");
+        let operator = "/nonexistent-al19c/Users/fixture-operator";
+
+        let from_root = rules("/", "/nonexistent-al19c/run/capture", Some(operator));
+        assert!(!from_root.contains(&write("/")), "{from_root:?}");
+        let from_home = rules(operator, operator, Some(operator));
+        assert!(!from_home.contains(&write(operator)), "{from_home:?}");
+        assert!(
+            !from_home.contains(&write("/nonexistent-al19c/Users")),
+            "{from_home:?}"
+        );
+        let below = format!("{operator}/src/project");
+        let from_project = rules(&below, "/nonexistent-al19c/run/capture", Some(operator));
+        assert!(from_project.contains(&write(&below)), "{from_project:?}");
+        let no_real_home = rules("/", "/nonexistent-al19c/run/capture", None);
+        assert!(!no_real_home.contains(&write("/")), "{no_real_home:?}");
+        // The throwaway home is unaffected by the working directory's rule.
+        assert!(
+            from_root.contains(&write("/nonexistent-al19c/run/home")),
+            "{from_root:?}"
+        );
     }
 
     /// A path that would end its SBPL literal, a relative program and a

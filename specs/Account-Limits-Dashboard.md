@@ -1358,22 +1358,23 @@ only). What differs from, or settles, the design above:
     whose only network allowance is
     `(allow network-outbound (remote ip "localhost:<listener port>"))`, after
     `(deny network*)` (Seatbelt applies the last matching rule). Any other
-    connection, TCP or UDP, to another loopback port or to any non-loopback address, fails with `EPERM`, and so
-    does name resolution (no Mach service, the resolver's included, is
-    reachable). The profile's file and process rules are those of Agent
-    Harbor's macOS agent profile or narrower: deny by default; read
-    everywhere except the operator's secrets (`~/.ssh`, `~/Library/Keychains`,
-    `~/.gnupg`, `~/.aws`, `~/.config/gcloud`, `~/.azure`, `~/.kube`,
-    `~/.npmrc`, `~/.docker`, under the real home from the password database),
-    Agent Harbor's state and the system's account databases; write only the
-    shared temporary directories, `/dev`, the launch's artifact directory,
-    its working directory and its `HOME` when that is not the real home;
-    execute only from the system directories, `/nix/store` and the agent
-    program's directory (as written and resolved); process information
-    limited to the agent itself. `sandbox-exec` is protected by System
-    Integrity Protection, so dyld drops the `DYLD_*` variables when it starts
-    and the native connect redirector does not reach the agent there: the
-    agent reaches the listener through `HTTPS_PROXY`, which the three agents
+    connection, TCP or UDP, to another loopback port or to any non-loopback
+    address, fails with `EPERM`, and so does name resolution (no Mach
+    service, the resolver's included, is reachable). The profile's file and
+    process rules are those of Agent Harbor's macOS agent profile or
+    narrower: deny by default; read everywhere except the operator's secrets
+    (`~/.ssh`, `~/Library/Keychains`, `~/.gnupg`, `~/.aws`,
+    `~/.config/gcloud`, `~/.azure`, `~/.kube`, `~/.npmrc`, `~/.docker`,
+    under the real home from the password database), Agent Harbor's state
+    and the system's account databases; write only the shared temporary
+    directories, `/dev`, and the launch's artifact directory, working
+    directory and `HOME`, each only when it is not `/`, the real home or one
+    of its ancestors; execute only from the system directories, `/nix/store`
+    and the agent program's directory (as written and resolved); process
+    information limited to the agent itself. `sandbox-exec` is protected by
+    System Integrity Protection, so dyld drops the `DYLD_*` variables when it
+    starts and the native connect redirector does not reach the agent there:
+    the agent reaches the listener through `HTTPS_PROXY`, which the three agents
     honour, or the Node preload, and an agent that honours neither fails to
     connect rather than reaching a provider. An agent whose executables lie
     outside its program's directory (an npm-installed Codex starts a native
