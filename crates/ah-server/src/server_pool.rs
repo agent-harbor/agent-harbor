@@ -31,7 +31,10 @@
 //! When the connection drops the pool marks the server offline, publishes a
 //! presence change ([`PoolEvent::Presence`], [`UpstreamObserver::presence_changed`])
 //! and reconnects after an exponential, jittered, capped backoff
-//! ([`BackoffPolicy`]). Its state is readable at any time as
+//! ([`BackoffPolicy`]). The backoff resets only once a connection has proved
+//! stable ([`ServerPoolConfig::stability_window`]), so a server that accepts
+//! connections and drops them at once is retried ever more slowly, up to the
+//! cap, instead of once per initial delay. Its state is readable at any time as
 //! [`ServerConnectionStatus`] rows ([`ServerConnectionPool::status`]), which the
 //! daemon serves over its control socket (`GetServerConnections`).
 //!
@@ -84,6 +87,10 @@ const EVENT_CHANNEL_CAPACITY: usize = 256;
 /// `max`. Jitter spreads the reconnects of many workstations after a hub
 /// restart, so they do not arrive in lock-step
 /// (<https://aws.amazon.com/builders-library/timeouts-retries-and-backoff-with-jitter/>).
+///
+/// `n` counts the drops and failed attempts since the last *stable*
+/// connection, not since the last successful connect: see
+/// [`ServerPoolConfig::stability_window`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct BackoffPolicy {
     pub initial: Duration,
@@ -174,6 +181,19 @@ pub struct ServerPoolConfig {
     /// comment) before the connection counts as dead. Servers send a frame
     /// every 2 s and a keep-alive every 15 s.
     pub stream_idle_timeout: Duration,
+    /// How long a connection must stay up before it counts as stable and
+    /// resets the reconnect backoff. It counts as stable at the first stream
+    /// event or successful health probe that arrives at least this long after
+    /// it came online. A connection that drops sooner — a server that accepts
+    /// and closes at once, or crashes on every connect — does not reset the
+    /// backoff, so its retries keep doubling up to [`BackoffPolicy::max`]
+    /// instead of running once per [`BackoffPolicy::initial`] forever.
+    ///
+    /// The default, 10 s, is five stream frames (servers send one every 2 s)
+    /// and is shorter than the 15 s probe interval, so a healthy server is
+    /// recognized at its first frame after 10 s, and one without a stream at
+    /// its first probe.
+    pub stability_window: Duration,
     /// Transport settings; [`PersistentTransport::version`] is chosen per URL
     /// by the pool and ignored here.
     pub transport: PersistentTransport,
@@ -193,6 +213,7 @@ impl Default for ServerPoolConfig {
             probe_interval: Duration::from_secs(15),
             probe_timeout: Duration::from_secs(10),
             stream_idle_timeout: Duration::from_secs(45),
+            stability_window: Duration::from_secs(10),
             transport: PersistentTransport::default(),
             stream_path: DEFAULT_STREAM_PATH.to_string(),
             probe_path: DEFAULT_PROBE_PATH.to_string(),
@@ -359,7 +380,10 @@ pub struct ServerConnectionStatus {
     /// Round-trip time of the last successful probe.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub probe_rtt_ms: Option<u64>,
-    /// Failed attempts since the server was last online.
+    /// Failed attempts and dropped connections since the last stable
+    /// connection ([`ServerPoolConfig::stability_window`]): the retry number
+    /// the backoff is at. Connecting alone does not reset it; staying up for
+    /// the stability window does.
     pub consecutive_failures: u32,
     /// Delay of the pending retry, while offline.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -815,7 +839,7 @@ async fn run_connection(
             return;
         }
 
-        let (ending, was_online) = match connect_and_serve(
+        let (ending, stable) = match connect_and_serve(
             &weak,
             &name,
             &entry,
@@ -830,9 +854,11 @@ async fn run_connection(
             // The slot is gone.
             None => return,
         };
-        if was_online {
-            // A connected period resets the count: the first retry after a
-            // drop waits the initial delay.
+        if stable {
+            // A connection that stayed up for the stability window resets the
+            // count: the first retry after its drop waits the initial delay.
+            // A connection that dropped sooner does not, so a server that
+            // accepts and closes at once keeps backing off up to the cap.
             failures = 0;
         }
         if ending.kind == FailureKind::Rejected || ending.kind == FailureKind::Unresolved {
@@ -879,8 +905,9 @@ async fn run_connection(
 
 /// One attempt: resolve (when needed), open the stream (falling back from
 /// HTTP/2 prior knowledge to HTTP/1.1 once), and while it is healthy keep the
-/// server online. Returns how it ended and whether the server was online in
-/// between, or `None` when the slot is gone.
+/// server online. Returns how it ended and whether the connection proved
+/// stable ([`ServerPoolConfig::stability_window`]) before it did, or `None`
+/// when the slot is gone.
 async fn connect_and_serve(
     weak: &Weak<PoolInner>,
     name: &str,
@@ -948,7 +975,8 @@ async fn connect_and_serve(
         slot.status.stream = has_stream;
         slot.status.online_since = Some(now.clone());
         slot.status.last_seen = Some(now.clone());
-        slot.status.consecutive_failures = 0;
+        // `consecutive_failures` is left as it is: only a stable connection
+        // resets it (see `supervise`).
         slot.status.next_retry_ms = None;
         slot.status.connects += 1;
         info!(server = %name, protocol = %protocol, stream = has_stream, "upstream server online");
@@ -962,14 +990,14 @@ async fn connect_and_serve(
         return None;
     }
 
-    Some((
-        supervise(weak, name, generation, config, &client, stream).await,
-        true,
-    ))
+    Some(supervise(weak, name, generation, config, &client, stream).await)
 }
 
 /// Keep a connected server online until its stream fails, goes silent, or a
-/// probe fails.
+/// probe fails. Returns how it ended and whether the connection became stable
+/// first: a stream event or a successful probe at least
+/// [`ServerPoolConfig::stability_window`] after it came online. Becoming
+/// stable resets the slot's reported failure count at once.
 async fn supervise(
     weak: &Weak<PoolInner>,
     name: &str,
@@ -977,7 +1005,20 @@ async fn supervise(
     config: &ServerPoolConfig,
     client: &RestClient,
     mut stream: Option<EventStream>,
-) -> Ending {
+) -> (Ending, bool) {
+    let connected_at = tokio::time::Instant::now();
+    let mut stable = false;
+    // Record a sign of health; the first one past the window makes the
+    // connection stable.
+    let healthy = |stable: &mut bool| {
+        if !*stable && connected_at.elapsed() >= config.stability_window {
+            *stable = true;
+            debug!(server = %name, "upstream connection stable; backoff reset");
+            with_slot(weak, name, generation, |slot, _| {
+                slot.status.consecutive_failures = 0;
+            });
+        }
+    };
     let mut probes = tokio::time::interval_at(
         tokio::time::Instant::now() + config.probe_interval,
         config.probe_interval,
@@ -998,8 +1039,9 @@ async fn supervise(
                             notify(inner, |observer| observer.stream_event(name, &event));
                         });
                         if !alive {
-                            return Ending::new(FailureKind::StreamEnded, "removed");
+                            return (Ending::new(FailureKind::StreamEnded, "removed"), stable);
                         }
+                        healthy(&mut stable);
                         None
                     }
                     Some(Ok(SseItem::Comment(_))) => {
@@ -1010,13 +1052,16 @@ async fn supervise(
                     None => Some(Ending::new(FailureKind::StreamEnded, "the server ended the stream")),
                 };
                 if let Some(ending) = ending {
-                    return ending;
+                    return (ending, stable);
                 }
             }
             _ = &mut idle, if stream.is_some() => {
-                return Ending::new(
-                    FailureKind::Stalled,
-                    format!("no stream data for {} ms", config.stream_idle_timeout.as_millis()),
+                return (
+                    Ending::new(
+                        FailureKind::Stalled,
+                        format!("no stream data for {} ms", config.stream_idle_timeout.as_millis()),
+                    ),
+                    stable,
                 );
             }
             _ = probes.tick() => {
@@ -1027,8 +1072,9 @@ async fn supervise(
                             slot.status.last_seen = Some(now);
                             slot.status.probe_rtt_ms = Some(rtt.as_millis() as u64);
                         });
+                        healthy(&mut stable);
                     }
-                    Err(ending) => return ending,
+                    Err(ending) => return (ending, stable),
                 }
             }
         }

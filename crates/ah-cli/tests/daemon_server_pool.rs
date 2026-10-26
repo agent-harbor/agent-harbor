@@ -230,6 +230,39 @@ async fn tray_frame_where(
     }
 }
 
+/// Run the real `ah [--json] servers status` against the daemon (if any) whose
+/// PID file is `pid_file`; returns the exit status and stdout.
+async fn servers_status(
+    log: &mut TestLog,
+    ah_home: &Path,
+    pid_file: &Path,
+    json: bool,
+) -> (std::process::ExitStatus, String) {
+    let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_ah"));
+    if json {
+        command.arg("--json");
+    }
+    command
+        .args(["servers", "status"])
+        .env("AH_HOME", ah_home)
+        .env("AH_DAEMON_PID_FILE", pid_file)
+        .env("AH_SERVERS_CONFIG", ah_home.join("config.toml"))
+        .env_remove("AH_DAEMON_CONTROL_SOCK")
+        .env_remove("AH_API_KEY")
+        .stdin(std::process::Stdio::null());
+    let output = tokio::task::spawn_blocking(move || command.output())
+        .await
+        .expect("join the ah process")
+        .expect("run ah servers status");
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    log.note(format!(
+        "ah servers status (json={json}): {} stdout={stdout} stderr={}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    ));
+    (output.status, stdout)
+}
+
 fn hub_in_frame(frame: &serde_json::Value) -> Option<&serde_json::Value> {
     frame["executors"].as_array()?.iter().find(|executor| {
         executor["deviceName"].as_str().is_some_and(|name| name.starts_with("hub"))
@@ -301,6 +334,23 @@ async fn daemon_pools_catalog_servers_and_reports_them_over_the_control_socket()
         "status rows never carry the credential"
     );
 
+    // `ah servers status --json` prints the same rows from the running daemon,
+    // in the document shape it also uses without one.
+    let (status, stdout) = servers_status(&mut log, &ah_home, &pid_file, true).await;
+    assert!(status.success(), "{status}");
+    let document: serde_json::Value =
+        serde_json::from_str(&stdout).expect("ah servers status --json prints JSON");
+    assert_eq!(document["daemon"], "running", "{document}");
+    let hub_row = document["servers"]
+        .as_array()
+        .and_then(|servers| servers.iter().find(|row| row["name"] == "hub"))
+        .unwrap_or_else(|| panic!("the hub is listed: {document}"));
+    assert_eq!(hub_row["state"], "online", "{document}");
+    assert!(
+        !stdout.contains(API_KEY),
+        "the CLI never prints the credential"
+    );
+
     // The pool's stream feeds the desktop tray's multi-server roll-up.
     let frame = tray_frame_where(&rest_base, Duration::from_secs(15), |frame| {
         hub_in_frame(frame).is_some_and(|hub| hub["online"] == true && hub["activeAgents"] == 2)
@@ -332,4 +382,36 @@ async fn daemon_pools_catalog_servers_and_reports_them_over_the_control_socket()
     daemon.abort();
     let _ = daemon.await;
     upstream.abort();
+}
+
+/// With no daemon running, `ah servers status` says so and exits 0 — and with
+/// `--json` it says so in JSON, in the shape it prints for a running daemon
+/// (`{"daemon": "not_running", "servers": []}`), never as plain text. It does
+/// not start a daemon to answer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial_test::serial]
+async fn servers_status_without_a_daemon_prints_json_and_exits_zero() {
+    let mut log = TestLog::new("servers-status-no-daemon");
+    let tmp = tempfile::tempdir().unwrap();
+    let ah_home = tmp.path().join("ah-home");
+    std::fs::create_dir_all(&ah_home).unwrap();
+    // No daemon has written this PID file.
+    let pid_file = tmp.path().join("daemon.pid");
+
+    let (status, stdout) = servers_status(&mut log, &ah_home, &pid_file, true).await;
+    assert!(status.success(), "exit status {status}");
+    let document: serde_json::Value =
+        serde_json::from_str(&stdout).unwrap_or_else(|err| panic!("not JSON ({err}): {stdout:?}"));
+    assert_eq!(
+        document,
+        serde_json::json!({ "daemon": "not_running", "servers": [] })
+    );
+
+    let (status, stdout) = servers_status(&mut log, &ah_home, &pid_file, false).await;
+    assert!(status.success(), "exit status {status}");
+    assert_eq!(
+        stdout.trim(),
+        "no daemon running: no upstream server connections"
+    );
+    assert!(!pid_file.exists(), "a status query never starts a daemon");
 }
