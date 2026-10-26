@@ -1,0 +1,72 @@
+#+TITLE: The Codex /status screen route of the agent-screen collector opts the account in to Luna Reserve
+# cspell:ignore fedramp
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-26
+  :observed_in: agent-harbor @ f1641eafc4 and third-party/codex @ e1b9c9457c, by reading the code; no live account was used
+  :area: crates/ah-cli/src/daemon/agent_screen_collector.rs (ScreenRoute::CodexStatusScreen), crates/llm-api-proxy/src/collection_mode.rs
+  :END:
+
+  Found while implementing AL27 (AL-RESET-CREDITS). Searched first: =issues/=
+  and its archive (=git log -i -S'luna' -- issues/= finds nothing), the
+  milestone file (AL19, AL27) and =specs/Credentials-Management.md=
+  (=MAS-INV22=, OD-30).
+
+* Observed
+
+  The agent-screen collector (AL19) reads a Codex account first through
+  =codex app-server= (=account/rateLimits/read= with
+  ={"excludeResetCreditDetails": true}=; =supportsLunaReserve= absent, so
+  =false=), and falls back to the TUI's =/status= screen
+  (=ScreenRoute::CodexStatusScreen=, =screen_route(.., "/status", "")=).
+
+  The Codex TUI asks for rate limits with the opt-in set unconditionally:
+  =fetch_account_rate_limits= in
+  =third-party/codex/codex-rs/tui/src/app/background_requests.rs= builds
+  =GetAccountRateLimitsParams { supports_luna_reserve: true, .. }=. The app
+  server then calls =get_rate_limits_with_luna_reserve=, which adds
+  =x-openai-codex-luna-reserve: 1= to the usage GET, for every ChatGPT
+  non-FedRAMP login (=account_processor.rs=, the
+  =params.supports_luna_reserve && auth_mode == Chatgpt && !is_fedramp_account()=
+  branch). The field's doc says it lets the backend "record experiment
+  exposure after ordinary usage is blocked".
+
+  The collection mode the screen route runs under allows the usage GET
+  (=CODEX_ALLOW_LIST=: =GET /backend-api/wham/usage=) and matches requests by
+  host, method and path only, so the header passes.
+
+  So a passive limit read made by Agent Harbor's own collector, whenever the
+  app-server route is unavailable, opts the account in to Luna Reserve and
+  may record an experiment exposure: the provider-side state change
+  =MAS-INV22= forbids for every read path ("No read path (collector, usage
+  poll, list read, status, probe) sends =x-openai-codex-luna-reserve="). The
+  agent's own sessions sending it is not this defect: there the agent is
+  the client that applies the reserve.
+
+* Expected
+
+  =specs/Credentials-Management.md= =MAS-INV22= and § "The reserve header:
+  passive readers never send it"; =specs/Account-Limits-Dashboard.md= § Rank
+  3, active: the agents' own usage screens (a collection spends nothing and
+  changes nothing at the provider) and § Banked resets (AL27).
+
+* Why it was not fixed
+
+  The fix belongs in =collection_mode.rs=, which another branch is changing
+  (=al19c-macos-seatbelt=); AL27 was asked not to edit it.
+
+* Suggested direction
+
+  Either drop the header in collection mode (a per-agent list of request
+  headers the collection strips, here =x-openai-codex-luna-reserve= on the
+  Codex usage GET), which keeps the TUI fallback; or take the Codex TUI route
+  out of the fallback chain, which loses the screen reading when the app
+  server cannot answer. The first keeps coverage; it needs a test that the
+  provider fixture receives the GET without the header when the TUI sends it.
+
+* Related
+
+  =issues/2026-10-25-the-account-limits-parsers-never-read-codex-model-and-reset-credit-fields.org=
+  (the AL27 update); milestone AL27 (its "Weak spots").
