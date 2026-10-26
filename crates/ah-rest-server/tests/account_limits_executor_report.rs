@@ -60,7 +60,9 @@ use ah_local_db::{
     AccountLimitStore, DEFAULT_TENANT_ID, Database, PoolConfig, PostgresConfig, SslMode, WindowKey,
 };
 use ah_rest_api_contract::{AccountLimitObservationUpload, AccountLimitObservationsBatch};
-use ah_rest_server::enrollment::account_limits::report_executor_observations;
+use ah_rest_server::enrollment::account_limits::{
+    executor_device_id, report_executor_observations,
+};
 use rcgen::{
     BasicConstraints, Certificate, CertificateParams, DistinguishedName, DnType,
     ExtendedKeyUsagePurpose, IsCa, KeyPair, KeyUsagePurpose, SanType, SerialNumber,
@@ -496,6 +498,8 @@ async fn enrolled_executor_reports_observations_over_quic() {
     let pki = Pki::new();
     let gateway = Gateway::start(&pki, Some(server_db.clone())).await;
     let executor_id = format!("exec-al17-{}", uuid::Uuid::new_v4().simple());
+    // The device the server stores the executor's observations under.
+    let executor_device = executor_device_id(&executor_id);
 
     // A session on the executor: its proxy records two responses' unified
     // headers into the executor's database (sink (a)), under the executor
@@ -579,7 +583,7 @@ async fn enrolled_executor_reports_observations_over_quic() {
     // the executor id: the device comes from the SVID, never the payload.
     let expected: Vec<(String, String, i64)> = recorded
         .iter()
-        .map(|(_, id, seq)| (executor_id.clone(), id.clone(), *seq))
+        .map(|(_, id, seq)| (executor_device.clone(), id.clone(), *seq))
         .collect::<std::collections::BTreeSet<_>>()
         .into_iter()
         .collect();
@@ -590,7 +594,7 @@ async fn enrolled_executor_reports_observations_over_quic() {
     log.line(format!("server latest rows: {latest:?}"));
     assert_eq!(latest.len(), 2, "{latest:?}");
     for (kind, device, _, used) in &latest {
-        assert_eq!(device, &executor_id, "{kind} is the executor's window");
+        assert_eq!(device, &executor_device, "{kind} is the executor's window");
         let expected_used = if kind == WindowKind::Rolling5h.as_str() {
             40.0
         } else {
@@ -602,7 +606,7 @@ async fn enrolled_executor_reports_observations_over_quic() {
         );
     }
     let progress = AccountLimitStore::new(server_db.pool())
-        .device_ingest_progress(DEFAULT_TENANT_ID, &executor_id)
+        .device_ingest_progress(DEFAULT_TENANT_ID, &executor_device)
         .await
         .expect("progress")
         .expect("the executor's ingest progress");
@@ -692,6 +696,7 @@ async fn exercise_server_half(log: &mut TestLog, db: &Database) {
     let org = format!("org-al17-{}", uuid::Uuid::new_v4().simple());
     let executor = format!("exec-al17-{}", uuid::Uuid::new_v4().simple());
     let store = AccountLimitStore::new(db.pool());
+    let device = executor_device_id(&executor);
     let count = |org: String| async move {
         AccountLimitStore::new(db.pool())
             .history(
@@ -746,9 +751,10 @@ async fn exercise_server_half(log: &mut TestLog, db: &Database) {
         count(org.clone()).await.is_empty(),
         "nothing refused is stored"
     );
-    assert!(store.device_ingest_progress(&org, &executor).await.expect("progress").is_none());
+    assert!(store.device_ingest_progress(&org, &device).await.expect("progress").is_none());
 
-    // Stored under the SVID's executor id, acknowledged with its last number.
+    // Stored under the SVID's executor (`executor:<id>`), acknowledged with
+    // its last number, in the SVID's organization only.
     let reported =
         report_executor_observations(Some(db), &executor, &org, &report(&executor, batch.clone()))
             .await
@@ -757,9 +763,17 @@ async fn exercise_server_half(log: &mut TestLog, db: &Database) {
     assert_eq!(reported.acked_through_seq, 2);
     let rows = count(org.clone()).await;
     assert_eq!(rows.len(), 2);
-    assert!(rows.iter().all(|row| row.observation.values.device_id == executor));
+    assert!(rows.iter().all(|row| row.observation.values.device_id == device));
+    assert!(
+        count(DEFAULT_TENANT_ID.to_string()).await.iter().all(|row| row
+            .observation
+            .values
+            .device_id
+            != device),
+        "another organization holds none of them"
+    );
     let latest = store.latest_windows(&org, Some(ACCOUNT)).await.expect("latest");
-    assert_eq!(latest[0].values.device_id, executor);
+    assert_eq!(latest[0].values.device_id, device);
     assert_eq!(latest[0].values.used_percent, Some(20.0));
 
     // A replay is acknowledged and stores nothing more.
@@ -1020,7 +1034,7 @@ async fn a_gateway_login_without_account_limit_grants_answers_unavailable_on_pos
             .observation
             .values
             .device_id
-            != executor),
+            != executor_device_id(&executor)),
         "nothing stored"
     );
     restricted.pool().close().await;

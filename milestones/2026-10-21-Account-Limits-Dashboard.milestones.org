@@ -5478,6 +5478,11 @@
       file: crates/ah-cli/tests/servers_proxy_cli.rs
       description: Extended (AL15's =--scope= task). The real =ah= mints a token with =--scope account-limits:write=; =tokens list --kind service= lists the scope; an unknown scope is refused; the scoped token's empty batch is acknowledged (200) and the unscoped one's is 403.
       status: passing (2026-10-26)
+    - test_name: an_executor_and_a_named_key_naming_the_same_id_are_two_devices
+      file: crates/ah-rest-server/tests/account_limits_api.rs
+      description: Added by the review. A named REST key binds an id that is also an executor id (lowercase hex) and stores its observation 1; the executor of that id reports its own observation 1, which is acknowledged and stored under =executor:<id>=; both devices keep their own progress, and the client posts on. (The executor tests above now assert =device_id= = =executor:<executor id>=, the namespaced form of "device_id = executor id", and that another organization holds none of an executor's rows.)
+      status: passing (2026-10-26)
+      falsifying_mutation: the bare executor id as the device (before the review's fix): the executor's report is refused =local_seq_conflict= (verified 2026-10-26, red run).
     - test_name: an_executor_asks_a_gateway_that_stores_nothing_once_per_connection, a_gateway_that_takes_no_reports_is_told_apart
       file: crates/ah-rest-server/tests/account_limits_executor_report.rs, crates/ah-cli/src/server/enrollment_pool.rs
       description: Added by the review. A gateway that stores no reports (no database; equally an older gateway that closes the stream unanswered, or a login without grants) is asked once per connection: one refusal in 9 s, nothing acknowledged. The unit test tells an empty answer and =unavailable= apart from =internal= and an acknowledgement.
@@ -5562,11 +5567,10 @@
     - Weak spots. The executor reports the observations of its host's
       device id from its daemon database; whether the sessions an
       =enrollment-agent= runs record into that database on a real executor
-      (their user, their database path) is checked only live (below). An
-      executor id is not namespaced: a named REST client could bind the
-      same id before the executor reports, and their rows would share a
-      device (executor ids and the hex device ids of REST clients do not
-      collide in practice). The executor reports nothing while its
+      (their user, their database path) is checked only live (below). (The
+      review namespaced the executor's device as =executor:<executor id>=,
+      so a named REST client that binds the same id first no longer
+      shares it.) The executor reports nothing while its
       connection is down and catches up on the next one; its cursor and
       skew live beside an AL16 cursor of the same database when both exist,
       and the store corrects new own observations by the most recent one.
@@ -5588,8 +5592,8 @@
        works, and "account limits: no device id" or "the database does not
        open" when it cannot. Run one agent session on it.
     2. On the server host, =ah credentials status --json= (or the WebUI's
-       Account limits page) lists the account's window with =device_id= the
-       executor id within a few seconds; on the workstation it appears after
+       Account limits page) lists the account's window with =device_id=
+       =executor:<executor id>= within a few seconds; on the workstation it appears after
        the next AL16 pull (=sync-server= set).
     3. For the remote proxy, mint its token with
        =ah servers proxy --server <name> service-token mint --name <proxy>

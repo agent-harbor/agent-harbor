@@ -3333,3 +3333,110 @@ async fn e2e_three_consecutive_disagreements_surface_on_the_dashboard() {
         );
     }
 }
+
+/// Milestone AL17 review: an enrolled executor's observations are stored
+/// under `executor:<executor id>`, never under the bare id. A named REST
+/// client binds the device id its `X-AH-Device-Id` header names on first use
+/// (AL16), and an executor id may be a well-formed REST device id (lowercase
+/// hex); stored under the bare id, the executor and a client that bound that
+/// id first would share one device: one numbering (the executor's first
+/// report is refused `local_seq_conflict`), one skew estimate, and rows the
+/// dashboard attributes to the same device. The prefix is not a REST device
+/// id, so no client can bind it.
+#[tokio::test]
+#[serial_test::parallel(env)]
+async fn an_executor_and_a_named_key_naming_the_same_id_are_two_devices() {
+    const KEY: &str = "al17-invented-named-key-c-58a1";
+    // An executor id that is also a well-formed REST device id.
+    const SHARED_ID: &str = "a17000000000000000000000000000cc";
+    let keys =
+        ah_rest_server::auth::NamedApiKeys::new([("workstation-c".to_string(), KEY.to_string())])
+            .expect("named keys");
+    let server = start_server_full(Some(API_KEY), None, None, Some(keys), None).await;
+    let now = now_ms();
+    let post = |body| {
+        let request = client()
+            .post(server.url("/observations:batch"))
+            .header(header::AUTHORIZATION, format!("ApiKey {KEY}"))
+            .header(
+                ah_rest_api_contract::ACCOUNT_LIMITS_DEVICE_ID_HEADER,
+                SHARED_ID,
+            )
+            .json(&body);
+        async move { read(request.send().await.expect("post a batch")).await }
+    };
+
+    // The REST client binds the id first and stores its observation 1.
+    let (status, body, _) = post(batch(
+        now,
+        vec![upload("claude:work-a", 1, now - 2_000, 11.0)],
+    ))
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    // The executor of the same id reports its own observation 1.
+    let report = ah_executor_control_proto::ReportAccountLimitObservations {
+        executor_id: SHARED_ID.to_string(),
+        batch: serde_json::to_value(batch(
+            now,
+            vec![upload("claude:work-a", 1, now - 1_000, 22.0)],
+        ))
+        .expect("encode"),
+    };
+    let reported = ah_rest_server::enrollment::account_limits::report_executor_observations(
+        Some(&server.proxy_db),
+        SHARED_ID,
+        DEFAULT_TENANT_ID,
+        &report,
+    )
+    .await
+    .expect("the executor's observation is its own device's");
+    assert_eq!(reported.acked_through_seq, 1);
+
+    let store = AccountLimitStore::new(server.proxy_db.pool());
+    let executor_device = format!("executor:{SHARED_ID}");
+    for (device, seq) in [(SHARED_ID, 1), (executor_device.as_str(), 1)] {
+        let progress = store
+            .device_ingest_progress(DEFAULT_TENANT_ID, device)
+            .await
+            .expect("read")
+            .unwrap_or_else(|| panic!("{device}: progress"));
+        assert_eq!(progress.last_ingested_local_seq, seq, "{device}");
+    }
+    let rows: Vec<(String, Option<f64>)> = store
+        .history(
+            DEFAULT_TENANT_ID,
+            ah_local_db::WindowKey {
+                account_id: "claude:work-a",
+                window_kind: ah_account_limits::WindowKind::Rolling5h,
+                scope: "",
+            },
+            None,
+            1_000,
+        )
+        .await
+        .expect("history")
+        .into_iter()
+        .filter(|row| row.observation.values.observed_at_ms >= now - 60_000)
+        .map(|row| {
+            (
+                row.observation.values.device_id,
+                row.observation.values.used_percent,
+            )
+        })
+        .collect();
+    assert!(
+        rows.contains(&(SHARED_ID.to_string(), Some(11.0))),
+        "{rows:?}"
+    );
+    assert!(
+        rows.contains(&(executor_device.clone(), Some(22.0))),
+        "{rows:?}"
+    );
+    assert_eq!(rows.len(), 2, "{rows:?}");
+
+    // The client posts on under its own numbering, untouched by the executor.
+    let (status, body, _) = post(batch(now, vec![upload("claude:work-a", 2, now, 12.0)])).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(ack(&body).acked_through_seq, 2);
+}

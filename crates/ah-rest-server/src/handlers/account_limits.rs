@@ -1397,13 +1397,14 @@ async fn ingest_observations(
 impl IngestTarget {
     /// An enrolled executor (milestone AL17): the observations of the
     /// executor whose SVID authenticated the QUIC connection, stored under its
-    /// executor id in its organization. Like the remote proxy it may write any
-    /// account of the organization: the sessions placed on it use the
-    /// organization's accounts.
+    /// device [`crate::enrollment::account_limits::executor_device_id`] in its
+    /// organization. Like the remote proxy it may write any account of the
+    /// organization: the sessions placed on it use the organization's
+    /// accounts.
     pub(crate) fn executor(org_id: &str, executor_id: &str) -> Self {
         Self {
             org_id: org_id.to_string(),
-            device_id: executor_id.to_string(),
+            device_id: crate::enrollment::account_limits::executor_device_id(executor_id),
             allowed_accounts: None,
             own_device: false,
         }

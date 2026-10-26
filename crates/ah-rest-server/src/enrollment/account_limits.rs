@@ -18,7 +18,8 @@
 //! ([`crate::handlers::account_limits::store_ingest_batch`]): in one
 //! transaction, acknowledged only after the commit, with the executor's clock
 //! skew estimated per device, and a replayed observation id stored once. The
-//! device is the SVID's executor id; the payload names none, and a report
+//! device is the SVID's executor, `executor:<executor id>`
+//! ([`executor_device_id`]); the payload names none, and a report
 //! whose own `executor_id` claim differs from the SVID is refused and audited.
 //! Every refusal carries only a fixed code; the reason is logged to the
 //! `ah_audit` target, never told to the peer.
@@ -31,6 +32,21 @@ use ah_local_db::Database;
 
 use crate::error::ServerError;
 use crate::handlers::account_limits::{IngestTarget, store_ingest_batch};
+
+/// The device an enrolled executor's observations are stored under:
+/// `executor:<executor id>`, as the remote proxy's are under
+/// `proxy:<service token id>` (spec § Multi-device synchronization, "Who
+/// observes").
+///
+/// Never the bare executor id (AL17 review): a named REST client binds the
+/// device id its `X-AH-Device-Id` header names on first use (AL16), and an
+/// executor id may be a well-formed REST device id (lowercase hex). Under the
+/// bare id, a client that bound it first would share the executor's device:
+/// its numbering, its skew estimate and its rows. The colon makes this id one
+/// that no REST client can name.
+pub fn executor_device_id(executor_id: &str) -> String {
+    format!("executor:{executor_id}")
+}
 
 /// Store one executor report and answer it.
 ///

@@ -2248,7 +2248,7 @@ const ACCOUNT_LIMITS_REPORT_ANSWER_MAX_BYTES: usize = 64 * 1024;
 /// that device's observations numbered after the last acknowledgement, in
 /// batches of at most 500, as [`ControlMessage::ReportAccountLimitObservations`]
 /// on streams of the enrollment's SVID-authenticated connection. The server
-/// stores them under the SVID's executor id, acknowledges each batch after
+/// stores them under the SVID's executor (`executor:<id>`), acknowledges each batch after
 /// its commit with its estimate of this executor's clock skew, and the
 /// worker moves the cursor (`account_limit_sync_cursors`, server id
 /// `executor:<enrollment>`) only then: a report lost with its connection is
