@@ -468,3 +468,124 @@ async fn e2e_unreadable_limit_message_is_reported_only_while_reporting_is_on() {
         .expect("windows");
     assert!(windows.is_empty(), "{windows:?}");
 }
+
+/// `at_ms` rounded up to the hour, and how Claude Code prints that hour
+/// (`3pm (UTC)`).
+fn hour_at_or_after(at_ms: i64) -> (String, i64) {
+    let hour_ms = (at_ms + HOUR_MS - 1).div_euclid(HOUR_MS) * HOUR_MS;
+    let hour = hour_ms.rem_euclid(DAY_MS) / HOUR_MS;
+    let (clock, half) = match hour {
+        0 => (12, "am"),
+        1..=11 => (hour, "am"),
+        12 => (12, "pm"),
+        _ => (hour - 12, "pm"),
+    };
+    (format!("{clock}{half} (UTC)"), hour_ms)
+}
+
+/// The latest `rolling_5h` row of `account_id`.
+async fn latest_session_window(db: &Database, account_id: &str) -> ah_account_limits::WindowValues {
+    AccountLimitStore::new(db.pool())
+        .latest_windows(DEFAULT_TENANT_ID, Some(account_id))
+        .await
+        .expect("read the windows")
+        .into_iter()
+        .map(|row| row.values)
+        .find(|values| values.window_kind == WindowKind::Rolling5h)
+        .expect("a session window")
+}
+
+/// Review of milestone AL19b: a limit message is the least trusted reading
+/// of a window (the agent can print the same words itself), and the merge
+/// rule lets the newest limited reading win. As implemented, a message
+/// naming an earlier reset than the provider's own limited reading replaced
+/// it, so the account showed available before it was and selection sent it
+/// requests the provider refused. A message never moves a recorded limited
+/// window's reset earlier; one that names a later reset is still recorded.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e2e_a_limit_message_never_moves_a_recorded_reset_earlier() {
+    let daemon = start_daemon().await;
+    let now = now_ms();
+    let session_id =
+        session_failing_over(&daemon, now - 20 * MINUTE_MS, now - 10 * MINUTE_MS).await;
+    // The proxy's headers saw work-b limited until four hours from now.
+    let recorded_reset = now + 4 * HOUR_MS;
+    let mut header_reading = ah_account_limits::text::MessageWindow {
+        window_kind: WindowKind::Rolling5h,
+        scope: String::new(),
+        label: Some("five_hour".to_string()),
+        reset_at_ms: recorded_reset,
+        reset_basis: ResetBasis::Absolute,
+        window_seconds: Some(5 * 3_600),
+    }
+    .into_observation(
+        "claude:work-b",
+        "claude",
+        DEVICE,
+        now - MINUTE_MS,
+        ah_account_limits::text::MessageSurface::ClaudeCode,
+    );
+    header_reading.values.source = LimitSource::ProxyHeader;
+    header_reading.values.source_detail = None;
+    AccountLimitStore::new(daemon.db.pool())
+        .record_observation(DEFAULT_TENANT_ID, &header_reading, None, now)
+        .await
+        .expect("record the header reading");
+
+    // A message naming a reset one to two hours from now: earlier.
+    let (earlier, earlier_ms) = hour_at_or_after(now + HOUR_MS);
+    assert!(earlier_ms < recorded_reset);
+    publish(
+        &daemon,
+        &session_id,
+        agent_log(
+            &format!("You've hit your session limit \u{b7} resets {earlier}"),
+            now,
+        ),
+    )
+    .await;
+    // A window nothing recorded yet: once it is stored, the line above was
+    // handled (publication order).
+    let (weekly_reset, _) = weekly_reset_after(now);
+    publish(
+        &daemon,
+        &session_id,
+        agent_log(
+            &format!("You've hit your weekly limit \u{b7} resets {weekly_reset}"),
+            now + 1_000,
+        ),
+    )
+    .await;
+    wait_for_window(&daemon.db, "claude:work-b", WindowKind::Weekly).await;
+    let session = latest_session_window(&daemon.db, "claude:work-b").await;
+    assert_eq!(session.source, LimitSource::ProxyHeader, "{session:?}");
+    assert_eq!(session.reset_at_ms, Some(recorded_reset));
+
+    // Control: a message naming a later reset than the recorded one is
+    // recorded (it is the more conservative reading).
+    let (later, later_ms) = hour_at_or_after(now + 4 * HOUR_MS + 30 * MINUTE_MS);
+    assert!(later_ms > recorded_reset);
+    publish(
+        &daemon,
+        &session_id,
+        agent_log(
+            &format!("You've hit your session limit \u{b7} resets {later}"),
+            now + 2_000,
+        ),
+    )
+    .await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        let session = latest_session_window(&daemon.db, "claude:work-b").await;
+        if session.source == LimitSource::AgentOutput {
+            assert_eq!(session.reset_at_ms, Some(later_ms));
+            assert_eq!(session.status, WindowStatus::Limited);
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the later reset was not recorded: {session:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}

@@ -1243,8 +1243,11 @@ the same words the agent prints at line start itself (its prose, or a tool's
 output it repeats), so a session's output can forge a reading. What a
 forgery can do is bounded (AL19b review): it is recorded only for the
 account the session itself is bound to, its status is always `limited` (it
-can make that account look exhausted), and its reset must
-lie no earlier than the line (less a minute) and no later than the longest
+can make that account look exhausted), it never moves earlier the reset of a
+window already recorded as limited (a message whose reset is earlier than
+that of the latest row, from any source, still limited at the line's time
+records nothing, so an account is never shown available early; a limited
+row without a reset takes the message's), and its reset must lie no earlier than the line (less a minute) and no later than the longest
 window the message names plus an hour (`rolling_5h`: 5 h; `weekly`: 7 days;
 Codex, whose message names no window: 7 days; Gemini CLI's time of day: a
 day). A reset outside that range is drift (`out_of_range`) and records

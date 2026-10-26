@@ -52,9 +52,10 @@ use std::sync::{Arc, Mutex, RwLock, Weak};
 
 use ah_account_limits::breakage::{Breakage, ReportLimiter};
 use ah_account_limits::text::{
-    AgentLimitMessage, MessageClock, may_hold_limit_message, parse_agent_limit_message,
+    AgentLimitMessage, MessageClock, MessageWindow, may_hold_limit_message,
+    parse_agent_limit_message,
 };
-use ah_account_limits::{LimitSource, WindowKind, account_id};
+use ah_account_limits::{LimitSource, WindowKind, WindowStatus, account_id};
 use ah_domain_types::{AgentSoftware, SessionAccountAffinity};
 use ah_local_db::{AccountLimitStore, Database, TenantContext};
 use ah_rest_api_contract::SessionEvent;
@@ -439,6 +440,15 @@ impl Inner {
                     }
                     recorded.insert(key, (window.reset_at_ms, observed_at_ms));
                 }
+                if self.shortens_a_recorded_limit(&account, &window, observed_at_ms).await {
+                    debug!(
+                        surface = surface.id(),
+                        variant,
+                        "agent output: a limit message names an earlier reset than the one \
+                         recorded; kept the recorded one"
+                    );
+                    return;
+                }
                 let observation = window.into_observation(
                     &account,
                     session.agent.cli_arg(),
@@ -474,6 +484,46 @@ impl Inner {
                 }
             }
         }
+    }
+
+    /// Whether recording `window` for `account` would move the window's
+    /// reset earlier: its latest row (from any source) is still limited at
+    /// `observed_at_ms` and resets after `window` does.
+    ///
+    /// A limit message is the least trusted reading of a window: the agent
+    /// can print the same words itself. The merge rule lets the newest
+    /// limited reading win, so recording an earlier reset over a later one
+    /// (a provider's header, or an earlier message) would show the account
+    /// available before it is, and selection would send it a request the
+    /// provider refuses. Keeping the later reset is the conservative choice:
+    /// a real message never names an earlier reset of the instance a fresher
+    /// source already saw limited. A limited row without a reset (a 429
+    /// without reset headers) is not shortened by a reset: the message is
+    /// what dates it. A store error records the message as usual.
+    async fn shortens_a_recorded_limit(
+        &self,
+        account: &str,
+        window: &MessageWindow,
+        observed_at_ms: i64,
+    ) -> bool {
+        let rows = match AccountLimitStore::for_database(&self.deps.database)
+            .latest_windows(&self.deps.org_id, Some(account))
+            .await
+        {
+            Ok(rows) => rows,
+            Err(error) => {
+                debug!(%error, "agent output: could not read the recorded windows");
+                return false;
+            }
+        };
+        rows.iter().map(|row| &row.values).any(|values| {
+            values.window_kind == window.window_kind
+                && values.scope == window.scope
+                && values.status == WindowStatus::Limited
+                && values.reset_at_ms.is_some_and(|reset_at_ms| {
+                    reset_at_ms > observed_at_ms && reset_at_ms > window.reset_at_ms
+                })
+        })
     }
 
     /// Count `breakage` in the outbox when the consent gate says reporting
