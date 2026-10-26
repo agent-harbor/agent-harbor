@@ -3123,7 +3123,82 @@ impl DatabaseSessionStore {
                 parents.insert(parent_id);
             }
         }
+        self.without_imported_parents(session_id, Some(org_id), parents).await
+    }
+
+    /// The parents among `candidates` that `child_session_id`'s events are
+    /// projected into: all but the imported sessions
+    /// (Fleet-Session-Archive.md §3, "Sub-agents and forks").
+    ///
+    /// An imported session's recording is the conversion of its native file
+    /// alone; its frames, their sequence numbers and its high-water mark come
+    /// only from its uploads, under its recording generation. A wrapped
+    /// `SubAgent` event appended by the server would take a sequence number
+    /// the next upload needs, move the high-water mark past frames never
+    /// uploaded, and bypass the generation check, so an imported parent
+    /// receives none (neither in its recording nor on its broadcast channel).
+    ///
+    /// The parent is looked up in the child's tenant (`org_id`, else the
+    /// child's own): every route that names a parent requires it in the
+    /// request's tenant. An error is returned, and nothing is projected, when
+    /// the lookup fails, because a parent that cannot be shown to be live
+    /// must not be written to.
+    ///
+    /// Known gap: a hosted background store (the worker login, PostgreSQL
+    /// with no signed tenant transaction context) cannot read
+    /// `imported_sessions`, which is request-signed, so
+    /// [`crate::handlers::recording::imported_session_recording_generation`]
+    /// reports every parent there as not imported and the projections that
+    /// store makes are not filtered
+    /// (`issues/2026-10-25-hosted-worker-projections-cannot-tell-an-imported-parent-from-a-live-one.org`).
+    async fn without_imported_parents(
+        &self,
+        child_session_id: &str,
+        org_id: Option<&str>,
+        candidates: BTreeSet<String>,
+    ) -> anyhow::Result<BTreeSet<String>> {
+        if candidates.is_empty() {
+            return Ok(candidates);
+        }
+        let tenant = match org_id {
+            Some(org_id) => Self::tenant_context_for_optional_tenant_id(Some(org_id))?,
+            None => {
+                let cached = self.sessions.read().await.get(child_session_id).cloned();
+                self.tenant_context_for_session_record(child_session_id, cached.as_ref())
+                    .await?
+            }
+        };
+        let mut parents = BTreeSet::new();
+        for parent_id in candidates {
+            let imported = crate::handlers::recording::imported_session_recording_generation(
+                &self.db, &tenant, &parent_id,
+            )
+            .await
+            .map_err(|error| {
+                anyhow::anyhow!("checking whether parent {parent_id} is imported: {error}")
+            })?;
+            if imported.is_some() {
+                debug!(
+                    child_session_id,
+                    parent_session_id = %parent_id,
+                    "not projecting a sub-session's event into an imported session"
+                );
+            } else {
+                parents.insert(parent_id);
+            }
+        }
         Ok(parents)
+    }
+
+    /// The registered fan-out parents of `session_id` (`parent_registry`)
+    /// that its events are projected into ([`Self::without_imported_parents`]).
+    async fn registered_projection_parents(
+        &self,
+        session_id: &str,
+    ) -> anyhow::Result<BTreeSet<String>> {
+        let registered =
+            self.parent_registry.read().await.get(session_id).cloned().unwrap_or_default();
+        self.without_imported_parents(session_id, None, registered).await
     }
 
     async fn push_event(&self, session_id: &str, event: SessionEvent) -> anyhow::Result<()> {
@@ -3132,20 +3207,29 @@ impl DatabaseSessionStore {
         // Fan-out to parent session (if registered). SubAgent events are not
         // fanned out again to avoid recursive wrapping.
         if !matches!(event, SessionEvent::SubAgent(_)) {
-            let parent_ids = self.parent_registry.read().await.get(session_id).cloned();
-            if let Some(parent_ids) = parent_ids {
-                for parent_id in parent_ids {
-                    let wrapped = SessionEvent::sub_agent(
-                        session_id.to_string(),
-                        parent_id.clone(),
-                        serde_json::to_string(&event).unwrap_or_default(),
-                        event.timestamp(),
-                    );
-                    self.append_and_broadcast_event(&parent_id, wrapped).await?;
-                }
-            }
+            self.project_into_registered_parents(session_id, &event).await?;
         }
 
+        Ok(())
+    }
+
+    /// Append `event`, wrapped as a `SubAgent` event, to each registered
+    /// fan-out parent of `session_id` but an imported one
+    /// ([`Self::registered_projection_parents`]).
+    async fn project_into_registered_parents(
+        &self,
+        session_id: &str,
+        event: &SessionEvent,
+    ) -> anyhow::Result<()> {
+        for parent_id in self.registered_projection_parents(session_id).await? {
+            let wrapped = SessionEvent::sub_agent(
+                session_id.to_string(),
+                parent_id.clone(),
+                serde_json::to_string(event).unwrap_or_default(),
+                event.timestamp(),
+            );
+            self.append_and_broadcast_event(&parent_id, wrapped).await?;
+        }
         Ok(())
     }
 
@@ -4646,18 +4730,7 @@ impl SessionStore for DatabaseSessionStore {
         self.broadcast_session_event_only(session_id, event.clone()).await;
 
         if !matches!(event, SessionEvent::SubAgent(_)) {
-            let parent_ids = self.parent_registry.read().await.get(session_id).cloned();
-            if let Some(parent_ids) = parent_ids {
-                for parent_id in parent_ids {
-                    let wrapped = SessionEvent::sub_agent(
-                        session_id.to_string(),
-                        parent_id.clone(),
-                        serde_json::to_string(&event).unwrap_or_default(),
-                        event.timestamp(),
-                    );
-                    self.append_and_broadcast_event(&parent_id, wrapped).await?;
-                }
-            }
+            self.project_into_registered_parents(session_id, &event).await?;
         }
 
         Ok(())

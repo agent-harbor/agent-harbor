@@ -202,7 +202,10 @@ for each session file:
     A writer that another server process sharing the recordings directory
     cached still holds the removed file open, so a cached writer is reused
     only while `events.ahr` is the file it opened (same device and inode, or
-    volume and file index on Windows), and is reopened otherwise.
+    on Windows the same volume serial number and 128-bit file id), and is
+    reopened otherwise. The identity is read on each write and holds no
+    descriptor or handle of its own: the cached writer's open file keeps its
+    identity from being reused.
   - A lower `converter_version` than the stored one is refused with `409`
     and changes nothing, so a host running an older `ah` cannot undo a
     re-import made by a newer one. The body names the stored
@@ -233,6 +236,37 @@ for each session file:
     by whichever registers second (`ImportedSessions::resolve_links`). A
     session with the same parent id from another origin node or agent is not
     linked.
+  - No sub-agent's events are projected into an imported session's
+    recording. The server projects a live sub-session's events into its
+    parent: it wraps each in a `SubAgent` event and appends it to the
+    parent's events, `events.ahr` and high-water mark (the fan-out
+    registered by `parentSessionId` when the sub-session is created, and the
+    projection of a delivered event to the `parent_session_ids` of its
+    session). An imported recording is the conversion of its native file
+    alone: its frames and their sequence numbers come only from its uploads,
+    under its recording generation. A server-written frame would take a
+    sequence number the next upload needs and move the high-water mark past
+    frames that were never uploaded, so a grown file's `append` would skip
+    them; it would also escape the generation check and survive no
+    re-import. The projection therefore skips every parent that is an
+    imported session (an `imported_sessions` row in the child's tenant):
+    neither its recording nor its subscribers receive the wrapped event.
+    - An imported sub-agent is linked only through `parent_session_ids`
+      and is a recorded session of its own. Its upload publishes to its own
+      subscribers, and the parent's recording is unchanged.
+    - A live session may name an imported session as its parent (any
+      session of the tenant may be one). It keeps the link, and its own
+      recording, but the imported parent receives none of its events.
+    - The check is `DatabaseSessionStore::without_imported_parents`, applied
+      on each projection path. The in-memory store holds no imported
+      session: registration writes database rows only.
+    - Known gap: on the hosted platform the projections the server's
+      background store makes (its worker login, which holds no grant on the
+      request-signed `imported_sessions`) are not filtered, because that
+      store cannot tell an imported parent from a live one. Closing it needs
+      either a worker-readable marker or a worker grant, a hosted posture
+      decision recorded in
+      `issues/2026-10-25-hosted-worker-projections-cannot-tell-an-imported-parent-from-a-live-one.org`.
   - A session that was continued in another names its continuation
     (Claude Code 2.1.280's `continued-in` record, `continuedInSessionId`,
     which the conversion carries raw): the registration carries it as
@@ -905,7 +939,10 @@ names what does not exist yet and the milestone that builds it.
     the cached writer and removes `events.ahr`; the recording generation's
     lock, `AhrEventWriterRegistry::lock_session` and `SessionEventsGuard`
     (`ahr_events.rs`), and its checks, `append_imported` and
-    `require_current_generation` in `handlers/recording.rs`.
+    `require_current_generation` in `handlers/recording.rs`; the cached
+    writer's identity, `FileIdentity` (`ahr_events.rs`); the projection's
+    skip of imported parents, `DatabaseSessionStore::without_imported_parents`
+    (`models.rs`).
 - **Sessions (§3).** `SessionStore` and `DatabaseSessionStore` in
   `crates/ah-rest-server/src/models.rs`; the API object `Session`, with
   `vcs: VcsInfo` (`repo_url`, `branch`, `commit`), `parent_session_ids` and

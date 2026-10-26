@@ -3665,7 +3665,7 @@ Spec amendments (Fleet-Session-Archive.md):
 - test_name: just test-rust-package-focused ah-rest-server --test session_import_api
   file: Justfile
   description: Register, re-register (same id, no change), append past the ack, finalize, re-import on converter bump, prefix-hash mismatch, wrong tenant and unauthenticated requests behave as specified, in single-user and multi-tenant modes (the lifecycle, converter and prefix scenarios run in both); an interrupted re-import is repeated; the session_import token reaches only its executor's imports; links resolve in either order; the store operations on PostgreSQL
-  status: passing 2026-10-25 (follow-up fix review); 19 tests run, 19 passed (the stale-generation upload and the QUIC refusal in both modes, three lock interleavings, a live session unaffected; and, as at origin/agents 5296e9b5701: lifecycle, converter bump with the older converter's 409, and prefix mismatch with non-prefix-stable growth and a shrunk file, each in single-user and multi-tenant mode; an interrupted re-import; token scope; multi-tenant isolation; links; PostgreSQL store operations against the recipe's ephemeral cluster)
+  status: passing 2026-10-25 (review residuals, at origin/agents f95182f3280); 20 tests run, 20 passed (no sub-agent projection into an imported recording; the stale-generation upload and the QUIC refusal in both modes, three lock interleavings, a live session unaffected; and, as at origin/agents 5296e9b5701: lifecycle, converter bump with the older converter's 409, and prefix mismatch with non-prefix-stable growth and a shrunk file, each in single-user and multi-tenant mode; an interrupted re-import; token scope; multi-tenant isolation; links; PostgreSQL store operations against the recipe's ephemeral cluster)
   falsifying_mutation: comparing only the prefix length in decide (dropping the hash comparison) failed prefix_mismatch_and_unstable_growth_reimport (confirmed again in review 2026-10-25, at "rewritten": action reimport expected); not removing events.ahr in complete_reimport failed 5 of 11 (both converter-bump and both prefix tests at "the recording was truncated", and the interrupted re-import); admitting any imported session for a session_import token (dropping the origin_node check in authorize_imported_session_upload) failed session_import_token_reaches_only_its_executors_imports with 200 for another executor's import; both reverted, files byte-identical (2026-10-23)
 - test_name: just test-rust-package-focused ah-rest-server --lib
   file: Justfile
@@ -3855,6 +3855,63 @@ Review of the follow-up fix (2026-10-25):
   of 409); dropping the QUIC refusal failed both QUIC tests (2 frames
   written); not taking the events lock in the =append= registration failed
   the racing finalize at its deadline.
+
+Residuals of the review (2026-10-25):
+- Windows: the =cfg(not(unix))= branch of =FileIdentity= was never
+  compiled, and =same_file::Handle= kept a second handle open per cached
+  writer. It is now a =cfg(windows)= branch with no retained handle: the
+  volume serial number and 128-bit file id (=FILE_ID_INFO=, unique on ReFS
+  where the 64-bit index is not) through =GetFileInformationByHandleEx=
+  on a handle opened and closed per comparison, from the =windows-sys=
+  already in the tree; =same-file= is gone from the workspace. A Linux
+  cross check of the whole crate (=cargo clippy -p ah-rest-server --tests
+  --target x86_64-pc-windows-gnu=, rust-overlay 1.94.1 with the Windows std,
+  nixpkgs' mingw-w64 gcc and winpthreads, =detours-rs= and =libesedb-sys=
+  build scripts stubbed in scratch copies) stops before =ah-rest-server=, on
+  Windows build breaks already on =agents= in crates it depends on:
+  =ah-tui/src/session_safety.rs= (=serve_unix= and =std::os::unix= used
+  ungated) and =ah-cli/src/agent/launch_wait.rs= (=libc= ungated, =libc= is
+  a =cfg(unix)= dependency) and =use_cmd/desktop/substrate_session.rs=
+  (=desktop_session_artifacts_dir=). The =FileIdentity= code itself was
+  checked by =clippy -D warnings= in a scratch crate against the same
+  =windows-sys= 0.60.2 for =x86_64-pc-windows-gnu= and =-msvc=; it was not
+  run on Windows.
+- Sub-agent projection: the server wraps a sub-session's events in
+  =SubAgent= events and appends them to its parent's events, =events.ahr=
+  and high-water mark (=DatabaseSessionStore::push_event= and
+  =publish_session_event= through =parent_registry=, which every live
+  creation route fills from =parentSessionId=; the delivery projection
+  through the durable =parent_session_ids=). An imported sub-agent's upload
+  never reached it (imports do not register a fan-out parent), but a live
+  session created with an imported session as =parentSessionId= did:
+  =sub_agent_events_are_never_projected_into_an_imported_recording=
+  failed before the fix with the imported parent's recording changed. Every
+  projection path now skips imported parents
+  (=DatabaseSessionStore::without_imported_parents=). The test also pins
+  that the imported sub-agent leaves its imported parent byte-identical,
+  with the same high-water mark, and that a live parent still receives its
+  live sub-session's =SubAgent= event. 20/20 =session_import_api=; with
+  =recording_m3_contract=, =recording_append_m4=, =tenant_isolation=, the
+  =session_sharing_recording_*= suites, =event_fan_out_tests= and =--lib=,
+  1473/1473. Falsifying mutation: never treating a parent as imported in
+  =without_imported_parents= failed the new test at the live sub-session's
+  projection; reverted, file byte-identical.
+- Spec amendments: Fleet-Session-Archive.md §3 "Sub-agents and forks" (no
+  sub-agent's events are projected into an imported recording, and why;
+  imported sub-agents and live children of an imported parent), §3 "The
+  key" (the Windows identity, and no retained handle), §7 anchors.
+- Review of the residuals (2026-10-25): the =FileIdentity= Windows branch
+  re-checked by =clippy -D warnings= in a scratch crate for
+  =x86_64-pc-windows-gnu= and =-msvc= (and shown to be compiled there by an
+  injected type error), against the =windows-sys= 0.60.2 signatures; the
+  mutation above re-run, red at the live sub-session's projection, reverted
+  byte-identically. Known gap, recorded rather than fixed: on the hosted
+  platform the background store (worker login, no grant on the
+  request-signed =imported_sessions=) cannot see that a parent is imported,
+  so its projections are not filtered; closing it is a hosted posture
+  decision (§3 "Sub-agents and forks", and
+  =issues/2026-10-25-hosted-worker-projections-cannot-tell-an-imported-parent-from-a-live-one.org=).
+  The three Windows build breaks are recorded in =issues/= (2026-10-25).
 
 *** Key Source Files
 - crates/ah-rest-server/src/handlers/session_import.rs - the route, =decide=, =complete_reimport=
