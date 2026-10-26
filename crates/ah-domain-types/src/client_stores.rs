@@ -76,6 +76,22 @@ pub const LINUX_HOME_CLIENT_STORES: &[&str] = &[
     ".local/share/akonadi",
     ".local/share/local-mail",
     "Maildir",
+    ".config/Mailspring",
+    // Snap packages keep each application's data under `~/snap/<name>`
+    // (<https://snapcraft.io/docs/data-locations>); Ubuntu installs
+    // Thunderbird as a snap by default, and Slack, Signal, Telegram,
+    // Discord and the others are published as snaps too.
+    "snap/slack",
+    "snap/discord",
+    "snap/element-desktop",
+    "snap/teams-for-linux",
+    "snap/zulip",
+    "snap/telegram-desktop",
+    "snap/signal-desktop",
+    "snap/whatsapp-for-linux",
+    "snap/thunderbird",
+    "snap/evolution",
+    "snap/mailspring",
 ];
 
 /// Client stores under the home directory on macOS, relative to `$HOME`.
@@ -96,12 +112,15 @@ pub const MACOS_HOME_CLIENT_STORES: &[&str] = &[
     "Library/Group Containers/group.net.whatsapp.WhatsApp.shared",
     "Library/Containers/net.whatsapp.WhatsApp",
     "Library/Containers/desktop.WhatsApp",
+    // The Electron WhatsApp Desktop, before the native app.
+    "Library/Application Support/WhatsApp",
     // E-mail.
     "Library/Mail",
     "Library/Containers/com.apple.mail",
     "Library/Group Containers/group.com.apple.mail",
     "Library/Thunderbird",
     "Library/Group Containers/UBF8T346G9.Office/Outlook",
+    "Library/Application Support/Mailspring",
 ];
 
 /// Client stores under `%APPDATA%` (the roaming application data) on Windows.
@@ -185,6 +204,12 @@ mod tests {
             "/home/fixture/.thunderbird",
             "/home/fixture/.local/share/evolution",
             "/home/fixture/.var/app/org.signal.Signal",
+            // Ubuntu's default Thunderbird, and the chat clients' snaps.
+            "/home/fixture/snap/thunderbird",
+            "/home/fixture/snap/slack",
+            "/home/fixture/snap/signal-desktop",
+            "/home/fixture/snap/telegram-desktop",
+            "/home/fixture/.config/Mailspring",
         ] {
             assert!(linux.contains(&PathBuf::from(expected)), "{expected}");
         }
@@ -197,6 +222,8 @@ mod tests {
             "/Users/fixture/Library/Mail",
             "/Users/fixture/Library/Application Support/Slack",
             "/Users/fixture/Library/Application Support/Signal",
+            "/Users/fixture/Library/Application Support/WhatsApp",
+            "/Users/fixture/Library/Application Support/Mailspring",
         ] {
             assert!(macos.contains(&PathBuf::from(expected)), "{expected}");
         }

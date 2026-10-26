@@ -1851,8 +1851,8 @@ fn sds7_the_state_of_a_named_daemon_is_hidden() {
 /// whose history the daemon's adapters serve are hidden in the real Linux
 /// sandbox, in both postures, so an agent reaches that history only through
 /// `ah history`: a Slack desktop store, a Telegram Desktop session, a
-/// Thunderbird profile's mail and a Signal Desktop database each in the
-/// fixture `$HOME`, unreadable and their directories empty. The negative
+/// Thunderbird profile's mail (and a Snap Thunderbird's) and a Signal Desktop
+/// database each in the fixture `$HOME`, unreadable and their directories empty. The negative
 /// control is a file in a directory that is not a client store, beside
 /// them, which the same run reads: the reads work and the hiding is the
 /// sensitive set's doing.
@@ -1873,6 +1873,12 @@ fn sds9_mail_and_chat_client_stores_are_hidden() {
                 ".thunderbird/fixture.default-release/ImapMail/imap.mail.example/INBOX",
             ),
             ("signal", ".config/Signal/sql/db.sqlite"),
+            // Ubuntu installs Thunderbird as a Snap, whose profile lives under
+            // `~/snap/thunderbird` (SDS9 review).
+            (
+                "snap-thunderbird",
+                "snap/thunderbird/common/.thunderbird/fixture.default/Mail/Local Folders/Inbox",
+            ),
         ];
         let control = fixture.home.join(".config/Slackware-notes/notes.txt");
         for (_, relative) in stores {
