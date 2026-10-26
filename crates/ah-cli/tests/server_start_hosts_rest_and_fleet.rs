@@ -256,14 +256,8 @@ fn captured_summary(requests: &[CapturedRequest]) -> String {
 
 #[cfg(target_os = "linux")]
 fn write_executable(path: &Path, contents: &str) -> Result<()> {
-    std::fs::write(path, contents).with_context(|| format!("write {}", path.display()))?;
-    let mut permissions = std::fs::metadata(path)
-        .with_context(|| format!("stat {}", path.display()))?
-        .permissions();
-    use std::os::unix::fs::PermissionsExt as _;
-    permissions.set_mode(0o755);
-    std::fs::set_permissions(path, permissions)
-        .with_context(|| format!("chmod +x {}", path.display()))?;
+    ah_test_process_tree::write_executable(path, contents)
+        .with_context(|| format!("write {}", path.display()))?;
     Ok(())
 }
 

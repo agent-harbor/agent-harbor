@@ -4058,8 +4058,6 @@ mod zfs_gc_tests {
     use super::*;
     use std::cell::RefCell;
     use std::collections::{HashMap, VecDeque};
-    #[cfg(unix)]
-    use std::os::unix::fs::PermissionsExt;
 
     #[cfg(unix)]
     static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -4303,13 +4301,6 @@ mod zfs_gc_tests {
     }
 
     #[cfg(unix)]
-    fn make_executable(path: &std::path::Path) {
-        let mut permissions = std::fs::metadata(path).expect("script metadata").permissions();
-        permissions.set_mode(0o755);
-        std::fs::set_permissions(path, permissions).expect("chmod script");
-    }
-
-    #[cfg(unix)]
     fn fake_zfs_sudo_path_guard(fake_bin: &std::path::Path) -> EnvVarGuard {
         let mut path = std::ffi::OsString::from(fake_bin.as_os_str());
         path.push(":");
@@ -4361,10 +4352,8 @@ exit 1
 "#;
         let zfs_path = fake_bin.join("zfs");
         let sudo_path = fake_bin.join("sudo");
-        std::fs::write(&zfs_path, zfs_script).expect("write fake zfs");
-        std::fs::write(&sudo_path, sudo_script).expect("write fake sudo");
-        make_executable(&zfs_path);
-        make_executable(&sudo_path);
+        ah_test_process_tree::write_executable(&zfs_path, zfs_script).expect("write fake zfs");
+        ah_test_process_tree::write_executable(&sudo_path, sudo_script).expect("write fake sudo");
         std::fs::write(argv_log, "").expect("initialize argv log");
     }
 

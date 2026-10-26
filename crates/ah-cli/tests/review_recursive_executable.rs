@@ -11,7 +11,6 @@
 #![cfg(unix)]
 
 use std::fs;
-use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
@@ -26,13 +25,8 @@ fn ah_bin() -> PathBuf {
 }
 
 fn make_executable(path: &Path, body: &str) {
-    fs::write(path, body).unwrap_or_else(|error| panic!("write {}: {error}", path.display()));
-    let mut permissions = fs::metadata(path)
-        .unwrap_or_else(|error| panic!("read metadata for {}: {error}", path.display()))
-        .permissions();
-    permissions.set_mode(0o755);
-    fs::set_permissions(path, permissions)
-        .unwrap_or_else(|error| panic!("make {} executable: {error}", path.display()));
+    ah_test_process_tree::write_executable(path, body)
+        .unwrap_or_else(|error| panic!("write {}: {error}", path.display()));
 }
 
 fn seed_repo(root: &Path) {
@@ -65,7 +59,10 @@ fn run_git(root: &Path, args: &[&str]) {
 fn install_running_fixture(temp: &TempDir) -> PathBuf {
     let fixture = temp.path().join("newer ah fixture");
     if fs::hard_link(ah_bin(), &fixture).is_err() {
-        fs::copy(ah_bin(), &fixture).expect("copy renamed ah fixture");
+        // A copy is written through a descriptor this process holds, so it is
+        // written with the race-free helper instead of `fs::copy` (ETXTBSY).
+        let binary = fs::read(ah_bin()).expect("read ah binary");
+        ah_test_process_tree::write_executable(&fixture, binary).expect("copy renamed ah fixture");
     }
     fixture
 }

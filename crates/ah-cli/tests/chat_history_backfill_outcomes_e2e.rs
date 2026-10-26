@@ -54,7 +54,6 @@
 #![cfg(unix)]
 #![allow(clippy::disallowed_methods)] // tests write diagnostics to their logs
 
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
@@ -278,10 +277,7 @@ fn strings(value: &Value) -> Vec<String> {
 /// Write an executable stand-in automation host from `script`.
 fn write_host(dir: &Path, name: &str, script: &str) -> PathBuf {
     let host = dir.join(name);
-    std::fs::write(&host, script).expect("write stand-in automation host");
-    let mut perms = std::fs::metadata(&host).expect("host metadata").permissions();
-    perms.set_mode(0o755);
-    std::fs::set_permissions(&host, perms).expect("chmod stand-in automation host");
+    ah_test_process_tree::write_executable(&host, script).expect("write stand-in automation host");
     host
 }
 

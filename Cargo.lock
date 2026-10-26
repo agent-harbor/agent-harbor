@@ -3555,6 +3555,7 @@ dependencies = [
  "ah-starting-point",
  "ah-sudo-broker",
  "ah-test-paths",
+ "ah-test-process-tree",
  "ah-user-presence",
  "ah-vault",
  "ah-vm",

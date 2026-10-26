@@ -918,7 +918,7 @@ async fn launch(
     }
     // The stand-in for `claude`, pinned through `AH_CLAUDE_BINARY`.
     let claude = probe_dir.join(format!("claude-{run}"));
-    std::fs::write(
+    ah_test_process_tree::write_executable(
         &claude,
         format!(
             "#!/bin/sh\ncase \"$1\" in --version) echo '2.1.200 (Claude Code)'; exit 0 ;; esac\n\
@@ -929,10 +929,6 @@ async fn launch(
         ),
     )
     .expect("stand-in claude");
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(0o755)).expect("chmod");
-    }
 
     let mut command = device_ah(device);
     // Before any positional prompt.

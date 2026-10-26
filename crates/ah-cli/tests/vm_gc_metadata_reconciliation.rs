@@ -7,7 +7,6 @@
 
 use std::fs::{File, OpenOptions};
 use std::io::Write as _;
-use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::time::Duration;
@@ -80,7 +79,7 @@ impl Drop for TestLog {
 fn install_fake_docker(bin_dir: &Path) {
     std::fs::create_dir_all(bin_dir).expect("create fake Docker bin directory");
     let docker = bin_dir.join("docker");
-    std::fs::write(
+    ah_test_process_tree::write_executable(
         &docker,
         r#"#!/bin/sh
 set -eu
@@ -120,9 +119,6 @@ esac
 "#,
     )
     .expect("write fake Docker executable");
-    let mut permissions = std::fs::metadata(&docker).expect("stat fake Docker").permissions();
-    permissions.set_mode(0o755);
-    std::fs::set_permissions(&docker, permissions).expect("make fake Docker executable");
 }
 
 async fn seed_artifact(

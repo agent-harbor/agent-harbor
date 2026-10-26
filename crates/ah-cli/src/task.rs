@@ -6821,8 +6821,7 @@ exit {}
                     editor_exit_code
                 );
 
-                fs::write(&script_path, &script_content)?;
-                Command::new("chmod").args(["+x", &script_path.to_string_lossy()]).output()?;
+                ah_test_process_tree::write_executable(&script_path, &script_content)?;
                 editor_script = Some(script_path);
             }
 
