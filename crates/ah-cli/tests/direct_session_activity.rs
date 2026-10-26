@@ -91,6 +91,7 @@ async fn services(home: &Path) -> (Services, String, PathBuf, PathBuf, PathBuf) 
             fleet: None,
             acp_sock: None,
             task_manager_sock: Some(task.clone()),
+            build: None,
         },
     )
     .unwrap();

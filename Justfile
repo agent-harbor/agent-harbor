@@ -4498,6 +4498,12 @@ test-private-submodule-checkout-contract:
 test-publish-release-workflow-contract:
     @bash "{{root-dir}}/tests/publish-release-workflow-contract-test"
 
+# DBISO-M1: validate that release.yml builds with AH_BUILD_CHANNEL=release only
+# after its ancestry check against release-refs.toml and a clean checkout
+# (release_workflow_checks_ancestry_against_release_refs).
+test-release-channel-ancestry-contract:
+    @bash "{{root-dir}}/tests/release-channel-ancestry-contract-test"
+
 # Prove the stray-test-binary reaper cannot shoot a live test run.
 #
 # The property is asymmetric: a missed stray costs some disk until the next
@@ -4517,6 +4523,13 @@ test-sweep-cargo-target:
 # Validate current executable flake outputs and fail-closed installer evaluation.
 test-nix-flake-output-contract:
     @"{{root-dir}}/tests/nix-flake-output-contract-test"
+
+# DBISO-M1: from a committed snapshot of the working tree, the default `ah`
+# package reports `channel dev` with a checkout id derived from the flake
+# revision and `ah-release` reports `channel release`; from a dirty tree
+# `ah-release` fails to evaluate. Builds the CLI twice with Nix.
+test-nix-package-channel:
+    @"{{root-dir}}/tests/nix-package-channel-test"
 
 # Keep ah-cli's compile-time macOS launchd unit inside the filtered Nix
 # workspace source without admitting the whole packaging tree.

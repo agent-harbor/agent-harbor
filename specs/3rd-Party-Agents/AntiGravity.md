@@ -26,6 +26,18 @@ unable to address task files. The task-scoped Gemini settings also set
 `toolPermission` to `always-proceed`, because `agy --print` has no interactive
 reader for an approval prompt.
 
+These seed files (`.gemini/antigravity-cli/settings.json` and
+`cache/onboarding.json`) are written only into a home Agent Harbor owns. A
+`--home-isolation host` launch runs `agy` in the caller's own home, or with
+`--account` in a projection home whose entries are links into it, so the
+files there are the caller's own agy settings: the launch leaves them
+unchanged, and the command line alone carries its permission posture
+(`--dangerously-skip-permissions`, `--sandbox=false`, `--add-dir`). In an
+owned home each file is replaced atomically, never written through a link,
+and nothing is seeded below a directory on the way that is a link. (Earlier
+releases replaced the caller's `~/.gemini/antigravity-cli/settings.json` on
+every host-home launch.)
+
 AntiGravity rejects active workspace paths containing dot-prefixed components.
 REST-provisioned worktrees therefore use the visible
 `~/AgentHarborWorkspaces` cache by default. Deployments can override this with
@@ -165,6 +177,82 @@ saves, when either of these holds:
 relocates the CLI stack's state directory; it does not relocate the login
 stack's files, and the keyring is per login session, not per `HOME`.
 
+#### Where the app data directory is
+
+`agy` keeps its CLI-stack state — the login file `antigravity-oauth-token`,
+the keyring-unavailable marker `cache/antigravity-keyring-unavailable`,
+`settings.json`, conversations and logs — in one **app data directory**,
+`$HOME/.gemini/<name>`. The hidden option `--app_data_dir` names it; the
+default is `antigravity-cli`. ✓ Observed on 2026-10-25 with agy 1.2.3,
+1.3.5, 1.4.5 and 1.4.7 (Linux; the 1.4.x musl releases), each run with a
+temporary `HOME`, no network, `-p`, and its file accesses traced with
+`strace`; every release behaved the same:
+
+| Arguments / environment                                                                                                                                                        | Login file agy opened (under `$HOME`)                                                    |
+| ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------- |
+| none                                                                                                                                                                           | `.gemini/antigravity-cli/antigravity-oauth-token`                                        |
+| `--app_data_dir=foo`, `--app_data_dir foo`, `-app_data_dir=foo`, `-app_data_dir foo`, before or after `-p`                                                                     | `.gemini/foo/antigravity-oauth-token`                                                    |
+| `--app_data_dir=first --app_data_dir second`                                                                                                                                   | `.gemini/second/…` (the last occurrence wins)                                            |
+| `--app_data_dir=sub/dir`, `=foo/`, `=./rel`, `=a/../b`                                                                                                                         | `.gemini/sub/dir/…`, `.gemini/foo/…`, `.gemini/rel/…`, `.gemini/b/…` (cleaned lexically) |
+| `--app_data_dir=../up`, `=..`, `=.`                                                                                                                                            | `up/…`, `$HOME` itself, `.gemini` itself                                                 |
+| `--app_data_dir=../../out`                                                                                                                                                     | outside `$HOME` (`<parent of HOME>/out/…`)                                               |
+| `--app_data_dir=~/tilde`                                                                                                                                                       | `.gemini/~/tilde/…` (no `~` expansion)                                                   |
+| `--app_data_dir=` (empty)                                                                                                                                                      | `.gemini/antigravity-oauth-token`                                                        |
+| `--app_data_dir=/abs/path`                                                                                                                                                     | none: agy exits with `Failed to start: must not be absolute`                             |
+| `--add-dir --app_data_dir=foo`, `--model --app_data_dir=foo`                                                                                                                   | the default (the option took it as its value)                                            |
+| `-- --app_data_dir=foo`, or a positional argument                                                                                                                              | none: agy refuses the argument and exits                                                 |
+| `GEMINI_DIR=<elsewhere>`, with or without the option                                                                                                                           | unchanged: `GEMINI_DIR` moves neither                                                    |
+| `ANTIGRAVITY_APP_DATA_DIR`, `ANTIGRAVITY_GEMINI_DIR`, `JETSKI_APP_DATA_DIR`, `ANTIGRAVITY_CONFIG_REL_DIR`, `ANTIGRAVITY_EXECUTABLE_DATA_DIR` (names found in the 1.4.7 binary) | unchanged                                                                                |
+
+With a session bus address that cannot be reached, agy also opened the
+marker in the same directory (`.gemini/<name>/cache/antigravity-keyring-unavailable`);
+none of the traced runs opened `.gemini/jetski-standalone-oauth-token` or
+`.gemini/cache/antigravity-keyring-unavailable`. With no login in the
+directory agy printed `Authentication required. Please visit the URL to
+log in` and waited for a browser sign-in. These observations supersede the
+static reading above where they differ: `GEMINI_DIR` does not relocate the
+CLI stack's files in any traced release. The option-value rule follows Go's
+`flag` package, and agy 1.2.3 to 1.4.7 list the same options that take a
+value (`--add-dir`, `--agent`, `--conversation`, `--effort`,
+`-i`/`--prompt-interactive`, `--input-format`, `--json-schema`,
+`--log-file`, `--mode`, `--model`, `--output-format`, `-p`/`--print`/`--prompt`,
+`--print-timeout`, `--project`). macOS was not traced; the Go code paths
+are the same (`$HOME`-relative).
+
+Agent Harbor follows this in remote mode
+([Remote-LLM-Proxy-Google-Logins.md § What the device's agy sees](../Remote-LLM-Proxy-Google-Logins.md#what-the-devices-agy-sees),
+decision Q58) and in session discovery (`app_data_dir_from_args` takes the
+last occurrence; an absolute value names no data root).
+
+Open items, not yet aligned with these traces:
+
+- **Session discovery still honours `GEMINI_DIR`.** The Gemini home of the
+  caller (`gemini_dir_for_current_user`) and of a running agy
+  (`process_gemini_dir`) is `$GEMINI_DIR` when set, and the session writer,
+  the recorder ingest, `ah health` and the session-file audit resolve it the
+  same way, although no traced release reads it. With `GEMINI_DIR` unset or
+  `$HOME/.gemini` (as every Agent Harbor launch sets it) the result is the
+  same; with it pointing elsewhere discovery looks in a directory agy never
+  writes. _Fix direction:_ resolve the data roots from `HOME` alone in every
+  one of those modules, together.
+- **A stored account is projected into `antigravity-cli` only.** `ah agy
+--account X -- --app_data_dir=…` outside remote mode writes the account's
+  login to the default app data directory of the managed home (and of the
+  host-home projection, whose other directories are links into the caller's
+  `~/.gemini`), so agy reads no login there (a browser sign-in) or, through
+  the projection's links, the caller's own login. The re-import of a
+  refreshed login reads the default directory too. _Fix direction:_ the
+  shared resolver (`app_data_dir_values`, `app_data_dir_under_home`) for the
+  projection, the re-import and the host-home mirror's rebuilt directories,
+  as decision Q58 does for the placeholder.
+- **A host-home launch's native log goes into the caller's agy directory.**
+  The launch passes `--log-file <home>/.gemini/antigravity-cli/agy-<session>.log`
+  (`agy.log` without a session id), which for `--home-isolation host` is the
+  caller's own `~/.gemini/antigravity-cli`: the file is the launch's, but an
+  unrecorded launch shares `agy.log` with the caller's own runs. _Fix
+  direction:_ a log file under the Agent Harbor state root for a home the
+  launch does not own.
+
 #### `ah credentials import agy`
 
 `ah credentials import agy [NAME]` (alias `antigravity`) resolves the host's
@@ -243,8 +331,9 @@ decision Q32). The design rests on these observations of the released agy
 an intercepting test proxy:
 
 - **Where the login is read.** agy 1.4.5 reads
-  `$HOME/.gemini/antigravity-cli/antigravity-oauth-token` and ignores
-  `GEMINI_DIR` for it (with `GEMINI_DIR` pointing elsewhere, its login there
+  `$HOME/.gemini/antigravity-cli/antigravity-oauth-token` (the default app
+  data directory; [§ Where the app data directory is](#where-the-app-data-directory-is))
+  and ignores `GEMINI_DIR` for it (with `GEMINI_DIR` pointing elsewhere, its login there
   was not found and agy started its interactive login, writing its state
   under `$HOME/.gemini/antigravity-cli`). The jetski file alone is not read
   either. So a placeholder needs its own `HOME`.

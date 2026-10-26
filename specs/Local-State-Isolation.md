@@ -517,12 +517,23 @@ The fixture corpus's questions are resolved in
 
 ## Implementation
 
-Planned entry points (none exist yet):
+Entry points. Implemented (DBISO-M1):
 
-- Channel and checkout id: `crates/ah-domain-types/build.rs`, `BUILD_CHANNEL`;
-  the `ah-release` output and the channel arguments in
-  [`nix/packages.nix`](../nix/packages.nix); `release-refs.toml`; the
-  ancestry check in the release workflows.
+- Channel and checkout id: [`build.rs`](../crates/ah-domain-types/build.rs)
+  and [`build_channel.rs`](../crates/ah-domain-types/src/build_channel.rs)
+  (`BUILD_CHANNEL`, `CHECKOUT_ID`, `BuildIdentity`; the rules in
+  `build_channel/inputs.rs`); the version string in
+  [`ah-cli/src/version.rs`](../crates/ah-cli/src/version.rs); the PID file
+  field and the handshake comparison in
+  [`pidfile.rs`](../crates/ah-server/src/pidfile.rs) and
+  [`client.rs`](../crates/ah-server/src/client.rs); the `ah-release` output
+  and `devChannelEnv` in [`nix/packages.nix`](../nix/packages.nix);
+  [`release-refs.toml`](../release-refs.toml) and
+  [`check-release-ref-ancestry.sh`](../scripts/check-release-ref-ancestry.sh),
+  run by `release.yml`'s `release-ref-check` job and by `publish-release.yml`.
+
+Planned (none exist yet):
+
 - One resolver: `ah_domain_types::state_layout`, behind the resolvers that
   exist today: `ah_domain_types::ah_state_base_dir`,
   `Database::default_daemon_path` and `daemon_data_dir` in
@@ -554,5 +565,9 @@ Planned entry points (none exist yet):
 
 ## Key Integration Tests
 
-Planned; listed with their milestones in the milestone file (DBISO-M9 holds
+- [`build_channel.rs`](../crates/ah-domain-types/tests/build_channel.rs): a build without `AH_BUILD_CHANNEL` is `dev` with its checkout id, and the build script refuses any other value (DBISO-M1).
+- [`release_channel_ancestry_contract.py`](../tests/release_channel_ancestry_contract.py): `release.yml` builds the release channel only after the ancestry and clean-checkout check (DBISO-M1).
+- [`nix-package-channel-test`](../tests/nix-package-channel-test) (`just test-nix-package-channel`): the Nix outputs' channels and the dirty-tree refusal of `ah-release` (DBISO-M1).
+
+The rest are planned; listed with their milestones in the milestone file (DBISO-M9 holds
 the end-to-end set, DBISO-M8 the fixture gate).

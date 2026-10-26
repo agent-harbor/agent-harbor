@@ -19,8 +19,14 @@ regressing:
   `actions: read` for the job;
 * the checkout does not persist the job token into .git/config
   (https://github.com/actions/checkout#usage, `persist-credentials`);
-* only the two GitHub API steps receive the job token, and only the public
+* only the three GitHub API steps receive the job token, and only the public
   upload step receives the App token, each through its own step `env:`;
+* only builds of commits on a release ref are published (DBISO-M1,
+  specs/Local-State-Channels.md § Build channels): a full-history checkout,
+  then, before any download, a step that resolves each run's head commit and
+  runs scripts/check-release-ref-ancestry.sh on them without the job token.
+  The job simulation runs it against a fake checker and proves that a failed
+  check publishes nothing;
 * the App token is scoped to the one public repository and to
   `contents: write` (https://github.com/actions/create-github-app-token#inputs);
 * every expected artifact must download. The download step is executed
@@ -67,6 +73,10 @@ JOB = "publish"
 JOB_PERMISSIONS = {"contents": "write", "actions": "read"}
 
 VALIDATE_STEP = "Validate inputs"
+ANCESTRY_STEP = "Check release ref ancestry of the published runs"
+ANCESTRY_SCRIPT = "scripts/check-release-ref-ancestry.sh"
+# The head commit the fake `gh api` reports for every run.
+FAKE_HEAD_SHA = "0123456789abcdef0123456789abcdef01234567"
 DOWNLOAD_STEP = "Download release artifacts"
 PRIVATE_RELEASE_STEP = "Create GitHub Release in private repo"
 APP_TOKEN_STEP = "Generate token for public repo"
@@ -221,6 +231,11 @@ if [[ -z "${GH_TOKEN:-}" ]]; then
 fi
 case "$1 $2" in
   "run download") ;;
+  "api repos/agent-harbor/agent-harbor/actions/runs/"*)
+    [[ "$3 $4" == "--jq .head_sha" ]] || { echo "fake gh: unexpected api query: $*" >&2; exit 97; }
+    printf '%s\n' "${FAKE_GH_HEAD_SHA}"
+    exit 0
+    ;;
   "release create" | "release upload")
     verb="$2" tag="$3" repo=""
     shift 3
@@ -305,6 +320,21 @@ if [[ ! -f "$tarball_dir/ah-macos-arm64.tar.gz" ]]; then
   exit 1
 fi
 exit "${FAKE_HOMEBREW_STATUS:-0}"
+"""
+
+
+# Stands in for scripts/check-release-ref-ancestry.sh (which needs a real
+# full-history checkout, and has its own contract in
+# tests/release_channel_ancestry_contract.py). It records its arguments and
+# exits FAKE_ANCESTRY_STATUS; it fails if it was handed the job token.
+FAKE_ANCESTRY = """#!/usr/bin/env bash
+set -euo pipefail
+if [[ -n "${GH_TOKEN:-}" ]]; then
+  echo "fake ancestry check: the job token reached a repository script" >&2
+  exit 96
+fi
+printf '%s\\n' "$*" >>"$FAKE_ANCESTRY_LOG"
+exit "${FAKE_ANCESTRY_STATUS:-0}"
 """
 
 
@@ -400,12 +430,33 @@ def validate_static(text: str) -> None:
         (checkouts[0].get("with") or {}).get("persist-credentials") == "false",
         "the checkout must not persist the job token (`persist-credentials: false`)",
     )
+    require(
+        (checkouts[0].get("with") or {}).get("fetch-depth") == "0",
+        "the checkout must fetch full history (`fetch-depth: 0`) for the "
+        "release-ref ancestry check",
+    )
+    labels = [step_label(index, step) for index, step in enumerate(steps)]
+    checkout_index = steps.index(checkouts[0])
+    require(
+        ANCESTRY_STEP in labels
+        and checkout_index < labels.index(ANCESTRY_STEP) < labels.index(DOWNLOAD_STEP),
+        f"{ANCESTRY_STEP!r} must run after the checkout and before {DOWNLOAD_STEP!r}",
+    )
+    ancestry = step_named(steps, ANCESTRY_STEP)
+    require(
+        "if" not in ancestry,
+        f"{ANCESTRY_STEP}: must run in every mode (no `if:`)",
+    )
+    require(
+        f"env -u GH_TOKEN {ANCESTRY_SCRIPT} --require-clean" in ancestry.get("run", ""),
+        f"{ANCESTRY_STEP}: must run {ANCESTRY_SCRIPT} --require-clean without the job token",
+    )
 
     job_token_steps = referencing_steps(steps, JOB_TOKEN_REFERENCES)
     require(
-        job_token_steps == {DOWNLOAD_STEP, PRIVATE_RELEASE_STEP},
-        f"only {DOWNLOAD_STEP!r} and {PRIVATE_RELEASE_STEP!r} may receive the "
-        f"job token, found {sorted(job_token_steps)}",
+        job_token_steps == {ANCESTRY_STEP, DOWNLOAD_STEP, PRIVATE_RELEASE_STEP},
+        f"only {ANCESTRY_STEP!r}, {DOWNLOAD_STEP!r} and {PRIVATE_RELEASE_STEP!r} "
+        f"may receive the job token, found {sorted(job_token_steps)}",
     )
     app_token_steps = referencing_steps(steps, (APP_TOKEN_REFERENCE,))
     require(
@@ -413,7 +464,7 @@ def validate_static(text: str) -> None:
         f"only {PUBLIC_RELEASE_STEP!r} may receive the App token, "
         f"found {sorted(app_token_steps)}",
     )
-    for name in (DOWNLOAD_STEP, PRIVATE_RELEASE_STEP, PUBLIC_RELEASE_STEP):
+    for name in (ANCESTRY_STEP, DOWNLOAD_STEP, PRIVATE_RELEASE_STEP, PUBLIC_RELEASE_STEP):
         env = step_named(steps, name).get("env") or {}
         tokens = [key for key, value in env.items() if "token" in value.lower()]
         require(tokens == ["GH_TOKEN"], f"{name}: the token must arrive as env GH_TOKEN")
@@ -623,6 +674,8 @@ class Scenario:
     missing: str = ""
     unset_secrets: frozenset[str] = frozenset()
     homebrew_status: int = 0
+    # Exit status of the (fake) release-ref ancestry checker.
+    ancestry_status: int = 0
 
     def inputs(self) -> dict[str, str]:
         return {
@@ -645,6 +698,8 @@ class JobRun:
     releases: list[str] = field(default_factory=list)
     r2_objects: set[str] = field(default_factory=set)
     homebrew_calls: list[str] = field(default_factory=list)
+    ancestry_calls: list[str] = field(default_factory=list)
+    downloads: list[str] = field(default_factory=list)
 
     def published(self) -> bool:
         return bool(self.releases or self.r2_objects or self.homebrew_calls)
@@ -737,10 +792,11 @@ def simulate_job(text: str, scenario: Scenario) -> JobRun:
                 workspace / script, (ROOT / script).read_text(encoding="utf-8")
             )
         install_executable(workspace / HOMEBREW_SCRIPT, FAKE_HOMEBREW)
+        install_executable(workspace / ANCESTRY_SCRIPT, FAKE_ANCESTRY)
         (cwd / "runner-temp").mkdir()
         logs = {
             name: cwd / f"{name}.log"
-            for name in ("downloads", "releases", "rclone", "homebrew", "output")
+            for name in ("downloads", "releases", "rclone", "homebrew", "ancestry", "output")
         }
         for log in logs.values():
             log.write_text("", encoding="utf-8")
@@ -756,6 +812,9 @@ def simulate_job(text: str, scenario: Scenario) -> JobRun:
             "FAKE_RCLONE_LOG": str(logs["rclone"]),
             "FAKE_HOMEBREW_LOG": str(logs["homebrew"]),
             "FAKE_HOMEBREW_STATUS": str(scenario.homebrew_status),
+            "FAKE_GH_HEAD_SHA": FAKE_HEAD_SHA,
+            "FAKE_ANCESTRY_LOG": str(logs["ancestry"]),
+            "FAKE_ANCESTRY_STATUS": str(scenario.ancestry_status),
         }
 
         step_outputs: dict[str, dict[str, str]] = {}
@@ -788,6 +847,8 @@ def simulate_job(text: str, scenario: Scenario) -> JobRun:
         run.releases = logs["releases"].read_text(encoding="utf-8").splitlines()
         run.r2_objects = set(logs["rclone"].read_text(encoding="utf-8").splitlines())
         run.homebrew_calls = logs["homebrew"].read_text(encoding="utf-8").splitlines()
+        run.ancestry_calls = logs["ancestry"].read_text(encoding="utf-8").splitlines()
+        run.downloads = logs["downloads"].read_text(encoding="utf-8").splitlines()
     return run
 
 
@@ -811,6 +872,25 @@ def check_full_publish(text: str) -> None:
         len(full.homebrew_calls) == 1,
         f"full publish must stage the Homebrew tap once: {full.describe()}",
     )
+    # One check, of the Linux/macOS run's and the Windows run's commits (the
+    # simulated dispatch has no separate macOS run).
+    require(
+        full.ancestry_calls == [f"--require-clean {FAKE_HEAD_SHA} {FAKE_HEAD_SHA}"],
+        f"full publish must check the ancestry of every published run: "
+        f"{full.ancestry_calls}; {full.describe()}",
+    )
+
+
+def check_ancestry_failure_publishes_nothing(text: str) -> None:
+    for scenario in (Scenario(ancestry_status=1), Scenario(ancestry_status=1, r2_only=True)):
+        refused = simulate_job(text, scenario)
+        require(
+            refused.failed_step == ANCESTRY_STEP
+            and not refused.published()
+            and not refused.downloads,
+            f"a commit on no release ref must stop the job at {ANCESTRY_STEP!r} "
+            f"before anything is downloaded or published: {refused.describe()}",
+        )
 
 
 def check_r2_only(text: str) -> None:
@@ -886,6 +966,7 @@ def check_homebrew_key_required_up_front(text: str) -> None:
 
 JOB_CHECKS: tuple[Callable[[str], None], ...] = (
     check_full_publish,
+    check_ancestry_failure_publishes_nothing,
     check_r2_only,
     check_r2_only_without_arm64,
     check_dry_run,
@@ -1006,6 +1087,25 @@ def mutation_suite(text: str) -> int:
             check_dry_run,
         ),
         "homebrew-failure-swallowed": (homebrew_swallowed, check_homebrew_failure_fails_job),
+        # DBISO-M1: the ancestry check must gate the publish.
+        "ancestry-check-skipped": (
+            mutate(
+                f'          env -u GH_TOKEN {ANCESTRY_SCRIPT} --require-clean "${{commits[@]}}"\n',
+                f'          env -u GH_TOKEN {ANCESTRY_SCRIPT} --require-clean "${{commits[@]}}" || true\n',
+            ),
+            check_ancestry_failure_publishes_nothing,
+        ),
+        "ancestry-check-gets-job-token": (
+            mutate(f"          env -u GH_TOKEN {ANCESTRY_SCRIPT}", f"          {ANCESTRY_SCRIPT}"),
+            check_full_publish,
+        ),
+        "ancestry-check-skips-windows-run": (
+            mutate(
+                'for run_id in "${RUN_ID}" "${MACOS_RUN_ID}" "${WINDOWS_RUN_ID}"; do',
+                'for run_id in "${RUN_ID}" "${MACOS_RUN_ID}"; do',
+            ),
+            check_full_publish,
+        ),
         "homebrew-failure-only-warns": (
             mutate(homebrew_error_exit, "the cause is fixed.\"\n            exit 0\n"),
             check_homebrew_failure_fails_job,
@@ -1026,6 +1126,15 @@ def mutation_suite(text: str) -> int:
         # The static no-op ban catches the pre-fix `|| echo` on its own, too.
         "homebrew-failure-swallowed-static": (homebrew_swallowed, validate_static),
         "checkout-persists-token": mutate("          persist-credentials: false\n", ""),
+        "checkout-shallow": mutate("          fetch-depth: 0\n", ""),
+        "ancestry-check-removed": mutate(
+            f'          env -u GH_TOKEN {ANCESTRY_SCRIPT} --require-clean "${{commits[@]}}"\n',
+            "          :\n",
+        ),
+        "ancestry-check-only-in-full-publish": mutate(
+            f"      - name: {ANCESTRY_STEP}\n",
+            f"      - name: {ANCESTRY_STEP}\n        if: ${{{{ !inputs.r2_only }}}}\n",
+        ),
         "checkout-persist-true": mutate(
             "persist-credentials: false", "persist-credentials: true"
         ),

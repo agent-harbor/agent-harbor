@@ -1,0 +1,143 @@
+#!/usr/bin/env bash
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# DBISO-M1 (`just test-nix-package-channel`): the Nix outputs' build channels
+# (specs/Local-State-Channels.md § Build channels).
+#
+# From a committed tree, the default package `ah` reports `channel dev` with a
+# checkout id derived from the flake revision (the first 12 hex digits of
+# SHA-256 of `self.rev`), and `ah-release` reports `channel release` with no
+# checkout id. From a dirty tree, `ah-release` fails to evaluate, while `ah`
+# (the negative control) still evaluates.
+#
+# The committed tree is a throw-away git repository holding a snapshot of
+# this checkout's working tree (tracked and untracked, non-ignored files), so
+# the test exercises the code as it is now, uncommitted changes included, and
+# never commits to or dirties this checkout. Submodules are not copied: the
+# Justfile's `nix` wrapper (scripts/nix-override-shim.sh) points the
+# `platform` input at this checkout's submodule, as for every recipe.
+#
+# This builds `ah` twice, so it takes as long as two Nix builds of the CLI.
+# The built binaries only print their version, under a scratch HOME and
+# AH_HOME. Full output goes to one log file, whose path and size are printed
+# on failure.
+
+set -euo pipefail
+
+root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+log_dir="${AH_TEST_LOG_DIR:-${root}/.result/test-logs}"
+mkdir -p "$log_dir"
+log_file="$(mktemp "${log_dir}/nix-package-channel.XXXXXX.log")"
+work="$(mktemp -d "${TMPDIR:-/tmp}/ah-nix-package-channel.XXXXXX")"
+trap 'chmod -R u+w "$work" 2>/dev/null || true; rm -rf "$work"' EXIT
+
+fail() {
+  printf 'nix package channel test failed: %s\nlog: %s (%s bytes)\n' \
+    "$1" "$log_file" "$(wc -c <"$log_file")" >&2
+  exit 1
+}
+
+log() {
+  printf '%s\n' "$*" >>"$log_file"
+}
+
+# --- A committed snapshot of the working tree --------------------------------
+snapshot="${work}/snapshot"
+mkdir -p "$snapshot"
+log "== snapshot of ${root} in ${snapshot}"
+(
+  cd "$root"
+  # Gitlinks (submodules) are directories in the working tree; skip them.
+  mapfile -t gitlinks < <(git ls-files -s | awk '$1 == "160000" { print $4 }')
+  git ls-files -z --cached --others --exclude-standard |
+    while IFS= read -r -d '' path; do
+      for gitlink in "${gitlinks[@]+"${gitlinks[@]}"}"; do
+        [[ "$path" == "$gitlink" ]] && continue 2
+      done
+      # A tracked file deleted in the working tree is not part of it.
+      if [[ -f "$path" || -L "$path" ]]; then
+        printf '%s\0' "$path"
+      fi
+    done |
+    tar --null --files-from=- -cf - | tar -xf - -C "$snapshot"
+) >>"$log_file" 2>&1 || fail "could not snapshot the working tree"
+
+snapshot_git() {
+  git -C "$snapshot" \
+    -c user.name=nix-package-channel-test \
+    -c user.email=nix-package-channel-test@localhost \
+    -c commit.gpgsign=false "$@"
+}
+{
+  # Chained with `&&`: `set -e` does not apply inside a `{ ...; } || fail`
+  # list, so a failed step would otherwise be ignored.
+  # --force: a tracked file can match an ignore pattern (resources/.gitignore
+  # ignores itself); everything copied belongs in the snapshot.
+  snapshot_git init --quiet --initial-branch=snapshot &&
+    snapshot_git add --all --force . &&
+    snapshot_git commit --quiet -m "nix-package-channel-test snapshot"
+} >>"$log_file" 2>&1 || fail "could not commit the snapshot"
+# Lock the snapshot's `platform` input to the same source the Justfile's
+# `nix` wrapper overrides it with. Nix leaves `self.rev` out of a flake whose
+# lock file an override changes without writing it (observed with Nix 2.32),
+# so without this the default package would fall back to the NAR hash and
+# the revision-derived checkout id could not be checked. A pinner's flake
+# locks this flake by revision, so it always has `self.rev`.
+if declare -F ah_platform_source_ref >/dev/null && [[ -n "${AH_PLATFORM_DIR:-}" ]]; then
+  {
+    # Chained with `&&`, as above: ah_platform_source_ref fails, leaving
+    # AH_PLATFORM_OVERRIDE_REF unset, when the submodule checkout differs
+    # from the gitlink, and that must reach `fail` with the log path.
+    ah_platform_source_ref &&
+      command nix flake lock "git+file://${snapshot}" \
+        --override-input platform "${AH_PLATFORM_OVERRIDE_REF:-}" &&
+      snapshot_git add --all --force . &&
+      snapshot_git commit --quiet --allow-empty -m "lock platform to the local submodule"
+  } >>"$log_file" 2>&1 || fail "could not lock the snapshot's platform input"
+fi
+rev="$(snapshot_git rev-parse HEAD)"
+expected_checkout="$(printf '%s' "$rev" | sha256sum | cut -c1-12)"
+flake="git+file://${snapshot}"
+log "== snapshot revision ${rev}; expected dev checkout id ${expected_checkout}"
+
+# --- Build and ask each package for its version -------------------------------
+scratch_home="${work}/home"
+mkdir -p "$scratch_home/ah-home"
+
+version_of() {
+  local attr="$1" out
+  log "== nix build ${flake}#${attr}"
+  out="$(nix build "${flake}#${attr}" --no-link --print-out-paths 2>>"$log_file")" ||
+    fail "nix build .#${attr} failed"
+  log "   -> ${out}"
+  HOME="$scratch_home" AH_HOME="$scratch_home/ah-home" "${out}/bin/ah" --version 2>>"$log_file" ||
+    fail "${attr}: ah --version failed"
+}
+
+dev_version="$(version_of ah)"
+log "ah --version: ${dev_version}"
+[[ "$dev_version" == *"channel dev, checkout ${expected_checkout}"* ]] ||
+  fail "the default package must report 'channel dev, checkout ${expected_checkout}', got: ${dev_version}"
+
+release_version="$(version_of ah-release)"
+log "ah-release --version: ${release_version}"
+[[ "$release_version" == *"channel release"* ]] ||
+  fail "ah-release must report 'channel release', got: ${release_version}"
+[[ "$release_version" != *"checkout"* ]] ||
+  fail "a release-channel build carries no checkout id, got: ${release_version}"
+
+# --- A dirty tree --------------------------------------------------------------
+printf '\n' >>"${snapshot}/release-refs.toml"
+log "== dirty tree: nix eval ${flake}#ah-release.drvPath must fail"
+if nix eval --raw "${flake}#ah-release.drvPath" >>"$log_file" 2>&1; then
+  fail "ah-release evaluated from a dirty tree"
+fi
+grep -q "ah-release refuses a dirty tree" "$log_file" ||
+  fail "ah-release failed on a dirty tree, but not with the dirty-tree refusal"
+log "== dirty tree: nix eval ${flake}#ah.drvPath must succeed (negative control)"
+nix eval --raw "${flake}#ah.drvPath" >>"$log_file" 2>&1 ||
+  fail "the default package must still evaluate from a dirty tree"
+
+printf 'ok: ah is channel dev (checkout %s), ah-release is channel release, and ah-release refuses a dirty tree\n' \
+  "$expected_checkout"

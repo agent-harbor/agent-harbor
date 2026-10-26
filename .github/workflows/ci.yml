@@ -181,6 +181,9 @@ jobs:
       - name: Verify release publisher least privilege
         run: just test-publish-release-workflow-contract
 
+      - name: Verify release builds check release-ref ancestry
+        run: just test-release-channel-ancestry-contract
+
       - name: Verify executable Nix flake outputs
         id: flake_output_contract
         env:

@@ -2592,6 +2592,10 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
         fleet: None,
         acp_sock: acp_sock_path.clone(),
         task_manager_sock: task_manager_sock_path.clone(),
+        // The daemon records its own channel and checkout id, which clients
+        // compare with theirs in the handshake (Local-State-Channels.md
+        // § Runtime endpoints and the handshake).
+        build: Some(ah_domain_types::BuildIdentity::current()),
     };
     write_pid_file_atomic(&pid_file_path, &contents)
         .with_context(|| format!("writing PID file {}", pid_file_path.display()))?;
@@ -3375,6 +3379,7 @@ mod tests {
             fleet: None,
             acp_sock: None,
             task_manager_sock: None,
+            build: None,
         }
     }
 
