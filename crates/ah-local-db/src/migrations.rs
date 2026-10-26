@@ -23,10 +23,10 @@
 
 pub use ah_db_migrations::{
     AppliedMigration, BoxFuture, CHECKSUM_LEN as MIGRATION_CHECKSUM_LEN, ChecksumUpgrade,
-    LegacyEvidence, MigrationConfig, MigrationPlan, PostgresDatabaseIdentity,
-    RawChecksumTransition, SchemaGeneration, SchemaMarkers, TransitionPolicy,
-    checksum as migration_checksum, checksum_hex as migration_checksum_hex,
-    normalize_sql as normalize_migration_sql,
+    EmbeddedMigrationSet, LegacyEvidence, MigrationConfig, MigrationPlan, MigrationSetListing,
+    PostgresDatabaseIdentity, RawChecksumTransition, SchemaGeneration, SchemaMarkers,
+    TransitionPolicy, checksum as migration_checksum, checksum_hex as migration_checksum_hex,
+    normalize_sql as normalize_migration_sql, verify_embedded_set,
 };
 use sqlx::migrate::Migrator;
 use sqlx::postgres::PgConnectOptions;
@@ -52,6 +52,19 @@ pub static SQLITE_MIGRATOR: Migrator = sqlx::migrate!("./migrations");
 /// The embedded PostgreSQL migration set
 /// (`crates/ah-local-db/migrations/postgres`).
 pub static POSTGRES_MIGRATOR: Migrator = sqlx::migrate!("./migrations/postgres");
+
+// `SQLITE_EMBEDDED_SET` and `POSTGRES_EMBEDDED_SET`: the root, head version,
+// file count and set digest of the two migrators above, computed by `build.rs`
+// from the files on disk (specs/Database-Promotion-Gates.md § Rules, rule 4).
+// `build.rs` also makes Cargo rebuild this crate when a migration file is
+// added, which `sqlx::migrate!` alone does not.
+// `tests/embedded_set.rs` proves both agree with the tree and the migrators.
+include!(concat!(env!("OUT_DIR"), "/embedded_migration_sets.rs"));
+
+/// Every migration set this crate embeds, in the order `ah health` reports
+/// them.
+pub const EMBEDDED_MIGRATION_SETS: [EmbeddedMigrationSet; 2] =
+    [SQLITE_EMBEDDED_SET, POSTGRES_EMBEDDED_SET];
 
 /// Version of the genesis migration of both backends: the only migration the
 /// 2026-09-21 runner could have recorded with a raw-byte checksum.

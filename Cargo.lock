@@ -2971,6 +2971,7 @@ name = "ah-notification-routing"
 version = "0.6.16"
 dependencies = [
  "ah-command-trace-server",
+ "ah-db-migrations",
  "ah-domain-types",
  "ah-hang-diag",
  "ah-rest-api-contract",
