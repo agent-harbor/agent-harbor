@@ -479,6 +479,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[serial_test::parallel(env)]
     fn parses_running_status() {
         assert_eq!(parse_docker_status("running"), VmState::Running);
         assert_eq!(parse_docker_status("Up 12 minutes"), VmState::Running);
@@ -491,6 +492,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn parses_ps_array() {
         let raw =
             r#"[{"ID":"abc","Names":"a","State":"running","Status":"Up 1s","Image":"alpine"}]"#;
@@ -501,6 +503,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn parses_ps_ndjson() {
         let raw = "\
             {\"ID\":\"a\",\"Names\":\"alpha\",\"State\":\"running\",\"Status\":\"Up 1s\",\"Image\":\"alpine\"}\n\
@@ -515,6 +518,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn row_to_vm_info_strips_leading_slash() {
         let row = DockerPsRow {
             id: "1234".into(),
@@ -529,6 +533,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn with_runtime_pins_binary() {
         let orch = DockerOrchestrator::with_runtime("podman");
         assert_eq!(orch.runtime_bin(), "podman");
@@ -537,6 +542,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn classifies_missing_images_without_hiding_daemon_failures() {
         let log_dir = tempfile::tempdir().expect("create unique docker classification log dir");
         let log_path = log_dir.path().join("docker-image-error-classification.log");

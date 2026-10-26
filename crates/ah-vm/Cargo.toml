@@ -35,6 +35,9 @@ ureq = { workspace = true }
 which = { workspace = true }
 
 [dev-dependencies]
+# Stand-in executables the tests write and then run (a fake qemu-img, ssh,
+# cloud-localds, tart, ...) are written without the ETXTBSY race (`write_executable`).
+ah-test-process-tree = { workspace = true }
 # The AH1 gate records a skip when the gosti fixture is absent (and fails
 # instead under AH_REQUIRE_GOSTI_FIXTURE=1).
 ci-skip-tracker = { workspace = true }

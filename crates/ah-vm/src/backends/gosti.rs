@@ -1091,6 +1091,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[serial_test::parallel(env)]
     fn remote_endpoint_normalizes_and_derives_authority() {
         let bare = RemoteEndpoint::new("127.0.0.1:8873", Some("t".into()));
         assert_eq!(bare.base_url, "http://127.0.0.1:8873");
@@ -1107,6 +1108,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn remote_endpoint_debug_redacts_token_and_empty_token_is_none() {
         let remote = RemoteEndpoint::new("h:1", Some("s3cr3t-token".into()));
         let debug = format!("{:?}", GostiOrchestrator::remote("h:1", "s3cr3t-token"));
@@ -1119,6 +1121,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn global_flags_precede_exec_separator() {
         let orch = GostiOrchestrator::with_binary("vm-harness")
             .with_backend("mock")
@@ -1143,6 +1146,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn remote_without_token_fails_closed_and_is_unavailable() {
         let orch = GostiOrchestrator {
             transport: Transport::Remote(RemoteEndpoint::new("127.0.0.1:1", None)),
@@ -1158,6 +1162,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn vm_lock_is_shared_across_clones_and_distinct_per_name() {
         let a = GostiOrchestrator::with_binary("vm-harness");
         let b = a.clone();

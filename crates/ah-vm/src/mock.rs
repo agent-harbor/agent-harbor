@@ -1070,6 +1070,7 @@ mod tests {
     /// - list_vms and list_images
     /// - Snapshot create/list/restore
     #[test]
+    #[serial_test::parallel(env)]
     fn test_mock_vm_orchestrator_lifecycle() {
         let mock = MockVmOrchestrator::new().with_image("ubuntu:22.04");
 
@@ -1237,6 +1238,7 @@ mod tests {
     /// - Exec on a non-existent VM fails
     /// - Method call recording with command arguments
     #[test]
+    #[serial_test::parallel(env)]
     fn test_mock_vm_orchestrator_exec() {
         let mock = MockVmOrchestrator::new().with_image("ubuntu:22.04");
         let vm_id = mock.create_vm(&create_opts("ubuntu:22.04")).unwrap();
@@ -1329,6 +1331,7 @@ mod tests {
     /// Verify that [`MockVmOrchestrator`] satisfies `Send + Sync` and can
     /// be used as a `dyn VmOrchestrator` trait object.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_mock_vm_orchestrator_is_send_sync_and_object_safe() {
         fn assert_send_sync<T: Send + Sync>() {}
         assert_send_sync::<MockVmOrchestrator>();

@@ -3581,9 +3581,6 @@ mod tests {
     #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
 
-    #[cfg(unix)]
-    use serial_test::serial;
-
     fn qemu_test_log_path(name: &str) -> PathBuf {
         let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../..")
@@ -3664,11 +3661,8 @@ set -eu
 {behavior}
 "#
         );
-        fs::write(&fake_qemu_img, script).expect("write fake qemu-img");
-        let mut permissions =
-            fs::metadata(&fake_qemu_img).expect("fake qemu-img metadata").permissions();
-        permissions.set_mode(0o755);
-        fs::set_permissions(&fake_qemu_img, permissions).expect("chmod fake qemu-img");
+        ah_test_process_tree::write_executable(&fake_qemu_img, script)
+            .expect("write fake qemu-img");
     }
 
     #[cfg(unix)]
@@ -3784,6 +3778,7 @@ set -eu
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn graceful_shutdown_timeout_allows_recipe_image_capture_cleanup() {
         assert!(
             GRACEFUL_SHUTDOWN_TIMEOUT >= Duration::from_secs(300),
@@ -3792,6 +3787,7 @@ set -eu
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn graceful_shutdown_acpi_responsive_guest_never_invokes_ssh() {
         let log_path =
             qemu_test_log_path("graceful_shutdown_acpi_responsive_guest_never_invokes_ssh");
@@ -3828,6 +3824,7 @@ set -eu
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn graceful_shutdown_slow_acpi_responsive_guest_never_invokes_ssh() {
         let log_path =
             qemu_test_log_path("graceful_shutdown_slow_acpi_responsive_guest_never_invokes_ssh");
@@ -3873,6 +3870,7 @@ set -eu
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn graceful_shutdown_uses_ssh_recovery_after_acpi_response_window() {
         let log_path =
             qemu_test_log_path("graceful_shutdown_uses_ssh_recovery_after_acpi_response_window");
@@ -3925,6 +3923,7 @@ set -eu
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn graceful_shutdown_monitor_failure_tries_ssh_without_waiting() {
         let log_path =
             qemu_test_log_path("graceful_shutdown_monitor_failure_tries_ssh_without_waiting");
@@ -3969,6 +3968,7 @@ set -eu
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn graceful_shutdown_uses_sigterm_only_when_acpi_and_ssh_fail() {
         let log_path =
             qemu_test_log_path("graceful_shutdown_uses_sigterm_only_when_acpi_and_ssh_fail");
@@ -4010,6 +4010,7 @@ set -eu
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn graceful_shutdown_does_not_exceed_short_caller_budget() {
         let log_path = qemu_test_log_path("graceful_shutdown_does_not_exceed_short_caller_budget");
         let mut shutdown = FakeGracefulShutdown::new(true);
@@ -4043,6 +4044,7 @@ set -eu
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn graceful_shutdown_caps_ssh_recovery_to_total_caller_budget() {
         let log_path =
             qemu_test_log_path("graceful_shutdown_caps_ssh_recovery_to_total_caller_budget");
@@ -4085,6 +4087,7 @@ set -eu
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn graceful_shutdown_zero_budget_does_not_wait_or_launch_ssh() {
         let log_path =
             qemu_test_log_path("graceful_shutdown_zero_budget_does_not_wait_or_launch_ssh");
@@ -4130,6 +4133,7 @@ set -eu
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn graceful_shutdown_propagates_host_sigterm_failure() {
         let log_path = qemu_test_log_path("graceful_shutdown_propagates_host_sigterm_failure");
         let mut shutdown = FakeGracefulShutdown::new(false);
@@ -4175,13 +4179,14 @@ set -eu
 
     #[cfg(unix)]
     #[test]
-    #[serial]
+    #[serial_test::serial(env)]
     fn graceful_shutdown_requests_guest_poweroff_over_ssh() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let temp = tempfile::tempdir().expect("temp qemu backend test");
         let fake_bin_dir = temp.path().join("bin");
         fs::create_dir(&fake_bin_dir).expect("create fake bin dir");
         let fake_ssh = fake_bin_dir.join("ssh");
-        fs::write(
+        ah_test_process_tree::write_executable(
             &fake_ssh,
             r#"#!/bin/sh
 : "${AH_FAKE_SSH_LOG:?}"
@@ -4192,9 +4197,6 @@ exit 0
 "#,
         )
         .expect("write fake ssh");
-        let mut perms = fs::metadata(&fake_ssh).expect("fake ssh metadata").permissions();
-        perms.set_mode(0o755);
-        fs::set_permissions(&fake_ssh, perms).expect("chmod fake ssh");
 
         let mut path_entries = vec![fake_bin_dir];
         if let Some(original_path) = env::var_os("PATH") {
@@ -4270,6 +4272,7 @@ exit 0
     ///
     /// Spec requirement: M37 / test_qemu_orchestrator_available
     #[test]
+    #[serial_test::parallel(env)]
     fn test_qemu_orchestrator_available() {
         if cfg!(not(target_os = "linux")) {
             println!(
@@ -4344,6 +4347,7 @@ exit 0
 
     /// Verify that [`detect_host_arch`] returns a non-empty string.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_detect_host_arch() {
         let arch = detect_host_arch();
         assert!(!arch.is_empty(), "host arch should be non-empty");
@@ -4356,12 +4360,14 @@ exit 0
 
     /// Verify that [`qemu_system_binary_name`] generates correct binary names.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_qemu_system_binary_name() {
         assert_eq!(qemu_system_binary_name("x86_64"), "qemu-system-x86_64");
         assert_eq!(qemu_system_binary_name("aarch64"), "qemu-system-aarch64");
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn parse_linux_proc_cmdline_splits_nul_separated_args() {
         assert_eq!(
             parse_linux_proc_cmdline(b"/bin/qemu-system-x86_64\0-pidfile\0/tmp/qemu.pid\0"),
@@ -4376,6 +4382,7 @@ exit 0
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn qemu_pid_match_requires_expected_program_and_pidfile() {
         let pid_file = Path::new("/tmp/agent-harbor-vm/qemu.pid");
         let valid = vec![
@@ -4439,6 +4446,7 @@ exit 0
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn parse_linux_proc_stat_state_handles_qemu_names() {
         assert_eq!(
             parse_linux_proc_stat_state("2171860 (qemu-system-x86_64) Z 4280 2171860 2171860"),
@@ -4452,6 +4460,7 @@ exit 0
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn process_state_treats_zombies_as_released_for_disk_finalization() {
         assert!(!process_state_may_hold_disk(false, None));
         assert!(!process_state_may_hold_disk(true, Some('Z')));
@@ -4462,6 +4471,7 @@ exit 0
 
     #[cfg(unix)]
     #[test]
+    #[serial_test::parallel(env)]
     fn qemu_stop_ignores_stale_pid_file_for_unrelated_process() {
         let temp = tempfile::tempdir().expect("temp qemu base");
         let orch = QemuKvmOrchestrator {
@@ -4519,6 +4529,7 @@ exit 0
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn ssh_ready_timeout_uses_extended_default_and_env_override() {
         assert_eq!(
             ssh_ready_timeout_from_env(None),
@@ -4541,6 +4552,7 @@ exit 0
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn qemu_collect_diagnostics_preserves_non_secret_boot_artifacts() {
         let temp = tempfile::tempdir().expect("temp qemu base");
         let dest = tempfile::tempdir().expect("temp diagnostics destination");
@@ -4589,6 +4601,7 @@ exit 0
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn qemu_rejects_path_traversal_vm_ids_before_filesystem_ops() {
         let temp = tempfile::tempdir().expect("temp qemu base");
         let base_dir = temp.path().join("store");
@@ -4637,6 +4650,7 @@ exit 0
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn qemu_delete_removes_registered_context_without_touching_siblings() {
         let log_path = qemu_test_log_path("qemu-delete-owned-context");
         let temp = tempfile::tempdir().expect("temp qemu base");
@@ -4699,6 +4713,7 @@ exit 0
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn qemu_context_validation_failure_still_deletes_vm_metadata() {
         let log_path = qemu_test_log_path("qemu-delete-invalid-owned-context");
         let temp = tempfile::tempdir().expect("temp qemu base");
@@ -4766,6 +4781,7 @@ exit 0
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_qemu_image_import_registers_alias_for_recipe_lookup() {
         let log_path = qemu_test_log_path("qemu-image-import-registers-alias");
         let temp = tempfile::tempdir().expect("temp qemu image store");
@@ -4799,6 +4815,7 @@ exit 0
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn qemu_import_replace_is_atomic_and_default_import_still_refuses() {
         let log_path = qemu_test_log_path("qemu-import-atomic-replace");
         let temp = tempfile::tempdir().expect("temp qemu image store");
@@ -4853,15 +4870,16 @@ exit 0
 
     #[cfg(unix)]
     #[test]
-    #[serial(qemu_img_path)]
+    #[serial_test::serial(env, qemu_img_path)]
     fn qemu_failed_import_replace_preserves_old_digest_and_cleans_temp() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let log_path = qemu_test_log_path("qemu-import-failed-replace-preserves-old");
         let temp = tempfile::tempdir().expect("temp qemu image store");
         let store = temp.path().join("store");
         let bin_dir = temp.path().join("bin");
         fs::create_dir_all(&bin_dir).expect("create fake qemu-img bin dir");
         let fake_qemu_img = bin_dir.join("qemu-img");
-        fs::write(
+        ah_test_process_tree::write_executable(
             &fake_qemu_img,
             r#"#!/bin/sh
 set -eu
@@ -4874,10 +4892,6 @@ exit 17
 "#,
         )
         .expect("write fake qemu-img");
-        let mut permissions =
-            fs::metadata(&fake_qemu_img).expect("fake qemu-img metadata").permissions();
-        permissions.set_mode(0o755);
-        fs::set_permissions(&fake_qemu_img, permissions).expect("chmod fake qemu-img");
 
         let mut path_entries = vec![bin_dir];
         if let Some(original_path) = env::var_os("PATH") {
@@ -4930,6 +4944,7 @@ exit 17
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn qemu_import_replace_waits_for_the_alias_lock() {
         let log_path = qemu_test_log_path("qemu-import-replace-alias-lock");
         let temp = tempfile::tempdir().expect("temp qemu image store");
@@ -4987,6 +5002,7 @@ exit 17
 
     #[cfg(unix)]
     #[test]
+    #[serial_test::parallel(env)]
     fn qemu_import_rejects_symlink_alias_lock_without_path_escape() {
         use std::os::unix::fs::symlink;
 
@@ -5033,6 +5049,7 @@ exit 17
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn qemu_import_replace_never_exposes_partial_bytes_to_readers() {
         use std::sync::atomic::{AtomicBool, AtomicUsize};
 
@@ -5091,6 +5108,7 @@ exit 17
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     #[cfg(unix)]
     fn test_qemu_image_exists_does_not_read_image_content() {
         let log_path = qemu_test_log_path("test_qemu_image_exists_does_not_read_image_content");
@@ -5190,6 +5208,7 @@ exit 17
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn qemu_image_inventory_propagates_non_missing_store_errors() {
         let log_path = qemu_test_log_path("qemu-image-inventory-fails-closed");
         let temp = tempfile::tempdir().expect("temp QEMU inventory store");
@@ -5217,8 +5236,9 @@ exit 17
 
     #[cfg(unix)]
     #[test]
-    #[serial(qemu_img_path)]
+    #[serial_test::serial(env, qemu_img_path)]
     fn qemu_image_size_maps_structured_actual_and_logical_bytes() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let log_path = qemu_test_log_path("qemu-image-size-structured-telemetry");
         let temp = tempfile::tempdir().expect("temp qemu image-size store");
         let fake_bin = temp.path().join("fake tools");
@@ -5281,8 +5301,9 @@ exit 17
 
     #[cfg(unix)]
     #[test]
-    #[serial(qemu_img_path)]
+    #[serial_test::serial(env, qemu_img_path)]
     fn qemu_image_size_preserves_spawn_failure_context() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let log_path = qemu_test_log_path("qemu-image-size-spawn-failure");
         let temp = tempfile::tempdir().expect("temp qemu image-size store");
         let empty_path = temp.path().join("empty-path");
@@ -5324,8 +5345,9 @@ exit 17
 
     #[cfg(unix)]
     #[test]
-    #[serial(qemu_img_path)]
+    #[serial_test::serial(env, qemu_img_path)]
     fn qemu_image_size_preserves_qemu_img_failure_context() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let log_path = qemu_test_log_path("qemu-image-size-command-failure");
         let temp = tempfile::tempdir().expect("temp qemu image-size store");
         let fake_bin = temp.path().join("bin");
@@ -5361,8 +5383,9 @@ exit 17
 
     #[cfg(unix)]
     #[test]
-    #[serial(qemu_img_path)]
+    #[serial_test::serial(env, qemu_img_path)]
     fn qemu_image_size_rejects_malformed_json() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let log_path = qemu_test_log_path("qemu-image-size-malformed-json");
         let temp = tempfile::tempdir().expect("temp qemu image-size store");
         let fake_bin = temp.path().join("bin");
@@ -5392,8 +5415,9 @@ exit 17
 
     #[cfg(unix)]
     #[test]
-    #[serial(qemu_img_path)]
+    #[serial_test::serial(env, qemu_img_path)]
     fn qemu_image_size_rejects_missing_nonnumeric_and_out_of_range_fields() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let log_path = qemu_test_log_path("qemu-image-size-invalid-fields");
         let temp = tempfile::tempdir().expect("temp qemu image-size store");
         let fake_bin = temp.path().join("bin");
@@ -5465,6 +5489,7 @@ esac"#,
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_qemu_delete_image_removes_managed_alias_only() {
         let temp = tempfile::tempdir().expect("temp qemu image store");
         let source = temp.path().join("source.qcow2");
@@ -5499,6 +5524,7 @@ esac"#,
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn qemu_finalize_space_check_fails_before_convert_when_store_is_too_full() {
         let dest = Path::new("/home/tester/.ah-vm/qemu/images/ah-demo.qcow2");
         let err = ensure_qemu_finalize_space_available(
@@ -5526,8 +5552,9 @@ esac"#,
 
     #[cfg(unix)]
     #[test]
-    #[serial(qemu_img_path)]
+    #[serial_test::serial(env, qemu_img_path)]
     fn qemu_finalize_uses_unique_temps_under_alias_lock() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let temp = tempfile::tempdir().expect("temp qemu image store");
         let store = temp.path().join("store");
         let bin_dir = temp.path().join("bin");
@@ -5535,7 +5562,7 @@ esac"#,
         let fake_qemu_img = bin_dir.join("qemu-img");
         let log_path = temp.path().join("qemu-img-finalize.log");
         let fixed_tmp = store.join("images").join("ah-concurrent.qcow2.tmp");
-        fs::write(
+        ah_test_process_tree::write_executable(
             &fake_qemu_img,
             r#"#!/bin/sh
 set -eu
@@ -5571,9 +5598,6 @@ esac
 "#,
         )
         .expect("write fake qemu-img");
-        let mut perms = fs::metadata(&fake_qemu_img).expect("fake qemu-img metadata").permissions();
-        perms.set_mode(0o755);
-        fs::set_permissions(&fake_qemu_img, perms).expect("chmod fake qemu-img");
 
         let mut path_entries = vec![bin_dir];
         if let Some(original_path) = env::var_os("PATH") {
@@ -5685,6 +5709,7 @@ esac
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn qemu_reconcile_removes_only_stale_unlocked_finalization_residue() {
         let log_path =
             qemu_test_log_path("qemu_reconcile_removes_only_stale_unlocked_finalization_residue");
@@ -5842,6 +5867,7 @@ esac
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_qemu_image_alias_rejects_path_traversal() {
         let err = image_alias_file_name("../escape").expect_err("alias with separator rejected");
         assert!(
@@ -5851,6 +5877,7 @@ esac
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_qemu_build_args_include_readonly_virtfs_share() {
         let temp = tempfile::tempdir().expect("temp qemu base");
         let orch = QemuKvmOrchestrator {
@@ -5900,6 +5927,7 @@ esac
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_qemu_build_args_place_root_disk_on_dedicated_iothread() {
         let log_path = qemu_test_log_path("qemu-root-disk-dedicated-iothread");
         let temp = tempfile::tempdir().expect("temp qemu base");
@@ -6069,6 +6097,7 @@ esac
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_qemu_build_args_bind_ssh_forward_to_loopback() {
         let temp = tempfile::tempdir().expect("temp qemu base");
         let orch = QemuKvmOrchestrator {
@@ -6108,6 +6137,7 @@ esac
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_qemu_mount_config_rejects_unsafe_tags_and_host_paths() {
         let temp = tempfile::tempdir().expect("temp mount source");
         let unsafe_tag = crate::VmMount {
@@ -6137,6 +6167,7 @@ esac
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_qemu_monitor_socket_path_stays_below_unix_socket_limit() {
         let temp = tempfile::tempdir().expect("temp qemu base");
         let orch = QemuKvmOrchestrator {
@@ -6177,12 +6208,13 @@ esac
     /// shapes independently.
     #[cfg(target_os = "linux")]
     #[test]
-    #[serial]
+    #[serial_test::serial(env)]
     fn qemu_copy_to_vm_preserves_numeric_symlinks_and_special_paths() {
         use std::ffi::OsString;
         use std::os::unix::ffi::OsStringExt as _;
         use std::os::unix::fs::{PermissionsExt, symlink};
         use std::os::unix::process::CommandExt as _;
+        let _env = crate::test_env::EnvSnapshot::take();
 
         let log_path = qemu_test_log_path("qemu-copy-to-vm-preserves-symlinks");
         let temp = tempfile::tempdir().expect("temp QEMU copy fixture");
@@ -6190,7 +6222,7 @@ esac
         fs::create_dir(&fake_bin).expect("create fake tool directory");
 
         let fake_ssh = fake_bin.join("ssh");
-        fs::write(
+        ah_test_process_tree::write_executable(
             &fake_ssh,
             r#"#!/bin/sh
 : "${AH_FAKE_SSH_LOG:?}"
@@ -6212,7 +6244,7 @@ exec /bin/sh -c "$remote_command"
         )
         .expect("write fake ssh");
         let fake_scp = fake_bin.join("scp");
-        fs::write(
+        ah_test_process_tree::write_executable(
             &fake_scp,
             r#"#!/bin/sh
 : "${AH_FAKE_SCP_SOURCE:?}"
@@ -6222,11 +6254,6 @@ exit 1
 "#,
         )
         .expect("write fake scp");
-        for tool in [&fake_ssh, &fake_scp] {
-            let mut permissions = fs::metadata(tool).expect("fake tool metadata").permissions();
-            permissions.set_mode(0o755);
-            fs::set_permissions(tool, permissions).expect("make fake tool executable");
-        }
 
         let vm_id = "vm-copy-symlink-fixture".to_owned();
         let orchestrator = QemuKvmOrchestrator {
@@ -6528,6 +6555,7 @@ exit 1
 
     #[cfg(unix)]
     #[test]
+    #[serial_test::parallel(env)]
     fn test_send_monitor_command_writes_directly_to_unix_socket() {
         use std::os::unix::net::UnixListener;
         use std::sync::mpsc;
@@ -6557,6 +6585,7 @@ exit 1
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_host_tool_command_scrubs_library_path_overrides() {
         let command = host_tool_command("qemu-img");
         let envs = command
@@ -6580,6 +6609,7 @@ exit 1
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_default_cloud_init_user_uses_portable_shell() {
         let user_data = default_linux_cloud_init_user_data(
             "QEMU/KVM",
@@ -6598,6 +6628,7 @@ exit 1
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn local_image_build_bootstrap_policy_is_early_transient_and_fail_closed() {
         let log = qemu_test_log_path("local-image-build-bootstrap-policy");
         let caller = r#"#cloud-config
@@ -6648,6 +6679,7 @@ write_files:
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn production_bootstrap_policy_stays_strict_and_invalid_cloud_init_fails_closed() {
         let log = qemu_test_log_path("strict-bootstrap-policy");
         let caller = "#cloud-config\npackages: [git]\n";
@@ -6680,6 +6712,7 @@ write_files:
 
     #[cfg(unix)]
     #[test]
+    #[serial_test::parallel(env)]
     fn local_image_build_wrapper_fails_when_ah_binary_is_missing() {
         let log = qemu_test_log_path("local-image-build-bootstrap-missing-binary");
         let temp = tempfile::tempdir().expect("temporary wrapper test directory");
@@ -6739,6 +6772,7 @@ write_files:
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn provided_cloud_init_authorizes_configured_ssh_user() {
         let user_data = r#"#cloud-config
 write_files:
@@ -6783,13 +6817,14 @@ write_files:
 
     #[cfg(unix)]
     #[test]
-    #[serial]
+    #[serial_test::serial(env)]
     fn cloud_init_secret_artifacts_are_private() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let temp = tempfile::tempdir().expect("temp qemu backend test");
         let fake_bin_dir = temp.path().join("bin");
         fs::create_dir(&fake_bin_dir).expect("create fake bin dir");
         let fake_cloud_localds = fake_bin_dir.join("cloud-localds");
-        fs::write(
+        ah_test_process_tree::write_executable(
             &fake_cloud_localds,
             r#"#!/bin/sh
 printf 'fake nocloud iso' > "$1"
@@ -6797,11 +6832,6 @@ exit 0
 "#,
         )
         .expect("write fake cloud-localds");
-        let mut perms = fs::metadata(&fake_cloud_localds)
-            .expect("fake cloud-localds metadata")
-            .permissions();
-        perms.set_mode(0o755);
-        fs::set_permissions(&fake_cloud_localds, perms).expect("chmod fake cloud-localds");
 
         let mut path_entries = vec![fake_bin_dir];
         if let Some(original_path) = env::var_os("PATH") {
@@ -6860,15 +6890,16 @@ write_files:
 
     #[cfg(unix)]
     #[test]
-    #[serial]
+    #[serial_test::serial(env)]
     fn qemu_local_image_build_policy_reaches_generated_nocloud_user_data() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let log = qemu_test_log_path("local-image-build-policy-create-vm-wiring");
         let temp = tempfile::tempdir().expect("temp QEMU create harness");
         let fake_bin = temp.path().join("bin");
         fs::create_dir(&fake_bin).expect("create fake tool directory");
 
         let fake_qemu_img = fake_bin.join("qemu-img");
-        fs::write(
+        ah_test_process_tree::write_executable(
             &fake_qemu_img,
             r#"#!/bin/sh
 set -eu
@@ -6884,7 +6915,7 @@ esac
         )
         .expect("write fake qemu-img");
         let fake_ssh_keygen = fake_bin.join("ssh-keygen");
-        fs::write(
+        ah_test_process_tree::write_executable(
             &fake_ssh_keygen,
             r#"#!/bin/sh
 set -eu
@@ -6904,7 +6935,7 @@ printf '%s\n' 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFixture policy-wiring' > "$k
         )
         .expect("write fake ssh-keygen");
         let fake_cloud_localds = fake_bin.join("cloud-localds");
-        fs::write(
+        ah_test_process_tree::write_executable(
             &fake_cloud_localds,
             r#"#!/bin/sh
 set -eu
@@ -6913,11 +6944,6 @@ printf '%s\n' 'fake NoCloud ISO' > "$1"
 "#,
         )
         .expect("write fake cloud-localds");
-        for tool in [&fake_qemu_img, &fake_ssh_keygen, &fake_cloud_localds] {
-            let mut permissions = fs::metadata(tool).expect("fake tool metadata").permissions();
-            permissions.set_mode(0o755);
-            fs::set_permissions(tool, permissions).expect("make fake tool executable");
-        }
 
         let capture = temp.path().join("captured-user-data.yaml");
         let mut path_entries = vec![fake_bin];
@@ -7037,6 +7063,7 @@ users:
 
     /// Verify that [`shell_escape`] properly escapes strings.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_shell_escape() {
         assert_eq!(shell_escape("hello"), "'hello'");
         assert_eq!(shell_escape("it's"), r"'it'\''s'");
@@ -7048,6 +7075,7 @@ users:
 
     /// Verify that [`generate_vm_id`] produces unique IDs.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_generate_vm_id() {
         let id1 = generate_vm_id(Some("test-vm"));
         let id2 = generate_vm_id(Some("test-vm"));
@@ -7065,6 +7093,7 @@ users:
 
     /// Verify that [`generate_vm_id`] sanitizes names.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_generate_vm_id_sanitizes() {
         let id = generate_vm_id(Some("my vm/with:specials"));
         assert!(
@@ -7077,6 +7106,7 @@ users:
 
     /// Verify that [`generate_vm_id`] without a name still produces an ID.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_generate_vm_id_no_name() {
         let id = generate_vm_id(None);
         assert!(
@@ -7086,6 +7116,7 @@ users:
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn cloud_init_local_hostname_shortens_long_vm_ids_for_nocloud() {
         let vm_id = "ah-linux-nixos-24-11-agent-harbor-startingpoint-2d6d58432-1214526ec36a-build-1782736741206003674-831322-1782736741206";
         let hostname = cloud_init_local_hostname(vm_id);
@@ -7112,6 +7143,7 @@ users:
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn cloud_init_local_hostname_distinguishes_truncated_vm_ids() {
         let first =
             cloud_init_local_hostname("ah-linux-nixos-agent-harbor-startingpoint-same-prefix-one");
@@ -7126,6 +7158,7 @@ users:
 
     /// Verify that [`is_disk_image`] identifies common disk formats.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_is_disk_image() {
         assert!(is_disk_image(Path::new("/images/ubuntu.qcow2")));
         assert!(is_disk_image(Path::new("/images/base.img")));
@@ -7139,6 +7172,7 @@ users:
 
     /// Verify that [`parse_snapshot_list`] correctly parses QEMU snapshot output.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_snapshot_list() {
         let output = "\
 Snapshot list:
@@ -7152,6 +7186,7 @@ ID        TAG               VM SIZE                DATE       VM CLOCK
 
     /// Verify that [`parse_snapshot_list`] handles empty output.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_snapshot_list_empty() {
         assert!(parse_snapshot_list("").is_empty());
         assert!(parse_snapshot_list("Snapshot list:\n").is_empty());
@@ -7159,6 +7194,7 @@ ID        TAG               VM SIZE                DATE       VM CLOCK
 
     /// Verify that [`build_remote_command`] constructs correct shell commands.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_build_remote_command_simple() {
         let opts = ExecOptions::default();
         let cmd = build_remote_command(&["echo", "hello"], &opts);
@@ -7167,6 +7203,7 @@ ID        TAG               VM SIZE                DATE       VM CLOCK
 
     /// Verify that [`build_remote_command`] includes working directory.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_build_remote_command_with_cwd() {
         let opts = ExecOptions {
             cwd: Some("/tmp"),
@@ -7185,6 +7222,7 @@ ID        TAG               VM SIZE                DATE       VM CLOCK
 
     /// Verify that [`build_remote_command`] includes env vars.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_build_remote_command_with_env() {
         let opts = ExecOptions {
             env: std::collections::HashMap::from([("MY_VAR", "value")]),
@@ -7199,6 +7237,7 @@ ID        TAG               VM SIZE                DATE       VM CLOCK
 
     /// Verify that env vars survive user switching.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_build_remote_command_with_env_and_user() {
         let opts = ExecOptions {
             cwd: Some("/tmp/ah-vm-build/bootstrap"),
@@ -7214,6 +7253,7 @@ ID        TAG               VM SIZE                DATE       VM CLOCK
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn run_command_with_optional_timeout_returns_completed_output() {
         let output = run_command_with_optional_timeout(
             Command::new("sh").args(["-c", "printf done"]),
@@ -7226,6 +7266,7 @@ ID        TAG               VM SIZE                DATE       VM CLOCK
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn run_command_with_optional_timeout_handles_large_output_without_deadlock() {
         let output = run_command_with_optional_timeout(
             Command::new("sh").args(["-c", "yes x | head -c 1048576"]),
@@ -7239,6 +7280,7 @@ ID        TAG               VM SIZE                DATE       VM CLOCK
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn run_command_with_optional_timeout_kills_slow_command() {
         let started = Instant::now();
         let result = run_command_with_optional_timeout(
@@ -7258,6 +7300,7 @@ ID        TAG               VM SIZE                DATE       VM CLOCK
 
     /// Verify that [`build_remote_command`] includes user switching.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_build_remote_command_with_user() {
         let opts = ExecOptions {
             user: Some("root"),
@@ -7272,6 +7315,7 @@ ID        TAG               VM SIZE                DATE       VM CLOCK
 
     /// Verify that [`find_free_port`] returns a valid port.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_find_free_port() {
         let port = find_free_port().expect("should find a free port");
         assert!(port > 0, "port should be positive; got: {port}");
@@ -7284,6 +7328,7 @@ ID        TAG               VM SIZE                DATE       VM CLOCK
 
     /// Verify that the VM config can be serialized and deserialized.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_vm_config_serde_roundtrip() {
         let config = QemuVmConfig {
             id: "test-vm-1".to_owned(),
@@ -7322,6 +7367,7 @@ ID        TAG               VM SIZE                DATE       VM CLOCK
 
     /// Verify that [`QemuKvmOrchestrator`] satisfies `Send + Sync`.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_qemu_orchestrator_is_send_sync() {
         fn assert_send_sync<T: Send + Sync>() {}
         assert_send_sync::<QemuKvmOrchestrator>();
@@ -7343,8 +7389,9 @@ ID        TAG               VM SIZE                DATE       VM CLOCK
     /// pin that directly against a single-directory path containing no `sh`;
     /// here we pin the two facts this backend actually depends on.
     #[test]
-    #[serial_test::serial]
+    #[serial_test::serial(env)]
     fn qemu_tool_probe_answers_without_a_shell() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let tmp = tempfile::tempdir().expect("temp hermetic PATH dir");
 
         // Plant a real, executable file under the exact name the backend
@@ -7357,9 +7404,9 @@ ID        TAG               VM SIZE                DATE       VM CLOCK
         fs::copy(env::current_exe().expect("test binary path"), &planted)
             .expect("plant fake qemu-img on the hermetic PATH");
 
-        // Under nextest (the mandated runner) each test is its own process, so
-        // this mutation is already isolated; `#[serial]` additionally protects
-        // a threaded `cargo test`.
+        // Under nextest each test is its own process, so this mutation is
+        // already isolated; `serial(env)` keeps every other test of a threaded
+        // `cargo test` out while it is in effect.
         let _path = EnvVarGuard::set("PATH", tmp.path());
 
         // The premise: this PATH holds one directory and demonstrably no
