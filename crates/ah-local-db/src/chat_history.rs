@@ -512,6 +512,22 @@ pub fn build_session_blind_index(
     title: &str,
     turns: &[ChatTurn],
 ) -> Vec<([u8; BLIND_TOKEN_HMAC_LEN], BlindTokenKind)> {
+    build_blind_index_over(
+        blind_index_key,
+        title,
+        turns.iter().map(|turn| turn.content.as_str()),
+    )
+}
+
+/// Build the deduplicated set of `(token_hmac, BlindTokenKind)` entries for a
+/// title and any sequence of body texts (SDS9: the history adapters' messages
+/// and the text extracted from their attachments), under the same caps and
+/// secret filtering as [`build_session_blind_index`].
+pub fn build_blind_index_over<'a>(
+    blind_index_key: &SymmetricKey,
+    title: &str,
+    bodies: impl IntoIterator<Item = &'a str>,
+) -> Vec<([u8; BLIND_TOKEN_HMAC_LEN], BlindTokenKind)> {
     let mut entries: BTreeSet<([u8; BLIND_TOKEN_HMAC_LEN], BlindTokenKind)> = BTreeSet::new();
     let mut word_count = 0usize;
     let mut trigram_count = 0usize;
@@ -541,9 +557,9 @@ pub fn build_session_blind_index(
         }
     }
 
-    // 2. Index turn content words + trigrams.
-    for turn in turns {
-        for word in tokenize_words(&turn.content) {
+    // 2. Index body words + trigrams.
+    for body in bodies {
+        for word in tokenize_words(body) {
             if word_count < MAX_WORDS_PER_SESSION {
                 entries.insert((
                     compute_blind_token(blind_index_key, BlindTokenKind::Word, &word),
@@ -3430,6 +3446,7 @@ struct PreparedUpsert {
 
 // Per-conversation sync state (HBR6), kept in its own file.
 mod sync;
+pub(crate) use sync::ImmediateTx;
 pub use sync::{
     AccountSighting, CompleteListing, EnvelopeInput, EnvelopePage, GoneOutcome, ItemComparison,
     MAX_READ_ATTEMPTS, OpenMaintenanceReport, PageComparison, ProviderMergeCounts, SYNC_PROVIDERS,
