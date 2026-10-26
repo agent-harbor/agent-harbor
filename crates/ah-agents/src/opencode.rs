@@ -1237,18 +1237,16 @@ mod tests {
     #[tokio::test]
     #[serial_test::parallel(env)]
     async fn non_interactive_run_gets_a_closed_stdin() {
-        use std::os::unix::fs::PermissionsExt as _;
         use tokio::io::AsyncReadExt as _;
 
         let home = TempDir::new().unwrap();
         let work = TempDir::new().unwrap();
         let stand_in = home.path().join("opencode");
-        std::fs::write(
+        ah_test_process_tree::write_executable(
             &stand_in,
             "#!/bin/sh\ncat >/dev/null\necho stdin-reached-eof\n",
         )
         .unwrap();
-        std::fs::set_permissions(&stand_in, std::fs::Permissions::from_mode(0o755)).unwrap();
         let agent = OpenCode {
             binary_path: stand_in.to_string_lossy().into_owned(),
         };

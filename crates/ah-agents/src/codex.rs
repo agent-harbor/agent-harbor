@@ -3998,9 +3998,8 @@ Options:
     /// two builds answering the same help are still different executables.
     #[cfg(unix)]
     fn write_fake_codex_build(dir: &Path, help: &str, build: &str) -> PathBuf {
-        use std::os::unix::fs::PermissionsExt as _;
         let script = dir.join("codex");
-        std::fs::write(
+        ah_test_process_tree::write_executable(
             &script,
             format!(
                 "#!/bin/sh\n\
@@ -4017,8 +4016,6 @@ Options:
             ),
         )
         .expect("write fake codex script");
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
-            .expect("make fake codex executable");
         script
     }
 
@@ -4677,7 +4674,6 @@ Options:
     #[serial_test::parallel(env)]
     #[cfg(unix)]
     async fn supervised_codex_exec_exits_after_parent_task_complete_when_child_hangs() {
-        use std::os::unix::fs::PermissionsExt as _;
         use tempfile::TempDir;
 
         let temp_dir = TempDir::new().unwrap();
@@ -4685,7 +4681,7 @@ Options:
         let log_path = temp_dir.path().join("supervised-codex-exec-hanging-child.log");
         std::fs::write(&log_path, "starting supervised Codex exec test\n").unwrap();
         let fake_codex = temp_dir.path().join("fake-codex.sh");
-        std::fs::write(
+        ah_test_process_tree::write_executable(
             &fake_codex,
             r#"#!/bin/sh
 set -eu
@@ -4717,9 +4713,6 @@ exit 17
 "#,
         )
         .unwrap();
-        let mut permissions = std::fs::metadata(&fake_codex).unwrap().permissions();
-        permissions.set_mode(0o755);
-        std::fs::set_permissions(&fake_codex, permissions).unwrap();
 
         let mut cmd = Command::new(&fake_codex);
         cmd.env("CODEX_HOME", &codex_home)
