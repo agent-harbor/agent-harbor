@@ -45,7 +45,11 @@
 > ✓ Goose's API-key providers and its ChatGPT and SuperGrok logins (held), Qwen
 > Code's API keys and Copilot CLI's GitHub tokens are served, and the
 > Antigravity GUI is refused in remote mode (decisions Q53-Q57, gap G9;
-> Goose's Gemini and Copilot providers stay open). Every decision is indexed
+> Goose's Gemini and Copilot providers stay open). ☐ Proposed, awaiting the
+> operator: the vault becomes the one registry of every account, held logins
+> included, so every enrolled device lists and manages them
+> ([Vault-Account-Registry.md](Vault-Account-Registry.md), VAR-AREQ1,
+> decisions Q67-Q79). Every decision is indexed
 > in [§ Decisions](#decisions).
 
 ## Overview
@@ -250,6 +254,7 @@ host satisfies the policy.
 | [Remote-LLM-Proxy-Cursor.md](Remote-LLM-Proxy-Cursor.md)                         | Cursor API keys exchanged on the proxy host, Cursor logins without custody, the device's placeholder exchange, the Cursor GUI; decisions Q45-Q47         |
 | [Remote-LLM-Proxy-Goose-Qwen-Copilot.md](Remote-LLM-Proxy-Goose-Qwen-Copilot.md) | Goose and Qwen Code keys bound to their provider or endpoint, Copilot CLI's GitHub tokens, the Antigravity GUI; decisions Q53-Q56                        |
 | [Remote-LLM-Proxy-Account-Selection.md](Remote-LLM-Proxy-Account-Selection.md)   | Proxy-side account selection, session affinity, runtime switching and wait-out, the portable repository LLM policy (RLP-AREQ6); decisions Q33-Q38        |
+| [Vault-Account-Registry.md](Vault-Account-Registry.md)                           | ☐ Proposed: the vault as the one account registry (VAR-AREQ1), held entries, holder status, the custodian store, migration; decisions Q67-Q79            |
 
 Related: [LLM-Request-Capture.md](LLM-Request-Capture.md) (the `serve-remote`
 and device-relay interfaces), [Credentials-Management.md § Remote proxy accounts](Credentials-Management.md#remote-proxy-accounts)
@@ -367,10 +372,26 @@ in the file named.
 | Q64 | A guest presents a per-session guest key in its proxy URL; the relay refuses every request without it and never forwards it               | [Launch § Decisions](Remote-LLM-Proxy-Launch.md#decisions)                                       |
 | Q65 | A guest receives only the proxy URL, the public CA and placeholders; the host's credentials are not read; some agents are refused         | [Launch § Decisions](Remote-LLM-Proxy-Launch.md#decisions)                                       |
 | Q66 | A compromised guest can use its own session's scope while it lives; it cannot obtain the token or a credential, or widen its scope        | [Launch § Decisions](Remote-LLM-Proxy-Launch.md#decisions)                                       |
+| Q67 | ☐ The vault is the account registry; a device's `accounts.toml` is its view plus the secrets it holds                                     | [Vault account registry § Decisions](Vault-Account-Registry.md#decisions)                        |
+| Q68 | ☐ A single-holder login's entry is a held entry (the holder tombstone, extended), materialized on every device without a secret           | [Vault account registry § Decisions](Vault-Account-Registry.md#decisions)                        |
+| Q69 | ☐ Any device can hold a login; a workstation's rotating login gets a held entry (`serves = "device"`)                                     | [Vault account registry § Decisions](Vault-Account-Registry.md#decisions)                        |
+| Q70 | ☐ Holder state, plan and limits are an account status object written only by the holder, on change and hourly                             | [Vault account registry § Decisions](Vault-Account-Registry.md#decisions)                        |
+| Q71 | ☐ Concurrent entry edits merge per field group under a sealed revision; the relay cannot roll an entry back                               | [Vault account registry § Decisions](Vault-Account-Registry.md#decisions)                        |
+| Q72 | ☐ A handover moves the entry in two steps with journals on both ends; a retired copy is kept while it is pending                          | [Vault account registry § Decisions](Vault-Account-Registry.md#decisions)                        |
+| Q73 | ☐ Retire (new `ah credentials retire`) and remove work from any device; the holder applies them at its next sync                          | [Vault account registry § Decisions](Vault-Account-Registry.md#decisions)                        |
+| Q74 | ☐ The separate registry is gone; the custodian stays a store of its own under the proxy's user (Q62)                                      | [Vault account registry § Decisions](Vault-Account-Registry.md#decisions)                        |
+| Q75 | ☐ The custodian syncs unattended (passphrase as a systemd credential); the proxy never opens the vault                                    | [Vault account registry § Decisions](Vault-Account-Registry.md#decisions)                        |
+| Q76 | ☐ Mismatches between the vault's view and the local secrets either serve from one holder or stop serving                                  | [Vault account registry § Decisions](Vault-Account-Registry.md#decisions)                        |
+| Q77 | ☐ Adoption is `push --include-rotating` on the custodian, narrowed by the new `--account`                                                 | [Vault account registry § Decisions](Vault-Account-Registry.md#decisions)                        |
+| Q78 | ☐ Holder tombstones are held entries; copies sealed before Q59 are listed as unclaimed                                                    | [Vault account registry § Decisions](Vault-Account-Registry.md#decisions)                        |
+| Q79 | ☐ `list` and `status` show holder, state, plan, limits and secret location on every device; JSON gains fields                             | [Vault account registry § Decisions](Vault-Account-Registry.md#decisions)                        |
 
 ## Open Questions
 
-None. Every question raised so far is resolved; the resolutions are indexed
+The proposed vault account registry (Q67-Q79) has seven questions for the
+operator, listed in
+[Vault-Account-Registry.md § Open Questions](Vault-Account-Registry.md#open-questions).
+Every earlier question is resolved; the resolutions are indexed
 in [§ Decisions](#decisions) and kept, with their rationale, in the file each
 row names. The last one, RLP-AREQ3 on a headless Linux proxy host, is
 answered by Q62; RLP-AREQ5's guest channel and guest authentication by Q63

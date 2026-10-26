@@ -32,6 +32,9 @@ projection**. The credential _lifecycle-automation_ initiative builds on it:
   [RLP-AREQ1](Remote-LLM-Proxy.md#rlp-areq1-every-agent-ah-launches-is-covered) requires credential
   management, account selection and rollover for every provider and agent `ah` launches; the
   [coverage audit](Remote-LLM-Proxy-Coverage.md) lists the gaps.
+- [Vault-Account-Registry.md](Vault-Account-Registry.md) — the proposed design that makes the
+  vault the one registry of every account, held logins included
+  ([§ Vault Account Registry](#vault-account-registry), `VAR-AREQ1`).
 - [Account-Selection-Test-Strategy.md](Account-Selection-Test-Strategy.md) - the proposed test strategy for
   the account-selection algorithms (simulator, oracles, properties, scenario catalog, mutation gate).
 - **Canonical per-agent detail** (each agent's native credential files, auth modes, headless token)
@@ -1099,6 +1102,50 @@ unset. `ah gc agent-home-caches` ([CLI/gc.md](CLI/gc.md)) reports these director
 
 Implementation: [`crates/ah-cli/src/agent/managed_home_env.rs`](../crates/ah-cli/src/agent/managed_home_env.rs);
 tests in [`crates/ah-cli/tests/agent_launch_developer_caches.rs`](../crates/ah-cli/tests/agent_launch_developer_caches.rs).
+
+## Vault Account Registry
+
+☐ Proposed, 2026-10-26. The design, decisions Q67-Q79, the migration of the
+current deployment and the open questions are in
+[Vault-Account-Registry.md](Vault-Account-Registry.md); nothing is implemented.
+
+### Authoritative Requirements (`VAR-AREQ1`)
+
+Stated by the operator on 2026-10-26. The wording below awaits the operator's
+confirmation together with the design. It changes only by the operator's
+decision
+([Spec-Driven-Development.md § Authoritative Requirements vs. Design](../ah-lib/guides/Spec-Driven-Development.md#authoritative-requirements-vs-design)).
+
+#### VAR-AREQ1: Every account the fleet uses is managed and observed in the vault
+
+From any enrolled device of a vault, the operator sees every account the fleet
+uses, including single-holder logins and the logins the remote LLM proxy
+holds, and for each one which device holds its secret, whether it is active or
+retired, its plan, and its limits and their state. From any enrolled device
+the operator can add, retire and remove an account. The secret of a
+single-holder login stays on its holder and is never distributed to another
+device; only a handover to a new holder moves it.
+
+- _Non-negotiable constraint:_ the vault is that one place. A host-local
+  registry may keep a copy of what the vault lists, but no host keeps, beyond
+  its next sync with the vault, an account the vault does not list.
+- _Rationale:_ today a held login is listed only in the proxy host's own
+  store, and a workstation's rotating login only on that workstation, so no
+  single device shows which accounts exist, who holds them and in what state,
+  and managing one needs a shell on its holder.
+- _Observed:_ with logins held by the proxy host, a login held by a
+  workstation and a shared API key, a third enrolled device lists all of them
+  with holder, state, plan and limits; a retire made there takes effect on the
+  holder at its next sync and shows on every device; no vault object holds the
+  token of a single-holder login, except a handover addressed to its next
+  holder; and no device's registry lists an account the third device does not
+  ([Vault-Account-Registry.md § Verification](Vault-Account-Registry.md#verification)).
+
+It complements
+[CRED-AREQ1](Credential-Automation.md#cred-areq1-fleet-wide-visibility-of-credentials-sessions-and-factors)
+(fleet-wide visibility in the WebUI and TUI) and keeps
+[CRED-AREQ6](Credential-Automation.md#cred-areq6-multi-executor-lineage-and-device-binding-safety)
+(one holder per rotating lineage).
 
 ## Multi-Account Selection Policy
 

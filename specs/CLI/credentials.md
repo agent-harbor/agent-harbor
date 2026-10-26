@@ -1508,6 +1508,26 @@ DESCRIPTION
   of its last refresh) and `retired` accounts and `status` a held login's state in the
   CREDENTIAL column
   ([Remote-LLM-Proxy-Held-Logins.md](../Remote-LLM-Proxy-Held-Logins.md)).
+- ☐ **Vault account registry (proposed, VAR-AREQ1, decisions Q67-Q79):**
+
+  ```text
+  ah credentials retire <ACCOUNT> [--force] [--json]
+  ah credentials push [--account <ACCOUNT>]... [OPTIONS]
+  ah credentials sync [--account <ACCOUNT>]... [OPTIONS]
+  ```
+
+  `list` and `status` show every account of the vault on every enrolled device,
+  held logins included, with the holder device, whether the proxy serves it,
+  the state (`active`, `retired`), the plan, a limit summary and whether the
+  secret is on this device; their JSON gains `state`, `distribution`, `holder`,
+  `secret_here`, `local_copy`, `holder_state`, `plan`, `limits` and `in_vault`
+  (`status`: a `custody` object). `retire` keeps an account listed with no
+  secret anywhere; `retire` and `remove` work from any device and ask for
+  confirmation on a terminal for a single-holder login held elsewhere
+  (`--force` skips it). `--account` limits `push` and `sync` to the named
+  accounts; `push --include-rotating` on the LLM proxy's own store adopts its
+  rotating logins
+  ([Vault-Account-Registry.md](../Vault-Account-Registry.md#cli-presentation-q79)).
 
 - ☐ **Standalone transfer bundle `export` and `.ahc` `import` (H4):**
   `ah credentials export --account <ID> [--all] --out <FILE.ahc> [--include-session] [--include-factors] [--include-rotating]`
