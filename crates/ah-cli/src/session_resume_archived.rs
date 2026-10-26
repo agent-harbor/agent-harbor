@@ -811,6 +811,10 @@ const CONTINUATION_POLL_INTERVAL: std::time::Duration = std::time::Duration::fro
 /// on an executor's agent run (`EXECUTE_AGENT_TIMEOUT`, 24 hours).
 const CONTINUATION_WAIT_LIMIT: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
 
+/// How long a continuation whose status is already terminal is read again for
+/// the outcome the hub records when the executor's answer reaches it.
+const CONTINUATION_OUTCOME_GRACE: std::time::Duration = std::time::Duration::from_secs(30);
+
 /// The result of `ah session resume <id> --agent <a> --executor <e>` when
 /// `<e>` is an enrolled executor.
 #[derive(Debug, Clone, Serialize)]
@@ -959,7 +963,10 @@ async fn launch_on_executor(
     } else {
         write_stdout(format_remote_result(&result))?;
     }
-    if result.continuation.status != "completed" {
+    let continuation_ok = result.continuation.status == "completed"
+        && result.continuation.error_code.is_none()
+        && result.continuation.exit_code.is_none_or(|code| code == 0);
+    if !continuation_ok {
         let continuation = &result.continuation;
         bail!(
             "the resume on executor {} did not complete: continuation {} ended {}{}",
@@ -1004,6 +1011,12 @@ async fn follow_continuation(
         crate::rest_cli::encode_path_segment_path(&launched.session_id)
     );
     let deadline = tokio::time::Instant::now() + CONTINUATION_WAIT_LIMIT;
+    // The status can turn terminal before the outcome is recorded: the
+    // executor's uploaded recording carries the run's own status events, and
+    // the hub writes the outcome labels only when the executor's answer
+    // reaches it. So a terminal status waits, for a bounded grace, for the
+    // outcome labels too.
+    let mut terminal_since: Option<tokio::time::Instant> = None;
     let session = loop {
         let session: serde_json::Value = target.get_json(&route).await.with_context(|| {
             format!(
@@ -1013,7 +1026,13 @@ async fn follow_continuation(
         })?;
         let status = session["status"].as_str().unwrap_or_default().to_string();
         if is_terminal_status(&status) {
-            break session;
+            let now = tokio::time::Instant::now();
+            let since = *terminal_since.get_or_insert(now);
+            if has_continuation_outcome(&session)
+                || now.duration_since(since) >= CONTINUATION_OUTCOME_GRACE
+            {
+                break session;
+            }
         }
         if tokio::time::Instant::now() >= deadline {
             bail!(
@@ -1041,6 +1060,14 @@ async fn follow_continuation(
         error_code: label(ah_rest_api_contract::CONTINUATION_ERROR_CODE_LABEL),
         error_message: label(ah_rest_api_contract::CONTINUATION_ERROR_MESSAGE_LABEL),
     })
+}
+
+/// Whether the hub has recorded the outcome of a launched continuation (its
+/// exit code, or the refusal's code).
+fn has_continuation_outcome(session: &serde_json::Value) -> bool {
+    let labels = &session["task"]["labels"];
+    labels[ah_rest_api_contract::CONTINUATION_EXIT_CODE_LABEL].is_string()
+        || labels[ah_rest_api_contract::CONTINUATION_ERROR_CODE_LABEL].is_string()
 }
 
 /// Whether a session status (as the API spells it) is one it ends in.
@@ -1315,6 +1342,22 @@ pub fn format_result(result: &ArchivedResumeResult) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// A continuation whose status turned terminal from its own recording is
+    /// followed until the hub records the outcome (exit code or refusal).
+    #[test]
+    #[serial_test::parallel(env)]
+    fn a_terminal_continuation_is_read_until_its_outcome_is_recorded() {
+        let ended = serde_json::json!({"status": "completed", "task": {"labels": {}}});
+        assert!(!has_continuation_outcome(&ended));
+        for label in [
+            ah_rest_api_contract::CONTINUATION_EXIT_CODE_LABEL,
+            ah_rest_api_contract::CONTINUATION_ERROR_CODE_LABEL,
+        ] {
+            let recorded =
+                serde_json::json!({"status": "completed", "task": {"labels": {label: "0"}}});
+            assert!(has_continuation_outcome(&recorded), "{label}");
+        }
+    }
 
     #[test]
     #[serial_test::parallel(env)]
