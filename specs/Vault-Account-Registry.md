@@ -2,16 +2,27 @@
 
 # Vault Account Registry
 
-> **Status:** ☐ Proposed, 2026-10-26, awaiting the operator's approval. Nothing
-> here is implemented. It serves
+> **Status:** ☐ Approved by the operator on 2026-10-26 (commit `bd53ba150`),
+> with the seven open questions resolved (§ Open Questions). Nothing here is
+> implemented except the adoption interface of Q77 (as Q80). It serves
 > [VAR-AREQ1](Credentials-Management.md#var-areq1-every-account-the-fleet-uses-is-managed-and-observed-in-the-vault),
 > stated in [Credentials-Management.md § Vault Account Registry](Credentials-Management.md#vault-account-registry).
 > It amends the custody design of
 > [Remote-LLM-Proxy-Held-Login-Custody.md](Remote-LLM-Proxy-Held-Login-Custody.md)
 > and [Remote-LLM-Proxy-Held-Logins.md](Remote-LLM-Proxy-Held-Logins.md); where
-> they disagree, this document is the proposal and they describe the current
-> code. Decisions Q67-Q79 continue the series indexed in
+> they disagree, this document is the approved design and they describe the
+> current code. Decisions Q67-Q79 continue the series indexed in
 > [Remote-LLM-Proxy.md § Decisions](Remote-LLM-Proxy.md#decisions).
+>
+> ☐ **Proposed revision** (2026-10-26, awaiting the operator):
+> [Vault-Account-Credentials.md](Vault-Account-Credentials.md) separates an
+> **account** from the **credentials** minted in it, so several devices can
+> use one account at once, each with its own credential
+> ([VAR-AREQ2](Credentials-Management.md#var-areq2-one-account-can-be-used-on-several-devices-at-once),
+> decisions Q81-Q92). The approved text below is kept as approved; each part
+> that revision supersedes carries a **Revised by** marker, and
+> [its table](Vault-Account-Credentials.md#what-changes-in-q67-q79) lists
+> every change.
 
 ## Summary
 
@@ -43,13 +54,13 @@
   custodian's first sync publishes held entries for what it holds; the three
   Codex logins are adopted in place; the Free login is listed without being
   served.
-- **Open questions for the operator (§ Open Questions)**, each with the
-  option this design assumes: (1) a new `retire` command; (2) the Free login
-  listed, not served; (3) the agy login keeps syncing like other Google
-  logins; (4) unattended unlock of the custodian with the passphrase as a
-  systemd encrypted credential; (5) retired copies kept until removed;
-  (6) a workstation does not claim a pre-Q59 copy while a custodian exists;
-  (7) cancelling a handover the target never takes stays undefined.
+- **Open questions (§ Open Questions)**, resolved by the operator on
+  2026-10-26, each with the recommended option: (1) a new `retire` command;
+  (2) the Free login listed, not served; (3) the agy login keeps syncing like
+  other Google logins; (4) unattended unlock of the custodian with the
+  passphrase as a systemd encrypted credential; (5) retired copies kept until
+  removed; (6) a workstation does not claim a pre-Q59 copy while a custodian
+  exists; (7) cancelling a handover the target never takes stays undefined.
 
 ## Problem
 
@@ -135,6 +146,11 @@ Serves: VAR-AREQ1.
 
 Serves: VAR-AREQ1.
 
+> **Revised by Q81, Q83**
+> ([Vault-Account-Credentials.md](Vault-Account-Credentials.md#data-model-and-vault-objects-q83)):
+> each account entry stands; each credential minted in the account gets an
+> entry of its own beside it, and a device's view lists both.
+
 Every account has exactly one account entry in the vault. A device's
 `accounts.toml` becomes a **view** of the vault's entries, plus the secrets
 this device holds (`keys/<account>/<agent>.json`):
@@ -170,6 +186,15 @@ and a request naming it is refused like an inactive account
 ### The held entry (Q68)
 
 Serves: VAR-AREQ1.
+
+> **Revised by Q83, Q82**
+> ([Vault-Account-Credentials.md](Vault-Account-Credentials.md#data-model-and-vault-objects-q83)).
+> Superseded: the held entry as the record of the login. The account entry
+> keeps the wire shape below for older releases, but the holder record moves
+> to a credential entry per sign-in, `holder` here becomes a derived
+> compatibility field, and `entry.provider_account_sha256` becomes
+> `entry.identity`
+> ([§ Account identity](Vault-Account-Credentials.md#account-identity-q82)).
 
 A held entry is the holder tombstone of today, extended. The wire format
 stays `ah-registry-credential/v1` with `tombstone: true` and `credential:
@@ -294,6 +319,11 @@ retired by name alone.
 
 Serves: VAR-AREQ1.
 
+> **Revised by Q84, Q92**
+> ([Vault-Account-Credentials.md](Vault-Account-Credentials.md#several-credentials-one-holder-each-q84)).
+> Superseded: one holder per account. Each device that uses an account holds
+> a credential of its own; the claim rules below apply per credential.
+
 A single-holder login signed in on a workstation is held by that workstation:
 `add`, `import`, `mint` and `login` write a held entry with
 `serves = "device"` naming this device, and a holder record in the local
@@ -337,6 +367,13 @@ Q71 resolves those.
 ### Holder status: state, plan and limits (Q70)
 
 Serves: VAR-AREQ1.
+
+> **Revised by Q87**
+> ([Vault-Account-Credentials.md](Vault-Account-Credentials.md#status-per-credential-q87)).
+> Superseded: one object `acctstatus/<name>/<agent>` per account. Each
+> non-reusable credential has a status object written by its holder, and
+> plan and limits per account are computed by the reader. The single-writer,
+> sequence, threshold and heartbeat rules below stand per object.
 
 What changes often is kept out of the entry, so that edits by the operator and
 custody changes never conflict with observations. The holder writes it to a
@@ -428,6 +465,12 @@ observes them itself.
 
 Serves: VAR-AREQ1.
 
+> **Revised by Q88**
+> ([Vault-Account-Credentials.md](Vault-Account-Credentials.md#merging-concurrent-edits-q88)):
+> the merge applies per object; the custody group moves to the credential
+> entry; identity is set once instead of fixed; account state dominates its
+> credentials.
+
 An entry is written by its holder (custody), by the handover target (taking
 custody) and by any device (retire, remove, aliases). The relay already
 refuses a write based on a stale version (`409`), and the client then pulls
@@ -484,6 +527,10 @@ Timestamps are device clocks, with the limits recorded for deletion tombstones
 ### Handover keeps one holder and a recoverable copy (Q72)
 
 Serves: VAR-AREQ1, CRED-AREQ6.
+
+> **Revised by Q92**
+> ([Vault-Account-Credentials.md](Vault-Account-Credentials.md#custody-operations-act-on-credentials-q92)):
+> a handover moves one credential; the journal names gain its credential id.
 
 The handover of
 [Custody § How a login reaches the proxy host](Remote-LLM-Proxy-Held-Login-Custody.md#how-a-login-reaches-the-proxy-host)
@@ -549,6 +596,14 @@ entry as a holder tombstone naming T, which is correct.
 ### Retire and remove from any device (Q73)
 
 Serves: VAR-AREQ1.
+
+> **Revised by Q89, Q85**
+> ([Vault-Account-Credentials-Operations.md](Vault-Account-Credentials-Operations.md#retire-and-remove-at-both-levels-q89)).
+> Retire and remove gain a credential level. Superseded: the refusal of
+> `add` for a name the vault lists as an active account
+> (`credential_held_elsewhere`); such an `add` mints a new credential in the
+> account
+> ([Q85](Vault-Account-Credentials-Operations.md#minting-a-credential-in-an-existing-account-q85)).
 
 - **Retire** (`ah credentials retire <ACCOUNT>`, new): the account stays
   listed with `state = "retired"`, and no device keeps its secret. Any device
@@ -646,6 +701,10 @@ needs no sign-in: start `serve-remote` on the new store, and `push
 
 Serves: VAR-AREQ1.
 
+> **Revised by Q86**
+> ([Vault-Account-Credentials-Operations.md](Vault-Account-Credentials-Operations.md#selection-and-limits-per-account-q86)):
+> the custodian's sync also writes the merged limit view the proxy reads.
+
 - **The proxy never opens the vault.** `serve-remote` reads its store's
   `accounts.toml` and key files per connection, as it does today. The vault's
   key (UMK) opens every sealed secret of the vault, and keeping it out of the
@@ -700,6 +759,10 @@ show`.
 
 Serves: VAR-AREQ1.
 
+> **Revised**
+> ([Vault-Account-Credentials.md](Vault-Account-Credentials.md#when-the-vault-and-the-secrets-disagree-q76-per-credential)):
+> the table holds per credential entry, with added rows.
+
 The holder compares its view with its key files at every sync, and the proxy
 at every connection:
 
@@ -723,6 +786,11 @@ at every connection:
 
 Serves: VAR-AREQ1.
 
+> **Revised by Q92**: adoption records the login as a credential of the
+> account of its identity
+> ([Vault-Account-Credentials.md](Vault-Account-Credentials.md#custody-operations-act-on-credentials-q92));
+> the interface and checks below stand.
+>
 > ✓ **The interface is implemented** (2026-10-26, decision Q80 of
 > [Custody § Adopting a login already in the proxy's store](Remote-LLM-Proxy-Held-Login-Custody.md#adopting-a-login-already-in-the-proxys-store)):
 > `push --include-rotating` on the custodian adopts, `--account` narrows `push`
@@ -779,6 +847,10 @@ here` and left alone.
 
 Serves: VAR-AREQ1.
 
+> **Revised by Q92**: a holder tombstone reads as an account with one
+> credential
+> ([Vault-Account-Credentials.md](Vault-Account-Credentials.md#custody-operations-act-on-credentials-q92)).
+
 - **A holder tombstone is a held entry.** The format is kept (`tombstone:
 true`, `holder`), so the tombstones on the relay are already held entries
   without the new fields. The holder adds them at its first sync of this
@@ -799,6 +871,12 @@ true`, `holder`), so the tombstones on the relay are already held entries
 ### CLI presentation (Q79)
 
 Serves: VAR-AREQ1.
+
+> **Revised by Q90**
+> ([Vault-Account-Credentials-Operations.md](Vault-Account-Credentials-Operations.md#cli-presentation-q90)).
+> Superseded: the account-level `holder`, `holder_state`, `secret_here` and
+> `distribution` of the JSON, and the one line per account of the listing;
+> each account lists its credentials.
 
 The listing commands show the vault's accounts on every enrolled device. New
 fields are added to the JSON; no existing field changes meaning.
@@ -891,6 +969,10 @@ the daemon's registry provider, which already reads the registry.
 
 Serves: VAR-AREQ1.
 
+> **Revised by Q91**: replaced by
+> [Vault-Account-Credentials-Migration.md § Migration](Vault-Account-Credentials-Migration.md#migration-of-the-current-deployment-q91),
+> which groups the logins by account identity.
+
 The deployment: a proxy host whose `serve-remote` serves a separate store (its
 own vault device, the custodian); the proxy host's agy (Google) login; three
 Codex ChatGPT logins in that store that are being taken into custody (by
@@ -953,8 +1035,12 @@ claim.
 
 ## Decisions
 
-Proposed with this document; the index is in
-[Remote-LLM-Proxy.md § Decisions](Remote-LLM-Proxy.md#decisions).
+Approved with this document on 2026-10-26; the index is in
+[Remote-LLM-Proxy.md § Decisions](Remote-LLM-Proxy.md#decisions). The
+proposed revision Q81-Q92 changes Q68, Q69, Q70, Q73 and Q79 in part and
+applies the others per credential; each change is listed in
+[Vault-Account-Credentials.md § What changes in Q67-Q79](Vault-Account-Credentials.md#what-changes-in-q67-q79)
+and marked in the sections above.
 
 - **Q67. The vault is the account registry.** Every account has one entry in
   the vault; a device's `accounts.toml` is its view plus the secrets the
@@ -966,15 +1052,19 @@ Proposed with this document; the index is in
   as a metadata entry.** It extends the holder tombstone wire-compatibly
   (§ The held entry). _Rationale:_ the tombstone already carries the holder and
   no secret, and older releases already refuse to materialize it; the missing
-  piece was that other devices dropped it.
+  piece was that other devices dropped it. _Revised in part by Q83, Q82:_ the
+  holder record moves to a credential entry; the account entry keeps this
+  wire shape.
 - **Q69. Any device can hold a login; workstation logins are listed too.**
   `serves = "device"` (§ Any device can hold a login). _Rationale:_ since Q59 a
   workstation's rotating login is in no shared record, which is the same gap as
-  the proxy's.
+  the proxy's. _Revised in part by Q84:_ any device can hold a credential,
+  and several devices each one of the same account.
 - **Q70. Holder state, plan and limits are a separate object with one writer.**
   Sealed on change and hourly (§ Holder status). _Rationale:_ a second object
   that only the holder writes cannot conflict with the operator's edits, and
   a change threshold keeps the relay traffic proportional to change.
+  _Revised in part by Q87:_ one status object per non-reusable credential.
 - **Q71. Concurrent entry edits merge per field group, under a sealed
   revision.** (§ Edits from several devices.) _Rationale:_ last-writer-wins
   loses a retire against a concurrent alias edit; a deterministic merge does
@@ -986,14 +1076,15 @@ Proposed with this document; the index is in
 - **Q73. Retire and remove from any device; the holder applies them at its next
   sync.** `retire` is new (§ Retire and remove). _Rationale:_ the operator
   asked for both states to be observable; `remove` already means "gone
-  everywhere".
+  everywhere". _Revised in part by Q89, Q85:_ both levels (account,
+  credential); `add` of an active account's name mints a credential in it.
 - **Q74. The separate registry is gone; the custodian stays a store of its
   own under the proxy's user.** (§ The separate proxy store.) _Rationale:_
   Q49 removed the enrollment reason for it, but Q62's user boundary is the
   reason that remains, and held refresh tokens need it as much as the CA key.
 - **Q75. The custodian syncs unattended; the proxy never opens the vault.**
   The passphrase is a systemd encrypted credential (§ The custodian syncs
-  unattended), subject to Open Question 4. _Rationale:_ the retire of Q73 and
+  unattended), as Open Question 4 resolved. _Rationale:_ the retire of Q73 and
   the handover intake must not wait for an operator, and the UMK stays out of
   the network-facing process; the cost is that the vault's key is within
   reach of the proxy's user and root on the proxy host.
@@ -1014,18 +1105,23 @@ Proposed with this document; the index is in
 - **Q79. `list` and `status` show every account with holder, state, plan,
   limits and secret location.** (§ CLI presentation.) _Rationale:_ these are
   the commands the operator already uses; the JSON only gains fields.
+  _Revised in part by Q90:_ each account lists its credentials.
 
 ## Open Questions
 
-Raised for the operator. Each has a recommended option, which the design above
-assumes.
+Raised for the operator with the design. All seven are **resolved** (the
+operator's approval of 2026-10-26, commit `bd53ba150`), each with its
+recommended option, which the design above assumed. The options are kept
+for the record.
 
-1. **How is "retired" reached?**
+1. **How is "retired" reached?** _Resolved 2026-10-26: Option A_, a new
+   `ah credentials retire`.
    - Option A (recommended, assumed): a new `ah credentials retire`; `remove`
      keeps deleting the account everywhere.
    - Option B: no new command. `remove` is the only action, and "retired" is
      only the state of a local copy after a handover, as today.
-2. **The Free-plan Codex login.**
+2. **The Free-plan Codex login.** _Resolved 2026-10-26: Option A_, listed
+   and not served.
    - Option A (recommended): keep it listed, held by the custodian and not
      served (`serves = "device"`), until the operator decides to serve it.
    - Option B: adopt it for serving; account selection then counts its small
@@ -1033,6 +1129,8 @@ assumes.
 3. **Should a shareable login be kept on one holder by choice?** The proxy
    host's agy login is shareable (Google refresh tokens do not rotate), so the
    sync policy puts its secret on every device once it is pushed.
+   _Resolved 2026-10-26: Option A_, the agy login syncs like other Google
+   logins.
    - Option A (recommended): no change; it syncs like other Google logins.
    - Option B: let the operator mark an account single-holder
      (`serves = "llm-proxy"` with no secret in the vault) even when its kind
@@ -1041,6 +1139,8 @@ assumes.
    unattended option puts the whole vault within reach of the proxy's user
    and of root on the proxy host
    (§ The custodian syncs unattended, "What unattended unlock costs").
+   _Resolved 2026-10-26: Option A_, the passphrase as a systemd encrypted
+   credential.
    - Option A (recommended): the passphrase as a systemd encrypted credential,
      a new step in the unlock order.
    - Option B: the `tpm` unlock backend only; hosts without a TPM2 or a build
@@ -1048,25 +1148,32 @@ assumes.
    - Option C: no unattended sync; the operator runs `ah credentials sync` on
      the custodian, and retires, removals, handovers and status updates of
      held logins wait for it.
-5. **Retired copies left by a handover.**
+5. **Retired copies left by a handover.** _Resolved 2026-10-26: Option A_,
+   kept until removed.
    - Option A (recommended): kept until `ah credentials remove`, as Q19
      decided, and protected while the handover is pending.
    - Option B: deleted automatically once the new holder's entry shows `held`.
 6. **May a workstation claim a login with a sealed copy from before Q59 for
    itself while a custodian exists?** Today a plain `push` hands such a login
-   to the custodian (Q60), and this design keeps that.
+   to the custodian (Q60), and this design keeps that. _Resolved
+   2026-10-26: Option A_, no claim while a custodian exists.
    - Option A (recommended): no; the custodian gets it, as today.
    - Option B: `push --account` on a workstation claims it as a device-held
      login even when a custodian exists.
 7. **Cancelling a handover the target never takes** (the custodian was
    replaced before it pulled). Neither the current design nor this one defines
    it; the login stays in the handover object and the retired copy.
+   _Resolved 2026-10-26: Option A_, it stays undefined.
    - Option A (recommended): leave it undefined until it happens; the retired
      copy can be moved back by hand.
    - Option B: define `push --account <ACCOUNT>` on the handing device, while
      the entry is still pending, as the cancellation.
 
 ## Verification
+
+> **Revised by Q81-Q92**: these tests run per credential, and
+> [Vault-Account-Credentials-Migration.md § Verification](Vault-Account-Credentials-Migration.md#verification)
+> adds the tests of the two-level model; its migration test replaces test 6.
 
 Each test runs the real `ah` and `llm-api-proxy` binaries against a real
 `ah-rest-server` relay on loopback, with the simulated token endpoints of

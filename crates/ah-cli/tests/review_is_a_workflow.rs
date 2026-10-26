@@ -1070,20 +1070,14 @@ fn behavioural_violations(log: &Path) -> Vec<String> {
     .expect("write the project loop");
     // The agent every reviewer would run: a tripwire.
     let agent = scratch.path().join("tripwire-agent");
-    std::fs::write(
-        &agent,
-        format!(
-            "#!/bin/sh\ntouch {:?}\nexit 0\n",
-            agent_marker.display().to_string()
-        ),
-    )
-    .expect("write the tripwire agent");
+    let tripwire = format!(
+        "#!/bin/sh\ntouch {:?}\nexit 0\n",
+        agent_marker.display().to_string()
+    );
     #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&agent, std::fs::Permissions::from_mode(0o755))
-            .expect("make the tripwire executable");
-    }
+    ah_test_process_tree::write_executable(&agent, tripwire).expect("write the tripwire agent");
+    #[cfg(not(unix))]
+    std::fs::write(&agent, tripwire).expect("write the tripwire agent");
     let home = scratch.path().join("h");
     std::fs::create_dir_all(&home).expect("create a fenced home");
     let daemon = PrivateDaemon::new(&home);

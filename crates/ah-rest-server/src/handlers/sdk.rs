@@ -3980,12 +3980,12 @@ fn default_runtime() -> RuntimeConfig {
 }
 
 pub(crate) fn validate_sub_session_role(role: &str) -> ServerResult<()> {
-    match role {
-        "implementation" | "coordinator" | "reviewer" | "supervisor" | "research" | "planning"
-        | "synthesizer" => Ok(()),
-        _ => Err(ServerError::BadRequest(format!(
+    if ah_rest_api_contract::workflow::SUB_SESSION_ROLES.contains(&role) {
+        Ok(())
+    } else {
+        Err(ServerError::BadRequest(format!(
             "unsupported SDK sub-session role '{role}'"
-        ))),
+        )))
     }
 }
 

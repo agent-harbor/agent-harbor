@@ -1320,13 +1320,23 @@ impl UsageProvider {
             .and_then(|first| first.checked_add_months(chrono::Months::new(1)))
             .expect("the first of next month");
         copilot["quota_reset_date"] = next_month.format("%Y-%m-%d").to_string().into();
+        // Z.ai (AL20): the five-hour window resets in two hours, the weekly
+        // one in three days (a reset further ahead than its window is drift),
+        // the MCP quota in three weeks; Unix milliseconds.
+        let mut zai = ah_cred_test_server::usage::zai_quota_limit_body();
+        let ms_from_now =
+            |hours: i64| (chrono::Utc::now() + chrono::Duration::hours(hours)).timestamp_millis();
+        for (index, hours) in [2, 72, 21 * 24].into_iter().enumerate() {
+            zai["data"]["limits"][index]["nextResetTime"] = ms_from_now(hours).into();
+        }
         use ah_cred_test_server::usage::{UsageFixture, UsageReply, UsageScript};
         state.set_usage_script(
             UsageScript::default()
                 .with(UsageFixture::Anthropic, UsageReply::json(body))
                 .with(UsageFixture::Chatgpt, UsageReply::json(chatgpt))
                 .with(UsageFixture::Gemini, UsageReply::json(gemini))
-                .with(UsageFixture::Copilot, UsageReply::json(copilot)),
+                .with(UsageFixture::Copilot, UsageReply::json(copilot))
+                .with(UsageFixture::Zai, UsageReply::json(zai)),
         );
         Self {
             state,
@@ -1990,6 +2000,248 @@ async fn e2e_manual_refresh_reaches_the_copilot_and_openrouter_fixtures() {
             "part of a credential was printed"
         );
         assert_no_token_shaped_word("al14 refresh", &run.stdout);
+    }
+}
+
+/// The invented keys of the AL20 accounts: an OpenCode DeepSeek, Kimi and
+/// Z.ai Coding Plan key. The `sk-` prefixes are ones the operator's leak
+/// count catches; every key is also searched for by its marker.
+const AL20_MARKERS: [&str; 3] = [
+    "sk-AL20MARKER-opencode-work-d-key-1a2b",
+    "sk-AL20MARKER-opencode-work-k-key-3c4d",
+    "AL20MARKER-opencode-work-z-key-5e6f",
+];
+
+/// Adds the AL20 accounts to the namespace's registry, all OpenCode:
+/// `opencode:work-d` (`auth.json` `deepseek`), `opencode:work-k`
+/// (`moonshotai`) and `opencode:work-z` (`zai-coding-plan`), each `{type:
+/// "api", key}`.
+async fn seed_al20_registry(home: &Path) {
+    let credentials = CredentialsConfig {
+        ah_home_override: Some(home.to_path_buf()),
+        ..CredentialsConfig::default()
+    };
+    let mut registry = ah_credentials::storage::load_registry(&credentials)
+        .await
+        .expect("read the fixture registry");
+    let accounts = [
+        ("work-d", "deepseek", AL20_MARKERS[0]),
+        ("work-k", "moonshotai", AL20_MARKERS[1]),
+        ("work-z", "zai-coding-plan", AL20_MARKERS[2]),
+    ];
+    for (name, _, _) in accounts {
+        registry.add_account(Account::new(name.to_string(), AgentSoftware::Opencode));
+    }
+    ah_credentials::storage::save_registry(&credentials, &registry)
+        .await
+        .expect("write the fixture registry");
+    for (name, entry, key) in accounts {
+        let account = Account::new(name.to_string(), AgentSoftware::Opencode);
+        let mut data = serde_json::Map::new();
+        data.insert(
+            entry.to_string(),
+            serde_json::json!({ "type": "api", "key": key }),
+        );
+        ah_credentials::storage::write_account_credentials(
+            &credentials,
+            &account,
+            &serde_json::Value::Object(data),
+            None,
+            None,
+        )
+        .await
+        .expect("write fixture credentials");
+    }
+}
+
+/// Milestone AL20: the operator's commands against the daemon they start,
+/// with the DeepSeek, Kimi and Z.ai collectors pointed at the fixture
+/// provider (the daemon's own collector list, through the `test-support`
+/// base-URL overrides). The first refresh selects the OpenCode accounts by
+/// agent (before their first window their rows name no provider) and calls
+/// each balance or quota endpoint once; then `--refresh --provider deepseek`
+/// (and `moonshot`, `zai`, the NEEDS-LIVE step's commands) refresh only
+/// that account and list its windows as `provider_api`: the DeepSeek
+/// balances in `cny` and `usd`, the Kimi balance in `usd`, Z.ai's
+/// `rolling_5h` and `weekly` windows with the plan. No inference or token
+/// endpoint is called, and no output carries a key or fails the operator's
+/// leak count.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e2e_manual_refresh_reaches_the_deepseek_kimi_and_zai_fixtures() {
+    let mut log = TestLog::new("manual_refresh_deepseek_kimi_and_zai");
+    let provider = UsageProvider::start().await;
+    let fixture = Fixture::new("ah-al20-r-").await;
+    // The calls are counted exactly; the staleness trigger (AL25) would add
+    // its own.
+    fixture.without_auto_refresh();
+    seed_al20_registry(fixture.home()).await;
+    let command = |args: &'static [&'static str]| {
+        fixture.ah_command(&["credentials", "status"], args, Some(&provider.url))
+    };
+
+    const FIRST_ARGS: &[&str] = &[
+        "--refresh",
+        "--agent",
+        "opencode",
+        "--timeout-seconds",
+        "90",
+    ];
+    let first = fixture.run_command(command(FIRST_ARGS), FIRST_ARGS, &mut log).await;
+    assert!(
+        first.success,
+        "status --refresh --agent opencode failed; see {}",
+        log.path.display()
+    );
+    for (key, account) in [
+        ("deepseek", "opencode:work-d"),
+        ("moonshot", "opencode:work-k"),
+        ("zai", "opencode:work-z"),
+    ] {
+        assert_eq!(provider.calls_of(key), 1, "one {key} call");
+        assert!(
+            first.stderr.contains(&format!(
+                "refresh {account}: refreshed from the provider API"
+            )),
+            "{account} is refreshed: {}",
+            first.stderr
+        );
+    }
+
+    const DEEPSEEK_ARGS: &[&str] = &[
+        "--refresh",
+        "--provider",
+        "deepseek",
+        "--json",
+        "--timeout-seconds",
+        "90",
+    ];
+    const MOONSHOT_ARGS: &[&str] = &[
+        "--refresh",
+        "--provider",
+        "moonshot",
+        "--json",
+        "--timeout-seconds",
+        "90",
+    ];
+    const ZAI_ARGS: &[&str] = &[
+        "--refresh",
+        "--provider",
+        "zai",
+        "--json",
+        "--timeout-seconds",
+        "90",
+    ];
+    let mut runs = vec![first];
+    for (args, key, account_id, expected) in [
+        (
+            DEEPSEEK_ARGS,
+            "deepseek",
+            "opencode:work-d",
+            &[("credits", "cny"), ("credits", "usd")][..],
+        ),
+        (
+            MOONSHOT_ARGS,
+            "moonshot",
+            "opencode:work-k",
+            &[("credits", "")][..],
+        ),
+        (
+            ZAI_ARGS,
+            "zai",
+            "opencode:work-z",
+            &[("rolling_5h", ""), ("weekly", ""), ("other", "mcp")][..],
+        ),
+    ] {
+        let run = fixture.run_command(command(args), args, &mut log).await;
+        assert!(
+            run.success,
+            "status --refresh --provider {key} failed; see {}",
+            log.path.display()
+        );
+        assert_eq!(provider.calls_of(key), 2, "a second {key} call");
+        let list: AccountLimitsList =
+            serde_json::from_str(&run.stdout).expect("--json prints the list alone on stdout");
+        assert_eq!(list.accounts.len(), 1, "--provider narrows the list");
+        let account = &list.accounts[0];
+        assert_eq!(account.account_id, account_id);
+        assert_eq!(account.limit_provider, key);
+        assert!(!account.no_limit_source, "{key}");
+        let kinds: std::collections::BTreeSet<(String, String)> = account
+            .windows
+            .iter()
+            .map(|window| (window.window_kind.clone(), window.scope.clone()))
+            .collect();
+        for (kind, scope) in expected {
+            assert!(
+                kinds.contains(&(kind.to_string(), scope.to_string())),
+                "{key}: {kind}/{scope} in {kinds:?}"
+            );
+        }
+        assert!(
+            account.windows.iter().all(|window| window.source == "provider_api"),
+            "{key}"
+        );
+        match key {
+            "deepseek" => {
+                for (currency, balance) in [("cny", 110.0), ("usd", 4.5)] {
+                    let window = account
+                        .windows
+                        .iter()
+                        .find(|window| window.scope == currency)
+                        .expect("a balance per currency");
+                    assert_eq!(window.unit.as_deref(), Some(currency));
+                    assert_eq!(window.limit_value, Some(balance));
+                }
+            }
+            "moonshot" => {
+                assert_eq!(account.windows[0].unit.as_deref(), Some("usd"));
+                assert_eq!(account.windows[0].limit_value, Some(49.58894));
+            }
+            _ => {
+                assert_eq!(account.plan_tier.as_deref(), Some("pro"));
+                let weekly = account
+                    .windows
+                    .iter()
+                    .find(|window| window.window_kind == "weekly")
+                    .expect("the weekly window");
+                assert_eq!(weekly.used_percent, Some(25.0));
+            }
+        }
+        runs.push(run);
+    }
+    // Each `--provider` refresh reached only its own account.
+    for key in ["deepseek", "moonshot", "zai"] {
+        assert_eq!(provider.calls_of(key), 2, "{key}");
+    }
+
+    let all_args = ["--json"];
+    let all = fixture
+        .run_command(
+            fixture.ah_command(&["credentials", "status"], &all_args, Some(&provider.url)),
+            &all_args,
+            &mut log,
+        )
+        .await;
+    assert!(
+        all.success,
+        "status --json failed; see {}",
+        log.path.display()
+    );
+    assert_eq!(leak_count(&all.stdout), 0, "the operator's leak count");
+    for key in [
+        ah_cred_test_server::usage::OPENAI_OAUTH_TOKEN_CALLS,
+        ah_cred_test_server::usage::ANTHROPIC_OAUTH_TOKEN_CALLS,
+        ah_cred_test_server::usage::GOOGLE_OAUTH_TOKEN_CALLS,
+    ] {
+        assert_eq!(provider.calls_of(key), 0, "no call counted under {key}");
+    }
+    runs.push(all);
+    for run in &runs {
+        assert!(
+            !run.stdout.contains("AL20MARKER") && !run.stderr.contains("AL20MARKER"),
+            "part of a key was printed"
+        );
+        assert_no_token_shaped_word("al20 refresh", &run.stdout);
     }
 }
 

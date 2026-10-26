@@ -282,19 +282,14 @@ fn test_resident_mode_toggles_never_elevate() {
     ];
     for shim in shims {
         let path = shim_dir.join(shim);
-        fs::write(
-            &path,
-            format!(
-                "#!/bin/sh\nprintf '{shim} %s\\n' \"$*\" >> \"{}\"\nexit 1\n",
-                tripwire.display()
-            ),
-        )
-        .expect("write shim");
+        let script = format!(
+            "#!/bin/sh\nprintf '{shim} %s\\n' \"$*\" >> \"{}\"\nexit 1\n",
+            tripwire.display()
+        );
         #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("chmod shim");
-        }
+        ah_test_process_tree::write_executable(&path, script).expect("write shim");
+        #[cfg(not(unix))]
+        fs::write(&path, script).expect("write shim");
     }
 
     let home = root.join("home");
@@ -474,19 +469,14 @@ fn test_package_postinstall_activates_no_resident_mode() {
     }
     for shim in ["systemctl", "launchctl", "reg", "ldconfig", "loginctl"] {
         let path = bin_shims.join(shim);
-        fs::write(
-            &path,
-            format!(
-                "#!/bin/sh\nprintf '{shim} %s\\n' \"$*\" >> \"{}\"\nexit 0\n",
-                supervisor_log.display()
-            ),
-        )
-        .expect("write shim");
+        let script = format!(
+            "#!/bin/sh\nprintf '{shim} %s\\n' \"$*\" >> \"{}\"\nexit 0\n",
+            supervisor_log.display()
+        );
         #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("chmod shim");
-        }
+        ah_test_process_tree::write_executable(&path, script).expect("write shim");
+        #[cfg(not(unix))]
+        fs::write(&path, script).expect("write shim");
     }
     // `rm` must be real, not record-only: preremove.sh removes the
     // uninstalling user's login registrations with `rm -f ... 2>/dev/null

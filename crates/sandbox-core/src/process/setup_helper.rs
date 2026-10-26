@@ -756,6 +756,16 @@ impl ProcessManager {
                                     e
                                 ));
                             }
+                            // An address admitted for one service is
+                            // narrowed to its ports (fail closed).
+                            if let Err(e) = self.setup_egress_port_restriction_firewall() {
+                                abort_sandbox_setup(format_args!(
+                                    "Failed to narrow admitted egress addresses to their \
+                                     allowed ports: {} — aborting session rather than \
+                                     exposing every service of those hosts",
+                                    e
+                                ));
+                            }
                         }
                     }
 

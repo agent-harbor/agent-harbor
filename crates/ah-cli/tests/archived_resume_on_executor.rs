@@ -57,12 +57,12 @@
 
 #[path = "common/archived_session_fixture.rs"]
 mod archived_session_fixture;
+#[path = "common/executor_resume_harness.rs"]
+mod executor_resume_harness;
 #[path = "common/oss_hub_harness.rs"]
 mod oss_hub_harness;
 
 use std::ffi::OsString;
-use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
@@ -71,7 +71,11 @@ use archived_session_fixture::{
     TOOL_MARKER, agent_events_of, assert_holds_the_resumed_turn, real_binary_or_skip, strings_in,
     upload_imported, write_claude_fixture,
 };
-use oss_hub_harness::{ChildGuard, ExecutorHost, Hub, TestLog, ah_bin, server_db};
+use executor_resume_harness::{
+    World, claude_executor_env, enroll_executor, hub_get, placed_executor, recorded_feature,
+    session_count, system_path, walkdir_jsonl,
+};
+use oss_hub_harness::{Hub, TestLog, server_db};
 use serde_json::Value;
 
 const SUITE: &str = "archived-resume-on-executor";
@@ -80,44 +84,8 @@ const SUITE: &str = "archived-resume-on-executor";
 /// executor's download and install, and one turn of the real agent.
 const RESUME_TIMEOUT: Duration = Duration::from_secs(300);
 
-/// One test's world: a temporary root, the session's working directory (a git
-/// repository, as the agents expect) and the synthetic source.
-struct World {
-    _tmp: tempfile::TempDir,
-    root: PathBuf,
-    work: PathBuf,
-}
-
+/// The archived resume's steps on a [`World`].
 impl World {
-    fn new() -> Result<Self> {
-        let tmp = tempfile::tempdir()?;
-        let root = std::fs::canonicalize(tmp.path())?;
-        let work = root.join("work");
-        std::fs::create_dir_all(&work)?;
-        let git = Command::new("git")
-            .args(["init", "-q", "--initial-branch=main"])
-            .current_dir(&work)
-            .output()?;
-        ensure!(git.status.success(), "git init: {git:?}");
-        Ok(Self {
-            _tmp: tmp,
-            root,
-            work,
-        })
-    }
-
-    /// `ah` with an isolated home and nothing but the system `PATH`.
-    fn ah(&self, label: &str, args: &[&str], log: &mut TestLog) -> Result<std::process::Output> {
-        let output = run_ah(&self.root, label, args, &log.process_log(label))?;
-        log.record(format!(
-            "ah {args:?}: {}\nstdout: {}\nstderr: {}",
-            output.status,
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        ));
-        Ok(output)
-    }
-
     /// Convert the synthetic Claude Code session with the real
     /// `ah session import` and register it on `hub`; returns its session id.
     async fn import_source(&self, hub: &Hub, log: &mut TestLog) -> Result<String> {
@@ -177,152 +145,10 @@ impl World {
             "--message",
             probe,
         ]
-        .map(str::to_string);
-        let root = self.root.clone();
-        let client_log = log.process_log("client");
-        let output = tokio::time::timeout(
-            RESUME_TIMEOUT,
-            tokio::task::spawn_blocking(move || {
-                let args: Vec<&str> = args.iter().map(String::as_str).collect();
-                run_ah(&root, "client", &args, &client_log)
-            }),
-        )
-        .await
-        .with_context(|| format!("the resume did not finish; {}", log.context()))???;
-        log.record(format!(
-            "resume on {executor}: {}\nstdout: {}\nstderr: {}",
-            output.status,
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        ));
-        Ok(output)
+        .map(str::to_string)
+        .to_vec();
+        self.client(args, RESUME_TIMEOUT, &format!("resume on {executor}"), log).await
     }
-}
-
-/// `ah <args>` with a home of its own under `root`, nothing but the system
-/// `PATH`, and its log at `log_file`.
-fn run_ah(
-    root: &Path,
-    label: &str,
-    args: &[&str],
-    log_file: &Path,
-) -> Result<std::process::Output> {
-    let home = root.join(format!("{label}-home"));
-    std::fs::create_dir_all(&home)?;
-    Command::new(ah_bin())
-        .args(args)
-        .current_dir(&home)
-        .env_clear()
-        .env("PATH", system_path())
-        .env("HOME", &home)
-        .env("AH_HOME", home.join(".ah"))
-        .env("TMPDIR", &home)
-        .env("AH_LOG_FILE", log_file)
-        .env("RUST_LOG", "warn")
-        .env("NO_COLOR", "1")
-        .stdin(Stdio::null())
-        .output()
-        .with_context(|| format!("run ah {args:?}"))
-}
-
-/// The system `PATH` with git, and no agent.
-fn system_path() -> String {
-    let mut parts = Vec::new();
-    if let Ok(git) = which::which("git") {
-        parts.push(git.parent().expect("git dir").display().to_string());
-    }
-    parts.extend(["/usr/bin".to_string(), "/bin".to_string()]);
-    parts.join(":")
-}
-
-/// One enrolled, connected executor.
-struct Enrolled {
-    executor_id: String,
-    claude_config: PathBuf,
-    daemon: ChildGuard,
-}
-
-/// Enroll an executor with `env` (its `PATH`, its model endpoint) and wait
-/// until the hub holds its gateway lease.
-async fn enroll_executor(
-    hub: &Hub,
-    world: &World,
-    display_id: &str,
-    env: Vec<(&str, OsString)>,
-    log: &mut TestLog,
-) -> Result<Enrolled> {
-    let host = ExecutorHost::under(&world.root, display_id)?;
-    let (token, executor_id) = hub.mint_token(display_id).await?;
-    let token_file = world.root.join(format!("{display_id}.token"));
-    std::fs::write(&token_file, format!("{token}\n"))?;
-    host.enroll_install(hub, &token_file, log)?;
-    let claude_config = world.root.join(display_id).join("claude-config");
-    std::fs::create_dir_all(&claude_config)?;
-    let mut env = env;
-    env.push(("CLAUDE_CONFIG_DIR", claude_config.clone().into_os_string()));
-    // The operator's served roots (Executor-Enrollment.md §6.9): the
-    // session's working directory is under the test's root, not under the
-    // executor's home, and an executor refuses a cwd it does not serve.
-    env.push((
-        "AH_EXECUTOR_WORKSPACE_ROOTS",
-        world.root.clone().into_os_string(),
-    ));
-    env.push((
-        "TMPDIR",
-        world.root.join(display_id).join("home").into_os_string(),
-    ));
-    let daemon = host.spawn_daemon(log, &format!("executor-{display_id}"), &env)?;
-    oss_hub_harness::wait_for_connection(&hub.db_path, &executor_id, None, 0, log).await?;
-    Ok(Enrolled {
-        executor_id,
-        claude_config,
-        daemon,
-    })
-}
-
-/// An authenticated `GET` of the hub's REST API.
-async fn hub_get(hub: &Hub, path: &str) -> Result<reqwest::Response> {
-    reqwest::Client::new()
-        .get(format!("{}{path}", hub.rest_base()))
-        .header("Authorization", format!("ApiKey {}", hub.api_key))
-        .send()
-        .await
-        .with_context(|| format!("GET {path}"))
-}
-
-/// `(health, attributes)` of each `executor_features` row the hub recorded
-/// for `executor_id` under `feature`.
-async fn recorded_feature(
-    db_path: &Path,
-    executor_id: &str,
-    feature: &str,
-) -> Result<Vec<(String, Value)>> {
-    let pool = server_db(db_path).await?;
-    let rows: Vec<(String, Vec<u8>)> = sqlx::query_as(
-        "SELECT health, attributes FROM executor_features WHERE executor_id = ? AND feature_name = ?",
-    )
-    .bind(executor_id)
-    .bind(feature)
-    .fetch_all(&pool)
-    .await
-    .context("query executor_features")?;
-    pool.close().await;
-    rows.into_iter()
-        .map(|(health, attributes)| {
-            Ok((
-                health,
-                serde_json::from_slice(&attributes).context("decode the feature's attributes")?,
-            ))
-        })
-        .collect()
-}
-
-/// How many sessions the hub holds.
-async fn session_count(db_path: &Path) -> Result<i64> {
-    let pool = server_db(db_path).await?;
-    let (count,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM sessions").fetch_one(&pool).await?;
-    pool.close().await;
-    Ok(count)
 }
 
 /// FSA7 verification: an archived session, resumed on an enrolled executor
@@ -340,43 +166,18 @@ async fn an_enrolled_executor_resumes_an_archived_session() -> Result<()> {
 
     let mock = ScenarioMockLlm::start(&world.root, "claude");
     let proxy = BlockingProxy::start();
-    let mut env: Vec<(&str, OsString)> = proxy
-        .env()
-        .into_iter()
-        .map(|(name, value)| (name, OsString::from(value)))
-        .collect();
-    env.extend([
-        (
-            "PATH",
-            OsString::from(format!(
-                "{}:{}",
-                claude.parent().context("claude dir")?.display(),
-                system_path()
-            )),
-        ),
-        ("ANTHROPIC_BASE_URL", OsString::from(&mock.url)),
-        (
-            "ANTHROPIC_API_KEY",
-            OsString::from("sk-ant-test-dummy-not-a-real-key"),
-        ),
-        (
-            "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC",
-            OsString::from("1"),
-        ),
-        ("DISABLE_AUTOUPDATER", OsString::from("1")),
-        ("DISABLE_TELEMETRY", OsString::from("1")),
-        ("DISABLE_ERROR_REPORTING", OsString::from("1")),
-    ]);
+    let env = claude_executor_env(&claude, &mock, &proxy)?;
     let executor = enroll_executor(&hub, &world, "fsa7-exec", env, &mut log).await?;
     // The executor says it resumes archived sessions (`sessions.resume`), which
-    // is what the hub places a continuation by.
+    // is what the hub places a continuation by; since FSA7b it resumes native
+    // sessions in place too.
     let advertised =
         recorded_feature(&hub.db_path, &executor.executor_id, "sessions.resume").await?;
     ensure!(
         advertised.len() == 1
             && advertised[0].0 == "available"
-            && advertised[0].1["sources"] == serde_json::json!(["archived"]),
-        "the executor advertises sessions.resume for archived sources: {advertised:?}; {}",
+            && advertised[0].1["sources"] == serde_json::json!(["archived", "native"]),
+        "the executor advertises sessions.resume for archived and native sources: {advertised:?}; {}",
         log.context()
     );
     let source = world.import_source(&hub, &mut log).await?;
@@ -413,13 +214,7 @@ async fn an_enrolled_executor_resumes_an_archived_session() -> Result<()> {
         "the hub links the continuation: {session}; {}",
         log.context()
     );
-    let pool = server_db(&hub.db_path).await?;
-    let (placed,): (String,) =
-        sqlx::query_as("SELECT executor_id FROM hosted_executor_assignments WHERE session_id = ?")
-            .bind(continuation_id)
-            .fetch_one(&pool)
-            .await?;
-    pool.close().await;
+    let placed = placed_executor(&hub.db_path, continuation_id).await?;
     ensure!(placed == executor.executor_id, "placed on {placed}");
 
     // The executor: the request its `claude` built carries the history
@@ -489,26 +284,6 @@ async fn an_enrolled_executor_resumes_an_archived_session() -> Result<()> {
     drop(executor.daemon);
     log.record("result=ok");
     Ok(())
-}
-
-/// Every `*.jsonl` below `dir`.
-fn walkdir_jsonl(dir: &Path) -> Vec<PathBuf> {
-    let mut found = Vec::new();
-    let mut pending = vec![dir.to_path_buf()];
-    while let Some(dir) = pending.pop() {
-        let Ok(entries) = std::fs::read_dir(&dir) else {
-            continue;
-        };
-        for entry in entries.map_while(Result::ok) {
-            let path = entry.path();
-            if path.is_dir() {
-                pending.push(path);
-            } else if path.extension().is_some_and(|ext| ext == "jsonl") {
-                found.push(path);
-            }
-        }
-    }
-    found
 }
 
 /// The refusals: an executor nobody enrolled, an enrolled one that is not

@@ -21,7 +21,9 @@
 //! * Where a real collector is wanted (the signed-out test's invalid leg,
 //!   the never-refresh tests), `ah-cred-test-server` replaces
 //!   `api.anthropic.com`, `chatgpt.com` and `cloudcode-pa.googleapis.com`
-//!   (and the providers' token endpoints, which only count calls), and the
+//!   (since AL14 and AL20 also `api.github.com`, `openrouter.ai`,
+//!   `api.deepseek.com`, `api.moonshot.ai` and `api.z.ai`), and the
+//!   providers' token endpoints, which only count calls, and the
 //!   production collectors call it.
 //! * The account source is the production `RegistryAccountSource` over an
 //!   invented registry, except in the tests that need many accounts on one
@@ -2684,6 +2686,196 @@ async fn test_api_collectors_never_use_refresh_tokens_copilot_and_openrouter() {
     let calls = provider_state.usage_calls();
     for key in [GITHUB_COPILOT_TOKEN_CALLS, GITHUB_OAUTH_TOKEN_CALLS] {
         assert_eq!(calls.get(key).copied(), Some(1), "{key} counts a call");
+    }
+    provider.abort();
+}
+
+/// Milestone AL20: OpenCode accounts holding a DeepSeek, a Kimi and a Z.ai
+/// Coding Plan key (`auth.json` `deepseek`, `moonshotai`,
+/// `zai-coding-plan`: `{type: "api", key}`) reach their collectors through
+/// the registry. `account_ref_for` gives them the limit providers
+/// `deepseek`, `moonshot` and `zai` and the key as the bearer; a manual
+/// refresh of each calls its balance or quota endpoint once and records its
+/// windows (two balances, one balance, three quota windows) and, for Z.ai,
+/// the plan; no inference or token endpoint is called (no quota is spent,
+/// AL-AREQ11); the credential files are byte-identical afterwards; and no
+/// key byte reaches the daemon database.
+#[tokio::test]
+async fn test_api_collectors_read_opencode_deepseek_kimi_and_zai_keys() {
+    use ah_account_limits::{
+        DeepSeekBalanceCollector, MoonshotBalanceCollector, ZaiQuotaLimitCollector,
+    };
+    const DEEPSEEK_KEY: &str = "sk-AL20MARKER-scheduler-deepseek-6e2a";
+    const MOONSHOT_KEY: &str = "sk-AL20MARKER-scheduler-moonshot-7f3b";
+    const ZAI_KEY: &str = "AL20MARKER-scheduler-zai-plan-8a4c";
+
+    let provider_state =
+        ah_cred_test_server::AppState::new(ah_cred_test_server::ServerConfig::default());
+    let (address, provider) = ah_cred_test_server::serve(
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+        provider_state.clone(),
+    )
+    .await
+    .expect("serve the fixture provider");
+    let base_url = format!("http://{address}");
+
+    let harness = Harness::new().await;
+    let registry = CredentialsConfig {
+        ah_home_override: Some(harness.dir.path().to_path_buf()),
+        ..CredentialsConfig::default()
+    };
+    let deepseek = Account::new("work-d".to_string(), AgentSoftware::Opencode);
+    let moonshot = Account::new("work-k".to_string(), AgentSoftware::Opencode);
+    let zai = Account::new("work-z".to_string(), AgentSoftware::Opencode);
+    let mut accounts = AccountRegistry::new();
+    for account in [&deepseek, &moonshot, &zai] {
+        accounts.add_account(account.clone());
+    }
+    ah_credentials::storage::save_registry(&registry, &accounts)
+        .await
+        .expect("write the fixture registry");
+    let api = |key: &str| serde_json::json!({ "type": "api", "key": key });
+    let credentials = [
+        (
+            &deepseek,
+            serde_json::json!({ "deepseek": api(DEEPSEEK_KEY) }),
+        ),
+        (
+            &moonshot,
+            serde_json::json!({ "moonshotai": api(MOONSHOT_KEY) }),
+        ),
+        (&zai, serde_json::json!({ "zai-coding-plan": api(ZAI_KEY) })),
+    ];
+    let mut before = Vec::new();
+    for (account, payload) in &credentials {
+        ah_credentials::storage::write_account_credentials(&registry, account, payload, None, None)
+            .await
+            .expect("write the fixture credential");
+        let path = ah_credentials::storage::credential_file_path(
+            &registry,
+            &account.name,
+            &account.agent,
+            false,
+        )
+        .expect("the credential path");
+        let bytes = std::fs::read(&path).expect("read the stored credential");
+        before.push((path, bytes));
+    }
+
+    let deepseek_collector = Arc::new(DeepSeekBalanceCollector::with_base_url(&base_url));
+    let moonshot_collector = Arc::new(MoonshotBalanceCollector::with_base_url(&base_url));
+    let zai_collector = Arc::new(ZaiQuotaLimitCollector::with_base_url(&base_url));
+    let collectors: [Arc<dyn AccountLimitCollector>; 3] = [
+        deepseek_collector.clone(),
+        moonshot_collector.clone(),
+        zai_collector.clone(),
+    ];
+    for ((account, provider, secret), collector) in [
+        (&deepseek, LimitProvider::DeepSeek, DEEPSEEK_KEY),
+        (&moonshot, LimitProvider::Moonshot, MOONSHOT_KEY),
+        (&zai, LimitProvider::Zai, ZAI_KEY),
+    ]
+    .into_iter()
+    .zip(&collectors)
+    {
+        let reference = ah_credentials::account_limits::account_ref_for(&registry, account)
+            .await
+            .expect("a reference");
+        assert_eq!(reference.limit_provider, provider, "{}", account.name);
+        assert_eq!(
+            reference.headers.get("authorization"),
+            Some(format!("Bearer {secret}").as_str()),
+            "{}: the stored key is the bearer",
+            account.name
+        );
+        assert!(collector.supports(&reference), "{}", account.name);
+        // Each collector serves its own provider's account only.
+        let served = collectors.iter().filter(|other| other.supports(&reference)).count();
+        assert_eq!(served, 1, "{}", account.name);
+    }
+
+    let scheduler = harness.scheduler(
+        enabled(),
+        Arc::new(RegistryAccountSource::new(registry.clone())),
+        collectors.to_vec(),
+    );
+    for (account_id, expected_collector, expected_windows) in [
+        ("opencode:work-d", "deepseek.balance", 2),
+        ("opencode:work-k", "moonshot.balance", 1),
+        ("opencode:work-z", "zai.quota_limit", 3),
+    ] {
+        match scheduler.refresh_account(account_id).await {
+            ManualRefreshOutcome::Called {
+                collector,
+                outcome,
+                windows,
+            } => {
+                assert_eq!(collector, expected_collector, "{account_id}");
+                assert_eq!(outcome, CollectorOutcome::Ok, "{account_id}");
+                assert_eq!(windows, expected_windows, "{account_id}");
+            }
+            other => panic!("{account_id} is refreshed: {other:?}"),
+        }
+    }
+
+    let calls = provider_state.usage_calls();
+    for key in ["deepseek", "moonshot", "zai"] {
+        assert_eq!(calls.get(key).copied(), Some(1), "{key}: {calls:?}");
+    }
+    assert_eq!(calls.len(), 3, "nothing else is called: {calls:?}");
+    assert!(
+        provider_state.inference_calls().values().all(|count| *count == 0),
+        "no inference call: {:?}",
+        provider_state.inference_calls()
+    );
+    for (path, bytes) in &before {
+        assert_eq!(
+            &std::fs::read(path).expect("read the stored credential"),
+            bytes,
+            "the stored credential {} is untouched",
+            path.display()
+        );
+    }
+    let stored = harness
+        .store()
+        .latest_windows(DEFAULT_TENANT_ID, None)
+        .await
+        .expect("read the windows");
+    assert_eq!(stored.len(), 6, "{stored:?}");
+    let units: std::collections::BTreeSet<_> = stored
+        .iter()
+        .filter(|window| window.values.window_kind == WindowKind::Credits)
+        .filter_map(|window| window.values.unit.clone())
+        .collect();
+    assert_eq!(
+        units,
+        ["cny", "usd"].into_iter().map(str::to_string).collect(),
+        "the balances keep their currencies"
+    );
+    let zai_kinds: std::collections::BTreeSet<_> = stored
+        .iter()
+        .filter(|window| window.values.limit_provider == LimitProvider::Zai)
+        .map(|window| window.values.window_kind)
+        .collect();
+    assert!(
+        zai_kinds.contains(&WindowKind::Rolling5h) && zai_kinds.contains(&WindowKind::Weekly),
+        "{zai_kinds:?}"
+    );
+    for entry in std::fs::read_dir(harness.dir.path()).expect("list the harness directory") {
+        let path = entry.expect("an entry").path();
+        let is_database = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.starts_with("daemon.sqlite"));
+        if !is_database {
+            continue;
+        }
+        let bytes = std::fs::read(&path).expect("read the database file");
+        assert!(
+            !bytes.windows(10).any(|window| window == b"AL20MARKER"),
+            "{} holds no part of a key",
+            path.display()
+        );
     }
     provider.abort();
 }

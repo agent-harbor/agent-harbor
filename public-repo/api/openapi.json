@@ -267,6 +267,64 @@
           }
         }
       },
+      "AccountLastRefresh": {
+        "type": "object",
+        "description": "The record of an account's refresh (milestone AL26): which paths it\ntried, in order, and which one served. Kept in the device daemon's\nmemory: a restart forgets it, and a server never has one.",
+        "required": [
+          "finished_at_ms",
+          "trigger",
+          "outcome",
+          "windows",
+          "fell_back",
+          "attempts"
+        ],
+        "properties": {
+          "attempts": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/AccountRefreshAttempt"
+            },
+            "description": "The paths passed over, then the paths called, in order."
+          },
+          "fell_back": {
+            "type": "boolean",
+            "description": "A path ran after another path of the chain failed, could not serve\nthe account, or was passed over."
+          },
+          "finished_at_ms": {
+            "type": "integer",
+            "format": "int64",
+            "description": "When it ended (Unix milliseconds)."
+          },
+          "outcome": {
+            "type": "string",
+            "description": "`ok` when a path served, otherwise the outcome of the last path\ncalled."
+          },
+          "served_by": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The path that served the account; absent when none did."
+          },
+          "source": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The source the serving path's readings carry; absent when none\nserved."
+          },
+          "trigger": {
+            "type": "string",
+            "description": "What started it ([`refresh_trigger`])."
+          },
+          "windows": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Windows recorded.",
+            "minimum": 0
+          }
+        }
+      },
       "AccountLimitCollector": {
         "type": "object",
         "description": "One collector's bookkeeping for an account (spec\n§ `account_limit_collector_state`).",
@@ -1085,6 +1143,28 @@
             },
             "description": "Credential facts, one entry per device."
           },
+          "last_fallback": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/AccountLastRefresh",
+                "description": "The account's most recent refresh that fell back (milestone AL26), in\nthe same shape; omitted when none did."
+              }
+            ]
+          },
+          "last_refresh": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/AccountLastRefresh",
+                "description": "The account's last refresh that called a path (milestone AL26;\n`specs/Account-Limits-Dashboard.md` § \"The fallback chain of an\nactive refresh\"): which path served it, and what the paths before it\nanswered. Omitted until a refresh ran in this daemon, and always by\na server with no refresh scheduler."
+              }
+            ]
+          },
           "limit_provider": {
             "type": "string",
             "description": "Who enforces the account's limits (`anthropic`, `openai-chatgpt`, …)."
@@ -1293,6 +1373,41 @@
           }
         }
       },
+      "AccountLimitsRefreshRecorded": {
+        "type": "object",
+        "description": "SSE `refresh_recorded` (milestone AL26): an account's refresh record\nchanged, after a refresh (scheduled, stale or manual) that called a path.",
+        "required": [
+          "account_id",
+          "last_refresh",
+          "now_ms"
+        ],
+        "properties": {
+          "account_id": {
+            "type": "string",
+            "description": "The account."
+          },
+          "last_fallback": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/AccountLastRefresh",
+                "description": "Its most recent refresh that fell back (this one, when it did), if\nany."
+              }
+            ]
+          },
+          "last_refresh": {
+            "$ref": "#/components/schemas/AccountLastRefresh",
+            "description": "Its last refresh."
+          },
+          "now_ms": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The server time of the event (Unix milliseconds)."
+          }
+        }
+      },
       "AccountLimitsRefreshRefused": {
         "type": "object",
         "description": "`409` reply to `POST /account-limits/{account_id}/refresh`: nothing was\ncalled.",
@@ -1389,6 +1504,13 @@
           "account_id": {
             "type": "string",
             "description": "The account."
+          },
+          "collector": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The collector an unattended run calls (milestone AL26), so that a\nsurface can say which path is refreshing; omitted on a manual\nrefresh's events, whose path is chosen as it runs."
           },
           "now_ms": {
             "type": "integer",
@@ -1505,6 +1627,41 @@
           "target_executor_lineage",
           "host_bound"
         ]
+      },
+      "AccountRefreshAttempt": {
+        "type": "object",
+        "description": "One path an account's refresh tried (milestone AL26;\n`specs/Account-Limits-Dashboard.md` § \"The fallback chain of an active\nrefresh\", \"The record of a refresh\"). Identifiers and outcomes only.",
+        "required": [
+          "collector",
+          "source",
+          "outcome",
+          "called"
+        ],
+        "properties": {
+          "called": {
+            "type": "boolean",
+            "description": "`false` for a path passed over because its last run failed and it is\nstill backing off or stopped."
+          },
+          "collector": {
+            "type": "string",
+            "description": "The collector (`anthropic.oauth_usage`, `browser_page`, …)."
+          },
+          "error_code": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The failure's fixed code (`status_5xx`, `timeout`, `no_usage_scope`,\n…), when it failed. Never a message."
+          },
+          "outcome": {
+            "type": "string",
+            "description": "The call's outcome (`ok`, `error`, `drift`, `throttled`,\n`unsupported`, `signed_out`, `invalid`); for a path passed over, the\noutcome of its last run."
+          },
+          "source": {
+            "type": "string",
+            "description": "The source its readings carry: `provider_api`, `browser_page`,\n`agent_output`, or `proxy_header` (the setup-token probe)."
+          }
+        }
       },
       "AccountRefreshing": {
         "type": "object",

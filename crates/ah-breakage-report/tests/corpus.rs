@@ -157,6 +157,50 @@ const BODY_PATHS: &[(&str, &[&str])] = &[
             "data.free_model_daily_requests.used",
         ],
     ),
+    // Milestone AL20: `parse_deepseek_balance`, `parse_moonshot_balance` and
+    // `parse_zai_quota_limit`.
+    (
+        "deepseek.balance",
+        &[
+            "is_available",
+            "balance_infos",
+            "balance_infos[]",
+            "balance_infos[].currency",
+            "balance_infos[].total_balance",
+            "balance_infos[].granted_balance",
+            "balance_infos[].topped_up_balance",
+        ],
+    ),
+    (
+        "moonshot.balance",
+        &[
+            "code",
+            "status",
+            "data",
+            "data.available_balance",
+            "data.voucher_balance",
+            "data.cash_balance",
+        ],
+    ),
+    (
+        "zai.quota_limit",
+        &[
+            "success",
+            "code",
+            "data",
+            "data.limits",
+            "data.limits[]",
+            "data.limits[].type",
+            "data.limits[].unit",
+            "data.limits[].number",
+            "data.limits[].percentage",
+            "data.limits[].usage",
+            "data.limits[].currentValue",
+            "data.limits[].remaining",
+            "data.limits[].nextResetTime",
+            "data.limits[].usageDetails",
+        ],
+    ),
 ];
 
 /// Every header name of the header table in
@@ -215,6 +259,9 @@ fn test_bi1_detectors_accept_every_known_parser_path() {
             "openai_chatgpt.wham_usage" => "openai-chatgpt",
             "github_copilot.copilot_internal_user" => "github-copilot",
             "openrouter.key" => "openrouter",
+            "deepseek.balance" => "deepseek",
+            "moonshot.balance" => "moonshot",
+            "zai.quota_limit" => "zai",
             _ => "google-code-assist",
         };
         for collection_path in ["proxy_body", "provider_api"] {

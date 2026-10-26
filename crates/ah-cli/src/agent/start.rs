@@ -2795,8 +2795,11 @@ pub struct LaunchAffinityState {
     /// The breakage outbox coordinates of a launch whose capture wrapper runs
     /// on the host (Account Limits Dashboard AL22): set only while reporting
     /// is on and a daemon runs, and held with the launch, so the daemon
-    /// revokes the token when the launch ends. A sandboxed launch never has
-    /// one.
+    /// revokes the token when the launch ends. A sandboxed capture wrapper
+    /// is never handed it. From AL26 a launch through a long-running proxy
+    /// on this host holds one too, for its prepared session
+    /// (`proxy_session_account_binding_for`); the token stays in this
+    /// process and that proxy's memory, never in the agent's environment.
     pub breakage_outbox_lease: Option<crate::breakage_reports_cmd::BreakageOutboxLease>,
 }
 
@@ -4380,6 +4383,10 @@ impl AgentStartArgs {
             use ah_agents::antigravity::{
                 AgyCredentialLocations, AgyCredentialResolver, AgyLoginPresence,
             };
+            // agy's CLI stack reads its token file from the data root its
+            // `--app_data_dir` selects (`ai` passes `antigravity`), not always
+            // from `antigravity-cli`.
+            let data_root = ah_agents::antigravity::selected_data_root(&config.passthrough_args);
             // A projected stored account gives agy a HOME of its own, kept off
             // the keyring: its token files there are the whole login.
             let projected_home = config
@@ -4388,13 +4395,35 @@ impl AgentStartArgs {
                 .rev()
                 .find(|(key, _)| key == "HOME")
                 .map(|(_, home)| PathBuf::from(home));
+            if projected_home.is_some()
+                && !ah_agents::antigravity::data_root_is_projected(&data_root)
+            {
+                anyhow::bail!(
+                    ah_agents::antigravity::one_shot_unprojected_data_root_refusal(
+                        ah_agents::antigravity::app_data_dir_values(&config.passthrough_args)
+                            .last()
+                            .map(String::as_str)
+                            .unwrap_or_default()
+                    )
+                );
+            }
             let presence = match projected_home {
                 Some(home) => {
-                    AgyCredentialResolver::new(None, AgyCredentialLocations::under_home(&home))
-                        .login_presence()
-                        .await
+                    AgyCredentialResolver::new(
+                        None,
+                        AgyCredentialLocations::under_home(&home).with_data_root(&data_root),
+                    )
+                    .login_presence()
+                    .await
                 }
-                None => AgyCredentialResolver::system().login_presence().await,
+                None => {
+                    AgyCredentialResolver::new(
+                        Some(&ah_agents::os_keyring::SystemKeyring),
+                        AgyCredentialLocations::from_process_env().with_data_root(&data_root),
+                    )
+                    .login_presence()
+                    .await
+                }
             };
             match presence {
                 AgyLoginPresence::Absent(not_found) => {
@@ -4669,7 +4698,12 @@ impl AgentStartArgs {
         }
         // Behind the remote proxy (above) the credential is the proxy's, so
         // only a launch that authenticates locally is checked.
-        self.one_shot_prelaunch_checks(agent_software, &config).await?;
+        if let Err(refusal) = self.one_shot_prelaunch_checks(agent_software, &config).await {
+            // No agent starts, so nothing else would release a host-home
+            // projection made for it before the next host-home launch.
+            Self::release_host_home_projections_of_this_process().await;
+            return Err(refusal);
+        }
         let capture_requested = self.request_capture_should_wrap_agent(agent_software);
         let codex_capture = capture_requested
             && matches!(
@@ -8485,6 +8519,21 @@ impl AgentStartArgs {
         // Handle LLM API proxy configuration. In remote mode the flag names
         // the remote proxy (decision Q5), which `remote_llm_proxy` serves.
         if let (Some(proxy_url), None) = (&self.llm_api_proxy_url, &self.remote_llm_proxy) {
+            // Account Limits Dashboard AL26: the prepared session's limit
+            // recorder reports breakage over the daemon's outbox route while
+            // reporting is on, with this launch's connection-bound GUI token
+            // (the lease a capture wrapper on the host uses, AL22). Only a
+            // launch that records limits (a registry account) asks for one,
+            // and only for a proxy on this host (the token travels over plain
+            // HTTP; `proxy_may_report_breakage`), so no token is minted for a
+            // proxy that may not receive it.
+            if self.launch_affinity.breakage_outbox_lease.is_none()
+                && self.launch_affinity.registry.is_some()
+                && Self::proxy_may_report_breakage(proxy_url)
+            {
+                self.launch_affinity.breakage_outbox_lease =
+                    crate::breakage_reports_cmd::breakage_outbox_lease_for_launch().await;
+            }
             let session_api_key = Self::prepare_proxy_session_for_launch_with(
                 agent_software,
                 &config,
@@ -8901,6 +8950,19 @@ impl AgentStartArgs {
             #[cfg(target_os = "macos")]
             {
                 use ah_macos_launcher::{MmapExecPolicy, launch_in_sandbox};
+
+                // Remote mode: the relay runs in here with the agent, and a
+                // Seatbelt profile without the network has no room for it
+                // (decision Q93, macOS). Refuse before the relay command is
+                // prepared.
+                if self.remote_llm_proxy.is_some() {
+                    if let Some(refusal) = super::remote_llm_proxy::macos_seatbelt_refusal(
+                        true,
+                        extras_effective_allow_network,
+                    ) {
+                        anyhow::bail!(refusal);
+                    }
+                }
 
                 // Prepare command to get env vars and args
                 let (cmd, capture_wrapped) = self
@@ -9524,11 +9586,14 @@ impl AgentStartArgs {
                     egress_agent_software(agent_software, self.acp_agent_cmd.as_deref());
                 // Remote LLM proxy: the relay runs in here with the agent, and
                 // the proxy is where every LLM request goes, so it — not the
-                // provider — is the LLM endpoint the allowlist admits.
+                // provider — is the LLM endpoint the allowlist admits: the
+                // address the relay was told to dial when the relay command
+                // was prepared above (decision Q93).
                 let remote_route = self
                     .remote_llm_proxy
                     .as_ref()
-                    .map(super::remote_llm_proxy::RemoteLlmProxyLaunch::linux_sandbox_route);
+                    .map(super::remote_llm_proxy::RemoteLlmProxyLaunch::linux_sandbox_route)
+                    .transpose()?;
                 let llm_egress_hosts = match &remote_route {
                     Some(route) => route.egress_hosts.clone(),
                     None => llm_endpoint_egress_hosts(
@@ -9550,6 +9615,15 @@ impl AgentStartArgs {
                          determined; the sandboxed agent may be unable to reach its model"
                     );
                 }
+                // The proxy's address is admitted for the proxy's port only,
+                // not every service of its host (Q93); an unrestricted
+                // launch (`--allow-network`, no firewall) is not narrowed.
+                let egress_port_restrictions = match &remote_route {
+                    Some(route) if egress_firewall_requested => {
+                        route.egress_port_restrictions.clone()
+                    }
+                    _ => Vec::new(),
+                };
                 let mut host_loopback_ports = match remote_route {
                     Some(route) => route.host_loopback_ports,
                     None => {
@@ -9688,7 +9762,8 @@ impl AgentStartArgs {
                 sandbox = sandbox
                     .with_process_config(process_config)
                     .with_process_environment_policy(ProcessEnvironmentPolicy::Clear)
-                    .with_host_loopback_ports(host_loopback_ports);
+                    .with_host_loopback_ports(host_loopback_ports)
+                    .with_egress_port_restrictions(egress_port_restrictions);
 
                 tracing::info!(
                     "Linux sandbox: starting sandboxed process execution (network_isolated={}, working_dir={:?})",
@@ -10172,7 +10247,8 @@ impl AgentStartArgs {
             wait_out_session_limit_up_to_secs: Some(wait_out.threshold.as_secs()),
             agent: Some(agent_software),
         };
-        let session_account_binding = self.proxy_session_account_binding(
+        let session_account_binding = self.proxy_session_account_binding_for(
+            proxy_url,
             &credential_materials,
             resolved_credentials,
             repo_llm_policy,
@@ -10277,6 +10353,37 @@ impl AgentStartArgs {
         Ok(resolved)
     }
 
+    /// Whether the proxy at `proxy_url` may be handed the launch's breakage
+    /// outbox coordinates (Account Limits Dashboard AL26): only a proxy on
+    /// this host, over loopback. `/prepare-session` is plain HTTP, so a
+    /// proxy elsewhere (`--llm-api-proxy-url` naming another machine) would
+    /// receive the daemon's GUI token in clear, and its own daemon is not
+    /// the one the token belongs to anyway.
+    fn proxy_may_report_breakage(proxy_url: &str) -> bool {
+        llm_api_proxy::breakage_outbox::is_loopback_http_url(proxy_url)
+    }
+
+    /// [`Self::proxy_session_account_binding`] for the proxy at `proxy_url`:
+    /// without the breakage outbox coordinates unless that proxy is on this
+    /// host ([`Self::proxy_may_report_breakage`]).
+    fn proxy_session_account_binding_for(
+        &self,
+        proxy_url: &str,
+        credential_materials: &ProxyCredentialSessionMaterials,
+        resolved_credentials: &ResolvedCredentials,
+        repo_llm_policy: Option<&ah_credentials::config::EffectiveRepoLlmPolicy>,
+    ) -> Option<llm_api_proxy::rate_limit_wait::SessionAccountBinding> {
+        let mut binding = self.proxy_session_account_binding(
+            credential_materials,
+            resolved_credentials,
+            repo_llm_policy,
+        )?;
+        if !Self::proxy_may_report_breakage(proxy_url) {
+            binding.breakage_outbox = None;
+        }
+        Some(binding)
+    }
+
     /// The `/prepare-session` `session_account_binding`: the session row the
     /// proxy session updates and the policy it switches within. `None` for an
     /// environment-credential launch (no stored account to bind).
@@ -10301,6 +10408,12 @@ impl AgentStartArgs {
             Some(registry) => Some(registry.database.clone()),
             None => self.launch_affinity.daemon_database.clone().filter(|path| path.is_file()),
         };
+        // AL26: the breakage outbox only with a recorder (a device id), and
+        // only while the consent gate is on (the lease exists only then).
+        let breakage_outbox = device_id
+            .as_ref()
+            .and(self.launch_affinity.breakage_outbox_lease.as_ref())
+            .map(crate::breakage_reports_cmd::BreakageOutboxLease::coordinates);
         Some(llm_api_proxy::rate_limit_wait::SessionAccountBinding {
             session_id: registry.as_ref().map(|registry| registry.session_id.clone()),
             database,
@@ -10328,6 +10441,7 @@ impl AgentStartArgs {
                 .as_ref()
                 .map(|affinity| affinity.governing_data_sources.clone())
                 .unwrap_or_default(),
+            breakage_outbox,
         })
     }
 
@@ -12890,13 +13004,19 @@ impl AgentStartArgs {
     /// `$HOME/.gemini/jetski-standalone-oauth-token` (which ignores
     /// `GEMINI_DIR`). Both get the projected login, and a refresh by either
     /// stack is re-imported (see [`Self::freshest_agent_home_credentials`]).
+    ///
+    /// The CLI stack's file also moves with its data root (`agy
+    /// --app_data_dir`), so the token files of the data roots wrappers pass
+    /// routinely ([`ah_agents::antigravity::AGY_ALTERNATE_DATA_ROOTS`]) are
+    /// mirrors too: `ai` runs `agy --app_data_dir=antigravity`, which read no
+    /// projected login before HL13 and asked for a browser sign-in.
     fn agent_home_credential_mirror_relative_paths(agent: AgentSoftware) -> Vec<PathBuf> {
         match agent {
-            AgentSoftware::AntiGravity => {
-                vec![PathBuf::from(
-                    ah_agents::antigravity::AGY_JETSKI_TOKEN_RELATIVE_PATH,
-                )]
-            }
+            AgentSoftware::AntiGravity => std::iter::once(PathBuf::from(
+                ah_agents::antigravity::AGY_JETSKI_TOKEN_RELATIVE_PATH,
+            ))
+            .chain(ah_agents::antigravity::projected_cli_token_relative_paths().into_iter().skip(1))
+            .collect(),
             _ => Vec::new(),
         }
     }

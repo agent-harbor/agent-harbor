@@ -1344,6 +1344,7 @@ describe('ApiClient account limits', () => {
       'credentials_updated',
       'refresh_started',
       'refresh_finished',
+      'refresh_recorded',
       'sync_status',
     ]);
 

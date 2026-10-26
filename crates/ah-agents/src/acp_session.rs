@@ -5178,15 +5178,19 @@ done
         })
         .to_string();
 
-        let mut child = StdCommand::new(&hook)
-            .env("AH_CMDTRACE_AH_PATH", "/opt/ah bin/ah")
-            .env("AH_CMDTRACE_SESSION_SOCKET", "/tmp/session sock")
-            .env("AH_CMDTRACE_REAL_SHELL", "/bin/sh")
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .spawn()
-            .expect("spawn hook");
+        // The hook was just written by the code under test, so a child another
+        // test thread forked meanwhile may briefly hold it open (ETXTBSY).
+        let mut child = ah_test_process_tree::retry_while_text_file_busy(|| {
+            StdCommand::new(&hook)
+                .env("AH_CMDTRACE_AH_PATH", "/opt/ah bin/ah")
+                .env("AH_CMDTRACE_SESSION_SOCKET", "/tmp/session sock")
+                .env("AH_CMDTRACE_REAL_SHELL", "/bin/sh")
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+        })
+        .expect("spawn hook");
         {
             use std::io::Write as _;
             child

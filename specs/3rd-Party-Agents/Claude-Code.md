@@ -388,9 +388,12 @@ precedence** so AH unsets it at projection. Cross-agent comparison:
 `x-api-key`), while AH projects only subscription OAuth credentials, so a token switched that way
 could not authenticate (`401 API key is invalid` on `2.1.272`). The earlier `2.1.137` probe observed
 only that the backing file was re-read, not that the request succeeded. Launch therefore passes the
-projected credential as an `ANTHROPIC_AUTH_TOKEN` bearer, and hot-swap relies on proxy-side auth. Full analysis + the per-agent matrix:
-[Fault-Injection-and-Credential-Switching.md](Fault-Injection-and-Credential-Switching.md) and
-[Credentials-Management.md §Runtime Credential Switching](../Credentials-Management.md).
+projected credential as an `ANTHROPIC_AUTH_TOKEN` bearer, and hot-swap relies on proxy-side auth.
+What Claude Code itself does when its native `.credentials.json` is rewritten mid-session, measured
+for every pinned version with its vanilla configuration, and the strategy selected from it:
+[§ Credential switching](#credential-switching). Cross-agent design:
+[Credential-Switching.md](Credential-Switching.md) and
+[Credentials-Management.md §Runtime Credential Switching](../Credentials-Management.md#runtime-credential-switching).
 
 Structured metadata (worked example of the template's `# ah:credentials` convention — the
 cross-cutting catalog is generated from these blocks):
@@ -407,6 +410,51 @@ token_lifetime: '1y'
 subscription_backed: true
 multi_executor: shareable
 ```
+
+### Credential switching
+
+Cross-agent design, methods M1-M6 and the decision rules: [Credential-Switching.md](Credential-Switching.md) (ACS-AREQ1); protocol and record format: [Credential-Switching-Measurement.md](Credential-Switching-Measurement.md).
+
+**Native login rewritten:** `~/.claude/.credentials.json` (`claudeAiOauth`). First-run state the probe writes as a logged-in user has it: `~/.claude.json` `oauthAccount` and `hasCompletedOnboarding` (without the latter, releases up to at least 2.1.272 start the onboarding over and ask for a login method). **Routing:** `HTTPS_PROXY` + `NODE_EXTRA_CA_CERTS` (Bun honours both). **Sessions:** `claude -p` (headless), the TUI (`claude`, its theme, security-notes and folder-trust screens answered), and the SDK stream (`-p --input-format stream-json --output-format stream-json`).
+
+Measured with `just probe-agent-credential-switch-versions` (every pinned version) and `just probe-agent-credential-switch-methods` (the default version and the versions installed on the measuring host); records in `agent-credential-switching/claude.jsonl`. Cells: the account the retries carried (`B` = the new login; "kept A (n retries)" = every retry carried the old one), or for _next turn_ the account of the session's next turn after the switch; "turn failed" when the agent gave up the turn; in parentheses what else the run showed (a refresh grant, a revocation). Faults are the agent's retryable status, `401`, and none (next turn).
+
+| Versions          | native-file, 529   | native-file, 401   | native-file, next turn |
+| ----------------- | ------------------ | ------------------ | ---------------------- |
+| 2.1.140 – 2.1.300 | kept A (4 retries) | B on the 1st retry | B                      |
+
+| Versions | second-session-login, 529 | second-session-login, 401 | second-session-login, next turn | programmatic, 529  | programmatic, 401  | programmatic, next turn | ui-login, 529      | ui-login, 401                               |
+| -------- | ------------------------- | ------------------------- | ------------------------------- | ------------------ | ------------------ | ----------------------- | ------------------ | ------------------------------------------- |
+| 2.1.272  | kept A (4 retries)        | B on the 1st retry        | B                               | kept A (4 retries) | B on the 1st retry | B                       | kept A (4 retries) | kept A (1 retry), turn failed (refreshed A) |
+| 2.1.300  | kept A (4 retries)        | B on the 1st retry        | B                               | kept A (4 retries) | B on the 1st retry | B                       | kept A (4 retries) | kept A (1 retry), turn failed (refreshed A) |
+
+Measured 2026-10-26.
+
+**What the runs show:**
+
+- No pinned version re-reads its login within a turn's retries of a `529`: every retry carries the old login until the retry budget ends.
+- On a `401` every version re-reads `.credentials.json` before it would refresh, finds the new login, and retries once with it; no refresh grant reaches the token endpoint when the file already holds a valid login.
+- The session's next turn uses the rewritten login (TUI and SDK stream), so Claude Code checks the file between turns.
+- **Second-session login** (`claude auth login` in another process, the paste flow `code#state`): the login completes and writes the file; the running session then behaves exactly as for a rewritten file. The login process first looks up the current login's profile; it revokes nothing.
+- **Programmatic** (the SDK control requests `claude_authenticate`, `claude_oauth_callback`, `claude_oauth_wait_for_completion`, sent to the session's own process while the turn is pending): the login completes in-process and behaves as a rewritten file: kept on a `529` retry, used after a `401` and from the next turn.
+- **UI login** (`/login` typed while the turn is pending): the busy prompt queues it behind the turn ("Press up to edit queued messages"; `ctrl+x ctrl+s` does not send a slash command); no login dialog appears until the turn ends. With the file unchanged, the `401` of that run made Claude Code **refresh the old login** (a refresh grant for account A): if a shim's write has not landed when the `401` arrives, M1′ spends the old account's refresh token. The shim therefore answers the `401` only after its `switched` acknowledgement ([Credential-Switching-Shim.md § Sequence](Credential-Switching-Shim.md#sequence)).
+
+**Selected strategy:** Every measured version: **M1′** in the pending turn (rewrite the file, answer `401`; the allowed alternative of ACS-AREQ1, Credential-Switching.md Q1), **M2** from the next turn.
+
+**Needs a real test account:** The real authorize page of `claude auth login` / `/login`; whether a `401` answered by the proxy with a valid new login in the file is ever followed by a refresh grant against the real token endpoint.
+
+**Superseded measurements.** These rows of 2026-05-20 (moved from
+[Fault-Injection-and-Credential-Switching.md](Fault-Injection-and-Credential-Switching.md#dynamic-credential-reread-experiments))
+are superseded because the AH `apiKeyHelper` made them measure the helper, not Claude Code: the
+legacy probe installed an `apiKeyHelper` script reading a file, with
+`CLAUDE_CODE_API_KEY_HELPER_TTL_MS=0`, and rewrote that file.
+
+| Date       | Probe                                                                                  | Agent and version     | Fault                        | Observation (superseded)                                                                                                         |
+| ---------- | -------------------------------------------------------------------------------------- | --------------------- | ---------------------------- | -------------------------------------------------------------------------------------------------------------------------------- |
+| 2026-05-20 | `just probe-agent-credential-reload claude`                                            | Claude Code `2.1.137` | HTTP 500                     | The first retry after the rewrite reused the primary fingerprint; the next retry and follow-up telemetry used the alternate one. |
+| 2026-05-20 | `just probe-agent-fault-matrix 80 --fault-status 505`                                  | Claude Code `2.1.137` | HTTP 505                     | Yes, 2 attempts; alternate seen on attempt 4.                                                                                    |
+| 2026-05-20 | `just probe-agent-fault-matrix 80 --fault-status 429`                                  | Claude Code `2.1.137` | HTTP 429                     | Yes, 2 attempts; alternate seen on attempt 4.                                                                                    |
+| 2026-05-20 | `just probe-agent-fault-matrix 60 --agent claude --fault-profile anthropic_rate_limit` | Claude Code `2.1.137` | `anthropic_rate_limit` (429) | Yes, 2 inference retries; alternate credential seen on attempt 4.                                                                |
 
 ### Agent Harbor Output Options Mapping
 

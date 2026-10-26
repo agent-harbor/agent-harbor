@@ -1,0 +1,200 @@
+{
+  "definition": {
+    "body": {
+      "id": "main",
+      "kind": "sequence",
+      "steps": [
+        {
+          "as": "repo",
+          "body": {
+            "id": "fix",
+            "input": {
+              "name": {
+                "op": "ref",
+                "path": "repo.name"
+              }
+            },
+            "kind": "session",
+            "prompt": "Fix.",
+            "requires": [
+              {
+                "attributes": {
+                  "arch": "x86_64",
+                  "distro": "nixos"
+                },
+                "feature": "os.linux"
+              },
+              {
+                "attribute_constraints": [
+                  {
+                    "contains": {
+                      "key": "targets",
+                      "value": "wasm32"
+                    }
+                  }
+                ],
+                "name": "toolchain.rust",
+                "scope_required": {
+                  "per_session_account": {
+                    "max_concurrent": 2
+                  }
+                },
+                "version_req": "^1.80"
+              },
+              {
+                "name": "gpu.cuda",
+                "scopeRequired": "system_wide"
+              }
+            ],
+            "role": "implementation",
+            "tier": "light"
+          },
+          "id": "each",
+          "itemKey": "name",
+          "items": {
+            "op": "ref",
+            "path": "input.repos"
+          },
+          "kind": "forEach",
+          "maxConcurrency": 2
+        },
+        {
+          "branches": [
+            {
+              "id": "r1",
+              "kind": "session",
+              "outputSchema": {
+                "properties": {
+                  "ok": {
+                    "type": "boolean"
+                  }
+                },
+                "type": "object"
+              },
+              "prompt": "A",
+              "role": "reviewer"
+            },
+            {
+              "id": "r2",
+              "kind": "session",
+              "prompt": "B",
+              "role": "reviewer"
+            },
+            {
+              "id": "r3",
+              "kind": "session",
+              "prompt": "C",
+              "role": "reviewer"
+            }
+          ],
+          "id": "votes",
+          "join": {
+            "count": 2,
+            "mode": "quorum",
+            "onFailed": "exclude"
+          },
+          "kind": "parallel"
+        },
+        {
+          "body": {
+            "id": "check",
+            "input": {
+              "round": {
+                "op": "ref",
+                "path": "state.round"
+              }
+            },
+            "kind": "observe",
+            "observation": "ci.status",
+            "outputSchema": {
+              "properties": {
+                "green": {
+                  "type": "boolean"
+                },
+                "round": {
+                  "type": "integer"
+                }
+              },
+              "type": "object"
+            }
+          },
+          "carried": [
+            {
+              "initial": {
+                "op": "literal",
+                "value": 0
+              },
+              "name": "round",
+              "next": {
+                "op": "ref",
+                "path": "check.round"
+              }
+            }
+          ],
+          "id": "settle",
+          "kind": "repeatUntil",
+          "maxIterations": 3,
+          "until": {
+            "left": {
+              "op": "ref",
+              "path": "check.green"
+            },
+            "op": "eq",
+            "right": {
+              "op": "literal",
+              "value": true
+            }
+          }
+        }
+      ]
+    },
+    "description": "Policies, outputs and requirements.",
+    "id": "policies",
+    "inputSchema": {
+      "properties": {
+        "repos": {
+          "items": {
+            "properties": {
+              "name": {
+                "type": "string"
+              }
+            },
+            "type": "object"
+          },
+          "type": "array"
+        }
+      },
+      "type": "object"
+    },
+    "output": {
+      "op": "ref",
+      "path": "check"
+    },
+    "outputSchema": {
+      "type": "object"
+    },
+    "policies": {
+      "completion": {
+        "kind": "outputPredicate",
+        "predicate": {
+          "op": "ref",
+          "path": "check.green"
+        }
+      },
+      "resources": {
+        "maxConcurrency": 3,
+        "maxCostTokens": 1000000,
+        "maxDepth": 4,
+        "maxDurationSeconds": 7200,
+        "maxIterations": 3
+      }
+    },
+    "schemaVersion": 1
+  },
+  "description": "Completion and resource policies, a definition output, quorum joins, a bounded for-each, carried state, and feature requirements in their short forms (attributes sugar, the 'feature' alias, snake_case aliases) normalized to the long form RequiredFeature serializes.",
+  "expect": {
+    "canonical": "{\"body\":{\"id\":\"main\",\"kind\":\"sequence\",\"steps\":[{\"as\":\"repo\",\"body\":{\"id\":\"fix\",\"input\":{\"name\":{\"op\":\"ref\",\"path\":\"repo.name\"}},\"kind\":\"session\",\"prompt\":\"Fix.\",\"requires\":[{\"attribute_constraints\":[{\"equals\":{\"key\":\"arch\",\"value\":\"x86_64\"}},{\"equals\":{\"key\":\"distro\",\"value\":\"nixos\"}}],\"name\":\"os.linux\",\"scope_required\":null,\"version_req\":\"*\"},{\"attribute_constraints\":[{\"contains\":{\"key\":\"targets\",\"value\":\"wasm32\"}}],\"name\":\"toolchain.rust\",\"scope_required\":{\"per_session_account\":{\"max_concurrent\":2}},\"version_req\":\"^1.80\"},{\"attribute_constraints\":[],\"name\":\"gpu.cuda\",\"scope_required\":\"system_wide\",\"version_req\":\"*\"}],\"role\":\"implementation\",\"tier\":\"light\"},\"id\":\"each\",\"itemKey\":\"name\",\"items\":{\"op\":\"ref\",\"path\":\"input.repos\"},\"kind\":\"forEach\",\"maxConcurrency\":2},{\"branches\":[{\"id\":\"r1\",\"kind\":\"session\",\"outputSchema\":{\"properties\":{\"ok\":{\"type\":\"boolean\"}},\"type\":\"object\"},\"prompt\":\"A\",\"role\":\"reviewer\"},{\"id\":\"r2\",\"kind\":\"session\",\"prompt\":\"B\",\"role\":\"reviewer\"},{\"id\":\"r3\",\"kind\":\"session\",\"prompt\":\"C\",\"role\":\"reviewer\"}],\"id\":\"votes\",\"join\":{\"count\":2,\"mode\":\"quorum\",\"onFailed\":\"exclude\"},\"kind\":\"parallel\"},{\"body\":{\"id\":\"check\",\"input\":{\"round\":{\"op\":\"ref\",\"path\":\"state.round\"}},\"kind\":\"observe\",\"observation\":\"ci.status\",\"outputSchema\":{\"properties\":{\"green\":{\"type\":\"boolean\"},\"round\":{\"type\":\"integer\"}},\"type\":\"object\"}},\"carried\":[{\"initial\":{\"op\":\"literal\",\"value\":0},\"name\":\"round\",\"next\":{\"op\":\"ref\",\"path\":\"check.round\"}}],\"id\":\"settle\",\"kind\":\"repeatUntil\",\"maxIterations\":3,\"until\":{\"left\":{\"op\":\"ref\",\"path\":\"check.green\"},\"op\":\"eq\",\"right\":{\"op\":\"literal\",\"value\":true}}}]},\"description\":\"Policies, outputs and requirements.\",\"id\":\"policies\",\"inputSchema\":{\"properties\":{\"repos\":{\"items\":{\"properties\":{\"name\":{\"type\":\"string\"}},\"type\":\"object\"},\"type\":\"array\"}},\"type\":\"object\"},\"output\":{\"op\":\"ref\",\"path\":\"check\"},\"outputSchema\":{\"type\":\"object\"},\"policies\":{\"completion\":{\"kind\":\"outputPredicate\",\"predicate\":{\"op\":\"ref\",\"path\":\"check.green\"}},\"resources\":{\"maxConcurrency\":3,\"maxCostTokens\":1000000,\"maxDepth\":4,\"maxDurationSeconds\":7200,\"maxIterations\":3}},\"schemaVersion\":1}",
+    "diagnostics": [],
+    "digest": "sha256:b2accde07f5812203edb6f8fba1901623b54dc5fd67c5fe228a6eb5c5359c095"
+  }
+}

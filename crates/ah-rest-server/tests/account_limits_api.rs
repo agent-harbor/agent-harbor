@@ -462,13 +462,33 @@ async fn start_server_with(api_key: Option<&str>, facts_device: Option<&str>) ->
 /// registry's accounts, and the production Anthropic usage collector pointed
 /// at `provider_url`.
 async fn start_server_with_refresh(provider_url: &str) -> RunningServer {
-    start_server_full(None, None, Some(provider_url), None, None).await
+    start_server_full(
+        None,
+        None,
+        Some(RefreshSetup {
+            provider_url,
+            fallbacks: Vec::new(),
+            settings: AccountLimitsSettings::default(),
+        }),
+        None,
+        None,
+    )
+    .await
+}
+
+/// The scheduler a device daemon would install (AL11): the production
+/// Anthropic usage collector against `provider_url`, these fallbacks, and
+/// these settings.
+struct RefreshSetup<'a> {
+    provider_url: &'a str,
+    fallbacks: Vec<Arc<dyn ah_account_limits::AccountLimitCollector>>,
+    settings: AccountLimitsSettings,
 }
 
 async fn start_server_full(
     api_key: Option<&str>,
     facts_device: Option<&str>,
-    provider_url: Option<&str>,
+    refresh: Option<RefreshSetup<'_>>,
     named_api_keys: Option<ah_rest_server::auth::NamedApiKeys>,
     jwt_secret: Option<&str>,
 ) -> RunningServer {
@@ -499,10 +519,20 @@ async fn start_server_full(
         .await
         .expect("dependencies");
     let (state, _abort_handles) = deps.into_state_with_abort_handles();
-    if let Some(provider_url) = provider_url {
+    if let Some(RefreshSetup {
+        provider_url,
+        fallbacks,
+        settings,
+    }) = refresh
+    {
         // What the daemon runtime installs (`crate::daemon::account_limits_scheduler`
         // in ah-cli), over this server's own database.
-        let disabled: Arc<dyn SettingsSource> = Arc::new(|| Ok(AccountLimitsSettings::default()));
+        let disabled: Arc<dyn SettingsSource> = Arc::new(move || Ok(settings.clone()));
+        let mut collectors: Vec<Arc<dyn ah_account_limits::AccountLimitCollector>> =
+            vec![Arc::new(AnthropicOauthUsageCollector::with_base_url(
+                provider_url,
+            ))];
+        collectors.extend(fallbacks);
         let scheduler = AccountLimitsScheduler::new(SchedulerDeps {
             database: Arc::clone(&state.db),
             org_id: DEFAULT_TENANT_ID.to_string(),
@@ -513,9 +543,7 @@ async fn start_server_full(
                 Arc::clone(&state.db),
                 DEFAULT_TENANT_ID,
             )),
-            collectors: vec![Arc::new(AnthropicOauthUsageCollector::with_base_url(
-                provider_url,
-            ))],
+            collectors,
             clock: Arc::new(SystemClock),
             jitter: Arc::new(FixedJitter(0.0)),
         });
@@ -3652,4 +3680,157 @@ async fn e2e_account_limit_history_route_bounds_validates_and_authorizes() {
         expected,
         "a granted session token reads it"
     );
+}
+
+/// Milestone AL26 (spec § "The fallback chain of an active refresh", "The
+/// record of a refresh"): an operator's refresh whose usage API answers 503
+/// is served by the browser page, and the account's `last_refresh` and
+/// `last_fallback` say so on every surface: the `refresh_recorded` event
+/// that follows the refresh's `refresh_finished`, the one-account route, the
+/// list and a new stream's `snapshot`. The record holds identifiers,
+/// outcomes, codes, counts and times only. Negative controls: before any
+/// refresh the fields are absent, and a server (no scheduler) never has
+/// them.
+///
+/// The page is `common/exercise_fixtures.rs`'s `PageFallback` (justified
+/// there: the real browser collector drives Chromium through `ah-cli`'s
+/// automation host); the primary is the production usage collector against
+/// `ah-cred-test-server`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e2e_account_limits_rest_and_sse_carry_the_last_refresh_and_fallback() {
+    use exercise_fixtures::PageFallback;
+
+    const ACCOUNT: &str = "claude:work-a";
+    let provider = UsageProvider::start().await;
+    provider
+        .state
+        .set_usage_script(ah_cred_test_server::usage::UsageScript::default().with(
+            ah_cred_test_server::usage::UsageFixture::Anthropic,
+            ah_cred_test_server::usage::UsageReply {
+                status: 503,
+                ..ah_cred_test_server::usage::UsageReply::json(serde_json::json!({
+                    "error": {"type": "overloaded_error", "message": "Fixture unavailable."}
+                }))
+            },
+        ));
+    let page = Arc::new(PageFallback::new(&[ACCOUNT]));
+    let server = start_server_full(
+        None,
+        None,
+        Some(RefreshSetup {
+            provider_url: &provider.url,
+            fallbacks: vec![page.clone()],
+            settings: AccountLimitsSettings {
+                browser_enabled: true,
+                ..AccountLimitsSettings::default()
+            },
+        }),
+        None,
+        None,
+    )
+    .await;
+    let mut log = FailureLog::new("account_limits_api", "last_refresh_and_fallback");
+    let http = client();
+    let gui = format!("AhUiToken {}", server.gui_token());
+
+    // Negative control: no refresh ran yet.
+    let before = get_json(&http, &server.url("/claude%3Awork-a"), &gui).await;
+    assert!(before.get("last_refresh").is_none(), "{before}");
+    assert!(before.get("last_fallback").is_none(), "{before}");
+
+    let mut events = SseReader::open(&http, &server.url("/events"), &gui).await;
+    let snapshot = events.next_event(Duration::from_secs(10)).await.expect("snapshot");
+    assert_eq!(snapshot.event.as_deref(), Some("snapshot"));
+    let (status, accepted) =
+        post_refresh(&http, &server.url("/claude%3Awork-a/refresh"), &gui).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{accepted}");
+    let refresh_id = accepted["refresh_id"].as_str().expect("refresh_id").to_string();
+    let finished = refresh_finished(&mut events, &refresh_id, &mut log).await;
+    assert_eq!(finished["outcome"], "ok", "{finished}");
+    assert_eq!(finished["collector"], "browser_page", "{finished}");
+    assert_eq!(page.launches(), 1);
+
+    // The record follows its refresh's `refresh_finished`.
+    let recorded = loop {
+        let frame = events
+            .next_event(Duration::from_secs(30))
+            .await
+            .expect("a refresh_recorded event");
+        log.record(format_args!("{}", frame.raw));
+        if frame.event.as_deref() == Some("refresh_recorded") {
+            break frame_json(&frame);
+        }
+    };
+    assert_eq!(recorded["account_id"], ACCOUNT);
+    let last = &recorded["last_refresh"];
+    assert_eq!(last["trigger"], "manual", "{last}");
+    assert_eq!(last["served_by"], "browser_page");
+    assert_eq!(last["source"], "browser_page");
+    assert_eq!(last["outcome"], "ok");
+    assert_eq!(last["fell_back"], true);
+    assert_eq!(
+        last["attempts"],
+        serde_json::json!([
+            {"collector": "anthropic.oauth_usage", "source": "provider_api",
+             "outcome": "error", "error_code": "status_5xx", "called": true},
+            {"collector": "browser_page", "source": "browser_page",
+             "outcome": "ok", "called": true}
+        ])
+    );
+    assert_eq!(recorded["last_fallback"], *last);
+    // Identifiers, outcomes, codes, counts and times only.
+    let mut keys: Vec<&str> =
+        last.as_object().expect("an object").keys().map(String::as_str).collect();
+    keys.sort_unstable();
+    assert_eq!(
+        keys,
+        vec![
+            "attempts",
+            "fell_back",
+            "finished_at_ms",
+            "outcome",
+            "served_by",
+            "source",
+            "trigger",
+            "windows"
+        ]
+    );
+
+    let account = get_json(&http, &server.url("/claude%3Awork-a"), &gui).await;
+    assert_eq!(account["last_refresh"], *last, "{account}");
+    assert_eq!(account["last_fallback"], *last);
+    let list = get_json(&http, &server.url(""), &gui).await;
+    let listed = list["accounts"]
+        .as_array()
+        .expect("accounts")
+        .iter()
+        .find(|account| account["account_id"] == ACCOUNT)
+        .expect("listed");
+    assert_eq!(listed["last_refresh"], *last);
+    let mut fresh = SseReader::open(&http, &server.url("/events"), &gui).await;
+    let snapshot = fresh.next_event(Duration::from_secs(10)).await.expect("snapshot");
+    let snapshot = frame_json(&snapshot);
+    let in_snapshot = snapshot["accounts"]
+        .as_array()
+        .expect("accounts")
+        .iter()
+        .find(|account| account["account_id"] == ACCOUNT)
+        .expect("in the snapshot");
+    assert_eq!(in_snapshot["last_refresh"], *last);
+    // Other accounts were not refreshed: no record.
+    assert!(
+        list["accounts"]
+            .as_array()
+            .expect("accounts")
+            .iter()
+            .filter(|account| account["account_id"] != ACCOUNT)
+            .all(|account| account.get("last_refresh").is_none()),
+        "{list}"
+    );
+
+    // Negative control: a server runs no scheduler and has no record.
+    let plain = start_server(None).await;
+    let gui = format!("AhUiToken {}", plain.gui_token());
+    let account = get_json(&http, &plain.url("/claude%3Awork-a"), &gui).await;
+    assert!(account.get("last_refresh").is_none(), "{account}");
 }

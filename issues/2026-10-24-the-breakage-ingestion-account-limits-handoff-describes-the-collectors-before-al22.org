@@ -83,6 +83,58 @@
      patterns have no variants: an anchored message that does not parse is
      drift); =specs/Breakage-Ingestion-API.md= does not name them, which is
      the owner's to decide.
+  9. (AL20, 2026-10-26.) Registry (append-only, server first): AL20
+     appended three usage-body surfaces at the end of the surface list,
+     each on =proxy_body= and =provider_api= with variant =v1=:
+     =deepseek.balance= (provider =deepseek=), =moonshot.balance=
+     (=moonshot=) and =zai.quota_limit= (=zai=), and their twelve snapshot
+     lines. The providers were already registered. The change is strictly
+     additive: no existing surface, variant, provider or collection path
+     changed; =test_bi1_registry_matches_snapshot= and
+     =test_bi1_registry_account_limits_entry_matches_the_model= pass (default
+     and =test-registry= builds). Their field paths are expected members
+     only (=balance_infos[].total_balance=, =data.available_balance=,
+     =data.limits[].currentValue=, …; Z.ai's camel-case members included),
+     and the corpus test =test_bi1_detectors_accept_every_known_parser_path=
+     gained them (appended to =BODY_PATHS=, with their providers) and
+     passes. The error classes are the body parsers' (=missing_field=,
+     =type_mismatch=, =out_of_range=, and =unknown_variant=; a currency
+     DeepSeek does not document is =type_mismatch= with observed
+     =unknown_value=). The deployed ingest service must be redeployed with
+     this registry before a client release emits them (§ Registry, "server
+     first"; BI7).
+  10. (AL26 "AL-FALLBACK-TELEMETRY", 2026-10-26.) The operator asked that
+      every fallback exercised because the primary collection path *failed*
+      emit a breakage report (specs/Account-Limits-Dashboard.md § "The
+      fallback chain of an active refresh"). Report contract v1 has no
+      error class for it: the primary's own failure is reported by its own
+      class when the handoff's rules make it reportable (a drift at once; a
+      5xx only at the 6-hour backoff cap; a 429 from the third throttle),
+      and the fallback's own failure likewise, but nothing says "the usage
+      API failed and the browser page served the account". AL26 added no
+      class: the hand-over (=SchedulerBreakage::observe_fallback_taken=)
+      builds nothing while
+      =ah_rest_server::account_limits::breakage::REPORT_FALLBACK_TAKEN= is
+      =false=, as AL23's disagreements wait behind
+      =REPORT_FALLBACK_DISAGREEMENTS= (Open Question 8). Proposed, for the
+      owner to decide: a class =fallback_taken= (=changed_fields= empty),
+      reported with the *primary's* =collection_path=, =surface= and
+      =variant= (=unknown= when it answered no body), so that a fleet-wide
+      count of fallbacks taken per surface shows a primary path breaking in
+      a way no single installation's persistence rule catches (a 5xx on
+      every installation for an hour). Optional with it: an enumerated
+      =fallback_path= field (=browser_page=, =agent_output=,
+      =proxy_header=), which § Fields would have to admit with its reason.
+      Separately, the setup-token probe (=anthropic.unified_probe=, AL25)
+      has no registered surface, so its HTTP failures are not reported
+      (AL25 deviation 4); registering one (provider =anthropic=,
+      =collection_path= =proxy_header=) is the owner's call too.
+  11. (AL26.) AL22's deviation 4 is closed: the long-running proxy's prepared
+      sessions (=/prepare-session=) now receive the outbox coordinates in the
+      binding (=SessionAccountBinding::breakage_outbox=) while the gate is
+      on, and report through the same =DaemonOutboxReporter= as a capture
+      wrapper on the host. The handoff's "Where" may say so; no registry or
+      contract change.
 
 * Expected
 

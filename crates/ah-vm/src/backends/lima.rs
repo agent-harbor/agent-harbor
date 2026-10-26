@@ -1210,8 +1210,6 @@ mod tests {
     use std::ffi::OsString;
     use std::io::Write as _;
 
-    use serial_test::serial;
-
     fn lima_test_log_path(name: &str) -> PathBuf {
         let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../..")
@@ -1264,6 +1262,7 @@ mod tests {
     /// Verify that [`parse_lima_status`] correctly maps all known Lima status
     /// strings and handles unknown values.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_lima_status() {
         assert_eq!(parse_lima_status("Running"), VmState::Running);
         assert_eq!(parse_lima_status("Stopped"), VmState::Stopped);
@@ -1275,8 +1274,9 @@ mod tests {
     }
 
     #[test]
-    #[serial(lima_image_import_env)]
+    #[serial_test::serial(env, lima_image_import_env)]
     fn lima_image_inventory_and_probe_propagate_store_errors() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let log_path = lima_test_log_path("lima-image-inventory-fails-closed");
         let temp = tempfile::tempdir().expect("create Lima inventory fixture");
         let invalid_store = temp.path().join("images");
@@ -1308,6 +1308,7 @@ mod tests {
     /// Verify that [`LimaOrchestrator::parse_list_json`] correctly parses
     /// NDJSON output from `limactl list --json`.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_list_json() {
         // We cannot construct LimaOrchestrator without limactl, so we test
         // the parsing logic by constructing one with a dummy path and calling
@@ -1347,6 +1348,7 @@ mod tests {
     /// Verify that [`LimaOrchestrator::parse_list_json`] handles empty output
     /// (no VMs) gracefully.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_list_json_empty() {
         let orch = LimaOrchestrator {
             limactl_path: "/nonexistent/limactl".to_string(),
@@ -1363,6 +1365,7 @@ mod tests {
     /// Verify that [`LimaOrchestrator::parse_list_json`] returns an error
     /// for malformed JSON.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_list_json_invalid() {
         let orch = LimaOrchestrator {
             limactl_path: "/nonexistent/limactl".to_string(),
@@ -1375,6 +1378,7 @@ mod tests {
     /// Verify that [`LimaOrchestrator::parse_ssh_config`] correctly parses
     /// OpenSSH config format output from `limactl show-ssh`.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_ssh_config() {
         let config_text = b"Host default\n\
             \x20 HostName 127.0.0.1\n\
@@ -1396,6 +1400,7 @@ mod tests {
 
     /// Verify that [`LimaOrchestrator::parse_ssh_config`] handles empty input.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_ssh_config_empty() {
         let config = LimaOrchestrator::parse_ssh_config(b"");
         assert!(config.hostname.is_empty());
@@ -1406,6 +1411,7 @@ mod tests {
 
     /// Verify that [`shell_escape`] properly escapes strings for shell use.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_shell_escape() {
         assert_eq!(shell_escape("hello"), "'hello'");
         assert_eq!(shell_escape("it's"), r"'it'\''s'");
@@ -1416,6 +1422,7 @@ mod tests {
 
     /// Verify that wrapped Lima commands pass env after user switching.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_build_shell_command_with_env_and_user() {
         let opts = ExecOptions {
             env: std::collections::HashMap::from([("AH_NIX_DEVSHELL", "ci")]),
@@ -1431,6 +1438,7 @@ mod tests {
 
     /// Verify that [`whoami_or_default`] returns a non-empty string.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_whoami_or_default() {
         let user = whoami_or_default();
         assert!(
@@ -1441,6 +1449,7 @@ mod tests {
 
     /// Verify the well-known templates list contains expected entries.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_well_known_templates() {
         assert!(WELL_KNOWN_TEMPLATES.contains(&"default"));
         assert!(WELL_KNOWN_TEMPLATES.contains(&"ubuntu"));
@@ -1449,6 +1458,7 @@ mod tests {
 
     /// Verify that [`LimaOrchestrator`] satisfies `Send + Sync`.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_lima_orchestrator_is_send_sync() {
         fn assert_send_sync<T: Send + Sync>() {}
         assert_send_sync::<LimaOrchestrator>();
@@ -1458,7 +1468,9 @@ mod tests {
     /// `snapshot`. Use a per-test tmp dir via the AH_VM_LIMA_SNAPSHOT_DIR env
     /// override so we don't touch the real `~/.cache/ah-vm`.
     #[test]
+    #[serial_test::serial(env)]
     fn test_lima_snapshot_dir_layout() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let tmp = std::env::temp_dir().join(format!(
             "ah-vm-lima-snap-test-{}-{}",
             std::process::id(),
@@ -1480,6 +1492,7 @@ mod tests {
 
     /// M30: verify snapshot-record JSON round-trips correctly.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_lima_snapshot_record_roundtrip() {
         let rec = LimaSnapshotRecord {
             vm: "myvm".to_string(),
@@ -1514,8 +1527,9 @@ mod tests {
     /// `import_image` stores the qcow2 under the alias, and `resolve_image_path`
     /// / `list_images` then find it. Mirrors the QEMU import/resolve test.
     #[test]
-    #[serial(lima_image_import_env)]
+    #[serial_test::serial(env, lima_image_import_env)]
     fn test_lima_import_and_resolve_image() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let log_path = lima_test_log_path("lima-import-resolve-replace");
         let root = unique_tmp_dir("import");
         let images_dir = root.join("images");
@@ -1571,9 +1585,9 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    #[serial(lima_image_import_env)]
+    #[serial_test::serial(env, lima_image_import_env)]
     fn lima_failed_import_replace_preserves_old_bytes_and_cleans_staging() {
-        use std::os::unix::fs::PermissionsExt as _;
+        let _env = crate::test_env::EnvSnapshot::take();
 
         let log_path = lima_test_log_path("lima-import-failed-replace-preserves-old");
         let root = unique_tmp_dir("failed-replace");
@@ -1582,7 +1596,7 @@ mod tests {
         std::fs::create_dir_all(&bin_dir).expect("create fake qemu-img bin dir");
         let _images_guard = EnvVarGuard::set("AH_LIMA_IMAGES_DIR", &images_dir);
         let fake_qemu_img = bin_dir.join("qemu-img");
-        std::fs::write(
+        ah_test_process_tree::write_executable(
             &fake_qemu_img,
             r#"#!/bin/sh
 set -eu
@@ -1595,10 +1609,6 @@ exit 19
 "#,
         )
         .expect("write fake qemu-img");
-        let mut permissions =
-            std::fs::metadata(&fake_qemu_img).expect("fake qemu-img metadata").permissions();
-        permissions.set_mode(0o755);
-        std::fs::set_permissions(&fake_qemu_img, permissions).expect("chmod fake qemu-img");
         let mut path_entries = vec![bin_dir];
         if let Some(original_path) = std::env::var_os("PATH") {
             path_entries.extend(std::env::split_paths(&original_path));
@@ -1642,8 +1652,9 @@ exit 19
     }
 
     #[test]
-    #[serial(lima_image_import_env)]
+    #[serial_test::serial(env, lima_image_import_env)]
     fn lima_import_replace_waits_for_alias_lock_and_cleans_stale_staging() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let log_path = lima_test_log_path("lima-import-replace-alias-lock");
         let root = unique_tmp_dir("replace-lock");
         let images_dir = root.join("images");
@@ -1712,9 +1723,10 @@ exit 19
 
     #[cfg(unix)]
     #[test]
-    #[serial(lima_image_import_env)]
+    #[serial_test::serial(env, lima_image_import_env)]
     fn lima_import_rejects_symlink_alias_lock_without_path_escape() {
         use std::os::unix::fs::symlink;
+        let _env = crate::test_env::EnvSnapshot::take();
 
         let log_path = lima_test_log_path("lima-import-symlink-alias-lock");
         let root = unique_tmp_dir("symlink-lock");
@@ -1761,9 +1773,10 @@ exit 19
     }
 
     #[test]
-    #[serial(lima_image_import_env)]
+    #[serial_test::serial(env, lima_image_import_env)]
     fn lima_import_replace_never_exposes_partial_bytes_to_readers() {
         use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        let _env = crate::test_env::EnvSnapshot::take();
 
         let log_path = lima_test_log_path("lima-import-replace-reader-atomicity");
         let root = unique_tmp_dir("replace-reader");
@@ -1823,9 +1836,10 @@ exit 19
 
     #[cfg(unix)]
     #[test]
-    #[serial(lima_image_import_env)]
+    #[serial_test::serial(env, lima_image_import_env)]
     fn lima_import_removes_dangling_staging_symlink_without_path_escape() {
         use std::os::unix::fs::symlink;
+        let _env = crate::test_env::EnvSnapshot::take();
 
         let log_path = lima_test_log_path("lima-import-dangling-staging-symlink");
         let root = unique_tmp_dir("staging-symlink");
@@ -1871,6 +1885,7 @@ exit 19
     /// The pure YAML synthesis function produces valid Lima YAML with an
     /// `images:` block carrying the qcow2 location + arch and the ssh user.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_lima_yaml_for_disk_contains_images_block() {
         let yaml = lima_yaml_for_disk(
             Path::new("/store/ah-linux-nixos-base.qcow2"),

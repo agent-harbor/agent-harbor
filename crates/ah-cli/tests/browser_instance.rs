@@ -559,13 +559,11 @@ fn e2e_browser_concurrent_new_commands_do_not_corrupt_profile_lock() {
 #[test]
 #[cfg(unix)]
 fn e2e_browser_instance_start_shell_env_var() {
-    use std::os::unix::fs::PermissionsExt;
-
     let env = TestEnv::new("e2e_browser_instance_start_shell_env_var");
     env.create_profile("gemini-main", &["https://gemini.google.com".to_string()]);
     let shell_script = env._tmp.path().join("shell-script.sh");
     let doctor_json = env._tmp.path().join("doctor.json");
-    fs::write(
+    ah_test_process_tree::write_executable(
         &shell_script,
         format!(
             "#!/bin/sh\nset -eu\necho \"env=$AH_BROWSER_INSTANCE\"\n\"$AH_BIN\" browser doctor --json > '{}'\n",
@@ -573,7 +571,6 @@ fn e2e_browser_instance_start_shell_env_var() {
         ),
     )
     .expect("shell script");
-    fs::set_permissions(&shell_script, fs::Permissions::from_mode(0o755)).expect("chmod");
 
     let mut cmd = env.command();
     cmd.args([
@@ -684,8 +681,6 @@ fn e2e_browser_doctor_passes_for_each_profile() {
 #[test]
 #[cfg(unix)]
 fn e2e_browser_doctor_reports_missing_built_app_for_bare_electron() {
-    use std::os::unix::fs::PermissionsExt;
-
     let env = TestEnv::new("e2e_browser_doctor_reports_missing_built_app_for_bare_electron");
     env.create_profile("default", &["https://example.test".to_string()]);
     let checkout = env._tmp.path().join("checkout");
@@ -693,10 +688,8 @@ fn e2e_browser_doctor_reports_missing_built_app_for_bare_electron() {
     let fake_electron =
         checkout.join("node_modules").join("electron").join("dist").join("electron");
     fs::create_dir_all(fake_electron.parent().unwrap()).expect("fake electron parent");
-    fs::write(&fake_electron, "#!/bin/sh\nexit 99\n").expect("fake electron");
-    let mut perms = fs::metadata(&fake_electron).expect("fake electron metadata").permissions();
-    perms.set_mode(0o755);
-    fs::set_permissions(&fake_electron, perms).expect("chmod fake electron");
+    ah_test_process_tree::write_executable(&fake_electron, "#!/bin/sh\nexit 99\n")
+        .expect("fake electron");
 
     let mut command = env.command();
     command
@@ -739,8 +732,6 @@ fn e2e_browser_doctor_reports_missing_built_app_for_bare_electron() {
 #[test]
 #[cfg(unix)]
 fn e2e_browser_instance_attach_handoff() {
-    use std::os::unix::fs::PermissionsExt;
-
     let env = TestEnv::new("e2e_browser_instance_attach_handoff");
     env.create_profile("primary", &["https://claude.ai".to_string()]);
     env.create_profile("secondary", &["https://chatgpt.com".to_string()]);
@@ -777,7 +768,7 @@ fn e2e_browser_instance_attach_handoff() {
 
     let shell_script = env._tmp.path().join("attach-shell.sh");
     let doctor_json = env._tmp.path().join("attach-doctor.json");
-    fs::write(
+    ah_test_process_tree::write_executable(
         &shell_script,
         format!(
             "#!/bin/sh\nset -eu\n\"$AH_BIN\" browser instance attach \"$TARGET_INSTANCE\"\n\"$AH_BIN\" browser doctor --json > '{}'\n",
@@ -785,7 +776,6 @@ fn e2e_browser_instance_attach_handoff() {
         ),
     )
     .expect("attach script");
-    fs::set_permissions(&shell_script, fs::Permissions::from_mode(0o755)).expect("chmod");
 
     let mut cmd = Command::new("/bin/sh");
     cmd.arg(&shell_script)
@@ -985,20 +975,16 @@ fn e2e_browser_dom_accessibility_snapshot() {
 #[test]
 #[cfg(unix)]
 fn e2e_browser_dom_silent_electron_returns_timeout_envelope() {
-    use std::os::unix::fs::PermissionsExt;
     use std::time::{Duration, Instant};
 
     let env = TestEnv::new("e2e_browser_dom_silent_electron_returns_timeout_envelope");
     env.create_profile("default", &["https://example.test".to_string()]);
     let fake_electron = env._tmp.path().join("silent-electron");
-    fs::write(
+    ah_test_process_tree::write_executable(
         &fake_electron,
         "#!/bin/sh\ntrap 'exit 0' TERM INT\nsleep 60\n",
     )
     .expect("write fake electron");
-    let mut perms = fs::metadata(&fake_electron).expect("fake metadata").permissions();
-    perms.set_mode(0o755);
-    fs::set_permissions(&fake_electron, perms).expect("chmod fake electron");
 
     let started = Instant::now();
     let mut command = env.command();
@@ -1063,13 +1049,12 @@ fn e2e_browser_dom_silent_electron_returns_timeout_envelope() {
 #[test]
 #[cfg(unix)]
 fn e2e_browser_dom_missing_text_preserves_typed_timeout_error() {
-    use std::os::unix::fs::PermissionsExt;
     use std::time::{Duration, Instant};
 
     let env = TestEnv::new("e2e_browser_dom_missing_text_preserves_typed_timeout_error");
     env.create_profile("default", &["https://example.test".to_string()]);
     let fake_electron = env._tmp.path().join("typed-wait-electron");
-    fs::write(
+    ah_test_process_tree::write_executable(
         &fake_electron,
         r#"#!/bin/sh
 printf '%s\n' '{"jsonrpc":"2.0","method":"ready"}'
@@ -1111,9 +1096,6 @@ IFS= read -r _shutdown_request || true
 "#,
     )
     .expect("write typed wait Electron fixture");
-    let mut perms = fs::metadata(&fake_electron).expect("fake metadata").permissions();
-    perms.set_mode(0o755);
-    fs::set_permissions(&fake_electron, perms).expect("chmod fake electron");
 
     let args = [
         "browser",

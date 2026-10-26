@@ -325,16 +325,6 @@ vm-starting-point-contract = { max-threads = 1 }
 # simultaneous 60s timeouts on `f725a32f8` actually measured. Queueing happens
 # before process start, so the wait does not count against the per-test budget.
 production-nix-evaluation = { max-threads = 1 }
-# The devshell-name/validation tests, which ask `nix eval` about a flake they
-# wrote to a temp dir. Unlike the family above they evaluate nothing large --
-# their flakes are ten lines and deliberately malformed, so both `nix eval`
-# attempts in `ah_core::devshell::devshell_names` must FAIL before the regex
-# fallback the tests actually assert on runs. The work is therefore trivial;
-# what is not trivial is `nix` START-UP, which blocks on the Nix store's big
-# garbage-collector lock whenever auto-GC is running -- and CI sets
-# min-free/max-free, so it is. Admitting them one at a time keeps the suite
-# from stacking its own `nix` invocations on top of that wait.
-devshell-nix-eval = { max-threads = 1 }
 # Live devcontainer image-launch tests build images and run nested Agent Harbor
 # servers through one host Docker/Podman daemon. Serializing the binary avoids
 # concurrent image builds and container lifecycle calls overwhelming the shared
@@ -575,29 +565,45 @@ slow-timeout = { period = "60s", terminate-after = 5, grace-period = "10s" }
 #   ah-core devshell::tests::test_devshell_validation_failure       60.052s
 #   ah-cli  task::tests::test_devshell_validation_with_flake        60.017s
 #
-# They are not slow. Measured on a 32-core x86_64 NixOS host inside the dev
-# shell, the whole `ah-core` family runs in 1.177s -- about 0.26s per test:
+# The assertions are not what costs. On a 32-core x86_64 NixOS host inside the
+# dev shell the whole `ah-core` family runs in 1.177s, about 0.26s per test.
+# But that figure does NOT generalise to the runners, and it is a mistake to
+# size a budget from it: on the darwin leg of run 40068765958 the same two
+# tests took 39.892s and 52.680s and PASSED, inside the default 60s. So the
+# honest statement is narrower than "these tests are fast" -- it is "their
+# assertions are trivial, and their wall time is set by how long `nix` takes to
+# start on the host".
 #
-#   Summary [1.177s] 6 tests run: 6 passed, 803 skipped
+# What makes `nix` slow to start here: `devshell_names` asks `nix eval` twice
+# before falling back to the regex parse these tests assert on (their flakes
+# are ten lines and deliberately malformed, so both attempts must fail first),
+# and a `nix` process cannot start while the store's big garbage-collector lock
+# is held. CI sets min-free/max-free, so auto-GC runs during the suite.
 #
-# So the budget is not being spent on the assertions, and raising it is not
-# papering over slow test logic. `devshell_names` asks `nix eval` twice before
-# falling back to the regex parse these tests assert on, and a `nix` process
-# cannot start while the store's big garbage-collector lock is held. CI sets
-# min-free/max-free, so auto-GC runs during the suite and that wait is
-# unbounded from the test's point of view -- 0.26s of work behind a lock that
-# can hold for minutes. The same tests show up merely as SLOW [>30s] on the
-# darwin leg of the same run, which is the identical mechanism at a lower load.
+# Deliberately NOT fixed by bounding the `nix eval` calls in `devshell_names`:
+# a timeout there would make a healthy-but-slow flake fall through to the regex
+# parse, which cannot see devshells defined through overlays or let-bindings.
+# That trades a visible timeout for a silently wrong answer in production.
 #
-# Deliberately NOT fixed by bounding the `nix eval` calls in
-# `devshell_names`: a timeout there would make a healthy-but-slow flake fall
-# through to the regex parse, which cannot see devshells defined through
-# overlays or let-bindings. That trades a visible timeout for a silently wrong
-# answer in production, which is the worse failure.
+# A `test-group = { max-threads = 1 }` was tried here and REMOVED. It was meant
+# to stop the suite stacking its own `nix` invocations, and it did the opposite
+# of helping: capping the group moved these tests from the middle of the run
+# (indices 9030 and 9357 on darwin, 9673-9676 on linux) to the very end
+# (17076-17080), where store pressure from the whole completed suite is at its
+# peak and auto-GC is most likely to be holding the lock. All four then spent
+# the full budget and were killed, turning two passing-but-slow tests into
+# failures and adding 21 minutes to the leg (666s -> 1919s). Do not re-add it
+# without a measurement that contradicts that one.
 #
-# 60s x 5 = 300s mirrors the production-flake entry above, and for the same
-# reason: it is long enough to outlast a GC pause while still terminating a
-# genuinely wedged `nix`.
+# 60s x 5 = 300s mirrors the production-flake entry above: long enough to
+# outlast a GC pause, short enough to still terminate a genuinely wedged `nix`.
+# Note that it did not rescue the darwin four at the end of the run, so this
+# budget is insurance against a slow start, NOT against a held GC lock.
+#
+# A caution for anyone reading a single run as evidence here: the same linux
+# suite took 2219s on run 40068765958 and 421s on run 40318704437. With
+# run-to-run variance of that size, one before/after pair cannot establish that
+# a timeout change fixed anything.
 #
 # The selector is a name pattern, not the five that happened to fail, so a
 # sixth devshell test inherits the budget instead of rediscovering it. It
@@ -609,7 +615,6 @@ slow-timeout = { period = "60s", terminate-after = 5, grace-period = "10s" }
 # about) and finishes in about 0.00s, so a budget they never approach is
 # invisible to them.
 filter = '(package(=ah-core) & test(/^devshell::tests::/)) | (package(=ah-cli) & test(/^task::tests::test_devshell_/))'
-test-group = 'devshell-nix-eval'
 slow-timeout = { period = "60s", terminate-after = 5, grace-period = "10s" }
 
 [[profile.default.overrides]]

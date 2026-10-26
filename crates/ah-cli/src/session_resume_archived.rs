@@ -390,13 +390,7 @@ pub async fn write_resumable_session(
             let cwd = required_cwd(&identity)?;
             let store = ClaudeSessionStore::from_env()?;
             let path = store.install(cwd, &identity.session_id, &content.bytes)?;
-            let mut argv = vec![program("claude")];
-            if launch.non_interactive {
-                argv.push("-p".to_string());
-            }
-            argv.extend(["--resume".to_string(), identity.session_id.clone()]);
-            argv.extend(launch.agent_args.iter().cloned());
-            argv.extend(launch.prompt.iter().cloned());
+            let argv = resume_argv(agent, program("claude"), &identity.session_id, launch);
             let command =
                 claude_resume_command(cwd, &identity.session_id, launch.prompt.as_deref());
             (path, identity.session_id.clone(), Some(command), Some(argv))
@@ -409,14 +403,7 @@ pub async fn write_resumable_session(
                 content.native_session_id.clone().unwrap_or_else(|| identity.session_id.clone());
             let store = CodexSessionStore::from_env()?;
             let path = store.install(&thread, Utc::now(), &content.bytes)?;
-            let mut argv = vec![program("codex")];
-            if launch.non_interactive {
-                argv.push("exec".to_string());
-            }
-            argv.push("resume".to_string());
-            argv.extend(launch.agent_args.iter().cloned());
-            argv.push(thread.clone());
-            argv.extend(launch.prompt.iter().cloned());
+            let argv = resume_argv(agent, program("codex"), &thread, launch);
             let command = codex_resume_command(cwd, &thread, launch.prompt.as_deref());
             (path, thread, Some(command), Some(argv))
         }
@@ -451,6 +438,38 @@ pub async fn write_resumable_session(
         identity,
         agent_argv,
     })
+}
+
+/// The command line of `agent`'s own resume of its native session
+/// `native_session_id`, run as `program`: `claude [-p] --resume <id> [args]
+/// [prompt]`, or `codex [exec] resume [args] <thread> [prompt]` (`-p` and
+/// `exec` for one non-interactive turn). Only the two `native` agents resume.
+pub fn resume_argv(
+    agent: SessionFileAgent,
+    program: String,
+    native_session_id: &str,
+    launch: &LaunchOptions,
+) -> Vec<String> {
+    let mut argv = vec![program];
+    match agent {
+        SessionFileAgent::Codex => {
+            if launch.non_interactive {
+                argv.push("exec".to_string());
+            }
+            argv.push("resume".to_string());
+            argv.extend(launch.agent_args.iter().cloned());
+            argv.push(native_session_id.to_string());
+        }
+        _ => {
+            if launch.non_interactive {
+                argv.push("-p".to_string());
+            }
+            argv.extend(["--resume".to_string(), native_session_id.to_string()]);
+            argv.extend(launch.agent_args.iter().cloned());
+        }
+    }
+    argv.extend(launch.prompt.iter().cloned());
+    argv
 }
 
 /// The working directory a resume of `ahr` in `agent` runs in:
@@ -534,6 +553,40 @@ pub async fn run_under_record(
 ) -> Result<RecordedRun> {
     let argv = resumed.agent_argv.as_ref().context("only a native session is launched")?;
     let cwd = required_cwd(&resumed.identity)?;
+    let launch = RecordLaunch {
+        agent: resumed.agent,
+        argv,
+        cwd,
+        follow_native_session: resumed.installed.then_some(resumed.path.as_path()),
+    };
+    run_launch_under_record(&launch, recording, output).await
+}
+
+/// What [`run_launch_under_record`] runs: the agent's resume command line, in
+/// the session's working directory, and the native transcript the recorder
+/// follows from its current length (the session the agent resumes).
+#[derive(Debug, Clone, Copy)]
+pub struct RecordLaunch<'a> {
+    pub agent: SessionFileAgent,
+    pub argv: &'a [String],
+    pub cwd: &'a Path,
+    pub follow_native_session: Option<&'a Path>,
+}
+
+/// [`run_under_record`] for a launch named directly: the archived resume's
+/// installed session, or a native session resumed in place
+/// ([`crate::server::native_resume_executor`]).
+pub async fn run_launch_under_record(
+    launch: &RecordLaunch<'_>,
+    recording: &Path,
+    output: RecordOutput,
+) -> Result<RecordedRun> {
+    let RecordLaunch {
+        agent,
+        argv,
+        cwd,
+        follow_native_session,
+    } = *launch;
     if let Some(parent) = recording.parent().filter(|parent| !parent.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent)
             .with_context(|| format!("creating the directory of {}", recording.display()))?;
@@ -547,21 +600,21 @@ pub async fn run_under_record(
     let ah = std::env::current_exe().context("locating this ah executable")?;
     let mut command = tokio::process::Command::new(&ah);
     command.args(["agent", "record", "--headless", "--agent-software"]);
-    command.arg(match resumed.agent {
+    command.arg(match agent {
         SessionFileAgent::Codex => "codex",
         _ => "claude",
     });
     command.arg("--session-id").arg(uuid::Uuid::new_v4().to_string());
     command.arg("--out-file").arg(recording);
-    let store_env = match resumed.agent {
+    let store_env = match agent {
         SessionFileAgent::Codex => CODEX_HOME_ENV,
         _ => ah_agents::claude_code::session_store::CLAUDE_CONFIG_DIR_ENV,
     };
     if let Some(value) = std::env::var_os(store_env).filter(|value| !value.is_empty()) {
         command.arg("--env").arg(format!("{store_env}={}", value.to_string_lossy()));
     }
-    if resumed.installed {
-        command.arg("--follow-native-session").arg(&resumed.path);
+    if let Some(transcript) = follow_native_session {
+        command.arg("--follow-native-session").arg(transcript);
     }
     command.arg("--").args(argv).current_dir(cwd);
     match &output {
@@ -819,8 +872,13 @@ const CONTINUATION_OUTCOME_GRACE: std::time::Duration = std::time::Duration::fro
 /// `<e>` is an enrolled executor.
 #[derive(Debug, Clone, Serialize)]
 pub struct RemoteResumeResult {
-    /// The server session resumed.
-    pub source_session_id: String,
+    /// The server session resumed (an archived resume).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_session_id: Option<String>,
+    /// The native session resumed in place, `<agent>:<native-id>` (a native
+    /// resume, `--native`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub native_session: Option<String>,
     /// The executor the agent ran on.
     pub executor: String,
     pub agent: SessionFileAgent,
@@ -832,7 +890,13 @@ pub struct RemoteResumeResult {
 #[derive(Debug, Clone, Serialize)]
 pub struct RemoteContinuation {
     pub session_id: String,
-    pub continues_from: String,
+    /// The server session it continues; none for a native session resumed
+    /// in place, which the server never held.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub continues_from: Option<String>,
+    /// The native session it resumed in place (`<agent>:<native-id>`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub native_source: Option<String>,
     /// Its terminal status (`completed`, `failed`, …).
     pub status: String,
     /// `ah agent record`'s exit code on the executor.
@@ -908,7 +972,6 @@ async fn launch_on_executor(
     json: bool,
 ) -> Result<()> {
     check_remote_options(request, executor_id)?;
-    let server = target.base_url().as_str().trim_end_matches('/').to_string();
     let body = ah_rest_api_contract::SessionContinuationLaunchRequest {
         executor: executor_id.to_string(),
         agent: request.agent.as_str().to_string(),
@@ -920,48 +983,43 @@ async fn launch_on_executor(
         "/api/v1/sessions/{}/continuations/launch",
         crate::rest_cli::encode_path_segment_path(&request.session_id)
     );
-    let mut attempt = 0;
-    let (status, text) = loop {
-        attempt += 1;
-        match target.send_json_status(reqwest::Method::POST, &route, Some(&body)).await {
-            Ok(answer) => break answer,
-            // No answer: the same continuation id makes asking again safe.
-            Err(error) if attempt < 3 => {
-                tracing::warn!(error = %format!("{error:#}"), "asking the server again");
-                tokio::time::sleep(std::time::Duration::from_millis(500 * attempt)).await;
-            }
-            Err(error) => {
-                return Err(error.context(format!(
-                    "cannot reach the server {server} to resume session {} on executor \
-                     {executor_id}",
-                    request.session_id
-                )));
-            }
-        }
-    };
-    if !status.is_success() {
-        bail!(
-            "{server} refused to resume session {} on executor {executor_id} (HTTP {}): {}",
-            request.session_id,
-            status.as_u16(),
-            problem_detail(&text)
-        );
-    }
+    let text = post_launch(
+        target,
+        &route,
+        &body,
+        &format!("session {}", request.session_id),
+        executor_id,
+    )
+    .await?;
     let launched: ah_rest_api_contract::SessionContinuationLaunchResponse =
         serde_json::from_str(&text).with_context(|| {
             format!("decoding the server's answer to the resume on executor {executor_id}: {text}")
         })?;
-    let continuation = follow_continuation(target, &launched).await?;
+    let continuation = follow_continuation(
+        target,
+        &launched.session_id,
+        &launched.executor,
+        Some(&launched.continues_from),
+    )
+    .await?;
     let result = RemoteResumeResult {
-        source_session_id: request.session_id.clone(),
+        source_session_id: Some(request.session_id.clone()),
+        native_session: None,
         executor: launched.executor.clone(),
         agent: request.agent,
         continuation,
     };
+    report_remote_result(&result, json)
+}
+
+/// Print a remote resume's result, and fail unless its continuation
+/// completed: a refusal names the executor and its code, a failed agent its
+/// exit code.
+fn report_remote_result(result: &RemoteResumeResult, json: bool) -> Result<()> {
     if json {
-        print_json(&result)?;
+        print_json(result)?;
     } else {
-        write_stdout(format_remote_result(&result))?;
+        write_stdout(format_remote_result(result))?;
     }
     let continuation_ok = result.continuation.status == "completed"
         && result.continuation.error_code.is_none()
@@ -986,6 +1044,210 @@ async fn launch_on_executor(
     Ok(())
 }
 
+/// `POST` a placed resume (`route`, `body`) and answer the server's JSON
+/// body, retrying when no answer came (the body names a continuation id
+/// chosen by the caller, so asking again reaches the same continuation). A
+/// refusal fails naming `subject`, the executor and the server's detail.
+async fn post_launch<B: Serialize>(
+    target: &RestTarget,
+    route: &str,
+    body: &B,
+    subject: &str,
+    executor_id: &str,
+) -> Result<String> {
+    let server = target.base_url().as_str().trim_end_matches('/').to_string();
+    let mut attempt = 0;
+    let (status, text) = loop {
+        attempt += 1;
+        match target.send_json_status(reqwest::Method::POST, route, Some(body)).await {
+            Ok(answer) => break answer,
+            // No answer: the same continuation id makes asking again safe.
+            Err(error) if attempt < 3 => {
+                tracing::warn!(error = %format!("{error:#}"), "asking the server again");
+                tokio::time::sleep(std::time::Duration::from_millis(500 * attempt)).await;
+            }
+            Err(error) => {
+                return Err(error.context(format!(
+                    "cannot reach the server {server} to resume {subject} on executor \
+                     {executor_id}"
+                )));
+            }
+        }
+    };
+    if !status.is_success() {
+        bail!(
+            "{server} refused to resume {subject} on executor {executor_id} (HTTP {}): {}",
+            status.as_u16(),
+            problem_detail(&text)
+        );
+    }
+    Ok(text)
+}
+
+// ---------------------------------------------------------------------------
+// Resuming a native session in place on an executor (FSA7b)
+// ---------------------------------------------------------------------------
+
+/// A native session as `--native` names it: `<agent>:<native-session-id>`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NativeSessionRef {
+    /// `claude-code` or `codex`.
+    pub agent: SessionFileAgent,
+    /// The agent's own session id (a Claude Code session id, a Codex thread
+    /// id), a lower-case hyphenated UUID.
+    pub native_session_id: String,
+}
+
+impl NativeSessionRef {
+    /// Parse `<agent>:<native-session-id>`.
+    pub fn parse(value: &str) -> Result<Self> {
+        let Some((agent, id)) = value.split_once(':') else {
+            bail!(
+                "--native takes <agent>:<native-session-id> (for example \
+                 claude-code:11111111-2222-4333-8444-555555555555), not '{value}'"
+            );
+        };
+        if !ARCHIVED_RESUME_AGENTS.contains(&agent) {
+            bail!(
+                "--native {value}: a native session is resumed in place in {}, not in '{agent}'",
+                ARCHIVED_RESUME_AGENTS.join(" or ")
+            );
+        }
+        let canonical = uuid::Uuid::parse_str(id)
+            .ok()
+            .filter(|parsed| parsed.hyphenated().to_string() == id);
+        if canonical.is_none() {
+            bail!(
+                "--native {value}: '{id}' is not a native session id; {agent} names its sessions \
+                 by lower-case hyphenated UUIDs"
+            );
+        }
+        Ok(Self {
+            agent: SessionFileAgent::from_export_format(agent)?,
+            native_session_id: id.to_string(),
+        })
+    }
+
+    /// `<agent>:<native-session-id>`.
+    pub fn label(&self) -> String {
+        format!("{}:{}", self.agent.as_str(), self.native_session_id)
+    }
+}
+
+/// `ah session resume --native <agent>:<native-id> --executor <e>`.
+#[derive(Debug, Clone)]
+pub struct NativeResumeRequest {
+    pub native: NativeSessionRef,
+    pub executor: Option<String>,
+    /// The flags an archived resume takes, refused here with why.
+    pub cwd: Option<PathBuf>,
+    pub allow_missing_cwd: bool,
+    pub target_version: Option<String>,
+    pub no_launch: bool,
+    pub launch: LaunchOptions,
+}
+
+/// The flags a native resume in place cannot honour, each with why, and the
+/// executor it runs on.
+fn check_native_options(request: &NativeResumeRequest) -> Result<String> {
+    let native = request.native.label();
+    let executor_id = match ExecutorTarget::from_flag(request.executor.as_deref())? {
+        ExecutorTarget::Enrolled(executor_id) => executor_id,
+        ExecutorTarget::Local => bail!(
+            "--native {native} resumes the session in place on the enrolled executor whose \
+             store holds it: name it with --executor <executor>. Resuming a native session of \
+             this machine through the server is not built; run the agent's own resume here \
+             instead (`claude --resume <id>`, `codex resume <thread>`)"
+        ),
+    };
+    let refuse = |flag: &str, why: &str| -> Result<()> {
+        bail!("{flag} cannot be used with --native {native}: {why}")
+    };
+    if request.cwd.is_some() {
+        refuse(
+            "--cwd",
+            "the session resumes in place, in the working directory it recorded",
+        )?;
+    }
+    if request.allow_missing_cwd {
+        refuse(
+            "--allow-missing-cwd",
+            "the session resumes only in the working directory it recorded, which must exist",
+        )?;
+    }
+    if request.target_version.is_some() {
+        refuse(
+            "--target-version",
+            "nothing is written; the agent installed on the executor resumes its own session",
+        )?;
+    }
+    if request.no_launch {
+        refuse(
+            "--no-launch",
+            "the session is already installed where it is; resuming it is the launch",
+        )?;
+    }
+    if !request.launch.non_interactive || request.launch.prompt.is_none() {
+        bail!(
+            "--native {native} runs the resumed agent for one non-interactive turn on executor \
+             {executor_id}, since no terminal is attached to an executor's agent; pass \
+             --non-interactive and the turn it takes with --message"
+        );
+    }
+    if !request.launch.agent_args.is_empty() {
+        refuse(
+            "-- <agent args>",
+            "the executor runs the agent's own resume command only",
+        )?;
+    }
+    Ok(executor_id)
+}
+
+/// Ask the server to resume the native session in place on the enrolled
+/// executor whose store holds it (`POST /api/v1/native-sessions/resume`), and
+/// follow the continuation it places there until it ends
+/// (Fleet-Session-Archive.md §5, "Native session in place").
+pub async fn resume_native_session(
+    target: &RestTarget,
+    request: NativeResumeRequest,
+    json: bool,
+) -> Result<()> {
+    let executor_id = check_native_options(&request)?;
+    let native = request.native.label();
+    let body = ah_rest_api_contract::NativeSessionResumeRequest {
+        executor: executor_id.clone(),
+        agent: request.native.agent.as_str().to_string(),
+        native_session_id: request.native.native_session_id.clone(),
+        prompt: request.launch.prompt.clone().unwrap_or_default(),
+        continuation_id: Some(uuid::Uuid::new_v4().to_string()),
+    };
+    let text = post_launch(
+        target,
+        "/api/v1/native-sessions/resume",
+        &body,
+        &format!("native session {native}"),
+        &executor_id,
+    )
+    .await?;
+    let launched: ah_rest_api_contract::NativeSessionResumeResponse = serde_json::from_str(&text)
+        .with_context(|| {
+        format!(
+            "decoding the server's answer to the resume of native session {native} on \
+                 executor {executor_id}: {text}"
+        )
+    })?;
+    let continuation =
+        follow_continuation(target, &launched.session_id, &launched.executor, None).await?;
+    let result = RemoteResumeResult {
+        source_session_id: None,
+        native_session: Some(native),
+        executor: launched.executor.clone(),
+        agent: request.native.agent,
+        continuation,
+    };
+    report_remote_result(&result, json)
+}
+
 /// The `detail` of a problem document, else the body itself.
 fn problem_detail(text: &str) -> String {
     serde_json::from_str::<serde_json::Value>(text)
@@ -1004,11 +1266,13 @@ fn problem_detail(text: &str) -> String {
 /// the labels the server records on it.
 async fn follow_continuation(
     target: &RestTarget,
-    launched: &ah_rest_api_contract::SessionContinuationLaunchResponse,
+    session_id: &str,
+    executor: &str,
+    continues_from: Option<&str>,
 ) -> Result<RemoteContinuation> {
     let route = format!(
         "/api/v1/sessions/{}",
-        crate::rest_cli::encode_path_segment_path(&launched.session_id)
+        crate::rest_cli::encode_path_segment_path(session_id)
     );
     let deadline = tokio::time::Instant::now() + CONTINUATION_WAIT_LIMIT;
     // The status can turn terminal before the outcome is recorded: the
@@ -1019,10 +1283,7 @@ async fn follow_continuation(
     let mut terminal_since: Option<tokio::time::Instant> = None;
     let session = loop {
         let session: serde_json::Value = target.get_json(&route).await.with_context(|| {
-            format!(
-                "reading the continuation {} on executor {}",
-                launched.session_id, launched.executor
-            )
+            format!("reading the continuation {session_id} on executor {executor}")
         })?;
         let status = session["status"].as_str().unwrap_or_default().to_string();
         if is_terminal_status(&status) {
@@ -1036,9 +1297,7 @@ async fn follow_continuation(
         }
         if tokio::time::Instant::now() >= deadline {
             bail!(
-                "the continuation {} on executor {} did not end within {} hours",
-                launched.session_id,
-                launched.executor,
+                "the continuation {session_id} on executor {executor} did not end within {} hours",
                 CONTINUATION_WAIT_LIMIT.as_secs() / 3600
             );
         }
@@ -1046,11 +1305,9 @@ async fn follow_continuation(
     };
     let label = |name: &str| session["task"]["labels"][name].as_str().map(str::to_string);
     Ok(RemoteContinuation {
-        session_id: launched.session_id.clone(),
-        continues_from: session["continuesFrom"]
-            .as_str()
-            .unwrap_or(&launched.continues_from)
-            .to_string(),
+        session_id: session_id.to_string(),
+        continues_from: session["continuesFrom"].as_str().or(continues_from).map(str::to_string),
+        native_source: label(ah_rest_api_contract::CONTINUATION_NATIVE_SOURCE_LABEL),
         status: session["status"].as_str().unwrap_or_default().to_string(),
         exit_code: label(ah_rest_api_contract::CONTINUATION_EXIT_CODE_LABEL)
             .and_then(|code| code.parse().ok()),
@@ -1081,15 +1338,25 @@ fn is_terminal_status(status: &str) -> bool {
 /// The text result of a remote resume.
 pub fn format_remote_result(result: &RemoteResumeResult) -> String {
     let continuation = &result.continuation;
+    let resumed = match (&result.source_session_id, &result.native_session) {
+        (_, Some(native)) => format!("native session {native} in place"),
+        (Some(source), None) => format!("session {source}"),
+        (None, None) => "a session".to_string(),
+    };
     let mut out = format!(
-        "Resumed session {} on executor {} ({})\n",
-        result.source_session_id,
+        "Resumed {resumed} on executor {} ({})\n",
         result.executor,
         result.agent.as_str()
     );
     out.push_str(&format!(
-        "  Continuation: session {} (continues {}), {}\n",
-        continuation.session_id, continuation.continues_from, continuation.status
+        "  Continuation: session {}{}, {}\n",
+        continuation.session_id,
+        continuation
+            .continues_from
+            .as_deref()
+            .map(|source| format!(" (continues {source})"))
+            .unwrap_or_default(),
+        continuation.status
     ));
     if let Some(native) = &continuation.native_session_id {
         out.push_str(&format!("  Session ID:   {native}\n"));

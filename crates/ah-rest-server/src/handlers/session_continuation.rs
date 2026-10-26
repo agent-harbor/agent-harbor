@@ -13,7 +13,11 @@
 //!   here;
 //! * `POST /api/v1/sessions/{id}/continuations/launch`
 //!   ([`launch_continuation`]) asks one of the caller's enrolled executors to
-//!   do all of that over the enrollment control channel.
+//!   do all of that over the enrollment control channel;
+//! * `POST /api/v1/native-sessions/resume` ([`resume_native_session`],
+//!   FSA7b) asks the enrolled executor whose store holds an agent-native
+//!   session Agent Harbor never recorded to resume it in place, over the same
+//!   channel; that continuation continues no session of the server.
 //!
 //! Either way the continuation is an ordinary recorded session:
 //!
@@ -40,10 +44,11 @@ use crate::middleware::tenant::AuthenticatedTenantPrincipal;
 use crate::state::AppState;
 use ah_executor_control_proto::{PullRpcRequest, ResumeAgentRequest, ResumeSource};
 use ah_local_db::{
-    SessionRecord, SessionStore, TaskLaunchParamsRecord, TaskLaunchParamsStore, TeamId,
-    TenantContext,
+    SessionRecord, SessionStore, TaskLaunchParamsRecord, TaskLaunchParamsStore, TeamContext,
+    TeamId, TenantContext,
 };
 use ah_rest_api_contract::{
+    CONTINUATION_NATIVE_SOURCE_LABEL, NativeSessionResumeRequest, NativeSessionResumeResponse,
     SessionContinuationLaunchRequest, SessionContinuationLaunchResponse,
     SessionContinuationRequest, SessionContinuationResponse,
 };
@@ -250,28 +255,11 @@ pub async fn launch_continuation(
 ) -> Result<(StatusCode, Json<SessionContinuationLaunchResponse>), ServerError> {
     validate_launch_request(&request)?;
     super::sessions::require_tenant_session_row(&state, &tenant_ctx, &source_session_id).await?;
-    if !crate::hosted_placement::single_user_places_on_enrolled_executor(
-        &state.config,
-        true,
-        true,
-        &[],
-    ) {
-        return Err(ServerError::ServiceUnavailable(
-            match crate::hosted_placement::session_execution(&state.config) {
-                crate::hosted_placement::SessionExecution::OrgExecutor => {
-                    "resuming an archived session on an executor is not available in a hosted \
-                     deployment yet: an executor's recording credential is accepted by a \
-                     single-user hub only (Self-Hosted-Fleet.md §3.5)"
-                }
-                _ => {
-                    "this server places no sessions on enrolled executors (it has no fleet \
-                     listener with BYO executors enabled), so it cannot resume a session on one; \
-                     run `ah session resume <id> --agent <agent>` on that executor instead"
-                }
-            }
-            .to_string(),
-        ));
-    }
+    require_executor_placement(
+        &state,
+        "resuming an archived session",
+        "run `ah session resume <id> --agent <agent>` on that executor instead",
+    )?;
     let org_id = tenant_ctx.org_id().as_str().to_string();
     let allow_unscoped = state.config.deployment_mode == crate::config::DeploymentMode::SingleUser;
 
@@ -325,7 +313,14 @@ pub async fn launch_continuation(
             }
         };
 
-    let internal = continuation_session(&continuation_id, &source_session_id, &request);
+    let internal = continuation_session(
+        &continuation_id,
+        Some(&source_session_id),
+        &request.agent,
+        &request.prompt,
+        request.cwd.as_deref(),
+        std::collections::HashMap::new(),
+    );
     let mut record = crate::models::DatabaseSessionStore::record_for_insert(&internal, None)
         .map_err(|error| ServerError::Internal(format!("{error:#}")))?;
     record.continues_from = Some(source_session_id.clone());
@@ -417,42 +412,300 @@ fn replayed_launch(
 }
 
 fn validate_launch_request(request: &SessionContinuationLaunchRequest) -> Result<(), ServerError> {
+    validate_launch_fields(
+        &request.executor,
+        &request.agent,
+        "an archived session",
+        &request.prompt,
+        request.continuation_id.as_deref(),
+    )?;
+    if let Some(cwd) = request.cwd.as_deref() {
+        if cwd.len() > MAX_TEXT_LEN || cwd.chars().any(char::is_control) || cwd.trim().is_empty() {
+            return Err(ServerError::BadRequest(format!(
+                "cwd must be 1 to {MAX_TEXT_LEN} bytes without control characters"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// The fields every placed resume carries: an executor id, one of the
+/// [`LAUNCH_AGENTS`] (for resuming `what`), the agent's turn and an optional
+/// client-chosen continuation UUID.
+fn validate_launch_fields(
+    executor: &str,
+    agent: &str,
+    what: &str,
+    prompt: &str,
+    continuation_id: Option<&str>,
+) -> Result<(), ServerError> {
     let bad = |message: String| Err(ServerError::BadRequest(message));
-    let executor_ok = !request.executor.trim().is_empty()
-        && request.executor.len() <= MAX_ID_LEN
-        && !request.executor.contains('/')
-        && !request.executor.chars().any(char::is_control);
+    let executor_ok = !executor.trim().is_empty()
+        && executor.len() <= MAX_ID_LEN
+        && !executor.contains('/')
+        && !executor.chars().any(char::is_control);
     if !executor_ok {
         return bad(format!(
             "executor must be an executor id of 1 to {MAX_ID_LEN} bytes without '/' or control \
              characters"
         ));
     }
-    if !LAUNCH_AGENTS.contains(&request.agent.as_str()) {
+    if !LAUNCH_AGENTS.contains(&agent) {
         return bad(format!(
-            "agent '{}' cannot resume an archived session on an executor; use {}",
-            request.agent,
+            "agent '{agent}' cannot resume {what} on an executor; use {}",
             LAUNCH_AGENTS.join(" or ")
         ));
     }
-    if request.prompt.trim().is_empty() || request.prompt.len() > MAX_PROMPT_LEN {
+    if prompt.trim().is_empty() || prompt.len() > MAX_PROMPT_LEN {
         return bad(format!(
             "prompt must be the resumed agent's turn, 1 to {MAX_PROMPT_LEN} bytes"
         ));
     }
-    if let Some(cwd) = request.cwd.as_deref() {
-        if cwd.len() > MAX_TEXT_LEN || cwd.chars().any(char::is_control) || cwd.trim().is_empty() {
-            return bad(format!(
-                "cwd must be 1 to {MAX_TEXT_LEN} bytes without control characters"
-            ));
-        }
-    }
-    if let Some(id) = request.continuation_id.as_deref() {
+    if let Some(id) = continuation_id {
         if uuid::Uuid::parse_str(id).is_err() {
             return bad("continuation_id must be a UUID".to_string());
         }
     }
     Ok(())
+}
+
+/// `503` unless this server places sessions on enrolled executors, which only
+/// a single-user hub with BYO executors does (Fleet-Session-Archive.md §5,
+/// "Executor targeting"). `doing` names the operation, `instead` what the
+/// caller can do instead.
+fn require_executor_placement(
+    state: &AppState,
+    doing: &str,
+    instead: &str,
+) -> Result<(), ServerError> {
+    if crate::hosted_placement::single_user_places_on_enrolled_executor(
+        &state.config,
+        true,
+        true,
+        &[],
+    ) {
+        return Ok(());
+    }
+    Err(ServerError::ServiceUnavailable(
+        match crate::hosted_placement::session_execution(&state.config) {
+            crate::hosted_placement::SessionExecution::OrgExecutor => format!(
+                "{doing} on an executor is not available in a hosted deployment yet: an \
+                 executor's recording credential is accepted by a single-user hub only \
+                 (Self-Hosted-Fleet.md §3.5)"
+            ),
+            _ => format!(
+                "this server places no sessions on enrolled executors (it has no fleet listener \
+                 with BYO executors enabled), so {doing} on one is not possible here; {instead}"
+            ),
+        },
+    ))
+}
+
+/// `POST /api/v1/native-sessions/resume`: resume, in place, an agent-native
+/// session that Agent Harbor never recorded, on the enrolled executor whose
+/// store holds it (`ah session resume --native <agent>:<id> --executor <e>`;
+/// Fleet-Session-Archive.md §5, "Native session in place";
+/// Federated-Session-Search.md §7.1; milestone FSA7b).
+///
+/// The continuation is placed on the executor exactly as a launched archived
+/// continuation is ([`launch_continuation`]), and its job sends a
+/// `ResumeAgent` whose source is [`ResumeSource::Native`]: the executor finds
+/// the session in the agent's own store, refuses it when a live process owns
+/// it, and runs one turn of the agent's own resume in the session's recorded
+/// working directory under `ah agent record`, uploading the continuation's
+/// recording. The hub holds no session the run continues, so the
+/// continuation's `continuesFrom` is empty and it names its source in the
+/// [`CONTINUATION_NATIVE_SOURCE_LABEL`] label; it belongs to the caller's
+/// selected team (none: organization-level), as any new session does.
+///
+/// Refusals, in order: `400` for a malformed body (a native id that is not a
+/// UUID among them); `503` when this server places no sessions on enrolled
+/// executors; `409` naming the executor when it is not one of the caller's
+/// connected executors or does not advertise `sessions.resume` with `native`
+/// in its `sources` (an executor built before FSA7b; the connected ones are
+/// listed), or when `continuation_id` names another session. A repeated
+/// request with the same `continuation_id` and native session answers that
+/// continuation (`202`) instead of placing another. Whether the executor holds
+/// the session, and whether a live process owns it, only the executor can
+/// tell: those refusals end the continuation `failed` with
+/// `resume_source_not_found` or `resume_source_in_use`.
+pub async fn resume_native_session(
+    Extension(tenant_ctx): Extension<TenantContext>,
+    Extension(team_ctx): Extension<TeamContext>,
+    principal: Option<Extension<AuthenticatedTenantPrincipal>>,
+    State(state): State<AppState>,
+    Json(request): Json<NativeSessionResumeRequest>,
+) -> Result<(StatusCode, Json<NativeSessionResumeResponse>), ServerError> {
+    validate_launch_fields(
+        &request.executor,
+        &request.agent,
+        "a native session",
+        &request.prompt,
+        request.continuation_id.as_deref(),
+    )?;
+    let native_session_id = canonical_native_session_id(&request.native_session_id)?;
+    require_executor_placement(
+        &state,
+        "resuming a native session",
+        "run the agent's own resume on that executor instead",
+    )?;
+    let org_id = tenant_ctx.org_id().as_str().to_string();
+    let allow_unscoped = state.config.deployment_mode == crate::config::DeploymentMode::SingleUser;
+    let native_source = format!("{}:{native_session_id}", request.agent);
+    let answer = |session_id: String, executor: String, status: String| {
+        (
+            StatusCode::ACCEPTED,
+            Json(NativeSessionResumeResponse {
+                session_id,
+                executor,
+                agent: request.agent.clone(),
+                native_session_id: native_session_id.clone(),
+                status,
+            }),
+        )
+    };
+
+    let continuation_id = request
+        .continuation_id
+        .clone()
+        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+    if let Some(existing) = state
+        .session_store
+        .get_session_for_tenant(&continuation_id, &org_id, allow_unscoped)
+        .await
+        .map_err(|error| ServerError::Internal(format!("{error:#}")))?
+    {
+        // A retry of the same request answers the continuation it placed;
+        // any other session under that id is not this request's.
+        let executor =
+            crate::hosted_placement::placed_executor(&state, &tenant_ctx, &continuation_id).await?;
+        let same_source = existing
+            .session
+            .task
+            .labels
+            .get(CONTINUATION_NATIVE_SOURCE_LABEL)
+            .is_some_and(|source| *source == native_source);
+        let Some(executor) = executor.filter(|_| same_source) else {
+            return Err(ServerError::Conflict(format!(
+                "continuation id {continuation_id} already names another session"
+            )));
+        };
+        let status = serde_json::to_value(&existing.session.status)
+            .ok()
+            .and_then(|value| value.as_str().map(str::to_string))
+            .unwrap_or_default();
+        return Ok(answer(continuation_id, executor, status));
+    }
+
+    let team = team_ctx.team().cloned();
+    let owner_user = principal.as_ref().and_then(|Extension(principal)| principal.user_id.clone());
+    let source = ResumeSource::Native {
+        native_session_id: native_session_id.clone(),
+    };
+    // Only an executor that resumes native sessions is a candidate: one built
+    // before FSA7b advertises `archived` only and could not decode the source.
+    let required_features = [crate::hosted_placement::session_resume_requirement(
+        source.kind(),
+    )];
+    let query = crate::hosted_placement::PlacementQuery {
+        team: team.as_ref().map(TeamId::as_str),
+        required_executor: Some(&request.executor),
+        required_features: &required_features,
+        owner_user: owner_user.as_deref(),
+        ..Default::default()
+    };
+    let executor_id =
+        match crate::hosted_placement::choose_executor(&state, &tenant_ctx, &query).await? {
+            Ok(executor_id) => executor_id,
+            Err(refusal) => {
+                return Err(crate::hosted_placement::single_user_refusal(
+                    &state,
+                    &tenant_ctx,
+                    &query,
+                    refusal,
+                )
+                .await);
+            }
+        };
+
+    let labels = std::collections::HashMap::from([(
+        CONTINUATION_NATIVE_SOURCE_LABEL.to_string(),
+        native_source.clone(),
+    )]);
+    let internal = continuation_session(
+        &continuation_id,
+        None,
+        &request.agent,
+        &request.prompt,
+        None,
+        labels.clone(),
+    );
+    let mut record = crate::models::DatabaseSessionStore::record_for_insert(&internal, None)
+        .map_err(|error| ServerError::Internal(format!("{error:#}")))?;
+    record.continues_from = None;
+    record.workspace_path = None;
+    let launch_params = TaskLaunchParamsRecord {
+        prompt: request.prompt.clone(),
+        labels: serde_json::to_string(&labels).ok(),
+        ..empty_launch_params(&continuation_id)
+    };
+    let execute = PullRpcRequest::ResumeAgent(ResumeAgentRequest {
+        session_id: continuation_id.clone(),
+        agent: request.agent.clone(),
+        source,
+        prompt: request.prompt.clone(),
+        // The session's own recorded working directory, which the executor
+        // reads from the transcript.
+        cwd: None,
+    });
+    let job = crate::hosted_placement::place_session(
+        &state,
+        &tenant_ctx,
+        crate::hosted_placement::PlacedSession {
+            internal,
+            record,
+            launch_params: Some(launch_params),
+            task_id: None,
+            team: team.clone(),
+            executor_id: executor_id.clone(),
+            request: execute,
+        },
+    )
+    .await
+    .map_err(|error| match error {
+        ServerError::Database(ah_local_db::Error::Conflict(_)) => {
+            ServerError::Conflict(format!("continuation {continuation_id} already exists"))
+        }
+        other => other,
+    })?;
+    crate::hosted_placement::spawn_jobs(&state, &tenant_ctx, vec![job]);
+    info!(
+        target: "ah_audit",
+        event = "native_session_resume_launched",
+        org_id = %org_id,
+        session_id = %continuation_id,
+        native_source = %native_source,
+        executor_id = %executor_id,
+        team_id = team.as_ref().map(TeamId::as_str).unwrap_or("<org-level>"),
+        "placed the in-place resume of a native session on an enrolled executor"
+    );
+    Ok(answer(continuation_id, executor_id, "queued".to_string()))
+}
+
+/// The native session id a request names, as the agent's store spells it: a
+/// UUID in its canonical lower-case hyphenated form (Claude Code session ids
+/// and Codex thread ids both are). Any other spelling would never match a
+/// store file, and a value that is not a UUID could name a path, so either is
+/// `400`.
+fn canonical_native_session_id(id: &str) -> Result<String, ServerError> {
+    match uuid::Uuid::parse_str(id) {
+        Ok(parsed) if parsed.hyphenated().to_string() == id => Ok(id.to_string()),
+        _ => Err(ServerError::BadRequest(format!(
+            "native_session_id must be the agent's session id, a lower-case hyphenated UUID; \
+             '{}' is not",
+            id.chars().take(MAX_ID_LEN).collect::<String>()
+        ))),
+    }
 }
 
 /// The team `session_id` belongs to (`None`: organization-level).
@@ -499,18 +752,23 @@ fn empty_launch_params(session_id: &str) -> TaskLaunchParamsRecord {
 }
 
 /// The served session of a launched continuation, `queued` until its job
-/// dispatches it.
+/// dispatches it: it continues `continues_from` (none for a native session
+/// resumed in place), runs `agent` with the turn `prompt` in `cwd` (when the
+/// caller named one) and carries `labels`.
 fn continuation_session(
     session_id: &str,
-    continues_from: &str,
-    request: &SessionContinuationLaunchRequest,
+    continues_from: Option<&str>,
+    agent: &str,
+    prompt: &str,
+    cwd: Option<&str>,
+    labels: std::collections::HashMap<String, String>,
 ) -> crate::models::InternalSession {
     use ah_rest_api_contract::{
         AgentChoice, RuntimeConfig, RuntimeType, Session, SessionEvent, SessionLinks,
         SessionStatus, TaskInfo, VcsInfo, WorkspaceInfo,
     };
     let now = chrono::Utc::now();
-    let software = ah_domain_types::AgentSoftware::from_str_flexible(&request.agent)
+    let software = ah_domain_types::AgentSoftware::from_str_flexible(agent)
         .unwrap_or(ah_domain_types::AgentSoftware::Claude);
     crate::models::InternalSession {
         session: Session {
@@ -518,9 +776,9 @@ fn continuation_session(
             org_id: None,
             project_id: None,
             task: TaskInfo {
-                prompt: request.prompt.clone(),
+                prompt: prompt.to_string(),
                 attachments: Default::default(),
-                labels: Default::default(),
+                labels,
             },
             agent: AgentChoice {
                 agent: ah_domain_types::AgentSoftwareBuild {
@@ -542,7 +800,7 @@ fn continuation_session(
             workspace: WorkspaceInfo {
                 snapshot_provider: "in_place".to_string(),
                 snapshot_preference: Vec::new(),
-                mount_path: request.cwd.clone().unwrap_or_else(|| ".".to_string()),
+                mount_path: cwd.unwrap_or(".").to_string(),
                 host: None,
                 devcontainer_details: None,
             },
@@ -559,7 +817,7 @@ fn continuation_session(
             started_at: None,
             ended_at: None,
             parent_session_ids: Vec::new(),
-            continues_from: Some(continues_from.to_string()),
+            continues_from: continues_from.map(str::to_string),
             forked_from: None,
             agentharborfs_branch_id: None,
             base_snapshot: None,
@@ -646,6 +904,32 @@ mod tests {
             assert!(
                 matches!(validate_request(&broken), Err(ServerError::BadRequest(_))),
                 "{broken:?}"
+            );
+        }
+    }
+
+    /// A native session id is accepted only as the store spells it: a
+    /// lower-case hyphenated UUID. Another spelling would match no store
+    /// file, and anything else could name a path.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn a_native_session_id_is_a_canonical_uuid() {
+        let id = "019a0000-0000-7000-8000-00000000000a";
+        assert_eq!(canonical_native_session_id(id).expect("canonical"), id);
+        for broken in [
+            "019A0000-0000-7000-8000-00000000000A",
+            "{019a0000-0000-7000-8000-00000000000a}",
+            "019a0000000070008000000000000000a",
+            "../11111111-2222-4333-8444-555555555555",
+            "",
+            "not-a-uuid",
+        ] {
+            assert!(
+                matches!(
+                    canonical_native_session_id(broken),
+                    Err(ServerError::BadRequest(_))
+                ),
+                "{broken}"
             );
         }
     }

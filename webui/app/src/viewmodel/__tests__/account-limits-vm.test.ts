@@ -20,6 +20,7 @@ import type {
   AccountLimitWindow,
   AccountLimits,
   AccountLimitsList,
+  AccountLastRefresh,
   AccountLimitsRefreshFinished,
   CredentialLimitsSummary,
 } from '@agent-harbor/rest-client';
@@ -28,7 +29,10 @@ import {
   accountIdFromHash,
   accountLimitsCardHref,
   applyCredentialsUpdated,
+  applyRefreshActivityFinished,
+  applyRefreshActivityStarted,
   applyRefreshFinished,
+  applyRefreshRecorded,
   applyRefreshStarted,
   applySyncStatus,
   applyWindowUpdated,
@@ -1649,5 +1653,254 @@ describe('account-limits view model says where the merged state comes from (AL16
     });
     expect(model.syncLine?.text).toBe("This device's data only (no sync server)");
     expect(toDashboardModel([], 'provider', DEFAULT_FILTERS, NOW, UTC).syncLine).toBeNull();
+  });
+});
+
+describe('account-limits view model follows refreshes live and shows the last refresh and fallback (AL26)', () => {
+  const WORK_A = 'claude:work-a';
+  const fellBack: AccountLastRefresh = {
+    finished_at_ms: NOW - 2 * MINUTE,
+    trigger: 'stale',
+    served_by: 'browser_page',
+    source: 'browser_page',
+    outcome: 'ok',
+    windows: 2,
+    fell_back: true,
+    attempts: [
+      {
+        collector: 'anthropic.oauth_usage',
+        source: 'provider_api',
+        outcome: 'error',
+        error_code: 'status_5xx',
+        called: true,
+      },
+      { collector: 'browser_page', source: 'browser_page', outcome: 'ok', called: true },
+    ],
+  };
+  const direct: AccountLastRefresh = {
+    finished_at_ms: NOW - 10 * SECOND,
+    trigger: 'manual',
+    served_by: 'anthropic.oauth_usage',
+    source: 'provider_api',
+    outcome: 'ok',
+    windows: 3,
+    fell_back: false,
+    attempts: [
+      { collector: 'anthropic.oauth_usage', source: 'provider_api', outcome: 'ok', called: true },
+    ],
+  };
+  const state = () => stateFromList({ now_ms: NOW, accounts: [account(WORK_A)] }, NOW);
+
+  it("marks the card refreshing on the daemon's own refresh_started and clears it on refresh_finished", () => {
+    const started = applyRefreshActivityStarted(state(), {
+      refresh_id: 'unattended-3',
+      account_id: WORK_A,
+      now_ms: NOW,
+      trigger: 'stale',
+      collector: 'browser_page',
+    });
+    expect(started.applied).toBe(true);
+    const marked = started.state.accounts[0]!;
+    expect(marked.refreshing).toEqual({
+      started_at_ms: NOW,
+      collector: 'browser_page',
+      trigger: 'stale',
+    });
+    expect(toAccountCardModel(marked, NOW + 4 * SECOND, UTC).refreshing).toBe(
+      'Refreshing… (started just now)',
+    );
+    const finished = applyRefreshActivityFinished(started.state, {
+      refresh_id: 'unattended-3',
+      account_id: WORK_A,
+      outcome: 'ok',
+      collector: 'browser_page',
+      windows: 2,
+      now_ms: NOW + 5 * SECOND,
+      trigger: 'stale',
+    });
+    expect(finished.state.accounts[0]!.refreshing).toBeUndefined();
+    expect(toAccountCardModel(finished.state.accounts[0]!, NOW, UTC).refreshing).toBeNull();
+    // An operator's refresh (no trigger) is marked as manual.
+    const manual = applyRefreshActivityStarted(state(), {
+      refresh_id: 'r-1',
+      account_id: WORK_A,
+      now_ms: NOW,
+    });
+    expect(manual.state.accounts[0]!.refreshing?.trigger).toBe('manual');
+    // An account the list does not hold is not applied (the page re-reads).
+    expect(
+      applyRefreshActivityStarted(state(), {
+        refresh_id: 'r-2',
+        account_id: 'claude:unknown',
+        now_ms: NOW,
+      }).applied,
+    ).toBe(false);
+  });
+
+  it('keeps the mark until the last of two overlapping refreshes of the account finishes', () => {
+    // An operator's refresh (r-1) and the daemon's stale turn (unattended-7)
+    // of the same account overlap; the stale turn ends first.
+    const manual = applyRefreshActivityStarted(state(), {
+      refresh_id: 'r-1',
+      account_id: WORK_A,
+      now_ms: NOW,
+    }).state;
+    const both = applyRefreshActivityStarted(manual, {
+      refresh_id: 'unattended-7',
+      account_id: WORK_A,
+      now_ms: NOW + 2 * SECOND,
+      trigger: 'stale',
+      collector: 'anthropic.oauth_usage',
+    }).state;
+    const staleDone = applyRefreshActivityFinished(both, {
+      refresh_id: 'unattended-7',
+      account_id: WORK_A,
+      outcome: 'error',
+      collector: 'anthropic.oauth_usage',
+      windows: 0,
+      now_ms: NOW + 3 * SECOND,
+      trigger: 'stale',
+    });
+    expect(staleDone.applied).toBe(true);
+    expect(staleDone.state.accounts[0]!.refreshing?.started_at_ms).toBe(NOW);
+    expect(toAccountCardModel(staleDone.state.accounts[0]!, NOW + 4 * SECOND, UTC).refreshing).toBe(
+      'Refreshing… (started just now)',
+    );
+    // The operator's refresh ends: the mark goes, and nothing stays open.
+    const allDone = applyRefreshActivityFinished(staleDone.state, {
+      refresh_id: 'r-1',
+      account_id: WORK_A,
+      outcome: 'ok',
+      collector: 'browser_page',
+      windows: 2,
+      now_ms: NOW + 9 * SECOND,
+    }).state;
+    expect(allDone.accounts[0]!.refreshing).toBeUndefined();
+    expect(allDone.refreshRuns?.[WORK_A]).toBeUndefined();
+    // Finishing the earlier run first moves the mark to the later run's start.
+    const earlyDone = applyRefreshActivityFinished(both, {
+      refresh_id: 'r-1',
+      account_id: WORK_A,
+      outcome: 'ok',
+      windows: 2,
+      now_ms: NOW + 3 * SECOND,
+    }).state;
+    expect(earlyDone.accounts[0]!.refreshing?.started_at_ms).toBe(NOW + 2 * SECOND);
+    // A finish this page never saw start (the list's mark, from before the
+    // page opened) still clears it when no other run is open.
+    const listed = stateFromList(
+      {
+        now_ms: NOW,
+        accounts: [
+          account(WORK_A, {
+            refreshing: { started_at_ms: NOW - SECOND, trigger: 'stale' },
+          }),
+        ],
+      },
+      NOW,
+    );
+    expect(
+      applyRefreshActivityFinished(listed, {
+        refresh_id: 'unattended-1',
+        account_id: WORK_A,
+        outcome: 'ok',
+        windows: 1,
+        now_ms: NOW,
+        trigger: 'stale',
+      }).state.accounts[0]!.refreshing,
+    ).toBeUndefined();
+  });
+
+  it('applies refresh_recorded and shows which path served and why it fell back', () => {
+    const recorded = applyRefreshRecorded(
+      state(),
+      { account_id: WORK_A, last_refresh: fellBack, last_fallback: fellBack, now_ms: NOW },
+      NOW,
+    );
+    expect(recorded.applied).toBe(true);
+    const card = toAccountCardModel(recorded.state.accounts[0]!, NOW, UTC);
+    expect(card.lastRefresh).toMatchObject({
+      text: 'Last refresh 2m ago via browser, after provider API: error (status_5xx)',
+      tone: 'ok',
+      source: 'browser',
+      servedBy: 'browser_page',
+      fellBack: true,
+      trigger: 'stale',
+    });
+    expect(card.lastRefresh?.attempts).toEqual([
+      {
+        collector: 'anthropic.oauth_usage',
+        sourceLabel: 'provider API',
+        outcomeLabel: 'error',
+        errorCode: 'status_5xx',
+        called: true,
+      },
+      {
+        collector: 'browser_page',
+        sourceLabel: 'browser',
+        outcomeLabel: 'ok',
+        errorCode: null,
+        called: true,
+      },
+    ]);
+    // The last refresh is the fallback itself: not repeated.
+    expect(card.lastFallback).toBeNull();
+
+    // A later refresh that did not fall back: the earlier fallback stays.
+    const later = applyRefreshRecorded(
+      recorded.state,
+      { account_id: WORK_A, last_refresh: direct, last_fallback: fellBack, now_ms: NOW },
+      NOW,
+    );
+    const card2 = toAccountCardModel(later.state.accounts[0]!, NOW, UTC);
+    expect(card2.lastRefresh?.text).toBe('Last refresh 10s ago via provider API');
+    expect(card2.lastRefresh?.fellBack).toBe(false);
+    expect(card2.lastFallback?.text).toBe(
+      'Last fallback 2m ago via browser, after provider API: error (status_5xx)',
+    );
+  });
+
+  it('says when no path served, and names a path passed over', () => {
+    const none: AccountLastRefresh = {
+      finished_at_ms: NOW - HOUR,
+      trigger: 'stale',
+      outcome: 'drift',
+      windows: 0,
+      fell_back: true,
+      attempts: [
+        {
+          collector: 'anthropic.oauth_usage',
+          source: 'provider_api',
+          outcome: 'throttled',
+          called: false,
+        },
+        { collector: 'browser_page', source: 'browser_page', outcome: 'drift', called: true },
+      ],
+    };
+    const card = toAccountCardModel(account(WORK_A, { last_refresh: none }), NOW, UTC);
+    expect(card.lastRefresh).toMatchObject({
+      text:
+        'Last refresh 1h ago: no path served (provider API: provider throttled, passed over; ' +
+        'browser: drift)',
+      tone: 'warning',
+      source: null,
+      servedBy: null,
+    });
+  });
+
+  it('copies only whitelisted fields of a record', () => {
+    const leaky = {
+      ...fellBack,
+      token: 'sk-ant-oat01-LEAK',
+      attempts: [{ ...fellBack.attempts[0]!, message: 'Bearer sk-ant-oat01-LEAK' }],
+    } as unknown as AccountLastRefresh;
+    const card = toAccountCardModel(account(WORK_A, { last_refresh: leaky }), NOW, UTC);
+    expect(JSON.stringify(card)).not.toContain('LEAK');
+  });
+
+  it('shows no record without one (a server, or before any refresh)', () => {
+    const card = toAccountCardModel(account(WORK_A), NOW, UTC);
+    expect(card.lastRefresh).toBeNull();
+    expect(card.lastFallback).toBeNull();
   });
 });

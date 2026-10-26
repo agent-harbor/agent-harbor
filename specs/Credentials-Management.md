@@ -32,9 +32,11 @@ projection**. The credential _lifecycle-automation_ initiative builds on it:
   [RLP-AREQ1](Remote-LLM-Proxy.md#rlp-areq1-every-agent-ah-launches-is-covered) requires credential
   management, account selection and rollover for every provider and agent `ah` launches; the
   [coverage audit](Remote-LLM-Proxy-Coverage.md) lists the gaps.
-- [Vault-Account-Registry.md](Vault-Account-Registry.md) — the proposed design that makes the
+- [Vault-Account-Registry.md](Vault-Account-Registry.md) — the approved design that makes the
   vault the one registry of every account, held logins included
-  ([§ Vault Account Registry](#vault-account-registry), `VAR-AREQ1`).
+  ([§ Vault Account Registry](#vault-account-registry), `VAR-AREQ1`), and its proposed revision
+  [Vault-Account-Credentials.md](Vault-Account-Credentials.md), which lists each account with the
+  credentials minted in it so several devices can use one account (`VAR-AREQ2`).
 - [Account-Selection-Test-Strategy.md](Account-Selection-Test-Strategy.md) - the proposed test strategy for
   the account-selection algorithms (simulator, oracles, properties, scenario catalog, mutation gate).
 - **Canonical per-agent detail** (each agent's native credential files, auth modes, headless token)
@@ -582,23 +584,35 @@ proxy. OpenCode and Amp keep the caller's HOME and configuration; only the
 credential is the account's.
 
 agy reads its login only under `$HOME/.gemini` (its CLI stack's
-`antigravity-cli/antigravity-oauth-token` and its login and language-server
+`<data root>/antigravity-oauth-token` and its login and language-server
 stack's `jetski-standalone-oauth-token`; neither follows `GEMINI_DIR`, and
-agy 1.3.5 has no other variable or flag for them, checked by running it) and
-from the OS keyring (service `gemini`, account `antigravity`), which it
-prefers to both files. So a host-home agy launch with a stored account runs
+agy 1.3.5 has no other variable for them, checked by running it) and from
+the OS keyring (service `gemini`, account `antigravity`), which it prefers to
+both files. The CLI stack's data root is `antigravity-cli` unless agy's
+`--app_data_dir` names another: wrappers pass `--app_data_dir=antigravity`
+to share the Antigravity app's conversations (the dotfiles `ai` does), and
+agy 1.3.5 then reads its login from `~/.gemini/antigravity/` and asks for a
+browser sign-in when only `antigravity-cli` holds it (measured with a real
+stored account, HL13). So a host-home agy launch with a stored account runs
 with a `HOME` of its own, `home/` inside the account's projection directory,
 that mirrors the caller's: every entry of the caller's HOME is a symbolic
 link to it, except `.gemini`, which is a real directory linking every entry
-of the caller's `~/.gemini` (and of its `cache`, `antigravity-cli` and
-`antigravity-cli/cache`) except the two token files, which hold the account
-(0600), and agy's two keyring-unavailable markers, which are fresh, so agy
-neither reads nor writes the keyring. The launcher refreshes the markers
+of the caller's `~/.gemini` (and of its `cache` and of each data root
+`antigravity-cli`, `antigravity` and `antigravity-ide` and its `cache`)
+except the token files, which hold the account (0600: the login stack's and
+the CLI stack's in each of those data roots), the keyring-unavailable
+markers (the login stack's and each data root's), which are fresh, so agy
+neither reads nor writes the keyring. Another `--app_data_dir` is refused
+for a one-shot launch
+([direct-launchers.md § One-shot launches fail fast](CLI/direct-launchers.md#one-shot-launches-fail-fast)).
+A host-home agy launch, with or without an account, gets no settings or
+onboarding state from Agent Harbor: agy runs with the caller's own
+([3rd-Party-Agents/AntiGravity.md](3rd-Party-Agents/AntiGravity.md)). The launcher refreshes the markers
 every ten minutes while it waits for agy. agy and the commands it runs see
 the caller's files through the links. Nothing is written to the caller's agy
 login: its token files and its keyring entry. When the last launch using the
 directory ends, what agy created in the mirror's real directories (new
-entries of HOME, of `~/.gemini` and of `~/.gemini/antigravity-cli`, such as
+entries of HOME, of `~/.gemini` and of its data roots, such as
 conversation state; not caches) is moved into the caller's HOME, where an
 agy without an account would have written it, and an entry the caller's
 HOME has gained meanwhile is kept as the caller's. A token agy rotated is
@@ -1105,26 +1119,46 @@ tests in [`crates/ah-cli/tests/agent_launch_developer_caches.rs`](../crates/ah-c
 
 ## Vault Account Registry
 
-☐ Proposed, 2026-10-26. The design, decisions Q67-Q79, the migration of the
-current deployment and the open questions are in
-[Vault-Account-Registry.md](Vault-Account-Registry.md); nothing is implemented.
+☐ Approved, 2026-10-26 (commit `bd53ba150`); nothing is implemented except
+adoption (Q80). The design, decisions Q67-Q79, the migration of the current
+deployment and the resolved open questions are in
+[Vault-Account-Registry.md](Vault-Account-Registry.md). ☐ Proposed revision,
+2026-10-26, awaiting the operator: accounts and the credentials minted in them
+are separate records, so one account can be used on several devices at once
+([Vault-Account-Credentials.md](Vault-Account-Credentials.md), decisions
+Q81-Q92, `VAR-AREQ2`).
 
-### Authoritative Requirements (`VAR-AREQ1`)
+### Authoritative Requirements (`VAR-AREQ1`, `VAR-AREQ2`)
 
-Stated by the operator on 2026-10-26. The wording below awaits the operator's
-confirmation together with the design. It changes only by the operator's
+Stated by the operator on 2026-10-26. They change only by the operator's
 decision
 ([Spec-Driven-Development.md § Authoritative Requirements vs. Design](../ah-lib/guides/Spec-Driven-Development.md#authoritative-requirements-vs-design)).
 
 #### VAR-AREQ1: Every account the fleet uses is managed and observed in the vault
 
+_Approved 2026-10-26 (commit `bd53ba150`)._
+
+> **Revision 2026-10-26, awaiting the operator's re-approval.** The outcome
+> is unchanged. One phrase changes, because an account can now have several
+> credentials, each with its own holder
+> ([Vault-Account-Credentials.md](Vault-Account-Credentials.md)), so "which
+> device holds its secret" no longer names one device:
+>
+> - Approved: "and for each one which device holds its secret, whether it is
+>   active or retired"
+> - Proposed: "and for each one its credentials and which device holds each
+>   one's secret, whether it is active or retired"
+>
+> Nothing else in this areq changes: "single-holder login" still names each
+> rotating sign-in, which is now one credential.
+
 From any enrolled device of a vault, the operator sees every account the fleet
 uses, including single-holder logins and the logins the remote LLM proxy
-holds, and for each one which device holds its secret, whether it is active or
-retired, its plan, and its limits and their state. From any enrolled device
-the operator can add, retire and remove an account. The secret of a
-single-holder login stays on its holder and is never distributed to another
-device; only a handover to a new holder moves it.
+holds, and for each one its credentials and which device holds each one's
+secret, whether it is active or retired, its plan, and its limits and their
+state. From any enrolled device the operator can add, retire and remove an
+account. The secret of a single-holder login stays on its holder and is never
+distributed to another device; only a handover to a new holder moves it.
 
 - _Non-negotiable constraint:_ the vault is that one place. A host-local
   registry may keep a copy of what the vault lists, but no host keeps, beyond
@@ -1140,6 +1174,36 @@ device; only a handover to a new holder moves it.
   token of a single-holder login, except a handover addressed to its next
   holder; and no device's registry lists an account the third device does not
   ([Vault-Account-Registry.md § Verification](Vault-Account-Registry.md#verification)).
+
+#### VAR-AREQ2: One account can be used on several devices at once
+
+_Stated 2026-10-26; proposed wording, awaiting the operator's confirmation._
+The operator's statement is quoted under _Rationale_; the outcome is the first
+paragraph, and the means the operator named (a credential minted per device)
+is recorded as a non-negotiable constraint.
+
+An account the operator uses on several devices (workstations, the remote LLM
+proxy host) can be used on all of them at the same time, without one device's
+use breaking another's sign-in. The account is listed once, with its plan and
+limits, and every credential minted in it is listed under it.
+
+- _Non-negotiable constraint:_ a device whose agent or client needs a
+  credential file of the account gets a credential minted for it in that
+  account, so no non-reusable credential (a rotating token family) is ever
+  used by two devices. Serving the account from the remote LLM proxy is one
+  way to use it from several devices, not the only one.
+- _Rationale:_ the operator: "we need to discriminate between accounts and
+  non-reusable credentials minted in a particular account. It's possible to
+  use the same account on multiple computers and our system should allow for
+  this by minting multiple credential files when the third-party agent/client
+  needs them." A provider counts usage per account and rotates tokens per
+  sign-in.
+- _Observed:_ two workstations and the proxy custodian use one account
+  concurrently, each with a credential of its own; the simulated provider
+  receives no refresh token from two devices and detects no reuse; every
+  device lists one account with three credentials; a limit reached through
+  one credential stops new work on the account on every device
+  ([Vault-Account-Credentials-Migration.md § Verification](Vault-Account-Credentials-Migration.md#verification)).
 
 It complements
 [CRED-AREQ1](Credential-Automation.md#cred-areq1-fleet-wide-visibility-of-credentials-sessions-and-factors)
@@ -5233,6 +5297,12 @@ As of 2026-05-22, credential selection has four runtime layers:
      and returns a retry-inducing response only for agent versions proven to re-read that helper.
    - **Fail closed**: Agent Harbor records the fault and surfaces a typed halt because no compatible
      or policy-permitted recovery path is known.
+
+   Which of these each agent and version supports is measured with the agent's vanilla
+   configuration, and the proposed in-agent shim that switches a session through the agent's own
+   login handling is specified, in
+   [3rd-Party-Agents/Credential-Switching.md](3rd-Party-Agents/Credential-Switching.md)
+   (ACS-AREQ1).
 
 As of 2026-05-21, account-backed proxy sessions also carry a dynamic credential source pointing at
 the resolved Agent Harbor credentials storage directory. The proxy still seeds the session with the

@@ -1445,7 +1445,12 @@ fn linux_sandbox_agentharborfs_interpose_static_binary_and_exec_go_through_the_b
     let ah = ah_binary_path();
     let workspace = fresh_git_workspace();
     let ws_path = workspace.path();
-    std::fs::copy(&static_writer, ws_path.join("static-writer")).expect("stage the static binary");
+    // Staged with the race-free helper rather than `fs::copy`, whose write
+    // descriptor a process another test thread spawns meanwhile could inherit,
+    // making the exec of `./static-writer` below fail with ETXTBSY.
+    let static_writer_binary = std::fs::read(&static_writer).expect("read the static binary");
+    ah_test_process_tree::write_executable(ws_path.join("static-writer"), static_writer_binary)
+        .expect("stage the static binary");
     let _ = std::fs::remove_dir_all(test_interpose_runtime_dir());
 
     let bash_cmd = "\

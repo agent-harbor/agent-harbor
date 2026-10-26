@@ -359,7 +359,9 @@ mod tests {
 
     /// Verifies detection functions handle empty or unset environment gracefully.
     #[test]
+    #[serial_test::serial(env)]
     fn test_detect_empty_environment() {
+        let _env = crate::test_env::EnvSnapshot::take();
         // Use a temporary environment to avoid affecting other tests
         // We can't easily clear the global environment in tests, so we'll test
         // with a controlled setup that checks individual functions instead
@@ -382,7 +384,9 @@ mod tests {
 
     /// Verifies tmux detection via TMUX and TMUX_PANE environment variables.
     #[test]
+    #[serial_test::serial(env)]
     fn test_detect_tmux() {
+        let _env = crate::test_env::EnvSnapshot::take();
         // Save original values
         let original_tmux = std::env::var("TMUX").ok();
         let original_tmux_pane = std::env::var("TMUX_PANE").ok();
@@ -410,7 +414,9 @@ mod tests {
 
     /// Verifies zellij detection via ZELLIJ and ZELLIJ_SESSION_NAME variables.
     #[test]
+    #[serial_test::serial(env)]
     fn test_detect_zellij() {
+        let _env = crate::test_env::EnvSnapshot::take();
         // Save original values
         let original_zellij = std::env::var("ZELLIJ").ok();
         let original_zellij_session = std::env::var("ZELLIJ_SESSION_NAME").ok();
@@ -438,7 +444,9 @@ mod tests {
 
     /// Verifies kitty terminal detection via KITTY_PID and TERM variables.
     #[test]
+    #[serial_test::serial(env)]
     fn test_detect_kitty() {
+        let _env = crate::test_env::EnvSnapshot::take();
         // Save original values
         let original_kitty_pid = std::env::var("KITTY_PID").ok();
         let original_term = std::env::var("TERM").ok();
@@ -468,7 +476,9 @@ mod tests {
 
     /// Verifies Emacs detection via the INSIDE_EMACS environment variable.
     #[test]
+    #[serial_test::serial(env)]
     fn test_detect_emacs() {
+        let _env = crate::test_env::EnvSnapshot::take();
         // Save original values
         let original_inside_emacs = std::env::var("INSIDE_EMACS").ok();
 
@@ -485,7 +495,9 @@ mod tests {
 
     /// Verifies Neovim detection via VIMRUNTIME and NVIM environment variables.
     #[test]
+    #[serial_test::serial(env)]
     fn test_detect_neovim() {
+        let _env = crate::test_env::EnvSnapshot::take();
         // Save original values
         let original_vimruntime = std::env::var("VIMRUNTIME").ok();
         let original_nvim = std::env::var("NVIM").ok();
@@ -519,7 +531,9 @@ mod tests {
 
     /// Verifies iTerm2 detection via TERM_PROGRAM and ITERM_SESSION_ID variables.
     #[test]
+    #[serial_test::serial(env)]
     fn test_detect_iterm2() {
+        let _env = crate::test_env::EnvSnapshot::take();
         // Save original values
         let original_term_program = std::env::var("TERM_PROGRAM").ok();
         let original_iterm_session_id = std::env::var("ITERM_SESSION_ID").ok();
@@ -564,8 +578,10 @@ mod tests {
 
     /// Verifies Vim detection distinguishes Vim from Neovim via VIMRUNTIME.
     #[test]
+    #[serial_test::serial(env)]
     #[serial_test::file_serial]
     fn test_detect_vim() {
+        let _env = crate::test_env::EnvSnapshot::take();
         // Save original values
         let original_vimruntime = std::env::var("VIMRUNTIME").ok();
 
@@ -587,8 +603,10 @@ mod tests {
 
     /// Verifies correct ordering when multiple terminal environments are detected.
     #[test]
+    #[serial_test::serial(env)]
     #[serial_test::file_serial]
     fn test_wrapping_order() {
+        let _env = crate::test_env::EnvSnapshot::take();
         // Save original values
         let original_kitty_pid = std::env::var("KITTY_PID").ok();
         let original_kitty_window_id = std::env::var("KITTY_WINDOW_ID").ok();

@@ -733,14 +733,13 @@ mod tests {
     #[tokio::test]
     #[serial_test::parallel(env)]
     async fn security_cli_backend_parses_found_missing_and_failure() {
-        use std::os::unix::fs::PermissionsExt as _;
         let dir = tempfile::tempdir().expect("tempdir");
         let args_log = dir.path().join("args.log");
         let mode_file = dir.path().join("mode");
         let script = dir.path().join("security");
         // The fake answers according to the mode file and records its
         // argument vector so the test can check what was asked.
-        std::fs::write(
+        ah_test_process_tree::write_executable(
             &script,
             format!(
                 "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\n\
@@ -755,8 +754,6 @@ mod tests {
             ),
         )
         .expect("write fake security");
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
-            .expect("chmod fake security");
         let backend = SecurityCli::with_program(&script);
 
         let run = |mode: &'static str| {

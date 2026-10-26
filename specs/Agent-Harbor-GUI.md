@@ -247,6 +247,17 @@ GUI-specific webui settings (stored in electron-store):
 | `webui.restartOnCrash`     | boolean | true    | Auto-restart on unexpected exit (if we spawned it) |
 | `webui.maxRestartAttempts` | number  | 3       | Max restart attempts before giving up              |
 
+Desktop-app settings that are not about the webui subprocess are in the `gui` section of the
+same store:
+
+| Setting                          | Type     | Default | Description                                                                                                                                                                                                 |
+| -------------------------------- | -------- | ------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `gui.accountLimitsNotifications` | boolean  | false   | Notify when a pinned account becomes available again or one of its windows crosses 90 % ([Account-Limits-Dashboard.md](Account-Limits-Dashboard.md) § Electron app). A value of another type reads as false |
+| `gui.pinnedAccounts`             | string[] | `[]`    | The pinned accounts, by dashboard account id (`<agent>:<name>`)                                                                                                                                             |
+
+A change made through the app takes effect at once; an edit of the settings file while the app
+runs is read at its next start.
+
 Note: Port configuration has been removed from GUI settings. Port discovery is now handled
 entirely by `ah webui` which writes the chosen port to the PID file.
 
@@ -376,6 +387,13 @@ The hover tooltip reflects the current snapshot:
 - No target configured: `Agent Harbor — 3 active · 1.2k tok/s` (the % suffix is omitted)
 
 The right-click menu is unchanged from the WebUI-status menu (Show Window / Start–Stop WebUI / Quit).
+
+Tier 1's menu (`crates/ah-background/src/tray.rs`) lists New Task… and New Chat…, then the
+feedback requests and fleet machines the daemon reports, then "Account limits" (the app on its
+account limits dashboard, through `agent-harbor://account-limits`;
+[Account-Limits-Dashboard.md](Account-Limits-Dashboard.md) § Electron app), "Open Agent Harbor"
+and "Quit Agent Harbor". The app's application menu has the same "Account limits" entry at the
+top of its View menu.
 
 The legacy WebUI-status icon (shown while the WebUI subprocess is starting / errored / stopped) remains a template image so the menu bar still adapts to light/dark appearance during that phase. Once the WebUI is ready and the activity feed kicks in, the activity icon takes over with the platform-specific rendering described in the table above.
 

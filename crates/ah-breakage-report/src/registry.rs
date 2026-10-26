@@ -282,6 +282,27 @@ pub const ACCOUNT_LIMITS: SubsystemSpec = SubsystemSpec {
             collection_paths: PROXY_HEADER_PATHS,
             variants: &[],
         },
+        // Milestone AL20: DeepSeek's and the Kimi platform's balances and
+        // Z.ai's Coding Plan quota (`UsageEndpoint::DeepSeekBalance`,
+        // `MoonshotBalance`, `ZaiQuotaLimit`). Appended, server first.
+        SurfaceSpec {
+            id: "deepseek.balance",
+            provider: "deepseek",
+            collection_paths: USAGE_BODY_PATHS,
+            variants: &["v1"],
+        },
+        SurfaceSpec {
+            id: "moonshot.balance",
+            provider: "moonshot",
+            collection_paths: USAGE_BODY_PATHS,
+            variants: &["v1"],
+        },
+        SurfaceSpec {
+            id: "zai.quota_limit",
+            provider: "zai",
+            collection_paths: USAGE_BODY_PATHS,
+            variants: &["v1"],
+        },
     ],
 };
 

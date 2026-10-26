@@ -1,7 +1,7 @@
 ---
 title: Fleet Session Archive — Importing Native Sessions into the Central Server
 status: Draft
-last_updated: 2026-10-25
+last_updated: 2026-10-26
 ---
 
 # Fleet Session Archive: Importing Native Sessions into the Central Server
@@ -46,7 +46,7 @@ so the body is in the session that opened the PR.
 | Server: full-content session index and `GET /api/v1/search/sessions`   | ☐      | Planned (FSA5)                                              |
 | Bulk and incremental import from a host (`ah session import --upload`) | ☐      | Planned (FSA6)                                              |
 | Resume an archived session on any executor (`resume-ahr`)              | ✓      | FSA7: this machine or an enrolled executor; see §5          |
-| Resume a native session in place on the executor that holds it         | ☐      | Planned (FSA7b)                                             |
+| Resume a native session in place on the executor that holds it         | ✓      | FSA7b: `--native <agent>:<id> --executor <e>`; see §5       |
 | Fleet backfill and periodic import                                     | ☐      | Planned (FSA8)                                              |
 
 Plan: [2026-10-21-Fleet-Session-Archive.milestones.org](../milestones/2026-10-21-Fleet-Session-Archive.milestones.org).
@@ -575,6 +575,14 @@ for each session file:
       `session_id` and `recorded_at`. Each line is written in one append,
       under an advisory lock. The import skips a session whose
       `(agent, native_session_id)` or canonical path is listed there.
+      A transcript followed for an in-place resume of a native session
+      (§5, "Native session in place") is not listed: only the turns
+      appended during the resume were recorded, and its earlier history
+      reaches the server only through the import. A transcript that the
+      launcher installed from an archived recording (§5, "Archived
+      session on any executor") is listed, since all of it is on the server
+      already. The launcher says which of the two it names when it passes
+      `--follow-native-session`.
     - The recording itself cannot serve: `ah agent record` lowers the
       native session header, which holds the native session id, to no
       `SessionEvent` (`fusion_feed_from_session_file_event` in
@@ -742,8 +750,9 @@ session.
        the durable command queue. It is a launch: its command identity is
        the placement's, and the executor journals it before anything runs,
        so a redelivery answers the first run's result and never runs the
-       agent twice. FSA7b adds `ResumeSource::Native` for the in-place
-       resume, on the same request and plumbing.
+       agent twice. FSA7b added `ResumeSource::Native` for the in-place
+       resume ("Native session in place" below), on the same request and
+       plumbing.
     3. On `e` (`archived_resume_executor.rs`): the agent must be one of the
        two `native` agents with its binary on `e`'s `PATH`, else
        `resume_agent_unavailable`. `e` asks its hub, over its SVID-authenticated
@@ -786,14 +795,142 @@ session.
     `structured_context` agent (goose, opencode, Gemini CLI, Qwen Code, Grok
     Build) it writes the agent's session file to `--output` and launches
     nothing. `ah session resume --agent` takes only the two `native` agents.
-- **Native session in place:** `ah session resume --native <agent>:<native-id> --executor <e>`.
-  It asks executor `e` over the enrollment control channel to run the
-  agent's own resume (`claude --resume`, `codex resume`) in the session's
-  cwd, wrapped in `ah agent record`. This is Federated-Session-Search.md
-  §7.1. The channel is the server-to-executor RPC protocol of
-  `ah-executor-control-proto` (`PullRpcRequest`); FSA7b adds a
-  `ResumeSource::Native` to the `ResumeAgent` request FSA7 built for the
-  archived resume, and reuses its placement, dispatch and outcome.
+- **Native session in place:**
+  `ah session resume --native <agent>:<native-id> --executor <e> --non-interactive --message <turn>`,
+  where `<agent>` is `claude-code` or `codex`. It resumes a native session
+  that Agent Harbor never recorded, on the enrolled executor `e` whose
+  store holds it: the agent's own resume (`claude --resume`,
+  `codex resume`) runs in the session's recorded working directory,
+  wrapped in `ah agent record`, and the transcript grows where it is. This
+  is Federated-Session-Search.md §7.1. It reuses the plumbing of
+  "Executor targeting" above. Built in FSA7b:
+  1. **Place.** `POST /api/v1/native-sessions/resume` (`executor`, `agent`,
+     `native_session_id`, `prompt`, optional `continuation_id`) places a
+     continuation on `e` as step 1 of "Executor targeting" does: its row,
+     launch parameters and assignment in one signed tenant transaction, a
+     repeated `continuation_id` answering the same continuation, `503` from
+     any server but a single-user hub with BYO executors. `e` must be one of
+     the caller's connected executors and advertise `sessions.resume`,
+     `Available`, with `native` in its `sources`. An executor built before
+     FSA7b advertises `["archived"]` only, so it is refused up front: `409`
+     names `e` and the unmet capability, and nothing is created. The native
+     id must be a lower-case hyphenated UUID, the form both agents' stores
+     use (`400` otherwise), so it never names a path.
+  2. **What it continues.** The hub holds no session that the run continues,
+     so the continuation's `continuesFrom` is empty. It names its source in
+     the label `agentHarbor.continuation.nativeSource`
+     (`<agent>:<native-id>`), set at placement, and it belongs to the
+     caller's selected team (none: organization-level), as any new session
+     does. An imported copy of the same native session (§3) is not linked:
+     the import's key names the importing machine, which need not be `e`.
+  3. **Send.** The job sends `e` a `ResumeAgent` whose source is
+     `ResumeSource::Native { native_session_id }`, with no `cwd`: the session
+     resumes in its own. The executor records the command in its journal
+     before it runs, as for the archived resume, so a redelivery never runs
+     the agent twice.
+  4. **On `e`** (`native_resume_executor.rs`). The agent and its binary are
+     checked as in step 3 of "Executor targeting"
+     (`resume_agent_unavailable`). Then:
+     - **Locate.** The session is looked up in the agent's store as the
+       executor daemon's environment names it: `$CLAUDE_CONFIG_DIR` (else
+       `~/.claude`) `projects/<any project>/<id>.jsonl`, or `$CODEX_HOME`
+       (else `~/.codex`) `sessions/**/rollout-*-<id>.jsonl`; archived Codex
+       threads (`archived_sessions/`) are not resumed. When there is none,
+       the refusal is `resume_source_not_found`, naming the id, the agent,
+       `e` and the store. More than one is `resume_source_unusable`. The
+       transcript must be a regular file with one link, inside the store
+       once every link in its path is resolved; a symbolic link, a hard
+       link or a path that leads out of the store is
+       `resume_source_unusable`, because the agent would append to a file
+       that another name, or another store, shares.
+     - **Read.** The transcript is read as `ah session-file inspect` reads
+       it. It must declare this session id and a working directory (the
+       first one it records), and a Claude Code transcript must lie in that
+       directory's project, where `claude --resume` looks for it; otherwise
+       `resume_source_unusable`. The directory is checked like an
+       `ExecuteAgent` `cwd`: inside the roots `e` serves (`path_refused`),
+       existing (`resume_source_unusable`) and run as the daemon's own
+       account (`resume_unsupported` otherwise).
+     - **Ownership.** `e` takes its own exclusive lease on the session,
+       `$AH_HOME/native-resume-locks/<agent>-<id>.lock`, and holds it for
+       the whole run, so a second resume of the session on `e` is refused.
+       Then a session that a live process owns is refused with
+       `resume_source_in_use`, naming the evidence (below). Both refusals
+       are terminal: the gateway does not redeliver them, and the caller
+       asks again once the owner has ended.
+     - **Run.** One non-interactive turn of the agent's own resume
+       (`claude -p --resume <id> <turn>`, `codex exec resume <id> <turn>`)
+       runs in that directory under `ah agent record --headless`, with
+       `--follow-native-session <transcript>`. The recorder follows the
+       transcript from its length at launch, so the continuation's
+       recording holds the new turns only, not the history that was
+       already there. Nothing is installed or copied: the session keeps its
+       id, and the agent appends the turn to the transcript it resumed.
+     - **Upload.** `e` uploads the continuation's recording with its
+       recording credential for the continuation. That credential reads no
+       recording on the hub, because the continuation continues no session
+       there.
+
+  5. **Outcome.** As in step 4 of "Executor targeting": the status, and the
+     `agentHarbor.continuation.*` labels, whose `nativeSessionId` is the
+     resumed session's own id. The CLI follows the continuation and prints
+     them. It refuses `--cwd`, `--allow-missing-cwd`, `--target-version`,
+     `--no-launch` and agent arguments, each with why, and it refuses
+     `--native` without an enrolled executor. That form, a native session
+     of the machine that runs the command resumed through its local
+     daemon, was never part of FSA7b: Federated-Session-Search.md §7.1
+     assigns it, with resuming a native session chosen from a search hit,
+     to that plan's milestone M5.
+  - **Owned by a live process.** Nothing an agent writes says that a session
+    has ended, so ownership is decided from evidence. The checks run in this
+    order, and the first that holds decides
+    (`ah_agents::native_session_owner`):
+    1. **Claude Code's live-session registry.** A running Claude Code keeps
+       `$CLAUDE_CONFIG_DIR/sessions/<pid>.json`, which records `pid`,
+       `sessionId` (for a `--resume` run, the resumed session), `procStart`
+       and `pidDomain`. It removes the file when it exits. This was observed
+       in 2.1.272 and 2.1.300, for interactive and `-p` runs alike. An entry naming the
+       session counts when its process is live: a process with that pid
+       exists, and on Linux its start time (`/proc/<pid>/stat` field 22)
+       equals `procStart`, so a pid reused after the agent exited does not
+       count. When `/proc` does not show the process (a `hidepid` mount),
+       its start time cannot be compared, and a pid that exists counts. An
+       entry whose `pidDomain` is not this host's cannot be checked
+       here and counts as live; on Linux the domain is
+       `linux:<machine-id>:pid:[<namespace>]`. Another machine sharing the
+       home, or another PID namespace, writes such an entry. The refusal
+       names the entry, so that an operator can remove a stale one.
+    2. **Codex's thread writer lock.** Codex (observed in 0.154 and 0.162) holds an exclusive
+       `flock` on `$CODEX_HOME/thread-writer-locks/<thread>.lock` while it
+       writes the thread. The check opens the file read-only (never creating
+       it) and asks for a shared lock without waiting. If the lock is
+       refused, the thread is owned. If it is granted, the lock is released
+       at once.
+    3. **An open descriptor** (Linux). A process that the executor's account
+       may inspect holds the transcript open (`/proc/<pid>/fd`; the link
+       target is matched, then the device and inode). Codex keeps its
+       rollout open while it runs.
+    4. **A recent write.** The transcript was modified less than 60 s ago,
+       the quiet period of §3 "Exclusions". This rule catches a writer that
+       the others cannot see: another host, a hidden PID namespace, a
+       platform without `/proc`.
+
+    Evidence that cannot be read, such as a malformed registry entry or
+    another account's `/proc` entries, proves nothing and is skipped. Every
+    check is read-only on the agent's store. The check is a snapshot taken
+    before the launch: the lease keeps out a second Agent Harbor resume, but
+    an agent started by hand between the check and the launch is not seen.
+
+  - **Import of a resumed session.** The transcript that grew in place is
+    still a native session file. A later import (FSA6) finds it grown and
+    appends the new turns to its imported copy. Those turns are then on the
+    server twice, once in the continuation's recording and once in the
+    imported session: a duplicate, never a loss. For the same reason the
+    recorder's ledger of §3 "Exclusions" leaves out a transcript that it
+    follows for an in-place resume: listing it would exclude the whole
+    session from the import, and its history before the resume was never
+    recorded. That exception is stated in §3, so the ledger FSA6 builds
+    honours it; it adds nothing to FSA6 beyond §3.
 
 ## 6. Testing on real stores
 
@@ -1181,9 +1318,22 @@ names what does not exist yet and the milestone that builds it.
   `prepare_recorder_session_watcher_resuming` and `ResumedNativeSource` in
   `crates/ah-agents/src/session_watchers/recorder_ingest.rs`, `WatchStart` in
   `session_watchers/mod.rs`, and `--follow-native-session` of
-  `ah_tui::record::RecordArgs`. _Not there:_ `--native` (FSA7b), and the
-  archived resume on an executor whose sessions run as another account
-  (`resume_unsupported`).
+  `ah_tui::record::RecordArgs`. Native session in place (FSA7b):
+  `resume_native_session` in
+  `crates/ah-rest-server/src/handlers/session_continuation.rs` with
+  `NativeSessionResumeRequest` / `Response` and
+  `CONTINUATION_NATIVE_SOURCE_LABEL` in `recording.rs`;
+  `ResumeSource::Native`, `RESUME_SOURCE_NATIVE`,
+  `RESUME_SOURCE_NOT_FOUND_CODE` and `RESUME_SOURCE_IN_USE_CODE` in
+  `ah-executor-control-proto`; the executor side in
+  `crates/ah-cli/src/server/native_resume_executor.rs` (dispatched by
+  `archived_resume_executor::resume_agent_here`); the ownership check in
+  `crates/ah-agents/src/native_session_owner.rs`; the CLI's
+  `NativeSessionRef` and `resume_native_session` in
+  `crates/ah-cli/src/session_resume_archived.rs`. _Not there:_ the archived
+  or native resume on an executor whose sessions run as another account
+  (`resume_unsupported`), and `--native` on the machine that runs the
+  command.
 
 ## 8. Open Questions
 

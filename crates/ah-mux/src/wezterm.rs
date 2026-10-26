@@ -1490,6 +1490,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn transient_mux_connection_errors_are_retryable() {
         let log_path = private_runtime_test_log_path("transient_mux_connection_errors");
         std::fs::write(
@@ -1548,6 +1549,7 @@ mod tests {
     /// its own XDG runtime namespace.
     #[cfg(target_os = "linux")]
     #[test]
+    #[serial_test::parallel(env)]
     fn private_runtime_dirs_allow_concurrent_mux_servers() {
         use std::io::Write;
         use std::os::unix::fs::PermissionsExt;
@@ -1705,6 +1707,7 @@ mod tests {
 
     /// Verifies that id() returns "wezterm" for the multiplexer.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_wezterm_id() {
         // Only run this test if wezterm is available
         if let Ok(mux) = WezTermMultiplexer::new() {
@@ -1714,7 +1717,9 @@ mod tests {
 
     /// Verifies CLI connectivity to running WezTerm instance.
     #[test]
+    #[serial_test::serial(env)]
     fn test_cli_connectivity() {
+        let _env = crate::test_env::EnvSnapshot::take();
         if !ensure_wezterm_ready() {
             return;
         }
@@ -1725,6 +1730,7 @@ mod tests {
 
     /// Verifies JSON response parsing from WezTerm CLI commands.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_json_response() {
         let valid_json = r#"[{"pane_id": 1, "window_id": 1, "tab_id": 1}]"#;
         let result = WezTermMultiplexer::parse_json_response(valid_json.as_bytes());
@@ -1737,6 +1743,7 @@ mod tests {
 
     /// Verifies finding tab ID for a given pane ID from mock data.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_find_tab_for_pane_id() {
         // Test with mock JSON response that simulates actual WezTerm CLI output
         // WezTerm returns a flat array where each object is a pane with top-level fields
@@ -1804,6 +1811,7 @@ mod tests {
 
     /// Verifies that list_all_entities method is callable.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_list_all_entities() {
         if let Ok(mux) = WezTermMultiplexer::new() {
             // Verify that the new list_all_entities method exists and is callable
@@ -1817,6 +1825,7 @@ mod tests {
 
     /// Verifies is_available() reports WezTerm availability correctly.
     #[test]
+    #[serial_test::parallel(env)]
     #[serial_test::file_serial]
     fn test_wezterm_availability() {
         // Check if WezTerm is available
@@ -1830,8 +1839,10 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(env)]
     #[serial_test::file_serial]
     fn test_start_wezterm_instance() {
+        let _env = crate::test_env::EnvSnapshot::take();
         tracing::debug!("Testing start_test_wezterm function");
         if !ensure_wezterm_ready() {
             return;
@@ -1840,8 +1851,10 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(env)]
     #[serial_test::file_serial]
     fn test_open_tab_with_title_and_cwd() {
+        let _env = crate::test_env::EnvSnapshot::take();
         if !ensure_wezterm_ready() {
             return;
         }
@@ -1866,8 +1879,10 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(env)]
     #[serial_test::file_serial]
     fn test_open_tab_with_focus() {
+        let _env = crate::test_env::EnvSnapshot::take();
         // Skip this test in CI: wezterm mux/headless behaviour have limitations in our CI
         if std::env::var("CI").is_ok() {
             eprintln!("Skipping test_open_tab_with_focus in CI (headless wezterm)");
@@ -1919,8 +1934,10 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(env)]
     #[serial_test::file_serial]
     fn test_split_pane_horizontal_vertical() {
+        let _env = crate::test_env::EnvSnapshot::take();
         // Skip this test in CI: wezterm mux/headless behaviour have limitations in our CI
         if std::env::var("CI").is_ok() {
             eprintln!("Skipping test_split_pane_horizontal_vertical in CI (headless wezterm)");
@@ -1981,8 +1998,10 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(env)]
     #[serial_test::file_serial]
     fn test_split_pane_with_initial_command() {
+        let _env = crate::test_env::EnvSnapshot::take();
         // Skip this test in CI: wezterm mux/headless behaviour have limitations in our CI
         if std::env::var("CI").is_ok() {
             eprintln!("Skipping test_split_pane_with_initial_command in CI (headless wezterm)");
@@ -2030,8 +2049,10 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(env)]
     #[serial_test::file_serial]
     fn test_run_command_and_send_text() {
+        let _env = crate::test_env::EnvSnapshot::take();
         // Skip this test in CI: wezterm mux/headless behaviour have limitations in our CI
         if std::env::var("CI").is_ok() {
             eprintln!("Skipping test_run_command_and_send_text in CI (headless wezterm)");
@@ -2074,8 +2095,10 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(env)]
     #[serial_test::file_serial]
     fn test_focus_window_and_pane() {
+        let _env = crate::test_env::EnvSnapshot::take();
         // Skip this test in CI: wezterm mux/headless behaviour have limitations in our CI
         if std::env::var("CI").is_ok() {
             eprintln!("Skipping test_focus_window_and_pane in CI (headless wezterm)");
@@ -2131,8 +2154,10 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(env)]
     #[serial_test::file_serial]
     fn test_list_windows_and_filtering() {
+        let _env = crate::test_env::EnvSnapshot::take();
         // Skip this test in CI: wezterm mux/headless behaviour have limitations in our CI
         if std::env::var("CI").is_ok() {
             eprintln!("Skipping test_list_windows_and_filtering in CI (headless wezterm)");
@@ -2201,8 +2226,10 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(env)]
     #[serial_test::file_serial]
     fn test_list_panes() {
+        let _env = crate::test_env::EnvSnapshot::take();
         // Skip this test in CI: wezterm mux/headless behaviour have limitations in our CI
         if std::env::var("CI").is_ok() {
             eprintln!("Skipping test_list_panes in CI (headless wezterm)");
@@ -2257,8 +2284,10 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(env)]
     #[serial_test::file_serial]
     fn test_complex_layout_creation() {
+        let _env = crate::test_env::EnvSnapshot::take();
         // Skip this test in CI: wezterm mux/headless behaviour have limitations in our CI
         if std::env::var("CI").is_ok() {
             eprintln!("Skipping test_complex_layout_creation in CI (headless wezterm)");
@@ -2344,8 +2373,10 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(env)]
     #[serial_test::file_serial]
     fn test_error_handling_invalid_pane() {
+        let _env = crate::test_env::EnvSnapshot::take();
         if !ensure_wezterm_ready() {
             return;
         }
@@ -2373,8 +2404,10 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(env)]
     #[serial_test::file_serial]
     fn test_set_tab_title() {
+        let _env = crate::test_env::EnvSnapshot::take();
         // Skip this test in CI: wezterm mux/headless behaviour have limitations in our CI
         if std::env::var("CI").is_ok() {
             eprintln!("Skipping test_set_tab_title in CI (headless wezterm)");
@@ -2414,8 +2447,10 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(env)]
     #[serial_test::file_serial]
     fn test_kill_pane() {
+        let _env = crate::test_env::EnvSnapshot::take();
         // Skip this test in CI: wezterm mux/headless behaviour have limitations in our CI
         if std::env::var("CI").is_ok() {
             eprintln!("Skipping test_kill_pane in CI (headless wezterm)");
@@ -2487,8 +2522,10 @@ mod tests {
 
     /// Verifies that version() returns a valid version string when WezTerm is available.
     #[test]
+    #[serial_test::serial(env)]
     fn test_version_returns_value() {
         use ah_mux_core::Multiplexer;
+        let _env = crate::test_env::EnvSnapshot::take();
 
         if !ensure_wezterm_ready() {
             return;
@@ -2518,6 +2555,7 @@ mod tests {
     /// invoke a panicking closure under `catch_unwind` and verify that the
     /// child has been reaped and the socket file removed.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_wezterm_guard_drops_child_and_socket_on_panic() {
         let socket_path = format!(
             "/tmp/wt-guard-regression-{}-{}.sock",
@@ -2591,8 +2629,10 @@ mod tests {
 
         /// Verifies that a test WezTerm instance can be started.
         #[test]
+        #[serial_test::serial(env)]
         #[serial_test::file_serial]
         fn test_start_wezterm_instance() {
+            let _env = crate::test_env::EnvSnapshot::take();
             skip_in_ci!("WezTerm GUI tests require D-Bus services not available in CI");
             tracing::debug!("Testing start_test_wezterm function");
             if !ensure_wezterm_ready() {
@@ -2603,8 +2643,10 @@ mod tests {
 
         /// Verifies tab creation with custom title and working directory.
         #[test]
+        #[serial_test::serial(env)]
         #[serial_test::file_serial]
         fn test_open_tab_with_title_and_cwd() {
+            let _env = crate::test_env::EnvSnapshot::take();
             skip_in_ci!("WezTerm GUI tests require D-Bus services not available in CI");
             if !ensure_wezterm_ready() {
                 return;
@@ -2631,8 +2673,10 @@ mod tests {
 
         /// Verifies that a tab can be opened with focus enabled.
         #[test]
+        #[serial_test::serial(env)]
         #[serial_test::file_serial]
         fn test_open_tab_with_focus() {
+            let _env = crate::test_env::EnvSnapshot::take();
             skip_in_ci!("WezTerm GUI tests require D-Bus services not available in CI");
             if !ensure_wezterm_ready() {
                 return;
@@ -2681,8 +2725,10 @@ mod tests {
 
         /// Verifies horizontal and vertical pane splitting functionality.
         #[test]
+        #[serial_test::serial(env)]
         #[serial_test::file_serial]
         fn test_split_pane_horizontal_vertical() {
+            let _env = crate::test_env::EnvSnapshot::take();
             skip_in_ci!("WezTerm GUI tests require D-Bus services not available in CI");
             if !ensure_wezterm_ready() {
                 return;
@@ -2739,8 +2785,10 @@ mod tests {
 
         /// Verifies pane splitting with an initial command execution.
         #[test]
+        #[serial_test::serial(env)]
         #[serial_test::file_serial]
         fn test_split_pane_with_initial_command() {
+            let _env = crate::test_env::EnvSnapshot::take();
             skip_in_ci!("WezTerm GUI tests require D-Bus services not available in CI");
             if !ensure_wezterm_ready() {
                 return;
@@ -2784,8 +2832,10 @@ mod tests {
 
         /// Verifies command execution and text sending to panes.
         #[test]
+        #[serial_test::serial(env)]
         #[serial_test::file_serial]
         fn test_run_command_and_send_text() {
+            let _env = crate::test_env::EnvSnapshot::take();
             skip_in_ci!("WezTerm GUI tests require D-Bus services not available in CI");
             if !ensure_wezterm_ready() {
                 return;
@@ -2824,8 +2874,10 @@ mod tests {
 
         /// Verifies window and pane focus switching operations.
         #[test]
+        #[serial_test::serial(env)]
         #[serial_test::file_serial]
         fn test_focus_window_and_pane() {
+            let _env = crate::test_env::EnvSnapshot::take();
             skip_in_ci!("WezTerm GUI tests require D-Bus services not available in CI");
             if !ensure_wezterm_ready() {
                 return;
@@ -2877,8 +2929,10 @@ mod tests {
 
         /// Verifies window listing with optional title filtering.
         #[test]
+        #[serial_test::serial(env)]
         #[serial_test::file_serial]
         fn test_list_windows_and_filtering() {
+            let _env = crate::test_env::EnvSnapshot::take();
             skip_in_ci!("WezTerm GUI tests require D-Bus services not available in CI");
             if !ensure_wezterm_ready() {
                 return;
@@ -2943,8 +2997,10 @@ mod tests {
 
         /// Verifies listing of panes within a tab.
         #[test]
+        #[serial_test::serial(env)]
         #[serial_test::file_serial]
         fn test_list_panes() {
+            let _env = crate::test_env::EnvSnapshot::take();
             skip_in_ci!("WezTerm GUI tests require D-Bus services not available in CI");
             if !ensure_wezterm_ready() {
                 return;
@@ -2995,8 +3051,10 @@ mod tests {
 
         /// Verifies creation of a complex 3-pane layout (editor, agent, logs).
         #[test]
+        #[serial_test::serial(env)]
         #[serial_test::file_serial]
         fn test_complex_layout_creation() {
+            let _env = crate::test_env::EnvSnapshot::take();
             skip_in_ci!("WezTerm GUI tests require D-Bus services not available in CI");
             if !ensure_wezterm_ready() {
                 return;
@@ -3078,8 +3136,10 @@ mod tests {
 
         /// Verifies graceful error handling for operations on invalid panes.
         #[test]
+        #[serial_test::serial(env)]
         #[serial_test::file_serial]
         fn test_error_handling_invalid_pane() {
+            let _env = crate::test_env::EnvSnapshot::take();
             skip_in_ci!("WezTerm GUI tests require D-Bus services not available in CI");
             if !ensure_wezterm_ready() {
                 return;
@@ -3109,8 +3169,10 @@ mod tests {
 
         /// Verifies setting tab title after creation.
         #[test]
+        #[serial_test::serial(env)]
         #[serial_test::file_serial]
         fn test_set_tab_title() {
+            let _env = crate::test_env::EnvSnapshot::take();
             skip_in_ci!("WezTerm GUI tests require D-Bus services not available in CI");
             if !ensure_wezterm_ready() {
                 return;
@@ -3146,8 +3208,10 @@ mod tests {
 
         /// Verifies pane killing and pane count decreases correctly.
         #[test]
+        #[serial_test::serial(env)]
         #[serial_test::file_serial]
         fn test_kill_pane() {
+            let _env = crate::test_env::EnvSnapshot::take();
             skip_in_ci!("WezTerm GUI tests require D-Bus services not available in CI");
             if !ensure_wezterm_ready() {
                 return;

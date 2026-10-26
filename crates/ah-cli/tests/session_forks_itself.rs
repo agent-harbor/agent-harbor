@@ -291,7 +291,7 @@ impl Launch {
     fn write_fake_agent(&self) -> PathBuf {
         let path = self.bin.join("claude");
         let ah = ah_bin().display().to_string();
-        std::fs::write(
+        ah_test_process_tree::write_executable(
             &path,
             format!(
                 "#!/bin/sh\n\
@@ -340,9 +340,6 @@ impl Launch {
             ),
         )
         .expect("write the fake agent");
-        let mut perms = std::fs::metadata(&path).expect("stat fake agent").permissions();
-        std::os::unix::fs::PermissionsExt::set_mode(&mut perms, 0o755);
-        std::fs::set_permissions(&path, perms).expect("chmod fake agent");
         path
     }
 

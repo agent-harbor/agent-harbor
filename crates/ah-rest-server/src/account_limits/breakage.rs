@@ -47,6 +47,21 @@ use tracing::debug;
 /// [`SchedulerBreakage::observe`], like any drift.
 pub const REPORT_FALLBACK_DISAGREEMENTS: bool = false;
 
+/// Whether a fallback taken because the primary path **failed** (milestone
+/// AL26; `specs/Account-Limits-Dashboard.md` § "The fallback chain of an
+/// active refresh", "Breakage reports of a fallback taken") is reported.
+///
+/// Off, and it stays off until the Breakage Ingestion API's owner adds a
+/// report class for it (report contract v1 has none; proposed as
+/// `fallback_taken`, with the primary's collection path and surface and no
+/// `changed_fields`, in
+/// `issues/2026-10-24-the-breakage-ingestion-account-limits-handoff-describes-the-collectors-before-al22.org`),
+/// deployed server first. Until then the fallback is visible locally (the
+/// account's `last_fallback`, a debug line), and the failures on the chain
+/// are reported by their own classes through [`SchedulerBreakage::observe`]:
+/// the primary's drift or persistent HTTP failure, and the fallback's own.
+pub const REPORT_FALLBACK_TAKEN: bool = false;
+
 /// Where the scheduler's events go: the daemon's outbox, behind its consent
 /// gate.
 pub trait BreakageOutbox: Send + Sync {
@@ -106,6 +121,7 @@ pub struct SchedulerBreakage {
     limiter: Mutex<ReportLimiter>,
     tasks: TaskTracker,
     built: AtomicU64,
+    fallbacks_taken: AtomicU64,
 }
 
 impl SchedulerBreakage {
@@ -119,6 +135,7 @@ impl SchedulerBreakage {
             limiter: Mutex::new(ReportLimiter::new()),
             tasks: TaskTracker::new(),
             built: AtomicU64::new(0),
+            fallbacks_taken: AtomicU64::new(0),
         }
     }
 
@@ -152,6 +169,33 @@ impl SchedulerBreakage {
             differences = comparison.differences.len(),
             "account limits: no breakage report class for a fallback disagreement yet"
         );
+    }
+
+    /// A fallback the primary path's failure caused (milestone AL26),
+    /// handed over by the scheduler when the turn that took it is recorded.
+    /// Report contract v1 has no class for it, so while
+    /// [`REPORT_FALLBACK_TAKEN`] is off nothing is built: the fallback is
+    /// only counted ([`Self::fallbacks_taken`]) and logged by identifiers.
+    /// The failures themselves were judged where they happened
+    /// ([`Self::observe`]).
+    pub fn observe_fallback_taken(&self, record: &super::scheduler::LastRefresh) {
+        self.fallbacks_taken.fetch_add(1, Ordering::Relaxed);
+        let cause = record.fallback_cause();
+        debug!(
+            primary = cause.map(|cause| cause.collector),
+            primary_outcome = cause.map(|cause| cause.outcome),
+            served_by = record.served_by,
+            "account limits: no breakage report class for a fallback taken yet"
+        );
+        // The class and its event builder land here, behind
+        // REPORT_FALLBACK_TAKEN, once the owner adds the class
+        // (deployed server first); until then nothing is built.
+    }
+
+    /// How many fallbacks taken were handed over (each built nothing while
+    /// [`REPORT_FALLBACK_TAKEN`] is off).
+    pub fn fallbacks_taken(&self) -> u64 {
+        self.fallbacks_taken.load(Ordering::Relaxed)
     }
 
     /// Judge `failed`, a collection of `collector` that failed, off the

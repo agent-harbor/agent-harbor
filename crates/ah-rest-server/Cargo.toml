@@ -406,6 +406,9 @@ ah-migrate = { path = "../ah-migrate" }
 ah-notification-routing = { workspace = true }
 ah-starting-point = { workspace = true, features = ["test-support"] }
 ah-test-paths = { workspace = true }
+# Stand-in executables the tests write and then run are written without the
+# ETXTBSY race (`write_executable`).
+ah-test-process-tree = { workspace = true }
 # Email-Channel M1: anyhow for the fixture's Result type.
 anyhow = { workspace = true }
 # M16: the task-graph tests install a stub AdmissionFunding, whose trait is

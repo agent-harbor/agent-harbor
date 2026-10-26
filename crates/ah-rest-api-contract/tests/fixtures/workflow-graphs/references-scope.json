@@ -1,0 +1,240 @@
+{
+  "description": "Nested scopes: forward references are cycles; concurrent, conditional, per-item and other loops' values are out of scope.",
+  "definition": {
+    "id": "w",
+    "schemaVersion": 1,
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "flag": {
+          "type": "boolean"
+        }
+      }
+    },
+    "body": {
+      "kind": "sequence",
+      "id": "main",
+      "steps": [
+        {
+          "kind": "session",
+          "id": "early",
+          "role": "reviewer",
+          "prompt": "p",
+          "input": {
+            "later": {
+              "op": "ref",
+              "path": "late"
+            },
+            "ghost": {
+              "op": "ref",
+              "path": "nobody"
+            }
+          }
+        },
+        {
+          "kind": "parallel",
+          "id": "fan",
+          "join": {
+            "mode": "any"
+          },
+          "branches": [
+            {
+              "kind": "session",
+              "id": "left",
+              "role": "reviewer",
+              "prompt": "p"
+            },
+            {
+              "kind": "session",
+              "id": "right",
+              "role": "reviewer",
+              "prompt": "p",
+              "input": {
+                "peer": {
+                  "op": "ref",
+                  "path": "left"
+                }
+              }
+            }
+          ]
+        },
+        {
+          "kind": "condition",
+          "id": "gate",
+          "test": {
+            "op": "ref",
+            "path": "inside"
+          },
+          "whenTrue": {
+            "kind": "session",
+            "id": "inside",
+            "role": "reviewer",
+            "prompt": "p",
+            "outputSchema": {
+              "type": "boolean"
+            }
+          }
+        },
+        {
+          "kind": "forEach",
+          "id": "each",
+          "items": {
+            "op": "ref",
+            "path": "per-item"
+          },
+          "as": "item",
+          "itemKey": "id",
+          "body": {
+            "kind": "session",
+            "id": "per-item",
+            "role": "reviewer",
+            "prompt": "p"
+          }
+        },
+        {
+          "kind": "repeatUntil",
+          "id": "loop",
+          "maxIterations": 3,
+          "carried": [
+            {
+              "name": "count",
+              "initial": {
+                "op": "ref",
+                "path": "state.count"
+              },
+              "next": {
+                "op": "ref",
+                "path": "state.count"
+              }
+            }
+          ],
+          "body": {
+            "kind": "session",
+            "id": "body-step",
+            "role": "reviewer",
+            "prompt": "p",
+            "input": {
+              "n": {
+                "op": "ref",
+                "path": "state.count"
+              }
+            }
+          },
+          "until": {
+            "op": "ref",
+            "path": "input.flag"
+          }
+        },
+        {
+          "kind": "session",
+          "id": "late",
+          "role": "reviewer",
+          "prompt": "p",
+          "input": {
+            "a": {
+              "op": "ref",
+              "path": "left"
+            },
+            "b": {
+              "op": "ref",
+              "path": "inside"
+            },
+            "c": {
+              "op": "ref",
+              "path": "per-item"
+            },
+            "d": {
+              "op": "ref",
+              "path": "item"
+            },
+            "e": {
+              "op": "ref",
+              "path": "state.count"
+            },
+            "f": {
+              "op": "ref",
+              "path": "state.nothing"
+            },
+            "g": {
+              "op": "ref",
+              "path": "fan"
+            },
+            "h": {
+              "op": "ref",
+              "path": "body-step"
+            }
+          }
+        }
+      ]
+    }
+  },
+  "expect": {
+    "diagnostics": [
+      {
+        "code": "dependency_cycle",
+        "field": "body.steps[0].input.later.path",
+        "node": "early"
+      },
+      {
+        "code": "unknown_reference",
+        "field": "body.steps[0].input.ghost.path",
+        "node": "early"
+      },
+      {
+        "code": "reference_out_of_scope",
+        "field": "body.steps[1].branches[1].input.peer.path",
+        "node": "right"
+      },
+      {
+        "code": "dependency_cycle",
+        "field": "body.steps[2].test.path",
+        "node": "gate"
+      },
+      {
+        "code": "dependency_cycle",
+        "field": "body.steps[3].items.path",
+        "node": "each"
+      },
+      {
+        "code": "reference_out_of_scope",
+        "field": "body.steps[4].carried[0].initial.path",
+        "node": "loop"
+      },
+      {
+        "code": "reference_out_of_scope",
+        "field": "body.steps[5].input.a.path",
+        "node": "late"
+      },
+      {
+        "code": "reference_out_of_scope",
+        "field": "body.steps[5].input.b.path",
+        "node": "late"
+      },
+      {
+        "code": "reference_out_of_scope",
+        "field": "body.steps[5].input.c.path",
+        "node": "late"
+      },
+      {
+        "code": "reference_out_of_scope",
+        "field": "body.steps[5].input.d.path",
+        "node": "late"
+      },
+      {
+        "code": "reference_out_of_scope",
+        "field": "body.steps[5].input.e.path",
+        "node": "late"
+      },
+      {
+        "code": "unknown_reference",
+        "field": "body.steps[5].input.f.path",
+        "node": "late"
+      },
+      {
+        "code": "unknown_port",
+        "field": "body.steps[5].input.g.path",
+        "node": "late"
+      }
+    ]
+  }
+}

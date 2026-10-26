@@ -46,7 +46,9 @@ import type {
   AccountLimits,
   AccountLimitsList,
   AccountLimitsRefreshAccepted,
+  AccountLastRefresh,
   AccountLimitsRefreshFinished,
+  AccountLimitsRefreshRecorded,
   AccountLimitsRefreshRefused,
   AccountLimitsRefreshStarted,
   AccountLimitsSyncStatus,
@@ -89,6 +91,14 @@ export interface AccountLimitsState {
   clockOffsetMs: number;
   /** The device daemon's server synchronization (AL16), when it reports one. */
   syncStatus?: AccountLimitsSyncStatus;
+  /**
+   * The refreshes this page saw start and not yet finish, by account, then by
+   * `refresh_id`, with their start (server ms; AL26). Two runs of one account
+   * can overlap (an operator's refresh and the daemon's stale turn), so the
+   * card's mark goes only when the last of them finishes. A fresh list resets
+   * it: the list's `refreshing` is the server's own account of what runs.
+   */
+  refreshRuns?: Readonly<Record<string, Readonly<Record<string, number>>>>;
 }
 
 /** The state of a freshly received list (`GET` or the SSE `snapshot`). */
@@ -229,6 +239,122 @@ export function applyCredentialsUpdated(
     state: { ...state, accounts, clockOffsetMs: update.now_ms - receivedAtMs },
     applied: true,
   };
+}
+
+// =============================================================================
+// Live refresh activity (AL26; spec § "The fallback chain of an active
+// refresh", "The WebUI refreshes live")
+// =============================================================================
+//
+// The daemon's stale turn is the page's auto-refresh: the page never asks
+// for a refresh on its own (a POST is an operator's refresh, outside AL25's
+// unattended bounds). It follows every refresh from the stream instead:
+// `refresh_started` marks the account as refreshing, `refresh_finished`
+// clears the mark, and `refresh_recorded` replaces its last refresh and last
+// fallback. Each returns a new state; the input is not modified.
+
+/** Replace one account of `state` by `change(account)`; unknown accounts are not applied. */
+function withAccount(
+  state: AccountLimitsState,
+  accountId: string,
+  change: (account: AccountLimits) => AccountLimits,
+): UpdateResult {
+  const index = state.accounts.findIndex(account => account.account_id === accountId);
+  if (index < 0) return { state, applied: false };
+  const accounts = state.accounts.slice();
+  accounts[index] = change(state.accounts[index]!);
+  return { state: { ...state, accounts }, applied: true };
+}
+
+/** `state` with account `accountId`'s open refresh runs replaced by `runs`. */
+function withRefreshRuns(
+  state: AccountLimitsState,
+  accountId: string,
+  runs: Readonly<Record<string, number>>,
+): AccountLimitsState {
+  const { [accountId]: _previous, ...others } = state.refreshRuns ?? {};
+  const refreshRuns = Object.keys(runs).length > 0 ? { ...others, [accountId]: runs } : others;
+  return { ...state, refreshRuns };
+}
+
+/**
+ * The stream's `refresh_started`, of any refresh (an operator's or the
+ * daemon's own): the card shows "Refreshing… (started 4s ago)" at once. A
+ * mark that started earlier is kept (the server serves the earliest run).
+ * The run is remembered by its `refresh_id` until its `refresh_finished`.
+ */
+export function applyRefreshActivityStarted(
+  state: AccountLimitsState,
+  event: AccountLimitsRefreshStarted,
+): UpdateResult {
+  const result = withAccount(state, event.account_id, account => {
+    if (account.refreshing && account.refreshing.started_at_ms <= event.now_ms) return account;
+    return {
+      ...account,
+      refreshing: {
+        started_at_ms: event.now_ms,
+        ...(event.collector !== undefined ? { collector: event.collector } : {}),
+        trigger: event.trigger ?? 'manual',
+      },
+    };
+  });
+  if (!result.applied) return result;
+  const runs = {
+    ...(state.refreshRuns?.[event.account_id] ?? {}),
+    [event.refresh_id]: event.now_ms,
+  };
+  return { state: withRefreshRuns(result.state, event.account_id, runs), applied: true };
+}
+
+/**
+ * The stream's `refresh_finished`: the run ended, so the card's mark goes,
+ * unless another run of the account that this page saw start is still open
+ * (an operator's refresh overlapping the daemon's stale turn); the mark then
+ * shows the earliest open run's start. The next path of a fallback chain
+ * announces itself with its own `refresh_started`. The windows it read
+ * arrive as `window_updated`.
+ */
+export function applyRefreshActivityFinished(
+  state: AccountLimitsState,
+  event: AccountLimitsRefreshFinished,
+): UpdateResult {
+  const { [event.refresh_id]: _ended, ...open } = state.refreshRuns?.[event.account_id] ?? {};
+  const earliest = Object.values(open).reduce<number | null>(
+    (min, started) => (min === null || started < min ? started : min),
+    null,
+  );
+  const result = withAccount(state, event.account_id, account => {
+    if (account.refreshing === undefined) return account;
+    if (earliest !== null) {
+      return { ...account, refreshing: { ...account.refreshing, started_at_ms: earliest } };
+    }
+    const { refreshing: _done, ...rest } = account;
+    return rest;
+  });
+  if (!result.applied) return result;
+  return { state: withRefreshRuns(result.state, event.account_id, open), applied: true };
+}
+
+/** The stream's `refresh_recorded`: the account's last refresh and last fallback. */
+export function applyRefreshRecorded(
+  state: AccountLimitsState,
+  event: AccountLimitsRefreshRecorded,
+  receivedAtMs: number,
+): UpdateResult {
+  const result = withAccount(state, event.account_id, account => {
+    const { last_fallback: _previous, ...rest } = account;
+    return {
+      ...rest,
+      last_refresh: event.last_refresh,
+      ...(event.last_fallback ? { last_fallback: event.last_fallback } : {}),
+    };
+  });
+  return result.applied
+    ? {
+        state: { ...result.state, clockOffsetMs: event.now_ms - receivedAtMs },
+        applied: true,
+      }
+    : result;
 }
 
 // =============================================================================
@@ -689,6 +815,17 @@ export interface AccountCardModel {
    */
   refreshing: string | null;
   /**
+   * The account's last refresh (AL26): which path served it and what the
+   * paths before it answered; `null` until a refresh ran in this daemon (and
+   * always from a server).
+   */
+  lastRefresh: RefreshRecordModel | null;
+  /**
+   * The account's most recent refresh that fell back (AL26), when it is not
+   * the last refresh itself; `null` otherwise.
+   */
+  lastFallback: RefreshRecordModel | null;
+  /**
    * How a setup-token account is kept current (AL25): by a bounded one-token
    * probe, where an OAuth login would be refreshed for free; `null` for any
    * other credential.
@@ -1079,6 +1216,94 @@ export function collectorNote(
   return null;
 }
 
+/** One path of a refresh record, for the card's details (AL26; AL-WEBUI-DENSE's rows). */
+export interface RefreshAttemptModel {
+  collector: string;
+  /** `provider API`, `browser`, `agent output`, `proxy` (the setup-token probe). */
+  sourceLabel: string;
+  /** The outcome in words (`ok`, `error`, `provider throttled`, …). */
+  outcomeLabel: string;
+  /** The failure's fixed code (`status_5xx`), never a message. */
+  errorCode: string | null;
+  /** False for a path passed over (backing off or stopped after a failure). */
+  called: boolean;
+}
+
+/**
+ * An account's last refresh or last fallback, as the card shows it (AL26;
+ * spec § "The fallback chain of an active refresh", "The record of a
+ * refresh"): which path served, and what the paths before it answered.
+ */
+export interface RefreshRecordModel {
+  /** `Last refresh 2m ago via browser, after provider API: error (status_5xx)`. */
+  text: string;
+  /** `ok` when a path served, `warning` when none did. */
+  tone: 'ok' | 'warning';
+  /** The serving path's source label, or `null` when none served. */
+  source: string | null;
+  /** The serving collector, or `null`. */
+  servedBy: string | null;
+  fellBack: boolean;
+  /** `scheduled`, `stale` or `manual`. */
+  trigger: string;
+  finishedAtMs: number;
+  attempts: RefreshAttemptModel[];
+}
+
+function attemptOutcomeLabel(outcome: string): string {
+  return outcome === 'ok' ? 'ok' : (COLLECTOR_OUTCOME_LABELS[outcome] ?? outcome);
+}
+
+/** What a path answered, in words: `provider API: error (status_5xx)`. */
+function attemptPhrase(attempt: RefreshAttemptModel): string {
+  const code = attempt.errorCode ? ` (${attempt.errorCode})` : '';
+  const passed = attempt.called ? '' : ', passed over';
+  return `${attempt.sourceLabel}: ${attempt.outcomeLabel}${code}${passed}`;
+}
+
+/**
+ * The card's model of a refresh record (`label` is `Last refresh` or `Last
+ * fallback`). Only identifiers, outcomes, codes and times are copied.
+ */
+export function toRefreshRecordModel(
+  record: AccountLastRefresh,
+  label: string,
+  nowMs: number,
+): RefreshRecordModel {
+  const attempts: RefreshAttemptModel[] = record.attempts.map(attempt => ({
+    collector: attempt.collector,
+    sourceLabel: sourceLabel(attempt.source),
+    outcomeLabel: attemptOutcomeLabel(attempt.outcome),
+    errorCode: attempt.error_code ?? null,
+    called: attempt.called,
+  }));
+  const age = formatAge(Math.max(0, nowMs - record.finished_at_ms));
+  const served = record.served_by !== undefined && record.source !== undefined;
+  const source = served ? sourceLabel(record.source!) : null;
+  // The paths before the one that served: what the fallback was taken for.
+  const servedIndex = served
+    ? attempts.findIndex(attempt => attempt.called && attempt.collector === record.served_by)
+    : -1;
+  const before = (servedIndex >= 0 ? attempts.slice(0, servedIndex) : attempts).map(attemptPhrase);
+  let text: string;
+  if (served) {
+    text = `${label} ${age} via ${source}`;
+    if (record.fell_back && before.length > 0) text += `, after ${before.join('; ')}`;
+  } else {
+    text = `${label} ${age}: no path served (${before.join('; ') || attemptOutcomeLabel(record.outcome)})`;
+  }
+  return {
+    text,
+    tone: served ? 'ok' : 'warning',
+    source,
+    servedBy: record.served_by ?? null,
+    fellBack: record.fell_back,
+    trigger: record.trigger,
+    finishedAtMs: record.finished_at_ms,
+    attempts,
+  };
+}
+
 /** Build the card of `account` at `nowMs`. Copies only whitelisted fields. */
 export function toAccountCardModel(
   account: AccountLimits,
@@ -1137,6 +1362,17 @@ export function toAccountCardModel(
       account.refreshing === undefined
         ? null
         : `Refreshing… (started ${formatAge(Math.max(0, nowMs - account.refreshing.started_at_ms))})`,
+    lastRefresh: account.last_refresh
+      ? toRefreshRecordModel(account.last_refresh, 'Last refresh', nowMs)
+      : null,
+    lastFallback:
+      account.last_fallback &&
+      !(
+        account.last_refresh?.fell_back &&
+        account.last_refresh.finished_at_ms === account.last_fallback.finished_at_ms
+      )
+        ? toRefreshRecordModel(account.last_fallback, 'Last fallback', nowMs)
+        : null,
     refreshNote: isSetupToken(account) ? SETUP_TOKEN_REFRESH_NOTE : null,
     refresh: account.no_limit_source
       ? null

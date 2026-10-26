@@ -2930,6 +2930,7 @@ dependencies = [
  "ah-mux-ah",
  "ah-mux-core",
  "ah-proc-contain",
+ "ah-test-process-tree",
  "anyhow",
  "async-trait",
  "ci-skip-tracker",
@@ -3414,6 +3415,7 @@ dependencies = [
  "jsonschema 0.29.1",
  "regex",
  "schemars 0.8.22",
+ "semver 1.0.28",
  "serde",
  "serde_bytes",
  "serde_json",
@@ -3554,6 +3556,7 @@ dependencies = [
  "ah-starting-point",
  "ah-sudo-broker",
  "ah-test-paths",
+ "ah-test-process-tree",
  "ah-user-presence",
  "ah-vault",
  "ah-vm",
@@ -4092,6 +4095,7 @@ dependencies = [
  "ah-proc-contain",
  "libc",
  "signal-hook",
+ "tempfile",
 ]
 
 [[package]]
@@ -4329,6 +4333,7 @@ version = "0.6.16"
 dependencies = [
  "ah-cloud-bootstrap",
  "ah-proc-contain",
+ "ah-test-process-tree",
  "chrono",
  "ci-skip-tracker",
  "fs2",

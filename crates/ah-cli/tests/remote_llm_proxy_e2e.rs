@@ -60,6 +60,9 @@
 //! from `ah`'s own owner-only token cache only to prove it is absent
 //! elsewhere.
 
+#[path = "common/host_names.rs"]
+mod host_names;
+
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -71,6 +74,7 @@ use ah_rest_server::ServerConfig;
 use ah_rest_server::config::{AcpConfig, DeploymentMode};
 use ah_rest_server::test_harness::rest_harness::RestHarness;
 use ah_rest_server::test_harness::test_controller::TestTaskController;
+use host_names::{HostNames, sandbox_available_under};
 use llm_api_proxy::mitm::{generate_ca, issue_server_certificate};
 use serde_json::{Value, json};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -378,6 +382,12 @@ impl Server {
 struct Proxy {
     child: Option<Child>,
     port: u16,
+    /// The name the proxy's certificate carries and the device's URL names
+    /// (`--public-name`).
+    public_name: &'static str,
+    /// The address it listens on: this host's loopback, or a non-loopback
+    /// address of this host the sandbox reaches through its uplink.
+    listen_ip: std::net::IpAddr,
     work: PathBuf,
     state_dir: PathBuf,
     runs: usize,
@@ -392,6 +402,30 @@ impl Drop for Proxy {
 
 impl Proxy {
     async fn start(server: &Server, provider: &Provider, work: &Path, log: &mut TestLog) -> Self {
+        Self::start_named(server, provider, work, PUBLIC_NAME, log).await
+    }
+
+    /// [`Proxy::start`] with the proxy known to the device as `public_name`.
+    async fn start_named(
+        server: &Server,
+        provider: &Provider,
+        work: &Path,
+        public_name: &'static str,
+        log: &mut TestLog,
+    ) -> Self {
+        let loopback = std::net::Ipv4Addr::LOCALHOST.into();
+        Self::start_at(server, provider, work, public_name, loopback, log).await
+    }
+
+    /// [`Proxy::start_named`], listening on `listen_ip`.
+    async fn start_at(
+        server: &Server,
+        provider: &Provider,
+        work: &Path,
+        public_name: &'static str,
+        listen_ip: std::net::IpAddr,
+        log: &mut TestLog,
+    ) -> Self {
         let credentials_dir = work.join("proxy-host-credentials");
         std::fs::write(
             work.join("proxy-host-config.toml"),
@@ -434,6 +468,8 @@ impl Proxy {
         let mut proxy = Self {
             child: None,
             port: 0,
+            public_name,
+            listen_ip,
             work: work.to_path_buf(),
             state_dir: work.join("proxy-state"),
             runs: 0,
@@ -457,8 +493,9 @@ impl Proxy {
             // Nothing the proxy calls itself may reach a real provider: a host
             // not routed to a simulator is refused (ah_credentials::outbound_guard).
             .env(ah_credentials::outbound_guard::LOOPBACK_ONLY_ENV, "1")
-            .args(["--listen", &format!("127.0.0.1:{}", self.port)])
-            .args(["--public-name", PUBLIC_NAME])
+            .arg("--listen")
+            .arg(std::net::SocketAddr::new(self.listen_ip, self.port).to_string())
+            .args(["--public-name", self.public_name])
             .arg("--state-dir")
             .arg(&self.state_dir)
             .arg("--token-verifier")
@@ -518,7 +555,7 @@ impl Proxy {
     }
 
     fn url(&self) -> String {
-        format!("https://{PUBLIC_NAME}:{}", self.port)
+        format!("https://{}:{}", self.public_name, self.port)
     }
 
     fn ca_pem(&self) -> String {
@@ -541,7 +578,7 @@ impl Proxy {
             .env(ah_credentials::outbound_guard::LOOPBACK_ONLY_ENV, "1")
             .args(["serve-remote", "rotate-ca", "--state-dir"])
             .arg(&self.state_dir)
-            .args(["--public-name", PUBLIC_NAME])
+            .args(["--public-name", self.public_name])
             .output()
             .expect("rotate-ca");
         log.line(format!("rotate-ca: {}", output.status));
@@ -839,7 +876,7 @@ impl Launch {
 
 /// Options for one launch.
 #[derive(Default)]
-struct LaunchOptions {
+struct LaunchOptions<'a> {
     /// Hold the agent's request until this file exists (and announce the
     /// agent is running in `ready`).
     hold: Option<(PathBuf, PathBuf)>,
@@ -852,6 +889,13 @@ struct LaunchOptions {
     /// `ah agent start --no-record`. The stand-in agent and its report live
     /// in the working copy, which the sandbox mounts writable.
     sandboxed: bool,
+    /// Run `ah` with this host's name service replaced by these names
+    /// ([`HostNames`]): a proxy name this host resolves and the sandbox's
+    /// own resolver does not.
+    host_names: Option<&'a HostNames>,
+    /// Addresses the stand-in agent tries to connect to directly
+    /// (`--connect-probe`), bypassing the relay.
+    connect_probes: Vec<std::net::SocketAddr>,
     /// `--account`: in remote mode, an account of the proxy host's registry.
     account: Option<&'static str>,
     /// Further `ah agent start` options (the plain launch only).
@@ -863,7 +907,16 @@ struct LaunchOptions {
 /// and proxy state (token store, verified CA) and its working copy as the
 /// current directory.
 fn device_ah(device: &Device) -> tokio::process::Command {
-    let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_ah"));
+    device_ah_with(device, None)
+}
+
+/// [`device_ah`], under `host_names` when given.
+fn device_ah_with(device: &Device, host_names: Option<&HostNames>) -> tokio::process::Command {
+    let ah = Path::new(env!("CARGO_BIN_EXE_ah"));
+    let mut command = match host_names {
+        Some(names) => names.command(ah),
+        None => tokio::process::Command::new(ah),
+    };
     for (name, _) in std::env::vars_os() {
         let Some(name) = name.to_str() else {
             continue;
@@ -893,7 +946,7 @@ fn device_ah(device: &Device) -> tokio::process::Command {
 async fn launch(
     device: &mut Device,
     provider: &Provider,
-    options: LaunchOptions,
+    options: LaunchOptions<'_>,
     log: &mut TestLog,
 ) -> Launch {
     device.launches += 1;
@@ -916,9 +969,12 @@ async fn launch(
             shell_words::quote(&release.to_string_lossy())
         );
     }
+    for addr in &options.connect_probes {
+        hold_args.push_str(&format!(" --connect-probe {addr}"));
+    }
     // The stand-in for `claude`, pinned through `AH_CLAUDE_BINARY`.
     let claude = probe_dir.join(format!("claude-{run}"));
-    std::fs::write(
+    ah_test_process_tree::write_executable(
         &claude,
         format!(
             "#!/bin/sh\ncase \"$1\" in --version) echo '2.1.200 (Claude Code)'; exit 0 ;; esac\n\
@@ -929,12 +985,8 @@ async fn launch(
         ),
     )
     .expect("stand-in claude");
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(0o755)).expect("chmod");
-    }
 
-    let mut command = device_ah(device);
+    let mut command = device_ah_with(device, options.host_names);
     // Before any positional prompt.
     let account_args: Vec<&str> =
         options.account.map(|account| vec!["--account", account]).unwrap_or_default();
@@ -1812,6 +1864,220 @@ async fn e2e_remote_proxy_works_under_default_linux_sandbox() -> anyhow::Result<
             format!("ah's output does not carry {label}"),
         );
     }
+    Ok(())
+}
+
+/// The name the device knows the proxy host by in the FC8 tests
+/// ([`sandboxed_launch_on_a_proxy_named_by_this_hosts_name_service`]): one
+/// only this host's name service resolves (`.test` is reserved, RFC 6761
+/// § 6.2, so it never reaches a real resolver as a real name).
+const HOST_RESOLVED_NAME: &str = "remote-llm-proxy.test";
+
+/// FC8, decision Q93: the default sandboxed launch (`ah claude`) reaches a
+/// proxy the device knows by a name only this host's name service resolves,
+/// as an enrolled device knows its proxy host by a `.local` mDNS name. Before
+/// Q93 the sandbox admitted the proxy by name and left the relay, inside it,
+/// to resolve the name itself: here that answered with the sandbox's own
+/// loopback (in production, with nothing, or with an address the egress
+/// firewall had never admitted), so the relay answered the agent's request
+/// `502 Bad Gateway` and the launch failed; `--no-sandbox` worked. Now `ah`
+/// resolves the name on this host, and the relay dials that address (here
+/// this host's loopback, so the sandbox's gateway for the proxy's one port).
+///
+/// The sandbox stays as narrow as it was: from inside it, the agent cannot
+/// open a connection to the simulated provider or to the server on this
+/// host's loopback, only to the proxy's port.
+///
+/// @tag sandbox
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_remote_proxy_named_by_this_hosts_name_service_works_under_default_linux_sandbox()
+-> anyhow::Result<()> {
+    sandboxed_launch_on_a_proxy_named_by_this_hosts_name_service(
+        "e2e_remote_proxy_named_by_this_hosts_name_service_works_under_default_linux_sandbox",
+        std::net::Ipv4Addr::LOCALHOST,
+    )
+    .await
+}
+
+/// FC8, decision Q93, as on an enrolled device: the name resolves on this
+/// host to an address of another interface than the loopback (in the fleet,
+/// the proxy host's LAN address; here one of this host's own, which the
+/// sandbox reaches through its uplink as it would a LAN host). The relay
+/// dials that address, and the sandbox admits it for the proxy's port only:
+/// another service listening on the same address stays out of the agent's
+/// reach, as do the provider and the server on this host's loopback.
+///
+/// @tag sandbox
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_remote_proxy_named_by_this_hosts_name_service_at_a_non_loopback_address_works_under_default_linux_sandbox()
+-> anyhow::Result<()> {
+    let Some(address) = host_names::non_loopback_host_ipv4() else {
+        ci_skip_tracker::skip!(
+            "this host has no non-loopback IPv4 address for the sandbox to reach the proxy at \
+             through its uplink"
+        );
+    };
+    sandboxed_launch_on_a_proxy_named_by_this_hosts_name_service(
+        "e2e_remote_proxy_named_by_this_hosts_name_service_at_a_non_loopback_address_works_under_default_linux_sandbox",
+        address,
+    )
+    .await
+}
+
+/// The FC8 tests: the default sandboxed launch, `ah` resolving
+/// [`HOST_RESOLVED_NAME`] to `address` with a private name service the
+/// sandbox's own resolver does not see, and the proxy listening there.
+async fn sandboxed_launch_on_a_proxy_named_by_this_hosts_name_service(
+    test: &str,
+    address: std::net::Ipv4Addr,
+) -> anyhow::Result<()> {
+    let names = HostNames::new(&[(HOST_RESOLVED_NAME, address.into())]);
+    if let Err(reason) = sandbox_available_under(&names, Path::new(env!("CARGO_BIN_EXE_ah"))).await
+    {
+        let reason = format!(
+            "the local sandbox cannot start under a private name service on this host \
+             ({reason}). Runs on a Linux host with unprivileged user namespaces (nested), \
+             `unshare` and a delegated cgroup."
+        );
+        ci_skip_tracker::skip!(reason.as_str());
+    }
+    let mut log = TestLog::new(test);
+    let work = tempfile::tempdir().expect("work");
+    let server = Server::start().await;
+    let mut provider = Provider::start(work.path()).await;
+    let proxy = Proxy::start_at(
+        &server,
+        &provider,
+        work.path(),
+        HOST_RESOLVED_NAME,
+        address.into(),
+        &mut log,
+    )
+    .await;
+    // Another service on the proxy's address, which the sandbox must not
+    // reach (only the proxy's port is admitted).
+    let other_service = std::net::TcpListener::bind((address, 0)).expect("other service");
+    let other_service_addr = other_service.local_addr().expect("other service addr");
+    let mut device = Device::new(&server);
+    device.write_config(&server, Some(&proxy.url()), None);
+    let gateway = sandbox_core::SLIRP_HOST_ADDR;
+    let server_port = reqwest::Url::parse(&server.url())
+        .ok()
+        .and_then(|url| url.port())
+        .expect("server port");
+    // Where the relay dials the proxy from inside the sandbox: the gateway
+    // for a proxy on this host's loopback, else the resolved address.
+    let proxy_addr = if address.is_loopback() {
+        std::net::SocketAddr::new(gateway.into(), proxy.port)
+    } else {
+        std::net::SocketAddr::new(address.into(), proxy.port)
+    };
+    let provider_addr = std::net::SocketAddr::new(gateway.into(), provider.addr.port());
+    let server_addr = std::net::SocketAddr::new(gateway.into(), server_port);
+    let mut unreachable = vec![
+        ("the simulated provider", provider_addr),
+        ("the server", server_addr),
+    ];
+    if !address.is_loopback() {
+        unreachable.push(("another service on the proxy's address", other_service_addr));
+    }
+
+    let run = launch(
+        &mut device,
+        &provider,
+        LaunchOptions {
+            sandboxed: true,
+            host_names: Some(&names),
+            connect_probes: std::iter::once(proxy_addr)
+                .chain(unreachable.iter().map(|(_, addr)| *addr))
+                .collect(),
+            ..LaunchOptions::default()
+        },
+        &mut log,
+    )
+    .await;
+    let report = run.report().clone();
+    log.check(
+        report["request"]["status"] == 200
+            && report["request"]["body"]
+                .as_str()
+                .is_some_and(|body| body.contains(PROVIDER_BODY)),
+        format!(
+            "the sandboxed agent's request reached the provider through the relay (before \
+             Q93: 502 Bad Gateway): {}",
+            report["request"]
+        ),
+    );
+    log.check(
+        run.status.success(),
+        format!("the sandboxed launch succeeds: {}", run.describe()),
+    );
+    log.check(
+        report["request"]["route"]
+            .as_str()
+            .is_some_and(|route| route.starts_with("proxy http://127.0.0.1:")),
+        "the agent went through the loopback relay",
+    );
+    let seen: Vec<Vec<String>> =
+        provider.seen().iter().map(|seen| seen.header_values("x-api-key")).collect();
+    log.check(
+        seen == vec![vec![HOST_CLAUDE_KEY.to_string()]],
+        format!("the provider received exactly one request, carrying the proxy-host key: {seen:?}"),
+    );
+    let launcher: Value = files_under(&[&device.relay_out])
+        .into_iter()
+        .find(|path| path.file_name().is_some_and(|name| name == "launcher.json"))
+        .and_then(|path| std::fs::read_to_string(path).ok())
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or(Value::Null);
+    log.line(format!("relay launcher.json: {launcher}"));
+    log.check(
+        launcher["mode"] == "remote-relay"
+            && launcher["remote_proxy"] == proxy.url()
+            && launcher["remote_proxy_dial"] == proxy_addr.to_string(),
+        format!(
+            "the relay dialled {proxy_addr}, where this host resolved {HOST_RESOLVED_NAME} to \
+             ({address}), and verified the proxy for its name: {launcher}"
+        ),
+    );
+
+    // ---- the sandbox admits the proxy's port and nothing else ----
+    let connects = report["connects"].clone();
+    log.line(format!(
+        "direct connections from inside the sandbox: {connects}"
+    ));
+    log.check(
+        connects[proxy_addr.to_string()] == "connected",
+        format!("the probe reaches the one admitted port, the proxy's: {connects}"),
+    );
+    for (label, addr) in unreachable {
+        log.check(
+            connects[addr.to_string()]
+                .as_str()
+                .is_some_and(|result| result.starts_with("error:")),
+            format!("the sandboxed agent cannot connect to {label} at {addr}: {connects}"),
+        );
+    }
+    log.check(
+        provider.accepted() == 1,
+        format!(
+            "the provider accepted only the proxy's one connection: {}",
+            provider.accepted()
+        ),
+    );
+    let token = device.cached_token().expect("ah cached a device token");
+    for (label, secret) in [
+        ("the device token", token.as_str()),
+        ("the proxy-host key", HOST_CLAUDE_KEY),
+    ] {
+        log.check(
+            !report["env"].to_string().contains(secret)
+                && !run.stdout.contains(secret)
+                && !run.stderr.contains(secret),
+            format!("neither the agent's environment nor ah's output carries {label}"),
+        );
+    }
+    drop(other_service);
     Ok(())
 }
 

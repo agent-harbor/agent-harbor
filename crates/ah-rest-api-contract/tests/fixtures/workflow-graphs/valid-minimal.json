@@ -1,0 +1,18 @@
+{
+  "definition": {
+    "body": {
+      "id": "s",
+      "kind": "session",
+      "prompt": "Review.",
+      "role": "reviewer"
+    },
+    "id": "w",
+    "schemaVersion": 1
+  },
+  "description": "The smallest definition: serde's defaults appear in the canonical form (policies.resources is always present).",
+  "expect": {
+    "canonical": "{\"body\":{\"id\":\"s\",\"kind\":\"session\",\"prompt\":\"Review.\",\"role\":\"reviewer\"},\"id\":\"w\",\"policies\":{\"resources\":{}},\"schemaVersion\":1}",
+    "diagnostics": [],
+    "digest": "sha256:241435746ea7c81b2bfe56aea4b96a5714c09bcfbf5ca4457b0ded778d1a70e7"
+  }
+}

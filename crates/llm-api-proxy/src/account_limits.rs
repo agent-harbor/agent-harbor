@@ -1206,6 +1206,51 @@ mod tests {
         );
     }
 
+    /// Account Limits Dashboard AL20 review: the proxy's matcher now knows
+    /// DeepSeek's and Kimi's balance calls and Z.ai's quota call, but no
+    /// agent's session attributes them to an account of those providers (the
+    /// proxy presents none of their keys), so a session of any agent that
+    /// makes one records nothing: neither a window of its own account nor a
+    /// drift report, whatever the body (a well-formed one, or one no variant
+    /// reads).
+    #[test]
+    fn al20_usage_bodies_are_unattributable_and_record_nothing() {
+        use ah_cred_test_server::usage::{
+            deepseek_balance_body, moonshot_balance_body, zai_quota_limit_body,
+        };
+        let bodies = [
+            (UsageEndpoint::DeepSeekBalance, deepseek_balance_body()),
+            (UsageEndpoint::MoonshotBalance, moonshot_balance_body()),
+            (UsageEndpoint::ZaiQuotaLimit, zai_quota_limit_body()),
+        ];
+        for (endpoint, body) in &bodies {
+            // Vacuity guard: the body is one the endpoint's parser reads.
+            let bytes = serde_json::to_vec(body).expect("serialize");
+            assert!(
+                !endpoint
+                    .parse(&bytes, 1_800_000_000_000)
+                    .expect("the fixture parses")
+                    .is_empty(),
+                "{endpoint:?}"
+            );
+            for agent in AgentSoftware::all() {
+                let recorder = recorder(*agent);
+                for body in [bytes.as_slice(), b"{\"unrecognised\": true}".as_slice()] {
+                    assert_eq!(
+                        recorder.usage_body_observations(
+                            "work-a",
+                            *endpoint,
+                            body,
+                            1_800_000_000_000
+                        ),
+                        Ok(Vec::new()),
+                        "{agent:?} {endpoint:?}"
+                    );
+                }
+            }
+        }
+    }
+
     /// Account Limits Dashboard AL14 review: every `proxy_body` source the
     /// coverage table (`ah_account_limits::coverage`) lists for an agent is
     /// one this recorder attributes. The recorder knows the session's agent

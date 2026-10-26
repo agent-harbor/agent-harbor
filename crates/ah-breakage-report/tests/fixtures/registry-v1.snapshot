@@ -96,3 +96,15 @@ subsystem account-limits surface openai_chatgpt.codex_limit_message variant mode
 subsystem account-limits surface google_code_assist.gemini_cli_limit_message provider google-code-assist
 subsystem account-limits surface google_code_assist.gemini_cli_limit_message collection_path agent_output
 subsystem account-limits surface google_code_assist.gemini_cli_limit_message variant usage_limit_reached_v1
+subsystem account-limits surface deepseek.balance provider deepseek
+subsystem account-limits surface deepseek.balance collection_path proxy_body
+subsystem account-limits surface deepseek.balance collection_path provider_api
+subsystem account-limits surface deepseek.balance variant v1
+subsystem account-limits surface moonshot.balance provider moonshot
+subsystem account-limits surface moonshot.balance collection_path proxy_body
+subsystem account-limits surface moonshot.balance collection_path provider_api
+subsystem account-limits surface moonshot.balance variant v1
+subsystem account-limits surface zai.quota_limit provider zai
+subsystem account-limits surface zai.quota_limit collection_path proxy_body
+subsystem account-limits surface zai.quota_limit collection_path provider_api
+subsystem account-limits surface zai.quota_limit variant v1

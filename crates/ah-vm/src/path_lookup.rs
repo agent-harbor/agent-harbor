@@ -111,6 +111,7 @@ mod tests {
     /// `NotAvailable("qemu-system binary not found in PATH")` with QEMU
     /// installed and on `%PATH%`.
     #[test]
+    #[serial_test::parallel(env)]
     fn program_resolution_needs_no_shell_on_the_search_path() {
         let (dir, stem) = own_binary_dir_and_stem();
         let search_path = OsStr::new(dir.as_os_str());
@@ -146,6 +147,7 @@ mod tests {
     /// stem *is* the filename, so the same assertion holds trivially and the
     /// test stays meaningful — and identical — on every platform.
     #[test]
+    #[serial_test::parallel(env)]
     fn bare_stem_resolves_to_the_platform_executable_file_name() {
         let (dir, stem) = own_binary_dir_and_stem();
         let resolved = locate_program_in(&stem, Some(OsStr::new(dir.as_os_str())), &dir)
@@ -171,6 +173,7 @@ mod tests {
     /// have, so it cannot pass for an environmental reason the way
     /// `command_exists("sh")` did.
     #[test]
+    #[serial_test::parallel(env)]
     fn absent_program_resolves_to_none() {
         assert!(
             locate_program("ah-vm-no-such-helper-binary-4a1f").is_none(),
@@ -184,6 +187,7 @@ mod tests {
 
     /// The predicate and the locator are one rule, not two that can drift.
     #[test]
+    #[serial_test::parallel(env)]
     fn program_exists_agrees_with_locate_program() {
         // Deliberately covers both a plausibly-present name and a certainly
         // absent one, and asserts only that the two functions *agree*. Nothing

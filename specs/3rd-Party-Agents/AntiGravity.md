@@ -132,7 +132,12 @@ Both store the login in the same places:
 2. **Token files** (fallback), written only when the keyring cannot be used:
    - CLI stack: `<GEMINI_DIR or ~/.gemini>/antigravity-cli/antigravity-oauth-token`.
      This is also the only place older `agy` releases kept the login, so it is
-     called the _legacy_ file below.
+     called the _legacy_ file below. `antigravity-cli` is the CLI stack's
+     default data root; `--app_data_dir=<name>` moves the whole root, the
+     token file included, to `<GEMINI_DIR or ~/.gemini>/<name>/` (measured on
+     1.3.5: with `--app_data_dir=antigravity` and the login only in
+     `antigravity-cli`, agy asks for a browser sign-in), so a projected login
+     is also placed in the `antigravity` and `antigravity-ide` roots.
    - Login stack: `$HOME/.gemini/jetski-standalone-oauth-token`. This stack
      ignores `GEMINI_DIR`.
 
@@ -235,16 +240,18 @@ Open items, not yet aligned with these traces:
   same; with it pointing elsewhere discovery looks in a directory agy never
   writes. _Fix direction:_ resolve the data roots from `HOME` alone in every
   one of those modules, together.
-- **A stored account is projected into `antigravity-cli` only.** `ah agy
---account X -- --app_data_dir=…` outside remote mode writes the account's
-  login to the default app data directory of the managed home (and of the
-  host-home projection, whose other directories are links into the caller's
-  `~/.gemini`), so agy reads no login there (a browser sign-in) or, through
-  the projection's links, the caller's own login. The re-import of a
-  refreshed login reads the default directory too. _Fix direction:_ the
-  shared resolver (`app_data_dir_values`, `app_data_dir_under_home`) for the
-  projection, the re-import and the host-home mirror's rebuilt directories,
-  as decision Q58 does for the placeholder.
+- **A stored account is projected into three app data directories only.**
+  Outside remote mode the account's login is written to `antigravity-cli`,
+  `antigravity` and `antigravity-ide` of the managed home and of the
+  host-home projection (whose rebuilt directories hold it and a fresh marker
+  each), and the re-import reads all three (HL13: `ai` passes
+  `--app_data_dir=antigravity`). Any other `--app_data_dir` finds no login: a
+  one-shot host-home launch is refused before agy starts with a message
+  naming `--app_data_dir`; an interactive or isolated launch reaches agy's
+  browser sign-in. _Fix direction:_ the shared resolver
+  (`app_data_dir_values`, `app_data_dir_under_home`) for the projection, the
+  re-import and the mirror's rebuilt directories, as decision Q58 does for
+  the placeholder.
 - **A host-home launch's native log goes into the caller's agy directory.**
   The launch passes `--log-file <home>/.gemini/antigravity-cli/agy-<session>.log`
   (`agy.log` without a session id), which for `--home-isolation host` is the
@@ -420,3 +427,32 @@ These gaps are tracked in
   `agy_account_projects_token_files_and_keeps_agy_off_the_os_keyring`,
   `agy_account_reimports_a_token_rotated_into_either_file` and
   `remote_agy_credential_files_cover_both_token_paths`.
+
+### Credential switching
+
+Cross-agent design, methods M1-M6 and the decision rules: [Credential-Switching.md](Credential-Switching.md) (ACS-AREQ1); protocol and record format: [Credential-Switching-Measurement.md](Credential-Switching-Measurement.md).
+
+**Native login rewritten:** `~/.gemini/antigravity-cli/antigravity-oauth-token`, read only because agy's own keyring-unavailable marker is fresh (the run also hides the session bus). **Routing:** `HTTPS_PROXY` + `SSL_CERT_FILE`; Cloud Code, Unleash and the token endpoint answered by the probe and `llm-api-proxy test-server`. **Sessions:** `agy -p` and the TUI (theme and terms screens answered).
+
+Measured with `just probe-agent-credential-switch-versions` (every pinned version) and `just probe-agent-credential-switch-methods` (the default version and the versions installed on the measuring host); records in `agent-credential-switching/agy.jsonl`. Cells: the account the retries carried (`B` = the new login; "kept A (n retries)" = every retry carried the old one), or for _next turn_ the account of the session's next turn after the switch; "turn failed" when the agent gave up the turn; in parentheses what else the run showed (a refresh grant, a revocation). Faults are the agent's retryable status, `401`, and none (next turn).
+
+| Versions      | native-file, 503   | native-file, 401       | native-file, next turn |
+| ------------- | ------------------ | ---------------------- | ---------------------- |
+| 1.1.10        | kept A (1 retry)   | no retry (turn failed) | kept A                 |
+| 1.2.3 – 1.4.7 | kept A (4 retries) | no retry (turn failed) | kept A                 |
+
+| Versions      | ui-login, 503          | ui-login, 401          |
+| ------------- | ---------------------- | ---------------------- |
+| 1.2.3 – 1.4.7 | no retry (turn failed) | no retry (turn failed) |
+
+Measured 2026-10-26.
+
+**What the runs show:**
+
+- agy retries `503` (not `529`, which it treats as final) with the old login (1.1.10 once, later releases four times); a `401` fails the turn; the next turn keeps the old login.
+- **UI login** (`/logout` while the turn is pending): it **deletes the login file** and the pending turn fails.
+- **Second-session login:** none (agy signs in at start only when it has no login). **Programmatic:** no documented interface.
+
+**Selected strategy:** Every measured version: **M6**.
+
+**Needs a real test account:** The Google sign-in at start.

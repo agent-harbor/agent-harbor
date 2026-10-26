@@ -935,7 +935,7 @@ async fn launch_claude_agent(home: &ClientHome, account: &str, provider_base: &s
     let observed = work.join("observed.txt");
     let _ = std::fs::remove_file(&observed);
     let agent = home.root.join("fake-claude");
-    std::fs::write(
+    ah_test_process_tree::write_executable(
         &agent,
         format!(
             "#!/bin/sh\n\
@@ -953,11 +953,6 @@ async fn launch_claude_agent(home: &ClientHome, account: &str, provider_base: &s
         ),
     )
     .expect("write the stand-in agent");
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        std::fs::set_permissions(&agent, std::fs::Permissions::from_mode(0o755))
-            .expect("chmod the stand-in agent");
-    }
     if !work.join(".git").exists() {
         for args in [
             vec!["init", "-q"],

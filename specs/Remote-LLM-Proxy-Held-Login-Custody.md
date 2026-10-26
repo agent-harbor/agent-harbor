@@ -4,13 +4,17 @@
 > happens to its other copies, and how sync treats a held login. The holder
 > record and the refresh are in [Remote-LLM-Proxy-Held-Logins.md](Remote-LLM-Proxy-Held-Logins.md).
 >
-> ☐ **Proposed amendment** (2026-10-26, awaiting the operator):
+> ☐ **Approved amendment** (2026-10-26, not yet implemented):
 > [Vault-Account-Registry.md](Vault-Account-Registry.md) (VAR-AREQ1, decisions
 > Q67-Q79) turns the holder tombstone into a held entry that every device
 > lists, lets any device hold a login, moves the entry with the handover under
 > journals, lets any device retire or remove a held login, and defines adoption
-> on the custodian. This document describes the current code until that
-> proposal is approved and implemented.
+> on the custodian (implemented as Q80). ☐ Its proposed revision
+> [Vault-Account-Credentials.md](Vault-Account-Credentials.md) (VAR-AREQ2,
+> Q81-Q92) makes custody a property of each **credential** minted in an
+> account: one account can have a credential on the custodian and others on
+> workstations, each with its own holder and token family. This document
+> describes the current code until those are implemented.
 
 ## How a login reaches the proxy host
 

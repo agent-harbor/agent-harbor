@@ -1093,13 +1093,14 @@ mod tests {
 
     #[cfg(unix)]
     fn write_sleeping_executable(path: &Path) {
-        use std::os::unix::fs::PermissionsExt;
-
-        std::fs::write(path, "#!/bin/sh\nprintf fake-kitty-started\nsleep 5\n")
-            .expect("write fake kitty");
-        let mut permissions = std::fs::metadata(path).expect("stat fake kitty").permissions();
-        permissions.set_mode(0o755);
-        std::fs::set_permissions(path, permissions).expect("chmod fake kitty");
+        // Written in a forked child, so no descriptor open for writing can be
+        // inherited by a process another test thread spawns, which would make
+        // its exec fail with ETXTBSY ("Text file busy").
+        ah_test_process_tree::write_executable(
+            path,
+            "#!/bin/sh\nprintf fake-kitty-started\nsleep 5\n",
+        )
+        .expect("write fake kitty");
     }
 
     /// Return the worktree-scoped socket path for the test kitty instance.
@@ -1484,6 +1485,7 @@ mod tests {
     /// Verifies kitty remote-control calls terminate hung CLI processes instead
     /// of waiting for the outer test timeout.
     #[test]
+    #[serial_test::parallel(env)]
     #[cfg(unix)]
     fn test_run_kitty_command_times_out_hung_remote_control_process() {
         let log_path = unique_test_log_path("hung-remote-control-timeout");
@@ -1529,8 +1531,10 @@ mod tests {
 
     /// Verifies KittyMultiplexer can be created with various socket configurations.
     #[test]
+    #[serial_test::serial(env)]
     #[serial_test::file_serial]
     fn test_kitty_multiplexer_creation() {
+        let _env = crate::test_env::EnvSnapshot::take();
         // Set up a test environment with proper kitty configuration
         let test_config = "# Test kitty configuration\nallow_remote_control yes\nenabled_layouts splits\nlisten_on unix:/tmp/kitty-ah.sock\n";
         let _guard = setup_test_home_with_config(test_config);
@@ -1562,8 +1566,10 @@ mod tests {
 
     /// Verifies configuration checking collects all errors, not just the first.
     #[test]
+    #[serial_test::serial(env)]
     #[serial_test::file_serial]
     fn test_check_configuration_collects_multiple_errors() {
+        let _env = crate::test_env::EnvSnapshot::take();
         // Set up test environment with incomplete kitty configuration
         // (missing remote control and socket settings)
         let incomplete_config = "# Incomplete kitty configuration\n# Missing: allow_remote_control yes\n# Missing: listen_on unix:/tmp/kitty-ah.sock\n# Has only layout setting\nenabled_layouts splits\n";
@@ -1616,8 +1622,10 @@ mod tests {
 
     /// Verifies configuration check passes with a complete valid configuration.
     #[test]
+    #[serial_test::serial(env)]
     #[serial_test::file_serial]
     fn test_check_configuration_with_complete_config() {
+        let _env = crate::test_env::EnvSnapshot::take();
         // Set up test environment with complete kitty configuration
         let complete_config = "# Complete kitty configuration\nallow_remote_control yes\nlisten_on unix:/tmp/kitty-ah.sock\nenabled_layouts splits\n";
         let _guard = setup_test_home_with_config(complete_config);
@@ -1646,8 +1654,10 @@ mod tests {
 
     /// Verifies configuration checking handles missing config file gracefully.
     #[test]
+    #[serial_test::serial(env)]
     #[serial_test::file_serial]
     fn test_check_configuration_without_config_file() {
+        let _env = crate::test_env::EnvSnapshot::take();
         // Set up test environment without any configuration file
         let _guard = setup_test_home_without_config();
 
@@ -1711,6 +1721,7 @@ mod tests {
 
     /// Verifies window ID parsing from kitty command output.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_window_id() {
         let kitty = KittyMultiplexer::default();
 
@@ -1725,6 +1736,7 @@ mod tests {
 
     /// Verifies pane ID parsing from kitty command output.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_pane_id() {
         let kitty = KittyMultiplexer::default();
 
@@ -1738,8 +1750,10 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(env)]
     #[serial_test::file_serial]
     fn test_open_window_with_title_and_cwd() {
+        let _env = crate::test_env::EnvSnapshot::take();
         // Skip kitty tests in CI environments where kitty remote control is not available
         if std::env::var("CI").is_ok() {
             tracing::info!("Skipping kitty test in CI environment");
@@ -1791,8 +1805,10 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(env)]
     #[serial_test::file_serial]
     fn test_open_window_focus() {
+        let _env = crate::test_env::EnvSnapshot::take();
         // Skip kitty tests in CI environments where kitty remote control is not available
         if std::env::var("CI").is_ok() {
             tracing::info!("Skipping kitty test in CI environment");
@@ -1853,8 +1869,10 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(env)]
     #[serial_test::file_serial]
     fn test_split_pane() {
+        let _env = crate::test_env::EnvSnapshot::take();
         // Skip kitty tests in CI environments where kitty remote control is not available
         if std::env::var("CI").is_ok() {
             tracing::info!("Skipping kitty test in CI environment");
@@ -1965,8 +1983,10 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(env)]
     #[serial_test::file_serial]
     fn test_split_pane_with_initial_command() {
+        let _env = crate::test_env::EnvSnapshot::take();
         // Skip kitty tests in CI environments where kitty remote control is not available
         if std::env::var("CI").is_ok() {
             tracing::info!("Skipping kitty test in CI environment");
@@ -2012,8 +2032,10 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(env)]
     #[serial_test::file_serial]
     fn test_run_command_and_send_text() {
+        let _env = crate::test_env::EnvSnapshot::take();
         // Skip kitty tests in CI environments where kitty remote control is not available
         if std::env::var("CI").is_ok() {
             tracing::info!("Skipping kitty test in CI environment");
@@ -2086,8 +2108,10 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(env)]
     #[serial_test::file_serial]
     fn test_focus_window_and_pane() {
+        let _env = crate::test_env::EnvSnapshot::take();
         // Skip kitty tests in CI environments where kitty remote control is not available
         if std::env::var("CI").is_ok() {
             tracing::warn!("skipping kitty test in CI environment");
@@ -2188,8 +2212,10 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(env)]
     #[serial_test::file_serial]
     fn test_list_windows_filtering() {
+        let _env = crate::test_env::EnvSnapshot::take();
         // Skip kitty tests in CI environments where kitty remote control is not available
         if std::env::var("CI").is_ok() {
             tracing::warn!("skipping kitty test in CI environment");
@@ -2313,8 +2339,10 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(env)]
     #[serial_test::file_serial]
     fn test_error_handling_invalid_window() {
+        let _env = crate::test_env::EnvSnapshot::take();
         // Skip kitty tests in CI environments where kitty remote control is not available
         if std::env::var("CI").is_ok() {
             tracing::warn!("skipping kitty test in CI environment");
@@ -2342,8 +2370,10 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(env)]
     #[serial_test::file_serial]
     fn test_error_handling_invalid_pane() {
+        let _env = crate::test_env::EnvSnapshot::take();
         // Skip kitty tests in CI environments where kitty remote control is not available
         if std::env::var("CI").is_ok() {
             tracing::warn!("skipping kitty test in CI environment");
@@ -2383,8 +2413,10 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(env)]
     #[serial_test::file_serial]
     fn test_complex_layout_creation() {
+        let _env = crate::test_env::EnvSnapshot::take();
         // Skip kitty tests in CI environments where kitty remote control is not available
         if std::env::var("CI").is_ok() {
             tracing::warn!("skipping kitty test in CI environment");
@@ -2520,8 +2552,10 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(env)]
     #[serial_test::file_serial]
     fn test_read_default_config() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let test_config = "# Test kitty configuration\nallow_remote_control yes\nlisten_on unix:/tmp/kitty-ah.sock\n";
         let _guard = setup_test_home_with_config(test_config);
 
@@ -2546,8 +2580,10 @@ mod tests {
 
     /// Verifies appropriate error when config file is missing.
     #[test]
+    #[serial_test::serial(env)]
     #[serial_test::file_serial]
     fn test_read_default_config_missing_file() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let _guard = setup_test_home_without_config();
 
         let kitty = KittyMultiplexer::default();
@@ -2574,8 +2610,10 @@ mod tests {
 
     /// Verifies detection of allow_remote_control setting in config.
     #[test]
+    #[serial_test::serial(env)]
     #[serial_test::file_serial]
     fn test_check_remote_control_from_config() {
+        let _env = crate::test_env::EnvSnapshot::take();
         // Test case 1: Config with remote control enabled
         {
             let test_config = "# Kitty configuration\nallow_remote_control yes\nlisten_on unix:/tmp/kitty-ah.sock\n";
@@ -2627,8 +2665,10 @@ mod tests {
 
     /// Verifies detection of enabled_layouts splits setting in config.
     #[test]
+    #[serial_test::serial(env)]
     #[serial_test::file_serial]
     fn test_check_enable_layout_split_from_config() {
+        let _env = crate::test_env::EnvSnapshot::take();
         // Test case 1: Config with layout split enabled
         {
             let test_config =
@@ -2703,8 +2743,10 @@ mod tests {
 
     /// Verifies config methods return errors when config file is missing.
     #[test]
+    #[serial_test::serial(env)]
     #[serial_test::file_serial]
     fn test_config_methods_with_missing_file() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let _guard = setup_test_home_without_config();
 
         let kitty = KittyMultiplexer::default();
@@ -2757,6 +2799,7 @@ mod tests {
 
     /// Verifies that version() returns a valid version string when kitty is available.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_version_returns_value() {
         // Test that version() returns Some value when kitty is available
         // This is a simple sanity check that the function works
@@ -2789,8 +2832,10 @@ mod tests {
 
         /// Verifies is_available() reports kitty availability based on config.
         #[test]
+        #[serial_test::serial(env)]
         #[serial_test::file_serial]
         fn test_kitty_availability() {
+            let _env = crate::test_env::EnvSnapshot::take();
             {
                 // When kitty is configured correctly is should be available
                 let complete_config = "# Complete kitty configuration\nallow_remote_control yes\nlisten_on unix:/tmp/kitty-ah.sock\nenabled_layouts splits\n";
@@ -2813,8 +2858,10 @@ mod tests {
 
         /// Verifies window creation with custom title and working directory.
         #[test]
+        #[serial_test::serial(env)]
         #[serial_test::file_serial]
         fn test_open_window_with_title_and_cwd() {
+            let _env = crate::test_env::EnvSnapshot::take();
             skip_in_ci!("Kitty GUI tests require D-Bus services not available in CI");
             let Some(socket_path) = start_test_kitty_or_skip() else {
                 return;
@@ -2854,8 +2901,10 @@ mod tests {
 
         /// Verifies that a window can be opened with focus enabled.
         #[test]
+        #[serial_test::serial(env)]
         #[serial_test::file_serial]
         fn test_open_window_focus() {
+            let _env = crate::test_env::EnvSnapshot::take();
             skip_in_ci!("Kitty GUI tests require D-Bus services not available in CI");
             let Some(socket_path) = start_test_kitty_or_skip() else {
                 return;
@@ -2896,8 +2945,10 @@ mod tests {
 
         /// Verifies horizontal and vertical pane splitting functionality.
         #[test]
+        #[serial_test::serial(env)]
         #[serial_test::file_serial]
         fn test_split_pane() {
+            let _env = crate::test_env::EnvSnapshot::take();
             skip_in_ci!("Kitty GUI tests require D-Bus services not available in CI");
             let Some(socket_path) = start_test_kitty_or_skip() else {
                 return;
@@ -2982,8 +3033,10 @@ mod tests {
 
         /// Verifies pane splitting with an initial command execution.
         #[test]
+        #[serial_test::serial(env)]
         #[serial_test::file_serial]
         fn test_split_pane_with_initial_command() {
+            let _env = crate::test_env::EnvSnapshot::take();
             skip_in_ci!("Kitty GUI tests require D-Bus services not available in CI");
             let Some(socket_path) = start_test_kitty_or_skip() else {
                 return;
@@ -3020,8 +3073,10 @@ mod tests {
 
         /// Verifies command execution and text sending to windows.
         #[test]
+        #[serial_test::serial(env)]
         #[serial_test::file_serial]
         fn test_run_command_and_send_text() {
+            let _env = crate::test_env::EnvSnapshot::take();
             skip_in_ci!("Kitty GUI tests require D-Bus services not available in CI");
             let Some(socket_path) = start_test_kitty_or_skip() else {
                 return;
@@ -3094,8 +3149,10 @@ mod tests {
 
         /// Verifies window and pane focus switching operations.
         #[test]
+        #[serial_test::serial(env)]
         #[serial_test::file_serial]
         fn test_focus_window_and_pane() {
+            let _env = crate::test_env::EnvSnapshot::take();
             skip_in_ci!("Kitty GUI tests require D-Bus services not available in CI");
             let Some(socket_path) = start_test_kitty_or_skip() else {
                 return;
@@ -3193,8 +3250,10 @@ mod tests {
 
         /// Verifies window listing with optional title filtering.
         #[test]
+        #[serial_test::serial(env)]
         #[serial_test::file_serial]
         fn test_list_windows_filtering() {
+            let _env = crate::test_env::EnvSnapshot::take();
             skip_in_ci!("Kitty GUI tests require D-Bus services not available in CI");
             let Some(socket_path) = start_test_kitty_or_skip() else {
                 return;
@@ -3315,8 +3374,10 @@ mod tests {
 
         /// Verifies graceful error handling for operations on invalid windows.
         #[test]
+        #[serial_test::serial(env)]
         #[serial_test::file_serial]
         fn test_error_handling_invalid_window() {
+            let _env = crate::test_env::EnvSnapshot::take();
             skip_in_ci!("Kitty GUI tests require D-Bus services not available in CI");
             let Some(socket_path) = start_test_kitty_or_skip() else {
                 return;
@@ -3341,8 +3402,10 @@ mod tests {
 
         /// Verifies graceful error handling for operations on invalid panes.
         #[test]
+        #[serial_test::serial(env)]
         #[serial_test::file_serial]
         fn test_error_handling_invalid_pane() {
+            let _env = crate::test_env::EnvSnapshot::take();
             skip_in_ci!("Kitty GUI tests require D-Bus services not available in CI");
             let Some(socket_path) = start_test_kitty_or_skip() else {
                 return;
@@ -3379,8 +3442,10 @@ mod tests {
 
         /// Verifies creation of a complex 3-pane layout (editor, agent, logs).
         #[test]
+        #[serial_test::serial(env)]
         #[serial_test::file_serial]
         fn test_complex_layout_creation() {
+            let _env = crate::test_env::EnvSnapshot::take();
             skip_in_ci!("Kitty GUI tests require D-Bus services not available in CI");
             let Some(socket_path) = start_test_kitty_or_skip() else {
                 return;
@@ -3521,8 +3586,10 @@ mod tests {
     /// slots, then invoke `stop_test_kitty()` from inside `catch_unwind`
     /// (after panicking) to assert it leaves the host clean.
     #[test]
+    #[serial_test::serial(env)]
     #[cfg(unix)]
     fn test_stop_test_kitty_cleans_socket_after_panic() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let log_path = unique_test_log_path("stop-test-kitty-cleans-after-panic");
         std::fs::write(&log_path, "starting simulated panic cleanup regression\n")
             .expect("write kitty cleanup regression log");

@@ -1789,6 +1789,7 @@ mod tests {
 
     /// Only servers on this process's socket directories are matched.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_own_zellij_servers_are_matched_by_socket_dir() {
         let prefixes = ["/tmp/zt-42-".to_string(), "/tmp/zt-nx-42/".to_string()];
         let listing = "\
@@ -1994,6 +1995,7 @@ mod tests {
 
     /// Verifies that version() returns a valid version string when zellij is available.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_version_returns_value() {
         if ZellijMultiplexer::new().is_err() {
             skip_void!("zellij binary not available");
@@ -2019,6 +2021,7 @@ mod tests {
 
     /// Verifies pane ID parsing strips role suffix correctly.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_pane_to_session_name_with_role_suffix() {
         assert_eq!(
             pane_to_session_name(&"ah-session.0".to_string()),
@@ -2029,6 +2032,7 @@ mod tests {
 
     /// Verifies pane ID parsing strips zellij-pane- prefix correctly.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_pane_to_session_name_with_zellij_prefix() {
         assert_eq!(
             pane_to_session_name(&"zellij-pane-ah-session".to_string()),
@@ -2038,6 +2042,7 @@ mod tests {
 
     /// Verifies plain session names pass through unchanged.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_pane_to_session_name_passthrough() {
         assert_eq!(
             pane_to_session_name(&"plain-session".to_string()),
@@ -2048,10 +2053,10 @@ mod tests {
     /// Verifies readiness accepts an exactly listed session and does not use
     /// the slower `dump-layout` action probe as a lifecycle gate.
     #[test]
+    #[serial_test::serial(env)]
     #[serial_test::file_serial]
     fn test_wait_for_session_ready_uses_session_listing_only() {
-        use std::io::Write;
-        use std::os::unix::fs::PermissionsExt;
+        let _env = crate::test_env::EnvSnapshot::take();
 
         let session_name = "ready-listed-session";
         let temp_dir =
@@ -2061,11 +2066,11 @@ mod tests {
         let _ = std::fs::remove_dir_all(&temp_dir);
         std::fs::create_dir_all(&temp_dir).expect("create fake zellij dir");
 
-        {
-            let mut script = std::fs::File::create(&fake_zellij).expect("create fake zellij");
-            writeln!(
-                script,
-                r#"#!/bin/sh
+        // Written in a forked child, so no descriptor open for writing can be
+        // inherited by a process another test thread spawns, which would make
+        // the exec below fail with ETXTBSY ("Text file busy").
+        let script = format!(
+            r#"#!/bin/sh
 printf '%s\n' "$*" >> "$FAKE_ZELLIJ_LOG"
 case "$*" in
   "list-sessions --short")
@@ -2081,21 +2086,9 @@ case "$*" in
     exit 64
     ;;
 esac"#
-            )
+        );
+        ah_test_process_tree::write_executable(&fake_zellij, script + "\n")
             .expect("write fake zellij");
-            // Explicitly close the writable handle before chmod + exec.
-            // On Linux, an open writable fd to a file makes subsequent
-            // execve fail with ETXTBSY ("Text file busy"). Without this
-            // explicit drop, `Command::new("zellij")` below races against
-            // the implicit drop at end-of-scope and intermittently fails
-            // before the fake script ever runs, leaving FAKE_ZELLIJ_LOG
-            // unwritten.
-            script.sync_all().expect("sync fake zellij");
-        }
-        let mut permissions =
-            std::fs::metadata(&fake_zellij).expect("fake zellij metadata").permissions();
-        permissions.set_mode(0o755);
-        std::fs::set_permissions(&fake_zellij, permissions).expect("chmod fake zellij");
 
         let old_path = env::var_os("PATH").unwrap_or_default();
         let fake_path = format!("{}:{}", temp_dir.display(), old_path.to_string_lossy());
@@ -2124,6 +2117,7 @@ esac"#
 
     /// Verifies that id() returns "zellij" for the multiplexer.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_zellij_id() {
         if let Ok(mux) = ZellijMultiplexer::new() {
             assert_eq!(mux.id(), "zellij");
@@ -2134,6 +2128,7 @@ esac"#
     /// (`zellij-pane-<session>`, `<session>.<n>`) name no pane, so focusing or
     /// marking one is NotAvailable, decided before any zellij command runs.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_zellij_pane_operations_on_placeholder_ids_are_not_available() {
         let mux = ZellijMultiplexer;
         for placeholder in ["dummy", "zellij-pane-s1", "s1.0"] {
@@ -2160,6 +2155,7 @@ esac"#
     /// `<session>.terminal_<n>` carries both the session and the pane; the
     /// session may itself contain dots.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_zellij_pane_ids_round_trip() {
         assert_eq!(
             zellij_pane_id(Some("main"), "terminal_7"),
@@ -2194,6 +2190,7 @@ esac"#
     /// then the rest of that tab, then other tabs newest first. Marker lookup
     /// matches the exact name of a live pane.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_zellij_pane_listing_order_and_names() {
         let json = r#"[
           {"id":0,"is_plugin":true,"is_focused":false,"title":"compact-bar","exited":false,"tab_id":0},
@@ -2231,6 +2228,7 @@ esac"#
     /// space, and exited panes do not count), and a rename is confirmed only
     /// by the pane's listed name.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_zellij_new_pane_and_name_confirmation_from_listings() {
         let before: Vec<ZellijPaneInfo> = serde_json::from_str(
             r#"[
@@ -2274,6 +2272,7 @@ esac"#
     /// `poll_until` returns the first `Some`, tries at least once even with
     /// no time, and gives up at its deadline.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_zellij_poll_until() {
         let mut calls = 0;
         assert_eq!(
@@ -2299,8 +2298,10 @@ esac"#
 
     /// Verifies current_window() returns session from ZELLIJ_SESSION_NAME.
     #[test]
+    #[serial_test::serial(env)]
     #[serial_test::file_serial]
     fn test_current_window_with_env() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let session_name = "test-session";
         env::set_var("ZELLIJ_SESSION_NAME", session_name);
         if let Ok(mux) = ZellijMultiplexer::new() {
@@ -2312,8 +2313,10 @@ esac"#
 
     /// Verifies current_window() returns None when ZELLIJ_SESSION_NAME is unset.
     #[test]
+    #[serial_test::serial(env)]
     #[serial_test::file_serial]
     fn test_current_window_without_env() {
+        let _env = crate::test_env::EnvSnapshot::take();
         env::remove_var("ZELLIJ_SESSION_NAME");
         if let Ok(mux) = ZellijMultiplexer::new() {
             let result = mux.current_window().unwrap();
@@ -2323,8 +2326,10 @@ esac"#
 
     /// Verifies current_window() handles empty ZELLIJ_SESSION_NAME variable.
     #[test]
+    #[serial_test::serial(env)]
     #[serial_test::file_serial]
     fn test_current_window_empty_env() {
+        let _env = crate::test_env::EnvSnapshot::take();
         env::set_var("ZELLIJ_SESSION_NAME", "");
         if let Ok(mux) = ZellijMultiplexer::new() {
             let result = mux.current_window().unwrap();
@@ -2335,8 +2340,10 @@ esac"#
 
     /// Verifies current_pane() returns value from ZELLIJ_PANE_ID variable.
     #[test]
+    #[serial_test::serial(env)]
     #[serial_test::file_serial]
     fn test_current_pane_with_env() {
+        let _env = crate::test_env::EnvSnapshot::take();
         env::set_var("ZELLIJ_PANE_ID", "5");
         if let Ok(mux) = ZellijMultiplexer::new() {
             let result = mux.current_pane().unwrap();
@@ -2347,8 +2354,10 @@ esac"#
 
     /// Verifies current_pane() returns None when ZELLIJ_PANE_ID is unset.
     #[test]
+    #[serial_test::serial(env)]
     #[serial_test::file_serial]
     fn test_current_pane_without_env() {
+        let _env = crate::test_env::EnvSnapshot::take();
         env::remove_var("ZELLIJ_PANE_ID");
         if let Ok(mux) = ZellijMultiplexer::new() {
             let result = mux.current_pane().unwrap();
@@ -2358,8 +2367,10 @@ esac"#
 
     /// Verifies current_pane() handles empty ZELLIJ_PANE_ID variable.
     #[test]
+    #[serial_test::serial(env)]
     #[serial_test::file_serial]
     fn test_current_pane_empty_env() {
+        let _env = crate::test_env::EnvSnapshot::take();
         env::set_var("ZELLIJ_PANE_ID", "");
         if let Ok(mux) = ZellijMultiplexer::new() {
             let result = mux.current_pane().unwrap();
@@ -2370,8 +2381,10 @@ esac"#
 
     /// Verifies window opening creates or reuses a zellij session.
     #[test]
+    #[serial_test::serial(env)]
     #[serial_test::file_serial]
     fn test_open_window_in_zellij() {
+        let _env = crate::test_env::EnvSnapshot::take();
         init_tracing();
 
         // Skip in CI: zellij has limitations in CI
@@ -2415,8 +2428,10 @@ esac"#
 
     /// Verifies window opening with custom working directory.
     #[test]
+    #[serial_test::serial(env)]
     #[serial_test::file_serial]
     fn test_open_window_with_cwd() {
+        let _env = crate::test_env::EnvSnapshot::take();
         init_tracing();
 
         // Skip in CI: zellij has limitations in CI
@@ -2451,8 +2466,10 @@ esac"#
 
     /// Verifies window opening reuses existing session.
     #[test]
+    #[serial_test::serial(env)]
     #[serial_test::file_serial]
     fn test_open_window_existing_session() {
+        let _env = crate::test_env::EnvSnapshot::take();
         init_tracing();
 
         // Skip in CI: zellij has limitations in CI
@@ -2491,8 +2508,10 @@ esac"#
 
     /// Verifies vertical pane splitting creates stacked panes.
     #[test]
+    #[serial_test::serial(env)]
     #[serial_test::file_serial]
     fn test_split_pane_vertical() {
+        let _env = crate::test_env::EnvSnapshot::take();
         init_tracing();
 
         // Skip in CI: zellij has limitations in CI
@@ -2531,8 +2550,10 @@ esac"#
 
     /// Verifies horizontal pane splitting creates side-by-side panes.
     #[test]
+    #[serial_test::serial(env)]
     #[serial_test::file_serial]
     fn test_split_pane_horizontal() {
+        let _env = crate::test_env::EnvSnapshot::take();
         init_tracing();
 
         // Skip in CI: zellij has limitations in CI
@@ -2571,8 +2592,10 @@ esac"#
 
     /// Verifies split_pane creates and waits for a missing target session.
     #[test]
+    #[serial_test::serial(env)]
     #[serial_test::file_serial]
     fn test_split_pane_auto_creates_target_session() {
+        let _env = crate::test_env::EnvSnapshot::take();
         init_tracing();
 
         // Skip in CI: zellij has limitations in CI
@@ -2634,8 +2657,10 @@ esac"#
 
     /// Verifies split_pane changes working directory correctly.
     #[test]
+    #[serial_test::serial(env)]
     #[serial_test::file_serial]
     fn test_split_pane_with_cwd() {
+        let _env = crate::test_env::EnvSnapshot::take();
         init_tracing();
 
         // Skip in CI: zellij has limitations in CI
@@ -2675,8 +2700,10 @@ esac"#
 
     /// Verifies split_pane with initial command execution.
     #[test]
+    #[serial_test::serial(env)]
     #[serial_test::file_serial]
     fn test_split_pane_with_initial_cmd() {
+        let _env = crate::test_env::EnvSnapshot::take();
         init_tracing();
 
         // Skip in CI: zellij has limitations in CI
@@ -2714,8 +2741,10 @@ esac"#
 
     /// Verifies split_pane with environment variables.
     #[test]
+    #[serial_test::serial(env)]
     #[serial_test::file_serial]
     fn test_split_pane_with_env() {
+        let _env = crate::test_env::EnvSnapshot::take();
         init_tracing();
 
         // Skip in CI: zellij has limitations in CI
@@ -2754,8 +2783,10 @@ esac"#
 
     /// Verifies split_pane handles complex commands with pipes and redirects.
     #[test]
+    #[serial_test::serial(env)]
     #[serial_test::file_serial]
     fn test_split_pane_complex_command() {
+        let _env = crate::test_env::EnvSnapshot::take();
         init_tracing();
 
         // Skip in CI: zellij has limitations in CI
@@ -2795,8 +2826,10 @@ esac"#
 
     /// Verifies basic command execution in a pane.
     #[test]
+    #[serial_test::serial(env)]
     #[serial_test::file_serial]
     fn test_run_command_basic() {
+        let _env = crate::test_env::EnvSnapshot::take();
         init_tracing();
 
         // Skip in CI: zellij has limitations in CI
@@ -2828,8 +2861,10 @@ esac"#
 
     /// Verifies run_command with custom working directory.
     #[test]
+    #[serial_test::serial(env)]
     #[serial_test::file_serial]
     fn test_run_command_with_cwd() {
+        let _env = crate::test_env::EnvSnapshot::take();
         init_tracing();
 
         // Skip in CI: zellij has limitations in CI
@@ -2862,8 +2897,10 @@ esac"#
 
     /// Verifies run_command with environment variables.
     #[test]
+    #[serial_test::serial(env)]
     #[serial_test::file_serial]
     fn test_run_command_with_env() {
+        let _env = crate::test_env::EnvSnapshot::take();
         init_tracing();
 
         // Skip in CI: zellij has limitations in CI
@@ -2900,8 +2937,10 @@ esac"#
     /// function automatically creates the session using `zellij attach --create-background`,
     /// so the command should succeed.
     #[test]
+    #[serial_test::serial(env)]
     #[serial_test::file_serial]
     fn test_run_command_auto_creates_session() {
+        let _env = crate::test_env::EnvSnapshot::take();
         init_tracing();
 
         // Skip in CI: zellij has limitations in CI
@@ -2964,8 +3003,10 @@ esac"#
 
     /// Verifies basic text sending to a pane.
     #[test]
+    #[serial_test::serial(env)]
     #[serial_test::file_serial]
     fn test_send_text_basic() {
+        let _env = crate::test_env::EnvSnapshot::take();
         init_tracing();
 
         // Skip in CI: zellij has limitations in CI
@@ -2992,8 +3033,10 @@ esac"#
 
     /// Verifies text sending with newline character.
     #[test]
+    #[serial_test::serial(env)]
     #[serial_test::file_serial]
     fn test_send_text_with_newline() {
+        let _env = crate::test_env::EnvSnapshot::take();
         init_tracing();
 
         // Skip in CI: zellij has limitations in CI
@@ -3021,8 +3064,10 @@ esac"#
 
     /// Verifies text sending handles special characters correctly.
     #[test]
+    #[serial_test::serial(env)]
     #[serial_test::file_serial]
     fn test_send_text_special_chars() {
+        let _env = crate::test_env::EnvSnapshot::take();
         init_tracing();
 
         // Skip in CI: zellij has limitations in CI
@@ -3063,8 +3108,10 @@ esac"#
     /// function automatically creates the session using `zellij attach --create-background`,
     /// so the send_text should succeed.
     #[test]
+    #[serial_test::serial(env)]
     #[serial_test::file_serial]
     fn test_send_text_auto_creates_session() {
+        let _env = crate::test_env::EnvSnapshot::take();
         init_tracing();
 
         // Skip in CI: zellij has limitations in CI
@@ -3107,8 +3154,10 @@ esac"#
 
     /// Verifies listing all zellij sessions.
     #[test]
+    #[serial_test::serial(env)]
     #[serial_test::file_serial]
     fn test_list_windows_all() {
+        let _env = crate::test_env::EnvSnapshot::take();
         init_tracing();
 
         // Skip in CI: zellij has limitations in CI
@@ -3134,8 +3183,10 @@ esac"#
 
     /// Verifies session listing with title filter.
     #[test]
+    #[serial_test::serial(env)]
     #[serial_test::file_serial]
     fn test_list_windows_with_filter() {
+        let _env = crate::test_env::EnvSnapshot::take();
         init_tracing();
 
         // Skip in CI: zellij has limitations in CI
@@ -3163,6 +3214,7 @@ esac"#
 
     /// Verifies listing returns empty when no matching sessions exist.
     #[test]
+    #[serial_test::parallel(env)]
     #[serial_test::file_serial]
     fn test_list_windows_no_sessions() {
         init_tracing();
@@ -3181,8 +3233,10 @@ esac"#
 
     /// Verifies window focus operation (may require terminal).
     #[test]
+    #[serial_test::serial(env)]
     #[serial_test::file_serial]
     fn test_focus_window() {
+        let _env = crate::test_env::EnvSnapshot::take();
         init_tracing();
 
         // Skip in CI: zellij has limitations in CI
@@ -3207,6 +3261,7 @@ esac"#
 
     /// Verifies focus_window fails for non-existent session.
     #[test]
+    #[serial_test::parallel(env)]
     #[serial_test::file_serial]
     fn test_focus_window_invalid_session() {
         init_tracing();
@@ -3220,8 +3275,10 @@ esac"#
 
     /// Verifies proper escaping of single quotes in commands.
     #[test]
+    #[serial_test::serial(env)]
     #[serial_test::file_serial]
     fn test_command_escaping_single_quotes() {
+        let _env = crate::test_env::EnvSnapshot::take();
         init_tracing();
 
         // Skip in CI: zellij has limitations in CI
@@ -3253,8 +3310,10 @@ esac"#
 
     /// Verifies proper escaping of double quotes in commands.
     #[test]
+    #[serial_test::serial(env)]
     #[serial_test::file_serial]
     fn test_command_escaping_double_quotes() {
+        let _env = crate::test_env::EnvSnapshot::take();
         init_tracing();
 
         // Skip in CI: zellij has limitations in CI
@@ -3286,8 +3345,10 @@ esac"#
 
     /// Verifies proper escaping of dollar signs in commands.
     #[test]
+    #[serial_test::serial(env)]
     #[serial_test::file_serial]
     fn test_command_escaping_dollar_signs() {
+        let _env = crate::test_env::EnvSnapshot::take();
         init_tracing();
 
         // Skip in CI: zellij has limitations in CI
@@ -3319,8 +3380,10 @@ esac"#
 
     /// Verifies proper escaping of backslashes in commands.
     #[test]
+    #[serial_test::serial(env)]
     #[serial_test::file_serial]
     fn test_command_escaping_backslashes() {
+        let _env = crate::test_env::EnvSnapshot::take();
         init_tracing();
 
         // Skip in CI: zellij has limitations in CI
@@ -3352,8 +3415,10 @@ esac"#
 
     /// Verifies proper escaping of mixed special characters in commands.
     #[test]
+    #[serial_test::serial(env)]
     #[serial_test::file_serial]
     fn test_command_escaping_mixed_special_chars() {
+        let _env = crate::test_env::EnvSnapshot::take();
         init_tracing();
 
         // Skip in CI: zellij has limitations in CI
@@ -3385,8 +3450,10 @@ esac"#
 
     /// Verifies complete zellij session lifecycle: create, use, destroy.
     #[test]
+    #[serial_test::serial(env)]
     #[serial_test::file_serial]
     fn test_zellij_integration_lifecycle() {
+        let _env = crate::test_env::EnvSnapshot::take();
         init_tracing();
 
         // Skip in CI: zellij has limitations in CI
@@ -3483,8 +3550,10 @@ esac"#
 
     /// Verifies run_command does not create new panes.
     #[test]
+    #[serial_test::serial(env)]
     #[serial_test::file_serial]
     fn test_run_command_does_not_create_panes() {
+        let _env = crate::test_env::EnvSnapshot::take();
         init_tracing();
 
         // Skip in CI: zellij has limitations in CI
@@ -3548,8 +3617,10 @@ esac"#
 
     /// Verifies split_pane creates new panes.
     #[test]
+    #[serial_test::serial(env)]
     #[serial_test::file_serial]
     fn test_split_pane_creates_new_panes() {
+        let _env = crate::test_env::EnvSnapshot::take();
         init_tracing();
 
         // Skip in CI: zellij has limitations in CI
@@ -3600,7 +3671,10 @@ esac"#
     /// background thread.  We poll `zellij list-sessions` until the session
     /// appears, then force-delete it to unblock the thread.
     #[test]
+    #[serial_test::serial(env)]
+    #[serial_test::file_serial]
     fn test_start_session_creates_new_session() {
+        let _env = crate::test_env::EnvSnapshot::take();
         init_tracing();
         skip_in_ci!("zellij not available in CI environment");
 
@@ -3682,8 +3756,11 @@ esac"#
     /// Verifies that `start_session` does NOT create a duplicate when the
     /// session already exists.
     #[test]
+    #[serial_test::serial(env)]
+    #[serial_test::file_serial]
     #[cfg(not(windows))]
     fn test_start_session_no_duplicate_for_existing_session() {
+        let _env = crate::test_env::EnvSnapshot::take();
         init_tracing();
         let temp_dir = std::env::temp_dir().join(format!(
             "ah-mux-fake-zellij-no-duplicate-{}-{}",
@@ -3705,12 +3782,12 @@ esac"#
                 .as_millis()
         );
 
-        {
-            use std::io::Write;
-            let mut script = std::fs::File::create(&fake_zellij).expect("create fake zellij");
-            writeln!(
-                script,
-                r#"#!/bin/sh
+        // Written in a forked child, so no descriptor open for writing can be
+        // inherited by a process another test thread spawns, which would make
+        // its exec fail with ETXTBSY ("Text file busy").
+        ah_test_process_tree::write_executable(
+            &fake_zellij,
+            r#"#!/bin/sh
 printf '%s\n' "$*" >> "$FAKE_ZELLIJ_LOG"
 case "$1" in
   --version)
@@ -3729,21 +3806,9 @@ case "$1" in
     exit 1
     ;;
 esac
-"#
-            )
-            .expect("write fake zellij");
-            script.flush().expect("flush fake zellij");
-            script.sync_all().expect("sync fake zellij");
-        }
-
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mut permissions =
-                std::fs::metadata(&fake_zellij).expect("fake zellij metadata").permissions();
-            permissions.set_mode(0o755);
-            std::fs::set_permissions(&fake_zellij, permissions).expect("chmod fake zellij");
-        }
+"#,
+        )
+        .expect("write fake zellij");
 
         let old_path = env::var_os("PATH").unwrap_or_default();
         let fake_path = format!("{}:{}", temp_dir.display(), old_path.to_string_lossy());
@@ -3785,7 +3850,10 @@ esac
     /// immediately and sends the command to the current session, regardless
     /// of the session name.
     #[test]
+    #[serial_test::serial(env)]
+    #[serial_test::file_serial]
     fn test_start_session_already_inside_target_session() {
+        let _env = crate::test_env::EnvSnapshot::take();
         init_tracing();
         skip_in_ci!("zellij not available in CI environment");
 
@@ -3841,7 +3909,10 @@ esac
     /// Verifies that `start_session` returns immediately when inside ANY
     /// Zellij session, regardless of the session name.
     #[test]
+    #[serial_test::serial(env)]
+    #[serial_test::file_serial]
     fn test_start_session_inside_different_session() {
+        let _env = crate::test_env::EnvSnapshot::take();
         init_tracing();
         skip_in_ci!("zellij not available in CI environment");
 
@@ -3914,8 +3985,10 @@ esac
     /// here would cause back-to-back tests in the same PID range to see
     /// each other's stale state.
     #[test]
+    #[serial_test::serial(env)]
     #[serial_test::file_serial]
     fn test_socket_dir_cleanup_after_panic() {
+        let _env = crate::test_env::EnvSnapshot::take();
         let servers = setup_test_socket_dir("panic-regression");
         let socket_dir = servers.socket_dir.clone().expect("a socket directory");
         assert!(

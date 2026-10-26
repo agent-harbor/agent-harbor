@@ -248,11 +248,7 @@ mod tests {
 
     #[cfg(unix)]
     fn write_executable_script(path: &Path, contents: &str) {
-        std::fs::write(path, contents).expect("write script");
-        use std::os::unix::fs::PermissionsExt;
-        let mut perms = std::fs::metadata(path).expect("script metadata").permissions();
-        perms.set_mode(0o755);
-        std::fs::set_permissions(path, perms).expect("set executable bit");
+        ah_test_process_tree::write_executable(path, contents).expect("write script");
     }
 
     #[cfg(unix)]

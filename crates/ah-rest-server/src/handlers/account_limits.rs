@@ -10,7 +10,7 @@
 //! - `GET /api/v1/account-limits/{account_id}`: one account.
 //! - `GET /api/v1/account-limits/events`: SSE, a `snapshot` then
 //!   `window_updated` and `credentials_updated` (and, AL11, `refresh_started`
-//!   and `refresh_finished`), with a 15 s keep-alive.
+//!   and `refresh_finished`; AL26, `refresh_recorded`), with a 15 s keep-alive.
 //! - `POST /api/v1/account-limits/{account_id}/refresh` and
 //!   `POST /api/v1/account-limits/refresh` (AL11): a manual refresh on the
 //!   daemon's refresh scheduler (`crate::account_limits::manual`), `202
@@ -64,12 +64,13 @@ use ah_local_db::{
 };
 use ah_rest_api_contract::{
     ACCOUNT_LIMITS_CREDENTIALS_UPDATED_EVENT, ACCOUNT_LIMITS_REFRESH_FINISHED_EVENT,
-    ACCOUNT_LIMITS_REFRESH_STARTED_EVENT, ACCOUNT_LIMITS_SNAPSHOT_EVENT,
-    ACCOUNT_LIMITS_SYNC_STATUS_EVENT, ACCOUNT_LIMITS_WINDOW_UPDATED_EVENT, AccountAvailability,
-    AccountCredentialFactor, AccountCredentialFacts, AccountCredentialSummary,
-    AccountCredentialsUpdated, AccountLimitCollector, AccountLimitRefusedRequest,
-    AccountLimitWindow, AccountLimitWindowUpdated, AccountLimits, AccountLimitsList,
-    AccountLimitsQuery, AccountLimitsSort,
+    ACCOUNT_LIMITS_REFRESH_RECORDED_EVENT, ACCOUNT_LIMITS_REFRESH_STARTED_EVENT,
+    ACCOUNT_LIMITS_SNAPSHOT_EVENT, ACCOUNT_LIMITS_SYNC_STATUS_EVENT,
+    ACCOUNT_LIMITS_WINDOW_UPDATED_EVENT, AccountAvailability, AccountCredentialFactor,
+    AccountCredentialFacts, AccountCredentialSummary, AccountCredentialsUpdated,
+    AccountLimitCollector, AccountLimitRefusedRequest, AccountLimitWindow,
+    AccountLimitWindowUpdated, AccountLimits, AccountLimitsList, AccountLimitsQuery,
+    AccountLimitsSort,
 };
 use axum::{
     Extension, Json,
@@ -477,22 +478,35 @@ fn account_view(account_id: &str, rows: &AccountRows, now_ms: i64) -> AccountLim
         credential_summary: Some(credential_summary(rows)),
         // Filled from the scheduler by the routes (`mark_refreshing`).
         refreshing: None,
+        last_refresh: None,
+        last_fallback: None,
     }
 }
 
 /// Mark each listed account whose refresh is in flight (milestone AL25;
-/// spec § "In-flight refreshes"). Only the default organization's accounts:
+/// spec § "In-flight refreshes"), and give each its last refresh and last
+/// fallback (milestone AL26). Only the default organization's accounts:
 /// the scheduler refreshes the device's registry, which belongs to it.
 fn mark_refreshing(state: &AppState, org_id: &str, accounts: &mut [AccountLimits]) {
     if org_id != ah_local_db::DEFAULT_TENANT_ID {
         return;
     }
-    let refreshing = state.config.account_limits_manual_refresh.refreshing();
-    if refreshing.is_empty() {
+    let manual = &state.config.account_limits_manual_refresh;
+    let refreshing = manual.refreshing();
+    // Milestone AL26: each account's last refresh and last fallback, kept by
+    // the same scheduler.
+    let records = manual.refresh_records();
+    if refreshing.is_empty() && records.is_empty() {
         return;
     }
     for account in accounts {
         account.refreshing = refreshing.get(&account.account_id).cloned();
+        let (last_refresh, last_fallback) = records
+            .get(&account.account_id)
+            .cloned()
+            .map_or((None, None), |(last, fallback)| (Some(last), fallback));
+        account.last_refresh = last_refresh;
+        account.last_fallback = last_fallback;
     }
 }
 
@@ -666,7 +680,7 @@ pub async fn get_account_limits(
     path = "/api/v1/account-limits/events",
     params(AccountLimitsQuery),
     responses(
-        (status = 200, description = "SSE: `snapshot` (AccountLimitsList), then `window_updated` (AccountLimitWindowUpdated), `credentials_updated` (AccountCredentialsUpdated), `refresh_started` (AccountLimitsRefreshStarted) and `refresh_finished` (AccountLimitsRefreshFinished); a keep-alive comment every 15 s", content_type = "text/event-stream"),
+        (status = 200, description = "SSE: `snapshot` (AccountLimitsList), then `window_updated` (AccountLimitWindowUpdated), `credentials_updated` (AccountCredentialsUpdated), `refresh_started` (AccountLimitsRefreshStarted), `refresh_finished` (AccountLimitsRefreshFinished) and `refresh_recorded` (AccountLimitsRefreshRecorded, AL26); a keep-alive comment every 15 s", content_type = "text/event-stream"),
         (status = 401, description = "No data credential (`data-auth-required`)"),
         (status = 403, description = "A session token not granted `account-limits`")
     ),
@@ -1170,6 +1184,9 @@ impl Feed {
             }
             RefreshEvent::Finished(finished) => {
                 self.queue(ACCOUNT_LIMITS_REFRESH_FINISHED_EVENT, finished)
+            }
+            RefreshEvent::Recorded(recorded) => {
+                self.queue(ACCOUNT_LIMITS_REFRESH_RECORDED_EVENT, recorded)
             }
         }
     }

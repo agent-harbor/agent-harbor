@@ -954,9 +954,10 @@ enum Commands {
         /// (`IP:PORT`) instead of the `--remote-proxy` URL's host and port.
         /// The TLS handshake still verifies the URL's host against
         /// `--remote-proxy-ca`, so only the route changes. `ah` sets it when
-        /// the relay runs in a Linux namespace sandbox and the proxy listens
-        /// on the host's loopback, which the sandbox reaches only at its
-        /// gateway address.
+        /// the relay runs in a Linux namespace sandbox: to the sandbox's
+        /// gateway address for a proxy on the host's loopback, and to the
+        /// address the host resolved the proxy's name to otherwise, which the
+        /// sandbox's own resolver may not see (decision Q93).
         #[arg(
             long = "remote-proxy-dial",
             value_name = "ADDR",
@@ -2091,24 +2092,14 @@ fn breakage_reporter(
     env: &impl Fn(&str) -> Option<String>,
 ) -> Option<std::sync::Arc<dyn llm_api_proxy::breakage_outbox::BreakageSubmitter>> {
     use llm_api_proxy::breakage_outbox::{
-        BREAKAGE_OUTBOX_TOKEN_ENV, BREAKAGE_OUTBOX_URL_ENV, DaemonOutboxHttp, DaemonOutboxReporter,
+        BREAKAGE_OUTBOX_TOKEN_ENV, BREAKAGE_OUTBOX_URL_ENV, BreakageOutboxCoordinates,
     };
-    let (Some(url), Some(token)) = (env(BREAKAGE_OUTBOX_URL_ENV), env(BREAKAGE_OUTBOX_TOKEN_ENV))
+    let (Some(base_url), Some(token)) =
+        (env(BREAKAGE_OUTBOX_URL_ENV), env(BREAKAGE_OUTBOX_TOKEN_ENV))
     else {
         return None;
     };
-    match DaemonOutboxHttp::new(&url, token) {
-        Ok(client) => DaemonOutboxReporter::spawn(std::sync::Arc::new(client)).map(|reporter| {
-            reporter as std::sync::Arc<dyn llm_api_proxy::breakage_outbox::BreakageSubmitter>
-        }),
-        Err(error) => {
-            tracing::debug!(
-                error = %format!("{error:#}"),
-                "breakage reports: the outbox coordinates are unusable; reporting nothing"
-            );
-            None
-        }
-    }
+    BreakageOutboxCoordinates { base_url, token }.reporter()
 }
 
 /// Run the credential broker process (TPWI **M20**).
@@ -7316,6 +7307,24 @@ async fn handle_chat_completion(
     }
 }
 
+/// The message of a `/prepare-session` field that does not parse: the field
+/// and the kind of failure, never serde's own text. serde quotes the
+/// offending value (`invalid type: string "…", expected …`), and these
+/// fields carry credential material: provider headers and API keys, and the
+/// daemon's breakage outbox token in `session_account_binding.breakage_outbox`
+/// (Account Limits Dashboard AL26). The launcher may print an error it gets
+/// back, so the response must not quote any of it.
+fn prepare_session_parse_error(field: &str, error: &serde_json::Error) -> String {
+    let kind = match error.classify() {
+        serde_json::error::Category::Data => "a value has the wrong type or is not allowed",
+        serde_json::error::Category::Syntax | serde_json::error::Category::Eof => {
+            "it is not well-formed"
+        }
+        serde_json::error::Category::Io => "it could not be read",
+    };
+    format!("Invalid {field}: {kind}")
+}
+
 /// Handle session preparation requests
 async fn handle_prepare_session(
     proxy: std::sync::Arc<tokio::sync::RwLock<LlmApiProxy>>,
@@ -7343,7 +7352,7 @@ async fn handle_prepare_session(
             Err(e) => {
                 return axum::response::Json(serde_json::json!({
                     "error": {
-                        "message": format!("Invalid providers: {}", e),
+                        "message": prepare_session_parse_error("providers", &e),
                         "type": "validation_error"
                     }
                 }));
@@ -7366,7 +7375,7 @@ async fn handle_prepare_session(
             Err(e) => {
                 return axum::response::Json(serde_json::json!({
                     "error": {
-                        "message": format!("Invalid model_mappings: {}", e),
+                        "message": prepare_session_parse_error("model_mappings", &e),
                         "type": "validation_error"
                     }
                 }));
@@ -7428,7 +7437,7 @@ async fn handle_prepare_session(
                 Err(e) => {
                     return axum::response::Json(serde_json::json!({
                         "error": {
-                            "message": format!("Invalid rate_limit_wait_out: {}", e),
+                            "message": prepare_session_parse_error("rate_limit_wait_out", &e),
                             "type": "validation_error"
                         }
                     }));
@@ -7443,7 +7452,7 @@ async fn handle_prepare_session(
                 Err(e) => {
                     return axum::response::Json(serde_json::json!({
                         "error": {
-                            "message": format!("Invalid session_account_binding: {}", e),
+                            "message": prepare_session_parse_error("session_account_binding", &e),
                             "type": "validation_error"
                         }
                     }));
@@ -9873,6 +9882,129 @@ mod tests {
         let path = dir.join(format!("{name}-{}-{nonce}.log", std::process::id()));
         std::fs::write(&path, contents).expect("write unit-test log");
         path
+    }
+
+    /// A `tracing` writer into a shared buffer, so a test can read what the
+    /// handler logged.
+    #[derive(Clone, Default)]
+    struct CapturedLog(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for CapturedLog {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for CapturedLog {
+        type Writer = CapturedLog;
+        fn make_writer(&'a self) -> Self::Writer {
+            self.clone()
+        }
+    }
+
+    /// Account Limits Dashboard AL26 (the review's security finding): a
+    /// `/prepare-session` body whose fields do not parse is refused with a
+    /// message that names the field and never quotes a value. serde's own
+    /// message quotes the offending value, and the binding now carries the
+    /// daemon's breakage outbox token, the providers their credentials. Each
+    /// malformed field below holds an invented marker; neither the response
+    /// nor anything logged at any level may contain it. Negative control:
+    /// the refusal still names the field and is a `validation_error`.
+    #[tokio::test(flavor = "current_thread")]
+    async fn test_al26_prepare_session_parse_errors_never_quote_a_value() {
+        const MARKER: &str = "invented-al26-outbox-token-MARKER-5e2d";
+        let provider = serde_json::json!({"name": "anthropic", "base_url": "http://127.0.0.1:9", "headers": {}});
+        let cases = [
+            (
+                "session_account_binding",
+                serde_json::json!({
+                    "api_key": "sk-session-al26",
+                    "providers": [provider.clone()],
+                    "default_provider": "anthropic",
+                    "session_account_binding": {"device_id": "dev-al26", "breakage_outbox": MARKER},
+                }),
+            ),
+            (
+                "session_account_binding",
+                serde_json::json!({
+                    "api_key": "sk-session-al26",
+                    "providers": [provider.clone()],
+                    "default_provider": "anthropic",
+                    "session_account_binding": {
+                        "breakage_outbox": {"base_url": "http://127.0.0.1:1", "token": [MARKER]}
+                    },
+                }),
+            ),
+            (
+                "providers",
+                serde_json::json!({"api_key": "sk-session-al26", "providers": MARKER, "default_provider": "x"}),
+            ),
+            (
+                "model_mappings",
+                serde_json::json!({
+                    "api_key": "sk-session-al26",
+                    "providers": [provider.clone()],
+                    "model_mappings": MARKER,
+                    "default_provider": "anthropic",
+                }),
+            ),
+            (
+                "rate_limit_wait_out",
+                serde_json::json!({
+                    "api_key": "sk-session-al26",
+                    "providers": [provider.clone()],
+                    "default_provider": "anthropic",
+                    "rate_limit_wait_out": MARKER,
+                }),
+            ),
+        ];
+        let proxy = Arc::new(tokio::sync::RwLock::new(
+            LlmApiProxy::new(ProxyConfig::default()).await.expect("create proxy"),
+        ));
+        let captured = CapturedLog::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::TRACE)
+            .with_ansi(false)
+            .with_writer(captured.clone())
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+        let mut transcript = String::new();
+        for (field, body) in cases {
+            let axum::response::Json(answer) =
+                handle_prepare_session(proxy.clone(), axum::extract::Json(body)).await;
+            let text = answer.to_string();
+            transcript.push_str(&text);
+            transcript.push('\n');
+            assert!(
+                !text.contains(MARKER),
+                "{field}: the response quotes the value: {text}"
+            );
+            assert_eq!(answer["error"]["type"], "validation_error", "{text}");
+            let message = answer["error"]["message"].as_str().expect("a message");
+            assert!(
+                message.starts_with(&format!("Invalid {field}: ")),
+                "{message}"
+            );
+        }
+        let logged = String::from_utf8(captured.0.lock().unwrap().clone()).expect("utf-8");
+        let log = write_unit_test_log(
+            "prepare-session-parse-errors",
+            &format!("{transcript}\n--- log ---\n{logged}"),
+        );
+        assert!(
+            logged.contains("prepare-session"),
+            "the capture saw the handler's log (see {})",
+            log.display()
+        );
+        assert!(
+            !logged.contains(MARKER),
+            "the log quotes the value (see {})",
+            log.display()
+        );
     }
 
     #[test]

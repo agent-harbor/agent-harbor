@@ -227,6 +227,10 @@ pub mod session_live_state;
 // (specs/Fleet-Session-Archive.md §6, §7)
 pub mod session_pollution;
 
+// Whether a live process owns a native session, before it is resumed in place
+// (specs/Fleet-Session-Archive.md §5, FSA7b)
+pub mod native_session_owner;
+
 // Agent implementations (feature-gated)
 #[cfg(feature = "acp")]
 pub mod acp;

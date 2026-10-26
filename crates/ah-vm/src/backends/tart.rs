@@ -1324,6 +1324,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_tart_list_basic() {
         let raw = "Source Name                       Disk Size State\n\
                    local  ah-vm-tart-macos-1-2          40   12   running\n\
@@ -1334,12 +1335,14 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_tart_list_empty() {
         assert!(parse_tart_list("").is_empty());
         assert!(parse_tart_list("Source Name Disk Size State\n").is_empty());
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_parse_tart_list_ignores_oci_rows() {
         let raw = "oci ghcr.io/foo bar baz\nlocal myvm 1 2 running\n";
         assert_eq!(parse_tart_list(raw), vec!["myvm"]);
@@ -1347,19 +1350,15 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    #[serial_test::parallel(env)]
     fn tart_image_inventory_and_probe_propagate_list_failure() {
-        use std::os::unix::fs::PermissionsExt as _;
-
         let temp = tempfile::tempdir().expect("create Tart inventory fixture");
         let tart = temp.path().join("tart");
-        std::fs::write(
+        ah_test_process_tree::write_executable(
             &tart,
             "#!/bin/sh\nprintf 'synthetic tart list failure\\n' >&2\nexit 17\n",
         )
         .expect("write failing Tart fixture");
-        let mut permissions = std::fs::metadata(&tart).expect("stat Tart fixture").permissions();
-        permissions.set_mode(0o755);
-        std::fs::set_permissions(&tart, permissions).expect("make Tart fixture executable");
         let mut orch = TartOrchestrator::for_test_no_tart_binary();
         orch.tart_cmd = tart.to_string_lossy().into_owned();
 
@@ -1402,6 +1401,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_write_password_file_has_mode_0600() {
         let p = write_password_file("hello").expect("write");
         let content = std::fs::read_to_string(&p).unwrap();
@@ -1416,6 +1416,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_guest_posix_script_embedded() {
         // The vendored guest script must actually be present in the binary.
         assert!(GUEST_POSIX_SCRIPT.starts_with("#!/bin/sh"));
@@ -1423,6 +1424,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_tart_orchestrator_is_send_sync() {
         fn assert_send_sync<T: Send + Sync>() {}
         assert_send_sync::<TartOrchestrator>();
@@ -1433,6 +1435,7 @@ mod tests {
     /// for the matching name. We accept both the modern `CreatedAt`
     /// field name and the older `LastModified` fallback.
     #[test]
+    #[serial_test::parallel(env)]
     fn parse_tart_image_created_at_handles_created_at_field() {
         let payload = r#"[
           {"Source":"local","Name":"ah-old","Disk":40,"Size":12,"State":"stopped","CreatedAt":"2026-01-01T00:00:00Z"},
@@ -1443,6 +1446,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn parse_tart_image_created_at_falls_back_to_last_modified() {
         let payload = r#"[
           {"Source":"local","Name":"ah-old","LastModified":"2025-12-31T23:59:00Z"}
@@ -1452,6 +1456,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn parse_tart_image_created_at_reports_not_found() {
         let payload = "[]";
         let err = parse_tart_image_created_at(payload, "missing").unwrap_err();
@@ -1491,6 +1496,7 @@ mod tests {
     /// NOT boot a VM; only verifies the bootstrap-share staging side of
     /// `create_vm_with_bootstrap`.
     #[test]
+    #[serial_test::parallel(env)]
     fn tart_provision_writes_bootstrap_share_dir() {
         let staging = tempfile::tempdir().expect("tempdir");
         let orch = TartOrchestrator::for_test_no_tart_binary();
@@ -1534,6 +1540,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn tart_delete_vm_clears_bootstrap_share() {
         // Repeat the staging then exercise delete_vm's cleanup branch.
         let staging = tempfile::tempdir().expect("tempdir");
@@ -1554,6 +1561,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::parallel(env)]
     fn test_constants_match_nim_reference() {
         // These constants are the contract the cross-language byte-identical
         // gate (M10 reference data) relies on. Changing them WILL break

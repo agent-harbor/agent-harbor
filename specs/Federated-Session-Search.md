@@ -1,7 +1,7 @@
 ---
 title: Federated Session Search and Native Session Ingestion
 status: Draft
-last_updated: 2026-10-21
+last_updated: 2026-10-26
 ---
 
 # Federated Session Search and Native Session Ingestion
@@ -30,7 +30,7 @@ All native search hits delivered—whether originating from the local workstatio
 | Unified CLI (`ah search --sessions`, `ah session search`) | ☐      | Planned (Brokered via local resident daemon, works offline and connected)                        |
 | Federated TUI & WebUI Search Integration                  | ☐      | Planned (Federated result feed with origin and native badges)                                    |
 | Import of native sessions as recorded sessions            | ☐      | Planned ([Fleet-Session-Archive.md](Fleet-Session-Archive.md), FSA3–FSA6)                        |
-| Native resume in place on an executor (§7.1)              | ☐      | Planned (Fleet-Session-Archive.md, FSA7b)                                                        |
+| Native resume in place on an executor (§7.1)              | ✓      | FSA7b: `ah session resume --native <agent>:<id> --executor <e>` (Claude Code, Codex)             |
 
 ---
 
@@ -519,7 +519,10 @@ Native sessions discovered on either the local workstation or remote executors s
   - The agent process is wrapped by Agent Harbor's supervisor (`ah agent record`) so that all _subsequent_ turns are captured into Agent Harbor AHR and streamed to the fleet.
 - **Command form**: `ah session resume <id>` already resumes Agent Harbor sessions through the server (`POST /api/v1/sessions/{id}/resume`), so a native session is named with `--native <agent>:<native-id>`, plus `--executor <e>` when it is remote ([Fleet-Session-Archive.md](Fleet-Session-Archive.md) §5). A session that has been imported can also be resumed from its archived AHR on any executor (the same section).
 
-**Implementation Status:** ☐ Planned. FSA7b of [the Fleet Session Archive plan](../milestones/2026-10-21-Fleet-Session-Archive.milestones.org) builds remote resume in place: the server asks the executor over the enrollment control channel, and the executor refuses a session that a live process owns. The channel request it uses exists: FSA7 built `PullRpcRequest::ResumeAgent`, with its placement, durable dispatch and outcome, for resuming an archived recording on an enrolled executor ([Fleet-Session-Archive.md §5](Fleet-Session-Archive.md#5-resume)); FSA7b adds its `native` source.
+**Implementation Status:** ◐ Remote resume in place, with the executor named, is built (FSA7b of [the Fleet Session Archive plan](../milestones/2026-10-21-Fleet-Session-Archive.milestones.org)); the local form and routing from a search hit are not built (Federated Session Search M5).
+
+- **Built (FSA7b):** `ah session resume --native <agent>:<native-id> --executor <e> --non-interactive --message <turn>` for Claude Code and Codex. The server (`POST /api/v1/native-sessions/resume`) places a continuation on `e` and sends it `PullRpcRequest::ResumeAgent` with the source `ResumeSource::Native` over the enrollment control channel, reusing the placement, durable dispatch and outcome FSA7 built for archived recordings. Only an executor that advertises `sessions.resume` with `native` in its `sources` is sent one. On `e`, the session is found in the agent's own store. An unknown id is refused as `resume_source_not_found`, naming the id. A session that a live process owns is refused as `resume_source_in_use`, naming the evidence: Claude Code's live-session registry, Codex's thread writer lock, an open descriptor, or a write in the last 60 s. Otherwise one non-interactive turn of the agent's own resume runs in the session's recorded working directory, under `ah agent record --follow-native-session`. The transcript grows in place, and the continuation's recording holds only the new turns. The continuation continues no session of the server: it names its source in the label `agentHarbor.continuation.nativeSource`. [Fleet-Session-Archive.md §5](Fleet-Session-Archive.md#5-resume), "Native session in place", specifies it.
+- **Not built, and never part of FSA7b:** resuming a local native session through the local daemon (`origin_node: "local"` above), and routing the resume of a native session chosen from a federated search hit to the executor that holds it. FSA7b's deliverable was the remote form with the executor named (`--executor <e>`); both of these remain with M5 of [the Federated Session Search plan](../milestones/2026-09-25-Federated-Session-Search.milestones.org) ("route to executor, locate native session file"), which depends on the search hits of its earlier milestones. The FSA7b resume runs one non-interactive turn, because no terminal is attached to an executor's agent.
 
 ### 7.2 Forking (`ah session fork <id>` / `ah session branch <id>`)
 

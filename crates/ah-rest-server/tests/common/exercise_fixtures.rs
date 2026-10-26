@@ -20,6 +20,9 @@
 //!   reads it through the production screen parser (`read_screen`), so the
 //!   variant, the windows and a drift are the parser's own, and it counts its
 //!   launches as the fixture agent's launch log does.
+//! - [`PageFallback`] (milestone AL26) stands in for the browser collector the
+//!   same way, reading the `ah-cred-test-server` claude.ai usage body
+//!   through the production page parser (`read_page`).
 //! - [`UsageProvider`] is `ah-cred-test-server` replacing
 //!   `api.anthropic.com` (no real accounts in CI, external determinism),
 //!   called by the production Anthropic usage collector: the primary.
@@ -33,6 +36,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
+use ah_account_limits::browser_pages::{BrowserService, PageReading, read_page};
 use ah_account_limits::screens::{
     ScreenClock, ScreenInput, ScreenRoute, ScreenState, drift_detail, read_screen,
 };
@@ -42,6 +46,7 @@ use ah_account_limits::{
 };
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
+use serde_json::{Value, json};
 
 /// What a [`ScriptedFallback`] shows.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -281,5 +286,93 @@ impl UsageProvider {
 impl Drop for UsageProvider {
     fn drop(&mut self) {
         self.task.abort();
+    }
+}
+/// The browser collector's reading of claude.ai's usage page (milestone AL26;
+/// module docs, "Mocks"): the production page parser over the
+/// `ah-cred-test-server` claude.ai body it is shown, its drift mapped as
+/// the real collector maps it.
+pub struct PageFallback {
+    accounts: Vec<String>,
+    body: Mutex<Value>,
+    spacing: Option<Duration>,
+    launches: AtomicUsize,
+}
+
+impl PageFallback {
+    pub fn new(accounts: &[&str]) -> Self {
+        Self {
+            accounts: accounts.iter().map(|id| (*id).to_string()).collect(),
+            body: Mutex::new(ah_cred_test_server::browser_usage::claude_usage_json()),
+            spacing: None,
+            launches: AtomicUsize::new(0),
+        }
+    }
+
+    /// Paced like the real collector (15 minutes per account).
+    pub fn paced(mut self) -> Self {
+        self.spacing = Some(Duration::from_secs(15 * 60));
+        self
+    }
+
+    /// Show a page no variant knows from the next run on.
+    pub fn drift(&self) {
+        *self.body.lock().unwrap() = json!({"usage_v3": {"session": {"pct": 37}}});
+    }
+
+    pub fn launches(&self) -> usize {
+        self.launches.load(Ordering::SeqCst)
+    }
+}
+
+#[async_trait]
+impl AccountLimitCollector for PageFallback {
+    fn id(&self) -> CollectorId {
+        CollectorId("browser_page")
+    }
+    fn rank(&self) -> CollectorRank {
+        CollectorRank::BrowserPage
+    }
+    fn supports(&self, account: &AccountRef) -> bool {
+        self.accounts.contains(&account.account_id)
+    }
+    fn host(&self, _account: &AccountRef) -> String {
+        "claude-ai.example.invalid".to_string()
+    }
+    fn min_spacing(&self) -> Option<Duration> {
+        self.spacing
+    }
+    async fn collect(
+        &self,
+        account: &AccountRef,
+        ctx: &CollectContext,
+    ) -> Result<CollectedLimits, CollectError> {
+        self.launches.fetch_add(1, Ordering::SeqCst);
+        let body = self.body.lock().unwrap().clone();
+        let (variant, windows) = read_page(
+            BrowserService::Claude,
+            PageReading::Json {
+                body: &body,
+                now_ms: ctx.now_ms,
+            },
+        )
+        .map_err(|drift| CollectError::drift(drift.surface, drift.detail()))?;
+        let observed = account.observed_account();
+        Ok(CollectedLimits {
+            windows: windows
+                .into_iter()
+                .map(|window| {
+                    window.into_observation(
+                        BrowserService::Claude,
+                        &observed,
+                        &ctx.device_id,
+                        ctx.now_ms,
+                    )
+                })
+                .collect(),
+            facts: None,
+            retry_after: None,
+            variant: Some(variant),
+        })
     }
 }

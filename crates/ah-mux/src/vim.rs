@@ -294,6 +294,7 @@ mod tests {
 
     /// Verifies that version() returns a valid version string when Vim is available.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_version_returns_value() {
         // Test that version() returns Some value when vim is available
         // This is a simple sanity check that the function works

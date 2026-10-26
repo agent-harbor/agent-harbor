@@ -463,6 +463,7 @@ mod tests {
     /// answers `None`; its process group is killed.
     #[cfg(unix)]
     #[test]
+    #[serial_test::parallel(env)]
     fn a_hung_tool_probe_is_bounded_and_unavailable() {
         let dir = tempfile::tempdir().expect("tempdir");
         let pid_file = dir.path().join("payload.pid");
@@ -498,6 +499,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    #[serial_test::parallel(env)]
     fn a_tool_probe_returns_the_answer_and_a_missing_tool_is_unavailable() {
         let mut command = Command::new("/bin/sh");
         command.arg("-c").arg("echo 'tool 1.2'");
@@ -508,6 +510,7 @@ mod tests {
 
     /// Test basic command wrapping with PATH
     #[test]
+    #[serial_test::parallel(env)]
     fn test_build_env_wrapped_command_basic() {
         let original_path = std::env::var("PATH").unwrap_or_default();
         let escaped_path = original_path.replace(' ', "\\ ");
@@ -534,6 +537,7 @@ mod tests {
 
     /// Test command wrapping with environment variables
     #[test]
+    #[serial_test::parallel(env)]
     fn test_build_env_wrapped_command_with_env() {
         let original_path = std::env::var("PATH").unwrap_or_default();
         let escaped_path = original_path.replace(' ', "\\ ");
@@ -572,6 +576,7 @@ mod tests {
 
     /// Test command wrapping with empty environment variables slice
     #[test]
+    #[serial_test::parallel(env)]
     fn test_build_env_wrapped_command_empty_env() {
         let original_path = std::env::var("PATH").unwrap_or_default();
         let escaped_path = original_path.replace(' ', "\\ ");
@@ -586,6 +591,7 @@ mod tests {
 
     /// Test command wrapping with special characters
     #[test]
+    #[serial_test::parallel(env)]
     fn test_build_env_wrapped_command_special_chars() {
         let cmd = "echo 'hello world' && ls -la";
         let wrapped = build_env_wrapped_command(cmd, None);
@@ -603,6 +609,7 @@ mod tests {
 
     /// Test sanitization of command arguments for logging
     #[test]
+    #[serial_test::parallel(env)]
     fn test_sanitize_args_for_logging() {
         let args = vec![
             "--command",
@@ -628,6 +635,7 @@ mod tests {
 
     /// Test sanitization with various PATH formats
     #[test]
+    #[serial_test::parallel(env)]
     fn test_sanitize_args_various_formats() {
         let args = vec![
             "env PATH=/usr/bin:/bin bash -c 'test'",
@@ -651,6 +659,7 @@ mod tests {
     /// Verifies external command helpers terminate hung child processes before
     /// nextest's per-test timeout can kill the test process.
     #[test]
+    #[serial_test::parallel(env)]
     #[cfg(not(windows))]
     fn test_command_output_with_timeout_kills_hung_process() {
         let log_path = unique_test_log_path("command-output-timeout");
@@ -698,6 +707,7 @@ mod tests {
     /// Verifies that descendants holding inherited stdout handles cannot make
     /// the helper block after the direct child has already exited.
     #[test]
+    #[serial_test::parallel(env)]
     #[cfg(not(windows))]
     fn test_command_output_with_timeout_kills_pipe_holding_descendant() {
         let log_path = unique_test_log_path("command-output-pipe-descendant");
@@ -737,6 +747,7 @@ mod tests {
     /// Waiting for process exit before reading stdout can deadlock when a
     /// terminal-control command prints enough JSON to fill the OS pipe buffer.
     #[test]
+    #[serial_test::parallel(env)]
     #[cfg(not(windows))]
     fn test_command_output_with_timeout_drains_large_stdout() {
         let log_path = unique_test_log_path("command-output-large-stdout");

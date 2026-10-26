@@ -60,6 +60,14 @@ the explanation only when nothing but known-not-entitled accounts remain. A host
 
 Serves: RLP-AREQ1, RAR-AREQ4, RAR-AREQ6.
 
+> ☐ **Proposed** (2026-10-26, Q86 of
+> [Vault-Account-Credentials-Operations.md](Vault-Account-Credentials-Operations.md#selection-and-limits-per-account-q86)):
+> when an account has credentials on several devices, the limit book also
+> reads the merged limits of the other devices (the custodian's sync writes
+> them for the proxy), live load counts the sessions every device reports for
+> the account, and switching and wait-out never treat another credential of
+> the same account as an alternate. Affinity stays to the account.
+
 In order; the first that applies wins:
 
 1. **A named account** (`account`). It must exist in the proxy host's

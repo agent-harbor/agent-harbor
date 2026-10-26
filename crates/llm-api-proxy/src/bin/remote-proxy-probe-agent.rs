@@ -22,14 +22,17 @@
 //!
 //! It also reports the command line and environment of each of its ancestor
 //! processes as `/proc` shows them to any process of the same user (Linux),
-//! whether the `--check-path` paths exist while it runs, and, with
-//! `--tunnel-target`, the result of a `CONNECT` round trip to that target.
+//! whether the `--check-path` paths exist while it runs, with
+//! `--tunnel-target`, the result of a `CONNECT` round trip to that target,
+//! and, with `--connect-probe`, whether a direct TCP connection to each
+//! address (bypassing `HTTPS_PROXY`) succeeds: what a sandbox lets the agent
+//! reach on its own.
 //!
 //! Usage: `remote-proxy-probe-agent --report PATH [--host HOST] [--path PATH]
 //! [--api-key-env NAME] [--api-key-header NAME] [--direct-addr ADDR]
-//! [--tunnel-target HOST:PORT] [--check-path PATH]... [--ready-file PATH]
-//! [--wait-for PATH] [-- AGENT-ARGS...]`. `--version` prints a version and
-//! exits.
+//! [--tunnel-target HOST:PORT] [--connect-probe ADDR]... [--check-path PATH]...
+//! [--ready-file PATH] [--wait-for PATH] [-- AGENT-ARGS...]`. `--version`
+//! prints a version and exits.
 
 // A test helper binary: it reports on stdout and stderr by design.
 #![allow(clippy::disallowed_methods)]
@@ -62,6 +65,7 @@ struct Options {
     api_key_header: String,
     direct_addr: Option<SocketAddr>,
     tunnel_target: Option<String>,
+    connect_probes: Vec<SocketAddr>,
     paths_to_check: Vec<PathBuf>,
     ready_file: Option<PathBuf>,
     wait_for: Option<PathBuf>,
@@ -79,6 +83,7 @@ fn parse_options() -> Result<Option<Options>, String> {
         api_key_header: "x-api-key".to_string(),
         direct_addr: None,
         tunnel_target: None,
+        connect_probes: Vec::new(),
         paths_to_check: Vec::new(),
         ready_file: None,
         wait_for: None,
@@ -94,6 +99,11 @@ fn parse_options() -> Result<Option<Options>, String> {
             "--api-key-env" => options.api_key_env = value("--api-key-env")?,
             "--api-key-header" => options.api_key_header = value("--api-key-header")?,
             "--tunnel-target" => options.tunnel_target = Some(value("--tunnel-target")?),
+            "--connect-probe" => options.connect_probes.push(
+                value("--connect-probe")?
+                    .parse()
+                    .map_err(|error| format!("--connect-probe: {error}"))?,
+            ),
             "--check-path" => options.paths_to_check.push(PathBuf::from(value("--check-path")?)),
             "--ready-file" => options.ready_file = Some(PathBuf::from(value("--ready-file")?)),
             "--wait-for" => options.wait_for = Some(PathBuf::from(value("--wait-for")?)),
@@ -139,6 +149,11 @@ fn main() {
     wait_until_released(&options);
     let mut files_read = Vec::new();
     let tunnel = options.tunnel_target.as_deref().map(open_tunnel);
+    let connects: BTreeMap<String, String> = options
+        .connect_probes
+        .iter()
+        .map(|addr| (addr.to_string(), connect_probe(addr)))
+        .collect();
     let outcome = send_request(&options, &mut files_read);
     let ancestors = ancestor_processes();
     let env: BTreeMap<String, String> = std::env::vars_os()
@@ -163,6 +178,7 @@ fn main() {
             "error": outcome.error,
         },
         "tunnel": tunnel,
+        "connects": connects,
         "paths": options
             .paths_to_check
             .iter()
@@ -457,5 +473,19 @@ fn wait_until_released(options: &Options) {
     let deadline = std::time::Instant::now() + Duration::from_secs(120);
     while !release.exists() && std::time::Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// How long a `--connect-probe` waits: long enough for a reachable loopback
+/// or gateway address to answer, short enough that a dropped SYN (an egress
+/// firewall's answer) does not hold the agent.
+const CONNECT_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// `"connected"` when a TCP connection to `addr` opens directly (no proxy),
+/// else the error.
+fn connect_probe(addr: &SocketAddr) -> String {
+    match TcpStream::connect_timeout(addr, CONNECT_PROBE_TIMEOUT) {
+        Ok(_) => "connected".to_string(),
+        Err(error) => format!("error: {error}"),
     }
 }

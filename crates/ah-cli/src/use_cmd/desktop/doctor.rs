@@ -731,7 +731,6 @@ mod tests {
     #[serial_test::serial(env, desktop_doctor_env)]
     fn managed_desktop_session_without_seat0_degrades_tree_write() {
         let _env = crate::test_env::EnvSnapshot::take();
-        use std::os::unix::fs::PermissionsExt;
 
         let log = write_test_log(
             "managed-desktop-session-no-seat0",
@@ -743,14 +742,11 @@ mod tests {
         let fake_bin = temp.path().join("fake-bin");
         fs::create_dir_all(&fake_bin).expect("fake bin dir");
         let swaymsg = fake_bin.join("swaymsg");
-        fs::write(
+        ah_test_process_tree::write_executable(
             &swaymsg,
             "#!/bin/sh\nset -eu\ncase \" $* \" in\n  *' -t get_seats '*) printf '[{\"name\":\"other-seat\",\"capabilities\":3,\"devices\":[{\"name\":\"keyboard\"}]}]\\n' ;;\nesac\n",
         )
         .expect("write fake swaymsg");
-        let mut permissions = fs::metadata(&swaymsg).expect("fake swaymsg metadata").permissions();
-        permissions.set_mode(0o755);
-        fs::set_permissions(&swaymsg, permissions).expect("chmod fake swaymsg");
 
         let _sessions_env = EnvGuard::set("AH_AUTOMATION_SESSIONS_DIR", temp.path());
         let _runtime_env = EnvGuard::set("XDG_RUNTIME_DIR", &runtime_dir);

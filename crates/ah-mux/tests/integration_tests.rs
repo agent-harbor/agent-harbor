@@ -1168,6 +1168,7 @@ mod tests {
         /// the same operations and pass under nextest.
         #[test]
         #[cfg(feature = "kitty")]
+        #[serial_test::serial(env)]
         #[serial_test::file_serial]
         #[ignore = "Kitty requires GLFW/X11; use just test-mux-kitty"]
         fn test_kitty_comprehensive() {
@@ -1183,6 +1184,7 @@ mod tests {
         /// Run with: just test-mux-wezterm (inside Xvfb)
         #[test]
         #[cfg(feature = "wezterm")]
+        #[serial_test::serial(env)]
         #[serial_test::file_serial]
         fn test_wezterm_comprehensive() {
             skip_in_ci!("WezTerm GUI tests require D-Bus services not available in CI");
@@ -1198,6 +1200,7 @@ mod tests {
         /// Run with: just test-mux-tilix (inside Xvfb)
         #[test]
         #[cfg(all(target_os = "linux", feature = "tilix"))]
+        #[serial_test::serial(env)]
         #[serial_test::file_serial]
         fn test_tilix_comprehensive() {
             skip_in_ci!("Tilix GUI tests require D-Bus services not available in CI");
@@ -1227,6 +1230,7 @@ mod tests {
         /// Run with: just test-mux-tmux
         #[test]
         #[cfg(feature = "tmux")]
+        #[serial_test::serial(env)]
         #[serial_test::file_serial]
         fn test_tmux_comprehensive() {
             skip_in_ci!("tmux comprehensive tests require TTY environment not available in CI");
@@ -1242,6 +1246,7 @@ mod tests {
         /// Run with: just test-mux-screen
         #[test]
         #[cfg(feature = "screen")]
+        #[serial_test::serial(env)]
         #[serial_test::file_serial]
         fn test_screen_comprehensive() {
             skip_in_ci!("screen comprehensive tests require TTY environment not available in CI");
@@ -1267,6 +1272,7 @@ mod tests {
         /// Run with: just test-mux-zellij
         #[test]
         #[cfg(feature = "zellij")]
+        #[serial_test::serial(env)]
         #[serial_test::file_serial]
         fn test_zellij_comprehensive() {
             skip_in_ci!(
@@ -1288,6 +1294,7 @@ mod tests {
     /// Verifies that BorderInfo::for_multiplexer returns correct border dimensions for each
     /// supported multiplexer (tmux, zellij, kitty, tilix) and defaults to zero for unknown ones.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_border_info_for_multiplexers() {
         let tmux_borders = BorderInfo::for_multiplexer("tmux");
         assert_eq!(tmux_borders.vertical_border_cols, 1);
@@ -1313,6 +1320,7 @@ mod tests {
     /// Verifies that pane sizing calculations correctly account for border overhead across
     /// different multiplexers, ensuring two split panes fit within available terminal width.
     #[test]
+    #[serial_test::parallel(env)]
     fn test_multiplexer_sizing_logic() {
         // Test border calculations for different multiplexers
         let test_cases = vec![
@@ -1365,6 +1373,7 @@ mod tests {
     /// to be sized to (which made the test break in non-TTY contexts:
     /// nextest in a dev VM, sandboxed agents, CI without PTY allocation).
     #[test]
+    #[serial_test::serial(env)]
     fn test_measure_terminal_size() {
         // Save + scope-restore in case other tests rely on these.
         let prev_cols = std::env::var_os("COLUMNS");

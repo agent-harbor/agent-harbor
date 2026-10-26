@@ -1303,18 +1303,16 @@ mod tests {
 
     #[cfg(unix)]
     fn stand_in_with_help(dir: &Path, name: &str, help: &str, body: &str) -> PathBuf {
-        use std::os::unix::fs::PermissionsExt;
         let bin = dir.join(name);
         std::fs::create_dir_all(&bin).unwrap();
         let path = bin.join("claude");
-        std::fs::write(
+        ah_test_process_tree::write_executable(
             &path,
             format!(
                 "#!/bin/sh\ncase \"$1\" in --version) echo '2.1.300 (Claude Code)'; exit 0;; --help) printf '%s\\n' '{help}'; exit 0;; esac\n{body}\n"
             ),
         )
         .unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
         path
     }
 

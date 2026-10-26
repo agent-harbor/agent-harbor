@@ -1685,6 +1685,12 @@ impl Server {
                 "/sessions/:id/continuations/launch",
                 post(handlers::session_continuation::launch_continuation),
             )
+            // Fleet-Session-Archive FSA7b — resume a native session in place on
+            // the enrolled executor whose store holds it.
+            .route(
+                "/native-sessions/resume",
+                post(handlers::session_continuation::resume_native_session),
+            )
             // M10 — AHR upstream streaming
             .route(
                 "/sessions/:id/recording/append",
