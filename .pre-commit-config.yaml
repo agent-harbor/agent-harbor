@@ -9,8 +9,11 @@
 #   - Linux/macOS: Tools provided by the Nix devshell
 #   - Windows: Tools provided by the Reprobuild dev environment
 #
-# Installation:
-#   prek install --install-hooks
+# Installation (the dev shell does this on entry):
+#   just reinstall-pre-commit-hooks
+# which runs scripts/install-git-hooks.sh: `prek install`, then each hook is
+# wrapped so that, run outside the dev shell, it re-enters it first. A bare
+# `prek install` works too, but its hooks then need the dev shell's PATH.
 #
 # Usage:
 #   prek run              # Run on staged files
@@ -252,6 +255,17 @@ repos:
         # The corpus is the cross-implementation agreement proof with the Rust
         # normalizer, so a corpus change re-runs the Python half here.
         files: ^(?:\.pre-commit-config\.yaml|release-refs\.toml|scripts/hook_test_env\.py|scripts/hooks/check-migrations-append-only\.py|scripts/test_check_migrations_append_only\.py|tests/fixtures/sql-normalization/.*)$
+        pass_filenames: false
+
+      - id: verify-git-hook-install
+        name: verify the installed hooks enter the dev shell
+        # scripts/install-git-hooks.sh wraps prek's shims so a commit or push
+        # made outside the dev shell runs its `language: system` hooks inside
+        # it. The installer is wired into the dev shell (nix/devshell.nix) and
+        # `just reinstall-pre-commit-hooks` (Justfile), so both are in scope.
+        entry: python3 -m unittest scripts.test_install_git_hooks
+        language: system
+        files: ^(?:\.pre-commit-config\.yaml|Justfile|nix/devshell\.nix|scripts/hook_test_env\.py|scripts/install-git-hooks\.sh|scripts/test_install_git_hooks\.py)$
         pass_filenames: false
 
       - id: verify-cargo-lock-guard

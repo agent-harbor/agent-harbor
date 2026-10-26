@@ -701,10 +701,13 @@ generate-completions shell:
 verify-homebrew-formula:
     ./scripts/verify-homebrew-formula.sh
 
+# Install the git hooks: prek's shims, wrapped so that a commit or push made
+# outside the dev shell enters it first (scripts/install-git-hooks.sh). The
+# dev shell also runs the installer on entry.
 reinstall-pre-commit-hooks:
     git config --unset-all --local core.hooksPath || true
     git config --unset-all --global core.hooksPath || true
-    {{PRECOMMIT_CMD}} {{PRECOMMIT_CONFIG}} install -f --hook-type pre-commit --hook-type pre-push
+    ./scripts/install-git-hooks.sh {{PRECOMMIT_CONFIG}} -f --hook-type pre-commit --hook-type pre-push
 
 # Configure the custom merge driver for spell-check dictionaries (.cspell.json, .dic files)
 # This enables automatic merging of dictionary files by unioning words from both branches
@@ -4549,6 +4552,13 @@ test-release-channel-ancestry-contract:
 # .result/test-logs/migration-hooks/.
 test-migration-range-check:
     cd "{{root-dir}}" && python3 -m unittest -q scripts.test_check_migrations_append_only
+
+# The installed git hooks enter the dev shell when run outside it
+# (scripts/install-git-hooks.sh): re-entry happens once, not inside the shell,
+# and a shell that cannot be entered is reported as such. Stub prek and stub
+# nix-env.sh; one log per test under .result/test-logs/git-hook-install/.
+test-git-hook-install:
+    cd "{{root-dir}}" && python3 -m unittest -q scripts.test_install_git_hooks
 
 # DBISO-M5: validate that migration-promotion-gate.yml runs the range check on
 # pull requests into dev and stable and in the merge queue, directly (no SKIP),
