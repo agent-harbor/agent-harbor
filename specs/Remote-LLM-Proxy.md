@@ -42,6 +42,9 @@
 > (decisions Q59-Q61, gap G15). ✓ A headless Linux proxy host keeps its CA
 > key as an encrypted systemd credential that other users cannot read and
 > that still lets the proxy start after a reboot (decision Q62).
+> ✓ A rotating login already stored in the proxy's store without custody (the
+> FC8 case) is adopted in place by `push --include-rotating` run there, narrowed
+> by `--account` (decision Q80).
 > ✓ Goose's API-key providers and its ChatGPT and SuperGrok logins (held), Qwen
 > Code's API keys and Copilot CLI's GitHub tokens are served, and the
 > Antigravity GUI is refused in remote mode (decisions Q53-Q57, gap G9;
@@ -248,7 +251,7 @@ host satisfies the policy.
 | [Remote-LLM-Proxy-Trust.md](Remote-LLM-Proxy-Trust.md)                           | Device proxy tokens, CA distribution and the name constraints a device accepts, CA trust and key custody (RLP-AREQ2-4); decisions Q11, Q26, Q28-Q30, Q62 |
 | [Remote-LLM-Proxy-Launch.md](Remote-LLM-Proxy-Launch.md)                         | `ah <agent>` in remote mode: the device relay, per-agent scope, refusals, guests (RLP-AREQ5); Q31, Q63-Q66                                               |
 | [Remote-LLM-Proxy-Held-Logins.md](Remote-LLM-Proxy-Held-Logins.md)               | Single-holder ownership of rotating logins: the holder record, the proxy's refresh and journal, failure codes; decisions Q10, Q17, Q21, Q23, Q24         |
-| [Remote-LLM-Proxy-Held-Login-Custody.md](Remote-LLM-Proxy-Held-Login-Custody.md) | How a login reaches the proxy host, retiring the other copies, sync of held logins; decisions Q18, Q19, Q22, Q25                                         |
+| [Remote-LLM-Proxy-Held-Login-Custody.md](Remote-LLM-Proxy-Held-Login-Custody.md) | How a login reaches the proxy host, retiring the other copies, sync of held logins, adoption; decisions Q18, Q19, Q22, Q25, Q80                          |
 | [Remote-LLM-Proxy-Placeholder-Logins.md](Remote-LLM-Proxy-Placeholder-Logins.md) | What the device's agent runs with for a held login, the auth-host interception, how the agents refresh; decisions Q20, Q27                               |
 | [Remote-LLM-Proxy-Google-Logins.md](Remote-LLM-Proxy-Google-Logins.md)           | agy's and Gemini CLI's Google logins, served without custody; decisions Q32, Q48                                                                         |
 | [Remote-LLM-Proxy-Cursor.md](Remote-LLM-Proxy-Cursor.md)                         | Cursor API keys exchanged on the proxy host, Cursor logins without custody, the device's placeholder exchange, the Cursor GUI; decisions Q45-Q47         |
@@ -385,6 +388,7 @@ in the file named.
 | Q77 | ☐ Adoption is `push --include-rotating` on the custodian, narrowed by the new `--account`                                                 | [Vault account registry § Decisions](Vault-Account-Registry.md#decisions)                        |
 | Q78 | ☐ Holder tombstones are held entries; copies sealed before Q59 are listed as unclaimed                                                    | [Vault account registry § Decisions](Vault-Account-Registry.md#decisions)                        |
 | Q79 | ☐ `list` and `status` show holder, state, plan, limits and secret location on every device; JSON gains fields                             | [Vault account registry § Decisions](Vault-Account-Registry.md#decisions)                        |
+| Q80 | Adoption on the custodian: `push --include-rotating [--account]` takes custody in place, with today's holder record and tombstone         | [Custody § Decisions](Remote-LLM-Proxy-Held-Login-Custody.md#decisions)                          |
 
 ## Open Questions
 

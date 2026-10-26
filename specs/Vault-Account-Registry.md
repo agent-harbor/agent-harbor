@@ -723,6 +723,16 @@ at every connection:
 
 Serves: VAR-AREQ1.
 
+> ✓ **The interface is implemented** (2026-10-26, decision Q80 of
+> [Custody § Adopting a login already in the proxy's store](Remote-LLM-Proxy-Held-Login-Custody.md#adopting-a-login-already-in-the-proxys-store)):
+> `push --include-rotating` on the custodian adopts, `--account` narrows `push`
+> and `sync`, with the checks, the confirmation and the crash rules below. It
+> writes today's holder record and holder tombstone, not the held entry and
+> status object of this design. The holder records it writes, and those FC8
+> wrote by hand, are what this design's first sync of the custodian upgrades
+> to held entries (Q76, Q78, § Migration step 4); approving the design changes
+> what adoption writes, not its command.
+
 The queued operator item: take custody, on the custodian, of a rotating login
 already stored in the proxy's store whose vault object is a copy sealed before
 Q59. It is the custodian's case of the claim in Q69, with `serves =
@@ -873,8 +883,8 @@ the daemon's registry provider, which already reads the registry.
   account everywhere; retiring keeps it listed with no secret anywhere, which
   is the "retired" state the operator asked to observe.
 - `--account <ACCOUNT>` (repeatable) on `push` and `sync`: per-account custody
-  (adopt one login, claim one, hand over one). Today both commands act on every
-  account of the store at once.
+  (adopt one login, claim one, hand over one). ✓ Implemented with adoption
+  (Q80); before it both commands acted on every account of the store at once.
 - `--force` on `remove` also skips the confirmation of Q73.
 
 ## Migration of the current deployment
@@ -994,7 +1004,9 @@ Proposed with this document; the index is in
 - **Q77. Adoption is `push --include-rotating` on the custodian, with
   `--account`.** (§ Adoption.) _Rationale:_ it is the existing request to give
   a rotating login to the custodian; on the custodian it can only mean taking
-  it in place, so no new subcommand is needed.
+  it in place, so no new subcommand is needed. The interface is implemented
+  with today's holder record (Q80); the records it and FC8's hand edits wrote
+  are what this design's first custodian sync upgrades.
 - **Q78. Holder tombstones are held entries; inert copies are listed as
   unclaimed.** (§ Holder tombstones and inert copies.) _Rationale:_ keeping the
   format means no relay object has to be rewritten for older releases to stay

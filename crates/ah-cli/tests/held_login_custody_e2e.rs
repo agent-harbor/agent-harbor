@@ -2453,3 +2453,843 @@ async fn mint_on_the_proxy_store_takes_custody_of_a_codex_login() {
         "no uploaded object carries the minted login",
     );
 }
+
+// ---------------------------------------------------------------------------
+// Adoption on the custodian (decision Q80)
+// ---------------------------------------------------------------------------
+
+/// Upload `host`'s local object `id` to the relay as an older release's push
+/// did (the relay stores it at version 1, as the local vault has it).
+fn upload_as_an_older_release(fleet: &Fleet, host: &Host, id: &str) {
+    let sealed = Vault::open(host.credentials())
+        .read_sealed_object(id)
+        .expect("read")
+        .expect("the sealed copy");
+    fleet.relay.replay_object(
+        id,
+        ah_vault_sync_client::objectkind::encode(&WireObject::Personal(sealed)).expect("encode"),
+    );
+}
+
+/// The relay's object `id` opened with the vault key, as an envelope.
+fn relay_envelope(fleet: &Fleet, id: &str) -> Option<RegistryVaultPayload> {
+    fleet
+        .opened_objects()
+        .into_iter()
+        .find(|(object, _)| object == id)
+        .and_then(|(_, plaintext)| plaintext)
+        .and_then(|plaintext| RegistryVaultPayload::parse(&plaintext))
+}
+
+/// The local vault object `id` of `host` opened with the vault key.
+fn local_envelope(host: &Host, id: &str) -> Option<RegistryVaultPayload> {
+    let mut vault = Vault::open(host.credentials());
+    vault.unlock(PASSPHRASE).expect("unlock");
+    let object = vault.read_sealed_object(id).ok()??;
+    RegistryVaultPayload::parse(&vault.open_sealed_object(&object).ok()?)
+}
+
+/// The `adoption[]` entry of `label` in a `push --json` report.
+fn adoption_of<'a>(report: &'a Value, label: &str) -> Option<&'a Value> {
+    report["adoption"].as_array()?.iter().find(|entry| entry["label"] == label)
+}
+
+/// `ah credentials --json push --include-rotating` on `host` without a
+/// terminal; `(success, report)`.
+fn push_include_rotating_json(
+    fleet: &Fleet,
+    host: &Host,
+    log: &mut TestLog,
+    extra: &[&str],
+    env: &[(&str, &str)],
+) -> (bool, Value) {
+    let mut args = vec![
+        "credentials",
+        "--json",
+        "push",
+        "--include-rotating",
+        "--server",
+        &fleet.relay.base_url,
+    ];
+    args.extend_from_slice(extra);
+    let (ok, stdout, _) = host.ah(log, &args, env);
+    let report = serde_json::from_str(stdout.trim()).unwrap_or(Value::Null);
+    (ok, report)
+}
+
+/// Decision Q80, regression for the FC8 deployment: a Codex and a grok
+/// login stored in the proxy's store before the store was marked as the
+/// custodian had only copies sealed for every device (uploaded by an older
+/// release) and no holder record, and nothing could take custody of them:
+/// `push --include-rotating` on the proxy store refused them
+/// (`single_holder_login_not_distributed`). Now it adopts them in place:
+/// without a terminal it refuses and changes nothing; on a terminal, after
+/// the confirmation, each is held by the proxy device, its relay copy is a
+/// holder tombstone without the token, a device's `pull` materializes
+/// nothing (and retires a copy pulled before Q60), each was refreshed once
+/// with no reuse, the proxy serves the Codex login, and a second run
+/// reports both already held and changes nothing.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_login_stored_before_the_store_was_marked_is_adopted_in_place() {
+    let mut log = TestLog::new("a_login_stored_before_the_store_was_marked_is_adopted_in_place");
+    let work = tempfile::tempdir().expect("work dir");
+    let sim = RotatingProviderSim::start(work.path(), std::time::Duration::from_secs(3600)).await;
+    let codex = sim.new_login(Style::Codex);
+    let grok = sim.new_login(Style::Grok);
+    let fleet = Fleet::new().await;
+    let proxy = &fleet.proxy;
+    let kind = Some(ah_credentials::CredentialKind::RotatingToken);
+    let codex_account = store_account(
+        proxy,
+        "work",
+        AgentSoftware::Codex,
+        &codex.codex_auth_json(),
+        kind,
+    )
+    .await;
+    let grok_account = store_account(
+        proxy,
+        "supergrok",
+        AgentSoftware::Grok,
+        &grok.grok_auth_json(),
+        kind,
+    )
+    .await;
+    let codex_id = seal_for_every_device(proxy, &codex_account, &codex.codex_auth_json());
+    let grok_id = seal_for_every_device(proxy, &grok_account, &grok.grok_auth_json());
+    upload_as_an_older_release(&fleet, proxy, &codex_id);
+    upload_as_an_older_release(&fleet, proxy, &grok_id);
+    fleet.register(&[]);
+    // A device that pulled the Codex copy before decision Q60.
+    let early = fleet.device();
+    store_login(&early, "work", &codex.codex_auth_json()).await;
+
+    let port = sim.addr.port();
+    let token_url = format!("https://localhost:{port}/oauth/token");
+    let issuer = format!("https://localhost:{port}");
+    let ca = sim.ca_path.display().to_string();
+    let sim_env = [
+        ("CODEX_REFRESH_TOKEN_URL_OVERRIDE", token_url.as_str()),
+        ("GROK_OIDC_ISSUER", issuer.as_str()),
+        ("CODEX_CA_CERTIFICATE", ca.as_str()),
+    ];
+
+    // Without a terminal: refused, nothing changes.
+    let relay_before = fleet.relay.stored_objects();
+    let registry_before =
+        std::fs::read(proxy.credentials().join("accounts.toml")).expect("registry");
+    let (ok, report) = push_include_rotating_json(&fleet, proxy, &mut log, &[], &sim_env);
+    log.check(
+        ok,
+        "the push without a terminal succeeds (a refusal is the policy)",
+    );
+    for label in ["work/codex", "supergrok/grok"] {
+        let outcome = adoption_of(&report, label);
+        log.check(
+            outcome.is_some_and(|o| {
+                o["outcome"] == "refused" && o["reason"] == "adoption_not_confirmed"
+            }),
+            format!(
+                "{label} is refused without a terminal: {}",
+                report["adoption"]
+            ),
+        );
+    }
+    log.check(
+        fleet.relay.stored_objects() == relay_before,
+        "the relay is unchanged",
+    );
+    log.check(
+        std::fs::read(proxy.credentials().join("accounts.toml")).expect("registry")
+            == registry_before,
+        "the registry is unchanged",
+    );
+    log.check(sim.grants().is_empty(), "nothing was refreshed");
+
+    // On a terminal, confirmed: adopted.
+    let run = run_ah_on_pty(
+        proxy,
+        &mut log,
+        &[
+            "credentials",
+            "push",
+            "--include-rotating",
+            "--server",
+            &fleet.relay.base_url,
+        ],
+        &sim_env,
+    );
+    log.check(run.success, "the push on a terminal succeeds");
+    log.check(
+        run.prompts == 2,
+        format!("one confirmation per login: {}", run.prompts),
+    );
+    log.check(
+        !run.terminal.contains(&codex.refresh_token)
+            && !run.stdout.contains(&codex.refresh_token)
+            && !run.terminal.contains(&grok.refresh_token),
+        "no token is printed",
+    );
+    for (name, agent, id, refresh) in [
+        (
+            "work",
+            AgentSoftware::Codex,
+            &codex_id,
+            &codex.refresh_token,
+        ),
+        (
+            "supergrok",
+            AgentSoftware::Grok,
+            &grok_id,
+            &grok.refresh_token,
+        ),
+    ] {
+        let entry = proxy.entry(name, agent).await.expect("the entry");
+        log.check(
+            ah_credentials::held::is_held_by(&entry, Some(fleet.proxy_device.as_str()))
+                && entry.status == AccountStatus::Active,
+            format!("{name} is held by the proxy device: {:?}", entry.holder),
+        );
+        log.check(
+            entry.holder.as_ref().is_some_and(|h| h.last_refresh.is_some()),
+            format!("{name} was verified by one refresh"),
+        );
+        let relay = relay_envelope(&fleet, id).expect("the relay object");
+        log.check(
+            relay.tombstone
+                && relay.holder.as_ref().map(|h| h.device.as_str())
+                    == Some(fleet.proxy_device.as_str())
+                && !contains(&relay.to_bytes().expect("bytes"), refresh),
+            format!("the relay's {id} is a holder tombstone without the token"),
+        );
+        log.check(
+            local_envelope(proxy, id).is_some_and(|local| local.tombstone),
+            format!("the local {id} is no sealed copy any more"),
+        );
+    }
+    let grants = sim.grants();
+    log.check(
+        grants.len() == 2 && grants.iter().all(|grant| grant.outcome == "rotated"),
+        format!(
+            "one refresh per login, no reuse: {:?}",
+            grants.iter().map(|g| g.outcome).collect::<Vec<_>>()
+        ),
+    );
+    for (id, (_, ciphertext)) in fleet.relay.stored_objects() {
+        log.check(
+            !ciphertext.contains(&codex.refresh_token) && !ciphertext.contains(&grok.refresh_token),
+            format!("{id} is ciphertext"),
+        );
+    }
+
+    // Another device gets nothing; the early device's copy is retired.
+    let fresh = fleet.device();
+    let (ok, _, _) = fresh.ah(
+        &mut log,
+        &["credentials", "pull", "--server", &fleet.relay.base_url],
+        &[],
+    );
+    log.check(ok, "a fresh device's pull succeeds");
+    log.check(
+        account_labels(&fresh).await.is_empty()
+            && !fresh.key_file("work", "codex").exists()
+            && !fresh.key_file("supergrok", "grok").exists(),
+        "a fresh device materializes neither login",
+    );
+    let (ok, _, _) = early.ah(
+        &mut log,
+        &["credentials", "pull", "--server", &fleet.relay.base_url],
+        &[],
+    );
+    log.check(ok, "the early device's pull succeeds");
+    log.check(
+        early.entry("work", AgentSoftware::Codex).await.map(|entry| entry.status)
+            == Some(AccountStatus::Retired)
+            && !early.key_file("work", "codex").exists(),
+        "the early device's copy is retired",
+    );
+
+    // The proxy serves the adopted Codex login.
+    let mut setup = support::ProxySetup::new(work.path()).await;
+    setup.credentials_dir = proxy.credentials();
+    setup.routes.extend(sim.route_args());
+    setup.upstream_ca = Some(sim.ca_path.clone());
+    let served = setup.start(&mut log, "adopted").await;
+    let response = request_through_proxy(&served, &setup.ca_pem(), "work").await;
+    log.check(
+        response.status == 200,
+        format!("served: {}", response.status),
+    );
+    log.check(
+        sim.inferences().pop().is_some_and(|inference| inference.status == 200),
+        "the provider accepted the injected token",
+    );
+    drop(served);
+
+    // Again: already held, nothing changes.
+    let relay_before = relay_contents(&fleet);
+    let registry_before =
+        std::fs::read(proxy.credentials().join("accounts.toml")).expect("registry");
+    let grants_before = sim.grants().len();
+    let (ok, report) = push_include_rotating_json(&fleet, proxy, &mut log, &[], &sim_env);
+    log.check(ok, "the second push succeeds");
+    for label in ["work/codex", "supergrok/grok"] {
+        log.check(
+            adoption_of(&report, label).is_some_and(|o| o["outcome"] == "already-held"),
+            format!("{label} is already held: {}", report["adoption"]),
+        );
+    }
+    log.check(
+        relay_contents(&fleet) == relay_before,
+        "the relay holds the same objects (a push re-puts each at a new version)",
+    );
+    log.check(
+        std::fs::read(proxy.credentials().join("accounts.toml")).expect("registry")
+            == registry_before,
+        "the registry is unchanged",
+    );
+    log.check(sim.grants().len() == grants_before, "no further refresh");
+}
+
+/// Decision Q80: adoption refuses, changing nothing, a login another copy of
+/// which is known or may be live: the server's proxy registration names
+/// another holder device, a handover of it waits on the relay, the vault
+/// holds a team-shared copy, or (without a terminal) a copy sealed for every
+/// device. `--account` with a name that matches no account fails before
+/// anything happens, `--account` narrows adoption to the named account,
+/// and `push --dry-run` / `sync --status` apply the same limit to what they
+/// show as pushed or withheld.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn adoption_refuses_when_another_copy_is_known_or_unconfirmed() {
+    let mut log = TestLog::new("adoption_refuses_when_another_copy_is_known_or_unconfirmed");
+    let fleet = Fleet::new().await;
+    let proxy = &fleet.proxy;
+    let kind = Some(ah_credentials::CredentialKind::RotatingToken);
+    for name in ["claimed", "pending", "shared", "unconfirmed"] {
+        store_account(
+            proxy,
+            name,
+            AgentSoftware::Codex,
+            &codex_login(&format!("fake-refresh-refusal-{name}-0001")),
+            kind,
+        )
+        .await;
+    }
+    let unconfirmed = proxy.entry("unconfirmed", AgentSoftware::Codex).await.expect("entry");
+    let unconfirmed_id = seal_for_every_device(
+        proxy,
+        &unconfirmed,
+        &codex_login("fake-refresh-refusal-unconfirmed-0001"),
+    );
+    upload_as_an_older_release(&fleet, proxy, &unconfirmed_id);
+    {
+        let mut vault = Vault::open(proxy.credentials());
+        vault.unlock(PASSPHRASE).expect("unlock");
+        let x25519 = vault.identity_x25519_public().expect("x25519");
+        vault.create_team("eng", &[("operator".to_string(), x25519)]).expect("team");
+        let team_key = vault.unwrap_team_key_as_identity("eng").expect("team key");
+        vault
+            .seal_shared_credential(
+                "eng",
+                &team_key,
+                "shared",
+                "codex",
+                &serde_json::to_vec(&codex_login("fake-refresh-refusal-shared-0001"))
+                    .expect("json"),
+            )
+            .expect("a team-shared copy");
+    }
+    // The registration names another holder of `claimed`.
+    let now = chrono::Utc::now().to_rfc3339();
+    let registration = json!({
+        "url": "https://proxy.example.test:18443",
+        "sha256": "0".repeat(64),
+        "not_after": now,
+        "rotated_at": now,
+        "name_constraints": { "permitted_dns": ["chatgpt.com"] },
+        "updated_at": now,
+        "vault_device": fleet.proxy_device,
+        "vault_fingerprint": fleet.fingerprint,
+        "held_accounts": [{
+            "agent": "codex",
+            "account": "claimed",
+            "holder_device": "another-proxy-device",
+            "since": now,
+            "state": "ok",
+            "state_changed_at": now,
+        }],
+    });
+    fleet.relay.set_registration(registration);
+    // A device hands its own copy of `pending` over to the proxy host.
+    let device = fleet.device();
+    store_account(
+        &device,
+        "pending",
+        AgentSoftware::Codex,
+        &codex_login("fake-refresh-refusal-pending-device-0001"),
+        kind,
+    )
+    .await;
+    let (ok, _, _) = device.ah(
+        &mut log,
+        &[
+            "credentials",
+            "push",
+            "--include-rotating",
+            "--account",
+            "codex:pending",
+            "--server",
+            &fleet.relay.base_url,
+        ],
+        &[],
+    );
+    log.check(ok, "the device hands `pending` over");
+    log.check(
+        fleet.relay.stored_objects().contains_key(&ah_vault::handover_object_id(
+            &fleet.proxy_device,
+            "pending",
+            "codex",
+        )),
+        "the handover waits on the relay",
+    );
+
+    // The previews apply the same limit: a `--dry-run` shows no object of
+    // another account as pushed or withheld, and a typo fails there too.
+    let unconfirmed_ids = [unconfirmed_id.clone()];
+    for preview in ["--dry-run", "--status"] {
+        let command = if preview == "--status" {
+            "sync"
+        } else {
+            "push"
+        };
+        let mut shown_with = |selector: &[&str]| {
+            let mut args = vec!["credentials", "--json", command, preview];
+            args.extend_from_slice(selector);
+            args.extend_from_slice(&["--server", &fleet.relay.base_url]);
+            let (ok, stdout, _) = proxy.ah(&mut log, &args, &[]);
+            let preview_report: Value = serde_json::from_str(stdout.trim()).unwrap_or(Value::Null);
+            let shown: Vec<String> = ["pushed", "withheld"]
+                .iter()
+                .flat_map(|key| preview_report[*key].as_array().cloned().unwrap_or_default())
+                .filter_map(|id| id.as_str().map(str::to_string))
+                .collect();
+            (ok && preview_report.is_object(), shown)
+        };
+        let (ok_all, shown_all) = shown_with(&[]);
+        let (ok, shown) = shown_with(&["--account", "codex:unconfirmed"]);
+        log.check(
+            ok_all && shown_all.iter().any(|id| !unconfirmed_ids.contains(id)),
+            format!("{command} {preview} without --account shows other objects: {shown_all:?}"),
+        );
+        log.check(
+            ok && shown.iter().all(|id| unconfirmed_ids.contains(id)),
+            format!("{command} {preview} --account shows only that account's objects: {shown:?}"),
+        );
+        let (ok, _, stderr) = proxy.ah(
+            &mut log,
+            &[
+                "credentials",
+                command,
+                preview,
+                "--account",
+                "codex:unconfirmd",
+                "--server",
+                &fleet.relay.base_url,
+            ],
+            &[],
+        );
+        log.check(
+            !ok && stderr.contains("codex:unconfirmd"),
+            format!("{command} {preview} with a typo fails, naming it"),
+        );
+    }
+
+    let relay_before = account_objects(&fleet);
+    let registry_before =
+        std::fs::read(proxy.credentials().join("accounts.toml")).expect("registry");
+    let keys_before: Vec<Vec<u8>> = ["claimed", "pending", "shared", "unconfirmed"]
+        .iter()
+        .map(|name| std::fs::read(proxy.key_file(name, "codex")).expect("key file"))
+        .collect();
+    let (ok, report) =
+        push_include_rotating_json(&fleet, proxy, &mut log, &[], &UNREACHABLE_TOKEN_ENDPOINTS);
+    log.check(ok, "the push succeeds (refusals are the policy)");
+    for (label, reason) in [
+        ("claimed/codex", "credential_held_elsewhere"),
+        ("pending/codex", "handover_pending"),
+        ("shared/codex", "team_shared_copy"),
+        ("unconfirmed/codex", "adoption_not_confirmed"),
+    ] {
+        log.check(
+            adoption_of(&report, label)
+                .is_some_and(|o| o["outcome"] == "refused" && o["reason"] == reason),
+            format!("{label} is refused with {reason}: {}", report["adoption"]),
+        );
+    }
+    log.check(
+        account_objects(&fleet) == relay_before,
+        "the relay is unchanged",
+    );
+    log.check(
+        std::fs::read(proxy.credentials().join("accounts.toml")).expect("registry")
+            == registry_before,
+        "no holder record was written",
+    );
+    let keys_after: Vec<Vec<u8>> = ["claimed", "pending", "shared", "unconfirmed"]
+        .iter()
+        .map(|name| std::fs::read(proxy.key_file(name, "codex")).expect("key file"))
+        .collect();
+    log.check(keys_after == keys_before, "every key file is unchanged");
+
+    // A selector that matches nothing fails before anything happens.
+    let (ok, _, stderr) = proxy.ah(
+        &mut log,
+        &[
+            "credentials",
+            "push",
+            "--include-rotating",
+            "--account",
+            "codex:unconfirmd",
+            "--server",
+            &fleet.relay.base_url,
+        ],
+        &[],
+    );
+    log.check(
+        !ok && stderr.contains("codex:unconfirmd"),
+        "a typo fails, naming it",
+    );
+    log.check(
+        account_objects(&fleet) == relay_before,
+        "and uploads nothing",
+    );
+
+    // `--account` narrows adoption to the named account: only it is looked at.
+    let (ok, report) = push_include_rotating_json(
+        &fleet,
+        proxy,
+        &mut log,
+        &["--account", "codex:unconfirmed"],
+        &UNREACHABLE_TOKEN_ENDPOINTS,
+    );
+    log.check(ok, "the narrowed push succeeds");
+    let labels: Vec<String> = report["adoption"]
+        .as_array()
+        .map(|entries| entries.iter().map(|entry| entry["label"].to_string()).collect())
+        .unwrap_or_default();
+    log.check(
+        labels == ["\"unconfirmed/codex\""],
+        format!("only the named account is looked at: {labels:?}"),
+    );
+    log.check(
+        account_objects(&fleet) == relay_before,
+        "the narrowed push changes nothing either",
+    );
+}
+
+/// Decision Q80 with FC8's hand-written holder records (`device` and `since`
+/// only, as an operator writes them into `accounts.toml`): adoption reports
+/// such a login `already-held` and changes the record in nothing; when its
+/// vault object is still a copy sealed for every device, that copy becomes
+/// its holder tombstone. A hand-written record whose key file is missing is
+/// reported with the problem, and its sealed copy, the one remaining copy of
+/// the login, is left on the relay (a push used to replace it with a
+/// tombstone, destroying the login).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hand_written_holder_records_are_reported_already_held_and_never_destroy_a_login() {
+    let mut log = TestLog::new(
+        "hand_written_holder_records_are_reported_already_held_and_never_destroy_a_login",
+    );
+    const REFRESH: &str = "fake-refresh-hand-written-0001";
+    const BROKEN_REFRESH: &str = "fake-refresh-hand-written-broken-0001";
+    let fleet = Fleet::new().await;
+    fleet.register(&[]);
+    let proxy = &fleet.proxy;
+    let kind = Some(ah_credentials::CredentialKind::RotatingToken);
+    let held = store_account(
+        proxy,
+        "held",
+        AgentSoftware::Codex,
+        &codex_login(REFRESH),
+        kind,
+    )
+    .await;
+    let held_id = seal_for_every_device(proxy, &held, &codex_login(REFRESH));
+    upload_as_an_older_release(&fleet, proxy, &held_id);
+    let broken = store_account(
+        proxy,
+        "broken",
+        AgentSoftware::Codex,
+        &codex_login(BROKEN_REFRESH),
+        kind,
+    )
+    .await;
+    let broken_id = seal_for_every_device(proxy, &broken, &codex_login(BROKEN_REFRESH));
+    upload_as_an_older_release(&fleet, proxy, &broken_id);
+    std::fs::remove_file(proxy.key_file("broken", "codex")).expect("lose the key file");
+
+    // FC8's hand edit: a holder table with `device` and `since` only.
+    let registry_path = proxy.credentials().join("accounts.toml");
+    let mut document: toml::Table =
+        toml::from_str(&std::fs::read_to_string(&registry_path).expect("read")).expect("toml");
+    let accounts = document.get_mut("accounts").and_then(toml::Value::as_array_mut);
+    for entry in accounts.expect("accounts") {
+        let mut holder = toml::Table::new();
+        holder.insert("device".into(), fleet.proxy_device.clone().into());
+        holder.insert("since".into(), "2026-10-20T08:00:00Z".into());
+        entry.as_table_mut().expect("an account").insert("holder".into(), holder.into());
+    }
+    std::fs::write(&registry_path, toml::to_string(&document).expect("toml")).expect("write");
+    let registry_written = std::fs::read(&registry_path).expect("registry");
+    let held_key = std::fs::read(proxy.key_file("held", "codex")).expect("key file");
+    let broken_on_relay = fleet.relay.stored_objects().get(&broken_id).cloned();
+
+    let (ok, report) =
+        push_include_rotating_json(&fleet, proxy, &mut log, &[], &UNREACHABLE_TOKEN_ENDPOINTS);
+    log.check(ok, "the push succeeds");
+    let held_outcome = adoption_of(&report, "held/codex");
+    log.check(
+        held_outcome.is_some_and(|o| {
+            o["outcome"] == "already-held"
+                && o["notes"].to_string().contains("sealed_copy_replaced")
+                && o["notes"].to_string().contains("refresh_token_hash_missing")
+                && o.get("problems").is_none()
+        }),
+        format!("held/codex is already held: {held_outcome:?}"),
+    );
+    let broken_outcome = adoption_of(&report, "broken/codex");
+    log.check(
+        broken_outcome.is_some_and(|o| {
+            o["outcome"] == "already-held"
+                && o["problems"].to_string().contains("held_record_key_file_missing")
+        }),
+        format!("broken/codex is reported with its problem: {broken_outcome:?}"),
+    );
+    log.check(
+        std::fs::read(&registry_path).expect("registry") == registry_written,
+        "the hand-written records are unchanged",
+    );
+    log.check(
+        std::fs::read(proxy.key_file("held", "codex")).expect("key file") == held_key,
+        "the held key file is unchanged (no refresh)",
+    );
+    let relay = relay_envelope(&fleet, &held_id).expect("the relay object");
+    log.check(
+        relay.tombstone && !contains(&relay.to_bytes().expect("bytes"), REFRESH),
+        "the relay's sealed copy of the held login is a holder tombstone",
+    );
+    log.check(
+        fleet.relay.stored_objects().get(&broken_id).cloned() == broken_on_relay
+            && relay_envelope(&fleet, &broken_id).is_some_and(|copy| !copy.tombstone),
+        "the broken record's sealed copy stays on the relay",
+    );
+    log.check(
+        local_envelope(proxy, &broken_id).is_some_and(|copy| !copy.tombstone),
+        "and in the local vault",
+    );
+    // A plain push (no adoption) keeps it too: it used to replace the sealed
+    // copy of any held login with a tombstone.
+    let (ok, _, _) = proxy.ah(
+        &mut log,
+        &["credentials", "push", "--server", &fleet.relay.base_url],
+        &[],
+    );
+    log.check(ok, "a plain push succeeds");
+    log.check(
+        relay_envelope(&fleet, &broken_id).is_some_and(|copy| !copy.tombstone)
+            && local_envelope(proxy, &broken_id).is_some_and(|copy| !copy.tombstone),
+        "a plain push leaves the broken record's sealed copy as it was",
+    );
+
+    // Again: nothing changes.
+    let relay_before = relay_contents(&fleet);
+    let (ok, report) =
+        push_include_rotating_json(&fleet, proxy, &mut log, &[], &UNREACHABLE_TOKEN_ENDPOINTS);
+    log.check(ok, "the second push succeeds");
+    log.check(
+        adoption_of(&report, "held/codex").is_some_and(|o| {
+            o["outcome"] == "already-held"
+                && !o["notes"].to_string().contains("sealed_copy_replaced")
+        }),
+        format!(
+            "held/codex is already held, nothing replaced: {}",
+            report["adoption"]
+        ),
+    );
+    log.check(
+        relay_contents(&fleet) == relay_before,
+        "the relay holds the same objects (a push re-puts each at a new version)",
+    );
+    log.check(
+        std::fs::read(&registry_path).expect("registry") == registry_written,
+        "the records are unchanged",
+    );
+}
+
+/// Decision Q80, crash injection: an adoption interrupted after each of its
+/// steps is completed by running the command again, the login is never lost
+/// (the key file is never written) and never has two holders (a device's
+/// `pull` in between materializes nothing). The states are those the
+/// command leaves after the step: (a) the holder record written
+/// ([`ah_credentials::custody::adopt_custody`]) with the sealed copy still in
+/// the local vault and on the relay; (b) the holder tombstone sealed locally
+/// but not uploaded; (c) a login that was never pushed, whose AH-managed home
+/// copy was retired before the crash; the rerun adopts it without a terminal
+/// (there is no sealed copy to confirm) and writes the holder record.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_interrupted_adoption_completes_and_never_makes_two_holders() {
+    let mut log = TestLog::new("an_interrupted_adoption_completes_and_never_makes_two_holders");
+    let fleet = Fleet::new().await;
+    fleet.register(&[]);
+    let proxy = &fleet.proxy;
+    let kind = Some(ah_credentials::CredentialKind::RotatingToken);
+    let refresh = |name: &str| format!("fake-refresh-interrupted-{name}-0001");
+    for name in ["after-record", "after-tombstone"] {
+        let login = codex_login(&refresh(name));
+        let account = store_account(proxy, name, AgentSoftware::Codex, &login, kind).await;
+        let id = seal_for_every_device(proxy, &account, &login);
+        upload_as_an_older_release(&fleet, proxy, &id);
+    }
+    store_account(
+        proxy,
+        "never-pushed",
+        AgentSoftware::Codex,
+        &codex_login(&refresh("never-pushed")),
+        kind,
+    )
+    .await;
+
+    // (a) Crash after the holder record.
+    let after_record = proxy.entry("after-record", AgentSoftware::Codex).await.expect("entry");
+    ah_credentials::custody::adopt_custody(&proxy.config(), &after_record, &fleet.proxy_device)
+        .await
+        .expect("the holder record");
+    // (b) Crash after the local tombstone, before the upload.
+    let after_tombstone =
+        proxy.entry("after-tombstone", AgentSoftware::Codex).await.expect("entry");
+    let ah_credentials::custody::Adoption::Adopted(held) = ah_credentials::custody::adopt_custody(
+        &proxy.config(),
+        &after_tombstone,
+        &fleet.proxy_device,
+    )
+    .await
+    .expect("the holder record") else {
+        panic!("adopted");
+    };
+    {
+        let mut vault = Vault::open(proxy.credentials());
+        vault.unlock(PASSPHRASE).expect("unlock");
+        let tombstone =
+            RegistryVaultPayload::tombstone(&held, held.holder.clone().expect("holder"));
+        vault
+            .seal_registry_credential(
+                "after-tombstone",
+                "codex",
+                &tombstone.to_bytes().expect("b"),
+            )
+            .expect("the local tombstone");
+    }
+    // (c) Crash after the AH-managed home copy was retired.
+    let managed = proxy.ah_home.join("agents/codex/.codex/auth.json");
+    std::fs::create_dir_all(managed.parent().expect("parent")).expect("managed home");
+    std::fs::write(&managed, codex_login(&refresh("never-pushed")).to_string()).expect("copy");
+    ah_credentials::custody::retire_file(&managed, ah_credentials::custody::CopyOwner::AgentHarbor)
+        .expect("retire the managed copy");
+    let keys_before: Vec<Vec<u8>> = ["after-record", "after-tombstone", "never-pushed"]
+        .iter()
+        .map(|name| std::fs::read(proxy.key_file(name, "codex")).expect("key file"))
+        .collect();
+
+    // In between, a device pulls: it never becomes a second holder.
+    let device = fleet.device();
+    let (ok, _, _) = device.ah(
+        &mut log,
+        &["credentials", "pull", "--server", &fleet.relay.base_url],
+        &[],
+    );
+    log.check(ok, "the device's pull succeeds");
+    log.check(
+        account_labels(&device).await.is_empty(),
+        "the device materializes none of the logins",
+    );
+
+    // The rerun, without a terminal, completes every adoption.
+    let (ok, report) =
+        push_include_rotating_json(&fleet, proxy, &mut log, &[], &UNREACHABLE_TOKEN_ENDPOINTS);
+    log.check(ok, "the rerun succeeds");
+    log.check(
+        adoption_of(&report, "after-record/codex").is_some_and(|o| {
+            o["outcome"] == "already-held"
+                && o["notes"].to_string().contains("sealed_copy_replaced")
+        }),
+        format!("(a) completes: {}", report["adoption"]),
+    );
+    log.check(
+        adoption_of(&report, "after-tombstone/codex")
+            .is_some_and(|o| o["outcome"] == "already-held"),
+        format!("(b) is already held: {}", report["adoption"]),
+    );
+    log.check(
+        adoption_of(&report, "never-pushed/codex").is_some_and(|o| o["outcome"] == "adopted"),
+        format!("(c) is adopted without a terminal: {}", report["adoption"]),
+    );
+    for name in ["after-record", "after-tombstone", "never-pushed"] {
+        let entry = proxy.entry(name, AgentSoftware::Codex).await.expect("entry");
+        log.check(
+            ah_credentials::held::is_held_by(&entry, Some(fleet.proxy_device.as_str())),
+            format!("{name} is held by the proxy device"),
+        );
+        let id = ah_vault::object_id(name, "codex");
+        let relay = relay_envelope(&fleet, &id);
+        log.check(
+            relay.as_ref().is_some_and(|relay| {
+                relay.tombstone && !contains(&relay.to_bytes().expect("b"), &refresh(name))
+            }),
+            format!("the relay's {id} is a holder tombstone without the token"),
+        );
+    }
+    let keys_after: Vec<Vec<u8>> = ["after-record", "after-tombstone", "never-pushed"]
+        .iter()
+        .map(|name| std::fs::read(proxy.key_file(name, "codex")).expect("key file"))
+        .collect();
+    log.check(
+        keys_after == keys_before,
+        "no key file was written (the verification refresh could not reach a provider)",
+    );
+
+    // The device pulls the tombstones and still holds nothing.
+    let (ok, _, _) = device.ah(
+        &mut log,
+        &["credentials", "pull", "--server", &fleet.relay.base_url],
+        &[],
+    );
+    log.check(ok, "the device's second pull succeeds");
+    log.check(
+        account_labels(&device).await.is_empty(),
+        "the device still has none of the logins",
+    );
+}
+
+/// The relay's account and handover objects (a team's own objects, which a
+/// push uploads as well, left out).
+fn account_objects(fleet: &Fleet) -> std::collections::BTreeMap<String, (i64, String)> {
+    fleet
+        .relay
+        .stored_objects()
+        .into_iter()
+        .filter(|(id, _)| id.starts_with("acct_") || id.starts_with("handover_"))
+        .collect()
+}
+
+/// The relay's objects as id to ciphertext, without the versions: every push
+/// puts each local object again (a re-put of the same object takes the next
+/// version), so "nothing changed" is the same ciphertext under each id.
+fn relay_contents(fleet: &Fleet) -> std::collections::BTreeMap<String, String> {
+    fleet
+        .relay
+        .stored_objects()
+        .into_iter()
+        .map(|(id, (_, ciphertext))| (id, ciphertext))
+        .collect()
+}
