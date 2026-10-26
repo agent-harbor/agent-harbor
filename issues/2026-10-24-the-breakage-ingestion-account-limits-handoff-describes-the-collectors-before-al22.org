@@ -60,6 +60,29 @@
      correctly refuses on =proxy_header=. The account limits campaign
      changed only that generator (lower-case names on =proxy_header=); the
      owner may prefer a dedicated header-name list.
+  8. (AL19b, 2026-10-26.) Registry (append-only, server first): AL19b
+     appended three =agent_output= surfaces for the agents' limit messages,
+     read passively from session output by the device daemon
+     (=anthropic.claude_code_limit_message= with variant
+     =hit_your_limit_v1=; =openai_chatgpt.codex_limit_message= with
+     =usage_limit_at_v2=, =usage_limit_in_v1=, =model_usage_limit_v1=;
+     =google_code_assist.gemini_cli_limit_message= with
+     =usage_limit_reached_v1=), and their snapshot lines. The change is
+     strictly additive: no existing surface, variant, provider or
+     collection path changed, and =test_bi1_registry_matches_snapshot=
+     (set-based) and =test_bi1_registry_account_limits_entry_matches_the_model=
+     pass. Their field paths are one segment, the pattern's own id
+     (=claude_limit_line=, =codex_retry_at=, =codex_retry_in=,
+     =codex_limit_line=, =gemini_limit_lines=), or none for
+     =unknown_variant=; the error classes are =missing_field=,
+     =type_mismatch= and =out_of_range= (a reset outside the window the
+     message names). The deployed ingest service must be redeployed with
+     this registry before a client release emits them (§ Registry, "server
+     first"; BI7). =specs/Account-Limits-Dashboard.md= § Breakage telemetry
+     has a row for them (and AL19b amended its own rule that agent-message
+     patterns have no variants: an anchored message that does not parse is
+     drift); =specs/Breakage-Ingestion-API.md= does not name them, which is
+     the owner's to decide.
 
 * Expected
 
