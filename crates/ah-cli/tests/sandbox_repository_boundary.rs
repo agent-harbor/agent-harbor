@@ -1846,6 +1846,78 @@ fn sds7_the_state_of_a_named_daemon_is_hidden() {
     }
 }
 
+/// SDS9 (`specs/Sensitive-Data-Sources.md` § "Session availability", the
+/// `sensitive-data` set): the local stores of the mail and chat clients
+/// whose history the daemon's adapters serve are hidden in the real Linux
+/// sandbox, in both postures, so an agent reaches that history only through
+/// `ah history`: a Slack desktop store, a Telegram Desktop session, a
+/// Thunderbird profile's mail and a Signal Desktop database each in the
+/// fixture `$HOME`, unreadable and their directories empty. The negative
+/// control is a file in a directory that is not a client store, beside
+/// them, which the same run reads: the reads work and the hiding is the
+/// sensitive set's doing.
+///
+/// No mock: the stores are real files in a real fixture home that the
+/// sandbox launcher is pointed at through `HOME`, as a launch resolves it.
+#[test]
+fn sds9_mail_and_chat_client_stores_are_hidden() {
+    const CONTENT: &str = "invented-client-store-content";
+    let (mut log, log_path) = test_log("sds9-client-stores");
+    for static_mode in [false, true] {
+        let fixture = ConfigFixture::new(&mut log);
+        let stores = [
+            ("slack", ".config/Slack/Local Storage/leveldb/000003.log"),
+            ("telegram", ".local/share/TelegramDesktop/tdata/key_datas"),
+            (
+                "thunderbird",
+                ".thunderbird/fixture.default-release/ImapMail/imap.mail.example/INBOX",
+            ),
+            ("signal", ".config/Signal/sql/db.sqlite"),
+        ];
+        let control = fixture.home.join(".config/Slackware-notes/notes.txt");
+        for (_, relative) in stores {
+            let path = fixture.home.join(relative);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, CONTENT).unwrap();
+        }
+        fs::create_dir_all(control.parent().unwrap()).unwrap();
+        fs::write(&control, CONTENT).unwrap();
+        let mut script = String::new();
+        for (name, relative) in stores {
+            script.push_str(&format!(
+                "if grep -q '{CONTENT}' '{0}' 2>/dev/null; then echo 'readable-{name}'; \
+                 else echo 'hidden-{name}'; fi; ",
+                fixture.home.join(relative).display()
+            ));
+        }
+        script.push_str(&format!(
+            "if [ -n \"$(ls -A '{0}' 2>/dev/null)\" ]; then echo 'slack-listed'; else echo 'slack-empty'; fi; \
+             if grep -q '{CONTENT}' '{1}' 2>/dev/null; then echo 'control-readable'; else echo 'control-hidden'; fi",
+            fixture.home.join(".config/Slack").display(),
+            control.display()
+        ));
+        let lines = fixture.run_agent(static_mode, &script, &mut log, &log_path);
+        let mut expected: Vec<String> =
+            stores.iter().map(|(name, _)| format!("hidden-{name}")).collect();
+        expected.push("slack-empty".to_string());
+        expected.push("control-readable".to_string());
+        for line in &expected {
+            assert!(
+                lines.iter().any(|l| l == line),
+                "static={static_mode}: missing {line:?} in {lines:?} ({})",
+                log_path.display()
+            );
+        }
+        for (_, relative) in stores {
+            assert_eq!(
+                fs::read_to_string(fixture.home.join(relative)).unwrap(),
+                CONTENT,
+                "the host file is untouched"
+            );
+        }
+    }
+}
+
 /// SDS7: the repository layers ARE writable by the agent (they live in its
 /// workspace), and that is safe only because they narrow. A sandboxed agent
 /// writes a widening `.agents/config.toml` and `.agents/config.user.toml`;
