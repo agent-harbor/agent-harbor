@@ -57,6 +57,7 @@ import {
 import { createApplicationMenu } from './menu';
 import { routeWindowOpensToBrowser } from './external-links';
 import {
+  guiTokenWithWebuiUrlEnabled,
   installDaemonAuthorization,
   obtainGuiCredential,
   type GuiCredential,
@@ -393,11 +394,12 @@ function syncAccountLimitsNotifications(): void {
 
 /**
  * Test seam for the Electron integration tests: with `WEBUI_URL` (a mock
- * server) the window normally gets no daemon credential. When this is `1`, it
- * is obtained as in production (`ah webui --gui-token`, through `AH_BINARY`)
- * before the first page load, so a test can see which requests carry it.
+ * server) the window normally gets no daemon credential. With
+ * `AH_GUI_TOKEN_WITH_WEBUI_URL=1`, in an unpackaged build only, it is obtained
+ * as in production (`ah webui --gui-token`, through `AH_BINARY`) before the
+ * first page load, so a test can see which requests carry it.
  */
-const GUI_TOKEN_WITH_WEBUI_URL = process.env.AH_GUI_TOKEN_WITH_WEBUI_URL === '1';
+const GUI_TOKEN_WITH_WEBUI_URL = guiTokenWithWebuiUrlEnabled(process.env, app.isPackaged);
 
 /** The in-flight GUI-token request, shared by concurrent callers. */
 let daemonAuthorizationInFlight: Promise<void> | null = null;

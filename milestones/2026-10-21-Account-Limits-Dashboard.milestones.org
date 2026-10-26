@@ -6348,7 +6348,11 @@
     - *Test seam.* With =WEBUI_URL= (a mock server) the window gets no GUI
       token. =AH_GUI_TOKEN_WITH_WEBUI_URL=1= makes it obtain one as in
       production (=ah webui --gui-token= through =AH_BINARY=) before the
-      first page load. Only the Electron test sets it.
+      first page load. Only the Electron test sets it, and only an
+      unpackaged build honours it (=guiTokenWithWebuiUrlEnabled= in
+      =daemon-ui-token.ts=): in a packaged app it would let any page named
+      by =WEBUI_URL= read the daemon's data endpoints with the GUI token
+      (review fix, 2026-10-26).
     - *Mock server.* =webui/mock-server/src/account-limits.ts= answers
       =GET /api/v1/account-limits= and its SSE stream with two invented
       accounts (=claude:al21-work= at 73 % and 41 %, =codex:al21-side=
