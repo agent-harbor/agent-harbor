@@ -5429,11 +5429,14 @@
        =not_at_wall= suggests, only the proxy records them (from Claude Code's
        own calls); a changed request shape is gated by AL-AREQ11 and
        CRED-SEL OD-1 and waits for the live step (Open Question 14).
-    3. The agent-screen collector's Codex TUI fallback route lets the Codex
+    3. The agent-screen collector's Codex TUI fallback route let the Codex
        TUI send the reserve opt-in (its =fetch_account_rate_limits= sets
-       =supports_luna_reserve: true=). The fix belongs in =collection_mode.rs=,
-       which this milestone was asked not to edit; recorded as
-       =issues/2026-10-26-the-codex-status-screen-route-of-the-agent-screen-collector-opts-the-account-in-to-luna-reserve.org=.
+       =supports_luna_reserve: true=); recorded as
+       =issues/2026-10-26-the-codex-status-screen-route-of-the-agent-screen-collector-opts-the-account-in-to-luna-reserve.org=
+       and fixed in the review (2026-10-27): collection mode strips every
+       passive-read opt-in header in =mitm.rs= =forwarded_request_headers=
+       (=collection_mode.rs= untouched, so the AL19c Seatbelt branch merges
+       cleanly); an ordinary session keeps the agent's header.
     4. The breakage contract's path scanner renders the member path
        =cedar_ember.grants[]…= as =cedar_ember.*[]…= (it takes the vowel-poor
        word =grants= for a possible identifier); the report still names the
@@ -5546,6 +5549,13 @@
       status: passing (vitest 83 of 83 in the file; tsc clean for the WebUI app, webui/shared and the REST client; rest-client vitest 197 of 197; eslint clean)
       negative_control: =null= for a Claude account with no row, for a credits balance of another scope and for a fractional count.
       falsifying_mutation: M8, the card's =bankableResets= forced to =null= (red: four tests).
+    - test_name: collection_mode_strips_the_reserve_opt_in_and_an_ordinary_session_keeps_it
+      file: crates/llm-api-proxy/tests/collection_mode.rs
+      description: (Review fix 1.) The real MITM in Codex collection mode in front of the fixture provider. A usage GET that carries =X-OpenAI-Codex-Luna-Reserve: 1=, as the Codex TUI's =/status= sends it, reaches the provider without the opt-in over HTTP/2 and HTTP/1.1. The other account-bound header is still sent, and nothing is refused.
+      status: passing
+      negative_control: The same requests through a MITM without collection mode (an ordinary session) reach the provider with the header.
+      falsifying_mutation: R1, the strip in =forwarded_request_headers= disabled (red: =[Some(true), Some(true)]=).
+      allowed_mocks: ah-cred-test-server (the file's header).
     - test_name: cargo nextest run (the AL27 regression set)
       description: The crates this change touches.
       status: passing (2026-10-26) with only known failures: ah-account-limits and ah-rest-api-contract --all-features 464 of 464; ah-rest-server account-limits binaries and lib 102 of 105 (three executor-report *_on_postgres tests that need DATABASE_URL, which pass through scripts/with-ephemeral-postgres.sh with the PostgreSQL leg: ah-local-db account_limits_store, account_limit_changes, migration_policy and lib account_limits plus those three, 31 of 31); llm-api-proxy --all-features account-limits binaries and lib 34 of 34; ah-cli with account-limits-test-support (credentials_status and account_limits_* binaries, lib credentials::status) 70 of 70; ah-credentials account_limits 22 of 22; clippy --all-targets --all-features -D warnings clean for ah-account-limits, ah-rest-api-contract, ah-rest-server, llm-api-proxy, ah-cli, ah-local-db, ah-credentials and ah-cred-test-server; rustfmt and prettier clean on the changed files.

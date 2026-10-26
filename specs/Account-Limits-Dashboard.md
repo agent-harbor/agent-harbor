@@ -590,9 +590,12 @@ count rides the usage answer the agent or the collector already gets. In particu
 - the proxy adds no header and no request; an agent's own opt-in header passes unchanged (the
   agent is then the client that applies the reserve);
 - the agent-screen collector's collection-mode allow-lists hold no claim or list path. Its Codex
-  TUI fallback route does let the Codex TUI send the opt-in on its usage GET
+  TUI fallback route runs the Codex TUI, which asks with the opt-in set; collection mode strips
+  every passive-read opt-in header (`ah_account_limits::screens::PASSIVE_READ_OPT_IN_HEADERS`)
+  from what it forwards, so the provider never receives it from a collection, while an agent's
+  ordinary session keeps its own header
   (`issues/2026-10-26-the-codex-status-screen-route-of-the-agent-screen-collector-opts-the-account-in-to-luna-reserve.org`,
-  open).
+  resolved).
 
 **Not a selection input.** The selection snapshot keeps `available_resets` at 0
 (`rate_limit_info_from_window`), and no availability, held-window or fault rule reads the row:

@@ -482,21 +482,15 @@ impl CollectorHttp {
     }
 }
 
-/// Codex's Luna Reserve opt-in, `x-openai-codex-luna-reserve: 1`. Codex sends
-/// it on its usage GET only from a client that will **apply** the reserve
-/// ("Opt in only for clients that can apply Reserve, not for passive account
-/// usage readers", `get_rate_limits_with_luna_reserve` in
-/// `third-party/codex/codex-rs/backend-client/src/client/rate_limit_resets.rs`),
-/// and the backend then records an experiment exposure for the account
-/// (`GetAccountRateLimitsParams.supports_luna_reserve` in
-/// `app-server-protocol/src/protocol/v2/account.rs`). No collector here
-/// applies it, so none ever sends it (`specs/Credentials-Management.md`
-/// `MAS-INV22`; `specs/Account-Limits-Dashboard.md` § Rank 2; milestone AL27).
-pub const CODEX_LUNA_RESERVE_HEADER: &str = "x-openai-codex-luna-reserve";
+/// Codex's Luna Reserve opt-in, which no collector sends: defined beside the
+/// collection-mode allow-lists, which strip it too
+/// ([`crate::screens::CODEX_LUNA_RESERVE_HEADER`]).
+pub use crate::screens::CODEX_LUNA_RESERVE_HEADER;
 
-/// Whether `name` is [`CODEX_LUNA_RESERVE_HEADER`], in any case.
+/// Whether `name` is a passive reader's forbidden opt-in, in any case
+/// ([`crate::screens::is_passive_read_opt_in`]).
 fn is_reserve_opt_in(name: &str) -> bool {
-    name.eq_ignore_ascii_case(CODEX_LUNA_RESERVE_HEADER)
+    crate::screens::is_passive_read_opt_in(name)
 }
 
 /// Send `request` and map its status (module docs) and body size. `surface`

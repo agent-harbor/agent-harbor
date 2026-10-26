@@ -3,7 +3,7 @@
 
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: resolved (2026-10-27, AL27 review)
   :recorded: 2026-10-26
   :observed_in: agent-harbor @ f1641eafc4 and third-party/codex @ e1b9c9457c, by reading the code; no live account was used
   :area: crates/ah-cli/src/daemon/agent_screen_collector.rs (ScreenRoute::CodexStatusScreen), crates/llm-api-proxy/src/collection_mode.rs
@@ -70,3 +70,23 @@
 
   =issues/2026-10-25-the-account-limits-parsers-never-read-codex-model-and-reset-credit-fields.org=
   (the AL27 update); milestone AL27 (its "Weak spots").
+
+* Resolution
+
+  Resolved in the AL27 review (2026-10-27) by the first suggested
+  direction, which keeps the TUI fallback. In collection mode the MITM
+  removes every passive-read opt-in header
+  (=ah_account_limits::screens::PASSIVE_READ_OPT_IN_HEADERS=, today
+  =x-openai-codex-luna-reserve=, any case) from what it forwards, in
+  =forwarded_request_headers= in =crates/llm-api-proxy/src/mitm.rs=, which
+  every forwarding path (HTTP/1.1, HTTP/2, WebSocket, a replay) goes
+  through. Outside collection mode the agent's own header passes
+  unchanged. =collection_mode.rs= is not touched. The API collectors' request
+  builder uses the same predicate (=is_passive_read_opt_in=).
+
+  Regression test: =collection_mode_strips_the_reserve_opt_in_and_an_ordinary_session_keeps_it=
+  in =crates/llm-api-proxy/tests/collection_mode.rs=. Over HTTP/2 and
+  HTTP/1.1, the fixture provider receives the usage GET without the
+  opt-in in collection mode, and with it through the same MITM without
+  collection mode (the negative control). With the strip disabled the test
+  fails (=[Some(true), Some(true)]=).

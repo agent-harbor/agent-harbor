@@ -2029,6 +2029,25 @@ async fn forwarded_request_headers(
     origin_host: &str,
     headers: &[(String, String)],
 ) -> std::result::Result<(RewrittenHeaders, Option<u64>), UpstreamRefusal> {
+    // Collection mode (AL19) runs an agent only so that Agent Harbor can read
+    // its usage screen: a passive read, which must never opt the account in
+    // to a provider feature. The Codex TUI's `/status` asks with Luna
+    // Reserve's opt-in set, so the driven agent's usage GET carries
+    // `x-openai-codex-luna-reserve`; it is removed here, on every forwarding
+    // path (HTTP/1.1, HTTP/2, WebSocket, a replay), before any rewrite
+    // (`MAS-INV22`; milestone AL27). An ordinary session, outside collection
+    // mode, keeps the header: there the agent applies the reserve.
+    let stripped;
+    let headers = if context.collection_mode.is_some() {
+        stripped = headers
+            .iter()
+            .filter(|(name, _)| !ah_account_limits::screens::is_passive_read_opt_in(name))
+            .cloned()
+            .collect::<Vec<_>>();
+        stripped.as_slice()
+    } else {
+        headers
+    };
     match &context.upstream_hooks {
         Some(hooks) => hooks
             .rewrite_upstream_headers(origin_host, headers)
