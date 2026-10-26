@@ -92,7 +92,7 @@ wait-out, which today read the merged snapshot.
 | Opt-in breakage telemetry (client wiring)               | ⚠     | AL22 implemented against the client of [Breakage-Ingestion-API.md](Breakage-Ingestion-API.md) (BI5, BI5b): drift detail in every parser, the scheduler into the daemon outbox, the host capture wrapper over the outbox route; the live step is pending                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
 | Fallback exercise                                       | ⚠     | AL23 implemented: `[credentials.account-limits.fallback-exercise]` (`device-class`, `ratio` through the policy floor, `max-per-day`); one seeded Bernoulli draw per successful scheduled refresh, the least recently exercised fallback, its reading compared (`ah_account_limits::exercise::compare`) and discarded; the exercise columns in the collector state, REST `collectors[]`, `ah credentials status <account>` and the WebUI note. The `just` recipe leg and the live step have not run yet                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
 | Staleness-triggered refresh and the setup-token probe   | ⚠     | AL25 (AL-AUTO-REFRESH) implemented: a stale window triggers a refresh through the account's quota-free path with no flag (`auto-refresh`); `anthropic.unified_probe` reads a Claude setup-token account's unified headers from one bounded probe, unattended only where `[credentials.account-limits.probe]` allows it and on `--refresh` always, throttled per account; `refreshing` in REST, the CLI and the WebUI card. The live step is pending                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
-| Electron menu entry and notifications                   | ☐      | AL21 (deferrable)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
+| Electron menu entry and notifications                   | ⚠     | AL21 implemented: "Account limits" in the application menu and the Tier-1 tray (`agent-harbor://account-limits`), and optional notifications for pinned accounts (`gui.accountLimitsNotifications`, `gui.pinnedAccounts`, off by default) from the SSE stream, debounced; its unit and Electron tests pass. The live check has not run yet                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
 
 ## Goals `[status:proposed]`
 
@@ -3278,13 +3278,44 @@ is filtered to `DATA_ENDPOINT_PATH_PREFIXES`, which lists only
 list, so the list and its SSE stream carry the GUI token in the desktop
 app too. Without it the Electron window would show the sign-in notice.
 
-The remaining Electron-specific work is AL21, which is deferrable:
+AL21 adds the entry points and the notifications:
 
-- an application-menu and tray-menu entry "Account limits" that navigates
-  the main window to the route;
-- an optional native notification, when an account the operator pinned
-  becomes available again or crosses 90 %. It is off by default and
-  controlled by the same SSE events.
+- **Menu entries.** The application menu's View menu starts with "Account
+  limits" (`electron-app/src/main/menu.ts`, item id `account-limits`), which
+  shows the main window on `/portal/account-limits`. The tray belongs to the
+  Tier-1 launcher (`ah-background`), whose menu has "Account limits" above
+  "Open Agent Harbor" (`crates/ah-background/src/tray.rs`). It opens the
+  deep link `agent-harbor://account-limits`, which the app routes to the
+  same page ([Handling-AH-URL-Scheme.md](Handling-AH-URL-Scheme.md)). Where
+  no application handles the scheme (a development build), it opens the
+  app as "Open Agent Harbor" does.
+- **Notifications.** They are optional and off by default. Two settings in
+  the `gui` section of the app's settings store control them
+  ([Agent-Harbor-GUI.md](Agent-Harbor-GUI.md) § Configuration Options):
+  `gui.accountLimitsNotifications` turns them on, and `gui.pinnedAccounts`
+  lists the pinned accounts by `account_id`. While both are set and the app
+  holds its GUI token, the main process reads
+  `GET /api/v1/account-limits/events` with that token. The token never
+  enters a renderer. The decision is
+  `electron-app/src/main/account-limits-notifications.ts`:
+  - "Available again": the account's availability goes from limited
+    (`at`, or `unknown` with `limited_reset_unknown`) to `now`. A reading
+    that says nothing about the limit (signed out, stale) does not reset
+    "limited".
+  - "Near its limit": a window's `used_percent` goes from below 90 % to
+    90 % or above. A credits balance never counts, and a rolled-over window
+    reads 0 % and re-arms.
+  - The first reading of an account or a window is a baseline, so starting
+    the app, reconnecting the stream or pinning an account does not notify.
+  - Only pinned accounts are notified, at most once per account, kind and
+    window every 30 minutes, so a flapping account does not repeat it.
+  - A notification names the account by its display name (`name`) and the
+    window by its kind (`Weekly`). It carries no token, device id, scope or
+    measured percentage. Clicking it opens the dashboard on that account
+    (`#<account_id>`).
+
+  The notifications are an Electron feature, so they fire only while the
+  app runs. Tier 1, which is always resident, does not read the stream.
 
 ### Tests and fixtures
 

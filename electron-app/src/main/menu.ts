@@ -10,7 +10,19 @@
 import { Menu, shell, app } from 'electron';
 import { showWizard } from './onboarding-wizard/wizard-window';
 
-export function createApplicationMenu(): void {
+/** The id of the "Account limits" menu item, for tests and lookups. */
+export const ACCOUNT_LIMITS_MENU_ITEM_ID = 'account-limits';
+
+/** What the application menu's own entries do. */
+export interface ApplicationMenuActions {
+  /**
+   * Show the main window on the account limits dashboard
+   * (`specs/Account-Limits-Dashboard.md` § Electron app, AL21).
+   */
+  openAccountLimits: () => void;
+}
+
+export function createApplicationMenu(actions: ApplicationMenuActions): void {
   const isMac = process.platform === 'darwin';
 
   const template: Electron.MenuItemConstructorOptions[] = [
@@ -62,6 +74,13 @@ export function createApplicationMenu(): void {
     {
       label: 'View',
       submenu: [
+        // The dashboard of every agent account's usage limits (AL21).
+        {
+          id: ACCOUNT_LIMITS_MENU_ITEM_ID,
+          label: 'Account limits',
+          click: () => actions.openAccountLimits(),
+        },
+        { type: 'separator' as const },
         { role: 'reload' as const },
         { role: 'forceReload' as const },
         { role: 'toggleDevTools' as const },

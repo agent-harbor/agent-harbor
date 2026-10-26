@@ -186,6 +186,10 @@ The `agent-harbor://` scheme transports task intents into the local AH system. T
   the approval-queue composer for `suggest`, attributed steering for `drive`; see
   [Session Sharing §"CLI/TUI — ah session join"](Session-Sharing.md#clitui--ah-session-join))
   — not only a browser open; `ah open agent-harbor://shared/…` routes here.
+- `agent-harbor://account-limits` → Open the account limits dashboard
+  (`/portal/account-limits`, [Account Limits Dashboard](Account-Limits-Dashboard.md)
+  § Electron app). It takes no path; the Tier-1 tray's "Account limits" entry
+  opens the app this way.
 - `agent-harbor://create?spec=…` → (optional) Create & queue task from a spec payload, subject to the confirmation policy below.
 
 All URLs should be purely declarative; don’t embed secrets. Reject unknown hosts/components.
@@ -338,6 +342,7 @@ join`** (the terminal joiner), so `ah open agent-harbor://shared/…` opens the
     joiner rather than only a browser. Optional `owner=` / `scope=` hints are
     carried through to the viewer banner. The session-id validity rule below is
     unchanged; the `host=` value is validated as an absolute origin.
+  - `agent-harbor://account-limits` → open the WebUI account limits dashboard (`/portal/account-limits`); a URL with a path after `account-limits` is rejected
   - `agent-harbor://create?spec=<payload>` → optional fast path to create and queue a task from a payload
 - Validation:
   - `<id>` / `<session_id>` MUST be `^[A-Za-z0-9_-]{6,128}$` (ULID/UUID/slug subset). Reject otherwise.
@@ -400,6 +405,10 @@ join`** (the terminal joiner), so `ah open agent-harbor://shared/…` opens the
     `${webuiBase}/shared/<session_id>?st=<token>` — the scoped read-only viewer.
     The viewer resolves the token server-side to a scoped view descriptor; a
     revoked/expired token renders a not-authorized banner rather than the run.
+
+- `account-limits`:
+  - The AH GUI shows its main window on `/portal/account-limits` (starting the
+    app first when it is not running, as for `task/<id>`).
 
 - `task/<id>?tui=1`:
   - Perform the same as `task/<id>`.

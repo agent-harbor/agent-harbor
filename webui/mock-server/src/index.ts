@@ -10,6 +10,7 @@
  * - Static files from the WebUI CSR build (if available)
  * - A fallback mock HTML page for basic testing
  * - /api/health endpoint for readiness checks
+ * - the account limits dashboard reads, with a request log (account-limits.ts)
  *
  * Environment variables:
  * - PORT: Server port (default: 3001)
@@ -21,6 +22,7 @@ import * as http from 'node:http';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { handleAccountLimitsRoute } from './account-limits.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -149,6 +151,11 @@ const server = http.createServer((req, res) => {
   if (pathname === '/health' || pathname === '/api/health') {
     res.writeHead(200, { 'Content-Type': 'application/json' });
     res.end(JSON.stringify({ status: 'ok', timestamp: Date.now() }));
+    return;
+  }
+
+  // Account limits dashboard reads (AL21 Electron test) and their request log.
+  if (handleAccountLimitsRoute(req, res, pathname)) {
     return;
   }
 
