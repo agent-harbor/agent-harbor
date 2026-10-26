@@ -466,3 +466,67 @@ test.describe('account limits stream', () => {
     feed.stop();
   });
 });
+
+test.describe('account limits stream: bounded memory', () => {
+  test('an unterminated line longer than the cap is refused', () => {
+    const parser = new ServerSentEventParser(64);
+    expect(parser.push('data: ' + 'x'.repeat(40))).toEqual([]);
+    expect(() => parser.push('y'.repeat(40))).toThrow(/exceeds 64 characters/);
+  });
+
+  test('an event whose data lines add up past the cap is refused', () => {
+    const parser = new ServerSentEventParser(64);
+    expect(parser.push('data: ' + 'a'.repeat(30) + '\n')).toEqual([]);
+    expect(() => parser.push('data: ' + 'b'.repeat(40) + '\n')).toThrow(/exceeds 64 characters/);
+  });
+
+  test('events below the cap, one after another, never accumulate', () => {
+    const parser = new ServerSentEventParser(64);
+    for (let index = 0; index < 100; index += 1) {
+      expect(parser.push(`event: snapshot\ndata: ${'z'.repeat(40)}\n\n`)).toHaveLength(1);
+    }
+  });
+
+  test('the feed drops a runaway stream, releases its body and reopens it later', async () => {
+    let cancelled = false;
+    let fetches = 0;
+    const fetchImpl = (async (_url: string, init: { signal: AbortSignal }) => {
+      fetches += 1;
+      const encoder = new TextEncoder();
+      const body = new ReadableStream<Uint8Array>({
+        // A line that never ends: one 1 Ki chunk per read, forever.
+        pull(controller) {
+          controller.enqueue(encoder.encode('data: ' + 'r'.repeat(1024)));
+        },
+        cancel() {
+          cancelled = true;
+        },
+      });
+      init.signal.addEventListener('abort', () => {
+        cancelled = true;
+      });
+      return new Response(body, { status: 200 });
+    }) as unknown as typeof fetch;
+    const retries: number[] = [];
+    const warnings: string[] = [];
+    const events: AccountLimitsEvent[] = [];
+    const feed = new AccountLimitsEventFeed(event => events.push(event), {
+      fetchImpl,
+      maxEventChars: 16 * 1024,
+      setTimeoutImpl: ((_fn: () => void, ms: number) => {
+        retries.push(ms);
+        return 1;
+      }) as unknown as typeof setTimeout,
+      clearTimeoutImpl: (() => undefined) as unknown as typeof clearTimeout,
+      logger: { warn: (...args: unknown[]) => warnings.push(args.join(' ')) },
+    });
+    feed.start({ url: 'http://127.0.0.1:4411/', token: 'invented-runaway-token' });
+    await expect.poll(() => retries.length, { timeout: 5_000 }).toBe(1);
+    expect(fetches).toBe(1);
+    expect(events).toEqual([]);
+    expect(cancelled).toBe(true);
+    expect(warnings.join('\n')).toContain('exceeds');
+    expect(warnings.join('\n')).not.toContain('invented-runaway-token');
+    feed.stop();
+  });
+});

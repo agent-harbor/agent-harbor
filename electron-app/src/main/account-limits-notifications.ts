@@ -265,6 +265,13 @@ export class AccountLimitsNotifier {
 // Stream
 // ============================================================================
 
+/**
+ * The longest account limits event the stream reader holds, in characters. A
+ * snapshot of every account is a few kilobytes; 4 Mi characters leaves room
+ * for hundreds of accounts while keeping a runaway stream's memory bounded.
+ */
+export const MAX_EVENT_CHARS = 4 * 1024 * 1024;
+
 /** One parsed server-sent event. */
 export interface ServerSentEvent {
   event: string;
@@ -277,12 +284,23 @@ export interface ServerSentEvent {
  * lines end with CRLF, LF or CR; `event:` and `data:` fields (one optional
  * space after the colon), several `data:` lines joined by LF, a blank line
  * dispatching; comments and other fields are ignored.
+ *
+ * Memory is bounded: an event (its unfinished line and its `data:` lines)
+ * longer than `maxEventChars` makes {@link push} throw, so a stream that never
+ * ends a line or an event cannot grow the buffer without limit. The feed then
+ * drops the stream and reopens it after its backoff.
  */
 export class ServerSentEventParser {
   private buffer = '';
   private eventType = '';
   private dataLines: string[] = [];
+  private dataChars = 0;
   private sawData = false;
+  private readonly maxEventChars: number;
+
+  constructor(maxEventChars: number = MAX_EVENT_CHARS) {
+    this.maxEventChars = maxEventChars;
+  }
 
   /** Feed a decoded chunk; returns the events it completed. */
   push(chunk: string): ServerSentEvent[] {
@@ -298,6 +316,9 @@ export class ServerSentEventParser {
       const event = this.line(line);
       if (event !== null) events.push(event);
     }
+    if (this.buffer.length + this.dataChars > this.maxEventChars) {
+      throw new Error(`an account limits event exceeds ${this.maxEventChars} characters`);
+    }
     return events;
   }
 
@@ -308,6 +329,7 @@ export class ServerSentEventParser {
         : null;
       this.eventType = '';
       this.dataLines = [];
+      this.dataChars = 0;
       this.sawData = false;
       return event;
     }
@@ -319,7 +341,11 @@ export class ServerSentEventParser {
     if (field === 'event') this.eventType = value;
     else if (field === 'data') {
       this.dataLines.push(value);
+      this.dataChars += value.length + 1;
       this.sawData = true;
+      if (this.dataChars > this.maxEventChars) {
+        throw new Error(`an account limits event exceeds ${this.maxEventChars} characters`);
+      }
     }
     return null;
   }
@@ -357,6 +383,8 @@ export interface AccountLimitsEventFeedOptions {
   /** The first reconnect delay; doubled per failure up to {@link maxRetryMs}. */
   retryMs?: number;
   maxRetryMs?: number;
+  /** The longest event held, in characters (default {@link MAX_EVENT_CHARS}). */
+  maxEventChars?: number;
   logger?: Pick<Console, 'warn'>;
 }
 
@@ -373,6 +401,7 @@ export class AccountLimitsEventFeed {
   private readonly clearTimeoutImpl: typeof clearTimeout;
   private readonly retryMs: number;
   private readonly maxRetryMs: number;
+  private readonly maxEventChars: number;
   private readonly logger: Pick<Console, 'warn'>;
 
   private credential: GuiCredential | null = null;
@@ -391,6 +420,7 @@ export class AccountLimitsEventFeed {
     this.clearTimeoutImpl = options.clearTimeoutImpl ?? clearTimeout;
     this.retryMs = options.retryMs ?? 5_000;
     this.maxRetryMs = options.maxRetryMs ?? 5 * 60_000;
+    this.maxEventChars = options.maxEventChars ?? MAX_EVENT_CHARS;
     this.logger = options.logger ?? console;
     this.nextRetryMs = this.retryMs;
   }
@@ -443,7 +473,7 @@ export class AccountLimitsEventFeed {
       if (!response.ok || response.body === null) {
         throw new Error(`the account limits stream answered ${response.status}`);
       }
-      const parser = new ServerSentEventParser();
+      const parser = new ServerSentEventParser(this.maxEventChars);
       const decoder = new TextDecoder();
       const reader = response.body.getReader();
       for (;;) {
@@ -471,6 +501,9 @@ export class AccountLimitsEventFeed {
         );
       }
     } finally {
+      // Release the response body whatever ended the read (an oversized
+      // event, a handler error): an abandoned body would stay open.
+      controller.abort();
       if (this.controller === controller) this.controller = null;
       if (generation === this.generation && this.credential !== null) {
         const delay = this.nextRetryMs;
