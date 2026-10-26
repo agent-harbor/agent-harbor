@@ -4704,7 +4704,7 @@ All three were built in Round 2 (Implementation Details).
 
 ** FSA7b: Resume a native session in place on its executor
 :PROPERTIES:
-:status: planned
+:status: in_progress
 :depends_on: FSA7
 :complexity: large
 :END:
