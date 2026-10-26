@@ -1,0 +1,37 @@
+#+TITLE: The account-limits plan-label check accepts a leading digit that the entitlement label alphabet rejects
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-27
+  :observed_in: agent-harbor @ e884f5817c
+  :area: `crates/ah-credentials/src/account_limits/facts.rs` — `plausible_plan_name`; `crates/ah-credentials/src/entitlement.rs` — `plan_label_is_valid`
+  :END:
+
+* Observed
+
+  `plausible_plan_name` in the account-limits facts code accepts a plan label that begins
+  with a digit. The entitlement contract in `specs/Credentials-Management.md` § Entitlement
+  gating, under "The entitlement fact", fixes the plan label alphabet as
+  `^[a-z][a-z0-9_-]{0,31}$`, and says that anything else is stored as nothing and read as
+  `unreadable`.
+
+  The entitlement gate (`entitlement.rs`, `plan_label_is_valid`) applies the spec's rule. So a
+  label that account-limits stores as a plan (for example `2plus`) reaches the gate and is
+  read as `unknown`, reason `entitlement_unknown_unreadable`. Nothing is granted, so the
+  effect is fail-closed, but the two components disagree about what a plan label is, and the
+  operator sees a reason that the account-limits status does not explain.
+
+* Expected
+
+  One definition of a plan label. Either the account-limits check adopts the spec alphabet,
+  or the entitlement contract changes to admit the label, by the operator who owns the
+  entitlement spec. This branch did not change the account-limits code. The M3 notes flag it
+  as gap 7, and the reconciliation belongs to the account-limits campaign.
+
+* Repro (not run; follows from reading the two functions)
+
+  Set an account's telemetry `plan_tier` to `2plus`, then run a Codex selection under
+  `credentials.entitlement.mode = enforce`. The entitlement gate reports the account as
+  `entitlement_unknown_unreadable`. Whether `plausible_plan_name` would store `2plus` on
+  that path is not confirmed here.

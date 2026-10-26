@@ -44,6 +44,10 @@ use ah_vault::Vault;
 use ah_vault_sync_client::{VaultSyncClient, VaultSyncTransport};
 use tracing::{debug, info, warn};
 
+use ah_credentials::CredentialsConfig;
+use ah_credentials::codex_oauth::{TokenEndpoint, build_http_client};
+use ah_credentials::codex_schedule::{CodexScheduler, SchedulePolicy, validate_tick_interval};
+
 use crate::login::session::SessionStore;
 
 /// Daemon env knob for the background-sync cadence (seconds). Mirrors the
@@ -158,8 +162,13 @@ pub fn production_sync_pass(
 ) -> impl FnMut() -> std::pin::Pin<Box<dyn Future<Output = ah_vault_sync_client::Result<()>> + Send>>
 + Send
 + 'static {
+    // The Codex scheduler outlives each pass: its backoff state is the point of M4.
+    let codex = std::sync::Arc::new(tokio::sync::Mutex::new(CodexScheduler::new(
+        SchedulePolicy::default(),
+    )));
     move || {
         let binding = binding.clone();
+        let codex = std::sync::Arc::clone(&codex);
         Box::pin(async move {
             let transport = VaultSyncTransport::from_url(&binding.server, binding.bearer.clone())?;
             let client = VaultSyncClient::new(transport);
@@ -222,6 +231,7 @@ pub fn production_sync_pass(
                     };
                 }
             };
+            run_codex_pass(&binding, &mut vault, &codex).await;
             vault.lock();
             debug!(
                 pushed = report.sync.pushed.len(),
@@ -245,11 +255,89 @@ pub fn production_sync_pass(
 pub fn start_if_enrolled(credentials_dir: &Path, server: &str) -> Option<PeriodicSyncHandle> {
     let binding = vault_sync_gate(credentials_dir, server)?;
     let interval = resolve_sync_interval();
+    // The Codex tick rides this interval, so it must stay inside the detection bound.
+    if let Err(err) = validate_tick_interval(interval) {
+        warn!(error = %err, "background sync interval is longer than the entitlement detection bound");
+    }
     Some(spawn_vault_background_sync(
         binding,
         interval,
         production_sync_pass,
     ))
+}
+
+/// Runs one Codex refresh tick after a sync pass, on the same unlocked vault instance
+/// the pass just wrote, so the two never race on the sync-state ledger (CXR M4).
+///
+/// Skipped when the vault is locked (no passphrase or keystore unlock), when the
+/// config has no `credentials.codex.host-id`, and when no Codex account exists. These
+/// are normal on hosts that are not the refresher, so they are debug events, not
+/// warnings.
+async fn run_codex_pass(
+    binding: &VaultSyncBinding,
+    vault: &mut Vault,
+    scheduler: &tokio::sync::Mutex<CodexScheduler>,
+) {
+    if !vault.is_unlocked() {
+        debug!("codex refresh tick skipped: vault locked");
+        return;
+    }
+    let config = match crate::config::load_config(None, None, None) {
+        Ok(resolved) => {
+            let mut config = match CredentialsConfig::from_resolved_config(
+                &resolved.resolved_json,
+                crate::config::base_config_dir(&resolved.paths),
+            ) {
+                Ok(config) => config,
+                Err(err) => {
+                    warn!(error = %format!("{err:#}"), "codex refresh tick: credentials config invalid");
+                    return;
+                }
+            };
+            config.storage_path = Some(binding.credentials_dir.clone());
+            config
+        }
+        Err(err) => {
+            warn!(error = %format!("{err:#}"), "codex refresh tick: configuration did not load");
+            return;
+        }
+    };
+    let endpoint = match TokenEndpoint::from_env() {
+        Ok(endpoint) => endpoint,
+        Err(err) => {
+            warn!(error = %err, "codex refresh tick: token endpoint is invalid");
+            return;
+        }
+    };
+    let http = match build_http_client() {
+        Ok(http) => http,
+        Err(err) => {
+            warn!(error = %err, "codex refresh tick: HTTP client did not build");
+            return;
+        }
+    };
+    let owned = std::mem::replace(vault, Vault::open(&binding.credentials_dir));
+    let mut scheduler = scheduler.lock().await;
+    let (returned, result) = crate::credentials::codex_refresh::run_codex_tick(
+        &config,
+        owned,
+        &mut scheduler,
+        &endpoint,
+        &http,
+    )
+    .await;
+    match returned {
+        Some(recovered) => *vault = recovered,
+        None => *vault = Vault::open(&binding.credentials_dir),
+    }
+    match result {
+        Ok(events) => {
+            for event in &events {
+                debug!(?event, "codex refresh tick");
+            }
+        }
+        Err(err) => debug!(error = %format!("{err:#}"), "codex refresh tick skipped"),
+    }
 }
 
 #[cfg(test)]

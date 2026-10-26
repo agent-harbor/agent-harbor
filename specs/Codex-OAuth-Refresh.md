@@ -562,6 +562,57 @@ create a parallel selection surface.
 9. **Refresh cadence.** M3 gives the gate a fact that updates on each refresh. The refresh runs
    on demand until the M4 scheduler exists, so the six-hour bound is not yet met by the code.
 
+### M4 as built (refresh scheduler)
+
+- **Scheduler:** `crates/ah-credentials/src/codex_schedule.rs`. `CodexScheduler::tick` runs
+  `refresh_account` over the given accounts and reports one `TickEvent` per account. Its only
+  state is per-account transient backoff: the base is one minute, it doubles per failure, and it
+  is capped at thirty minutes. After five consecutive transient failures the account needs an
+  operator (`NeedsAttention`), and automatic attempts stop. `NeedsReauth` and `Suspect` stop
+  automatic attempts too. Their state is durable in the custody record.
+- **Lead window:** the 30-minute lead from O4 is the default `RefreshPolicy`, so a token is
+  refreshed when it has less than thirty minutes left.
+- **Six-hour bound:** `validate_tick_interval` refuses a tick longer than `D` (6 h). The daemon's
+  sync interval carries the tick, and `start_if_enrolled` warns when that interval is longer
+  than `D`.
+- **Daemon hook:** `run_codex_pass` in `crates/ah-cli/src/daemon/vault_sync_startup.rs` runs after
+  each successful background sync pass, on the same unlocked vault instance. It is skipped when
+  the vault is locked, when `credentials.codex.host-id` is not set, or when there is no Codex
+  account. The scheduler lives in the closure created once per spawn, so backoff persists
+  across passes.
+- **Registry mirror:** `mirror_rotation` is shared by the manual refresh and the tick. A
+  committed rotation rewrites the registry `auth.json` copy, and records the plan in the account
+  telemetry, which the entitlement gate reads.
+- **Tests:** `crates/ah-credentials/tests/codex_schedule_m4.rs` (seven hermetic cases with a
+  loopback token server and pinned request counts) and `crates/ah-cli/tests/codex_tick_m4.rs`
+  (the tick over a real vault and registry, which returns the vault unlocked and sends nothing
+  for a fresh token).
+
+#### Gaps and live steps
+
+1. **Backoff is in memory.** A daemon restart clears transient-failure counts, so an account
+   that was failing gets fresh attempts. `NeedsReauth` and `Suspect` are durable.
+2. **The durable operator notification is not wired.** The orchestrator's `Notification` is an
+   in-memory struct, and no durable notification route was located for this path. A
+   `NeedsReauth` or `NeedsAttention` result is returned as a `TickEvent` and logged. It is not
+   yet surfaced to the operator where it survives a restart.
+3. **Encrypted registry accounts cannot be mirrored by the daemon.** The tick has no registry
+   passphrase, so the mirror of an encrypted Codex account fails, and the failure is logged. The
+   custody record is still committed.
+4. **The tick uses the sync interval** (`resolve_sync_interval`), so the effective cadence is
+   whatever that interval is set to. The bound check is a warning, not a refusal, at startup.
+5. **Not built:** the M5 device-code fallback (`reauth --method codex-device`). A `NeedsReauth`
+   account is refused until then, with that message.
+
+NEEDS-LIVE (not verifiable hermetically):
+
+- On the high-mem server, confirm the daemon's background sync actually runs the Codex tick
+  (debug event `codex refresh tick`), with the vault unlocked from `AH_VAULT_PASSPHRASE` or the
+  keystore, and that the access token is refreshed inside the lead window.
+- Confirm the M2 adoption step on that host (already NEEDS-LIVE from M2).
+- Confirm the Codex catalog rows against the providers (M3 gap 1) before `enforce` is set.
+- Decide how the operator is told about `NeedsReauth` and `NeedsAttention` (gap 2).
+
 ## Test Strategy
 
 - Hermetic: mock token server via `CODEX_REFRESH_TOKEN_URL_OVERRIDE` for the refresh grant,

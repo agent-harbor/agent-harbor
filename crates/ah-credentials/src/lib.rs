@@ -20,6 +20,7 @@ pub mod claude_email_login;
 pub mod codex_account;
 pub mod codex_oauth;
 pub mod codex_refresh;
+pub mod codex_schedule;
 pub mod config;
 pub mod copilot_login;
 pub mod crypto;
