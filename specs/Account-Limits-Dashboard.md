@@ -1233,10 +1233,19 @@ message`, `codex limit message`, `gemini-cli limit message`);
 It never records a guessed value. Times are read in the agent's local zone,
 which a daemon-launched agent inherits from the daemon: the offset at the
 line's time, and the zone's name (`TZ`, else the system zone) to check a
-named zone against. A named zone is placed only when it is a UTC spelling,
-the daemon's own zone, an explicit `GMT±h[:mm]`, or one of the fixed North
-American abbreviations `Intl` prints for `en-US` (`PDT`, `EST`, …). A time
-without a date is its next occurrence after the line.
+named zone against. A named zone is placed only when it is a tz database
+zone (an IANA name such as Claude Code prints, at the offset the zone has on
+the reset's day: a reset after a daylight-saving change is not an hour
+off; a wall-clock time the change repeats is its later instant, one it
+skips an hour on, so the reset is never early), a UTC spelling, the
+daemon's own zone, an explicit `GMT±h[:mm]`, or one of the fixed North
+American abbreviations `Intl` prints for `en-US` (`PDT`, `EST`, …). A
+local time without a zone (Codex) is placed the same way in the daemon's
+zone when its name is a tz database one, else at the offset at the line's
+time. A time without a date is its next occurrence after the line. An agent
+launched with its own `TZ` (an agent environment override) prints Codex's
+zone-less times in that zone, which the daemon does not know: those read
+off by the difference.
 
 **Forged lines.** The anchor rule cannot tell the agent's limit message from
 the same words the agent prints at line start itself (its prose, or a tool's
@@ -1247,8 +1256,9 @@ can make that account look exhausted), it never moves earlier the reset of a
 window already recorded as limited (a message whose reset is earlier than
 that of the latest row, from any source, still limited at the line's time
 records nothing, so an account is never shown available early; a limited
-row without a reset takes the message's), and its reset must lie no earlier than the line (less a minute) and no later than the longest
-window the message names plus an hour (`rolling_5h`: 5 h; `weekly`: 7 days;
+row without a reset takes the message's), and its reset must lie no
+earlier than the line (less a minute) and no later than the longest window
+the message names plus an hour (`rolling_5h`: 5 h; `weekly`: 7 days;
 Codex, whose message names no window: 7 days; Gemini CLI's time of day: a
 day). A reset outside that range is drift (`out_of_range`) and records
 nothing. A later reading of the next window instance from any other source

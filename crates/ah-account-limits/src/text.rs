@@ -82,15 +82,21 @@
 //! **Time.** A reset is read at the [`MessageClock`] the caller captured the
 //! message with: its `now_ms` (the event's time) fixes a time without a date
 //! to its next occurrence, and its offset places a local time. A zone the
-//! message names is placed when it is a UTC spelling, the clock's own zone,
-//! an explicit `GMT±h[:mm]`, or one of the fixed North American
-//! abbreviations `Intl` prints for `en-US`; any other yields `NoReading`. A
+//! message names is placed when it is a tz database zone (any IANA name,
+//! through `chrono-tz`, at the offset it has on the reset's day, so a reset
+//! after a daylight-saving change is not an hour off), a UTC spelling, the
+//! clock's own zone, an explicit `GMT±h[:mm]`, or one of the fixed North
+//! American abbreviations `Intl` prints for `en-US`; any other yields
+//! `NoReading`. A local time without a zone (Codex) is placed in the clock's
+//! zone the same way when its name is a tz database one. A
 //! reset must lie between the line (less a minute) and the longest window the
 //! message names plus an hour (`bounded_reset`); one outside is drift
 //! (`out_of_range`), so a line the agent forges cannot hold an account limited
 //! longer than a real window could.
 
 use ah_domain_types::AgentSoftware;
+use chrono::{LocalResult, Offset as _, TimeZone as _};
+use chrono_tz::Tz;
 
 use crate::breakage::{Breakage, ClassMapping, DriftDetail};
 use crate::model::{
@@ -523,6 +529,59 @@ fn small_number(text: &str) -> Option<i32> {
         .flatten()
 }
 
+/// The tz database zone `name` is, if it is one (`America/New_York`, `UTC`;
+/// <https://www.iana.org/time-zones>, through `chrono-tz`).
+fn zone_of(name: &str) -> Option<Tz> {
+    name.parse().ok()
+}
+
+/// How a zone a message names is placed: its offset at the clock's time,
+/// and its tz database zone when it is one, so that a reset after a
+/// daylight-saving change is placed at that day's offset ([`placed`]).
+/// `None` for a zone neither the tz database nor [`zone_offset`] knows.
+fn placed_zone(zone: &str, clock: &MessageClock) -> Option<(i32, Option<Tz>)> {
+    if let Some(tz) = zone_of(zone) {
+        return Some((offset_at(tz, clock.now_ms)?, Some(tz)));
+    }
+    Some((zone_offset(zone, clock)?, None))
+}
+
+/// The clock's own zone (a local time the message prints without naming
+/// one): its offset, and its tz database zone when its name is one.
+fn clock_zone(clock: &MessageClock) -> (i32, Option<Tz>) {
+    let tz = clock.zone_name.as_deref().and_then(zone_of);
+    (clock.utc_offset_minutes, tz)
+}
+
+/// `tz`'s UTC offset in minutes at `at_ms`.
+fn offset_at(tz: Tz, at_ms: i64) -> Option<i32> {
+    let time = chrono::DateTime::from_timestamp_millis(at_ms)?;
+    Some(tz.offset_from_utc_datetime(&time.naive_utc()).fix().local_minus_utc() / 60)
+}
+
+/// `at_ms`, computed as a local civil time at `offset_minutes` (the offset
+/// at the line's time), placed in `tz` when the zone is a tz database one:
+/// the same wall-clock time at the offset `tz` has on the reset's day. A
+/// wall-clock time a fall-back change repeats is its later instant, and one
+/// a spring-forward change skips is placed an hour on: either way the later
+/// reset, so that an account is never shown available early.
+fn placed(at_ms: i64, offset_minutes: i32, tz: Option<Tz>) -> Result<i64, FieldClass> {
+    let Some(tz) = tz else {
+        return Ok(at_ms);
+    };
+    let local = at_ms
+        .checked_add(i64::from(offset_minutes) * MINUTE_MS)
+        .and_then(chrono::DateTime::from_timestamp_millis)
+        .ok_or(FieldClass::OutOfRange)?
+        .naive_utc();
+    let instant = match tz.from_local_datetime(&local) {
+        LocalResult::Single(time) => Some(time),
+        LocalResult::Ambiguous(earlier, later) => Some(earlier.max(later)),
+        LocalResult::None => tz.from_local_datetime(&(local + chrono::Duration::hours(1))).latest(),
+    };
+    instant.map(|time| time.timestamp_millis()).ok_or(FieldClass::TypeMismatch)
+}
+
 /// How far past the longest window a printed reset may lie: Claude Code
 /// prints a reset to the hour (`3pm`), so a reset an hour past a window
 /// opened just now is still that window's.
@@ -651,11 +710,12 @@ fn parse_claude_hit_your_limit(input: &MessageInput) -> Result<PatternReading, F
         .rsplit_once(" (")
         .and_then(|(_, zone)| zone.strip_suffix(')'))
         .ok_or(FieldClass::MissingField)?;
-    let Some(offset) = zone_offset(zone, &input.clock) else {
+    let Some((offset, tz)) = placed_zone(zone, &input.clock) else {
         return Ok(PatternReading::NoReading);
     };
     let reset_at_ms =
         crate::screens::claude::parse_reset(reset, &clock_in(&input.clock, offset, zone))?;
+    let reset_at_ms = placed(reset_at_ms, offset, tz)?;
     let reset_at_ms = bounded_reset(reset_at_ms, input.clock.now_ms, window_seconds)?;
     Ok(PatternReading::Window(MessageWindow {
         window_kind,
@@ -764,7 +824,8 @@ fn parse_codex_retry_at(input: &MessageInput) -> Result<PatternReading, FieldCla
         // "Try again later.": no reset.
         return Ok(PatternReading::NoReading);
     };
-    let offset = input.clock.utc_offset_minutes;
+    // Codex prints the reset in its own local zone, naming none.
+    let (offset, tz) = clock_zone(&input.clock);
     let now_ms = input.clock.now_ms;
     let reset_at_ms = match parse_clock(when) {
         // `%-I:%M %p`: the reset falls on the local day of the message.
@@ -773,7 +834,7 @@ fn parse_codex_retry_at(input: &MessageInput) -> Result<PatternReading, FieldCla
         None => parse_codex_date_time(when, offset),
     };
     codex_window(
-        reset_at_ms.ok_or(FieldClass::TypeMismatch)?,
+        placed(reset_at_ms.ok_or(FieldClass::TypeMismatch)?, offset, tz)?,
         ResetBasis::Absolute,
         now_ms,
     )
@@ -912,12 +973,13 @@ fn parse_gemini_usage_limit(input: &MessageInput) -> Result<PatternReading, Fiel
     };
     let reset = reset.trim().trim_end_matches('.');
     let (clock, zone) = reset.rsplit_once(' ').ok_or(FieldClass::MissingField)?;
-    let Some(offset) = zone_offset(zone, &input.clock) else {
+    let Some((offset, tz)) = placed_zone(zone, &input.clock) else {
         return Ok(PatternReading::NoReading);
     };
     let clock = parse_clock_12h(clock).ok_or(FieldClass::TypeMismatch)?;
     let reset_at_ms =
         next_clock_time(clock, input.clock.now_ms, offset).ok_or(FieldClass::TypeMismatch)?;
+    let reset_at_ms = placed(reset_at_ms, offset, tz)?;
     // A time of day is at most a day ahead; the bound holds it to that.
     let reset_at_ms = bounded_reset(reset_at_ms, input.clock.now_ms, DAY_MS / 1_000)?;
     Ok(PatternReading::Window(MessageWindow {
@@ -1209,7 +1271,7 @@ mod tests {
         no_reading(
             AgentSoftware::Claude,
             None,
-            "You've hit your session limit \u{b7} resets 3pm (Europe/Lisbon)",
+            "You've hit your session limit \u{b7} resets 3pm (Fixture/Nowhere)",
             &clock(540, "Asia/Tokyo"),
         );
         // Codex: no reset, a per-model limit, a reset within the minute.
@@ -1242,7 +1304,7 @@ mod tests {
         no_reading(
             AgentSoftware::Gemini,
             None,
-            "Usage limit reached for all Pro models.\nAccess resets at 3:05 PM CET.",
+            "Usage limit reached for all Pro models.\nAccess resets at 3:05 PM XST.",
             &utc(),
         );
     }
@@ -1398,6 +1460,61 @@ mod tests {
             "You've hit your usage limit. Try again in 6 days 23 hours.",
             &utc(),
         );
+    }
+
+    /// Review of milestone AL19b: a reset days ahead may fall after a
+    /// daylight-saving change, so the offset at the line's time misplaces it
+    /// by an hour. US daylight time ends on 2026-11-01; a weekly reset
+    /// printed on 2026-10-30 (EDT, UTC-4) for Nov 2 at 3pm is 20:00Z (EST,
+    /// UTC-5). As implemented it read 19:00Z, an hour early, which shows the
+    /// account available while it is still limited. A zone the message names
+    /// is placed through the tz database (any IANA zone, not only the
+    /// clock's), and so is a local time in the clock's zone.
+    #[test]
+    fn a_reset_after_a_daylight_saving_change_is_placed_at_that_days_offset() {
+        let before_the_change = MessageClock {
+            now_ms: at(2026, 10, 30, 12, 0),
+            utc_offset_minutes: -240,
+            zone_name: Some("America/New_York".to_string()),
+        };
+        let (_, window) = limited(
+            AgentSoftware::Claude,
+            None,
+            "You've hit your weekly limit \u{b7} resets Nov 2, 3pm (America/New_York)",
+            &before_the_change,
+        );
+        assert_eq!(window.reset_at_ms, at(2026, 11, 2, 20, 0), "3pm EST");
+        // Codex's dated form, in the agent's own zone.
+        let (_, window) = limited(
+            AgentSoftware::Codex,
+            Some("0.60.0"),
+            "You\u{2019}ve hit your usage limit. Try again at Nov 2nd, 2026 3:05 PM.",
+            &before_the_change,
+        );
+        assert_eq!(window.reset_at_ms, at(2026, 11, 2, 20, 5), "3:05 PM EST");
+        // A zone the clock is not in: Lisbon (WET, UTC+0 after Oct 25) from
+        // a Tokyo clock.
+        let (_, window) = limited(
+            AgentSoftware::Claude,
+            None,
+            "You've hit your session limit \u{b7} resets 3pm (Europe/Lisbon)",
+            &clock(540, "Asia/Tokyo"),
+        );
+        assert_eq!(window.reset_at_ms, at(2026, 10, 24, 14, 0), "3pm WEST");
+        // The repeated hour of the change is its later instant: 1:30am on
+        // Nov 1 is 05:30Z (EDT) and 06:30Z (EST); the later one.
+        let night = MessageClock {
+            now_ms: at(2026, 11, 1, 4, 0),
+            utc_offset_minutes: -240,
+            zone_name: Some("America/New_York".to_string()),
+        };
+        let (_, window) = limited(
+            AgentSoftware::Claude,
+            None,
+            "You've hit your session limit \u{b7} resets 1:30am (America/New_York)",
+            &night,
+        );
+        assert_eq!(window.reset_at_ms, at(2026, 11, 1, 6, 30));
     }
 
     #[test]
