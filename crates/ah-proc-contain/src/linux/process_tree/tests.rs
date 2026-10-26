@@ -77,6 +77,7 @@ fn read_pid(path: &Path) -> u32 {
 /// A leftover that ignores `SIGTERM` outlives the `SIGTERM` grace and is
 /// stopped by `SIGKILL`.
 #[test]
+#[serial_test::parallel(process_state)]
 fn a_leftover_that_ignores_sigterm_is_killed_after_the_grace() {
     let dir = tempfile::tempdir().expect("temp dir");
     let mut child = trapping_shell(dir.path(), "trap '' TERM");
@@ -105,6 +106,7 @@ fn a_leftover_that_ignores_sigterm_is_killed_after_the_grace() {
 /// clean-up and exits within the grace instead of sitting it out stopped and
 /// being killed.
 #[test]
+#[serial_test::parallel(process_state)]
 fn a_stopped_leftover_is_continued_so_it_can_act_on_sigterm() {
     let dir = tempfile::tempdir().expect("temp dir");
     let marker = dir.path().join("cleaned-up");
@@ -136,7 +138,14 @@ fn a_stopped_leftover_is_continued_so_it_can_act_on_sigterm() {
 /// A process that appears while the leftovers are being stopped — here one
 /// the leftover starts from its `SIGTERM` trap, orphaned at once — is
 /// stopped too. It stays a descendant because this process is a subreaper.
+///
+/// The trap resets its own `TERM` disposition before it forks: the stop may
+/// see (and ask) the late process between its fork and its exec, and a child
+/// that still carried the shell's catching handler then would lose that
+/// `SIGTERM` (the shell clears inherited traps only after the fork) and be
+/// killed at the end of the grace instead.
 #[test]
+#[serial_test::serial(process_state)]
 fn a_process_started_during_the_grace_is_stopped_too() {
     let _adoption = Subreaper::acquire().expect("become a subreaper");
     let dir = tempfile::tempdir().expect("temp dir");
@@ -144,7 +153,7 @@ fn a_process_started_during_the_grace_is_stopped_too() {
     let mut child = trapping_shell(
         dir.path(),
         &format!(
-            "trap 'sleep 60 & echo $! > {late}.tmp && mv {late}.tmp {late}; exit 0' TERM",
+            "trap 'trap - TERM; sleep 60 & echo $! > {late}.tmp && mv {late}.tmp {late}; exit 0' TERM",
             late = late.display()
         ),
     );
@@ -174,6 +183,7 @@ extern "C" fn pause_forever(_: *mut libc::c_void) -> *mut libc::c_void {
 /// zombie leader (`Z`), but it is running — and it holds its mount namespace
 /// — so it is a living descendant, and it is stopped.
 #[test]
+#[serial_test::parallel(process_state)]
 fn a_process_whose_main_thread_exited_is_still_a_living_leftover() {
     // SAFETY: the child only creates a thread and exits its own; it never
     // returns into the test harness.
@@ -222,6 +232,7 @@ fn a_process_whose_main_thread_exited_is_still_a_living_leftover() {
 /// A process the scan listed is signalled only while it is still that process
 /// (same start time): one that took over its PID is left alone.
 #[test]
+#[serial_test::parallel(process_state)]
 fn a_signal_never_reaches_a_process_that_is_not_the_listed_one() {
     let mut child = shell("while :; do sleep 0.05; done");
     let pid = child.id() as i32;
@@ -252,6 +263,7 @@ fn a_signal_never_reaches_a_process_that_is_not_the_listed_one() {
 /// is recorded, and makes a stop skip what is left of the `SIGTERM` grace.
 /// Only one deferral can be installed, and dropping it restores the default.
 #[test]
+#[serial_test::serial(process_state)]
 fn a_deferred_termination_signal_is_recorded_and_hurries_the_stop() {
     let deferral = TerminationDeferral::install().expect("install");
     assert_eq!(
@@ -312,6 +324,7 @@ const HELPER_READY_FD: &str = "AH_PROCESS_TREE_TEST_NON_DUMPABLE_READY_FD";
 /// [`spawn_non_dumpable`]), it makes its process non-dumpable, says so, and
 /// waits to be killed.
 #[test]
+#[serial_test::parallel(process_state)]
 fn non_dumpable_helper() {
     let Some(fd) = std::env::var(HELPER_READY_FD).ok().and_then(|fd| fd.parse::<i32>().ok()) else {
         return;
@@ -415,6 +428,7 @@ fn spawn_non_dumpable(own_namespaces: bool) -> Option<i32> {
 /// the launcher, never the session's — and is left alone; a non-dumpable
 /// process of the session is still inspected and stopped.
 #[test]
+#[serial_test::parallel(process_state)]
 fn only_processes_in_other_mount_namespaces_are_selected_even_when_non_dumpable() {
     let host = spawn_non_dumpable(true).expect("a non-dumpable host process");
     let Some(session) = spawn_non_dumpable(false) else {
@@ -461,6 +475,7 @@ fn only_processes_in_other_mount_namespaces_are_selected_even_when_non_dumpable(
 /// do not pile up as zombies; the child the caller waits for itself is never
 /// taken from it.
 #[test]
+#[serial_test::serial(process_state)]
 fn adopted_orphans_are_reaped_and_own_children_are_not() {
     let _adoption = Subreaper::acquire().expect("become a subreaper");
     let dir = tempfile::tempdir().expect("temp dir");
@@ -491,6 +506,7 @@ fn adopted_orphans_are_reaped_and_own_children_are_not() {
 /// while they were alive, so this one stayed a zombie until the launcher
 /// exited.
 #[test]
+#[serial_test::serial(process_state)]
 fn an_orphan_that_exits_before_a_pass_sees_it_is_reaped() {
     let _adoption = Subreaper::acquire().expect("become a subreaper");
     let dir = tempfile::tempdir().expect("temp dir");
@@ -519,6 +535,7 @@ fn an_orphan_that_exits_before_a_pass_sees_it_is_reaped() {
 /// thread that has since exited, which the kernel re-parents to the main
 /// thread like an orphan — so its owner's `wait` still finds it.
 #[test]
+#[serial_test::serial(process_state)]
 fn a_child_started_by_this_process_is_never_reaped_even_unnamed() {
     let _adoption = Subreaper::acquire().expect("become a subreaper");
     let own = UserNamespace::of_this_process().expect("own user namespace");

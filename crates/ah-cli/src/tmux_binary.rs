@@ -102,11 +102,9 @@ fn tmux_binary_is_healthy(tmux_bin: &Path) -> bool {
 }
 
 fn tmux_binary_reports_version(tmux_bin: &Path) -> bool {
-    Command::new(tmux_bin)
-        .arg("-V")
-        .output()
-        .map(|output| output.status.success())
-        .unwrap_or(false)
+    let mut probe = Command::new(tmux_bin);
+    probe.arg("-V");
+    crate::tool_probe::probe_tool_succeeds(probe)
 }
 
 fn tmux_binary_supports_isolated_socket(tmux_bin: &Path) -> bool {

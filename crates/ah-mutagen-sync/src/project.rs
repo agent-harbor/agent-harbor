@@ -511,7 +511,10 @@ impl MutagenProject {
             .current_dir(&self.alpha_path)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+            .stderr(Stdio::piped())
+            // A command abandoned at `DEFAULT_COMMAND_TIMEOUT` (`mutagen
+            // version` included) is killed rather than left running.
+            .kill_on_drop(true);
 
         // Add extra args if configured
         for extra_arg in &self.mutagen_config.extra_args {

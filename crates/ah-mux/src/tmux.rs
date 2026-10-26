@@ -1126,13 +1126,9 @@ impl Multiplexer for TmuxMultiplexer {
 
     #[instrument(skip(self), fields(component = "ah_mux", operation = "is_available"))]
     fn is_available(&self) -> bool {
-        let available = new_tmux_command()
-            .arg("-V")
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false);
+        let mut probe = new_tmux_command();
+        probe.arg("-V");
+        let available = crate::utils::probe_succeeds(probe);
 
         debug!(available = %available, "tmux availability check completed");
         available
@@ -1141,7 +1137,9 @@ impl Multiplexer for TmuxMultiplexer {
     fn version(&self) -> Option<String> {
         // Run tmux -V to get version
         // Output is like "tmux 3.5a" or "tmux 3.4"
-        new_tmux_command().arg("-V").output().ok().and_then(|output| {
+        let mut probe = new_tmux_command();
+        probe.arg("-V");
+        crate::utils::probe_output(probe).and_then(|output| {
             if output.status.success() {
                 let version_str = String::from_utf8_lossy(&output.stdout);
                 // Extract version number after "tmux "
@@ -1703,7 +1701,11 @@ impl TestMultiplexer for TmuxMultiplexer {
         };
 
         #[cfg(windows)]
-        let version_check = new_tmux_command().arg("-V").output().ok()?;
+        let version_check = {
+            let mut probe = new_tmux_command();
+            probe.arg("-V");
+            crate::utils::probe_output(probe)?
+        };
 
         if !version_check.status.success() {
             return None;

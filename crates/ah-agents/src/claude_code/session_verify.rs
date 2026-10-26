@@ -832,14 +832,10 @@ pub fn verify_args(
 
 async fn hardening_flags(binary: &Path) -> ClaudeHardeningFlags {
     let mut command = crate::binary_resolver::agent_command(&binary.to_string_lossy());
-    command
-        .arg("--help")
-        .stdin(std::process::Stdio::null())
-        .env_clear()
-        .envs(passed_env())
-        .kill_on_drop(true);
-    match tokio::time::timeout(HELP_PROBE_TIMEOUT, command.output()).await {
-        Ok(Ok(output)) => ClaudeHardeningFlags::from_help(&format!(
+    command.arg("--help").env_clear().envs(passed_env());
+    // Bounded; a timed-out probe is killed with its process group.
+    match crate::installed_version::bounded_probe_output(command, HELP_PROBE_TIMEOUT).await {
+        Ok(output) => ClaudeHardeningFlags::from_help(&format!(
             "{}\n{}",
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)

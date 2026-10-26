@@ -326,8 +326,11 @@ impl VmOrchestrator for LimaOrchestrator {
     }
 
     fn is_available(&self) -> bool {
-        // Verify that limactl can actually run by checking its version.
-        self.run_limactl(&["--version"]).is_ok()
+        // Verify that limactl can actually run by checking its version,
+        // bounded: a `limactl` that never answers is not available.
+        let mut probe = Command::new(&self.limactl_path);
+        probe.arg("--version");
+        super::tool_version_probe(probe).is_ok()
     }
 
     fn list_images(&self) -> Result<Vec<String>, VmError> {
@@ -1107,10 +1110,15 @@ fn resolve_limactl_path() -> Result<String, VmError> {
     // Attempt to run `limactl --version` to both verify it exists and get
     // its path. We use the command name directly and let the OS resolve it
     // from $PATH, which is more portable than relying on `which`.
-    let output = Command::new("limactl")
-        .arg("--version")
-        .output()
-        .map_err(|_| VmError::NotAvailable("limactl not found in PATH"))?;
+    let mut probe = Command::new("limactl");
+    probe.arg("--version");
+    let output = super::tool_version_probe(probe).map_err(|error| {
+        if error.is_not_found() {
+            VmError::NotAvailable("limactl not found in PATH")
+        } else {
+            VmError::NotAvailable("limactl --version did not answer")
+        }
+    })?;
 
     if output.status.success() {
         // limactl is available; return the command name (the OS will

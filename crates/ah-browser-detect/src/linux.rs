@@ -266,11 +266,9 @@ fn resolve_binary(spec: &BrowserSpec, ctx: &LinuxDetectionContext<'_>) -> Option
 }
 
 fn detect_version(binary_path: &Path) -> Result<String, DetectError> {
-    let output = Command::new(binary_path)
-        .env_clear()
-        .arg("--version")
-        .output()
-        .map_err(DetectError::Io)?;
+    let mut probe = Command::new(binary_path);
+    probe.env_clear().arg("--version");
+    let output = crate::probe_version_output(probe)?;
     if !output.status.success() {
         return Err(DetectError::Config(format!(
             "version command failed for {} with status {}",
