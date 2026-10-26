@@ -32,9 +32,30 @@ use serde::{Deserialize, Serialize};
 pub const LLM_CHAT_HISTORY_SOURCE: &str = "llm-chat-history";
 /// The `session-history` data source: coding-session transcripts.
 pub const SESSION_HISTORY_SOURCE: &str = "session-history";
-/// The sources the conversation model serves today (SDS8). The `messages` and
-/// `email` sources join with their adapters (SDS9).
-pub const HISTORY_MODEL_SOURCES: &[&str] = &[LLM_CHAT_HISTORY_SOURCE, SESSION_HISTORY_SOURCE];
+/// The `messages` data source: team chat and personal messaging read by the
+/// history adapters (Slack, Discord, Telegram, WhatsApp, Apple Messages;
+/// SDS9).
+pub const MESSAGES_SOURCE: &str = "messages";
+/// The `email` data source: mailboxes read by the history adapters (Gmail,
+/// IMAP; SDS9).
+pub const EMAIL_SOURCE: &str = "email";
+/// The `forums` data source: forum, issue-tracker and code-review threads
+/// read by the history adapters (GitHub issues, pull-request reviews and
+/// discussions; SDS9).
+pub const FORUMS_SOURCE: &str = "forums";
+/// The sources the history adapters write (SDS9): one per family, one
+/// partition per account (`specs/Sensitive-Data-Sources.md` § "History
+/// adapters as implemented (SDS9)").
+pub const ADAPTER_SOURCES: &[&str] = &[MESSAGES_SOURCE, EMAIL_SOURCE, FORUMS_SOURCE];
+/// The sources the conversation model serves: the two Agent Harbor keeps
+/// itself (SDS8) and the three the history adapters write (SDS9).
+pub const HISTORY_MODEL_SOURCES: &[&str] = &[
+    LLM_CHAT_HISTORY_SOURCE,
+    SESSION_HISTORY_SOURCE,
+    MESSAGES_SOURCE,
+    EMAIL_SOURCE,
+    FORUMS_SOURCE,
+];
 
 /// The conversation unit a network exposes: a sliding-window stream of
 /// messages (Telegram/Slack/Discord/Zulip) versus a bounded thread
@@ -195,10 +216,11 @@ impl HistoryMessage {
 pub struct Conversation {
     /// The conversation's id in the history store.
     pub id: String,
-    /// The data source (`llm-chat-history`, `session-history`).
+    /// The data source (one of [`HISTORY_MODEL_SOURCES`]).
     pub source: String,
     /// The account partition (`<platform>:<account>`), when the source is
-    /// partitioned by account.
+    /// partitioned by account. An adapter source's partition names the
+    /// provider's own account id (`slack:T0001.U0001`), never a label.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub partition: Option<String>,
     /// The platform (`chatgpt`, `claude`, an agent's name for a coding

@@ -278,6 +278,8 @@ pub struct DataAccess {
     alerts: Arc<dyn DataAccessAlerts>,
     /// SDS10: the Approval Bus registries of the sessions' endpoint brokers.
     endpoint_approvals: crate::endpoint_brokers::EndpointApprovalBridge,
+    /// SDS9: the runner of the history adapters.
+    history_sync: Arc<crate::history_sync::HistorySync>,
 }
 
 impl Default for DataAccess {
@@ -310,6 +312,7 @@ impl DataAccess {
             presence,
             alerts,
             endpoint_approvals: crate::endpoint_brokers::EndpointApprovalBridge::new(),
+            history_sync: Arc::default(),
         }
     }
 
@@ -321,6 +324,17 @@ impl DataAccess {
     ) -> Self {
         self.endpoint_approvals = bridge;
         self
+    }
+
+    /// The same state running the history adapters with `sync` (SDS9).
+    pub fn with_history_sync(mut self, sync: crate::history_sync::HistorySync) -> Self {
+        self.history_sync = Arc::new(sync);
+        self
+    }
+
+    /// The runner of the history adapters (SDS9).
+    pub fn history_sync(&self) -> &crate::history_sync::HistorySync {
+        &self.history_sync
     }
 
     /// The endpoint brokers' Approval Bus registries (SDS10).
@@ -481,6 +495,11 @@ impl DataAccess {
         let (key, _, _) = identify(principal);
         self.budgets.usage(&key, Instant::now())
     }
+}
+
+/// The audit principal of a principal.
+pub fn audit_principal(principal: &DataPrincipal) -> AuditPrincipal {
+    identify(principal).1
 }
 
 /// The budget key, audit principal and UI credential of a principal.

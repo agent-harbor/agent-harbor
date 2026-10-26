@@ -159,11 +159,38 @@ impl HistoryClient {
     ///
     /// A [`HistoryCallError`] for a refusal; a transport error otherwise.
     pub async fn get(&self, path_and_query: &str) -> Result<Value> {
+        self.call(reqwest::Method::GET, path_and_query, None).await
+    }
+
+    /// `POST` `path` with a JSON `body` (SDS9: `api/v1/history/sync`, which
+    /// only a human UI may call; a session's client is refused here, before
+    /// the daemon refuses it).
+    ///
+    /// # Errors
+    ///
+    /// Inside a session; a [`HistoryCallError`] for a refusal; a transport
+    /// error otherwise.
+    pub async fn post(&self, path: &str, body: &Value) -> Result<Value> {
+        if self.is_session() {
+            bail!("this command runs outside a session only: it is the user's to start");
+        }
+        self.call(reqwest::Method::POST, path, Some(body)).await
+    }
+
+    async fn call(
+        &self,
+        method: reqwest::Method,
+        path_and_query: &str,
+        json: Option<&Value>,
+    ) -> Result<Value> {
         let (status, body) = match &self.credential {
             Credential::Session { base, token, http } => {
                 let url = format!("{base}{}", path_and_query.trim_start_matches('/'));
-                let response = http
-                    .get(&url)
+                let mut request = http.request(method, &url);
+                if let Some(json) = json {
+                    request = request.json(json);
+                }
+                let response = request
                     .header(
                         "Authorization",
                         format!("AhSessionToken {}", token.as_str()),
@@ -175,9 +202,7 @@ impl HistoryClient {
                 let text = response.text().await.unwrap_or_default();
                 (status, serde_json::from_str(&text).unwrap_or(Value::Null))
             }
-            Credential::Ui(client) => {
-                client.request(reqwest::Method::GET, path_and_query, None).await?
-            }
+            Credential::Ui(client) => client.request(method, path_and_query, json).await?,
         };
         if status.is_success() {
             return Ok(body);

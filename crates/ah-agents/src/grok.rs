@@ -1097,12 +1097,11 @@ mod tests {
     #[serial_test::serial(env)]
     async fn test_grok_login_env_overrides_are_applied() {
         use crate::test_support::EnvVarGuard;
-        use std::os::unix::fs::PermissionsExt;
 
         let temp = TempDir::new().unwrap();
         let fake_grok = temp.path().join("grok-fixture");
         let capture_path = temp.path().join("login-capture.txt");
-        std::fs::write(
+        ah_test_process_tree::write_executable_with_mode(
             &fake_grok,
             format!(
                 r#"#!/bin/sh
@@ -1113,11 +1112,9 @@ exit 0
 "#,
                 capture_path.display()
             ),
+            0o700,
         )
         .unwrap();
-        let mut perms = std::fs::metadata(&fake_grok).unwrap().permissions();
-        perms.set_mode(0o700);
-        std::fs::set_permissions(&fake_grok, perms).unwrap();
 
         let _binary_guard = EnvVarGuard::set("AH_GROK_BINARY", fake_grok.to_str().unwrap());
         let _xai_guard = EnvVarGuard::remove("XAI_API_KEY");

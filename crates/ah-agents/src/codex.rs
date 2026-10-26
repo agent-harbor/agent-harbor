@@ -3998,9 +3998,8 @@ Options:
     /// two builds answering the same help are still different executables.
     #[cfg(unix)]
     fn write_fake_codex_build(dir: &Path, help: &str, build: &str) -> PathBuf {
-        use std::os::unix::fs::PermissionsExt as _;
         let script = dir.join("codex");
-        std::fs::write(
+        ah_test_process_tree::write_executable(
             &script,
             format!(
                 "#!/bin/sh\n\
@@ -4017,8 +4016,6 @@ Options:
             ),
         )
         .expect("write fake codex script");
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
-            .expect("make fake codex executable");
         script
     }
 
@@ -4677,7 +4674,6 @@ Options:
     #[serial_test::parallel(env)]
     #[cfg(unix)]
     async fn supervised_codex_exec_exits_after_parent_task_complete_when_child_hangs() {
-        use std::os::unix::fs::PermissionsExt as _;
         use tempfile::TempDir;
 
         let temp_dir = TempDir::new().unwrap();
@@ -4685,7 +4681,7 @@ Options:
         let log_path = temp_dir.path().join("supervised-codex-exec-hanging-child.log");
         std::fs::write(&log_path, "starting supervised Codex exec test\n").unwrap();
         let fake_codex = temp_dir.path().join("fake-codex.sh");
-        std::fs::write(
+        ah_test_process_tree::write_executable(
             &fake_codex,
             r#"#!/bin/sh
 set -eu
@@ -4717,9 +4713,6 @@ exit 17
 "#,
         )
         .unwrap();
-        let mut permissions = std::fs::metadata(&fake_codex).unwrap().permissions();
-        permissions.set_mode(0o755);
-        std::fs::set_permissions(&fake_codex, permissions).unwrap();
 
         let mut cmd = Command::new(&fake_codex);
         cmd.env("CODEX_HOME", &codex_home)
@@ -4776,47 +4769,11 @@ exit 17
     #[tokio::test(flavor = "current_thread")]
     #[serial_test::parallel(env)]
     async fn test_prepare_launch_does_not_log_prompt_content() {
-        use std::io;
-        use std::sync::{Arc, Mutex};
         use tempfile::TempDir;
-        use tracing_subscriber::fmt::MakeWriter;
 
-        #[derive(Clone, Default)]
-        struct SharedLog(Arc<Mutex<Vec<u8>>>);
-
-        struct SharedLogWriter(Arc<Mutex<Vec<u8>>>);
-
-        impl<'a> MakeWriter<'a> for SharedLog {
-            type Writer = SharedLogWriter;
-
-            fn make_writer(&'a self) -> Self::Writer {
-                SharedLogWriter(Arc::clone(&self.0))
-            }
-        }
-
-        impl io::Write for SharedLogWriter {
-            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-                self.0.lock().unwrap().extend_from_slice(buf);
-                Ok(buf.len())
-            }
-
-            fn flush(&mut self) -> io::Result<()> {
-                Ok(())
-            }
-        }
-
-        let logs = SharedLog::default();
-        let subscriber = tracing_subscriber::fmt()
-            .with_max_level(tracing::Level::INFO)
-            .with_writer(logs.clone())
-            .without_time()
-            // Disable ANSI styling: otherwise the captured buffer interleaves
-            // escape codes (`\x1b[3mprompt_present\x1b[0m\x1b[2m=\x1b[0mtrue`)
-            // and the literal `prompt_present=true` substring check never
-            // matches the formatted field.
-            .with_ansi(false)
-            .finish();
-        let _subscriber_guard = tracing::subscriber::set_default(subscriber);
+        // Unstyled, so the literal `prompt_present=true` check matches the
+        // formatted field.
+        let logs = crate::test_support::CapturedLogs::start(tracing::Level::INFO);
 
         let agent = CodexAgent {
             binary_path: "true".to_string(),
@@ -4838,7 +4795,7 @@ exit 17
             .await
             .unwrap();
 
-        let output = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+        let output = logs.contents();
         assert!(
             !output.contains("sk-proj-CODEXSECRET"),
             "Codex launch logs must not expose secret-looking prompt content: {output}"

@@ -502,6 +502,11 @@ pub enum CredentialCommands {
         /// `ah credentials push --help`).
         #[arg(long)]
         include_rotating: bool,
+        /// Limit the push direction to this account (`<agent>:<name>`, or
+        /// `<name>` for every agent); repeatable (see `ah credentials push
+        /// --help`).
+        #[arg(long, value_name = "ACCOUNT")]
+        account: Vec<String>,
     },
     /// Push the local vault's sealed objects to a server — the discoverable
     /// one-command form of `sync --push` ("upload my credentials to this
@@ -528,8 +533,16 @@ pub enum CredentialCommands {
         dry_run: bool,
         /// Hand rotating OAuth accounts over to the LLM proxy host of this
         /// vault; without one they are refused, never sealed for every device.
+        /// Run on the LLM proxy's own credential store, it adopts the rotating
+        /// logins already stored there (custody in place; asks on a terminal
+        /// when the vault holds a copy sealed for every device).
         #[arg(long)]
         include_rotating: bool,
+        /// Limit the push to this registry account (`<agent>:<name>`, or
+        /// `<name>` for every agent): only it is sealed, handed over or
+        /// adopted, and only its objects are uploaded. Repeatable.
+        #[arg(long, value_name = "ACCOUNT")]
+        account: Vec<String>,
     },
     /// Pull sealed objects from a server into the local vault — the
     /// discoverable one-command form of `sync --pull` — and add the pulled
@@ -1482,6 +1495,7 @@ impl CredentialsArgs {
                 server,
                 passphrase,
                 include_rotating,
+                account,
             } => {
                 crate::credentials::sync::run_sync_command(
                     config,
@@ -1495,6 +1509,7 @@ impl CredentialsArgs {
                         passphrase,
                         json: self.json,
                         include_rotating,
+                        accounts: account,
                     },
                 )
                 .await
@@ -1504,6 +1519,7 @@ impl CredentialsArgs {
                 passphrase,
                 dry_run,
                 include_rotating,
+                account,
             } => {
                 crate::credentials::sync::run_sync_command(
                     config,
@@ -1517,6 +1533,7 @@ impl CredentialsArgs {
                         passphrase,
                         json: self.json,
                         include_rotating,
+                        accounts: account,
                     },
                 )
                 .await
@@ -1538,6 +1555,7 @@ impl CredentialsArgs {
                         passphrase,
                         json: self.json,
                         include_rotating: false,
+                        accounts: Vec::new(),
                     },
                 )
                 .await

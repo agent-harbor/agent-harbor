@@ -636,6 +636,7 @@ pub async fn run_enroll(
                 passphrase: Some(passphrase),
                 json,
                 include_rotating: false,
+                accounts: Vec::new(),
             },
         )
         .await?;

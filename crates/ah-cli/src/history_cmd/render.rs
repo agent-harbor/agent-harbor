@@ -222,3 +222,46 @@ pub fn thread(thread: &HistoryThread) -> String {
     }
     out
 }
+
+/// `ah history sync`'s outcome: one line per account (SDS9).
+pub fn sync(reports: &super::HistorySyncReports) -> String {
+    let mut out = String::from("# History sync\n\n");
+    if reports.accounts.is_empty() {
+        out.push_str(
+            "No history account is configured. Define one under [history-accounts.<name>] in \
+             your configuration.\n",
+        );
+        return out;
+    }
+    for report in &reports.accounts {
+        let _ = write!(
+            out,
+            "- **{}** ({} → {}",
+            report.account, report.platform, report.source
+        );
+        if let Some(partition) = &report.partition {
+            let _ = write!(out, ", partition {partition}");
+        }
+        out.push_str("): ");
+        match (&report.error_kind, &report.error) {
+            (Some(kind), Some(error)) => {
+                let _ = write!(out, "failed ({kind}): {}", inline(error));
+            }
+            _ => {
+                let _ = write!(
+                    out,
+                    "{} conversations written, {} in all{}",
+                    report.written,
+                    report.synced_conversations,
+                    if report.complete {
+                        ", up to date"
+                    } else {
+                        ", more to fetch"
+                    }
+                );
+            }
+        }
+        out.push('\n');
+    }
+    out
+}

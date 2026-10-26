@@ -616,6 +616,71 @@ mod schema {
         pub api: CustomLlmProviderApi,
     }
 
+    /// The adapter that reads a history account (mirrors
+    /// `ah_config_types::data_sources::history_accounts::HistoryPlatform`).
+    #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+    #[serde(rename_all = "kebab-case")]
+    pub enum HistoryPlatform {
+        Slack,
+        SlackExport,
+        DiscordExport,
+        TelegramExport,
+        WhatsappExport,
+        Gmail,
+        Outlook,
+        Imap,
+        Github,
+        Gitlab,
+        AppleMessages,
+    }
+
+    /// IMAP transport security (mirrors
+    /// `ah_config_types::data_sources::history_accounts::ImapSecurity`).
+    #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+    #[serde(rename_all = "kebab-case")]
+    pub enum ImapSecurity {
+        Tls,
+        None,
+    }
+
+    /// Minimal history account for schema generation (mirrors
+    /// `ah_config_types::data_sources::history_accounts::HistoryAccountConfig`).
+    /// Defined only by layers that may widen (SDS9).
+    #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, Default)]
+    #[serde(rename_all = "kebab-case", deny_unknown_fields)]
+    pub struct HistoryAccount {
+        /// The adapter that reads the account.
+        pub platform: Option<HistoryPlatform>,
+        /// `vault:<name>`: the vault service credential the adapter signs in
+        /// with; never a value.
+        #[schemars(regex(pattern = r"^vault:[A-Za-z0-9][A-Za-z0-9._-]*$"))]
+        pub credential: Option<String>,
+        /// The provider's account id the credential must sign in as (an export
+        /// or a local store: the account's name, required).
+        pub account: Option<String>,
+        /// The API base URL (https://, or http:// to a loopback host).
+        pub api_base: Option<String>,
+        /// The IMAP server's host name.
+        pub host: Option<String>,
+        /// The IMAP server's port (default 993).
+        pub port: Option<u16>,
+        /// IMAP transport security (tls, the default, or none on loopback).
+        pub security: Option<ImapSecurity>,
+        /// The IMAP login name.
+        pub username: Option<String>,
+        /// The IMAP mailboxes to read (default ["INBOX"]).
+        pub mailboxes: Option<Vec<String>>,
+        /// The GitHub repositories (owner/name) or GitLab projects (group/name)
+        /// to read.
+        pub repositories: Option<Vec<String>>,
+        /// The export directory or file, or the local store.
+        pub path: Option<String>,
+        /// The author names that are the user in an export.
+        pub self_names: Option<Vec<String>>,
+        /// Pages one sync fetches at most (default 20).
+        pub max_pages: Option<u32>,
+    }
+
     /// Minimal step-up section for schema generation
     /// (mirrors `ah_config_types::data_sources::StepUpConfig`).
     #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, Default)]
@@ -713,6 +778,8 @@ mod schema {
         pub history: Option<History>,
         #[serde(rename = "data-sources")]
         pub data_sources: Option<std::collections::BTreeMap<String, DataSourceAccess>>,
+        #[serde(rename = "history-accounts")]
+        pub history_accounts: Option<std::collections::BTreeMap<String, HistoryAccount>>,
         #[serde(rename = "llm-providers")]
         pub llm_providers: Option<std::collections::BTreeMap<String, CustomLlmProvider>>,
         #[serde(rename = "step-up")]

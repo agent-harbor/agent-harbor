@@ -310,7 +310,7 @@ fn file_mtime(path: &Path) -> Option<DateTime<Utc>> {
 
 /// Open the personal object `id` and parse it as a registry envelope.
 /// `Ok(None)` when the object is absent, shared, or not an envelope.
-fn open_payload(vault: &mut Vault, id: &str) -> Result<Option<RegistryVaultPayload>> {
+pub(crate) fn open_payload(vault: &mut Vault, id: &str) -> Result<Option<RegistryVaultPayload>> {
     let Some(LocalObject::Personal(object)) = vault.read_object(id)? else {
         return Ok(None);
     };
@@ -413,13 +413,37 @@ pub async fn reconcile_registry_into_vault(
 /// A held or retired account is never sealed
 /// (`specs/Remote-LLM-Proxy-Held-Login-Custody.md` § Sync of held logins). For an account this
 /// device holds, the vault object is made a holder tombstone if it is not
-/// one yet (custody taken while the vault was locked).
+/// one yet (custody taken while the vault was locked), unless the record has
+/// problems ([`ah_credentials::custody::held_record_problems`]: no key file,
+/// no login the proxy can hold): a record written by hand must never turn
+/// the one remaining copy of a login into a tombstone.
 pub async fn reconcile_registry_into_vault_except(
     vault: &mut Vault,
     config: &CredentialsConfig,
     passphrase: Option<&str>,
     include_rotating: bool,
     skip: &BTreeMap<(String, String), String>,
+) -> Result<BridgeReport> {
+    reconcile_registry_into_vault_selected(
+        vault,
+        config,
+        passphrase,
+        include_rotating,
+        skip,
+        &|_| true,
+    )
+    .await
+}
+
+/// [`reconcile_registry_into_vault_except`] over the registry accounts
+/// `select` accepts only (`push --account`); the others are not looked at.
+pub async fn reconcile_registry_into_vault_selected(
+    vault: &mut Vault,
+    config: &CredentialsConfig,
+    passphrase: Option<&str>,
+    include_rotating: bool,
+    skip: &BTreeMap<(String, String), String>,
+    select: &(dyn Fn(&Account) -> bool + Sync),
 ) -> Result<BridgeReport> {
     let mut report = BridgeReport::default();
     let registry = load_registry(config).await.context("load the credential registry")?;
@@ -430,7 +454,7 @@ pub async fn reconcile_registry_into_vault_except(
         ));
     }
     let this_device = ah_credentials::held::this_host_device_id(config);
-    for account in &registry.accounts {
+    for account in registry.accounts.iter().filter(|account| select(account)) {
         // One credential per pass of this block, so its outcome (and tier) is
         // exact; `break 'item` ends the credential's decision.
         let mut one = BridgeReport::default();
@@ -451,6 +475,20 @@ pub async fn reconcile_registry_into_vault_except(
             }
             if let Some(holder) = &account.holder {
                 if Some(holder.device.as_str()) == this_device.as_deref() {
+                    let problems =
+                        ah_credentials::custody::held_record_problems(config, account).await;
+                    if !problems.is_empty() {
+                        one.skipped.push(format!(
+                            "{label}: held here, but its holder record has problems ({}); its \
+                             vault object is left as it is",
+                            problems
+                                .iter()
+                                .map(ah_credentials::custody::HeldRecordProblem::code)
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        ));
+                        break 'item;
+                    }
                     let id = registry_object_id(&account.name, &account.agent);
                     let is_tombstone = open_payload(vault, &id)?.is_some_and(|p| p.tombstone);
                     if !is_tombstone {

@@ -1894,14 +1894,12 @@ mod tests {
     #[tokio::test]
     #[serial_test::parallel(env)]
     async fn test_prepare_launch_non_interactive_execute_observes_closed_stdin() {
-        use std::os::unix::fs::PermissionsExt as _;
-
         let mut log = TestLog::new("non-interactive-execute-closes-stdin");
         let temp_home = tempfile::TempDir::new().unwrap();
         let temp_work = tempfile::TempDir::new().unwrap();
         let stdin_result = temp_work.path().join("stdin-result");
         let fake_amp = temp_work.path().join("amp-stdin-probe");
-        std::fs::write(
+        ah_test_process_tree::write_executable(
             &fake_amp,
             format!(
                 "#!/bin/sh\nif IFS= read -r line; then\n  printf 'read:%s\\n' \"$line\" > '{}'\n  exit 19\nfi\nprintf 'eof\\n' > '{}'\n",
@@ -1910,10 +1908,6 @@ mod tests {
             ),
         )
         .expect("write fake Amp stdin probe");
-        let mut permissions =
-            std::fs::metadata(&fake_amp).expect("fake Amp metadata").permissions();
-        permissions.set_mode(0o755);
-        std::fs::set_permissions(&fake_amp, permissions).expect("make fake Amp executable");
         let agent = AmpAgent {
             binary_path: fake_amp.to_string_lossy().into_owned(),
         };

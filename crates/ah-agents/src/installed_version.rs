@@ -232,7 +232,6 @@ pub fn version_of_blocking(binary: &Path, timeout: Duration) -> Result<String, V
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
 
     /// A `--version` stand-in that starts a payload, records its PID and
     /// waits on it forever — the shape of an npm shim whose payload hangs.
@@ -240,7 +239,7 @@ mod tests {
     fn hung_binary(dir: &Path) -> (PathBuf, PathBuf) {
         let pid_file = dir.join("payload.pid");
         let binary = dir.join("hung-agent");
-        std::fs::write(
+        ah_test_process_tree::write_executable(
             &binary,
             format!(
                 "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then\n  sleep 600 &\n  echo $! > '{}'\n  wait\nfi\nexit 0\n",
@@ -248,7 +247,6 @@ mod tests {
             ),
         )
         .expect("write stand-in");
-        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).expect("chmod");
         warm_up(&binary);
         (binary, pid_file)
     }
@@ -279,6 +277,35 @@ mod tests {
             .block_on(future)
     }
 
+    /// How many fresh stand-ins a hung-probe test runs before it gives up on
+    /// one recording its payload in time.
+    const PAYLOAD_ATTEMPTS: usize = 5;
+
+    /// Run `probe` against fresh [`hung_binary`] stand-ins until one got to
+    /// start and record its payload before the probe killed it, and return
+    /// that payload's pid file (with the directory holding it).
+    ///
+    /// The probes use a short limit (500 ms). On a loaded host the stand-in's
+    /// shell can still be starting when that limit kills it, before it has
+    /// started a payload, and the pid file is then never written. Such an
+    /// attempt says nothing about the payload, so another stand-in is tried;
+    /// every attempt still makes all of `probe`'s assertions.
+    fn probe_until_the_payload_is_recorded(
+        mut probe: impl FnMut(&Path),
+    ) -> (tempfile::TempDir, PathBuf) {
+        for _ in 0..PAYLOAD_ATTEMPTS {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let (binary, pid_file) = hung_binary(dir.path());
+            probe(&binary);
+            let recorded = std::fs::read_to_string(&pid_file)
+                .is_ok_and(|text| text.trim().parse::<i32>().is_ok());
+            if recorded {
+                return (dir, pid_file);
+            }
+        }
+        panic!("in {PAYLOAD_ATTEMPTS} attempts the probe never let the stand-in start its payload");
+    }
+
     fn assert_payload_killed(pid_file: &Path) {
         let pid: i32 = std::fs::read_to_string(pid_file)
             .expect("the stand-in recorded its payload")
@@ -303,38 +330,38 @@ mod tests {
     #[serial_test::parallel(env)]
     #[test]
     fn a_hung_detect_version_probe_is_a_bounded_error_naming_the_binary() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let (binary, pid_file) = hung_binary(dir.path());
-        let binary_text = binary.to_string_lossy().into_owned();
-        let mut command = tokio::process::Command::new(&binary);
-        command.arg("--version");
+        let (_dir, pid_file) = probe_until_the_payload_is_recorded(|binary| {
+            let binary_text = binary.to_string_lossy().into_owned();
+            let mut command = tokio::process::Command::new(binary);
+            command.arg("--version");
 
-        let started = std::time::Instant::now();
-        let error = block_on(detect_version_output_within(
-            command,
-            &binary_text,
-            Duration::from_millis(500),
-        ))
-        .expect_err("the probe never answers");
-        let elapsed = started.elapsed();
+            let started = std::time::Instant::now();
+            let error = block_on(detect_version_output_within(
+                command,
+                &binary_text,
+                Duration::from_millis(500),
+            ))
+            .expect_err("the probe never answers");
+            let elapsed = started.elapsed();
 
-        assert!(
-            elapsed < Duration::from_secs(10),
-            "the probe took {elapsed:?}"
-        );
-        let message = error.to_string();
-        assert!(
-            matches!(error, crate::traits::AgentError::VersionDetectionFailed(_)),
-            "got {error:?}"
-        );
-        assert!(
-            message.contains(&binary_text),
-            "the error must name the binary: {message}"
-        );
-        assert!(
-            message.contains("did not answer"),
-            "the error must say why: {message}"
-        );
+            assert!(
+                elapsed < Duration::from_secs(10),
+                "the probe took {elapsed:?}"
+            );
+            let message = error.to_string();
+            assert!(
+                matches!(error, crate::traits::AgentError::VersionDetectionFailed(_)),
+                "got {error:?}"
+            );
+            assert!(
+                message.contains(&binary_text),
+                "the error must name the binary: {message}"
+            );
+            assert!(
+                message.contains("did not answer"),
+                "the error must say why: {message}"
+            );
+        });
         assert_payload_killed(&pid_file);
     }
 
@@ -344,21 +371,21 @@ mod tests {
     #[serial_test::parallel(env)]
     #[test]
     fn an_abandoned_probe_is_killed_with_its_payload() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let (binary, pid_file) = hung_binary(dir.path());
-        let binary_text = binary.to_string_lossy().into_owned();
-        let mut command = tokio::process::Command::new(&binary);
-        command.arg("--version");
+        let (_dir, pid_file) = probe_until_the_payload_is_recorded(|binary| {
+            let binary_text = binary.to_string_lossy().into_owned();
+            let mut command = tokio::process::Command::new(binary);
+            command.arg("--version");
 
-        let abandoned = block_on(async {
-            tokio::time::timeout(
-                Duration::from_millis(500),
-                detect_version_output_within(command, &binary_text, Duration::from_secs(600)),
-            )
-            .await
+            let abandoned = block_on(async {
+                tokio::time::timeout(
+                    Duration::from_millis(500),
+                    detect_version_output_within(command, &binary_text, Duration::from_secs(600)),
+                )
+                .await
+            });
+
+            assert!(abandoned.is_err(), "the probe never answers: {abandoned:?}");
         });
-
-        assert!(abandoned.is_err(), "the probe never answers: {abandoned:?}");
         assert_payload_killed(&pid_file);
     }
 
@@ -366,16 +393,15 @@ mod tests {
     #[serial_test::parallel(env)]
     #[test]
     fn a_hung_installed_version_probe_times_out() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let (binary, pid_file) = hung_binary(dir.path());
+        let (_dir, pid_file) = probe_until_the_payload_is_recorded(|binary| {
+            let error = version_of_blocking(binary, Duration::from_millis(500))
+                .expect_err("the probe never answers");
 
-        let error = version_of_blocking(&binary, Duration::from_millis(500))
-            .expect_err("the probe never answers");
-
-        assert!(
-            matches!(&error, VersionProbeError::TimedOut { binary: probed, .. } if probed == &binary),
-            "got {error:?}"
-        );
+            assert!(
+                matches!(&error, VersionProbeError::TimedOut { binary: probed, .. } if probed == binary),
+                "got {error:?}"
+            );
+        });
         assert_payload_killed(&pid_file);
     }
 

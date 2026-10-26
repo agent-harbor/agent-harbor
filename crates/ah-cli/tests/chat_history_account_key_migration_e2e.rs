@@ -435,11 +435,21 @@ fn e2e_account_key_migration_schema_matches_a_new_store() {
     // HBR7 store gains the table the first time a newer `ah` opens it,
     // before or after the script runs, and the script never touches it.
     // The table and the index SQLite makes for its primary key.
+    // SDS9 adds the adapter sources' conversations and blind index the same
+    // way, with their indexes.
     let created_on_open: BTreeSet<String> = [
-        "history_sync_cursors".to_string(),
-        "sqlite_autoindex_history_sync_cursors_1".to_string(),
+        "history_sync_cursors",
+        "sqlite_autoindex_history_sync_cursors_1",
+        "history_conversations",
+        "sqlite_autoindex_history_conversations_1",
+        "idx_history_conversations_activity",
+        "history_blind_index",
+        "sqlite_autoindex_history_blind_index_1",
+        "idx_history_blind_index_conversation",
     ]
-    .into();
+    .into_iter()
+    .map(str::to_string)
+    .collect();
     let new_names: BTreeSet<String> = object_names(&device.db_path())
         .difference(&numbered)
         .cloned()

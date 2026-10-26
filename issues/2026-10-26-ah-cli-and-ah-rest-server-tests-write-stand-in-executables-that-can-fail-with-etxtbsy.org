@@ -1,0 +1,63 @@
+#+TITLE: The ah-cli and ah-rest-server tests write stand-in executables the ETXTBSY-prone way
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-26
+  :observed_in: agent-harbor agents @ bfd8513af, by inspection while reviewing the ah-agents stand-in fix
+  :area: crates/ah-cli and crates/ah-rest-server tests (unit tests under src/ and integration tests under tests/)
+  :END:
+
+* Observed
+
+  =ah-agents= tests failed intermittently on Linux with =Text file busy (os
+  error 26)= when they executed a stand-in program right after writing it.
+  Those tests now write their stand-ins with
+  =ah_test_process_tree::write_executable=. The tests of =ah-cli= and
+  =ah-rest-server= still use the old pattern, for example in
+  =crates/ah-cli/tests/common/fake_grok_login.rs=:
+
+  #+begin_src rust
+  std::fs::write(&path, script).expect("write fake grok");
+  std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
+  #+end_src
+
+  A search for =set_mode(0o7..)= and =from_mode(0o7..)= finds 121 matches in
+  87 files of =crates/ah-cli= and 16 matches in 10 files of
+  =crates/ah-rest-server=. The count is an upper bound: some matches are in
+  product code or set the mode of a file that is never executed, and each
+  match needs a look before it is changed.
+
+* Expected
+
+  A test that writes a program and then runs it, or has the code under test
+  run it, does not fail because another test thread spawned a process at the
+  same moment.
+
+* Evidence
+
+  Linux refuses to =execve(2)= a file that any process holds open for
+  writing (=ETXTBSY=). =std::fs::write= closes its descriptor before
+  returning, but while the file is open another test thread may fork or
+  spawn a process, and the child inherits a copy of the write descriptor
+  until it execs its own program. An exec of the new file in that window
+  fails. =cargo test= runs tests as parallel threads of one process, and
+  these crates' tests spawn many processes, so the window is reached from
+  time to time. The mechanism and the fix are described in the module docs
+  of =crates/ah-test-process-tree/src/executable.rs=; the same race is
+  [[https://github.com/golang/go/issues/22315][golang/go#22315]].
+
+* Suggested direction
+
+  Write each stand-in that is executed with
+  =ah_test_process_tree::write_executable= (or =write_executable_with_mode=
+  for a mode other than =0o755=), which writes the file in a forked child so
+  the test process never holds the write descriptor. Where the code under
+  test writes the file and the test executes it, wrap the spawn in
+  =ah_test_process_tree::retry_while_text_file_busy=. =ah-rest-server= needs
+  =ah-test-process-tree= as a dev-dependency first; =ah-cli= already has it.
+
+* Related
+
+  - =crates/ah-test-process-tree/src/executable.rs=: the helpers and the
+    explanation of the race.

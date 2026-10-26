@@ -1296,6 +1296,7 @@ dependencies = [
  "ah-fs-snapshots-traits",
  "ah-git-materializer",
  "ah-hang-diag",
+ "ah-history-adapters",
  "ah-identity-provider",
  "ah-ipc",
  "ah-lib-loader",
@@ -1470,6 +1471,7 @@ dependencies = [
  "which 6.0.3",
  "winapi",
  "windows-sys 0.60.2",
+ "wiremock",
  "x509-parser 0.16.0",
  "zbus 3.15.2",
  "zeroize",
@@ -2526,6 +2528,38 @@ dependencies = [
 ]
 
 [[package]]
+name = "ah-history-adapters"
+version = "0.6.16"
+dependencies = [
+ "ah-config-types",
+ "ah-domain-types",
+ "ah-foreign-sqlite",
+ "ah-history-adapters",
+ "ah-local-db",
+ "async-imap",
+ "async-trait",
+ "base64 0.22.1",
+ "chrono",
+ "futures",
+ "mail-parser",
+ "reqwest 0.12.28",
+ "rusqlite",
+ "rustls 0.23.40",
+ "rustls-native-certs 0.8.4",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 1.0.69",
+ "tokio",
+ "tokio-rustls 0.26.4",
+ "tokio-util",
+ "tracing",
+ "url",
+ "wiremock",
+ "zeroize",
+]
+
+[[package]]
 name = "ah-hosted-catalog"
 version = "0.6.16"
 dependencies = [
@@ -3490,6 +3524,7 @@ dependencies = [
  "ah-followerd",
  "ah-fs-snapshots",
  "ah-fs-snapshots-traits",
+ "ah-history-adapters",
  "ah-ipc",
  "ah-lib-loader",
  "ah-llm-cost",
@@ -4037,6 +4072,7 @@ dependencies = [
  "ah-proc-contain",
  "libc",
  "signal-hook",
+ "tempfile",
 ]
 
 [[package]]

@@ -4,13 +4,17 @@
 > happens to its other copies, and how sync treats a held login. The holder
 > record and the refresh are in [Remote-LLM-Proxy-Held-Logins.md](Remote-LLM-Proxy-Held-Logins.md).
 >
-> ☐ **Proposed amendment** (2026-10-26, awaiting the operator):
+> ☐ **Approved amendment** (2026-10-26, not yet implemented):
 > [Vault-Account-Registry.md](Vault-Account-Registry.md) (VAR-AREQ1, decisions
 > Q67-Q79) turns the holder tombstone into a held entry that every device
 > lists, lets any device hold a login, moves the entry with the handover under
 > journals, lets any device retire or remove a held login, and defines adoption
-> on the custodian. This document describes the current code until that
-> proposal is approved and implemented.
+> on the custodian (implemented as Q80). ☐ Its proposed revision
+> [Vault-Account-Credentials.md](Vault-Account-Credentials.md) (VAR-AREQ2,
+> Q81-Q92) makes custody a property of each **credential** minted in an
+> account: one account can have a credential on the custodian and others on
+> workstations, each with its own holder and token family. This document
+> describes the current code until those are implemented.
 
 ## How a login reaches the proxy host
 
@@ -120,6 +124,13 @@ codex work` on the proxy host. The login exists nowhere else. Because the
   retired and the running proxy stops serving it. `ah credentials pull` on
   the new host takes custody.
 
+- **A login already in the proxy's store without custody.** A login stored
+  there before the store was marked (or before Q59) is an ordinary account,
+  often with a copy sealed for every device. `ah credentials push
+--include-rotating [--account <AGENT>:<NAME>]...` on the proxy host adopts
+  it in place ([§ Adopting a login already in the proxy's store](#adopting-a-login-already-in-the-proxys-store),
+  Q80).
+
 **Taking custody** (`add`, `import` and `pull` on a proxy store, every path)
 runs in this order:
 
@@ -153,6 +164,108 @@ the vault. Nothing is revoked at the provider, and the tombstone keeps every
 device from reviving a retired copy of the removed login; a later login
 under the same name replaces it. The proxy stops serving the account on its
 next connection and pushes `held_accounts` without it.
+
+## Adopting a login already in the proxy's store
+
+A rotating login can be in the proxy's store without custody: it was added
+before `serve-remote` marked the store, or before Q59, so `add` stored it as
+an ordinary account and sealed a copy for every device, which an older
+release may have uploaded. `add`, `import` and `pull` take custody only of a
+login they store, and since Q60 `push` and `sync` withhold that copy, so
+nothing took custody of such a login and nothing serves it (the FC8
+deployment's three Codex logins, held meanwhile through holder records
+written by hand). **Adoption** takes custody of it in place (Q80).
+
+- **Interface.** `ah credentials push --include-rotating` run on the proxy
+  store. On a device, `--include-rotating` hands a rotating login over to the
+  custodian; on the custodian the handover target is this device, so the
+  same request takes custody in place. `--account <ACCOUNT>` (repeatable,
+  `push` and `sync`; `<agent>:<name>`, or `<name>` for every agent) limits
+  the run to the named accounts, so the operator can adopt some logins of
+  the store and leave others; a value that names no account fails the
+  command before anything changes. This is the interface the proposed Q77 of
+  [Vault-Account-Registry.md](Vault-Account-Registry.md#adoption-q77)
+  chose; what it writes is today's holder record and holder tombstone.
+- **Candidates.** Every selected account of the store with no holder record
+  that is a single-holder login (`is_single_holder_login`) of a shape the
+  proxy can hold (Codex ChatGPT, Grok OIDC, Amp OAuth, Claude Code's
+  claude.ai login). A single-holder login the proxy cannot hold is refused by
+  the push as before (`rotating_login_has_no_custodian`).
+- **Checks that no other copy is known, before anything changes.** Each
+  refusal leaves the account, its key file, its vault object and the relay
+  as they were, is reported with its code, and, as every policy refusal, does
+  not make the push exit non-zero:
+  - `account_in_use`: an Agent Harbor session on this host uses the account;
+  - `encrypted_account`: the account is encrypted at rest (unchanged rule);
+  - `credential_held_elsewhere`: the server's proxy registration
+    (`held_accounts`, within this vault) names another holder device, or the
+    vault object is a holder tombstone naming another device;
+    `proxy_registration_unreadable` when the registration cannot be read
+    (no registration at all is no holder);
+  - `handover_pending`: a handover object of the account is on the relay in
+    a version this store has not pulled, or in the local vault and not yet a
+    tombstone (`ah credentials pull` takes one addressed here);
+  - `vault_not_pulled`: the relay has a newer version of the account object
+    than this store; the decision would rest on a stale view;
+  - `team_shared_copy`: the vault object is a team-shared copy (Q61), which
+    every team member can open;
+  - `removed_on_another_device`: the object is a deletion tombstone newer
+    than the local account;
+  - `vault_object_unreadable`: the object cannot be opened with this vault.
+- **What it cannot check, it asks.** When the vault object is a copy sealed
+  for every device, a device that pulled it before Q60 may still hold a live
+  copy that no check can see. The command says so on the terminal, names
+  `ah credentials pull` on the other devices (which retires their copies once
+  the tombstone exists) and asks per account. Without a terminal the account
+  is refused (`adoption_not_confirmed`), declined it is refused
+  (`adoption_declined`); nothing is changed for it. A login that was never
+  sealed (no vault object) needs no confirmation. Copies in the agent's own
+  native files on this host are retired on the confirmation of § Retiring
+  the other copies (Q19); without a terminal the command stops before any
+  change, as `import` does.
+- **Then, in this order:** retire the other copies on this host (Q19); write
+  the holder record under the account's credential-file lock, reading the key
+  file under that lock and never writing it
+  (`ah_credentials::custody::adopt_custody`; a refresh journal is kept, and
+  the next refresh recovers it); replace the vault object with the holder
+  tombstone, which deletes the local sealed copy (one object per id); the
+  push uploads it, and since the relay keeps only the latest version of an
+  object, that removes the token's ciphertext from the relay. Other devices'
+  local vault caches keep the old ciphertext until their next pull; they
+  never materialize it (Q60). After the upload, one refresh through the
+  journal verifies each adopted login, as when custody is taken: a rejection
+  leaves it held with the recorded failure and makes the command exit
+  non-zero; a transient failure is a warning.
+- **Crashes.** Running the command again completes an interrupted
+  adoption, and no step can lose the login, whose key file is never written:
+  before the holder record nothing changed but renamed copies; after it the
+  login is held, and an already held login whose vault object is still a
+  sealed copy has that copy replaced by its tombstone; a tombstone sealed but
+  not uploaded is uploaded by the next push. The holder record is this
+  device's only, and between the steps no other device materializes the
+  sealed copy (Q60), so there is never a second holder.
+- **Idempotent, and records written by hand.** An account whose holder
+  record names this device (written by hand, as FC8 did, by an earlier
+  adoption or by any custody) is reported `already-held` and its record is
+  never rewritten. The record is checked: `held_record_key_file_missing`,
+  `held_record_key_file_unreadable`, `held_record_not_holdable`,
+  `held_record_encrypted` and `held_record_retired` are reported as
+  `problems`, never repaired, and with any of them the vault object is left
+  as it is (a sealed copy may then be the one remaining copy of the login;
+  a plain `push` used to replace it with a tombstone too). With none, a vault
+  object that is still a sealed copy is replaced by the holder tombstone
+  (`sealed_copy_replaced`, which a plain `push` of a held login also does),
+  and a record without `handed_over_refresh_token_sha256` is noted
+  (`refresh_token_hash_missing`: other devices' `pull` then retires their
+  registry copy by name but cannot find a copy in an AH-managed agent home by
+  its hash). A record naming another device on an active entry is refused
+  (`holder_record_names_another_device`).
+- **Report.** `push --json` adds `adoption[]`, one entry per account looked
+  at: `{label, outcome, reason?, message, problems?[], notes?[], tombstone?,
+verification_failure?}`, `outcome` being `adopted`, `already-held` or
+  `refused`, and `reason` the refusal code. A refused account is also
+  `skipped` in `registry.outcomes`, with the same reason. The text report
+  prints the same under `adoption by the LLM proxy on this host:`.
 
 ## The proxy host's vault device
 
@@ -441,6 +554,37 @@ share` of a Codex ChatGPT login and of an OpenCode ChatGPT entry is
   (`vault_bridge.rs`, `a_shared_rotating_login_is_withheld_from_the_upload`).
   Each of the Q59 to Q61 tests sealed, uploaded, shared or materialized the
   login before those decisions.
+- **Q80. Adoption on the custodian.** A Codex and a grok login stored in
+  the proxy's store with copies an older release uploaded: `push
+--include-rotating` without a terminal refuses both
+  (`adoption_not_confirmed`) and changes nothing; on a terminal, confirmed,
+  each is held by the proxy device, its relay object is a holder tombstone
+  without the token, each was refreshed once with no reuse, a fresh device's
+  `pull` materializes neither, a device that pulled before Q60 has its copy
+  retired, the proxy serves the Codex login, and a second run reports both
+  `already-held` and changes nothing
+  (`held_login_custody_e2e.rs`,
+  `a_login_stored_before_the_store_was_marked_is_adopted_in_place`).
+  Another holder in the registration, a handover waiting on the relay, a
+  team-shared copy and a missing confirmation each refuse with their code,
+  leaving the relay, the registry and the key files as they were, and an
+  `--account` naming no account fails first, one naming an account narrows
+  adoption and the `--dry-run` / `--status` previews to it
+  (`adoption_refuses_when_another_copy_is_known_or_unconfirmed`).
+  Holder records written by hand (`device` and `since` only) are reported
+  `already-held` and never rewritten; a sound one has its sealed copy
+  replaced by the tombstone, and one whose key file is missing keeps its
+  sealed copy on the relay
+  (`hand_written_holder_records_are_reported_already_held_and_never_destroy_a_login`).
+  An adoption interrupted after the holder record, after the local
+  tombstone, or after retiring a copy is completed by running the command
+  again, without a second holder in between and without writing a key file
+  (`an_interrupted_adoption_completes_and_never_makes_two_holders`); the
+  store side writes only the holder record
+  (`custody.rs`, `adoption_writes_only_the_holder_record`). Before Q80 the
+  first test's push refused both logins (`single_holder_login_not_distributed`),
+  and the push replaced the sealed copy of a hand-written record without a
+  key file with a tombstone.
 
 ## Decisions
 
@@ -664,3 +808,45 @@ credentials refresh` of such a copy) like a personal one (Q60).
   - A device running a release from before Q60 still materializes a
     rotating copy already on the relay; only replacing that copy (handover
     or `remove`) protects it.
+
+- **Taking custody of a login already in the proxy's store.** A rotating
+  login stored in the proxy's store before the store was marked (or before
+  Q59) had only a copy sealed for every device and no holder record. No
+  command could take custody of it: `add`, `import` and `pull` take custody
+  of a login they store, a device's `push` hands over only to another
+  device, and on the proxy store `push --include-rotating` refused it
+  (`single_holder_login_not_distributed`). FC8 wrote holder records by hand
+  for three Codex logins that exist only on the proxy host.
+
+  _Resolved (Q80, 2026-10-26):_ `ah credentials push --include-rotating` on
+  the proxy store **adopts** such a login in place, and `--account
+<ACCOUNT>` (repeatable, on `push` and `sync`) limits a push to the named
+  accounts. Adoption checks that no other copy is known (a session using
+  it, another holder in the registration or in a holder tombstone, a pending
+  handover, a newer relay object, a team-shared copy, a deletion), asks on a
+  terminal when the vault holds a copy sealed for every device (refusing
+  without one), then retires the copies on this host, writes the holder
+  record under the credential-file lock without writing the key file,
+  replaces the sealed copy with the holder tombstone, uploads it and
+  refreshes the login once. An account already held here, a record written
+  by hand included, is reported `already-held`; its record is checked and
+  never rewritten, and a record with problems keeps its vault object
+  ([§ Adopting a login already in the proxy's store](#adopting-a-login-already-in-the-proxys-store)).
+
+  _Rationale._ This is the interface the proposed Q77 of
+  [Vault-Account-Registry.md](Vault-Account-Registry.md#adoption-q77) chose,
+  implemented with today's holder record and tombstone, so that when that
+  proposal is approved adoption changes only the record it writes (a held
+  entry), not its command; the records written by hand or by this adoption
+  are what that design's first sync of the custodian upgrades (its Q76 and
+  Q78). `--include-rotating` is already the request to give a rotating login
+  to the custodian, and on the custodian it can only mean taking it in
+  place; a new subcommand would be a second spelling of that request, which
+  Q18 rejected. `--account` is the one addition, because the store may hold
+  a login the operator does not want served (the Free login of the
+  proposal's migration) and a push otherwise acts on every account. The key
+  file is never rewritten because it is the login's only copy on the
+  custodian, and a crash or a concurrent refresh must not be able to replace
+  it with an older one. The checks run before any change, and what they
+  cannot see is the operator's to confirm, because a pre-Q60 copy on another
+  device is invisible to this host and the two would invalidate each other.

@@ -18,6 +18,7 @@ pub mod browser_profile;
 pub mod build_channel;
 pub mod canonical_json;
 pub mod cli;
+pub mod client_stores;
 pub mod command_diagnostics;
 pub mod compaction;
 pub mod convergence;

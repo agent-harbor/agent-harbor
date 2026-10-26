@@ -73,6 +73,7 @@ pub mod gitlab_inbound;
 pub mod grantee_resolver;
 pub mod group_attention;
 pub mod handlers;
+pub mod history_sync;
 pub mod hosted_placement;
 pub mod hosted_share_backends;
 pub mod hosted_task_state_sync;

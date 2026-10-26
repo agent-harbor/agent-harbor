@@ -1107,8 +1107,8 @@ DESCRIPTION
 ### ah credentials sync / push / pull
 
 ```text
-ah credentials sync [OPTIONS]
-ah credentials push [OPTIONS]
+ah credentials sync [--account <ACCOUNT>]... [OPTIONS]
+ah credentials push [--account <ACCOUNT>]... [OPTIONS]
 ah credentials pull [OPTIONS]
 
 DESCRIPTION
@@ -1185,6 +1185,29 @@ DESCRIPTION
     reported, never moved) and never materializes a held login. On the proxy host it takes
     custody of a handover object addressed to this device and uploads the tombstones that
     replace it at once.
+  - On the LLM proxy's own store, `push --include-rotating` **adopts** each single-holder login
+    the proxy can hold that is stored there without a holder record (stored before the store
+    was marked, or before Q59): it refuses, changing nothing, when another copy is known
+    (`account_in_use`, `encrypted_account`, `credential_held_elsewhere`, `handover_pending`,
+    `vault_not_pulled`, `team_shared_copy`, `removed_on_another_device`,
+    `proxy_registration_unreadable`, `vault_object_unreadable`); when the vault holds a copy
+    sealed for every device it asks on a terminal and without one refuses
+    (`adoption_not_confirmed`; declined: `adoption_declined`); then it retires the copies on this
+    host, writes the holder record (never the key file), replaces the sealed copy with the holder
+    tombstone, uploads it and refreshes the login once. An account already held here (a holder
+    record written by hand included) is reported `already-held` and its record is never
+    rewritten; problems of the record are reported, and with one the vault object is left as it
+    is. `--json` adds `adoption[]` (`{label, outcome: adopted|already-held|refused, reason?,
+    message, problems?[], notes?[], tombstone?, verification_failure?}`)
+    ([Remote-LLM-Proxy-Held-Login-Custody.md § Adopting a login already in the proxy's store](../Remote-LLM-Proxy-Held-Login-Custody.md#adopting-a-login-already-in-the-proxys-store),
+    Q80).
+
+  `--account <ACCOUNT>` (`<agent>:<name>`, or `<name>` for that name under every agent;
+  repeatable) limits the push direction to those registry accounts: only they are sealed,
+  handed over or adopted, only their objects (and their handover objects) are uploaded, and
+  browser profiles and factors are left alone. A value that names no account fails the command
+  before anything changes. `--dry-run` and `--status` apply the same limit to what they show
+  as pushed or withheld (they do not preview adoption); the pull direction is unchanged.
 
 OPTIONS
   --server <NAME|URL>          Server catalog name (`[servers.<name>]`) or raw HTTP(S) URL
@@ -1193,7 +1216,8 @@ OPTIONS
   --status                     Show local vs remote object versions without transferring (`sync` only)
   --dry-run                    Preview sync/push/pull actions without mutating state
   --passphrase <P>             Passphrase for vault unlock (flag -> AH_VAULT_PASSPHRASE -> OS keystore -> prompt)
-  --include-rotating           Hand rotating OAuth logins over to the LLM proxy host; refused (never sealed for every device) without one (`sync`, `push`)
+  --include-rotating           Hand rotating OAuth logins over to the LLM proxy host; refused (never sealed for every device) without one; on the proxy's own store, adopt them in place (`sync`, `push`)
+  --account <ACCOUNT>          Limit the push direction to this account (`<agent>:<name>` or `<name>`); repeatable (`sync`, `push`)
 ```
 
 ### ah credentials 2fa
@@ -1504,16 +1528,15 @@ DESCRIPTION
   Custody is taken by `add`, `import` and `pull` on the proxy's credential store and a
   login is moved there by `push` from a device of the same vault, as described under
   [add / import](#ah-credentials-add--import), [remove](#ah-credentials-remove--delete) and
-  [sync / push / pull](#ah-credentials-sync--push--pull); `list` shows `held` (with the state
+  [sync / push / pull](#ah-credentials-sync--push--pull), where `push --include-rotating` on the
+  proxy's store also adopts a login stored there without custody (Q80); `list` shows `held` (with the state
   of its last refresh) and `retired` accounts and `status` a held login's state in the
   CREDENTIAL column
   ([Remote-LLM-Proxy-Held-Logins.md](../Remote-LLM-Proxy-Held-Logins.md)).
-- ☐ **Vault account registry (proposed, VAR-AREQ1, decisions Q67-Q79):**
+- ☐ **Vault account registry (approved 2026-10-26, not yet implemented, VAR-AREQ1, decisions Q67-Q79):**
 
   ```text
   ah credentials retire <ACCOUNT> [--force] [--json]
-  ah credentials push [--account <ACCOUNT>]... [OPTIONS]
-  ah credentials sync [--account <ACCOUNT>]... [OPTIONS]
   ```
 
   `list` and `status` show every account of the vault on every enrolled device,
@@ -1524,10 +1547,42 @@ DESCRIPTION
   (`status`: a `custody` object). `retire` keeps an account listed with no
   secret anywhere; `retire` and `remove` work from any device and ask for
   confirmation on a terminal for a single-holder login held elsewhere
-  (`--force` skips it). `--account` limits `push` and `sync` to the named
-  accounts; `push --include-rotating` on the LLM proxy's own store adopts its
-  rotating logins
+  (`--force` skips it). `--account` on `push` and `sync`, and `push --include-rotating`
+  adopting on the LLM proxy's own store, are implemented with today's holder record
+  (Q80, [sync / push / pull](#ah-credentials-sync--push--pull)); this design changes what
+  adoption writes
   ([Vault-Account-Registry.md](../Vault-Account-Registry.md#cli-presentation-q79)).
+
+- ☐ **Accounts and their credentials (proposed revision, VAR-AREQ2, decisions Q81-Q92):**
+
+  ```text
+  ah credentials retire <ACCOUNT>[/<CREDENTIAL>] [--force] [--json]
+  ah credentials remove <ACCOUNT>[/<CREDENTIAL>] [--force] [--json]
+  ah credentials add <AGENT> <EXISTING-ACCOUNT> [--same-account]
+  ah credentials mint --provider <P> --account <EXISTING-ACCOUNT> [--same-account]
+  ah credentials mint --provider codex --account <NAME> --device-code
+  ah credentials login --provider <P> --account <EXISTING-ACCOUNT> [--same-account] ...
+  ah credentials import <AGENT> <EXISTING-ACCOUNT>
+  ah credentials merge <ACCOUNT> --into <ACCOUNT> [--same-account] [--json]
+  ```
+
+  An account can have several credentials, one per device that uses it, and `list` and
+  `status` show each account with its credentials (label, kind, holder, whether the proxy
+  serves it, state, whether the secret is here); their JSON gains a `credentials` array and
+  `identity_shared_with` per account in place of Q79's account-level `holder`,
+  `holder_state`, `secret_here` and `distribution`. A **credential selector**
+  `<agent>:<name>/<credential>` (label or id) names one credential for `retire`, `remove`,
+  `reauth`, `verify` and `--account` of `push` and `sync`; an account selector retires or
+  removes the account with all its credentials. `add`, `mint` and `login` naming an existing
+  account mint a new credential in it after checking the account identity in the new token's
+  claims (`account_identity_mismatch`); `--same-account` asserts the identity without a
+  terminal when the provider gives none. `import` of a rotating login into an existing account
+  asks on a terminal whether it was signed in on this device and is refused without one
+  (`import_into_existing_account`). `--device-code` signs in on a device without a browser.
+  `merge` joins two accounts the operator confirms are one (never done automatically).
+  `[credentials.minting] on-demand-accounts` lets the daemon mint a credential unattended
+  where the account's autonomy level allows it
+  ([Vault-Account-Credentials-Operations.md](../Vault-Account-Credentials-Operations.md#cli-presentation-q90)).
 
 - ☐ **Standalone transfer bundle `export` and `.ahc` `import` (H4):**
   `ah credentials export --account <ID> [--all] --out <FILE.ahc> [--include-session] [--include-factors] [--include-rotating]`

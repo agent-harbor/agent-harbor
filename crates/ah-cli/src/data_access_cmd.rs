@@ -331,6 +331,18 @@ pub fn render_audit(body: &Value) -> String {
                 }
             }
         }
+        // SDS9: a sync record names the account, its adapter and what it
+        // wrote.
+        if field("verb") == "data-source.sync" {
+            for name in ["account", "platform", "status"] {
+                if let Some(value) = detail.get(name).and_then(Value::as_str) {
+                    line.push_str(&format!("  {name}={value}"));
+                }
+            }
+            if let Some(written) = detail.get("written").and_then(Value::as_u64) {
+                line.push_str(&format!("  written={written}"));
+            }
+        }
         text.push_str(&line);
         text.push('\n');
     }

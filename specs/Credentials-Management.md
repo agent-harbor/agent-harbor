@@ -32,9 +32,11 @@ projection**. The credential _lifecycle-automation_ initiative builds on it:
   [RLP-AREQ1](Remote-LLM-Proxy.md#rlp-areq1-every-agent-ah-launches-is-covered) requires credential
   management, account selection and rollover for every provider and agent `ah` launches; the
   [coverage audit](Remote-LLM-Proxy-Coverage.md) lists the gaps.
-- [Vault-Account-Registry.md](Vault-Account-Registry.md) — the proposed design that makes the
+- [Vault-Account-Registry.md](Vault-Account-Registry.md) — the approved design that makes the
   vault the one registry of every account, held logins included
-  ([§ Vault Account Registry](#vault-account-registry), `VAR-AREQ1`).
+  ([§ Vault Account Registry](#vault-account-registry), `VAR-AREQ1`), and its proposed revision
+  [Vault-Account-Credentials.md](Vault-Account-Credentials.md), which lists each account with the
+  credentials minted in it so several devices can use one account (`VAR-AREQ2`).
 - [Account-Selection-Test-Strategy.md](Account-Selection-Test-Strategy.md) - the proposed test strategy for
   the account-selection algorithms (simulator, oracles, properties, scenario catalog, mutation gate).
 - **Canonical per-agent detail** (each agent's native credential files, auth modes, headless token)
@@ -1105,26 +1107,46 @@ tests in [`crates/ah-cli/tests/agent_launch_developer_caches.rs`](../crates/ah-c
 
 ## Vault Account Registry
 
-☐ Proposed, 2026-10-26. The design, decisions Q67-Q79, the migration of the
-current deployment and the open questions are in
-[Vault-Account-Registry.md](Vault-Account-Registry.md); nothing is implemented.
+☐ Approved, 2026-10-26 (commit `bd53ba150`); nothing is implemented except
+adoption (Q80). The design, decisions Q67-Q79, the migration of the current
+deployment and the resolved open questions are in
+[Vault-Account-Registry.md](Vault-Account-Registry.md). ☐ Proposed revision,
+2026-10-26, awaiting the operator: accounts and the credentials minted in them
+are separate records, so one account can be used on several devices at once
+([Vault-Account-Credentials.md](Vault-Account-Credentials.md), decisions
+Q81-Q92, `VAR-AREQ2`).
 
-### Authoritative Requirements (`VAR-AREQ1`)
+### Authoritative Requirements (`VAR-AREQ1`, `VAR-AREQ2`)
 
-Stated by the operator on 2026-10-26. The wording below awaits the operator's
-confirmation together with the design. It changes only by the operator's
+Stated by the operator on 2026-10-26. They change only by the operator's
 decision
 ([Spec-Driven-Development.md § Authoritative Requirements vs. Design](../ah-lib/guides/Spec-Driven-Development.md#authoritative-requirements-vs-design)).
 
 #### VAR-AREQ1: Every account the fleet uses is managed and observed in the vault
 
+_Approved 2026-10-26 (commit `bd53ba150`)._
+
+> **Revision 2026-10-26, awaiting the operator's re-approval.** The outcome
+> is unchanged. One phrase changes, because an account can now have several
+> credentials, each with its own holder
+> ([Vault-Account-Credentials.md](Vault-Account-Credentials.md)), so "which
+> device holds its secret" no longer names one device:
+>
+> - Approved: "and for each one which device holds its secret, whether it is
+>   active or retired"
+> - Proposed: "and for each one its credentials and which device holds each
+>   one's secret, whether it is active or retired"
+>
+> Nothing else in this areq changes: "single-holder login" still names each
+> rotating sign-in, which is now one credential.
+
 From any enrolled device of a vault, the operator sees every account the fleet
 uses, including single-holder logins and the logins the remote LLM proxy
-holds, and for each one which device holds its secret, whether it is active or
-retired, its plan, and its limits and their state. From any enrolled device
-the operator can add, retire and remove an account. The secret of a
-single-holder login stays on its holder and is never distributed to another
-device; only a handover to a new holder moves it.
+holds, and for each one its credentials and which device holds each one's
+secret, whether it is active or retired, its plan, and its limits and their
+state. From any enrolled device the operator can add, retire and remove an
+account. The secret of a single-holder login stays on its holder and is never
+distributed to another device; only a handover to a new holder moves it.
 
 - _Non-negotiable constraint:_ the vault is that one place. A host-local
   registry may keep a copy of what the vault lists, but no host keeps, beyond
@@ -1140,6 +1162,36 @@ device; only a handover to a new holder moves it.
   token of a single-holder login, except a handover addressed to its next
   holder; and no device's registry lists an account the third device does not
   ([Vault-Account-Registry.md § Verification](Vault-Account-Registry.md#verification)).
+
+#### VAR-AREQ2: One account can be used on several devices at once
+
+_Stated 2026-10-26; proposed wording, awaiting the operator's confirmation._
+The operator's statement is quoted under _Rationale_; the outcome is the first
+paragraph, and the means the operator named (a credential minted per device)
+is recorded as a non-negotiable constraint.
+
+An account the operator uses on several devices (workstations, the remote LLM
+proxy host) can be used on all of them at the same time, without one device's
+use breaking another's sign-in. The account is listed once, with its plan and
+limits, and every credential minted in it is listed under it.
+
+- _Non-negotiable constraint:_ a device whose agent or client needs a
+  credential file of the account gets a credential minted for it in that
+  account, so no non-reusable credential (a rotating token family) is ever
+  used by two devices. Serving the account from the remote LLM proxy is one
+  way to use it from several devices, not the only one.
+- _Rationale:_ the operator: "we need to discriminate between accounts and
+  non-reusable credentials minted in a particular account. It's possible to
+  use the same account on multiple computers and our system should allow for
+  this by minting multiple credential files when the third-party agent/client
+  needs them." A provider counts usage per account and rotates tokens per
+  sign-in.
+- _Observed:_ two workstations and the proxy custodian use one account
+  concurrently, each with a credential of its own; the simulated provider
+  receives no refresh token from two devices and detects no reuse; every
+  device lists one account with three credentials; a limit reached through
+  one credential stops new work on the account on every device
+  ([Vault-Account-Credentials-Migration.md § Verification](Vault-Account-Credentials-Migration.md#verification)).
 
 It complements
 [CRED-AREQ1](Credential-Automation.md#cred-areq1-fleet-wide-visibility-of-credentials-sessions-and-factors)
