@@ -824,3 +824,108 @@
   capacity -- 19 to 21 of 23 runners busy, a 29-deep queue, a 45-minute timeout with ten
   minutes of headroom, and a linker dying on an ephemeral guest. Those are not fixed by
   editing tests.
+
+* 2026-10-26: the gates that never spoke had one cause, and it was not test logic
+
+  Three required gates had, between them, never produced a single verdict in this campaign.
+  I had been reading that as a capacity story, then as a set of unrelated flukes. It was
+  neither. Every one of them was a *budget or a prerequisite that CI load exposed*, and in
+  each case the test logic underneath was correct and fast.
+
+  | gate / family                 | budget            | real work measured | outcome |
+  |-------------------------------+-------------------+--------------------+---------|
+  | =lint=                        | 120 min, cold guest | 19 min on bare-metal | GREEN |
+  | darwin library-unit shard     | 20 GiB free disk  | needed ~33 GiB     | now runs |
+  | =devshell= tests (x5)         | 60 s nextest      | 0.26 s each        | override |
+  | =rustdesk_provider= (x5)      | 2 s marker poll   | ~0.5 s each        | 30 s deadline |
+  | =sub_session_reporting_...=   | n/a: no =bwrap=   | n/a                | open |
+
+  The measurements, each taken against the budget that killed it:
+
+  - *=lint=*: 120m52s/CANCELLED on =garm-qno8igtdf1nq= versus 19m01s with real errors on
+    =gpu-server-002-agent-harbor-002=. The generic =[self-hosted, linux, x64]= label set
+    also matches the ephemeral guests, whose =CARGO_TARGET_DIR= is empty. Pinned to
+    =bare-metal=; =lint= is now *success* on run 40068765958 -- the first verdict it has
+    ever produced here, and the two one-line failures it had been hiding are fixed.
+
+  - *darwin shard*: see
+    =issues/2026-10-18-the-linux-rust-leg-dies-on-the-runners-cargo-target-disk-floor.org=.
+    The leg now runs: =17081 tests run: 17072 passed (6 slow, 2 leaky), 9 failed=, the first
+    darwin verdict of the campaign.
+
+  - *=devshell= x5*: killed at exactly 60.0 s on the linux leg; the whole =ah-core= family
+    runs in *1.177 s* on a 32-core x86_64 NixOS host in the dev shell. =devshell_names=
+    asks =nix eval= twice before the regex fallback the tests assert on, and a =nix= process
+    cannot start while the store's big GC lock is held -- CI sets min-free/max-free, so
+    auto-GC runs during the suite. 0.26 s of work behind an unbounded wait.
+
+  - *=rustdesk_provider= x5*: =fake host never wrote <path>= after ~3.4 s. =marker_of=
+    polled 100 x 20 ms, i.e. it gave up at *2 s*. All thirteen pass locally in 7.49 s. The
+    marker, not a dead PID, was what was missing, so the process had been spawned and simply
+    had not been scheduled on a leg running 17081 tests.
+
+** Two of my own earlier conclusions were wrong
+
+   1. =the_launched_host_is_told_about_the_sessions_display_or_about_no_display= was filed
+      here as needing \"real work on the spawn path\" after I ruled out the =DISPLAY= gating.
+      =DISPLAY= never enters it: the fake host had not run *yet*. It was one of five victims
+      of a 2-second poll, and the cheap answer -- run the family locally -- would have said
+      so immediately.
+
+   2. The 15 local darwin timeouts I held as \"probably local nix contention, CI will
+      arbitrate\" were *half* right. CI darwin shows them as =SLOW [>30s]= and CI linux kills
+      them at 60 s, so they are not a local artifact: they are genuinely marginal against a
+      60 s budget whenever =nix= start-up blocks. Naming CI as the arbiter was right;
+      concluding \"local only\" would have been wrong.
+
+** What this changes about reading a red gate here
+
+   A red required check on this repository is not evidence of a code defect until the budget
+   it died against has been compared with the work it was doing. Four of the six required
+   gates died against a budget, and in three of those the underlying tests were two to three
+   orders of magnitude faster than the budget they were killed at. The cheap discriminator is
+   to run the family on an unloaded host: 0.26 s versus 60 s is not a flake and not a bug,
+   it is a budget.
+
+** Still open on the linux leg (4 of 11, after the devshell five)
+
+   - =ah-cli agent::start::tests::sub_session_reporting_launch_contract= -- unconditionally
+     execs =bwrap= under =#[cfg(target_os = "linux")]= with no availability guard.
+     Bubblewrap is in neither the dev shell nor the host on a Linux dev machine
+     (=nix/package-sets/tools.nix= ships =pkgs.bubblewrap= only into the *codex wrapper's*
+     =makeBinPath=, not the shell's). So this test has always had an undeclared
+     prerequisite. Either declare it (add =pkgs.bubblewrap= to a group the dev shell
+     imports, keeping the filesystem-boundary coverage) or guard it with
+     =ci_skip_tracker::skip!=, which is the established idiom but loses the assertion.
+   - =ah-command-trace-server anti_halting::...on_stuck_process= -- =left:
+     ExtendDeadline(100ms), right: Kill= for =hang_busyloop_cpu=. A policy verdict, not a
+     timeout; plausibly load-sensitive, not yet characterized.
+   - =ah-proc-contain linux::process_tree::tests::a_stopped_leftover_is_continued...= --
+     panics with a bare duration, =25.009218251s=, at =tests.rs:128=, which is
+     =assert!(started.elapsed() < Duration::from_secs(10))=. The escalation it runs under
+     sets =term_grace: Duration::from_secs(15)=, so the assertion is really "we did NOT have
+     to wait out the grace": the child is =SIGSTOP=ped first, and the point of the test is
+     that =stop= must =SIGCONT= it so its =SIGTERM= trap can run at once.
+
+     What makes this one *not* obviously a budget: =report.killed= and =report.remaining=
+     were both empty and =marker.exists()= held, so the trap *did* run and no =SIGKILL= was
+     needed -- it just took 25 s, i.e. the full 15 s grace and then some. That is consistent
+     with either a real defect (the =SIGCONT= is late or ineffective, which is exactly what
+     the test exists to catch) or with the trap being scheduled late on a saturated host.
+     Those two have opposite fixes, so this needs a run on an unloaded Linux box before
+     anything is changed. Do not widen the bound to make it green: the bound is the
+     assertion.
+   - =ah-proc-contain linux::process_tree::tests::only_processes_in_other_mount_namespaces...=
+     -- panics with a bare =listed= at =tests.rs:434=, which is
+     =listed.iter().find(|d| d.pid == pid).expect("listed")=: a process it had just spawned
+     is absent from =tree.living_descendants()=. That list is derived from =/proc=, and this
+     file already records =answered= that the runners mount =/proc= with
+     =hidepid=invisible=. So this is very probably that same cause rather than a new one --
+     now with the specific evidence, which the earlier note lacked. Note the test *does*
+     carry a =ci_skip_tracker::skip_void!= for unavailable user/mount namespaces, and it did
+     not fire, so namespaces were available: the gap is visibility of the pid, not the
+     ability to create it.
+
+   Not mine and already budgeted: =ah-cli vm::recipe::tests::production_derived_layer4_...=
+   timed out at *1800 s*, which is the budget its own override at =.config/nextest.toml=
+   already grants it. That one really is slow, not starved.
