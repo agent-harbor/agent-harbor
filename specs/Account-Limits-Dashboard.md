@@ -391,7 +391,12 @@ What exists today, verified on `agents` @ `c7326da697`:
   `claude:work-a`; the registry's own serde spelling is `Claude`) and `<name>` is the registry name. This pair is already the
   registry's uniqueness key ([Credentials-Management.md § Account
   Metadata](Credentials-Management.md#account-metadata)), and it is
-  preserved by vault sync across devices.
+  preserved by vault sync across devices. ☐ Proposed (Q81, Q86 of
+  [Vault-Account-Credentials.md](Vault-Account-Credentials.md)): an account
+  can have several credentials, one per device that uses it; observations
+  through any of them are recorded under the account's `account_id`, and a
+  device and the proxy also report their live sessions per account as a `load`
+  observation, so selection counts the account's load on every device.
 - **Limit provider**: whoever enforces the limit, derived from the agent and
   the credential shape. Examples: `anthropic` (Claude subscription),
   `anthropic-api`, `openai-chatgpt`, `openai-api`, `google-code-assist`,

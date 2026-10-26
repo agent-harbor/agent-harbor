@@ -275,6 +275,16 @@ interactive login or `grok login`):**
 
 Serves: CRED-AREQ6.
 
+> ☐ **Proposed** (2026-10-26,
+> [Vault-Account-Credentials.md](Vault-Account-Credentials.md), VAR-AREQ2):
+> each per-executor lineage becomes a **credential** recorded in the vault
+> under its account, with its holder, so every device lists the account once
+> with all its lineages. A device that needs a lineage of an account mints
+> one by sign-in, the device-code flow, or an unattended login when the
+> account's autonomy level allows it
+> ([Q85](Vault-Account-Credentials-Operations.md#minting-a-credential-in-an-existing-account-q85));
+> a lineage is never copied.
+
 `Credentials-Management.md §"AH-Managed Agent Homes and Subscription Token Refresh"` maintains a
 persistent per-`(agent)` home so the agent's own rotation carries forward on **one** machine. This
 subsystem extends that home to **per-`(agent, account, executor)`** — each executor owns its own
