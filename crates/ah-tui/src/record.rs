@@ -833,8 +833,10 @@ fn prepare_native_session_lease(
     agent_type: &ah_core::observed_events::AgentType,
     env: &[(String, String)],
     workspace: &std::path::Path,
+    resumed: Option<&std::path::Path>,
 ) -> Result<Option<ah_agents::NativeSessionWatchPlan>> {
-    match ah_agents::prepare_recorder_session_watcher(agent_type, env, workspace) {
+    match ah_agents::prepare_recorder_session_watcher_resuming(agent_type, env, workspace, resumed)
+    {
         Ok(plan) => Ok(Some(plan)),
         Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
             tracing::warn!(
@@ -1414,6 +1416,7 @@ mod session_metadata_tests {
             session_id: None,
             agent_software: None,
             agent_model: None,
+            follow_native_session: None,
             process_timeouts_mode: None,
             task_prompt: None,
             workspace_provider: None,
@@ -3771,6 +3774,23 @@ pub struct RecordArgs {
     /// Agent model metadata for daemon-recorded foreground sessions.
     #[arg(long = "agent-model", value_name = "MODEL", hide = true)]
     pub agent_model: Option<String>,
+
+    /// The native transcript of the session the recorded agent resumes, which
+    /// the launcher installed before starting it (`ah session resume
+    /// --agent`, `ah session resume-ahr`). The recorder follows this one file
+    /// from its length at launch, so the resumed agent's new turns become
+    /// conversation events and its history is not recorded again; every other
+    /// transcript that existed before the launch stays ignored
+    /// (`specs/AHR-Event-Fusion.md`, "Native Session Ownership Invariant").
+    /// Needs `--agent-software` (Claude Code or Codex). Hidden: plumbing
+    /// between a launcher and the recorder.
+    #[arg(
+        long = "follow-native-session",
+        value_name = "PATH",
+        hide = true,
+        requires = "agent_software"
+    )]
+    pub follow_native_session: Option<PathBuf>,
 
     /// How a stalled command is delivered to the agent: `auto` (the agent's
     /// capability record decides), `monitor` (on the session's notification
@@ -6447,6 +6467,7 @@ pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
             agent_type,
             &watcher_env,
             &expected_native_session_workspace(args.repo.as_deref())?,
+            args.follow_native_session.as_deref(),
         )?,
         None => None,
     };
@@ -8251,6 +8272,7 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                 agent_type,
                 &session_watcher_env,
                 &expected_native_session_workspace(args.repo.as_deref())?,
+                args.follow_native_session.as_deref(),
             )?,
             None => None,
         };
@@ -15070,11 +15092,11 @@ mod native_session_lease_tests {
         std::fs::create_dir_all(&home).expect("create home");
         let env = claude_env(&home);
 
-        let first = prepare_native_session_lease(&AgentType::ClaudeCode, &env, &workspace)
+        let first = prepare_native_session_lease(&AgentType::ClaudeCode, &env, &workspace, None)
             .expect("the first recorder takes the lease");
         assert!(first.is_some(), "the first recorder must ingest natively");
 
-        let second = prepare_native_session_lease(&AgentType::ClaudeCode, &env, &workspace)
+        let second = prepare_native_session_lease(&AgentType::ClaudeCode, &env, &workspace, None)
             .expect("a contended lease must not fail the launch");
         assert!(
             second.is_none(),
@@ -15084,7 +15106,7 @@ mod native_session_lease_tests {
         // Releasing the first lease lets the next recorder ingest again, so the
         // degradation is per-launch and not sticky.
         drop(first);
-        let third = prepare_native_session_lease(&AgentType::ClaudeCode, &env, &workspace)
+        let third = prepare_native_session_lease(&AgentType::ClaudeCode, &env, &workspace, None)
             .expect("an uncontended lease is still taken");
         assert!(third.is_some());
     }
@@ -15102,7 +15124,7 @@ mod native_session_lease_tests {
         for name in ["one", "two"] {
             let workspace = temp.path().join(name);
             std::fs::create_dir_all(&workspace).expect("create workspace");
-            let plan = prepare_native_session_lease(&AgentType::ClaudeCode, &env, &workspace)
+            let plan = prepare_native_session_lease(&AgentType::ClaudeCode, &env, &workspace, None)
                 .expect("independent workspaces do not contend");
             assert!(plan.is_some(), "{name} must ingest natively");
             plans.push(plan);

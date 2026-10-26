@@ -545,6 +545,23 @@ impl EntryParseFailures {
     }
 }
 
+/// Where a watcher starts reading its session file
+/// ([`SessionFileWatcher::start_at`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WatchStart {
+    /// From the first byte: the entries already written are processed too.
+    Beginning,
+    /// From the end of the file when the watch starts.
+    End,
+    /// From this byte offset, which must be the start of a record: every byte
+    /// before it is left unread. A recorder that resumes a native session
+    /// follows its transcript from the length it had when the launch was
+    /// prepared (`specs/AHR-Event-Fusion.md`, "Native Session Ownership
+    /// Invariant"); an exact offset, not the end at some later moment, is what
+    /// keeps the history out and every new turn in.
+    Offset(u64),
+}
+
 /// Trait for session file watchers.
 ///
 /// Each agent type has its own implementation that knows how to parse
@@ -571,6 +588,30 @@ pub trait SessionFileWatcher: Send + Sync {
         &mut self,
         start_from_end: bool,
     ) -> SessionWatcherResult<mpsc::Receiver<SessionFileEvent>>;
+
+    /// Start watching the session file from `start`.
+    ///
+    /// [`WatchStart::Beginning`] and [`WatchStart::End`] are [`Self::start`].
+    /// [`WatchStart::Offset`] is supported by the watchers of one append-only
+    /// JSONL file whose [`Self::current_offset`] is a byte offset (Claude
+    /// Code, Codex); the others refuse it with
+    /// [`std::io::ErrorKind::Unsupported`] rather than read from elsewhere.
+    async fn start_at(
+        &mut self,
+        start: WatchStart,
+    ) -> SessionWatcherResult<mpsc::Receiver<SessionFileEvent>> {
+        match start {
+            WatchStart::Beginning => self.start(false).await,
+            WatchStart::End => self.start(true).await,
+            WatchStart::Offset(offset) => Err(SessionWatcherError::Io(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                format!(
+                    "the {:?} session watcher cannot start at byte offset {offset}",
+                    self.agent_type()
+                ),
+            ))),
+        }
+    }
 
     /// Stop watching the session file.
     ///

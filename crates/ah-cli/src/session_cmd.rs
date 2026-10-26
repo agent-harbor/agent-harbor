@@ -378,20 +378,21 @@ pub struct SessionResumeArgs {
     #[arg(long)]
     pub message: Option<String>,
     /// Resume the session's archived recording (imported or recorded) in this
-    /// agent, on this machine: download its AHR from the server, install a
-    /// native session in the agent's own store, run the agent's resume under
-    /// `ah agent record`, and register the run on the server as a new session
-    /// that continues this one (`continues_from`). Without --agent the server
-    /// resumes the session itself.
+    /// agent, on this machine or the executor --executor names: download its
+    /// AHR from the server, install a native session in the agent's own store,
+    /// run the agent's resume under `ah agent record`, and register the run on
+    /// the server as a new session that continues this one (`continues_from`).
+    /// Without --agent the server resumes the session itself.
     #[arg(long, value_parser = crate::session_resume_archived::ARCHIVED_RESUME_AGENTS)]
     pub agent: Option<String>,
-    /// The executor that resumes the session. Only `local` (this machine, the
-    /// default) is implemented so far; asking another enrolled executor to
-    /// resume it is not built yet, so run the command on that executor.
+    /// The executor that resumes the session: `local` (this machine, the
+    /// default) or an enrolled executor's id, which the server asks over the
+    /// enrollment control channel to run one non-interactive turn there (needs
+    /// --non-interactive and --message).
     #[arg(long, value_name = "EXECUTOR", requires = "agent")]
     pub executor: Option<String>,
     /// Working directory to resume in. Defaults to the one the recording
-    /// names, which must exist on this machine.
+    /// names, which must exist on the executor.
     #[arg(long, value_name = "DIR", requires = "agent")]
     pub cwd: Option<PathBuf>,
     /// Accept a working directory that does not exist.

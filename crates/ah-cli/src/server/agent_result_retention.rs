@@ -685,6 +685,15 @@ impl LocalServices for RetainingLocalServices {
         self.inner.cancel_operation(session_id).await
     }
 
+    async fn resume_agent(
+        &self,
+        request: ah_executor_control_proto::ResumeAgentRequest,
+    ) -> Result<ah_executor_control_proto::ResumeAgentPayload, PullRpcError> {
+        // A resume is journaled like an operation (a non-idempotent verb), and
+        // its journaled result is what a redelivery returns.
+        self.inner.resume_agent(request).await
+    }
+
     async fn execute_agent(
         &self,
         request: ExecuteAgentRequest<'_>,

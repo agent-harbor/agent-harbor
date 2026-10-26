@@ -1,38 +1,56 @@
 // Copyright 2026 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! `POST /api/v1/sessions/{id}/continuations`: register the continuation of a
-//! recorded session that an executor ran by resuming its archived recording
-//! (`specs/Fleet-Session-Archive.md` §5, "Archived session on any executor";
-//! milestone FSA7).
+//! The continuations of a recorded session resumed from its archived
+//! recording (`specs/Fleet-Session-Archive.md` §5, "Archived session on any
+//! executor"; milestone FSA7):
 //!
-//! `ah session resume <id> --agent <agent>` downloads the session's
-//! `events.ahr` (`GET …/recording?format=ahr`), writes a native session from
-//! it, runs the agent's resume under `ah agent record`, and then registers
-//! the run here. The continuation is an ordinary recorded session:
+//! * `POST /api/v1/sessions/{id}/continuations` registers a continuation an
+//!   executor already ran. `ah session resume <id> --agent <agent>` on that
+//!   executor downloads the session's `events.ahr`
+//!   (`GET …/recording?format=ahr`), writes a native session from it, runs
+//!   the agent's resume under `ah agent record`, and then registers the run
+//!   here;
+//! * `POST /api/v1/sessions/{id}/continuations/launch`
+//!   ([`launch_continuation`]) asks one of the caller's enrolled executors to
+//!   do all of that over the enrollment control channel.
+//!
+//! Either way the continuation is an ordinary recorded session:
 //!
 //! * a new `sessions` row whose `continues_from` is `{id}` (the same column a
-//!   compaction continuation and an imported `continued-in` link use), with
-//!   the terminal status of the run's outcome and no placement, so no
-//!   executor claims it and nothing launches it — the run already happened;
-//! * a `task_launch_params` row with an empty prompt, as an imported session
-//!   has: the conversation is the recording;
+//!   compaction continuation and an imported `continued-in` link use), in
+//!   `{id}`'s team (none for an organization-level source), so whoever
+//!   reaches the source through its team reaches the continuation too. A
+//!   registered one has the terminal status of the run's outcome and no
+//!   placement, so no executor claims it and nothing launches it — the run
+//!   already happened; a launched one is placed on its executor;
+//! * a `task_launch_params` row: an empty prompt for a registered one, as an
+//!   imported session has (the conversation is the recording); the turn it
+//!   takes for a launched one;
 //! * its recording uploads through the standard `recording/append` and
 //!   `recording/finalize` routes ([`crate::handlers::recording`]).
 //!
-//! Both rows are written in one signed tenant transaction, in the tenant of
-//! the request, and only when `{id}` is a session of that tenant (`404`
-//! naming it otherwise), so a continuation never links across tenants.
+//! The rows are written in one signed tenant transaction, in the tenant of
+//! the request, and only when `{id}` is a session the caller may address
+//! (`404` naming it otherwise), so a continuation never links across tenants
+//! or teams.
 
 use crate::error::ServerError;
+use crate::middleware::tenant::AuthenticatedTenantPrincipal;
 use crate::state::AppState;
+use ah_executor_control_proto::{PullRpcRequest, ResumeAgentRequest, ResumeSource};
 use ah_local_db::{
-    SessionRecord, SessionStore, TaskLaunchParamsRecord, TaskLaunchParamsStore, TenantContext,
+    SessionRecord, SessionStore, TaskLaunchParamsRecord, TaskLaunchParamsStore, TeamId,
+    TenantContext,
 };
-use ah_rest_api_contract::{SessionContinuationRequest, SessionContinuationResponse};
+use ah_rest_api_contract::{
+    SessionContinuationLaunchRequest, SessionContinuationLaunchResponse,
+    SessionContinuationRequest, SessionContinuationResponse,
+};
 use axum::{
     Extension, Json,
     extract::{Path, State},
+    http::StatusCode,
 };
 use tracing::info;
 
@@ -52,27 +70,14 @@ pub async fn register_continuation(
     super::sessions::require_tenant_session_row(&state, &tenant_ctx, &source_session_id).await?;
 
     let org_id = tenant_ctx.org_id().as_str().to_string();
+    let allow_unscoped = state.config.deployment_mode == crate::config::DeploymentMode::SingleUser;
+    let team = source_team(&state, &org_id, &source_session_id, allow_unscoped).await?;
     let session_id = uuid::Uuid::new_v4().to_string();
     let record = session_record(&session_id, &source_session_id, &request);
-    let launch_params = TaskLaunchParamsRecord {
-        id: 0,
-        session_id: session_id.clone(),
-        // The continuation was not launched from a prompt of Agent Harbor's;
-        // its conversation is its recording.
-        prompt: String::new(),
-        repo_url: None,
-        branch: None,
-        commit: None,
-        delivery: None,
-        instances: None,
-        labels: None,
-        browser_automation: 0,
-        browser_profile: None,
-        chatgpt_username: None,
-        codex_workspace: None,
-    };
+    let launch_params = empty_launch_params(&session_id);
     let mut tx = state.db.begin_tenant_tx(&org_id).await?;
     SessionStore::new(state.db.pool(), &tenant_ctx)
+        .with_team(team.clone())
         .insert_on(tx.as_mut(), &record)
         .await?;
     TaskLaunchParamsStore::new(state.db.pool(), &tenant_ctx)
@@ -86,6 +91,7 @@ pub async fn register_continuation(
         org_id = %org_id,
         session_id = %session_id,
         continues_from = %source_session_id,
+        team_id = team.as_ref().map(TeamId::as_str).unwrap_or("<org-level>"),
         agent = %request.agent,
         "registered the continuation of an archived session"
     );
@@ -201,6 +207,382 @@ fn agent_config(request: &SessionContinuationRequest) -> Option<String> {
         tier: None,
     };
     serde_json::to_string(&choice).ok()
+}
+
+/// The agents an enrolled executor resumes an archived session in.
+const LAUNCH_AGENTS: [&str; 2] = ["claude-code", "codex"];
+
+/// Bound of the turn a launched continuation takes.
+const MAX_PROMPT_LEN: usize = 64 * 1024;
+
+/// `POST /api/v1/sessions/{id}/continuations/launch`: resume `{id}`'s archived
+/// recording on one of the caller's enrolled executors
+/// (Fleet-Session-Archive.md §5, "Executor targeting").
+///
+/// The continuation is placed on the executor through the path every placed
+/// session takes ([`crate::hosted_placement::place_session`]): its row (with
+/// `continues_from = {id}` and `{id}`'s team), its launch parameters and its
+/// assignment in one signed tenant transaction. Its job then sends the
+/// executor a `ResumeAgent` over the enrollment control channel, whose
+/// durable command identity is the placement's own, so neither a replica
+/// restart nor a redelivery runs the agent twice. The executor downloads
+/// `{id}`'s recording with its credential for the continuation, which the hub
+/// admits for that one source only
+/// ([`crate::recording_upload_auth::authorize_continuation_source_download`]),
+/// and uploads the continuation's recording. The run's outcome is recorded on
+/// the continuation (`agentHarbor.continuation.*` labels).
+///
+/// Refusals, in order: `400` for a malformed body; `404` naming `{id}` when it
+/// is not a session the caller may address (another tenant's, another team's);
+/// `503` when this server places no sessions on enrolled executors; `409`
+/// naming the executor when it is not one of the caller's connected executors
+/// or does not advertise `sessions.resume` for this source (an executor built
+/// before `ResumeAgent`; the connected ones are listed with what each
+/// advertises), or when `continuation_id` already names
+/// another session. A repeated request with the same `continuation_id` and
+/// source answers that continuation (`202`) instead of placing another.
+pub async fn launch_continuation(
+    Extension(tenant_ctx): Extension<TenantContext>,
+    principal: Option<Extension<AuthenticatedTenantPrincipal>>,
+    State(state): State<AppState>,
+    Path(source_session_id): Path<String>,
+    Json(request): Json<SessionContinuationLaunchRequest>,
+) -> Result<(StatusCode, Json<SessionContinuationLaunchResponse>), ServerError> {
+    validate_launch_request(&request)?;
+    super::sessions::require_tenant_session_row(&state, &tenant_ctx, &source_session_id).await?;
+    if !crate::hosted_placement::single_user_places_on_enrolled_executor(
+        &state.config,
+        true,
+        true,
+        &[],
+    ) {
+        return Err(ServerError::ServiceUnavailable(
+            match crate::hosted_placement::session_execution(&state.config) {
+                crate::hosted_placement::SessionExecution::OrgExecutor => {
+                    "resuming an archived session on an executor is not available in a hosted \
+                     deployment yet: an executor's recording credential is accepted by a \
+                     single-user hub only (Self-Hosted-Fleet.md §3.5)"
+                }
+                _ => {
+                    "this server places no sessions on enrolled executors (it has no fleet \
+                     listener with BYO executors enabled), so it cannot resume a session on one; \
+                     run `ah session resume <id> --agent <agent>` on that executor instead"
+                }
+            }
+            .to_string(),
+        ));
+    }
+    let org_id = tenant_ctx.org_id().as_str().to_string();
+    let allow_unscoped = state.config.deployment_mode == crate::config::DeploymentMode::SingleUser;
+
+    let continuation_id = request
+        .continuation_id
+        .clone()
+        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+    if let Some(existing) = state
+        .session_store
+        .get_session_for_tenant(&continuation_id, &org_id, allow_unscoped)
+        .await
+        .map_err(|error| ServerError::Internal(format!("{error:#}")))?
+    {
+        let executor =
+            crate::hosted_placement::placed_executor(&state, &tenant_ctx, &continuation_id).await?;
+        return replayed_launch(existing, executor, &source_session_id, &continuation_id);
+    }
+
+    // The continuation belongs where its source does: a team-owned source's
+    // continuation is that team's, so whoever reaches the source through the
+    // team reaches the continuation and its recording too.
+    let team = source_team(&state, &org_id, &source_session_id, allow_unscoped).await?;
+    let owner_user = principal.as_ref().and_then(|Extension(principal)| principal.user_id.clone());
+    let source = ResumeSource::Archived {
+        session_id: source_session_id.clone(),
+    };
+    // Only an executor that says it resumes this kind of source is a
+    // candidate: one built before `ResumeAgent` could not decode it, so it is
+    // refused here, naming it, rather than sent a request it would fail.
+    let required_features = [crate::hosted_placement::session_resume_requirement(
+        source.kind(),
+    )];
+    let query = crate::hosted_placement::PlacementQuery {
+        team: team.as_ref().map(TeamId::as_str),
+        required_executor: Some(&request.executor),
+        required_features: &required_features,
+        owner_user: owner_user.as_deref(),
+        ..Default::default()
+    };
+    let executor_id =
+        match crate::hosted_placement::choose_executor(&state, &tenant_ctx, &query).await? {
+            Ok(executor_id) => executor_id,
+            Err(refusal) => {
+                return Err(crate::hosted_placement::single_user_refusal(
+                    &state,
+                    &tenant_ctx,
+                    &query,
+                    refusal,
+                )
+                .await);
+            }
+        };
+
+    let internal = continuation_session(&continuation_id, &source_session_id, &request);
+    let mut record = crate::models::DatabaseSessionStore::record_for_insert(&internal, None)
+        .map_err(|error| ServerError::Internal(format!("{error:#}")))?;
+    record.continues_from = Some(source_session_id.clone());
+    record.workspace_path = request.cwd.clone();
+    let launch_params = TaskLaunchParamsRecord {
+        prompt: request.prompt.clone(),
+        ..empty_launch_params(&continuation_id)
+    };
+    let execute = PullRpcRequest::ResumeAgent(ResumeAgentRequest {
+        session_id: continuation_id.clone(),
+        agent: request.agent.clone(),
+        source,
+        prompt: request.prompt.clone(),
+        cwd: request.cwd.clone(),
+    });
+    let job = crate::hosted_placement::place_session(
+        &state,
+        &tenant_ctx,
+        crate::hosted_placement::PlacedSession {
+            internal,
+            record,
+            launch_params: Some(launch_params),
+            task_id: None,
+            team,
+            executor_id: executor_id.clone(),
+            request: execute,
+        },
+    )
+    .await
+    .map_err(|error| match error {
+        // Two requests raced with one continuation id: the loser names a
+        // session the winner already created.
+        ServerError::Database(ah_local_db::Error::Conflict(_)) => {
+            ServerError::Conflict(format!("continuation {continuation_id} already exists"))
+        }
+        other => other,
+    })?;
+    crate::hosted_placement::spawn_jobs(&state, &tenant_ctx, vec![job]);
+    info!(
+        target: "ah_audit",
+        event = "session_continuation_launched",
+        org_id = %org_id,
+        session_id = %continuation_id,
+        continues_from = %source_session_id,
+        executor_id = %executor_id,
+        agent = %request.agent,
+        "placed the continuation of an archived session on an enrolled executor"
+    );
+    Ok((
+        StatusCode::ACCEPTED,
+        Json(SessionContinuationLaunchResponse {
+            session_id: continuation_id,
+            continues_from: source_session_id,
+            executor: executor_id,
+            status: "queued".to_string(),
+        }),
+    ))
+}
+
+/// The answer to a launch request whose `continuation_id` names an existing
+/// session: that continuation when it continues the same source, a conflict
+/// otherwise.
+fn replayed_launch(
+    existing: crate::models::InternalSession,
+    executor: Option<String>,
+    source_session_id: &str,
+    continuation_id: &str,
+) -> Result<(StatusCode, Json<SessionContinuationLaunchResponse>), ServerError> {
+    let Some(executor) =
+        executor.filter(|_| existing.session.continues_from.as_deref() == Some(source_session_id))
+    else {
+        return Err(ServerError::Conflict(format!(
+            "continuation id {continuation_id} already names another session"
+        )));
+    };
+    let status = serde_json::to_value(&existing.session.status)
+        .ok()
+        .and_then(|value| value.as_str().map(str::to_string))
+        .unwrap_or_default();
+    Ok((
+        StatusCode::ACCEPTED,
+        Json(SessionContinuationLaunchResponse {
+            session_id: continuation_id.to_string(),
+            continues_from: source_session_id.to_string(),
+            executor,
+            status,
+        }),
+    ))
+}
+
+fn validate_launch_request(request: &SessionContinuationLaunchRequest) -> Result<(), ServerError> {
+    let bad = |message: String| Err(ServerError::BadRequest(message));
+    let executor_ok = !request.executor.trim().is_empty()
+        && request.executor.len() <= MAX_ID_LEN
+        && !request.executor.contains('/')
+        && !request.executor.chars().any(char::is_control);
+    if !executor_ok {
+        return bad(format!(
+            "executor must be an executor id of 1 to {MAX_ID_LEN} bytes without '/' or control \
+             characters"
+        ));
+    }
+    if !LAUNCH_AGENTS.contains(&request.agent.as_str()) {
+        return bad(format!(
+            "agent '{}' cannot resume an archived session on an executor; use {}",
+            request.agent,
+            LAUNCH_AGENTS.join(" or ")
+        ));
+    }
+    if request.prompt.trim().is_empty() || request.prompt.len() > MAX_PROMPT_LEN {
+        return bad(format!(
+            "prompt must be the resumed agent's turn, 1 to {MAX_PROMPT_LEN} bytes"
+        ));
+    }
+    if let Some(cwd) = request.cwd.as_deref() {
+        if cwd.len() > MAX_TEXT_LEN || cwd.chars().any(char::is_control) || cwd.trim().is_empty() {
+            return bad(format!(
+                "cwd must be 1 to {MAX_TEXT_LEN} bytes without control characters"
+            ));
+        }
+    }
+    if let Some(id) = request.continuation_id.as_deref() {
+        if uuid::Uuid::parse_str(id).is_err() {
+            return bad("continuation_id must be a UUID".to_string());
+        }
+    }
+    Ok(())
+}
+
+/// The team `session_id` belongs to (`None`: organization-level).
+async fn source_team(
+    state: &AppState,
+    org_id: &str,
+    session_id: &str,
+    allow_unscoped: bool,
+) -> Result<Option<TeamId>, ServerError> {
+    let scope = state
+        .session_store
+        .session_team_scope_for_tenant(session_id, org_id, allow_unscoped)
+        .await
+        .map_err(|error| ServerError::Internal(format!("{error:#}")))?;
+    scope
+        .flatten()
+        .map(|team| {
+            TeamId::new(team).map_err(|error| {
+                ServerError::Internal(format!("the source session's team is invalid: {error}"))
+            })
+        })
+        .transpose()
+}
+
+/// The empty-prompt launch parameters of a continuation.
+fn empty_launch_params(session_id: &str) -> TaskLaunchParamsRecord {
+    TaskLaunchParamsRecord {
+        id: 0,
+        session_id: session_id.to_string(),
+        // A registered continuation was not launched from a prompt of Agent
+        // Harbor's; its conversation is its recording.
+        prompt: String::new(),
+        repo_url: None,
+        branch: None,
+        commit: None,
+        delivery: None,
+        instances: None,
+        labels: None,
+        browser_automation: 0,
+        browser_profile: None,
+        chatgpt_username: None,
+        codex_workspace: None,
+    }
+}
+
+/// The served session of a launched continuation, `queued` until its job
+/// dispatches it.
+fn continuation_session(
+    session_id: &str,
+    continues_from: &str,
+    request: &SessionContinuationLaunchRequest,
+) -> crate::models::InternalSession {
+    use ah_rest_api_contract::{
+        AgentChoice, RuntimeConfig, RuntimeType, Session, SessionEvent, SessionLinks,
+        SessionStatus, TaskInfo, VcsInfo, WorkspaceInfo,
+    };
+    let now = chrono::Utc::now();
+    let software = ah_domain_types::AgentSoftware::from_str_flexible(&request.agent)
+        .unwrap_or(ah_domain_types::AgentSoftware::Claude);
+    crate::models::InternalSession {
+        session: Session {
+            id: session_id.to_string(),
+            org_id: None,
+            project_id: None,
+            task: TaskInfo {
+                prompt: request.prompt.clone(),
+                attachments: Default::default(),
+                labels: Default::default(),
+            },
+            agent: AgentChoice {
+                agent: ah_domain_types::AgentSoftwareBuild {
+                    software,
+                    version: "unknown".to_string(),
+                },
+                model: String::new(),
+                count: 1,
+                settings: Default::default(),
+                display_name: None,
+                acp_stdio_launch_command: None,
+                tier: None,
+            },
+            runtime: RuntimeConfig {
+                runtime_type: RuntimeType::Local,
+                devcontainer_path: None,
+                resources: None,
+            },
+            workspace: WorkspaceInfo {
+                snapshot_provider: "in_place".to_string(),
+                snapshot_preference: Vec::new(),
+                mount_path: request.cwd.clone().unwrap_or_else(|| ".".to_string()),
+                host: None,
+                devcontainer_details: None,
+            },
+            vcs: VcsInfo {
+                repo_url: None,
+                branch: None,
+                commit: None,
+            },
+            sandbox: None,
+            llm_provider: None,
+            status: SessionStatus::Queued,
+            created_at: now,
+            updated_at: now,
+            started_at: None,
+            ended_at: None,
+            parent_session_ids: Vec::new(),
+            continues_from: Some(continues_from.to_string()),
+            forked_from: None,
+            agentharborfs_branch_id: None,
+            base_snapshot: None,
+            starting_point_selection: None,
+            starting_point_fallback_reason: None,
+            head_snapshot: None,
+            activity: Default::default(),
+            links: SessionLinks {
+                self_link: format!("/api/v1/sessions/{session_id}"),
+                events: format!("/api/v1/sessions/{session_id}/events"),
+                logs: format!("/api/v1/sessions/{session_id}/logs"),
+            },
+            priority: Default::default(),
+        },
+        logs: Vec::new(),
+        events: vec![SessionEvent::status(
+            SessionStatus::Queued,
+            now.timestamp_millis() as u64,
+        )],
+        observed_timeline: None,
+        output: None,
+        fleet_assignment: None,
+    }
 }
 
 #[cfg(test)]

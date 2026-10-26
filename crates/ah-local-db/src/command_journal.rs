@@ -230,6 +230,35 @@ impl<'a> CommandJournalStore<'a> {
         Ok(())
     }
 
+    /// Claim the side effect of a `received` command: the atomic
+    /// `received → started` transition. Returns `true` for exactly one of any
+    /// number of concurrent deliveries of `command_id`; every other one gets
+    /// `false` and must not run the side effect.
+    ///
+    /// [`begin_or_dedupe`](Self::begin_or_dedupe) answers `Execute` to every
+    /// delivery that reads the entry while it is still `received` (including
+    /// a second delivery racing the first's insert), so it does not by itself
+    /// keep two concurrent deliveries of one non-idempotent command from both
+    /// running it; this conditional update does. Like
+    /// [`mark_started`](Self::mark_started), it commits before the side effect
+    /// runs.
+    pub async fn claim_started(&self, command_id: &str) -> JournalResult<bool> {
+        let now = db_now(self.pool).await?;
+        let sql = portable(
+            self.pool,
+            "UPDATE executor_command_journal SET state = 'started', updated_at = ? \
+             WHERE command_id = ? AND state = 'received'",
+        )
+        .await?;
+        let claimed = sqlx::query(&sql)
+            .bind(&now)
+            .bind(command_id)
+            .execute(self.pool)
+            .await?
+            .rows_affected();
+        Ok(claimed == 1)
+    }
+
     /// Transition to `succeeded` with the stored result (returned on redelivery).
     pub async fn mark_succeeded(
         &self,
@@ -357,6 +386,37 @@ mod tests {
         assert_eq!(
             j.get("c2").await.unwrap().unwrap().state,
             JournalState::OutcomeUnknown
+        );
+    }
+
+    /// Two deliveries that both read the entry as `received` are both told
+    /// `Execute`; the claim lets exactly one of them run the side effect.
+    #[tokio::test]
+    async fn only_one_of_two_racing_deliveries_claims_the_side_effect() {
+        let db = Database::open_in_memory().await.unwrap();
+        let j = CommandJournalStore::new(db.pool());
+        assert_eq!(
+            j.begin_or_dedupe("c4", false).await.unwrap(),
+            DeliveryDecision::Execute
+        );
+        assert_eq!(
+            j.begin_or_dedupe("c4", false).await.unwrap(),
+            DeliveryDecision::Execute,
+            "a second delivery that reads `received` is told Execute too"
+        );
+        assert!(j.claim_started("c4").await.unwrap(), "the first claim wins");
+        assert!(
+            !j.claim_started("c4").await.unwrap(),
+            "the second claim finds it started"
+        );
+        assert!(
+            !j.claim_started("absent").await.unwrap(),
+            "nothing to claim"
+        );
+        j.mark_succeeded("c4", Some("{}")).await.unwrap();
+        assert!(
+            !j.claim_started("c4").await.unwrap(),
+            "a completed command is never claimed again"
         );
     }
 

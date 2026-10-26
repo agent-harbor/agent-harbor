@@ -1679,6 +1679,12 @@ impl Server {
                 "/sessions/:id/continuations",
                 post(handlers::session_continuation::register_continuation),
             )
+            // Fleet-Session-Archive FSA7 — resume a session's archived recording
+            // on one of the caller's enrolled executors.
+            .route(
+                "/sessions/:id/continuations/launch",
+                post(handlers::session_continuation::launch_continuation),
+            )
             // M10 — AHR upstream streaming
             .route(
                 "/sessions/:id/recording/append",
