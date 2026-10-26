@@ -634,7 +634,10 @@ pub fn openapi_schema() -> utoipa::openapi::OpenApi {
             account_limits::AccountLimitsRefreshSkipped,
             account_limits::AccountLimitsRefreshRefused,
             account_limits::AccountLimitsRefreshStarted,
-            account_limits::AccountLimitsRefreshFinished
+            account_limits::AccountLimitsRefreshFinished,
+            account_limits::AccountRefreshAttempt,
+            account_limits::AccountLastRefresh,
+            account_limits::AccountLimitsRefreshRecorded
         ))
     )]
     struct ApiDoc;

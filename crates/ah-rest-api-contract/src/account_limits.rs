@@ -46,6 +46,9 @@ pub const ACCOUNT_LIMITS_REFRESH_STARTED_EVENT: &str = "refresh_started";
 /// SSE event name of a manual refresh that has ended
 /// ([`AccountLimitsRefreshFinished`], milestone AL11).
 pub const ACCOUNT_LIMITS_REFRESH_FINISHED_EVENT: &str = "refresh_finished";
+/// SSE event name of an account's changed refresh record
+/// ([`AccountLimitsRefreshRecorded`], milestone AL26).
+pub const ACCOUNT_LIMITS_REFRESH_RECORDED_EVENT: &str = "refresh_recorded";
 /// SSE event name of the device's synchronization state
 /// ([`AccountLimitsSyncStatus`], milestone AL16): sent after the snapshot
 /// when the daemon synchronizes, and on every change.
@@ -303,6 +306,17 @@ pub struct AccountLimits {
     /// when none runs, and always by a server with no refresh scheduler.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub refreshing: Option<AccountRefreshing>,
+    /// The account's last refresh that called a path (milestone AL26;
+    /// `specs/Account-Limits-Dashboard.md` § "The fallback chain of an
+    /// active refresh"): which path served it, and what the paths before it
+    /// answered. Omitted until a refresh ran in this daemon, and always by
+    /// a server with no refresh scheduler.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_refresh: Option<AccountLastRefresh>,
+    /// The account's most recent refresh that fell back (milestone AL26), in
+    /// the same shape; omitted when none did.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_fallback: Option<AccountLastRefresh>,
 }
 
 /// A refresh of an account in flight (milestone AL25): the stored reading
@@ -906,6 +920,11 @@ pub struct AccountLimitsRefreshStarted {
     /// AL25); omitted on a manual refresh's events.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trigger: Option<String>,
+    /// The collector an unattended run calls (milestone AL26), so that a
+    /// surface can say which path is refreshing; omitted on a manual
+    /// refresh's events, whose path is chosen as it runs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub collector: Option<String>,
 }
 
 /// SSE `refresh_finished`: a manual refresh of `account_id` has ended. Its
@@ -936,6 +955,76 @@ pub struct AccountLimitsRefreshFinished {
     /// AL25); omitted on a manual refresh's events.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trigger: Option<String>,
+}
+
+/// One path an account's refresh tried (milestone AL26;
+/// `specs/Account-Limits-Dashboard.md` § "The fallback chain of an active
+/// refresh", "The record of a refresh"). Identifiers and outcomes only.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct AccountRefreshAttempt {
+    /// The collector (`anthropic.oauth_usage`, `browser_page`, …).
+    pub collector: String,
+    /// The source its readings carry: `provider_api`, `browser_page`,
+    /// `agent_output`, or `proxy_header` (the setup-token probe).
+    pub source: String,
+    /// The call's outcome (`ok`, `error`, `drift`, `throttled`,
+    /// `unsupported`, `signed_out`, `invalid`); for a path passed over, the
+    /// outcome of its last run.
+    pub outcome: String,
+    /// The failure's fixed code (`status_5xx`, `timeout`, `no_usage_scope`,
+    /// …), when it failed. Never a message.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_code: Option<String>,
+    /// `false` for a path passed over because its last run failed and it is
+    /// still backing off or stopped.
+    pub called: bool,
+}
+
+/// The record of an account's refresh (milestone AL26): which paths it
+/// tried, in order, and which one served. Kept in the device daemon's
+/// memory: a restart forgets it, and a server never has one.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct AccountLastRefresh {
+    /// When it ended (Unix milliseconds).
+    pub finished_at_ms: i64,
+    /// What started it ([`refresh_trigger`]).
+    pub trigger: String,
+    /// The path that served the account; absent when none did.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub served_by: Option<String>,
+    /// The source the serving path's readings carry; absent when none
+    /// served.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    /// `ok` when a path served, otherwise the outcome of the last path
+    /// called.
+    pub outcome: String,
+    /// Windows recorded.
+    pub windows: u32,
+    /// A path ran after another path of the chain failed, could not serve
+    /// the account, or was passed over.
+    pub fell_back: bool,
+    /// The paths passed over, then the paths called, in order.
+    pub attempts: Vec<AccountRefreshAttempt>,
+}
+
+/// SSE `refresh_recorded` (milestone AL26): an account's refresh record
+/// changed, after a refresh (scheduled, stale or manual) that called a path.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct AccountLimitsRefreshRecorded {
+    /// The account.
+    pub account_id: String,
+    /// Its last refresh.
+    pub last_refresh: AccountLastRefresh,
+    /// Its most recent refresh that fell back (this one, when it did), if
+    /// any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_fallback: Option<AccountLastRefresh>,
+    /// The server time of the event (Unix milliseconds).
+    pub now_ms: i64,
 }
 
 #[cfg(test)]

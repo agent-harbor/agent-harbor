@@ -92,6 +92,7 @@ wait-out, which today read the merged snapshot.
 | Opt-in breakage telemetry (client wiring)               | ⚠     | AL22 implemented against the client of [Breakage-Ingestion-API.md](Breakage-Ingestion-API.md) (BI5, BI5b): drift detail in every parser, the scheduler into the daemon outbox, the host capture wrapper over the outbox route; the live step is pending                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
 | Fallback exercise                                       | ⚠     | AL23 implemented: `[credentials.account-limits.fallback-exercise]` (`device-class`, `ratio` through the policy floor, `max-per-day`); one seeded Bernoulli draw per successful scheduled refresh, the least recently exercised fallback, its reading compared (`ah_account_limits::exercise::compare`) and discarded; the exercise columns in the collector state, REST `collectors[]`, `ah credentials status <account>` and the WebUI note. The `just` recipe leg and the live step have not run yet                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
 | Staleness-triggered refresh and the setup-token probe   | ⚠     | AL25 (AL-AUTO-REFRESH) implemented: a stale window triggers a refresh through the account's quota-free path with no flag (`auto-refresh`); `anthropic.unified_probe` reads a Claude setup-token account's unified headers from one bounded probe, unattended only where `[credentials.account-limits.probe]` allows it and on `--refresh` always, throttled per account; `refreshing` in REST, the CLI and the WebUI card. The live step is pending                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
+| Fallback chain, refresh record and live WebUI refresh   | ⚠     | AL26 (AL-FALLBACK-TELEMETRY) implemented: an active refresh (a stale turn or an operator's) passes a failed path (transport, throttle, drift) on to the next, in the order usage API, browser page, agent screen, probe (`active_paths`), under every path's own standing, pacing, per-host cap and the probe's bounds; each turn that called a path is recorded in memory as the account's `last_refresh` and `last_fallback` (REST, the SSE `snapshot` and `refresh_recorded`, the view model and the card's line); a fallback the primary's failure caused is handed to `SchedulerBreakage::observe_fallback_taken`, which builds nothing while `REPORT_FALLBACK_TAKEN` is off (no report class); the WebUI marks every refresh live from `refresh_started` and `refresh_finished` and never POSTs one on its own; the long-running proxy's prepared sessions report breakage over the outbox route. The just-recipe leg and the NEEDS-LIVE step remain.                                                                                                                                                          |
 | Electron menu entry and notifications                   | ⚠     | AL21 implemented: "Account limits" in the application menu and the Tier-1 tray (`agent-harbor://account-limits`), and optional notifications for pinned accounts (`gui.accountLimitsNotifications`, `gui.pinnedAccounts`, off by default) from the SSE stream, debounced; its unit and Electron tests pass. The live check has not run yet                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
 
 ## Goals `[status:proposed]`
@@ -2035,16 +2036,14 @@ card shows "Refreshing… (started 12s ago)". Unattended refreshes also emit
 `trigger` set and a `refresh_id` that no POST answered, so a client that
 tracks its own refresh ids ignores them.
 
-**The hook a later milestone extends (AL-FALLBACK-TELEMETRY, not built).**
-The stale turn is one function over the account's ordered active-path chain
-(`AccountLimitsScheduler::stale_turn` and `active_paths`), and every refresh
-reports to one in-memory activity stream (`RefreshActivity`, `started` and
-`finished` with the trigger, the collector, the outcome and whether the turn
-fell back). A later milestone can build the WebUI's live refresh over the SSE
-stream (the events already carry `trigger`), extend the chain on an active
-failure to `provider_api` → `browser_page` → `agent_output` and attach a
-breakage report to every fallback taken (through `SchedulerBreakage`), with
-no change to the trigger, the bounds or the surfaces specified here.
+**The hook AL26 extends.** The stale turn is one function over the
+account's ordered active-path chain (`AccountLimitsScheduler::stale_turn`
+and `active_paths`), and every refresh reports to one in-memory activity
+stream (`RefreshActivity`, `started` and `finished` with the trigger, the
+collector, the outcome and whether the turn fell back). Milestone AL26
+(AL-FALLBACK-TELEMETRY) builds on it with no change to the trigger, the
+bounds or the surfaces specified here: see
+[The fallback chain of an active refresh](#the-fallback-chain-of-an-active-refresh).
 
 **Design linkage (CRED-SEL).** This cadence and the account-selection
 decisions of [Credentials-Management.md](Credentials-Management.md) are one
@@ -2054,6 +2053,139 @@ with no further decision, and the staleness trigger is its cadence. OD-16
 starts the selection modes at `off`, and the probe's production default is
 off for the same reason; OD-3 keeps capture-all off, and the probe records
 only the limit headers through the capture's own parser, never a body.
+
+#### The fallback chain of an active refresh
+
+Serves: AL-AREQ3, AL-AREQ4, AL-AREQ9, AL-AREQ10. Milestone AL26
+(AL-FALLBACK-TELEMETRY), the operator's request of 2026-10-26
+(`issues/2026-10-26-an-active-refresh-stops-at-a-failing-primary-path-and-the-webui-never-sees-a-refresh-begin-or-end.org`).
+
+An **active refresh** is a stale turn (AL25) or an operator's refresh
+(`--refresh`, `refresh-usage`, the WebUI buttons, the refresh POSTs). It
+walks the account's active paths (`active_paths`) in this order:
+
+1. `provider_api`: the quota-free usage API (rank 2);
+2. `browser_page`: the provider's own usage page in the account's Agent
+   Harbor browser profile (rank 4, `browser-enabled`), read and never
+   logged into;
+3. `agent_screen`: the agent's own usage screen (rank 3, source
+   `agent_output`, `agent-screen-enabled`);
+4. the setup-token probe (`anthropic.unified_probe`, rank 5). It spends one
+   minimal request of quota, so it comes last (AL-AREQ11 and its one
+   exception, AL25).
+
+The browser page comes before the agent screen here because the
+operator's expanded-collection design orders them so: the page is what the
+provider itself shows the operator, and the agent screen starts an agent
+process. A scheduled turn (AL10, `refresh-enabled`) and the fallback
+exercise (AL23) keep the rank order (`agent_screen` before
+`browser_page`). Neither is an active refresh, and the exercise's "then the
+cheaper candidate" is stated in rank terms. A scheduled turn whose primary
+failed still reaches the chain within the same tick, because the account's
+stale turn runs after it and passes over the backing-off primary.
+
+**Falling back.** As in AL25, a path that could not serve the account
+passes the turn to the next one (a sign-out, a refused credential,
+`unsupported`, `no_usage_scope`, an expired access token). On an active
+refresh, a path that **failed** passes the turn on too: a transport failure
+(a timeout, a connection error, a 5xx or another status), a throttle or a
+drift. Each failure is recorded first, exactly as for any failed
+collection: the failed path gets its backoff, its `last_outcome`, its
+`last_error_code` and its AL22 breakage judgement. The next path then runs
+under every rule that binds that path:
+
+- its standing (stopped or backing off);
+- its own pacing (the browser's one run per device and 15 minutes per
+  account, the agent screen's 15 minutes per account);
+- the per-host cap, the browser profile lock and the shared throttle state;
+- for the probe, AL25's bounds. Unattended probes need `probe.enabled`,
+  `stale-after` and a run left in `max-per-day`; every probe needs its
+  `min-interval`, the account not excluded and a healthy credential.
+
+In a stale turn the per-host cap of one path ends the turn, as in AL25; an
+operator's refresh goes on to the next path, as in AL11. Nothing is retried
+within the turn, and a failed path is not called again before its backoff
+ends.
+
+A manual refresh walks the same chain. Its POST is accepted when any path
+can run now, the probe included (within its manual bounds) when it supports
+the account. Its `refresh_finished` names the path that ended the refresh.
+When no path served, the outcome is the last transport failure, throttle or
+drift on the chain, as before AL26 when that path was the only one; with
+none, the refusal of AL11 (a sign-out, a refused credential, no collector)
+stands.
+
+**The record of a refresh.** The scheduler keeps two records per account, in
+memory: the account's **last refresh**, and its **last fallback** (the most
+recent refresh that fell back). A record is written when a turn (scheduled,
+stale or manual) called at least one path. It holds:
+
+- `finished_at_ms` and `trigger`;
+- `attempts`, in order. First, every path the turn passed over because its
+  last run failed and it is still backing off or stopped (`called: false`,
+  with that run's outcome). Then every path the turn called, each with its
+  `collector`, its `source` (`provider_api`, `browser_page`, `agent_output`,
+  or `proxy_header` for the probe), its outcome and its error code (a fixed
+  identifier such as `status_5xx`, never a message);
+- `served_by` and `source`: the path that served the account, absent when
+  none did;
+- `outcome`: `ok` when a path served, otherwise the outcome of the last path
+  called;
+- `windows`: how many windows were recorded;
+- `fell_back`: a path ran after another path of the chain failed, could not
+  serve the account, or was passed over.
+
+A restart forgets both records; each path's own outcome stays in
+`collectors[]`. REST serves them as `last_refresh` and `last_fallback` on the
+account (in the list, the one-account route and the SSE `snapshot`). The SSE
+stream sends `refresh_recorded` (`{account_id, last_refresh,
+last_fallback?, now_ms}`) whenever a record is written. Neither record holds
+a value read from a provider, a URL, a message or a token.
+
+**Breakage reports of a fallback taken.** Every failure on the chain is a
+failed collection of its own path, judged by AL22's rules. A drift is
+reported. A persistent HTTP failure is reported under the handoff's rules.
+The excluded outcomes are never reported. A failure of the fallback itself is
+judged the same way, under the fallback's own collection path
+(`browser_page`, `agent_output`).
+
+A fallback taken because the primary **failed** (a drift, a throttle, a
+transport failure, or a refused credential) is also handed to
+`SchedulerBreakage::observe_fallback_taken`. An expired access token does
+not count as such a failure. Report contract v1 has no error class for "a
+fallback was taken", and this campaign adds none, because the classes belong
+to the Breakage Ingestion API's owner. While
+`ah_rest_server::account_limits::breakage::REPORT_FALLBACK_TAKEN` is
+`false`, that hook therefore builds nothing. AL23's disagreements wait behind
+`REPORT_FALLBACK_DISAGREEMENTS` in the same way. The proposed class is
+recorded for the owner in
+`issues/2026-10-24-the-breakage-ingestion-account-limits-handoff-describes-the-collectors-before-al22.org`:
+`fallback_taken`, with the primary's collection path and surface and no
+`changed_fields`.
+
+A random exercise (AL23) is not a fallback taken: it records nothing and is
+judged only for its own failures. The probe has no registered surface, so
+its failures stay unreported (AL25 deviation 4).
+
+**The WebUI refreshes live.** The daemon's stale turn is the WebUI's
+auto-refresh: the page never asks for a refresh on its own. It shows each
+refresh while it runs, and its result when it lands, from the SSE stream:
+
+- `refresh_started` sets the card's "Refreshing… (started 4s ago)"; for
+  unattended runs the event now also carries the `collector`;
+- `refresh_finished` clears it;
+- `window_updated` moves the meters;
+- `refresh_recorded` updates the card's last-refresh line.
+
+A page that opens while a refresh runs reads it from the list's
+`refreshing`.
+
+The page does not POST a refresh of a stale card when the card is viewed. A
+POST is an operator's refresh: it skips rule 5, it may probe a setup-token
+account whatever `probe.enabled` says, and `auto-refresh-after` does not
+bind its paths. A page left open, or several pages, would turn every view
+into unattended calls outside AL25's bounds. Viewing the page therefore
+costs nothing, and the Refresh button stays the explicit way to ask.
 
 #### Never logs in
 
@@ -2360,9 +2492,16 @@ How it is wired (AL22):
   agent's environment), only while the gate is on, and posts the event's
   wire form to `POST /api/v1/breakage-reports/outbox` from a background
   task with a bounded queue (`llm_api_proxy::breakage_outbox`). A refused
-  token stops it; a full queue or an absent daemon drops the event. The
-  long-running proxy's prepared sessions (`/prepare-session`) are not handed
-  the coordinates yet, so they report nothing.
+  token stops it; a full queue or an absent daemon drops the event.
+- The long-running proxy's prepared sessions (`/prepare-session`) get the
+  same coordinates (AL26). A launch that holds the lease (the gate is on)
+  and records limits (its binding has a device id) sends them as the
+  binding's `breakage_outbox` (`llm_api_proxy::breakage_outbox::
+BreakageOutboxCoordinates`, whose `Debug` never prints the token), and
+  the session's recorder reports through the same reporter. The lease stays
+  with the launch, so the daemon revokes the token when the launch ends and
+  the reporter stops; the reporter's poster ends with the session. The proxy
+  runs outside every sandbox, so privacy rule 3 holds.
 
 Privacy rules, which restate the Breakage Ingestion API's non-negotiable
 constraint (BI-AREQ2) in this subsystem's terms:
@@ -2798,6 +2937,17 @@ omitted otherwise, and the offline reading of the CLI never has it.
 the events of unattended refreshes. `refresh_finished` of a probe names the
 collector `anthropic.unified_probe`.
 
+From AL26 ([The fallback chain of an active
+refresh](#the-fallback-chain-of-an-active-refresh)) an account a refresh of
+this daemon reached also carries `last_refresh` and, when one fell back,
+`last_fallback`: `{finished_at_ms, trigger, served_by?, source?, outcome,
+windows, fell_back, attempts: [{collector, source, outcome, error_code?,
+called}]}`, in the list, the one-account route and the SSE `snapshot`; a
+server never has them. `refresh_started` of an unattended run also names
+its `collector`, and the stream sends `refresh_recorded` (`{account_id,
+last_refresh, last_fallback?, now_ms}`) after every refresh that called a
+path (after its `refresh_finished`, for an operator's refresh).
+
 `account_id` is percent-encoded in paths (`claude%3Awork-a`).
 
 **Change detection for SSE.** The proxy writes observations straight into
@@ -3215,7 +3365,12 @@ The page shows:
     problem shows as a note, for example "Collector needs update (drift)"
     or "Backoff until 14:20 (provider throttled)". While a refresh is in
     flight (AL25, the account's `refreshing`) the card notes "Refreshing…
-    (started 12s ago)". A setup-token card notes that an OAuth login is
+    (started 12s ago)". From AL26 the mark follows the stream (it
+    appears on `refresh_started` and goes on `refresh_finished`, for the
+    daemon's own refreshes too), and a line names the path that served the
+    last refresh and, when it fell back, what the paths before it answered
+    ("Last refresh 2m ago via browser, after provider API: error
+    (status_5xx)"), with a second line for an earlier fallback. A setup-token card notes that an OAuth login is
     refreshed for free, and that this one is read by a bounded probe.
   - **Availability**: "Available now", "Available in 22m", "No data yet"
     (a provider with a readable source, nothing observed yet; AL4b) or
@@ -3635,7 +3790,7 @@ token>`. The collector sends the stored GitHub token as `Bearer`,
 
 ## Planned Changes
 
-All of this document is planned work. Milestones AL1-AL25 in
+All of this document is planned work. Milestones AL1-AL26 in
 [2026-10-21-Account-Limits-Dashboard.milestones.org](../milestones/2026-10-21-Account-Limits-Dashboard.milestones.org)
 implement it in dependency order. A read-only dashboard lands first, and
 the collectors follow:
@@ -3668,8 +3823,11 @@ the collectors follow:
    within its bounds, on `--refresh` always), and every surface marks a
    refresh in flight; see
    [Staleness-triggered refresh](#staleness-triggered-refresh-and-the-setup-token-probe).
-   AL-FALLBACK-TELEMETRY (live refresh in the WebUI, the fallback chain on
-   an active failure, a breakage report per fallback) extends its hook later.
+   AL26 (AL-FALLBACK-TELEMETRY, operator request 2026-10-26) extends its
+   hook: the fallback chain of an active refresh, the refresh record, the
+   WebUI's live refresh, a breakage hand-over per fallback taken, and
+   breakage reports from the proxy's prepared sessions; see
+   [The fallback chain of an active refresh](#the-fallback-chain-of-an-active-refresh).
 7. **Deferrable (AL18, AL19b, AL20, AL21).** History retention tiers and
    `--history` (AL18), the passive agent limit messages (AL19b), the
    DeepSeek, Kimi and Z.ai collectors (AL20), and the Electron menu entry

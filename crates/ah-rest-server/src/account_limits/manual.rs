@@ -30,15 +30,16 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, RwLock};
 
 use ah_rest_api_contract::{
-    AccountLimitsRefreshAccepted, AccountLimitsRefreshFinished, AccountLimitsRefreshRefused,
-    AccountLimitsRefreshRequest, AccountLimitsRefreshSkipped, AccountLimitsRefreshStarted,
+    AccountLastRefresh, AccountLimitsRefreshAccepted, AccountLimitsRefreshFinished,
+    AccountLimitsRefreshRecorded, AccountLimitsRefreshRefused, AccountLimitsRefreshRequest,
+    AccountLimitsRefreshSkipped, AccountLimitsRefreshStarted, AccountRefreshAttempt,
     AccountRefreshing, refresh_trigger,
 };
 use tokio::sync::broadcast;
 
 use super::scheduler::{
-    AccountLimitsScheduler, ManualRefreshOutcome, PreparedRefresh, RefreshActivity, RefreshRefusal,
-    RefreshTrigger,
+    AccountLimitsScheduler, LastRefresh, ManualRefreshOutcome, PreparedRefresh, RefreshActivity,
+    RefreshRefusal, RefreshTrigger,
 };
 
 /// The `refresh_id` of an unattended refresh's events (milestone AL25): no
@@ -60,6 +61,9 @@ pub enum RefreshEvent {
     Started(AccountLimitsRefreshStarted),
     /// `refresh_finished`.
     Finished(AccountLimitsRefreshFinished),
+    /// `refresh_recorded` (milestone AL26): an account's refresh record
+    /// changed.
+    Recorded(AccountLimitsRefreshRecorded),
 }
 
 /// Why a refresh POST started nothing.
@@ -192,6 +196,30 @@ impl ManualRefresh {
         refreshing
     }
 
+    /// Every account's last refresh and last fallback (milestone AL26; spec
+    /// § "The fallback chain of an active refresh"), what REST serves as its
+    /// `last_refresh` and `last_fallback`. Empty without a scheduler.
+    pub fn refresh_records(
+        &self,
+    ) -> HashMap<String, (AccountLastRefresh, Option<AccountLastRefresh>)> {
+        let Some(scheduler) = self.scheduler() else {
+            return HashMap::new();
+        };
+        scheduler
+            .refresh_records()
+            .into_iter()
+            .map(|(account_id, (last, fallback))| {
+                (
+                    account_id,
+                    (
+                        last_refresh_view(&last),
+                        fallback.as_ref().map(last_refresh_view),
+                    ),
+                )
+            })
+            .collect()
+    }
+
     /// Forward the scheduler's unattended runs (a stale reading's, a due
     /// collection's) to the SSE stream as `refresh_started` and
     /// `refresh_finished` with `trigger` set (milestone AL25). A manual run
@@ -222,7 +250,21 @@ impl ManualRefresh {
                             account_id: run.account_id,
                             now_ms: run.started_at_ms,
                             trigger: Some(run.trigger.as_str().to_string()),
+                            collector: Some(run.collector.to_string()),
                         })
+                    }
+                    // A manual turn's record follows its POST's own
+                    // `refresh_finished` (`spawn_run`), so that the two
+                    // events of one refresh keep their order.
+                    RefreshActivity::Recorded {
+                        last_refresh,
+                        last_fallback,
+                    } if last_refresh.trigger != RefreshTrigger::Manual => {
+                        RefreshEvent::Recorded(recorded_event(
+                            &last_refresh,
+                            last_fallback.as_ref(),
+                            last_refresh.finished_at_ms,
+                        ))
                     }
                     RefreshActivity::Finished {
                         activity_id,
@@ -389,11 +431,13 @@ impl ManualRefresh {
             };
             for prepared in prepared {
                 let account_id = prepared.account_id().to_string();
+                let started_ms = scheduler.now_ms();
                 this.emit(RefreshEvent::Started(AccountLimitsRefreshStarted {
                     refresh_id: refresh_id.clone(),
                     account_id: account_id.clone(),
-                    now_ms: scheduler.now_ms(),
+                    now_ms: started_ms,
                     trigger: None,
+                    collector: None,
                 }));
                 let outcome = scheduler.run_refresh(prepared).await;
                 // Released before the event, so a client that POSTs again on
@@ -405,6 +449,17 @@ impl ManualRefresh {
                     &outcome,
                     scheduler.now_ms(),
                 )));
+                // Then the record this refresh wrote, when it called a path
+                // (milestone AL26; the forwarder skips manual records).
+                if let Some((last, fallback)) = scheduler.refresh_records().remove(&account_id) {
+                    if last.trigger == RefreshTrigger::Manual && last.finished_at_ms >= started_ms {
+                        this.emit(RefreshEvent::Recorded(recorded_event(
+                            &last,
+                            fallback.as_ref(),
+                            scheduler.now_ms(),
+                        )));
+                    }
+                }
             }
         });
     }
@@ -462,5 +517,44 @@ fn finished(
         detail,
         now_ms,
         trigger: None,
+    }
+}
+
+/// The wire form of a refresh record (milestone AL26): identifiers,
+/// outcomes and counts only.
+pub fn last_refresh_view(record: &LastRefresh) -> AccountLastRefresh {
+    AccountLastRefresh {
+        finished_at_ms: record.finished_at_ms,
+        trigger: record.trigger.as_str().to_string(),
+        served_by: record.served_by.map(str::to_string),
+        source: record.served().map(|attempt| attempt.source.as_str().to_string()),
+        outcome: record.outcome().to_string(),
+        windows: u32::try_from(record.windows).unwrap_or(u32::MAX),
+        fell_back: record.fell_back(),
+        attempts: record
+            .attempts
+            .iter()
+            .map(|attempt| AccountRefreshAttempt {
+                collector: attempt.collector.to_string(),
+                source: attempt.source.as_str().to_string(),
+                outcome: attempt.outcome.to_string(),
+                error_code: attempt.error_code.clone(),
+                called: attempt.called,
+            })
+            .collect(),
+    }
+}
+
+/// The `refresh_recorded` event of `last` (and the account's last fallback).
+fn recorded_event(
+    last: &LastRefresh,
+    last_fallback: Option<&LastRefresh>,
+    now_ms: i64,
+) -> AccountLimitsRefreshRecorded {
+    AccountLimitsRefreshRecorded {
+        account_id: last.account_id.clone(),
+        last_refresh: last_refresh_view(last),
+        last_fallback: last_fallback.map(last_refresh_view),
+        now_ms,
     }
 }

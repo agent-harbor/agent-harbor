@@ -5469,6 +5469,14 @@ windows, until_ms?, detail?, now_ms}`; `outcome` is `ok` or why no reading
   `no_collector` (no collector supports the account), `credential_unavailable`
   (`detail` `credential_encrypted`, `credential_missing`, …). `404` for an
   account not in the registry; `503` on a server, which runs no scheduler.
+  The refresh walks the account's fallback chain (AL26: the usage API, the
+  browser page, the agent screen, then the setup-token probe): a path that
+  failed or could not serve passes it to the next, and `refresh_finished`
+  names the path that ended it. After it, `refresh_recorded`
+  (`{account_id, last_refresh, last_fallback?, now_ms}`) carries the
+  account's refresh record, which the list, the one-account route and the
+  `snapshot` also serve as `last_refresh` and `last_fallback`
+  (Account-Limits-Dashboard.md § "The fallback chain of an active refresh").
 - `POST /api/v1/account-limits/refresh` (AL11) → the same for every registry
   account, under the same pacing: always `202` `{ "refresh_id", "accounts",
 "skipped": [{account_id, reason, until_ms?, detail?}] }`.

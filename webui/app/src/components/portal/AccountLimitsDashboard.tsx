@@ -458,6 +458,30 @@ function AccountCard(props: {
           </p>
         )}
       </Show>
+      {/* AL26: which path served the last refresh, and the last fallback. */}
+      <Show when={props.card.lastRefresh}>
+        {record => (
+          <p
+            class={`text-[11px] ${record().tone === 'ok' ? 'text-muted' : 'text-status-warning'}`}
+            data-testid={`account-limits-last-refresh-${testId()}`}
+            data-source={record().source ?? undefined}
+            data-fell-back={record().fellBack ? 'true' : undefined}
+          >
+            {record().text}
+          </p>
+        )}
+      </Show>
+      <Show when={props.card.lastFallback}>
+        {record => (
+          <p
+            class="text-[11px] text-muted"
+            data-testid={`account-limits-last-fallback-${testId()}`}
+            data-source={record().source ?? undefined}
+          >
+            {record().text}
+          </p>
+        )}
+      </Show>
 
       <For each={props.card.collectorNotes}>
         {note => (

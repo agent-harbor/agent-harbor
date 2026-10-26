@@ -15017,7 +15017,7 @@ async fn proxy_session_binding_carries_this_devices_id_for_limit_recording() {
     let wire = serde_json::to_value(&binding).expect("the binding serializes");
     assert_eq!(wire["device_id"], serde_json::json!(expected));
     let decoded: llm_api_proxy::rate_limit_wait::SessionAccountBinding =
-        serde_json::from_value(wire).expect("the proxy decodes the binding");
+        serde_json::from_value(wire.clone()).expect("the proxy decodes the binding");
     assert_eq!(decoded.device_id.as_deref(), Some(expected.as_str()));
 
     // The id is stable: a second launch of this device stamps the same id.
@@ -15025,6 +15025,105 @@ async fn proxy_session_binding_carries_this_devices_id_for_limit_recording() {
         .proxy_session_account_binding(&materials, &resolved, None)
         .expect("a stored-account launch has a binding");
     assert_eq!(again.device_id, binding.device_id);
+
+    // AL26: without a breakage outbox lease (the consent gate is off) the
+    // binding carries no outbox coordinates.
+    assert_eq!(binding.breakage_outbox, None);
+    assert!(wire.get("breakage_outbox").is_none(), "{wire}");
+}
+
+/// Account Limits Dashboard AL26 (closes AL22's deviation 4): a launch that
+/// holds a breakage outbox lease (the consent gate is on) hands its
+/// prepared proxy session the lease's coordinates in the `/prepare-session`
+/// binding, only when the session records limits (a device id); the token is
+/// not printed by the binding's `Debug`, and the proxy decodes it. A launch
+/// the daemon registry does not track (no device id) gets none, lease or
+/// not. All values are invented.
+///
+/// @tag ah-cli
+/// @tag unit
+#[tokio::test]
+#[serial_test::serial(env, custom_llm_api_env)]
+async fn test_al26_the_prepared_session_binding_carries_the_breakage_outbox_only_with_a_recorder() {
+    let _env = crate::test_env::EnvSnapshot::take();
+    use super::super::account_resolution::ResolvedCredentials;
+
+    const TOKEN: &str = "invented-al26-gui-token-6b1f";
+    let _log = create_test_log("proxy-binding-breakage-outbox");
+    let temp_dir = tempfile::TempDir::new().expect("temp AH_HOME should be created");
+    let _ah_home = EnvVarGuard::set_path("AH_HOME", temp_dir.path());
+    let account = ah_credentials::Account::new(
+        "al26-device".to_string(),
+        ah_credentials::AgentSoftware::Codex,
+    );
+    ah_credentials::storage::write_account_credentials(
+        &ah_credentials::CredentialsConfig::default(),
+        &account,
+        &serde_json::json!({ "OPENAI_API_KEY": "sk-invented-al26-device-fixture" }),
+        None,
+        None,
+    )
+    .await
+    .expect("stored account credentials should be written");
+
+    #[derive(Parser)]
+    struct Wrapper {
+        #[command(flatten)]
+        args: AgentStartArgs,
+    }
+    let mut args = Wrapper::parse_from([
+        "cmd",
+        "--agent",
+        "codex",
+        "--account",
+        "al26-device",
+        "--prompt",
+        "hello",
+        "--non-interactive",
+    ])
+    .args;
+    let resolved = ResolvedCredentials::Account(Box::new(account));
+    let materials = args
+        .proxy_credential_materials(&ah_agents::codex(), AgentSoftware::Codex, &resolved, None)
+        .await
+        .expect("proxy materials of the stored account");
+    args.launch_affinity.breakage_outbox_lease = Some(
+        crate::breakage_reports_cmd::BreakageOutboxLease::fixture("http://127.0.0.1:4711", TOKEN),
+    );
+
+    // Untracked: no device id, so no recorder and no coordinates.
+    let untracked = args
+        .proxy_session_account_binding(&materials, &resolved, None)
+        .expect("a stored-account launch has a binding");
+    assert_eq!(untracked.device_id, None);
+    assert_eq!(untracked.breakage_outbox, None);
+
+    args.launch_affinity.registry = Some(SessionRegistryRef {
+        database: temp_dir.path().join("daemon.sqlite"),
+        session_id: "ses-al26-device-fixture".to_string(),
+    });
+    let binding = args
+        .proxy_session_account_binding(&materials, &resolved, None)
+        .expect("a stored-account launch has a binding");
+    assert!(binding.device_id.is_some());
+    let coordinates = binding.breakage_outbox.clone().expect("the lease's coordinates");
+    assert_eq!(coordinates.base_url, "http://127.0.0.1:4711");
+    assert_eq!(coordinates.token, TOKEN);
+    assert!(
+        !format!("{binding:?}").contains(TOKEN),
+        "the binding's Debug never prints the token"
+    );
+    let wire = serde_json::to_value(&binding).expect("the binding serializes");
+    let decoded: llm_api_proxy::rate_limit_wait::SessionAccountBinding =
+        serde_json::from_value(wire).expect("the proxy decodes the binding");
+    assert_eq!(decoded.breakage_outbox, Some(coordinates));
+
+    // Negative control: no lease (the gate is off), no coordinates.
+    args.launch_affinity.breakage_outbox_lease = None;
+    let binding = args
+        .proxy_session_account_binding(&materials, &resolved, None)
+        .expect("a stored-account launch has a binding");
+    assert_eq!(binding.breakage_outbox, None);
 }
 
 /// Account Limits Dashboard AL2b: the account the capture wrapper's limit

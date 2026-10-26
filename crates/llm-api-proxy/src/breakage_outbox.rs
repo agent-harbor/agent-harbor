@@ -54,6 +54,52 @@ pub const BREAKAGE_OUTBOX_URL_ENV: &str = "AH_BREAKAGE_OUTBOX_URL";
 /// Credential material: it never reaches argv, a log or the agent.
 pub const BREAKAGE_OUTBOX_TOKEN_ENV: &str = "AH_BREAKAGE_OUTBOX_TOKEN";
 
+/// The daemon outbox coordinates a launcher hands a **prepared session** of
+/// the long-running proxy (`/prepare-session`'s `session_account_binding`,
+/// milestone AL26; spec § Collector health, "Breakage telemetry", "How it
+/// is wired"): the daemon's REST base URL and the connection-bound GUI token
+/// the launch holds, the same pair a capture wrapper on the host receives
+/// in its environment ([`BREAKAGE_OUTBOX_URL_ENV`],
+/// [`BREAKAGE_OUTBOX_TOKEN_ENV`]). Sent only while the consent gate is on.
+///
+/// The token is credential material: `Debug` never prints it, and the
+/// proxy keeps it only inside the session's [`DaemonOutboxHttp`].
+#[derive(Clone, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+pub struct BreakageOutboxCoordinates {
+    /// The daemon's REST base URL (`http://127.0.0.1:<port>`).
+    pub base_url: String,
+    /// The GUI token the outbox route admits.
+    pub token: String,
+}
+
+impl fmt::Debug for BreakageOutboxCoordinates {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("BreakageOutboxCoordinates")
+            .field("base_url", &self.base_url)
+            .field("token", &"<redacted>")
+            .finish()
+    }
+}
+
+impl BreakageOutboxCoordinates {
+    /// The reporter of these coordinates, spawned on the current runtime;
+    /// `None` (and a debug line, never the token) when they are unusable
+    /// (not loopback `http://`, an empty token) or no runtime runs.
+    pub fn reporter(&self) -> Option<Arc<dyn BreakageSubmitter>> {
+        match DaemonOutboxHttp::new(&self.base_url, self.token.clone()) {
+            Ok(client) => DaemonOutboxReporter::spawn(Arc::new(client))
+                .map(|reporter| reporter as Arc<dyn BreakageSubmitter>),
+            Err(error) => {
+                debug!(
+                    error = %format!("{error:#}"),
+                    "breakage reports: the outbox coordinates are unusable; reporting nothing"
+                );
+                None
+            }
+        }
+    }
+}
+
 /// How many events wait for the poster at most; more are dropped.
 pub const QUEUE_CAPACITY: usize = 16;
 

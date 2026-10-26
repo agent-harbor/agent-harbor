@@ -8485,6 +8485,17 @@ impl AgentStartArgs {
         // Handle LLM API proxy configuration. In remote mode the flag names
         // the remote proxy (decision Q5), which `remote_llm_proxy` serves.
         if let (Some(proxy_url), None) = (&self.llm_api_proxy_url, &self.remote_llm_proxy) {
+            // Account Limits Dashboard AL26: the prepared session's limit
+            // recorder reports breakage over the daemon's outbox route while
+            // reporting is on, with this launch's connection-bound GUI token
+            // (the lease a capture wrapper on the host uses, AL22). Only a
+            // launch that records limits (a registry account) asks for one.
+            if self.launch_affinity.breakage_outbox_lease.is_none()
+                && self.launch_affinity.registry.is_some()
+            {
+                self.launch_affinity.breakage_outbox_lease =
+                    crate::breakage_reports_cmd::breakage_outbox_lease_for_launch().await;
+            }
             let session_api_key = Self::prepare_proxy_session_for_launch_with(
                 agent_software,
                 &config,
@@ -10301,6 +10312,12 @@ impl AgentStartArgs {
             Some(registry) => Some(registry.database.clone()),
             None => self.launch_affinity.daemon_database.clone().filter(|path| path.is_file()),
         };
+        // AL26: the breakage outbox only with a recorder (a device id), and
+        // only while the consent gate is on (the lease exists only then).
+        let breakage_outbox = device_id
+            .as_ref()
+            .and(self.launch_affinity.breakage_outbox_lease.as_ref())
+            .map(crate::breakage_reports_cmd::BreakageOutboxLease::coordinates);
         Some(llm_api_proxy::rate_limit_wait::SessionAccountBinding {
             session_id: registry.as_ref().map(|registry| registry.session_id.clone()),
             database,
@@ -10328,6 +10345,7 @@ impl AgentStartArgs {
                 .as_ref()
                 .map(|affinity| affinity.governing_data_sources.clone())
                 .unwrap_or_default(),
+            breakage_outbox,
         })
     }
 

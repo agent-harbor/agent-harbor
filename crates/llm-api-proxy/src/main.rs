@@ -2091,24 +2091,14 @@ fn breakage_reporter(
     env: &impl Fn(&str) -> Option<String>,
 ) -> Option<std::sync::Arc<dyn llm_api_proxy::breakage_outbox::BreakageSubmitter>> {
     use llm_api_proxy::breakage_outbox::{
-        BREAKAGE_OUTBOX_TOKEN_ENV, BREAKAGE_OUTBOX_URL_ENV, DaemonOutboxHttp, DaemonOutboxReporter,
+        BREAKAGE_OUTBOX_TOKEN_ENV, BREAKAGE_OUTBOX_URL_ENV, BreakageOutboxCoordinates,
     };
-    let (Some(url), Some(token)) = (env(BREAKAGE_OUTBOX_URL_ENV), env(BREAKAGE_OUTBOX_TOKEN_ENV))
+    let (Some(base_url), Some(token)) =
+        (env(BREAKAGE_OUTBOX_URL_ENV), env(BREAKAGE_OUTBOX_TOKEN_ENV))
     else {
         return None;
     };
-    match DaemonOutboxHttp::new(&url, token) {
-        Ok(client) => DaemonOutboxReporter::spawn(std::sync::Arc::new(client)).map(|reporter| {
-            reporter as std::sync::Arc<dyn llm_api_proxy::breakage_outbox::BreakageSubmitter>
-        }),
-        Err(error) => {
-            tracing::debug!(
-                error = %format!("{error:#}"),
-                "breakage reports: the outbox coordinates are unusable; reporting nothing"
-            );
-            None
-        }
-    }
+    BreakageOutboxCoordinates { base_url, token }.reporter()
 }
 
 /// Run the credential broker process (TPWI **M20**).

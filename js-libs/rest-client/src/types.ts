@@ -8149,6 +8149,14 @@ export interface AccountLimits {
    * at once and this says a newer one is being read. Absent when none runs.
    */
   refreshing?: AccountRefreshing;
+  /**
+   * The account's last refresh that called a path (AL26; spec § "The fallback
+   * chain of an active refresh"): which path served it and what the paths
+   * before it answered. Absent until one ran in this daemon, and on a server.
+   */
+  last_refresh?: AccountLastRefresh;
+  /** The account's most recent refresh that fell back (AL26), when one did. */
+  last_fallback?: AccountLastRefresh;
 }
 
 /** A refresh in flight (AL25; spec § "In-flight refreshes"). */
@@ -8159,6 +8167,39 @@ export interface AccountRefreshing {
   collector?: string;
   /** `scheduled`, `stale` or `manual`. */
   trigger: 'scheduled' | 'stale' | 'manual' | (string & {});
+}
+
+/** One path an account's refresh tried (AL26). Identifiers and outcomes only. */
+export interface AccountRefreshAttempt {
+  /** The collector (`anthropic.oauth_usage`, `browser_page`, …). */
+  collector: string;
+  /** `provider_api`, `browser_page`, `agent_output`, or `proxy_header` (the setup-token probe). */
+  source: string;
+  /** `ok`, `error`, `drift`, `throttled`, `unsupported`, `signed_out` or `invalid`. */
+  outcome: string;
+  /** The failure's fixed code (`status_5xx`, `timeout`, …); never a message. */
+  error_code?: string;
+  /** False for a path passed over because its last run failed and it is backing off or stopped. */
+  called: boolean;
+}
+
+/** The record of an account's refresh (AL26). */
+export interface AccountLastRefresh {
+  /** When it ended (Unix ms). */
+  finished_at_ms: number;
+  /** `scheduled`, `stale` or `manual`. */
+  trigger: 'scheduled' | 'stale' | 'manual' | (string & {});
+  /** The path that served the account; absent when none did. */
+  served_by?: string;
+  /** The source the serving path's readings carry. */
+  source?: string;
+  /** `ok` when a path served, otherwise the last path's outcome. */
+  outcome: string;
+  windows: number;
+  /** A path ran after another path failed, could not serve, or was passed over. */
+  fell_back: boolean;
+  /** The paths passed over, then the paths called, in order. */
+  attempts: AccountRefreshAttempt[];
 }
 
 /**
@@ -8354,6 +8395,8 @@ export interface AccountLimitsRefreshStarted {
   now_ms: number;
   /** Set on an unattended refresh's events (AL25): `scheduled` or `stale`. */
   trigger?: string;
+  /** The collector an unattended run calls (AL26); absent on a manual refresh's events. */
+  collector?: string;
 }
 
 /** SSE `refresh_finished` (AL11). */
@@ -8371,6 +8414,14 @@ export interface AccountLimitsRefreshFinished {
   trigger?: string;
 }
 
+/** SSE `refresh_recorded` (AL26): an account's refresh record changed. */
+export interface AccountLimitsRefreshRecorded {
+  account_id: string;
+  last_refresh: AccountLastRefresh;
+  last_fallback?: AccountLastRefresh;
+  now_ms: number;
+}
+
 /** One event of `GET /api/v1/account-limits/events`. */
 export type AccountLimitsEvent =
   | { type: 'snapshot'; data: AccountLimitsList }
@@ -8378,6 +8429,7 @@ export type AccountLimitsEvent =
   | { type: 'credentials_updated'; data: AccountCredentialsUpdated }
   | { type: 'refresh_started'; data: AccountLimitsRefreshStarted }
   | { type: 'refresh_finished'; data: AccountLimitsRefreshFinished }
+  | { type: 'refresh_recorded'; data: AccountLimitsRefreshRecorded }
   | { type: 'sync_status'; data: AccountLimitsSyncStatus };
 
 /**

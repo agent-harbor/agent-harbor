@@ -414,3 +414,114 @@ async fn test_al22_proxy_with_reporting_off_builds_and_posts_nothing() {
     assert_eq!(daemon.open_keys(), 0);
     assert!(daemon.reports_after_the_hour().is_empty());
 }
+
+/// Milestone AL26 (closes AL22's deviation 4; spec § Collector health,
+/// "Breakage telemetry", "How it is wired"): a prepared session of the
+/// long-running proxy whose `/prepare-session` binding carries the daemon's
+/// outbox coordinates reports its recorder's drift over the outbox route,
+/// exactly as a capture wrapper on the host does: two rejected header values
+/// reach the daemon's outbox as two validated `proxy_header` reports, with
+/// no marker. The coordinates' token never appears in the binding's `Debug`.
+/// Negative control: a session prepared without the coordinates (the gate
+/// was off, so the launcher sent none) records but reports nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_al26_a_prepared_session_reports_breakage_over_the_outbox_route() {
+    use llm_api_proxy::breakage_outbox::BreakageOutboxCoordinates;
+    use llm_api_proxy::proxy::{ExtendedProviderDefinition, ProviderDefinition};
+    use llm_api_proxy::rate_limit_wait::{RateLimitWaitSettings, SessionAccountBinding};
+    use llm_api_proxy::{LlmApiProxy, ProxyConfig};
+
+    let daemon = Daemon::start(json!({"enabled": true, "dry-run": true})).await;
+    let proxy = LlmApiProxy::new(ProxyConfig::default()).await.expect("proxy");
+    let token = daemon.ui_auth.mint(UiCredentialKind::GuiToken).expect("a GUI token");
+    for (api_key, coordinates) in [
+        (
+            "sk-session-al26-reporting",
+            Some(BreakageOutboxCoordinates {
+                base_url: daemon.base.clone(),
+                token: token.clone(),
+            }),
+        ),
+        ("sk-session-al26-silent", None),
+    ] {
+        proxy
+            .prepare_session_extended(
+                api_key.to_string(),
+                vec![ExtendedProviderDefinition {
+                    provider: ProviderDefinition {
+                        name: "anthropic".into(),
+                        base_url: "http://127.0.0.1:9".into(),
+                        headers: std::collections::HashMap::new(),
+                        auth_mode: Default::default(),
+                        browser_backend: None,
+                    },
+                    alternate_credentials: vec![],
+                    dynamic_credential_source: None,
+                }],
+                vec![],
+                "anthropic".into(),
+                false,
+            )
+            .await
+            .expect("prepare the session");
+        let binding = SessionAccountBinding {
+            database: Some(daemon.dir.path().join("daemon.sqlite")),
+            associated_account: Some("work-a".to_string()),
+            provider: Some("anthropic".to_string()),
+            device_id: Some("dev-al26-proxy".to_string()),
+            breakage_outbox: coordinates,
+            ..SessionAccountBinding::default()
+        };
+        assert!(
+            !format!("{binding:?}").contains(&token),
+            "the binding's Debug never prints the token"
+        );
+        proxy
+            .configure_session_rate_limits(
+                api_key,
+                &RateLimitWaitSettings {
+                    wait_out_session_limit_up_to_secs: Some(15 * 60),
+                    agent: Some(AgentSoftware::Claude),
+                },
+                Some(binding),
+            )
+            .await
+            .expect("configure the session");
+    }
+
+    // The silent session records (it has a recorder) but reports nothing.
+    let silent = proxy
+        .session_limit_recorder("sk-session-al26-silent")
+        .await
+        .expect("a recorder");
+    assert!(!silent.reports_breakage());
+    silent.record_response("work-a", None, drifted_headers());
+
+    let recorder = proxy
+        .session_limit_recorder("sk-session-al26-reporting")
+        .await
+        .expect("a recorder");
+    assert!(recorder.reports_breakage(), "the session reports breakage");
+    recorder.record_response("work-a", None, drifted_headers());
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    while daemon.open_keys() < 2 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "{} of 2 events reached the outbox",
+            daemon.open_keys()
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(daemon.open_keys(), 2, "the silent session added none");
+    let reports = daemon.reports_after_the_hour();
+    assert_eq!(reports.len(), 2, "{reports:#?}");
+    for report in &reports {
+        assert_eq!(report["collection_path"], "proxy_header");
+        assert_eq!(report["surface"], "anthropic.ratelimit_unified_headers");
+        let text = report.to_string();
+        for marker in MARKERS {
+            assert!(!text.contains(marker), "{marker} in {text}");
+        }
+    }
+}

@@ -204,6 +204,13 @@ pub struct SessionAccountBinding {
     /// after launch adds to it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub governing_data_sources: Vec<ah_domain_types::DataSourceGovernance>,
+    /// Account Limits Dashboard AL26: where the session's limit recorder
+    /// reports breakage (the daemon's outbox route and the launch's GUI
+    /// token), handed over only while the operator's consent gate is on and
+    /// only with a recorder (`device_id`). Without it the session reports
+    /// nothing, as before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub breakage_outbox: Option<crate::breakage_outbox::BreakageOutboxCoordinates>,
 }
 
 impl SessionAccountBinding {

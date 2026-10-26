@@ -2746,6 +2746,8 @@ mod tests {
             no_limit_source: false,
             credential_summary: None,
             refreshing: None,
+            last_refresh: None,
+            last_fallback: None,
         }
     }
 
