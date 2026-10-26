@@ -883,7 +883,14 @@ llm-api-proxy serve-remote rotate-ca --state-dir DIR --public-name NAME...
   and the CA fingerprint, and no key file is written. There is no option to
   choose a key file. A Linux host without a Secret Service falls back to
   `ca-key.pem` (`0600`) automatically, with a warning at every start, and
-  `ah health --proxy-state-dir` reports it; macOS never falls back. A
+  `ah health --proxy-state-dir` reports it; macOS never falls back. When
+  the service manager starts it with the encrypted credential
+  `agent-harbor.llm-proxy-ca-key` (`LoadCredentialEncrypted=`, decision
+  Q62, [Remote-LLM-Proxy-Trust.md § A headless Linux proxy host](Remote-LLM-Proxy-Trust.md#a-headless-linux-proxy-host)),
+  it reads the key from `$CREDENTIALS_DIRECTORY` before the store and the
+  file, never writes it, and refuses a credential that others can read. At
+  every start and CA reload it logs where the key came from and records it
+  in `ca-key-source.json` (no secret) for `ah health`. A
   `ca-key.pem` left by an earlier version
   keeps working, with a warning naming `ah health fix-proxy-trust`, the only
   thing that moves it. The CA is name-constrained to the

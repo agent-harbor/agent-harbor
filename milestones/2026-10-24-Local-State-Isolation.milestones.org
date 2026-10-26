@@ -343,7 +343,7 @@
 
 ** DBISO-M7: Exact embedding
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on:
    :complexity: small
    :END:
@@ -352,17 +352,18 @@
     DBISO-AREQ11, per [[file:../specs/Database-Promotion-Gates.md][Database-Promotion-Gates.md § Rules]] rule 4.
 
 *** Deliverables
-    - [ ] =build.rs= in every crate that embeds migrations, tracking each root and compiling the set digest.
+    - [X] =build.rs= in every crate that embeds migrations, tracking each root and compiling the set digest. (=crates/ah-local-db/build.rs= for =migrations= and =migrations/postgres=; =crates/ah-notification-routing/build.rs=, whose =include_str!= list =store::MIGRATION_FILES= must equal the tree; =platform/crates/ah-billing/build.rs= and =platform/crates/ah-breakage-ingest/build.rs=. Shared code: =crates/ah-db-migrations/src/embedded_set.rs= (the digest definition, added to rule 4 of the spec) and =src/build_script.rs=, used as a build-dependency without the new default =runner= feature so SQLx is not compiled twice.)
+    - [X] =ah health= reports the embedded head version and set digest per root: the Local state section's build entry and =local_state.build.migration_roots[]= in =--json= (=crates/ah-cli/src/health/local_state.rs=; field names recorded in Local-State-Messages.md § =ah health=). The genesis fields and the stores stay with DBISO-M3 and DBISO-M6.
 
 *** Verification
     - test_name: embedded_migration_digest_matches_tree
       file: crates/ah-local-db/tests/embedded_set.rs
       description: The compiled digest equals the digest of the migration files on disk
-      status: pending
+      status: passing 2026-10-26 (=just test-rust-package-focused ah-local-db embedded=: 2 tests run, 2 passed; it also requires what =sqlx::migrate!= embedded to equal the tree. =just test-rust-package ah-local-db=: 656 tests run, 656 passed. The same check for the other crates: =ah-notification-routing= =tests/embedded_set.rs=, =ah-billing= and =ah-breakage-ingest= =tests/embedded_set.rs=, all passing)
     - test_name: just test-incremental-migration-embedding
       file: justfile
       description: Build, add a migration file without touching Rust sources, rebuild; the binary's reported digest and head change
-      status: pending
+      status: passing 2026-10-26 (=just test-incremental-migration-embedding=, script =scripts/test-incremental-migration-embedding.py=: a scratch copy of the tree and a scratch =CARGO_TARGET_DIR=, 6 builds of =ah-local-db='s =embedded_migration_sets= example. Covers an added SQLite file (head and digest change), a comment-only edit (digest unchanged), an SQL edit (digest changes, head unchanged), a deletion (original set back) and an added PostgreSQL file (only that root changes). Each digest is checked against an independent Python computation and against what =sqlx::migrate!= embedded. =--falsify= (the build script watches only itself) fails at the first rebuild with a stale set, as it should)
 
 ** DBISO-M8: Fixture corpus and the dev-gate upgrade and rollback tests
    :PROPERTIES:

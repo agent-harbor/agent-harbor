@@ -201,6 +201,11 @@ pub struct RemoteProxyConfig {
     /// whether a host without one may fall back to `ca-key.pem`; `None`
     /// keeps the key in `ca-key.pem` (a debug build under a test harness).
     pub ca_key_store: Option<(Arc<dyn ah_proxy_ca_custody::CaKeyStore>, bool)>,
+    /// The CA key as a systemd credential (decision Q62): read before the
+    /// store and the file when the unit loads it
+    /// (`$CREDENTIALS_DIRECTORY/agent-harbor.llm-proxy-ca-key`); never
+    /// written.
+    pub ca_key_credential: Option<ah_proxy_ca_custody::SystemdCredential>,
     /// Names the listener is reachable under; its certificate covers them
     /// and the CA permits them. At least one is required.
     pub public_names: Vec<PublicName>,
@@ -516,6 +521,7 @@ impl Shared {
                     sha256 = %generation.ca.metadata().sha256,
                     "reloaded rotated CA"
                 );
+                report_key_source(&self.state, &generation.ca);
                 let generation = Arc::new(generation);
                 *self.current.write().unwrap_or_else(|poisoned| poisoned.into_inner()) =
                     generation.clone();
@@ -532,6 +538,25 @@ impl Shared {
                 current
             }
         }
+    }
+}
+
+/// Log where the CA key came from and record it in `ca-key-source.json`
+/// for `ah health` (decision Q62). A failed record is a warning: the proxy
+/// serves either way.
+fn report_key_source(state: &CaStateDir, ca: &crate::remote::ProxyCa) {
+    tracing::info!(
+        sha256 = %ca.metadata().sha256,
+        key_source = ?ca.key_source(),
+        "the proxy CA key was loaded from {}",
+        ca.key_source().describe()
+    );
+    if let Err(error) = state.record_key_source(ca) {
+        tracing::warn!(
+            %error,
+            "could not record where the proxy CA key came from; `ah health --proxy-state-dir` \
+             cannot report a systemd credential"
+        );
     }
 }
 
@@ -579,8 +604,10 @@ impl RemoteProxyServer {
                 CaStateDir::new(config.state_dir).with_key_store(store, file_fallback)
             }
             None => CaStateDir::new(config.state_dir),
-        };
+        }
+        .with_systemd_credential(config.ca_key_credential);
         let (ca, generated_ca) = state.load_or_generate(&settings.public_names)?;
+        report_key_source(&state, &ca);
         // After the CA load: that checked the state directory is private.
         let capture_sessions = Arc::new(
             CaptureSessions::open(&capture_root, config.capture_session_limits)

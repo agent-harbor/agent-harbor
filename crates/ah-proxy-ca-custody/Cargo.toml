@@ -26,3 +26,8 @@ tempfile = { workspace = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 ah-macos-keychain = { workspace = true }
+
+[target.'cfg(unix)'.dependencies]
+# geteuid(2) and O_NOFOLLOW for reading a systemd credential (decision Q62);
+# bindings only, no C library is built.
+libc = { workspace = true }

@@ -70,6 +70,29 @@ Serves: DBISO-AREQ9, DBISO-AREQ10, DBISO-AREQ11, DBISO-AREQ8, DBISO-AREQ14.
    directory for any change, additions included) and compiles in a SHA-384
    digest of the sorted `(path, normalized checksum)` list. `ah health` prints
    the head version and digest; a test compares the digest with the tree.
+
+   The digest is computed per migration root. The list has one entry per file
+   that `sqlx::migrate!` embeds from the root: a regular file (symbolic links
+   followed) directly in the root, not in a subdirectory, whose name splits at
+   its first `_` into an integer version and a rest ending in `.sql`. Up and
+   down files are separate entries. An entry's path is relative to the
+   crate's manifest directory and uses `/` separators, for example
+   `migrations/postgres/20260921000001_genesis.up.sql`. Its checksum is the
+   normalized checksum that the runner records. The digest is the SHA-384 of
+   the UTF-8 text with one line per entry, sorted by path in byte order: the
+   checksum as 96 lowercase hex digits, two spaces, the path and `\n`. This is the
+   `sha384sum` line format of the pin manifests, with crate-relative paths so
+   that the digest does not depend on where the source sits. An empty root
+   has the SHA-384 of the empty text. Because the checksums are normalized, a
+   comment-only edit leaves the digest unchanged. The head version is the
+   highest version in the list. The definition and the shared build-script
+   code are in `crates/ah-db-migrations/src/embedded_set.rs` and
+   `build_script.rs`. The `migrate!`-embedding crates are `ah-local-db`
+   (roots `migrations` and `migrations/postgres`), and `ah-billing` and
+   `ah-breakage-ingest` in the platform repository. `ah-notification-routing`
+   embeds its files one `include_str!` at a time. It has the same `build.rs`,
+   and its test also requires the embedded list to equal the tree.
+
 5. **Release builds come from the release refs.** The `release` channel is
    set only by `release.yml`'s build jobs after its ancestry and
    clean-checkout check against `release-refs.toml`, and by the `ah-release`
@@ -447,7 +470,7 @@ retired genesis, at least one reset case.
 
 ## Implementation
 
-Planned entry points (none exist yet):
+Planned entry points (none exist yet, except the embedded digest, which is implemented):
 
 - Range check and hooks: `scripts/hooks/check-migrations-append-only.py`
   (`--range`, `--target`, `--release-tags`, flatten registration),
@@ -460,9 +483,13 @@ Planned entry points (none exist yet):
   `fixtures.lock.toml`), the `just db-fixtures-generate`,
   `just db-fixtures-lock` and `just test-db-fixtures` recipes,
   `.github/workflows/db-fixtures.yml`.
-- Embedded digest: `crates/ah-local-db/build.rs`.
+- Embedded digest (implemented, DBISO-M7): `crates/ah-local-db/build.rs`,
+  `crates/ah-notification-routing/build.rs`, the platform crates' `build.rs`,
+  `crates/ah-db-migrations/src/{embedded_set,build_script}.rs`, the `ah health`
+  Local state build entry (`crates/ah-cli/src/health/local_state.rs`), and
+  `just test-incremental-migration-embedding`.
 
 ## Key Integration Tests
 
-Planned; listed in the milestone file under DBISO-M5, DBISO-M7, DBISO-M8 and
-DBISO-M10.
+Listed in the milestone file under DBISO-M5, DBISO-M7, DBISO-M8 and
+DBISO-M10. Only DBISO-M7's exist yet.

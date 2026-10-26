@@ -148,3 +148,11 @@ state** section, one entry per store, plus the build:
 
 `ah health --json` carries the same as `local_state.build` and
 `local_state.stores[]` with the field names above in snake case.
+`local_state.build` has `channel`, `checkout_id` (dev builds only) and
+`migration_roots[]`. Each entry of `migration_roots[]` has `crate`, `root`
+(relative to the crate), `embedded_head_version`, `set_digest` (96 hex
+digits, defined in
+[Database-Promotion-Gates.md § Rules](Database-Promotion-Gates.md#rules),
+rule 4) and `file_count`. The terminal shows the first 12 digits of the
+digest. DBISO-M7 implements this build entry. The genesis fields and
+`stores[]` are added by DBISO-M3 and DBISO-M6.

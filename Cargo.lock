@@ -2971,6 +2971,7 @@ name = "ah-notification-routing"
 version = "0.6.16"
 dependencies = [
  "ah-command-trace-server",
+ "ah-db-migrations",
  "ah-domain-types",
  "ah-hang-diag",
  "ah-rest-api-contract",
@@ -3168,6 +3169,7 @@ dependencies = [
  "ah-macos-keychain",
  "ah-vault",
  "keyring-core",
+ "libc",
  "tempfile",
  "thiserror 1.0.69",
  "tracing",

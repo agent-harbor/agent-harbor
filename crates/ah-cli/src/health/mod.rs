@@ -12,6 +12,7 @@ mod credentials;
 mod environment;
 mod formatters;
 mod fs_snapshot;
+mod local_state;
 pub mod proxy_trust;
 mod self_test;
 pub mod starting_points;
@@ -241,6 +242,10 @@ impl HealthArgs {
             ))
         };
 
+        // Local state (DBISO-M7): the embedded head version and set digest of
+        // every migration root. Constants of this binary; opens no store.
+        let local_state = local_state::collect();
+
         // Proxy trust (RLP-AREQ4): reported, never fatal to the exit status.
         let proxy_trust_checks = proxy_trust::collect_for_health(self.proxy_state_dir.clone());
         if let Err(error) = &proxy_trust_checks {
@@ -298,6 +303,10 @@ impl HealthArgs {
                     );
                 }
                 map.insert(
+                    "local_state".to_string(),
+                    serde_json::to_value(&local_state).unwrap_or_default(),
+                );
+                map.insert(
                     "proxy_trust".to_string(),
                     match &proxy_trust_checks {
                         Ok(checks) => serde_json::to_value(checks).unwrap_or_default(),
@@ -340,6 +349,7 @@ impl HealthArgs {
                 }
             }
             print!("{}", environment::format_human(&environment_caps));
+            print!("{}", local_state::format_human(&local_state));
             match &proxy_trust_checks {
                 Ok(checks) => print!("{}", proxy_trust::format_human(checks)),
                 Err(error) => println!("\nProxy trust: could not be checked: {error}"),
