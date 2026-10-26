@@ -376,7 +376,7 @@ mod tests {
     }
 
     /// Milestone AL12b: the daemon registers the rank-2 collectors (AL14 adds
-    /// Copilot and OpenRouter);
+    /// Copilot and OpenRouter, AL20 DeepSeek, Kimi and Z.ai);
     /// AL19 adds the agent-screen collector on Unix, AL13 the browser
     /// collector, the costliest.
     #[tokio::test]
@@ -402,6 +402,9 @@ mod tests {
             "google_code_assist.retrieve_user_quota",
             "github_copilot.copilot_internal_user",
             "openrouter.key",
+            "deepseek.balance",
+            "moonshot.balance",
+            "zai.quota_limit",
             "anthropic.unified_probe",
         ];
         if cfg!(unix) {
@@ -417,5 +420,78 @@ mod tests {
             ranks.last(),
             Some(&ah_account_limits::CollectorRank::BrowserPage)
         );
+    }
+
+    /// Review of milestone AL20: a provider key is presented to its own
+    /// provider's collector only. An OpenCode account storing a DeepSeek, a
+    /// Kimi or a Z.ai Coding Plan key, read through the production
+    /// `account_ref_for`, is supported by exactly one of the collectors the
+    /// daemon registers, the one of that provider: no other collector (the
+    /// OpenRouter, Copilot, Claude, ChatGPT and Code Assist collectors, the
+    /// setup-token probe, the agent screens, the browser) would send that key
+    /// to its own endpoint.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn the_daemon_presents_each_al20_key_to_its_own_collector_only() {
+        const KEYS: [(&str, &str, &str, &str); 3] = [
+            (
+                "work-d",
+                "deepseek",
+                "sk-AL20MARKER-daemon-deepseek-1a1a",
+                "deepseek.balance",
+            ),
+            (
+                "work-k",
+                "moonshotai",
+                "sk-AL20MARKER-daemon-moonshot-2b2b",
+                "moonshot.balance",
+            ),
+            (
+                "work-z",
+                "zai-coding-plan",
+                "AL20MARKER-daemon-zai-3c3c",
+                "zai.quota_limit",
+            ),
+        ];
+        let dir = tempfile::tempdir().expect("tempdir");
+        let registry = ah_credentials::CredentialsConfig {
+            ah_home_override: Some(dir.path().join("ah-home")),
+            ..ah_credentials::CredentialsConfig::default()
+        };
+        let database = Arc::new(
+            ah_local_db::Database::open_sqlite_path(
+                &dir.path().join("daemon.sqlite"),
+                &Default::default(),
+            )
+            .await
+            .expect("database"),
+        );
+        let collectors = collectors(&registry, &database);
+        for (name, entry, key, expected) in KEYS {
+            let account = ah_credentials::Account::new(
+                name.to_string(),
+                ah_credentials::AgentSoftware::Opencode,
+            );
+            let payload = serde_json::json!({ entry: { "type": "api", "key": key } });
+            ah_credentials::storage::write_account_credentials(
+                &registry, &account, &payload, None, None,
+            )
+            .await
+            .expect("write the fixture credential");
+            let reference = ah_credentials::account_limits::account_ref_for(&registry, &account)
+                .await
+                .expect("a reference");
+            assert_eq!(
+                reference.headers.get("authorization"),
+                Some(format!("Bearer {key}").as_str()),
+                "{name}"
+            );
+            let supporting: Vec<&str> = collectors
+                .iter()
+                .filter(|collector| collector.supports(&reference))
+                .map(|collector| collector.id().as_str())
+                .collect();
+            assert_eq!(supporting, vec![expected], "{name}");
+        }
     }
 }
