@@ -64,15 +64,30 @@ fn now_ms() -> i64 {
     SystemTime::now().duration_since(UNIX_EPOCH).expect("clock").as_millis() as i64
 }
 
-/// The next 15:00 UTC at or after `at_ms` less a minute (how a bare `3pm`
-/// in a limit message is read).
-fn next_three_pm_utc(at_ms: i64) -> i64 {
-    let today = at_ms.div_euclid(DAY_MS) * DAY_MS + 15 * HOUR_MS;
-    if today + MINUTE_MS < at_ms {
-        today + DAY_MS
-    } else {
-        today
-    }
+/// `at_ms` rounded up to the hour, and how Claude Code prints that hour
+/// (`3pm (UTC)`).
+fn hour_at_or_after(at_ms: i64) -> (String, i64) {
+    let hour_ms = (at_ms + HOUR_MS - 1).div_euclid(HOUR_MS) * HOUR_MS;
+    let hour = hour_ms.rem_euclid(DAY_MS) / HOUR_MS;
+    let (clock, half) = match hour {
+        0 => (12, "am"),
+        1..=11 => (hour, "am"),
+        12 => (12, "pm"),
+        _ => (hour - 12, "pm"),
+    };
+    (format!("{clock}{half} (UTC)"), hour_ms)
+}
+
+/// A session-window reset for a limit message printed at `at_ms`: the first
+/// whole hour at least an hour after it, as Claude Code prints it
+/// (`4pm (UTC)`), and its Unix milliseconds. It is derived from the line's
+/// own time because the parser accepts a reset only within the window the
+/// message names (five hours for the session window, plus an hour): a fixed
+/// hour such as `3pm` is accepted only at some times of day. This one lies
+/// one to two hours after the line at any time, across midnight included
+/// (`12am`, or `1am` of the next day).
+fn session_reset_after(at_ms: i64) -> (String, i64) {
+    hour_at_or_after(at_ms + HOUR_MS)
 }
 
 /// 15:00 UTC three days after `at_ms`, as Claude Code prints a reset on
@@ -262,7 +277,13 @@ async fn e2e_session_output_limit_message_records_observation() {
     let bound_at = now - 20 * MINUTE_MS;
     let switched_at = now - 10 * MINUTE_MS;
     let session_id = session_failing_over(&daemon, bound_at, switched_at).await;
-    let session_line = "You've hit your session limit \u{b7} resets 3pm (UTC)";
+    // The session window's reset, derived from the time the agent prints its
+    // message after the failover (below). The lines printed earlier carry the
+    // same text and its reset is within bounds for them too, so only their
+    // kind keeps them from being read.
+    let session_at = switched_at + MINUTE_MS;
+    let (session_reset, session_reset_ms) = session_reset_after(session_at);
+    let session_line = format!("You've hit your session limit \u{b7} resets {session_reset}");
 
     // Output that mentions a limit but is not the agent's limit message:
     // a tool's output (it carries its execution id), a thought, a quotation
@@ -274,7 +295,7 @@ async fn e2e_session_output_limit_message_records_observation() {
         &session_id,
         SessionEvent::log(
             SessionLogLevel::Info,
-            session_line.to_string(),
+            session_line.clone(),
             Some("tool-exec-1".to_string()),
             (bound_at + MINUTE_MS) as u64,
         ),
@@ -283,20 +304,16 @@ async fn e2e_session_output_limit_message_records_observation() {
     publish(
         &daemon,
         &session_id,
-        SessionEvent::thought(
-            session_line.to_string(),
-            None,
-            (bound_at + MINUTE_MS) as u64,
-        ),
+        SessionEvent::thought(session_line.clone(), None, (bound_at + MINUTE_MS) as u64),
     )
     .await;
     for text in [
-        "> You've hit your session limit \u{b7} resets 3pm (UTC)",
-        "    bail!(\"You've hit your session limit \u{b7} resets 3pm (UTC)\");",
-        "The weekly limit resets on Monday, so the long job waits until then.",
-        "Running the test suite now.",
+        format!("> {session_line}"),
+        format!("    bail!(\"{session_line}\");"),
+        "The weekly limit resets on Monday, so the long job waits until then.".to_string(),
+        "Running the test suite now.".to_string(),
     ] {
-        publish(&daemon, &session_id, agent_log(text, bound_at + MINUTE_MS)).await;
+        publish(&daemon, &session_id, agent_log(&text, bound_at + MINUTE_MS)).await;
     }
 
     // Printed while the session ran on work-a: the weekly limit, with a date
@@ -314,7 +331,6 @@ async fn e2e_session_output_limit_message_records_observation() {
     .await;
     // Printed after the failover, on work-b: the session window, as an
     // agent error, twice (the agent repeats it on a retry).
-    let session_at = switched_at + MINUTE_MS;
     publish(
         &daemon,
         &session_id,
@@ -324,7 +340,7 @@ async fn e2e_session_output_limit_message_records_observation() {
     publish(
         &daemon,
         &session_id,
-        SessionEvent::error(session_line.to_string(), (session_at + 1_000) as u64),
+        SessionEvent::error(session_line.clone(), (session_at + 1_000) as u64),
     )
     .await;
     // A last line: once its window is stored, every earlier event was
@@ -369,7 +385,11 @@ async fn e2e_session_output_limit_message_records_observation() {
         .expect("the session window");
     assert_eq!(session.scope, "");
     assert_eq!(session.status, WindowStatus::Limited);
-    assert_eq!(session.reset_at_ms, Some(next_three_pm_utc(session_at)));
+    assert_eq!(
+        session.reset_at_ms,
+        Some(session_reset_ms),
+        "{session_reset}"
+    );
     assert_eq!(session.used_percent, None);
     assert_eq!(session.source, LimitSource::AgentOutput);
     assert_eq!(
@@ -474,20 +494,6 @@ async fn e2e_unreadable_limit_message_is_reported_only_while_reporting_is_on() {
         .await
         .expect("windows");
     assert!(windows.is_empty(), "{windows:?}");
-}
-
-/// `at_ms` rounded up to the hour, and how Claude Code prints that hour
-/// (`3pm (UTC)`).
-fn hour_at_or_after(at_ms: i64) -> (String, i64) {
-    let hour_ms = (at_ms + HOUR_MS - 1).div_euclid(HOUR_MS) * HOUR_MS;
-    let hour = hour_ms.rem_euclid(DAY_MS) / HOUR_MS;
-    let (clock, half) = match hour {
-        0 => (12, "am"),
-        1..=11 => (hour, "am"),
-        12 => (12, "pm"),
-        _ => (hour - 12, "pm"),
-    };
-    (format!("{clock}{half} (UTC)"), hour_ms)
 }
 
 /// The latest `rolling_5h` row of `account_id`.
@@ -620,9 +626,11 @@ async fn e2e_a_flood_of_limit_messages_is_bounded_and_never_blocks_publication()
     let publisher = observer.clone();
     let started = std::time::Instant::now();
     std::thread::spawn(move || {
-        let line = "You've hit your session limit \u{b7} resets 3pm (UTC)";
+        let at = now_ms();
+        let (reset, _) = session_reset_after(at);
+        let line = format!("You've hit your session limit \u{b7} resets {reset}");
         for _ in 0..flood {
-            publisher.observe_event("al19b-no-such-session", &agent_log(line, now_ms()));
+            publisher.observe_event("al19b-no-such-session", &agent_log(&line, at));
         }
     })
     .join()
@@ -700,11 +708,12 @@ async fn e2e_no_part_of_a_limit_message_is_logged_stored_or_reported() {
     assert!(observer.watch_store(&daemon.store));
 
     let marker = "al19b-privacy-marker-5c2e";
+    let (session_reset, _) = session_reset_after(now);
     let (weekly_reset, _) = weekly_reset_after(now);
     for (text, at) in [
         // A reading, with the marker in a suffix the pattern skips.
         (
-            format!("You've hit your session limit \u{b7} resets 3pm (UTC) \u{b7} {marker}"),
+            format!("You've hit your session limit \u{b7} resets {session_reset} \u{b7} {marker}"),
             now,
         ),
         // A known message without a window.
