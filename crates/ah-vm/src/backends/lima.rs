@@ -46,7 +46,8 @@ use std::fs::File;
 #[cfg(test)]
 use std::fs::OpenOptions;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Output};
+use std::time::{Duration, Instant};
 
 use fs2::FileExt;
 use serde::{Deserialize, Serialize};
@@ -88,6 +89,150 @@ const WELL_KNOWN_TEMPLATES: &[&str] = &[
 const LINUX_GUEST_SSH_USER: &str = "agent";
 
 // ---------------------------------------------------------------------------
+// Tolerating other instances being created or deleted concurrently
+// ---------------------------------------------------------------------------
+//
+// Up to and including Lima 2.1.x, several `limactl` commands inspect *every*
+// instance directory under `$LIMA_HOME` and abort when any one of them has no
+// readable `lima.yaml`:
+//
+// - `limactl list` loads each instance and fails with
+//   `unable to load instance <other>: open .../<other>/lima.yaml: no such file
+//   or directory` (cmd/limactl/list.go, `listAction`).
+// - `limactl delete`, `limactl stop` and `limactl start` finish with (`start`:
+//   begin with) a network reconcile, `reconcile.Reconcile`
+//   (pkg/networks/reconcile/reconcile.go), which runs `store.Inspect` on every
+//   instance and returns the first error, printed as
+//   `level=fatal msg="open .../<other>/lima.yaml: no such file or directory"`.
+//
+// An instance directory exists without a `lima.yaml` whenever another
+// `limactl` process is in the middle of deleting it (`instance.Delete` is an
+// `os.RemoveAll` of the directory, pkg/instance/delete.go), creating it
+// (`instance.Create` makes the directory before writing `lima.yaml`,
+// pkg/instance/create.go) or cloning into it. So when two agent sessions -- or
+// two tests -- create or delete their own, distinct VMs at the same moment,
+// one of them sees its `limactl` command exit 1 although its own instance was
+// handled correctly (for `delete` and `stop`), or before it did anything (for
+// `start` and `list`). Sources, at the release Agent Harbor's dev shell pins:
+// <https://github.com/lima-vm/lima/blob/v2.1.1/pkg/networks/reconcile/reconcile.go#L27-L40>,
+// <https://github.com/lima-vm/lima/blob/v2.1.1/cmd/limactl/delete.go#L42-L63>,
+// <https://github.com/lima-vm/lima/blob/v2.1.1/cmd/limactl/list.go#L214-L220>.
+//
+// Lima 2.2.0 fixed this upstream (issue
+// <https://github.com/lima-vm/lima/issues/5236>, commit
+// <https://github.com/lima-vm/lima/commit/ce8b680933613eac5b8162126895cd7c2c04b9ed>):
+// the reconcile skips such instances and `list` reports them as `Broken`.
+// `limactl` comes from the user's `$PATH`, so older releases stay in use and
+// the orchestrator must not turn another session's VM churn into a failure of
+// its own operation. The condition is transient by construction -- the other
+// process finishes its create or delete -- so a bounded retry is the correct
+// response. The retry is keyed on the exact fatal message above and nothing
+// else: every other `limactl` failure is reported on the first attempt.
+
+/// How long and how often to retry a `limactl` command that failed only
+/// because another instance was being created or deleted concurrently.
+#[derive(Debug, Clone, Copy)]
+struct InstanceChurnRetry {
+    /// Total time after which the last failure is reported. A delete removes
+    /// its directory in milliseconds; the budget is generous so that a slow
+    /// disk or a `limactl clone` copying a disk image still settles.
+    budget: Duration,
+    /// Delay before the first retry; doubled after each attempt.
+    initial_delay: Duration,
+    /// Upper bound on the delay between attempts.
+    max_delay: Duration,
+}
+
+/// The retry policy every [`LimaOrchestrator`] operation uses.
+const INSTANCE_CHURN_RETRY: InstanceChurnRetry = InstanceChurnRetry {
+    budget: Duration::from_secs(30),
+    initial_delay: Duration::from_millis(100),
+    max_delay: Duration::from_secs(2),
+};
+
+/// Whether `limactl` stderr shows the failure described above: a fatal error
+/// because the directory of an instance *other than* `own_instance` has no
+/// `lima.yaml` (yet, or any more).
+///
+/// `limactl` logs the error that made it exit on a line tagged `level=fatal`
+/// (<https://github.com/lima-vm/lima/blob/v2.1.1/cmd/limactl/main.go#L55>;
+/// its logger's text format is <https://github.com/sirupsen/logrus#formatters>).
+/// The instance the command itself targets is excluded: `limactl stop` or
+/// `start` of an instance that does not exist fails with the very same
+/// message naming that instance, and that is a real error, not churn.
+fn is_concurrent_instance_churn(stderr: &str, own_instance: Option<&str>) -> bool {
+    const MISSING_YAML: &str = "/lima.yaml: no such file or directory";
+    stderr.lines().filter(|line| line.contains("level=fatal")).any(|line| {
+        line.match_indices(MISSING_YAML).any(|(index, _)| {
+            // `.../<LIMA_HOME>/<instance>/lima.yaml`: the path segment before
+            // `lima.yaml` names the instance whose directory is incomplete.
+            let instance = line[..index].rsplit('/').next().unwrap_or_default();
+            !instance.is_empty() && Some(instance) != own_instance
+        })
+    })
+}
+
+/// Build the [`VmError`] for a `limactl` command that exited unsuccessfully.
+fn limactl_failure(args: &[&str], output: &Output) -> VmError {
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    VmError::OperationFailed(format!(
+        "limactl {} exited with {}: {}",
+        args.first().unwrap_or(&"<unknown>"),
+        output.status,
+        stderr.trim()
+    ))
+}
+
+/// Parse the NDJSON output of `limactl list --json`, one entry per line.
+///
+/// Empty lines are skipped; a line that is not a valid entry is an error.
+fn parse_list_entries(output: &[u8]) -> Result<Vec<LimaListEntry>, VmError> {
+    let text = String::from_utf8_lossy(output);
+    let mut entries = Vec::new();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let entry: LimaListEntry = serde_json::from_str(trimmed).map_err(|e| {
+            VmError::OperationFailed(format!(
+                "failed to parse limactl JSON output: {e}: {trimmed}"
+            ))
+        })?;
+        entries.push(entry);
+    }
+    Ok(entries)
+}
+
+/// Convert one `limactl list --json` entry into the backend-neutral [`VmInfo`].
+fn vm_info_from_entry(entry: LimaListEntry) -> VmInfo {
+    let state = parse_lima_status(&entry.status);
+
+    // Build SSH endpoint only if the VM is running and has an SSH port.
+    let ssh_endpoint = if state == VmState::Running {
+        entry.ssh_local_port.map(|port| SshEndpoint {
+            host: "127.0.0.1".to_string(),
+            port,
+            // Lima defaults to the current macOS username for SSH access.
+            user: whoami_or_default(),
+            identity_file: None,
+        })
+    } else {
+        None
+    };
+
+    VmInfo {
+        id: entry.name.clone(),
+        name: entry.name,
+        state,
+        arch: entry.arch,
+        // Lima runs Linux guests exclusively.
+        os: Some("linux".to_string()),
+        ssh_endpoint,
+    }
+}
+
+// ---------------------------------------------------------------------------
 // JSON deserialization types for limactl output
 // ---------------------------------------------------------------------------
 
@@ -116,11 +261,8 @@ struct LimaListEntry {
     ssh_local_port: Option<u16>,
 
     /// The directory on the host where Lima stores this instance's data.
-    ///
-    /// Not currently used by the orchestrator, but included for completeness
-    /// and potential future use (e.g., inspecting VM disk files).
+    /// Recorded in Lima snapshot records (see `find_lima_dir`).
     #[serde(default)]
-    #[allow(dead_code)]
     dir: Option<String>,
 }
 
@@ -204,63 +346,126 @@ impl LimaOrchestrator {
         if output.status.success() {
             Ok(())
         } else {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            Err(VmError::OperationFailed(format!(
-                "limactl {} exited with {}: {}",
-                args.first().unwrap_or(&"<unknown>"),
-                output.status,
-                stderr.trim()
-            )))
+            Err(limactl_failure(args, &output))
         }
+    }
+
+    /// Run a `limactl` command, retrying while it fails only because another
+    /// instance is being created or deleted concurrently (see
+    /// [`is_concurrent_instance_churn`] and the section comment above it).
+    ///
+    /// - `own_instance` is the instance the command targets, if any; a missing
+    ///   `lima.yaml` of that instance is not churn.
+    /// - `on_success` turns the output of a successful run into the result.
+    /// - `settled` is consulted after each such failure, before retrying. It
+    ///   returns `Some(result)` when the operation's postcondition already
+    ///   holds -- e.g. the instance a `delete` targeted is gone, because
+    ///   `limactl` only failed in the reconcile that follows the deletion --
+    ///   and `None` when the command must be run again.
+    ///
+    /// Any other failure, and a churn failure that outlasts `policy.budget`,
+    /// is returned as [`VmError::OperationFailed`] carrying `limactl`'s stderr.
+    fn retry_through_instance_churn<T>(
+        &self,
+        policy: InstanceChurnRetry,
+        args: &[&str],
+        own_instance: Option<&str>,
+        on_success: impl Fn(Output) -> Result<T, VmError>,
+        settled: impl Fn() -> Result<Option<T>, VmError>,
+    ) -> Result<T, VmError> {
+        let started = Instant::now();
+        let mut delay = policy.initial_delay;
+        loop {
+            let output = self.run_limactl(args)?;
+            if output.status.success() {
+                return on_success(output);
+            }
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            if !is_concurrent_instance_churn(&stderr, own_instance) {
+                return Err(limactl_failure(args, &output));
+            }
+            if let Some(result) = settled()? {
+                tracing::debug!(
+                    command = args.first().copied().unwrap_or_default(),
+                    stderr = %stderr.trim(),
+                    "limactl failed on another instance's concurrent create/delete after completing this operation"
+                );
+                return Ok(result);
+            }
+            if started.elapsed() + delay > policy.budget {
+                return Err(limactl_failure(args, &output));
+            }
+            tracing::debug!(
+                command = args.first().copied().unwrap_or_default(),
+                retry_in_ms = delay.as_millis() as u64,
+                stderr = %stderr.trim(),
+                "limactl failed on another instance's concurrent create/delete; retrying"
+            );
+            std::thread::sleep(delay);
+            delay = (delay * 2).min(policy.max_delay);
+        }
+    }
+
+    /// Run `limactl delete` for `vm`, tolerating another instance's
+    /// concurrent create/delete (see [`Self::retry_through_instance_churn`]).
+    fn delete_instance(
+        &self,
+        vm: &VmId,
+        force: bool,
+        policy: InstanceChurnRetry,
+    ) -> Result<(), VmError> {
+        // Lima <= 2.1 reconciles networks after removing the instance, and
+        // fails if another instance is being created or deleted at that
+        // moment. The deletion this call asked for has happened by then, which
+        // the instance's absence from `limactl list` confirms; if it is still
+        // listed, the delete is run again.
+        let args: &[&str] = if force {
+            &["delete", "--force", vm]
+        } else {
+            &["delete", vm]
+        };
+        self.retry_through_instance_churn(
+            policy,
+            args,
+            Some(vm),
+            |_| Ok(()),
+            || match self.get_vm(vm) {
+                Err(VmError::NotFound(_)) => Ok(Some(())),
+                Ok(_) => Ok(None),
+                Err(error) => Err(error),
+            },
+        )
+    }
+
+    /// `settled` callback for [`Self::retry_through_instance_churn`]: the
+    /// operation is complete when `vm` is listed in `state`.
+    fn settled_in_state(&self, vm: &VmId, state: VmState) -> Result<Option<()>, VmError> {
+        Ok((self.get_vm(vm)?.state == state).then_some(()))
+    }
+
+    /// Run `limactl list --json` and parse its output with `parse`.
+    ///
+    /// A failing `list` is an error, never an empty or partial inventory:
+    /// callers treat absence from this list as [`VmError::NotFound`], so a
+    /// swallowed failure would make an existing VM look deleted (and, e.g.,
+    /// make a cleanup path skip deleting it). `list` changes nothing, so a
+    /// churn failure is simply retried.
+    fn list_instances<T>(&self, parse: impl Fn(&[u8]) -> Result<T, VmError>) -> Result<T, VmError> {
+        self.retry_through_instance_churn(
+            INSTANCE_CHURN_RETRY,
+            &["list", "--json"],
+            None,
+            |output| parse(&output.stdout),
+            || Ok(None),
+        )
     }
 
     /// Parse NDJSON output from `limactl list --json` into [`VmInfo`] structs.
     ///
     /// Lima outputs one JSON object per line (NDJSON format), not a JSON array.
-    /// Empty lines and lines that fail to parse are skipped with a warning.
+    /// Empty lines are skipped; a line that fails to parse is an error.
     fn parse_list_json(&self, output: &[u8]) -> Result<Vec<VmInfo>, VmError> {
-        let text = String::from_utf8_lossy(output);
-        let mut vms = Vec::new();
-
-        for line in text.lines() {
-            let trimmed = line.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-
-            let entry: LimaListEntry = serde_json::from_str(trimmed).map_err(|e| {
-                VmError::OperationFailed(format!(
-                    "failed to parse limactl JSON output: {e}: {trimmed}"
-                ))
-            })?;
-
-            let state = parse_lima_status(&entry.status);
-
-            // Build SSH endpoint only if the VM is running and has an SSH port.
-            let ssh_endpoint = if state == VmState::Running {
-                entry.ssh_local_port.map(|port| SshEndpoint {
-                    host: "127.0.0.1".to_string(),
-                    port,
-                    // Lima defaults to the current macOS username for SSH access.
-                    user: whoami_or_default(),
-                    identity_file: None,
-                })
-            } else {
-                None
-            };
-
-            vms.push(VmInfo {
-                id: entry.name.clone(),
-                name: entry.name,
-                state,
-                arch: entry.arch,
-                // Lima runs Linux guests exclusively.
-                os: Some("linux".to_string()),
-                ssh_endpoint,
-            });
-        }
-
-        Ok(vms)
+        Ok(parse_list_entries(output)?.into_iter().map(vm_info_from_entry).collect())
     }
 
     /// Parse the SSH config output from `limactl show-ssh --format=config`.
@@ -458,8 +663,18 @@ impl VmOrchestrator for LimaOrchestrator {
         }
 
         // `limactl start` boots the VM and waits until SSH is available.
-        // Disable TTY for non-interactive use.
-        self.run_limactl_ok(&["start", "--tty=false", vm])
+        // Disable TTY for non-interactive use. Lima <= 2.1 runs its network
+        // reconcile *before* launching the VM, so a failure caused by another
+        // instance's concurrent create/delete left this VM untouched and the
+        // start is simply retried (`limactl start` on a VM that is already
+        // running exits 0).
+        self.retry_through_instance_churn(
+            INSTANCE_CHURN_RETRY,
+            &["start", "--tty=false", vm],
+            Some(vm),
+            |_| Ok(()),
+            || self.settled_in_state(vm, VmState::Running),
+        )
     }
 
     fn stop_vm(&self, vm: &VmId, force: bool) -> Result<(), VmError> {
@@ -471,11 +686,22 @@ impl VmOrchestrator for LimaOrchestrator {
             return Ok(());
         }
 
-        if force {
-            self.run_limactl_ok(&["stop", "--force", vm])
+        // Lima <= 2.1 reconciles networks after the VM has stopped, and fails
+        // if another instance is being created or deleted at that moment; the
+        // VM is stopped by then. Re-running a graceful `limactl stop` on a
+        // stopped VM is an error, so the VM's state decides first.
+        let args: &[&str] = if force {
+            &["stop", "--force", vm]
         } else {
-            self.run_limactl_ok(&["stop", vm])
-        }
+            &["stop", vm]
+        };
+        self.retry_through_instance_churn(
+            INSTANCE_CHURN_RETRY,
+            args,
+            Some(vm),
+            |_| Ok(()),
+            || self.settled_in_state(vm, VmState::Stopped),
+        )
     }
 
     fn delete_vm(&self, vm: &VmId, force: bool) -> Result<(), VmError> {
@@ -489,20 +715,14 @@ impl VmOrchestrator for LimaOrchestrator {
             )));
         }
 
-        if force {
-            self.run_limactl_ok(&["delete", "--force", vm])
-        } else {
-            self.run_limactl_ok(&["delete", vm])
-        }
+        self.delete_instance(vm, force, INSTANCE_CHURN_RETRY)
     }
 
     fn get_vm(&self, vm: &VmId) -> Result<VmInfo, VmError> {
         // Use `limactl list --json` and filter by name, since Lima does not
         // have a dedicated "info" subcommand that outputs structured data.
-        let output = self.run_limactl(&["list", "--json"])?;
-
         // Even if limactl exits with 0, stdout may be empty if no VMs exist.
-        let vms = self.parse_list_json(&output.stdout)?;
+        let vms = self.list_instances(|stdout| self.parse_list_json(stdout))?;
 
         vms.into_iter()
             .find(|v| v.id == *vm)
@@ -510,8 +730,7 @@ impl VmOrchestrator for LimaOrchestrator {
     }
 
     fn list_vms(&self) -> Result<Vec<VmInfo>, VmError> {
-        let output = self.run_limactl(&["list", "--json"])?;
-        self.parse_list_json(&output.stdout)
+        self.list_instances(|stdout| self.parse_list_json(stdout))
     }
 
     fn exec(&self, vm: &VmId, cmd: &[&str], opts: &ExecOptions) -> Result<ExecResult, VmError> {
@@ -771,20 +990,8 @@ impl LimaOrchestrator {
 
     /// Best-effort lookup of the per-instance lima dir on disk.
     fn find_lima_dir(&self, vm: &str) -> Option<String> {
-        let output = self.run_limactl(&["list", "--json"]).ok()?;
-        let text = String::from_utf8_lossy(&output.stdout);
-        for line in text.lines() {
-            let trimmed = line.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            if let Ok(entry) = serde_json::from_str::<LimaListEntry>(trimmed) {
-                if entry.name == vm {
-                    return entry.dir;
-                }
-            }
-        }
-        None
+        let entries = self.list_instances(parse_list_entries).ok()?;
+        entries.into_iter().find(|entry| entry.name == vm).and_then(|entry| entry.dir)
     }
 }
 
@@ -1204,6 +1411,8 @@ fn build_shell_command(cmd: &[&str], opts: &ExecOptions) -> String {
 // Unit tests
 // ---------------------------------------------------------------------------
 
+// Test code is allowed to use println! for skip messages per Logging-Guidelines.md.
+#[allow(clippy::disallowed_methods)]
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1929,6 +2138,282 @@ exit 19
                 .map(|s| s.is_empty())
                 .unwrap_or(false),
             "mounts must be an empty sequence"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // Another instance being created or deleted concurrently
+    // -----------------------------------------------------------------------
+
+    /// Stderr of `limactl delete --force ah-test-exec-...` (Lima 2.1.1) when
+    /// the file-transfer test deleted its own instance at the same moment,
+    /// from the failure recorded in
+    /// `issues/2026-10-26-ah-vm-lima-integration-tests-delete-fails-while-another-test-deletes-its-instance.org`.
+    /// The messages are verbatim; that record elided the timestamps, so the
+    /// `time=` fields here are placeholders.
+    const DELETE_RACE_STDERR: &str = concat!(
+        r#"time="2026-10-26T12:00:00+02:00" level=info msg="Deleted \"ah-test-exec-87160-1793049593254\" (\"/Users/zahary/.lima/ah-test-exec-87160-1793049593254\")""#,
+        "\n",
+        r#"time="2026-10-26T12:00:00+02:00" level=fatal msg="open /Users/zahary/.lima/ah-test-xfer-87160-1793049593254/lima.yaml: no such file or directory""#,
+        "\n",
+    );
+
+    /// Verbatim stderr of `limactl list --json` (Lima 2.1.1) while another
+    /// instance directory has no `lima.yaml`.
+    const LIST_RACE_STDERR: &str = concat!(
+        r#"time="2026-10-27T00:05:28+02:00" level=warning msg="The directory \"/Users/u/.lima\" does not look like a valid Lima directory: stat /Users/u/.lima/churn/lima.yaml: no such file or directory""#,
+        "\n",
+        r#"time="2026-10-27T00:05:28+02:00" level=fatal msg="unable to load instance churn: open /Users/u/.lima/churn/lima.yaml: no such file or directory""#,
+        "\n",
+    );
+
+    /// The churn signature matches the fatal "missing `lima.yaml`" of
+    /// *another* instance, and nothing else: not the command's own instance
+    /// (a `stop`/`start` of a missing instance fails with the same message),
+    /// not a warning, and not any other fatal error.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn concurrent_instance_churn_signature_is_specific() {
+        assert!(is_concurrent_instance_churn(
+            DELETE_RACE_STDERR,
+            Some("ah-test-exec-87160-1793049593254")
+        ));
+        assert!(is_concurrent_instance_churn(LIST_RACE_STDERR, None));
+
+        // The missing `lima.yaml` belongs to the instance the command targets.
+        assert!(!is_concurrent_instance_churn(
+            DELETE_RACE_STDERR,
+            Some("ah-test-xfer-87160-1793049593254")
+        ));
+        assert!(!is_concurrent_instance_churn(
+            LIST_RACE_STDERR,
+            Some("churn")
+        ));
+
+        // Only the warning line mentions the missing file.
+        let warning_only = LIST_RACE_STDERR.lines().next().unwrap_or_default();
+        assert!(!is_concurrent_instance_churn(warning_only, None));
+
+        // Unrelated fatal errors.
+        assert!(!is_concurrent_instance_churn(
+            r#"time="x" level=fatal msg="failed to delete instance \"vm\": instance is protected to prohibit accidental removal (Hint: use `limactl unprotect`)""#,
+            Some("vm")
+        ));
+        assert!(!is_concurrent_instance_churn(
+            r#"time="x" level=fatal msg="open /Users/u/.lima/_config/networks.yaml: no such file or directory""#,
+            None
+        ));
+        assert!(!is_concurrent_instance_churn("", None));
+    }
+
+    /// A private Lima home driven by the real `limactl` from `$PATH`.
+    ///
+    /// No mock is involved: [`LimaOrchestrator`] runs `limactl` through a
+    /// two-line shell wrapper that only sets `LIMA_HOME` to a temporary
+    /// directory and `exec`s the real binary. That keeps the test away from
+    /// the user's `~/.lima` (this host may be shared, and its instances must
+    /// not be touched) without mutating the test process's environment, which
+    /// other tests read concurrently. The instances are hand-written
+    /// `lima.yaml` files that are never started, so no VM is booted.
+    struct PrivateLimaHome {
+        dir: tempfile::TempDir,
+        orch: LimaOrchestrator,
+    }
+
+    impl PrivateLimaHome {
+        /// `None` when `limactl` is not installed (Lima is a macOS backend; the
+        /// Linux dev shell does not provide it).
+        fn new() -> Option<Self> {
+            let limactl = std::env::var_os("PATH").and_then(|path| {
+                std::env::split_paths(&path)
+                    .map(|dir| dir.join("limactl"))
+                    .find(|candidate| candidate.is_file())
+            })?;
+            let dir = tempfile::Builder::new()
+                .prefix("ah-lima-home-")
+                .tempdir()
+                .expect("create private LIMA_HOME");
+            let wrapper = dir.path().join("limactl-private-home");
+            std::fs::write(
+                &wrapper,
+                format!(
+                    "#!/bin/sh\nLIMA_HOME='{}' exec '{}' \"$@\"\n",
+                    dir.path().join("home").display(),
+                    limactl.display()
+                ),
+            )
+            .expect("write limactl wrapper");
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755))
+                    .expect("make limactl wrapper executable");
+            }
+            std::fs::create_dir_all(dir.path().join("home")).expect("create LIMA_HOME");
+            let orch = LimaOrchestrator {
+                limactl_path: wrapper.to_string_lossy().into_owned(),
+            };
+            Some(Self { dir, orch })
+        }
+
+        fn instance_dir(&self, name: &str) -> PathBuf {
+            self.dir.path().join("home").join(name)
+        }
+
+        /// Write a minimal, never-started instance that `limactl` lists as
+        /// `Stopped` and can delete.
+        fn add_stopped_instance(&self, name: &str) {
+            let dir = self.instance_dir(name);
+            std::fs::create_dir_all(&dir).expect("create instance directory");
+            std::fs::write(
+                dir.join("lima.yaml"),
+                "images:\n- location: /nonexistent/ah-test-disk.img\n",
+            )
+            .expect("write instance lima.yaml");
+        }
+
+        /// An instance directory without `lima.yaml`: what another `limactl`
+        /// process leaves while it is deleting (or creating) that instance.
+        fn add_instance_mid_churn(&self, name: &str) -> PathBuf {
+            let dir = self.instance_dir(name);
+            std::fs::create_dir_all(&dir).expect("create half-deleted instance directory");
+            dir
+        }
+
+        /// Whether this `limactl` aborts on another instance's missing
+        /// `lima.yaml` (Lima <= 2.1). Lima >= 2.2 skips such instances, so
+        /// the retry path cannot be reached with it.
+        fn limactl_fails_on_churn(&self) -> bool {
+            let output = self.orch.run_limactl(&["list", "--json"]).expect("run limactl list");
+            !output.status.success()
+                && is_concurrent_instance_churn(&String::from_utf8_lossy(&output.stderr), None)
+        }
+    }
+
+    /// The race from the issue: `limactl delete` removes this VM, then fails
+    /// in its network reconcile because another instance is half-deleted.
+    /// `delete_instance` must report success once the instance is confirmed
+    /// gone, after waiting out the other deletion -- it must not fail, and it
+    /// must not report success while the instance still exists.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn lima_delete_tolerates_another_instance_being_deleted_concurrently() {
+        let Some(home) = PrivateLimaHome::new() else {
+            println!("SKIP: limactl not found in PATH");
+            return;
+        };
+        let own = "ah-own".to_string();
+        home.add_stopped_instance(&own);
+        assert_eq!(
+            home.orch.get_vm(&own).expect("list the fixture instance").state,
+            VmState::Stopped
+        );
+
+        let other = home.add_instance_mid_churn("ah-other-being-deleted");
+        let races = home.limactl_fails_on_churn();
+
+        // The other deletion completes a little later.
+        let finish_other_deletion = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(1500));
+            std::fs::remove_dir(&other).expect("finish the other instance's deletion");
+        });
+        let started = Instant::now();
+        let result = home.orch.delete_instance(&own, true, INSTANCE_CHURN_RETRY);
+        let elapsed = started.elapsed();
+        finish_other_deletion.join().expect("join the other deletion");
+
+        result.expect("deleting this VM must not fail because another VM is being deleted");
+        assert!(
+            !home.instance_dir(&own).exists(),
+            "the instance directory must be gone after a successful delete"
+        );
+        assert!(
+            matches!(home.orch.get_vm(&own), Err(VmError::NotFound(_))),
+            "the deleted instance must no longer be listed"
+        );
+        if races {
+            // With Lima <= 2.1 the delete can only be confirmed once the
+            // other instance's directory is gone.
+            assert!(
+                elapsed >= Duration::from_millis(1500),
+                "success must wait for the listing to become readable; took {elapsed:?}"
+            );
+        }
+    }
+
+    /// The retry is bounded, and a `limactl list` that keeps failing is an
+    /// error -- never an empty inventory, which callers would read as "every
+    /// VM is gone" (the old `get_vm` did, and a cleanup guard then skipped
+    /// deleting the VM it owned).
+    #[test]
+    #[serial_test::parallel(env)]
+    fn lima_list_failure_is_an_error_after_the_bounded_retry() {
+        let Some(home) = PrivateLimaHome::new() else {
+            println!("SKIP: limactl not found in PATH");
+            return;
+        };
+        home.add_stopped_instance("ah-listed");
+        home.add_instance_mid_churn("ah-stuck-without-yaml");
+        let races = home.limactl_fails_on_churn();
+
+        let policy = InstanceChurnRetry {
+            budget: Duration::from_millis(600),
+            initial_delay: Duration::from_millis(50),
+            max_delay: Duration::from_millis(200),
+        };
+        let started = Instant::now();
+        let listed = home.orch.retry_through_instance_churn(
+            policy,
+            &["list", "--json"],
+            None,
+            |output| home.orch.parse_list_json(&output.stdout),
+            || Ok(None),
+        );
+        let elapsed = started.elapsed();
+
+        if races {
+            let error = listed.expect_err("a persistently failing list must be an error");
+            assert!(
+                error.to_string().contains("lima.yaml: no such file or directory"),
+                "the error must carry limactl's stderr: {error}"
+            );
+            assert!(
+                elapsed >= Duration::from_millis(300) && elapsed < Duration::from_secs(10),
+                "the retry must run, and stop at its budget; took {elapsed:?}"
+            );
+        } else {
+            // Lima >= 2.2 lists the incomplete instance as Broken.
+            let vms = listed.expect("Lima >= 2.2 lists around an incomplete instance");
+            assert!(vms.iter().any(|vm| vm.id == "ah-listed"), "listed: {vms:?}");
+        }
+    }
+
+    /// A failure that is not churn is reported at once, not retried: `stop`
+    /// of an instance that does not exist names that instance's own missing
+    /// `lima.yaml`.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn lima_own_missing_instance_is_not_retried() {
+        let Some(home) = PrivateLimaHome::new() else {
+            println!("SKIP: limactl not found in PATH");
+            return;
+        };
+        let started = Instant::now();
+        let result = home.orch.retry_through_instance_churn(
+            INSTANCE_CHURN_RETRY,
+            &["stop", "--force", "ah-absent"],
+            Some("ah-absent"),
+            |_| Ok(()),
+            || Ok(None),
+        );
+        let elapsed = started.elapsed();
+        assert!(
+            matches!(result, Err(VmError::OperationFailed(_))),
+            "stopping a missing instance must fail: {result:?}"
+        );
+        assert!(
+            elapsed < INSTANCE_CHURN_RETRY.initial_delay * 20,
+            "a non-churn failure must not be retried; took {elapsed:?}"
         );
     }
 }
