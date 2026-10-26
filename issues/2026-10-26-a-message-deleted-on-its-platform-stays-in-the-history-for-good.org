@@ -1,0 +1,40 @@
+#+TITLE: A message deleted on its platform stays in the history for good
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-26
+  :observed_in: agent-harbor, SDS9 review (code reading of =crates/ah-local-db/src/history/adapter_store.rs=; not reproduced by a test)
+  :area: crates/ah-local-db/src/history/adapter_store.rs (=merge=), crates/ah-history-adapters (every adapter's incremental pass)
+  :END:
+
+* Observed
+
+  Writing an adapter conversation again merges it with the stored one:
+  messages are united by id and the newer copy of a message wins. An edit on
+  the platform therefore replaces the stored text, but a message deleted on
+  the platform (a Slack message removed because it held a secret, an e-mail
+  the user deleted, a GitHub comment taken down) is never removed: no
+  adapter reports deletions, the merge only adds, and the store has no
+  delete path for =history_conversations= at all. The history keeps, and
+  serves to every reader granted the source, content its author withdrew.
+  Masking still applies, so a recognized secret is masked on read; anything
+  the detectors do not recognize is served as it was.
+
+* Expected
+
+  =specs/Sensitive-Data-Sources.md= § "History adapters as implemented
+  (SDS9)" says only that writing a conversation again "merges it (messages
+  united by id, the newer copy winning)"; it does not say that deletions are
+  kept. The spec should state what happens to a withdrawn message, and the
+  user should be able to remove history they did not mean to keep.
+
+* Suggested direction
+
+  Decide the policy in the spec first (mirror platform deletions where the
+  API reports them: Slack's =message_deleted= events and =tombstone= subtype,
+  Graph's delta query =@removed=, IMAP =EXPUNGE= / =VANISHED=; GitHub returns
+  404 for a deleted comment), add a tombstone to the merge so a deleted
+  message replaces its stored copy rather than vanishing from the page only,
+  and give the user an =ah history forget= (a conversation, a partition, an
+  account) that deletes the rows and their blind-index tokens.

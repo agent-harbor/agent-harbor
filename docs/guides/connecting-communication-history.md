@@ -345,7 +345,9 @@ Every sandbox hides the local stores of the mail and chat clients: the
 Slack, Discord, Element, Teams and Zulip desktop apps' data, Telegram
 Desktop's `tdata`, Signal Desktop's database, WhatsApp's, Apple Messages'
 `~/Library/Messages`, Apple Mail's, Outlook's, Thunderbird's, Evolution's,
-Geary's and KMail's mail stores, and `~/Maildir` (the full list is in
+Geary's, KMail's and Mailspring's mail stores, and `~/Maildir`, including
+their Flatpak and Snap installs (Ubuntu's default Thunderbird is a Snap; the
+full list is in
 `crates/ah-domain-types/src/client_stores.rs`). The exports and stores your
 history accounts name (`path`) are hidden too. No profile can un-hide
 them: the history is reachable only through the daemon.
@@ -363,3 +365,9 @@ sync` when you want the history refreshed.
   source code, HTML); PDFs, images and office documents keep their name and
   type only.
 - WhatsApp exports carry no time zone: their times are read as UTC.
+- A message deleted on its platform stays in the history: syncs add and
+  update, but do not yet remove what was withdrawn.
+- An e-mail is marked as yours when its `From` address is yours, which a
+  sender can forge; treat a message you do not recognize with care.
+- An e-mail the adapter cannot read (larger than 25 MiB, or broken) is
+  skipped with a warning in the daemon's log, so it does not stop the sync.

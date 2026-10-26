@@ -1871,14 +1871,31 @@ CSV, source files; HTML as Markdown), at most 1 MiB read and 64 KiB kept,
 and is indexed and searched with the body; binary formats keep their name
 and type only.
 
+**Bounds on hostile input.** Every platform's content is someone else's to
+write (an e-mail's sender, any member of a Slack channel, whoever made an
+export), so the extraction is bounded in time and size: the Markdown
+converters run in time linear in their input, with list indentation and
+quote nesting capped at eight levels and a link inside a link (which HTML
+forbids) not nested again; one message keeps at most 256 KiB of body and 100
+attachments; a thread follows at most 50 pages of comments, reviews or
+discussions (a server answering with a next page forever is cut there). An
+e-mail that cannot be read (larger than 25 MiB or the response bound, or not
+a message) is skipped with a warning naming its provider id rather than
+failing its page, since a message anyone can send must not stop the
+account's sync; and Gmail's incremental mark is its own receive time
+(`internalDate`), never the `Date` header a sender writes, which a date in
+the future would otherwise turn into "only mail after it" for every later
+pass.
+
 **The HTTP edge** (`ah_history_adapters::http`): `429`, and a `403` that says
 it is a rate limit, wait the `Retry-After` (seconds or HTTP date, bounded at
 five minutes) or `x-ratelimit-reset`, else back off exponentially; server
 errors and transport failures back off; six attempts in all. `401` (or a
 non-rate-limit `403`) ends the sync as `auth`. The credential is sent only to
-the API's host (and Slack's file host): a `Link` URL or file URL elsewhere is
-not followed, redirects are never followed, and responses are bounded
-(32 MiB). Platform error text is scrubbed of token shapes before it is kept.
+the API's host, with the base's scheme and port, and to Slack's file host
+over https only (a plain-http base, accepted only on loopback, never carries
+it off the host): a `Link` URL or file URL elsewhere is not followed,
+redirects are never followed, and responses are bounded (32 MiB). Platform error text is scrubbed of token shapes before it is kept.
 Slack calls are paced to its Tier 3 rate.
 
 **Platform choices.** Slack: the Web API with a user token (the member's
@@ -1907,14 +1924,17 @@ spawned by the daemon with bounded output and time) with the hardened
 read-only open that leaves no side file, because the history key must never
 share a process with the parse of a foreign database (the SDS2 isolation
 condition); an attachment is read only from inside the store's own
-`Attachments` directory. Exports refuse symbolic links and files above
-512 MiB.
+`Attachments` directory. An export's files are read only when they are
+regular files that resolve inside the export: a linked file is refused, and
+so is a path through a directory link that leads out of the export (an
+unzipped archive can carry links); a file above 512 MiB is refused.
 
 **The sandbox hides the client stores.** The `sensitive-data` set gains the
 local stores of the mail and chat clients (`client_stores.rs`: the Slack,
 Discord, Element, Teams and Zulip desktop apps, Telegram Desktop, Signal
 Desktop, WhatsApp, Apple Messages, Apple Mail, Outlook, Thunderbird,
-Evolution, Geary, KMail and `~/Maildir`, with their Flatpak locations),
+Evolution, Geary, KMail, Mailspring and `~/Maildir`, with their Flatpak and
+Snap locations, Ubuntu's default Thunderbird among them),
 resolved from the launch's `HOME`, `APPDATA` and `LOCALAPPDATA` on each
 platform, and hidden wherever Agent Harbor's own state is (the Linux mount
 backend, the Seatbelt deny rules, every resolved `SandboxSpec`; no profile
@@ -1936,6 +1956,22 @@ directory source a session is not granted, whatever the session is granted.
 - **Binary attachments** (PDF, office documents, images) are not read.
 - **Windows** does not hide history account paths (it hides no directory
   source yet); macOS and Windows have not run the adapters' suites.
+- **A deleted message stays**: the merge only adds and replaces, no adapter
+  reports a deletion, and the store has no way to forget a conversation, so
+  a message withdrawn on its platform is still served (masked like the rest)
+  ([issue](../issues/2026-10-26-a-message-deleted-on-its-platform-stays-in-the-history-for-good.org)).
+- **An e-mail's `self` role trusts its `From` header**, which a sender can
+  set to the user's address
+  ([issue](../issues/2026-10-26-an-e-mail-whose-from-header-names-the-user-is-marked-as-the-user-s-own.org)).
+- **An export is parsed whole on a daemon runtime worker**, with a bound per
+  file but none per export
+  ([issue](../issues/2026-10-26-an-export-sync-parses-the-whole-export-on-a-daemon-runtime-worker.org)),
+  and **IMAP buffers a message whole** before its size is checked
+  ([issue](../issues/2026-10-26-the-imap-adapter-reads-a-message-whole-before-it-checks-its-size.org)).
+- **Platform terms**: the Slack user-token and Gmail/Graph reads use the
+  platforms' documented APIs under the user's own credential; Discord is
+  read only from the data package because its terms forbid automating a user
+  account. A live run should confirm each platform's rate limits and scopes.
 
 ## Planned Changes
 
