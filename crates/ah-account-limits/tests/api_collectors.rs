@@ -1406,6 +1406,33 @@ async fn e2e_deepseek_and_kimi_balance_collectors_produce_credit_windows() {
     );
     assert_eq!(fixture.calls_of("deepseek"), 1, "no further call");
     assert_eq!(fixture.calls_of("moonshot"), 1, "no further call");
+
+    // Review of AL20: each DeepSeek signal limits the account on its own.
+    // `is_available: false` with a balance left (the documented "balance
+    // sufficient for API calls" flag says no), and a spent balance while
+    // the flag still says yes.
+    for (what, available, total) in [
+        ("is_available false, balance left", false, "3.00"),
+        ("is_available true, balance spent", true, "0.00"),
+    ] {
+        fixture.state.set_usage_script(UsageScript::default().with(
+            UsageFixture::DeepSeek,
+            UsageReply::json(
+                serde_json::json!({"is_available": available, "balance_infos": [
+                {"currency": "CNY", "total_balance": total, "granted_balance": "0.00",
+                 "topped_up_balance": total}]}),
+            ),
+        ));
+        let read = deepseek.collect(&deepseek_key, &ctx()).await.expect("collects");
+        assert_eq!(read.windows.len(), 1, "{what}");
+        assert_eq!(
+            read.windows[0].values.status,
+            WindowStatus::Limited,
+            "{what}"
+        );
+        assert_eq!(read.windows[0].values.reset_at_ms, None, "{what}: no reset");
+    }
+
     assert_no_quota_spent(&fixture);
 }
 
