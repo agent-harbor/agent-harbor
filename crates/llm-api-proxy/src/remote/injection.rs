@@ -2408,12 +2408,18 @@ impl UpstreamRequestHooks for ConnectionInjection {
         // account's, whichever agent's session met them (decision Q39).
         let credential = self.credential();
         let account = credential.account_name().to_string();
-        self.accounts.book.observe_headers(
+        let observations = self.accounts.book.observe_headers(
             credential.agent(),
             &account,
             headers.iter().map(|(name, value)| (name.as_str(), value.as_str())),
             chrono::Utc::now().timestamp_millis(),
         );
+        // Sink (c), milestone AL17: every proxied response's windows reach
+        // the server, except those of a response that refused the
+        // credential (AL-INVALID-FIX), as on every other sink.
+        if !crate::account_limits::response_refuses_credential(status) {
+            self.accounts.book.report(observations);
+        }
         if status < 400 {
             let held = self.holding.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).take();
             if let Some(held) = held {

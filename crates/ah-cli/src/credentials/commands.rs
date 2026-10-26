@@ -238,6 +238,32 @@ pub enum CredentialCommands {
         /// The longest wait for `--refresh`, in seconds.
         #[arg(long, default_value_t = 120, value_parser = clap::value_parser!(u64).range(1..=3600))]
         timeout_seconds: u64,
+        /// Print the stored history of one window of ACCOUNT instead of the
+        /// view: a window kind (`5h` or `rolling_5h`, `weekly`, `daily`,
+        /// `monthly`, `per_minute`, `credits`, `overage`, `other`).
+        #[arg(
+            long,
+            value_name = "WINDOW",
+            requires = "account",
+            conflicts_with_all = ["watch", "refresh"]
+        )]
+        history: Option<String>,
+        /// With `--history`: only rows observed since then, a duration back
+        /// from now (`7d`, `36h`, `90m`, `2w`) or an RFC 3339 time.
+        #[arg(long, value_name = "DURATION|RFC3339", requires = "history")]
+        since: Option<String>,
+        /// With `--history`: the window's scope (`opus`, `sonnet`, …); the
+        /// account-wide window when omitted.
+        #[arg(long, requires = "history")]
+        scope: Option<String>,
+        /// With `--history`: at most this many rows, the newest (1-5000).
+        #[arg(
+            long,
+            requires = "history",
+            default_value_t = ah_rest_api_contract::ACCOUNT_LIMIT_HISTORY_DEFAULT_LIMIT,
+            value_parser = clap::value_parser!(i64).range(1..=ah_rest_api_contract::ACCOUNT_LIMIT_HISTORY_MAX_LIMIT)
+        )]
+        limit: i64,
     },
     /// Remove an account and its credentials, or (with `--service`) a named
     /// service credential from the vault. An account whose login mailbox was
@@ -472,8 +498,8 @@ pub enum CredentialCommands {
         /// unlock the vault so pulled objects can be decrypted/verified.
         #[arg(long)]
         passphrase: Option<String>,
-        /// Hand rotating OAuth accounts that were never opted into sync over
-        /// to the LLM proxy host (see `ah credentials push --help`).
+        /// Hand rotating OAuth accounts over to the LLM proxy host (see
+        /// `ah credentials push --help`).
         #[arg(long)]
         include_rotating: bool,
     },
@@ -484,12 +510,11 @@ pub enum CredentialCommands {
     /// Before uploading, every registry account whose sealed object is missing
     /// or out of date is (re)sealed, so credentials minted, imported or
     /// refreshed since are included. Rotating OAuth accounts (refresh-token
-    /// based, e.g. an imported Claude/Codex/grok login) are only sealed once
-    /// opted in by `mint`/`add` on a device with a vault, because two
-    /// machines refreshing one such token invalidate it. `--include-rotating`
-    /// hands one that was never opted in over to the LLM proxy host of this
-    /// vault, and refuses it (never sealing it for every device) when there
-    /// is none or the proxy cannot hold it.
+    /// based, e.g. a Claude/Codex/grok login) are never sealed or uploaded for
+    /// every device, however they were stored, because two machines
+    /// refreshing one such token invalidate it. `--include-rotating` hands
+    /// one over to the LLM proxy host of this vault, and refuses it when
+    /// there is none or the proxy cannot hold it.
     Push {
         /// Server (NAME from the `[servers.<name>]` catalog or a raw http(s)
         /// URL); defaults to the same resolution `ah login` uses.
@@ -501,9 +526,8 @@ pub enum CredentialCommands {
         /// Preview the push without changing anything.
         #[arg(long)]
         dry_run: bool,
-        /// Hand rotating OAuth accounts that were never opted into sync over
-        /// to the LLM proxy host of this vault; without one they are refused,
-        /// never sealed for every device.
+        /// Hand rotating OAuth accounts over to the LLM proxy host of this
+        /// vault; without one they are refused, never sealed for every device.
         #[arg(long)]
         include_rotating: bool,
     },
@@ -1188,7 +1212,22 @@ impl CredentialsArgs {
                 watch,
                 refresh,
                 timeout_seconds,
+                history,
+                since,
+                scope,
+                limit,
             } => {
+                let history = history
+                    .map(|window| {
+                        crate::credentials::status::HistoryRequest::parse(
+                            &window,
+                            scope,
+                            since.as_deref(),
+                            limit,
+                            chrono::Utc::now().timestamp_millis(),
+                        )
+                    })
+                    .transpose()?;
                 crate::credentials::status::run_status(
                     &credentials_config,
                     crate::credentials::status::StatusOptions {
@@ -1200,6 +1239,7 @@ impl CredentialsArgs {
                         watch,
                         refresh,
                         refresh_timeout: std::time::Duration::from_secs(timeout_seconds),
+                        history,
                     },
                 )
                 .await
@@ -1289,6 +1329,7 @@ impl CredentialsArgs {
                             watch: false,
                             refresh: true,
                             refresh_timeout: std::time::Duration::from_secs(timeout_seconds),
+                            history: None,
                         },
                     )
                     .await
@@ -2831,9 +2872,12 @@ async fn add_account(
     )
     .await;
 
-    // `add` seals whatever the kind: running a fresh login for Agent Harbor
-    // on a vault-enrolled device is the opt-in into sync, as it is for `mint`
-    // (unlike `import`, which keeps a rotating login local). The account's
+    // `add` seals a shareable login on a vault-enrolled device for sync, as
+    // `mint` does. A single-holder (rotating) login is never sealed for every
+    // device, on any store (decision Q59): it stays on this device, like an
+    // `import`, until `push --include-rotating` hands it over to the LLM
+    // proxy host; `seal_after_store` reports it as `KeptLocal`. On the proxy
+    // store such a login was taken into custody above. The account's
     // `credential_kind` was recorded by `acquire_and_store`.
     let seal = vault_bridge::seal_after_store(
         config,
@@ -2863,14 +2907,14 @@ async fn add_account(
         );
     } else {
         print_add_output(account, &acquisition.credential_file, false);
+    }
+    // The seal note goes to stderr in both modes, so `--json` stdout stays a
+    // single JSON document; a login kept local also gets the concurrent-use
+    // warning, as an `import` of one does.
+    if !json_output || seal == vault_bridge::SealAfterStore::KeptLocal {
         eprintln!("  {}", vault_bridge::seal_after_store_note(&seal));
     }
-    // A sealed rotating login is uploaded by the next plain `push`, which
-    // says nothing about it (its object is then unchanged), so warn here. The
-    // notice goes to stderr in both modes, so `--json` stdout stays a single
-    // JSON document.
-    if account.credential_kind.is_some() && matches!(seal, vault_bridge::SealAfterStore::Sealed(_))
-    {
+    if seal == vault_bridge::SealAfterStore::KeptLocal {
         eprintln!(
             "  Note: {}",
             vault_bridge::rotating_credential_warning(&vault_bridge::account_label(
@@ -3256,13 +3300,15 @@ async fn import_account(
         );
     } else {
         print_add_output(&account, &credential_file, true);
-        if let Some(seal) = &seal {
+        if let Some(seal) =
+            seal.as_ref().filter(|seal| **seal != vault_bridge::SealAfterStore::KeptLocal)
+        {
             eprintln!("  {}", vault_bridge::seal_after_store_note(seal));
         }
     }
     // The rotating notice goes to stderr in both modes, so `--json` stdout
     // stays a single JSON document.
-    if seal.is_none() {
+    if matches!(seal, None | Some(vault_bridge::SealAfterStore::KeptLocal)) {
         eprintln!(
             "  Note: {}",
             vault_bridge::rotating_credential_warning(&label)
@@ -4718,7 +4764,10 @@ mod unlock_method_show_tests {
 /// This host's vault device when `config`'s store is the remote LLM proxy's
 /// credential store and `agent` has a login shape the proxy can hold
 /// (`specs/Remote-LLM-Proxy-Held-Login-Custody.md` § How a login reaches the proxy host).
-fn proxy_store_device_for(config: &CredentialsConfig, agent: AgentSoftware) -> Option<String> {
+pub(crate) fn proxy_store_device_for(
+    config: &CredentialsConfig,
+    agent: AgentSoftware,
+) -> Option<String> {
     if !crate::credentials::custody::holdable_agent(agent) {
         return None;
     }
@@ -4900,9 +4949,9 @@ fn refuse_keychain_custody_on(macos: bool, agent: AgentSoftware, action: &str) -
     Ok(())
 }
 
-/// Take custody of `payload` as `account` on the proxy's store (`add` and
-/// `import`), confirming native copies first, and report it.
-async fn finish_with_custody(
+/// Take custody of `payload` as `account` on the proxy's store (`add`,
+/// `import` and `mint`), confirming native copies first, and report it.
+pub(crate) async fn finish_with_custody(
     config: &CredentialsConfig,
     account: ah_credentials::Account,
     payload: serde_json::Value,
@@ -4943,10 +4992,10 @@ async fn finish_with_custody(
     let sha = ah_credentials::custody::refresh_token_sha256(account.agent, &payload)
         .context("a holdable login has a refresh token")?;
     let copies = custody::find_local_copies(account.agent, &sha);
-    let command = if action == "added" {
-        "ah credentials add"
-    } else {
-        "ah credentials import"
+    let command = match action {
+        "added" => "ah credentials add",
+        "minted" => "ah credentials mint",
+        _ => "ah credentials import",
     };
     custody::confirm_native_copies(&copies, command)?;
     let (held, report) =

@@ -2,8 +2,8 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: DBISO-M11 (a process step) can run now. DBISO-M1's code is in the tree, awaiting review and landing on agents; then the fleet switch to ah-release before DBISO-M2 lands, and the operator's answer on release-channel Nix builds of the Linux release artifacts. The operator accepted every areq, open question and new surface on 2026-10-25; the fixture repository's owner, LFS use and deploy key are confirmed when it is created (DBISO-M8).
-  :last_updated: 2026-10-25
+  :next_steps: DBISO-M11's merge of agents-to-dev-2026-10-14 is on agents; whether PR #658 is closed is the operator's decision. DBISO-M1's code is in the tree, awaiting review and landing on agents; then the fleet switch to ah-release before DBISO-M2 lands, and the operator's answer on release-channel Nix builds of the Linux release artifacts. The operator accepted every areq, open question and new surface on 2026-10-25; the fixture repository's owner, LFS use and deploy key are confirmed when it is created (DBISO-M8).
+  :last_updated: 2026-10-26
   :current_milestone: DBISO-M1
   :executive_summary: Implement [[file:../specs/Local-State-Isolation.md][Local-State-Isolation.md]] and [[file:../specs/Database-Promotion-Gates.md][Database-Promotion-Gates.md]]: release builds always open their own state (DBISO-AREQ1) through two build channels with their own roots, one more migration flatten whose retired-lineage databases are reset loudly with quarantine and import, a loud refusal and explicit ah db repair for unrecognized histories, migrations frozen at dev (during the interim, an agents rewrite that affects a released build ships with another flatten) with fixture-based upgrade and rollback gates at dev. DBISO-M1 in progress (code landed, fleet switch pending); the rest not started.
   :END:
@@ -34,6 +34,12 @@
   =issues/2026-10-12-a-newer-ah-migrates-the-shared-database-and-locks-out-the-installed-release.org=,
   =issues/2026-10-24-account-selection-runs-blind-when-the-daemon-database-cannot-be-opened.org=,
   and the operator's reviews of 2026-10-25.
+  2026-10-26, it happened again: on a fleet CI host, a dev build of the unpushed
+  branch =enabled-practices= migrated the release =daemon.sqlite= with a
+  version that =agents= uses for another migration. The fleet pin now
+  registers no session
+  (=issues/2026-10-26-a-dev-build-of-an-unpushed-branch-migrated-a-fleet-hosts-release-database-with-a-colliding-version.org=;
+  evidence for DBISO-AREQ2 and DBISO-AREQ10).
 
   Campaign constraint (operator, 2026-10-25): this campaign keeps the current
   database file names, =daemon.sqlite= and =state.db=, at every location, and
@@ -211,6 +217,11 @@
       file: crates/ah-db-migrations/tests/classification.rs
       description: One fixture per class, including a retired genesis row with each recognized checksum and with an unlisted one, a retired genesis row followed by unknown migrations and by a failed row, and an empty tracking table without product tables (all =retired=); a newer-genesis row, a lowest row that is no known genesis, and the current genesis version with another checksum (all =unrecognized=); chain-era markers; a current-genesis store without a stamp; stamps of another channel, checkout and store; and an =ahead= store
       status: pending
+    - test_name: same_version_collision_classifies_as_unrecognized
+      file: crates/ah-db-migrations/tests/classification.rs
+      description: A current-genesis store whose applied version V is in the build's set with a different checksum, because another branch used V for another migration (the 2026-10-26 shape: =20261025000100_session_prompt_snapshots= applied, =20261025000100_imported_sessions_recording_generation= embedded), classifies as =unrecognized= with V tagged =modified=. The rendered refusal banner names the store, its absolute path and V, and both migration names (the recorded row's description and the embedded file's), as Local-State-Messages.md § Refusal banner specifies for a =modified= line. The store's bytes are unchanged.
+      negative_control: The same store with the build's own checksum at V classifies as =current=
+      status: pending
     - test_name: unrecognized_store_is_never_written
       file: crates/ah-local-db/tests/unavailable_store.rs
       description: Opening an =unrecognized= or =unreadable= store with the owner build, and running the daemon against it, leaves the main file and its =-wal= byte-identical and creates no other database file in the root
@@ -285,7 +296,7 @@
 
 ** DBISO-M5: Migration hooks, flatten registration and the range check
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on:
    :complexity: medium
    :END:
@@ -294,10 +305,12 @@
     DBISO-AREQ9, DBISO-AREQ10, DBISO-AREQ8 and the interim campaign process (Introduction), per [[file:../specs/Database-Promotion-Gates.md][Database-Promotion-Gates.md § Rules]], [[file:../specs/Database-Promotion-Gates.md][§ The freeze set]], [[file:../specs/Database-Promotion-Gates.md][§ Release refs outside the dev gates]], [[file:../specs/Database-Promotion-Gates.md][§ Gates by branch]], [[file:../specs/Database-Promotion-Gates.md][§ The range check]] and [[file:../specs/Database-Promotion-Gates.md][§ The flatten]]. The operator decided on 2026-10-25 that =agents= has no freeze set during the interim, so =release-refs.toml= has no freeze setting.
 
 *** Deliverables
-    - [ ] The freeze set (the tip of =origin/dev=); the commit hook's static checks against the locally known freeze set.
-    - [ ] =--range= / =--target= mode comparing trees against the target's frozen tree, including manifest lines, the statement allow-list and flatten registration; ignores =SKIP=.
-    - [ ] =--release-tags= mode: reports each rewrite, deletion or back-dated addition against a release tag of the current lineage reachable from the ref, unless the tree is a registered flatten; the =pre-push= stage runs it for pushes to a release ref, against the remote's ref values and tags, and only warns.
-    - [ ] The required gate job in =.github/workflows/migration-promotion-gate.yml= on pull requests into =dev= and =stable= and in the merge queue; for =stable=, the check that every migration file is on =dev='s tip.
+    - [X] The freeze set (the tip of =origin/dev=); the commit hook's static checks against the locally known freeze set. (=scripts/hooks/check-migrations-append-only.py= without a mode, =commit_check=: naming, up/down pairing, duplicate versions in a root and across the roots of a store, both backends paired, frozen files unchanged in normalized SQL against =origin/dev= as last fetched (=--freeze-ref=) unless a registered flatten, a warning for a migration the commit adds that is not above the freeze set's maximum; no network. =.pre-commit-config.yaml= hook =migrations-append-only=, stages =pre-commit= and =manual=. The earlier append-only rule, which refused any rewrite of any committed migration, is gone: outside the freeze set migrations change freely, as the spec says)
+    - [X] =--range= / =--target= mode comparing trees against the target's frozen tree, including manifest lines, the statement allow-list and flatten registration; ignores =SKIP=. (=range_check= / =range_findings=: frozen files renumbered, deleted or edited; their manifest lines unchanged; added files above the frozen maximum, unique, pinned with their checksum, inside the allow-list (=AllowList=, documented in the spec's § The range check); unresolvable endpoints fail closed with exit 2. The mode reads no environment)
+    - [X] =--release-tags= mode: reports each rewrite, deletion or back-dated addition against a release tag of the current lineage reachable from the ref, unless the tree is a registered flatten; the =pre-push= stage runs it for pushes to a release ref, against the remote's ref values and tags, and only warns. (=release_tag_check=, =--pre-push= / =pre_push=: push updates from git's stdin or prek's =PRE_COMMIT_*= variables; tags and the pushed branch fetched into =refs/ah-migration-hooks/<remote>/=; tags reachable from the pushed commit or the remote's current value. Hook =migrations-release-tags=, stage =pre-push=, =verbose= so the warning shows; =default_install_hook_types: [pre-commit, pre-push]= and =just reinstall-pre-commit-hooks= install it)
+    - [X] The required gate job in =.github/workflows/migration-promotion-gate.yml= on pull requests into =dev= and =stable= and in the merge queue; for =stable=, the check that every migration file is on =dev='s tip. (Job =migration-promotion-gate=, =fetch-depth: 0=, the script called directly; =stable= adds =--require-in origin/dev=. Contract =tests/migration_promotion_gate_contract.py= (=just test-migration-promotion-gate-contract=, also a step of =ci.yml='s lint job). Open (operator): add =migration-promotion-gate= to the required status checks of =dev= and =stable=; that is a GitHub setting)
+    - [X] Flatten registration (=flatten_status=) and the reading side of =retired_geneses.toml= (=parse_retired_geneses=; the file itself is DBISO-M10's). The spec named the file but not its format; § The flatten item 3 now defines it (one =[[retired]]= table per flattened root and retired genesis), and the snapshot names =lineage-<old genesis>-{sqlite,postgres}.snapshot=.
+    - Current state, as the gate reports it: =--range origin/dev..origin/agents --target origin/dev= (agents at =6ae568aab=, dev at =2db5ad456=) refuses with 38 findings: the four files of =20260929000001_executor_features_org_key= are back-dated (below =dev='s =20260930000001=), and 34 statements (19 SQLite, 15 PostgreSQL) of the migrations after =dev='s tip are outside the allow-list (table rebuilds that =DROP= existing tables, =UPDATE= of existing rows, =CREATE UNIQUE INDEX= on existing tables, =PRAGMA=, PostgreSQL =DO= blocks). No frozen file or manifest line differs. This is expected: the next promotion is refused until the flatten (DBISO-M10) folds those migrations into a new genesis, which the gate then accepts as a registered flatten. =--release-tags HEAD= against the local tags reports nothing: 13 tags of the current lineage, 0 findings.
 
 *** Verification
     - test_name: just test-migration-range-check
@@ -305,21 +318,25 @@
       description: Synthetic repositories: against a target tip, a renumber, edit or deletion of a file at the tip, a back-dated addition, a duplicate version, a recomputed manifest line, a merge whose combined order breaks, a =DROP COLUMN=, an unregistered flatten (deleted files without a =retired_geneses.toml= entry), and a pull request into =stable= adding a migration that =dev='s tip lacks are each refused; a registered flatten and a clean merge of two checked parents are accepted
       negative_control: A comment-only edit of a frozen file, a renumber of a file that only a feature branch has, and a properly ordered addition pass
       falsifying_mutation: Make the range check read =SKIP=; the =SKIP=-set case must still fail
-      status: pending
+      status: passing 2026-10-26 (=just test-migration-range-check=: 46 tests run, 46 passed, one log per test under =.result/test-logs/migration-hooks/=. Range cases =RangeCheckTests=: renumber, edit, deletion, back-dated addition (and one at the frozen maximum), duplicate version and a collision with the notification-routing root, recomputed manifest line (and a manifest-only change), unpinned addition, merge whose combined order breaks, =DROP COLUMN=, a drop of another root's table of the same store, unregistered flatten (no =retired_geneses.toml= entry; no snapshots), =stable= pull request with a migration =dev= lacks, unresolvable refs (exit 2) each refused; registered flatten, clean merge of two checked parents, and the negative controls accepted. The falsifying mutation is a test of its own, =test_range_check_skip_case_catches_a_script_that_reads_skip=: the mutant passes the =SKIP= case. Also =AllowListTests=, =CommitHookTests= (including =test_commit_hook_runs_through_prek_on_a_normal_commit=: the real hook definition installed with prek, a normal commit passes, a frozen edit is refused, =SKIP= honoured), retired-genesis parsing, the normalization corpus and the manifest agreement)
     - test_name: release_tag_check_warns_on_rewrite_without_flatten
       file: scripts/test_check_migrations_append_only.py
       description: Synthetic repository with =v*= tags on =agents= and a newer untagged migration at the tip: editing, renumbering or deleting a tagged migration, or adding one below the newest tag's version, is reported with the tag and the file; the same rewrite inside a registered flatten, and a renumber of the untagged migration, report nothing; tags of a retired genesis are ignored; the exit status is 0 in every case
       negative_control: A comment-only edit of a tagged migration reports nothing
       vacuity_guard: Asserts the synthetic repository has at least one qualifying tag
-      status: pending
+      status: passing 2026-10-26 (in =just test-migration-range-check=; =python3 -m unittest scripts.test_check_migrations_append_only.ReleaseTagTests.release_tag_check_warns_on_rewrite_without_flatten=. Exactly 2 tags qualify; the retired lineage's =v0.0.1= never appears)
     - test_name: push_hook_warns_against_remote_release_tags
       file: scripts/test_check_migrations_append_only.py
       description: With a stale local =origin/agents= and no local tags, the =pre-push= stage warns about a push that edits a migration contained only in a release tag of the remote, using the remote value passed on stdin and the fetched tags, and the push proceeds
-      status: pending
+      status: passing 2026-10-26 (in =just test-migration-range-check=; =python3 -m unittest scripts.test_check_migrations_append_only.ReleaseTagTests.push_hook_warns_against_remote_release_tags=. A force push of an amended commit, so the tag is reachable only from the remote's value; run through prek with the real hook definition (prek passes git's stdin values as =PRE_COMMIT_*=) and through a plain git hook reading stdin. Falsified by ignoring the remote value: both cases fail. The user's tags stay empty; =test_push_hook_fetch_leaves_local_tags_and_remote_tracking_refs_alone= pins that the fetch (=--refmap== empty) moves neither a stale =origin/agents= nor =refs/tags=, and =test_push_hook_degrades_to_local_tags_when_the_remote_is_unreachable= that an unreachable remote falls back to the local tags, still warns and exits 0)
     - test_name: release_workflow_has_no_migration_range_step
       file: tests/release_channel_ancestry_contract.py
       description: =release.yml= runs the ancestry and clean-checkout check and no migration range check; no workflow triggers on pushes to =agents=
-      status: pending
+      status: passing 2026-10-26 (=just test-release-channel-ancestry-contract=; 2 negative mutations rejected: a range step in =release.yml=, a push trigger on =agents= in the gate workflow. The trigger check reuses =triggers_on_branch= of =tests/agents_branch_ci_contract.py=)
+    - test_name: migration_promotion_gate_contract
+      file: tests/migration_promotion_gate_contract.py
+      description: The gate workflow triggers on pull requests into exactly =dev= and =stable= and on =merge_group=, has one job =migration-promotion-gate= with a full-history checkout, and calls the script directly; its step, executed in synthetic repositories, passes a proper addition into =dev=, refuses a frozen edit (also with =SKIP= set, and in the merge queue), refuses a =stable= pull request adding a migration =dev= lacks and any other base
+      status: passing 2026-10-26 (=just test-migration-promotion-gate-contract=: 16 negative mutations rejected, among them a plain GitHub-hosted runner (the job follows the =CI_RUNNER_MODE= switch, self-hosted by default, with the Nix dev shell's Python), a shallow checkout, =|| true=, a run through prek, =stable= without the =dev= check, no merge queue, a push trigger, a path filter, =continue-on-error=, the head as target, and three script mutations (reads =SKIP=, ignores frozen edits, ignores =--require-in=). =just test-agents-branch-ci-contract= passes with the new workflow)
 
 ** DBISO-M6: =ah db repair=, =ah db import=, =ah health= local state
    :PROPERTIES:
@@ -343,7 +360,7 @@
 
 ** DBISO-M7: Exact embedding
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on:
    :complexity: small
    :END:
@@ -352,17 +369,18 @@
     DBISO-AREQ11, per [[file:../specs/Database-Promotion-Gates.md][Database-Promotion-Gates.md § Rules]] rule 4.
 
 *** Deliverables
-    - [ ] =build.rs= in every crate that embeds migrations, tracking each root and compiling the set digest.
+    - [X] =build.rs= in every crate that embeds migrations, tracking each root and compiling the set digest. (=crates/ah-local-db/build.rs= for =migrations= and =migrations/postgres=; =crates/ah-notification-routing/build.rs=, whose =include_str!= list =store::MIGRATION_FILES= must equal the tree; =platform/crates/ah-billing/build.rs= and =platform/crates/ah-breakage-ingest/build.rs=. Shared code: =crates/ah-db-migrations/src/embedded_set.rs= (the digest definition, added to rule 4 of the spec) and =src/build_script.rs=, used as a build-dependency without the new default =runner= feature so SQLx is not compiled twice.)
+    - [X] =ah health= reports the embedded head version and set digest per root: the Local state section's build entry and =local_state.build.migration_roots[]= in =--json= (=crates/ah-cli/src/health/local_state.rs=; field names recorded in Local-State-Messages.md § =ah health=). The genesis fields and the stores stay with DBISO-M3 and DBISO-M6.
 
 *** Verification
     - test_name: embedded_migration_digest_matches_tree
       file: crates/ah-local-db/tests/embedded_set.rs
       description: The compiled digest equals the digest of the migration files on disk
-      status: pending
+      status: passing 2026-10-26 (=just test-rust-package-focused ah-local-db embedded=: 2 tests run, 2 passed; it also requires what =sqlx::migrate!= embedded to equal the tree. =just test-rust-package ah-local-db=: 656 tests run, 656 passed. The same check for the other crates: =ah-notification-routing= =tests/embedded_set.rs=, =ah-billing= and =ah-breakage-ingest= =tests/embedded_set.rs=, all passing)
     - test_name: just test-incremental-migration-embedding
       file: justfile
       description: Build, add a migration file without touching Rust sources, rebuild; the binary's reported digest and head change
-      status: pending
+      status: passing 2026-10-26 (=just test-incremental-migration-embedding=, script =scripts/test-incremental-migration-embedding.py=: a scratch copy of the tree and a scratch =CARGO_TARGET_DIR=, 6 builds of =ah-local-db='s =embedded_migration_sets= example. Covers an added SQLite file (head and digest change), a comment-only edit (digest unchanged), an SQL edit (digest changes, head unchanged), a deletion (original set back) and an added PostgreSQL file (only that root changes). Each digest is checked against an independent Python computation and against what =sqlx::migrate!= embedded. =--falsify= (the build script watches only itself) fails at the first rebuild with a stale set, as it should)
 
 ** DBISO-M8: Fixture corpus and the dev-gate upgrade and rollback tests
    :PROPERTIES:
@@ -423,7 +441,7 @@
 *** Verification
     - test_name: e2e_dev_and_release_builds_share_a_machine
       file: tests/e2e-tests/local-state-isolation/tests/dev_and_release.rs
-      description: The release binary creates sessions; the dev binary (with an extra migration, run from a directory outside any checkout, with =AH_HOME= and =AH_DAEMON_DB_PATH= unset, and once more as an agent launched by =ah agent start=) runs session list, credentials status and a launch; every file under the release roots, the release credential store included, is byte-identical afterwards and the release daemon starts and lists its sessions
+      description: The release binary creates sessions; the dev binary (with an extra migration whose version is also one of the release binary's migrations under another name, the 2026-10-26 collision; run from a directory outside any git worktree, with =AH_DEV_MODE=, =AH_HOME= and =AH_DAEMON_DB_PATH= unset, and once more as an agent launched by =ah agent start=) runs session list, credentials status and a launch; every file under the release roots, the release credential store included, is byte-identical afterwards and the release daemon starts and lists its sessions
       negative_control: The same dev run with =AH_SHARE_RELEASE_STATE=1= finds the release daemon database unavailable (pending migration) and still leaves the release files unchanged
       status: pending
     - test_name: e2e_fresh_database_created_concurrently
@@ -486,6 +504,11 @@
       file: crates/ah-db-migrations/tests/runner.rs
       description: A database created by the post-flatten runner has =ah_schema_migrations= and no =_sqlx_migrations=; the pre-flatten runner's classification of it is its current generation, not legacy
       status: pending
+    - test_name: pre_flatten_store_with_colliding_version_is_reset_not_refused
+      file: crates/ah-local-db/tests/lineage_reset.rs
+      description: A fixture database of genesis =20260921000001= with sessions, whose row at =20261025000100= is another branch's migration (=session_prompt_snapshots=, with its own table and checksum) instead of the one the retired chain embeds, is opened by a post-flatten build with the real =retired_geneses.toml=. It classifies as =retired=, not =unrecognized=, and is reset at the same path: the quarantine holds the original byte-identical, the sessions are imported, and the foreign table is reported as not in this schema
+      falsifying_mutation: Classify a retired-genesis store by its later rows before its genesis row; the fixture classifies as =unrecognized= and the test fails
+      status: pending
     - test_name: affected fleet hosts recovered their session history
       file: none (fleet check, process step)
       description: On every fleet host found in the 2026-10-24 state, =ah health= reports =ok= for both stores after the post-flatten pin, its =ah_store_imports= records the reset or the import, and the session list includes the sessions of the quarantined or moved-aside database; the number of hosts checked per fleet is recorded here, without host names
@@ -493,7 +516,7 @@
 
 ** DBISO-M11: Reconcile the stalled promotion branch
    :PROPERTIES:
-   :status: planned
+   :status: in_progress
    :depends_on:
    :complexity: small
    :END:
@@ -502,11 +525,11 @@
     The interim release constraint (Introduction): the interim begins with nothing stranded on a promotion branch. A process step under the Metacraft branching policy, carried out by the operator or the agent stabilising =agents=; no spec change.
 
 *** Deliverables
-    - [ ] Merge =agents-to-dev-2026-10-14= into =agents= (a merge, not a cherry-pick), so its four commits that =agents= lacks (CI and test fixes) are not lost.
-    - [ ] The operator decides whether pull request #658 is closed in favour of a fresh =agents-to-dev-<date>= branch cut after DBISO-M10, since at most one promotion branch may be open.
+    - [X] Merge =agents-to-dev-2026-10-14= into =agents= (a merge, not a cherry-pick), so its four commits that =agents= lacks (CI and test fixes) are not lost. (2026-10-26: =git merge --no-ff= of =3266100c3=, =c9cd26e5e=, =e59794875= and =4f5998cc6= onto =f8b940017=, reviewed and committed as one merge commit on =agents=. Kept as made: the cargo-registry contracts accepting the =bare-metal= capacity label, which both fail on =agents= without it, and the S1 row's =DenyAnyReason=. Resolved to =agents=: the secret fixture, which =a9be5ec90= had already fixed the same way with a portable base and a precondition check, with the branch's more specific precondition message (naming the blocking ancestor and its mode) ported onto it; and the =lint-off-push= mutation, which =241b895ec= removed together with the push trigger it tested. Review changes in the merge: the S1 row comment no longer names a host, and the =Expect= match moved into one =Row::matches= so the later =check_rows= tables read =DenyAnyReason= too. Inherited, not introduced: =test-cargo-registry-contract= (=nix/packages.nix= builder count) and =test-extras-ci-coverage-contract= (focused recipe attributes) fail on =f8b940017= as well.)
+    - [ ] The operator decides whether pull request #658 is closed in favour of a fresh =agents-to-dev-<date>= branch cut after DBISO-M10, since at most one promotion branch may be open. An operator decision; the agent does not take it.
 
 *** Verification
     - test_name: promotion branch contained in agents
       file: none (git check)
       description: =git rev-list --count origin/agents..origin/agents-to-dev-2026-10-14= prints 0
-      status: pending
+      status: passing (2026-10-26: after the merge was pushed, =git rev-list --count origin/agents..origin/agents-to-dev-2026-10-14= printed 0. Also run on the merged tree: =server::session_identity= 24/24 and =exec_policy= 13/13 including =test_removal_policy_table=; =test-agents-branch-ci-contract=, =test-cargo-registry-failure-artifact-contract= and =test-cargo-registry-fod-contract= pass; clippy =-D warnings= clean on =ah-cli= and =ah-command-trace-server=.)

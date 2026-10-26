@@ -84,15 +84,15 @@ which have not been run on a Mac yet.
 
 ## Launch paths
 
-| Launch path                                        | Behaviour in remote mode                                                                                                                                                                        | Evidence |
-| -------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------- |
-| ACP client (`--agent acp`)                         | **Refused**: it bridges to another agent whose provider traffic the relay cannot attribute                                                                                                      | E10      |
-| Devcontainer executor                              | **Refused**: the guest starts the agent outside the device relay; no test. ☐ Planned: RLP-AREQ5 (G11)                                                                                           | E14      |
-| VM executors                                       | **Refused**, as the devcontainer executor; no test. ☐ Planned: RLP-AREQ5 (G11)                                                                                                                  | E14      |
-| Sessions under a repository LLM policy             | Served: the capture session carries the portable policy and the proxy host selects, switches and waits out within it; refused only when no proxy-host account satisfies it (RLP-AREQ6, Q35-Q36) | E15      |
-| Native Windows devices                             | **Refused** for every agent: the device token reaches the relay on a Unix FIFO; no test                                                                                                         | E16      |
-| Linux namespace sandbox (the default `ah <agent>`) | Served: the relay runs inside the sandbox, its egress allowlist admits the proxy                                                                                                                | E6       |
-| Recorded launches                                  | Served: the recorder and the launch it records share one capture session (Q15)                                                                                                                  | E6       |
+| Launch path                                        | Behaviour in remote mode                                                                                                                                                                                                                   | Evidence |
+| -------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | -------- |
+| ACP client (`--agent acp`)                         | **Refused**: it bridges to another agent whose provider traffic the relay cannot attribute                                                                                                                                                 | E10      |
+| Devcontainer executor                              | Served on the host's network (the default): a per-session guest relay on the host's loopback, the guest key in the guest's proxy URL, placeholders only (RLP-AREQ5, Q63-Q66); bridged networks refused; claude, codex, grok, opencode, amp | E14      |
+| VM executors                                       | Served for a local QEMU guest (user-mode networking, `10.0.2.2`), as the devcontainer executor; Tart, remote and cloud VMs refused (no channel to the host's loopback)                                                                     | E14      |
+| Sessions under a repository LLM policy             | Served: the capture session carries the portable policy and the proxy host selects, switches and waits out within it; refused only when no proxy-host account satisfies it (RLP-AREQ6, Q35-Q36)                                            | E15      |
+| Native Windows devices                             | **Refused** for every agent: the device token reaches the relay on a Unix FIFO; no test                                                                                                                                                    | E16      |
+| Linux namespace sandbox (the default `ah <agent>`) | Served: the relay runs inside the sandbox, its egress allowlist admits the proxy                                                                                                                                                           | E6       |
+| Recorded launches                                  | Served: the recorder and the launch it records share one capture session (Q15)                                                                                                                                                             | E6       |
 
 ## `direct-agents` and `unserved-agents` are a stopgap
 
@@ -474,12 +474,33 @@ rotate-ca`.
 - **G10. ACP client.** Missing: refused (E10). _Fix direction:_ resolve the
   bridged agent (`--acp-agent-cmd`) to an `AgentSoftware` and wrap that
   agent's process in the relay as `ah <agent>` does.
-- **G11. Devcontainer and VM executors.** Missing: refused, untested
-  (E14). Required by
-  [RLP-AREQ5](Remote-LLM-Proxy.md#rlp-areq5-devcontainer-and-vm-guests-are-served-by-the-relay-on-the-host):
-  the guest is served by the relay on the host, and no device token or
-  real credential enters it. _Design, channels per executor and required
-  tests:_ [Remote-LLM-Proxy-Launch.md § Devcontainer and VM guests](Remote-LLM-Proxy-Launch.md#-devcontainer-and-vm-guests).
+- **G11. Devcontainer and VM executors.** 🚧 Closed for a host-network
+  devcontainer and a local QEMU VM
+  ([RLP-AREQ5](Remote-LLM-Proxy.md#rlp-areq5-devcontainer-and-vm-guests-are-served-by-the-relay-on-the-host),
+  decisions Q63-Q66, E14): the launch starts a guest relay on the host for
+  the session, the guest reaches it over its executor's channel to the
+  host's loopback with a per-session guest key in its proxy URL, and the
+  guest receives the public CA and placeholders only; the host's
+  credentials are not read. Verified in a real container and a real
+  QEMU/KVM guest, and with the real Claude Code in a container. _Still
+  open:_ guests without a channel to the host's loopback (a bridged
+  devcontainer, Tart, remote and cloud VMs, whose fleet `OpenTunnel` runs
+  from the access point into the executor), and in a guest the agents whose
+  remote-mode launch needs adapter-built arguments or a session-scoped
+  configuration directory (Copilot, Goose, Qwen Code, cursor-agent, Gemini
+  CLI, agy); each is refused with a diagnostic. The guest-side expansion of
+  `${AH_AGENT_HOME}` and the skipped in-guest capture proxy need the guest
+  image's `ah` to carry this change. With an older one the agent is not
+  served, and holds nothing real either way: the unexpanded trust variables
+  name no file, so its TLS through the relay fails; and where the image
+  enables its own capture proxy (`AH_IN_VM_MITM_ENABLE`), that proxy's
+  `HTTPS_PROXY` takes the agent to the provider with placeholders only, which
+  the provider rejects. A guest whose devcontainer network differs from the
+  launching `ah`'s view (`AH_DEVCONTAINER_NETWORK` set for the daemon only,
+  Docker Desktop's host network on macOS) likewise fails closed at its
+  connection to the relay rather than being refused before boot; a guest
+  started by a daemon on another host (`AH_VM_SESSION_LAUNCH_URL`) is
+  refused. _Design:_ [Remote-LLM-Proxy-Launch.md § Devcontainer and VM guests](Remote-LLM-Proxy-Launch.md#-devcontainer-and-vm-guests).
 
 - **G12. Sessions under a repository LLM policy.** ✓ Closed
   ([RLP-AREQ6](Remote-LLM-Proxy.md#rlp-areq6-sessions-under-a-repository-llm-policy-are-served-in-remote-mode),
@@ -496,8 +517,9 @@ rotate-ca`.
   browser-profile management.
 - **G15. A rotating login `add` or `mint` sealed still fans out without a
   custodian (every agent with a rotating login: `codex`, `grok`, `claude`,
-  `amp`).** Open. Q50 closes `push --include-rotating`, but `add` and `mint`
-  on a vault-enrolled device seal a rotating login under the UMK at once
+  `amp`).** Closed (Q59-Q61, 2026-10-26; see the end of this item). Q50
+  closes `push --include-rotating`, but `add` and `mint` on a vault-enrolled
+  device seal a rotating login under the UMK at once
   (the opt-in rule of
   [Credential-Minting-and-Sync.md](Credential-Minting-and-Sync.md) § Minting
   or adding a rotating login). When the server names a proxy host of this
@@ -513,6 +535,26 @@ rotate-ca`.
   handover to the custodian (then `add` / `mint` on a device seal nothing
   and the M15 gate needs another seeding path), or the opt-in stays and the
   single-holder rule is documented as the operator's responsibility for it.
+  _Closed:_ the first direction (Q59). A rotating (single-holder) login is
+  never sealed for every device, on any store: `add` and `mint` keep it on
+  the device, and `push`, `sync` and the background sync never seal, re-seal
+  or upload one, the proxy's own store included (the FC8 report: a `push` or
+  `sync` there uploaded its sealed Codex logins). Copies sealed before are
+  inert (Q60): never uploaded again, never materialized; the handover
+  replaces them. The M15 gate now mints its rotating lineage on the target
+  executor, its single holder, and asserts that none reaches the relay
+  ([Remote-LLM-Proxy-Held-Login-Custody.md § Decisions](Remote-LLM-Proxy-Held-Login-Custody.md#decisions)).
+  The same review closed three neighbouring routes: `ah credentials share`
+  refuses a rotating login and a team-shared copy of one is withheld (Q61);
+  `mint` on the proxy's store takes custody, as `add` and `import` do; and
+  OpenCode OAuth logins Agent Harbor does not serve (`anthropic`, `gitlab`)
+  count as rotating. Still open, recorded in that § Decisions: the planned
+  `.ahc` `export --include-rotating` (H4, unimplemented) must move rather
+  than copy a rotating login; a push from a locked vault withholds every
+  agent login, shareable ones included (no plaintext metadata classifies
+  them; browser profiles and factors still travel); and a device on a
+  release from before Q60 still materializes a rotating copy already on the
+  relay.
 
 ## Evidence
 
@@ -589,17 +631,34 @@ rotate-ca`.
   `cursor-agent`, superseded by the research of
   [Remote-LLM-Proxy-Cursor.md § How cursor-agent authenticates](Remote-LLM-Proxy-Cursor.md#how-cursor-agent-authenticates)
   (Node 24, `HTTPS_PROXY` honoured, `NODE_EXTRA_CA_CERTS` trusted).
-- **E14** `agent::remote_llm_proxy::resolve_for_launch` (`runs_in_guest`,
-  set by `ah agent start` for `ExecutionTarget::Devcontainer` and
-  `ExecutionTarget::Vm`, and by the recorded launcher). No test runs it
-  with `runs_in_guest` set. Guest channels:
-  `agent::devcontainer_session_launcher` (`docker run --network host`,
-  `AH_DEVCONTAINER_NETWORK`); `rewrite_localhost_url_host(url, "10.0.2.2")`
-  for QEMU user networking (`crates/ah-cli/src/agent/start.rs`);
-  `ah_connectivity::control_messages::OpenTunnel` (access point to
-  executor only). Credentials reach the guest as the files and environment
-  of `prepare_remote_launch_with`, sent by `run_vm_task` as the session's
-  scoped credential payload.
+- **E14** `agent::remote_llm_proxy::resolve_for_launch` (the guest's
+  `GuestNetwork`, from `AgentStartArgs::guest_network` and
+  `start::guest_network_for` in the recorded launcher) refuses a guest
+  without a channel to the host's loopback and an agent a guest is not
+  served for, and (`guest::require_local_guest_executor`) a guest another
+  host's daemon would start; `agent::remote_llm_proxy::guest::start_guest_relay` starts the
+  guest relay (`llm_api_proxy::remote::relay::DeviceRelay::bind_for_guest`,
+  `GuestAccessKey`, `guest_proxy_env`) and builds the payload that
+  `AgentStartArgs::prepare_guest_launch` hands `run_vm_task` in place of
+  `prepare_remote_launch_with`'s; `run_in_devcontainer_via_unified_launcher`
+  and `run_in_vm` shut it down when the session ends. Guest side:
+  `server::in_vm_local_services::scoped_credential_env` (the
+  `${AH_AGENT_HOME}` expansion) and `is_remote_llm_proxy_guest_session` (no
+  in-guest capture proxy). Guest channels: `agent::devcontainer_session_launcher`
+  (`docker run --network host`, `AH_DEVCONTAINER_NETWORK`); QEMU user-mode
+  networking at `10.0.2.2` (`guest::qemu_user_networking`). Tests:
+  `a_guest_relay_serves_only_its_own_session_and_key` and
+  `a_guest_relay_is_gone_after_its_session_ends`
+  (`crates/llm-api-proxy/tests/guest_relay.rs`);
+  `e2e_remote_proxy_serves_a_devcontainer_guest_through_the_guest_relay`,
+  `e2e_remote_proxy_serves_a_qemu_guest_through_the_guest_relay`,
+  `e2e_remote_proxy_serves_real_claude_code_in_a_devcontainer_guest` and
+  `e2e_remote_proxy_refuses_a_guest_without_a_channel_to_the_relay`
+  (`crates/ah-cli/tests/remote_llm_proxy_e2e.rs`);
+  unit tests `a_guest_must_be_started_by_a_daemon_on_this_host`
+  (`guest.rs`) and
+  `guest_login_file_is_the_placeholder_at_the_default_login_path`
+  (`held_placeholder.rs`).
 - **E15** `agent::repo_llm_policy::resolve_launch_remote_policy` and the
   capture-session request of `agent::remote_llm_proxy` (device);
   `ah_credentials::remote_policy::PortableRepoLlmPolicy::evaluate` and

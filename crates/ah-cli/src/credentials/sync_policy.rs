@@ -15,7 +15,7 @@
 //! | long-lived issued token, static key | synced by default |
 //! | `Migratable` browser session | synced by default |
 //! | enrolled hard factor (TOTP seed, soft passkey) | synced by default; a `local_only` factor never |
-//! | `RotatingToken` | skipped unless opted in (`--include-rotating`, or minted / added on a vault-enrolled device), warning when synced |
+//! | `RotatingToken` (every single-holder login) | never sealed for every device (kept on the device, or handed over to the LLM proxy host by `--include-rotating`); never materialized from a pulled copy |
 //! | `DeviceBound` (DBSC) browser session | refused unconditionally, with a recorded [`DroppedReason`] |
 //!
 //! This module holds the pieces that policy needs and that are not specific to

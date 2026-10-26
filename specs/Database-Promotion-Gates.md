@@ -1,12 +1,14 @@
 ---
 title: Database Migration Rules, the Flatten and Promotion Gates
 status: Draft
-last_updated: 2026-10-25
+last_updated: 2026-10-26
 ---
 
 # Database Migration Rules, the Flatten and Promotion Gates
 
-> **Status:** ☐ Planned. Part of the DBISO initiative: the requirements are in
+> **Status:** ◐ Partly implemented: the exact embedding (DBISO-M7) and the
+> hooks, flatten registration and range check (DBISO-M5); the fixture tests
+> and the flatten itself are planned. Part of the DBISO initiative: the requirements are in
 > [Local-State-Isolation.md](Local-State-Isolation.md#authoritative-requirements),
 > the milestones (DBISO-M5, DBISO-M7, DBISO-M8, DBISO-M10) in
 > [2026-10-24-Local-State-Isolation.milestones.org](../milestones/2026-10-24-Local-State-Isolation.milestones.org).
@@ -70,6 +72,29 @@ Serves: DBISO-AREQ9, DBISO-AREQ10, DBISO-AREQ11, DBISO-AREQ8, DBISO-AREQ14.
    directory for any change, additions included) and compiles in a SHA-384
    digest of the sorted `(path, normalized checksum)` list. `ah health` prints
    the head version and digest; a test compares the digest with the tree.
+
+   The digest is computed per migration root. The list has one entry per file
+   that `sqlx::migrate!` embeds from the root: a regular file (symbolic links
+   followed) directly in the root, not in a subdirectory, whose name splits at
+   its first `_` into an integer version and a rest ending in `.sql`. Up and
+   down files are separate entries. An entry's path is relative to the
+   crate's manifest directory and uses `/` separators, for example
+   `migrations/postgres/20260921000001_genesis.up.sql`. Its checksum is the
+   normalized checksum that the runner records. The digest is the SHA-384 of
+   the UTF-8 text with one line per entry, sorted by path in byte order: the
+   checksum as 96 lowercase hex digits, two spaces, the path and `\n`. This is the
+   `sha384sum` line format of the pin manifests, with crate-relative paths so
+   that the digest does not depend on where the source sits. An empty root
+   has the SHA-384 of the empty text. Because the checksums are normalized, a
+   comment-only edit leaves the digest unchanged. The head version is the
+   highest version in the list. The definition and the shared build-script
+   code are in `crates/ah-db-migrations/src/embedded_set.rs` and
+   `build_script.rs`. The `migrate!`-embedding crates are `ah-local-db`
+   (roots `migrations` and `migrations/postgres`), and `ah-billing` and
+   `ah-breakage-ingest` in the platform repository. `ah-notification-routing`
+   embeds its files one `include_str!` at a time. It has the same `build.rs`,
+   and its test also requires the embedded list to equal the tree.
+
 5. **Release builds come from the release refs.** The `release` channel is
    set only by `release.yml`'s build jobs after its ancestry and
    clean-checkout check against `release-refs.toml`, and by the `ah-release`
@@ -128,6 +153,18 @@ and warns; it never blocks the push. It cannot see a fleet pin of an untagged
 commit; whoever rewrites such a commit's migrations checks the fleet pins
 themselves.
 
+A tag holds the ref's genesis file when its tree has the path of the ref's
+genesis migration (the lowest version) in each flattened root; a tag of a
+retired genesis does not, so it is never compared. The hook is
+`migrations-release-tags` in `.pre-commit-config.yaml` (`--pre-push` mode).
+It takes the pushed commit and the remote's current value of the ref from
+git's `pre-push` input (through prek's `PRE_COMMIT_*` variables, or from
+stdin when git runs the script directly), fetches the remote's `v*` tags and
+the pushed branch into `refs/ah-migration-hooks/<remote>/` (never over local
+tags or remote-tracking branches), and compares every tag reachable from
+either commit, so a force push that drops a tagged commit is still checked.
+When the fetch fails it falls back to the local tags and says so.
+
 ## Gates by branch
 
 Serves: DBISO-AREQ9, DBISO-AREQ10, DBISO-AREQ14.
@@ -139,6 +176,12 @@ Serves: DBISO-AREQ9, DBISO-AREQ10, DBISO-AREQ14.
 | Pull request into `dev`, and its merge queue (CI, required)      | The [range check](#the-range-check) against `dev`'s tip; the [fixture tests](#fixture-tests); the embedded-digest test                                                                                                                                                                               | Blocks the merge; the job does not read `SKIP`                                         |
 | Pull request into `stable` (CI, required)                        | The range check against `stable`'s tip; every migration file at the head is on `dev`'s tip, identical (rule 1); the fixture upgrade test                                                                                                                                                             | Blocks the merge; the job does not read `SKIP`                                         |
 | Release workflows (`release.yml`, `publish-release.yml`)         | The commit is an ancestor of a release ref and `release.yml`'s checkout is clean                                                                                                                                                                                                                     | `release.yml`: no `release`-channel build; `publish-release.yml`: nothing is published |
+
+The commit hook's **locally known freeze set** is `origin/dev` as last
+fetched (`--freeze-ref` overrides it); in a clone without that ref it makes
+the static checks only. Its warning covers the migrations the commit adds,
+so a back-dated migration already on the branch is not repeated on every
+later commit.
 
 The two pull request gates are one job, `migration-promotion-gate`, in its own
 workflow, `.github/workflows/migration-promotion-gate.yml`, triggered by
@@ -156,7 +199,12 @@ flatten that ships with a rewrite affecting them
 
 `scripts/hooks/check-migrations-append-only.py --range <base>..<head> --target
 <ref>` compares trees, not a staged diff. The target's **frozen tree** is the
-target tip's tree (`dev` or `stable`). The release-tag check reuses the same
+target tip's tree (`dev` or `stable`). `<head>` is the commit checked: in CI
+the pull request's merge commit or the merge-queue head. Every endpoint must
+resolve, or the check fails closed (exit 2); `<base>` is only resolved, since
+the comparison is between `<head>` and the target tip. The gate into `stable`
+adds `--require-in origin/dev`, which requires every migration file at
+`<head>` to be on `dev`'s tip, identical in normalized SQL (rule 1). The release-tag check reuses the same
 comparison with the tree of each qualifying release tag in its place, and
 reports instead of refusing:
 
@@ -173,6 +221,26 @@ reports instead of refusing:
 - the check runs on the tree a merge produces, so a merge commit that
   combines two already-checked parents is evaluated on its result, without
   the false positive of a per-commit diff.
+
+The **statement allow-list** (rule 3) works statement by statement on the
+normalized SQL of each added migration that applies (an `.up.sql`, or a
+notification-routing file; never a `.down.sql`), in version order. The
+frozen schema is that of the whole store: what the target tip's migrations of
+every root sharing the database create or rename into being. It
+accepts `CREATE TABLE` of a table the frozen schema lacks; `ALTER TABLE ...
+ADD COLUMN` on an existing table, when the column is nullable or has a
+default and is neither `PRIMARY KEY` nor `UNIQUE`; `CREATE INDEX`, and
+`CREATE UNIQUE INDEX` on a new table; `CREATE VIEW` (not `OR REPLACE` of an
+existing view); `CREATE TRIGGER` whose body has no `RAISE` and, on
+PostgreSQL, whose function the added migrations create without `RAISE`;
+`CREATE FUNCTION` of a new function; and `INSERT` that rewrites no row (not
+`INSERT OR REPLACE` or `ON CONFLICT ... DO UPDATE`). An object the added
+migrations create is new: every statement on it is accepted, including a
+rename (its new name stays new) and its drop, because no earlier release
+knows it. Everything else (`DROP`, `UPDATE` and `DELETE` of existing data,
+`ALTER TABLE` other than adding a column, `PRAGMA`, PostgreSQL `DO` blocks)
+is refused. A registered flatten's new genesis is exempt; the migrations
+after it are not.
 
 CI calls the script directly, not through `prek`, so `SKIP` cannot disable
 it, and checks out with full history (`fetch-depth: 0`). The single-tree pin
@@ -220,7 +288,7 @@ of its own.
    release ref and on `origin/agents`. It is generated from the chain it
    replaces and proven equivalent to it, as the 2026-09-21 genesis was: the
    normalized catalogs the old chain produces are kept as
-   `tests/fixtures/schema/lineage-<old genesis>-*.snapshot`, pinned in the
+   `tests/fixtures/schema/lineage-<old genesis>-{sqlite,postgres}.snapshot`, pinned in the
    manifest by raw bytes, and `migration_policy.rs` re-derives the new
    genesis catalog on every run and compares.
 2. The deletion of every other file of the root.
@@ -232,6 +300,21 @@ of its own.
    `ah-local-db` is generated from this file, and a test pins the two to each
    other. `ah-local-db`'s raw-byte transition entry goes away with the lineage
    it served.
+
+   The file holds one `[[retired]]` table per flattened root and retired
+   genesis, since the two backends' genesis files differ, and nothing else:
+
+   ```toml
+   [[retired]]
+   root = "crates/ah-local-db/migrations"   # or ".../migrations/postgres"
+   version = 20260921000001
+   normalized_checksums = ["<96 lowercase hex digits>", ...]   # not empty
+   raw_checksums = ["<96 lowercase hex digits>", ...]          # optional
+   ```
+
+   A file with any other key, a root that is not flattened, or a malformed
+   checksum registers no flatten.
+
 4. The manifest rewritten for the new files, and
    `MIGRATION_CHECKSUM_MANIFEST_SHA384` updated.
 
@@ -240,8 +323,11 @@ frozen files only when, for that root, the head holds exactly one genesis,
 above every version at the target tip, followed only by later migrations;
 `retired_geneses.toml` at the head lists the target tip's genesis version
 with the normalized checksum of the target tip's genesis file; and the
-lineage snapshots are present. Anything else that touches a frozen file is
-refused.
+lineage snapshot of the target tip's genesis for that root's backend
+(`lineage-<old genesis>-sqlite.snapshot` or `-postgres.snapshot`) is
+present. Anything else that touches a frozen file is refused. A flatten that
+misses a condition is reported as an unregistered flatten naming what is
+missing, together with each frozen file it deletes.
 
 **Order of landing.** The flatten lands on `agents` in one push with the
 lineage detection, classification and reset (DBISO-M3, DBISO-M4), never
@@ -447,22 +533,33 @@ retired genesis, at least one reset case.
 
 ## Implementation
 
-Planned entry points (none exist yet):
+Entry points (the fixture tooling and the flatten are planned):
 
-- Range check and hooks: `scripts/hooks/check-migrations-append-only.py`
-  (`--range`, `--target`, `--release-tags`, flatten registration),
-  `.pre-commit-config.yaml` (the `pre-push` stage running `--release-tags`),
-  `release-refs.toml`, `.github/workflows/migration-promotion-gate.yml`, the
-  ancestry check in `release.yml` and `publish-release.yml`.
+- Range check and hooks (implemented, DBISO-M5):
+  `scripts/hooks/check-migrations-append-only.py` (the commit hook, `--range`,
+  `--target`, `--require-in`, `--release-tags`, `--pre-push`, flatten
+  registration and the reading of `retired_geneses.toml`),
+  `.pre-commit-config.yaml` (`migrations-append-only` in the `pre-commit`
+  stage, `migrations-release-tags` in the `pre-push` stage, which `prek
+install` installs), `release-refs.toml`,
+  `.github/workflows/migration-promotion-gate.yml`; tests
+  `scripts/test_check_migrations_append_only.py` (`just
+test-migration-range-check`) and `tests/migration_promotion_gate_contract.py`
+  (`just test-migration-promotion-gate-contract`). The ancestry check in
+  `release.yml` and `publish-release.yml` is DBISO-M1's.
 - The flatten: the new genesis files, `retired_geneses.toml`, the lineage
   snapshots, `migration_policy.rs`.
 - Fixture tooling: `tests/db-fixtures/` (workload, `readback.toml`,
   `fixtures.lock.toml`), the `just db-fixtures-generate`,
   `just db-fixtures-lock` and `just test-db-fixtures` recipes,
   `.github/workflows/db-fixtures.yml`.
-- Embedded digest: `crates/ah-local-db/build.rs`.
+- Embedded digest (implemented, DBISO-M7): `crates/ah-local-db/build.rs`,
+  `crates/ah-notification-routing/build.rs`, the platform crates' `build.rs`,
+  `crates/ah-db-migrations/src/{embedded_set,build_script}.rs`, the `ah health`
+  Local state build entry (`crates/ah-cli/src/health/local_state.rs`), and
+  `just test-incremental-migration-embedding`.
 
 ## Key Integration Tests
 
-Planned; listed in the milestone file under DBISO-M5, DBISO-M7, DBISO-M8 and
-DBISO-M10.
+Listed in the milestone file under DBISO-M5, DBISO-M7, DBISO-M8 and
+DBISO-M10. DBISO-M5's and DBISO-M7's exist.

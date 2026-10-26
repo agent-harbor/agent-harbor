@@ -3,6 +3,14 @@
 > Part of the [Remote LLM Proxy](Remote-LLM-Proxy.md) specification: how a rotating login reaches the proxy host, what
 > happens to its other copies, and how sync treats a held login. The holder
 > record and the refresh are in [Remote-LLM-Proxy-Held-Logins.md](Remote-LLM-Proxy-Held-Logins.md).
+>
+> ☐ **Proposed amendment** (2026-10-26, awaiting the operator):
+> [Vault-Account-Registry.md](Vault-Account-Registry.md) (VAR-AREQ1, decisions
+> Q67-Q79) turns the holder tombstone into a held entry that every device
+> lists, lets any device hold a login, moves the entry with the handover under
+> journals, lets any device retire or remove a held login, and defines adoption
+> on the custodian. This document describes the current code until that
+> proposal is approved and implemented.
 
 ## How a login reaches the proxy host
 
@@ -57,10 +65,10 @@ codex work` on the proxy host. The login exists nowhere else. Because the
   store of this device's vault (`vault_fingerprint` equals this vault's and
   `vault_device` is another device in this vault's device roster), `push`
   hands each Codex ChatGPT and Grok OIDC login it would seal over to that
-  store instead of sealing it under the UMK. A login already opted into
-  sync (an existing vault object, sealed by `add` or `mint` on a device with
-  a vault) is handed over by a plain `push` too, because sealing it under
-  the UMK again would give every device a copy. A login that was never
+  store instead of sealing it under the UMK. A login that already has a
+  sealed copy for every device (sealed by `add` or `mint` before Q59, or by
+  an older release) is handed over by a plain `push` too, because the
+  handover is the one way that copy stops being readable by every device. A login that was never
   opted in is skipped as today, with a note that `--include-rotating` hands
   it over. With no such registration, `--include-rotating` refuses the
   login instead of sealing it for every device (§ Sync of held logins, Q50).
@@ -278,11 +286,42 @@ launch:
   reason `rotating_login_has_no_custodian`, naming `ah credentials add` on
   the proxy host. As every policy refusal, it does not make the command exit
   non-zero (the rest of the push proceeds). Without `--include-rotating` such
-  a login is skipped ("not yet opted into sync"), as before. A rotating
-  login that already has a vault object (sealed by `add` or `mint` on a
-  device with a vault, [Credential-Minting-and-Sync.md](Credential-Minting-and-Sync.md)
-  § Minting or adding a rotating login) is handed over when there is a
-  target and otherwise re-sealed as before; that opt-in is unchanged here.
+  a login is skipped ("kept on this device"), as before.
+- **No rotating login is sealed for every device, on any store** (Q59).
+  The rule above holds whether or not the login has a vault object: `add`
+  and `mint` never seal a rotating login under the UMK (the login is stored
+  on the device only, as `import` stores it, and they say so; on the proxy's
+  own store `add`, `import` and `mint` take custody of a holdable one), and `push`,
+  `sync` and the daemon's background sync never seal, re-seal or upload one,
+  on a device or on the proxy's own store, which is never a handover target.
+  A login with a sealed copy from before Q59 is handed over when there is a
+  target; otherwise it is refused with `single_holder_login_not_distributed`
+  and kept on the device. A **rotating login** here is a single-holder login
+  (`ah_credentials::held::is_single_holder_login`): a held login shape, an
+  OpenCode payload with an OAuth entry other than Copilot's static `gho_`
+  token (the ChatGPT and SuperGrok `openai` / `xai` entries, Q39, and any
+  OAuth login OpenCode keeps that Agent Harbor does not serve, such as
+  `anthropic`, whose rotation is not ruled out), or any login recorded `rotating-token` or
+  `browser-session` or carrying a refresh token of a provider whose refresh
+  tokens rotate (so Goose's ChatGPT and SuperGrok logins, Q57, too). The
+  only movement of such a login between devices is the handover sealed to
+  the single custodian.
+- **Sealed copies from before Q59 are inert** (Q60). A non-tombstone vault
+  object of a rotating login, sealed for every device by an older `add`,
+  `mint` or `push` (or by an older release), is never uploaded again: a push
+  leaves it out (`withheld` in the JSON report; with a locked vault, whose
+  objects cannot be classified, every object whose id may name an agent
+  login is left out, while browser profiles and factors, named by their
+  ids, still travel), and `pull`,
+  `sync` and the background sync never materialize it (`refused`,
+  `single_holder_login_not_distributed`; a local entry of that account is
+  left as it is). A copy already on the relay stays there until the device
+  that has the login hands it over (the tombstone replaces it) or `ah
+credentials remove` replaces it with a deletion tombstone.
+- **A rotating login is never shared with a team** (Q61). `ah credentials
+share` refuses a single-holder login with
+  `single_holder_login_not_distributed` before anything is sealed, and a
+  team-shared copy of one shared before Q61 is never uploaded (`withheld`).
 - **Names match within one vault only.** `held_accounts` names accounts by
   agent and account name, and account names are a namespace of one vault
   (the vault object id is derived from them). A device compares names only
@@ -360,11 +399,53 @@ simulated providers these tests share
   and a tombstone under the login's name is no opt-in
   (`a_tombstone_does_not_opt_a_rotating_login_into_sync`).
   Each of these sealed the login for every device before Q50.
+- **Q59. No rotating login is sealed for every device, on any store.**
+  `push` and `sync` on the proxy's own store, which holds Codex and grok
+  logins with copies sealed for every device, upload no object another
+  device can open to either login, and another device's `pull` gets no copy,
+  while an API key on the same store still syncs
+  (`held_login_custody_e2e.rs`,
+  `push_and_sync_from_the_proxy_store_never_upload_a_rotating_login`); `add
+grok` and `mint --provider codex` on a device that is not the proxy host
+  seal nothing, a plain `push` uploads neither and a second device pulls
+  neither, while a Claude setup token syncs (`vault_sync_e2e.rs`,
+  `e2e_added_or_minted_rotating_logins_stay_on_their_device`,
+  `e2e_minted_accounts_materialize_on_a_second_device`;
+  `credentials_sync_policy_m21.rs`); the reconcile refuses a login with an
+  old sealed copy and `seal_account` refuses a rotating login
+  (`vault_bridge.rs`,
+  `reconcile_never_fans_out_a_rotating_credential_that_was_not_opted_in`);
+  OpenCode and Goose family logins, and OAuth logins OpenCode keeps that
+  Agent Harbor does not serve, are rotating
+  (`vault_payload.rs`, `rotating_detection_sees_nested_refresh_tokens`);
+  `mint --provider codex` on the proxy's store takes custody, leaving a
+  holder tombstone, and its `push` uploads no copy
+  (`held_login_custody_e2e.rs`,
+  `mint_on_the_proxy_store_takes_custody_of_a_codex_login`).
+- **Q60. Sealed copies from before Q59 are inert.** A Codex login an older
+  release uploaded is refused by a second device's `pull` (no account is
+  written), neither device's `push` uploads it again, and once a proxy host
+  registers, the device that has the login hands it over with a plain
+  `push`, which replaces the relay's copy with a tombstone
+  (`held_login_custody_e2e.rs`,
+  `a_rotating_login_an_older_release_uploaded_is_never_materialized_or_re_uploaded`;
+  `vault_bridge.rs`, `a_pulled_rotating_login_is_never_materialized`); a
+  locked vault withholds only the ids that may name an agent login
+  (`only_ids_that_may_hold_an_agent_login_are_withheld_when_locked`).
+- **Q61. A rotating login is never shared with a team.** `ah credentials
+share` of a Codex ChatGPT login and of an OpenCode ChatGPT entry is
+  refused with `single_holder_login_not_distributed` and seals, designates
+  and queues nothing (`shared_refresh_e2e.rs`,
+  `e2e_share_refuses_a_rotating_login`); a team-shared copy of a rotating
+  login is withheld from the upload while a shared API key travels
+  (`vault_bridge.rs`, `a_shared_rotating_login_is_withheld_from_the_upload`).
+  Each of the Q59 to Q61 tests sealed, uploaded, shared or materialized the
+  login before those decisions.
 
 ## Decisions
 
 Resolved open questions of this part. The index of every decision
-(Q1-Q52) is in [Remote-LLM-Proxy.md § Decisions](Remote-LLM-Proxy.md#decisions).
+(Q1-Q61) is in [Remote-LLM-Proxy.md § Decisions](Remote-LLM-Proxy.md#decisions).
 
 - **How a login reaches the proxy host.**
 
@@ -480,8 +561,106 @@ credentials remove`. Moving custody to another proxy host is the same
   to. A refusal rather than an error keeps a bulk push (the other
   credentials of the device) working, matching how the sync policy reports
   a device-bound session. The opt-in of a rotating login sealed by `add` or
-  `mint` on a vault-enrolled device is a separate rule of
-  [Credential-Minting-and-Sync.md](Credential-Minting-and-Sync.md) and is
-  not changed by this decision. Without a proxy host of the vault, a plain
-  `push` still uploads such a login for every device; that stays open as
-  [Remote-LLM-Proxy-Coverage.md](Remote-LLM-Proxy-Coverage.md) G15.
+  `mint` on a vault-enrolled device was a separate rule of
+  [Credential-Minting-and-Sync.md](Credential-Minting-and-Sync.md), left
+  open by this decision as
+  [Remote-LLM-Proxy-Coverage.md](Remote-LLM-Proxy-Coverage.md) G15 and
+  closed by Q59.
+
+- **`add` and `mint` of a rotating login on a vault-enrolled device (G15).**
+  Running a login for Agent Harbor on a vault-enrolled device was the opt-in
+  into sync: `add` and `mint` sealed a rotating login under the UMK at once,
+  and with no proxy host of the vault the next plain `push` uploaded it and
+  every device's `pull` materialized it, two holders of one refresh token.
+  On the proxy's own store, which is never a handover target, a plain `push`
+  or `sync` re-sealed and uploaded every such login that had a sealed copy
+  (the FC8 report). Two directions were recorded: seal a rotating login
+  under the UMK only as a handover to the custodian, or keep the opt-in and
+  make the single holder the operator's responsibility.
+
+  _Resolved (Q59, 2026-10-26):_ the first. A single-holder (rotating) login
+  is never sealed for every device, on any store and whether or not a sealed
+  copy exists: `add` and `mint` store it on the device only (as `import`
+  does; on the proxy store `add` and `import` take custody, unchanged, and
+  `mint` takes it as they do), and say so;
+  `push`, `sync` and the background sync never seal, re-seal or upload it.
+  The one movement between devices is the handover sealed to the custodian
+  (`push --include-rotating`, or a plain `push` of a login with a sealed copy
+  from before Q59). With no custodian it stays where it was signed in. A
+  login is single-holder by its kind and shape, not by its agent name
+  (`ah_credentials::held::is_single_holder_login`), so the ChatGPT and
+  SuperGrok logins of the OpenCode and Goose families are covered
+  ([§ Sync of held logins](#sync-of-held-logins)).
+
+  _Rationale._ Every object sealed under the UMK can be opened by every
+  device of the vault, so any rule that seals a rotating login there relies
+  on no second device ever pulling it, which a background sync breaks
+  without anyone running a command; only the custodian's key makes one
+  holder structural. Keeping the opt-in would make the operator responsible
+  for an invariant the tool can enforce, and the reuse incident of 18 Oct
+  shows the cost of getting it wrong (the provider revokes the whole token
+  family). A device that needs its own login signs in there (`ah
+credentials add`), which gives it its own lineage, as the per-executor
+  rule of [Credential-Automation.md](Credential-Automation.md) already
+  required.
+
+- **What happens to rotating logins already sealed for every device.**
+
+  _Resolved (Q60, 2026-10-26):_ they are left in place and made inert. No
+  `push` uploads a local sealed copy again (it is reported under `withheld`),
+  and no `pull`, `sync` or background sync materializes one (`refused`,
+  `single_holder_login_not_distributed`); a device's existing local entry is
+  not touched. The relay's copy is replaced when the device that has the
+  login hands it over (a holder tombstone) or removes it (`ah credentials
+remove`, a deletion tombstone).
+
+  _Rationale._ Overwriting the relay's copy automatically needs a
+  tombstone, and neither kind fits: a deletion tombstone removes the
+  account on every device, including the one copy that may be in use (the
+  devices that pulled it are already holders, and which of them keeps the
+  login is the operator's choice), and a holder tombstone names a custodian
+  that does not exist and retires every copy. Refusing on the pull side
+  protects every device of a current release whoever uploaded the object,
+  and withholding on the push side stops it from being renewed. The relay
+  is blind, so leaving the ciphertext exposes it to no new party; the
+  remaining exposure is a device running a release from before Q60, which
+  would still materialize it.
+
+- **Team sharing of a rotating login.** `ah credentials share` sealed any
+  account as a team-shared object under the authorized-refresher model
+  ([Platform-Login-and-Credential-Sync.md § Authorized refresher, shared use](Platform-Login-and-Credential-Sync.md#authorized-refresher-shared-use)),
+  so a rotating login reached every member of the team.
+
+  _Resolved (Q61, 2026-10-26):_ `share` refuses a single-holder login
+  (`is_single_holder_login`) with `single_holder_login_not_distributed` and
+  a non-zero exit, before the vault is opened, and a push withholds a
+  team-shared copy of one (shared before Q61, or re-sealed by `ah
+credentials refresh` of such a copy) like a personal one (Q60).
+
+  _Rationale._ The authorized refresher restricts who may sign a new
+  version, not who refreshes the login: every member decrypts the shared
+  object, and the agent each member runs (Codex, Claude Code, `grok`)
+  refreshes the login itself when its access token expires, so the second
+  member to refresh presents a retired token and the provider revokes the
+  family. Sharing therefore has no single-holder reading for a rotating
+  login. A team shares a long-lived token or an API key instead.
+
+- **What the Q59 rule leaves to other parts.** Three paths are outside
+  `push`, `sync`, `pull`, `share` and the background sync, and are recorded
+  rather than changed here:
+  - The planned standalone `.ahc` bundle `export --include-rotating`
+    ([Hard-Credential-Enrollment-and-Transfer.md](Hard-Credential-Enrollment-and-Transfer.md),
+    ☐ H4) is not implemented. When it is, it must not make a second holder
+    either: a rotating login it exports must be retired on the exporting
+    device in the same step (a move, not a copy), as the handover retires
+    the device's copies.
+  - With a locked vault a push cannot classify an agent login, so it
+    withholds every object whose id may name one (`acct_<name>_<agent>`),
+    including the shareable ones, and says so; browser profiles and
+    factors, which their ids name, still travel. The vault keeps no
+    plaintext metadata that would tell a shareable login from a rotating
+    one, so an unlocked push (`--passphrase`, `AH_VAULT_PASSPHRASE`, the OS
+    keystore) uploads the rest.
+  - A device running a release from before Q60 still materializes a
+    rotating copy already on the relay; only replacing that copy (handover
+    or `remove`) protects it.

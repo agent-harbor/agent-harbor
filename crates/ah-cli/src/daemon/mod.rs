@@ -36,6 +36,7 @@ pub use ah_server::pidfile::{
 
 pub mod account_limits_import;
 pub mod account_limits_scheduler;
+pub mod account_limits_sync;
 pub mod activate;
 #[cfg(unix)]
 pub mod agent_screen_collector;
@@ -44,6 +45,7 @@ pub mod footprint;
 pub mod modes;
 pub mod runtime;
 pub mod serve;
+pub mod server_pool;
 pub mod status;
 pub mod upgrade;
 pub mod vault_sync_startup;

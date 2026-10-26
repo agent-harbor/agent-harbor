@@ -119,6 +119,97 @@ pub struct StatusOptions {
     pub refresh: bool,
     /// The longest wait for a `refresh`.
     pub refresh_timeout: Duration,
+    /// `--history`: print one window's stored history of the one account
+    /// `account` names instead of the view (milestone AL18).
+    pub history: Option<HistoryRequest>,
+}
+
+/// `--history <WINDOW>` with `--since`, `--scope` and `--limit` (milestone
+/// AL18): which rows of which window to read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HistoryRequest {
+    /// The window kind's stored spelling (`rolling_5h`, `weekly`, …).
+    pub window_kind: String,
+    /// The window's scope; the account-wide window when `None`.
+    pub scope: Option<String>,
+    /// Only rows observed at or after this time (Unix milliseconds).
+    pub since_ms: Option<i64>,
+    /// At most this many rows (the newest), 1-5000.
+    pub limit: i64,
+}
+
+impl HistoryRequest {
+    /// Parse the flags at `now_ms`. `window` is a window kind, or `5h` for
+    /// `rolling_5h` (the table's column name); `since` a duration back from
+    /// now (`90m`, `36h`, `7d`, `2w`, `30s`) or an RFC 3339 time.
+    pub fn parse(
+        window: &str,
+        scope: Option<String>,
+        since: Option<&str>,
+        limit: i64,
+        now_ms: i64,
+    ) -> Result<Self> {
+        let spelling = match window.trim().to_ascii_lowercase().as_str() {
+            "5h" => "rolling_5h".to_string(),
+            other => other.to_string(),
+        };
+        let kind = ah_account_limits::WindowKind::parse(&spelling).map_err(|_| {
+            anyhow!(
+                "--history takes a window kind: 5h, {}",
+                ah_account_limits::WindowKind::ALL
+                    .iter()
+                    .map(|kind| kind.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
+        })?;
+        let since_ms = since.map(|since| parse_since(since, now_ms)).transpose()?;
+        Ok(Self {
+            window_kind: kind.as_str().to_string(),
+            scope,
+            since_ms,
+            limit,
+        })
+    }
+
+    fn query(&self) -> ah_rest_api_contract::AccountLimitHistoryQuery {
+        ah_rest_api_contract::AccountLimitHistoryQuery {
+            window_kind: Some(self.window_kind.clone()),
+            scope: self.scope.clone(),
+            since_ms: self.since_ms,
+            until_ms: None,
+            before_observation_id: None,
+            limit: Some(self.limit),
+        }
+    }
+}
+
+/// `--since`: a duration back from `now_ms` (a positive whole number and one
+/// of `s`, `m`, `h`, `d`, `w`) or an RFC 3339 time
+/// (<https://www.rfc-editor.org/rfc/rfc3339>).
+fn parse_since(since: &str, now_ms: i64) -> Result<i64> {
+    let since = since.trim();
+    let invalid =
+        || anyhow!("--since takes a duration back from now (90m, 36h, 7d, 2w) or an RFC 3339 time");
+    if let Ok(at) = chrono::DateTime::parse_from_rfc3339(since) {
+        return Ok(at.timestamp_millis());
+    }
+    let split = since.find(|c: char| !c.is_ascii_digit()).ok_or_else(invalid)?;
+    let (count, unit) = since.split_at(split);
+    let count: i64 = count.parse().map_err(|_| invalid())?;
+    let unit_ms: i64 = match unit {
+        "s" => 1_000,
+        "m" => 60_000,
+        "h" => 3_600_000,
+        "d" => 86_400_000,
+        "w" => 7 * 86_400_000,
+        _ => return Err(invalid()),
+    };
+    if count <= 0 {
+        return Err(invalid());
+    }
+    let back = count.checked_mul(unit_ms).ok_or_else(invalid)?;
+    Ok(now_ms.saturating_sub(back))
 }
 
 impl StatusOptions {
@@ -138,6 +229,9 @@ pub async fn run_status(credentials: &CredentialsConfig, options: StatusOptions)
         Some(account) => Some(AccountSelection::resolve(credentials, account).await?),
         None => None,
     };
+    if let Some(history) = &options.history {
+        return run_history(credentials, &options, history).await;
+    }
     let query = options.query();
     // Held logins (`specs/Remote-LLM-Proxy-Held-Logins.md` § Failure behaviour of held
     // logins): their state comes from this host's registry, not the daemon.
@@ -408,6 +502,49 @@ impl DaemonConnection {
         response.json().await.context("decoding the account limits list")
     }
 
+    /// `GET /api/v1/account-limits/{account_id}/history` (milestone AL18).
+    async fn history(
+        &self,
+        account_id: &str,
+        query: &ah_rest_api_contract::AccountLimitHistoryQuery,
+    ) -> Result<ah_rest_api_contract::AccountLimitHistory> {
+        let mut url = self.url(
+            &format!("/{}/history", percent_encode_segment(account_id)),
+            &AccountLimitsQuery::default(),
+        )?;
+        {
+            let mut pairs = url.query_pairs_mut();
+            if let Some(kind) = &query.window_kind {
+                pairs.append_pair("window_kind", kind);
+            }
+            if let Some(scope) = &query.scope {
+                pairs.append_pair("scope", scope);
+            }
+            if let Some(since) = query.since_ms {
+                pairs.append_pair("since_ms", &since.to_string());
+            }
+            if let Some(until) = query.until_ms {
+                pairs.append_pair("until_ms", &until.to_string());
+            }
+            if let Some(before) = &query.before_observation_id {
+                pairs.append_pair("before_observation_id", before);
+            }
+            if let Some(limit) = query.limit {
+                pairs.append_pair("limit", &limit.to_string());
+            }
+        }
+        let response = self
+            .http
+            .get(url)
+            .header(reqwest::header::AUTHORIZATION, self.authorization())
+            .timeout(REQUEST_TIMEOUT)
+            .send()
+            .await
+            .context("reading account limit history from the daemon")?;
+        let response = ensure_success(response).await?;
+        response.json().await.context("decoding the account limit history")
+    }
+
     /// `GET /api/v1/account-limits/events`, as an open response.
     async fn events(&self, query: &AccountLimitsQuery) -> Result<reqwest::Response> {
         let response = self
@@ -488,6 +625,178 @@ impl<'a> OfflineStore<'a> {
     }
 }
 
+impl OfflineStore<'_> {
+    async fn history(
+        &self,
+        account_id: &str,
+        query: &ah_rest_api_contract::AccountLimitHistoryQuery,
+    ) -> Result<ah_rest_api_contract::AccountLimitHistory> {
+        ah_rest_server::handlers::account_limits::read_account_limit_history(
+            &self.pool,
+            Some(self.credentials),
+            ah_local_db::DEFAULT_TENANT_ID,
+            account_id,
+            query,
+            chrono::Utc::now().timestamp_millis(),
+        )
+        .await
+        .map_err(|error| anyhow!("reading the stored account limit history: {error}"))
+    }
+}
+
+/// `segment` percent-encoded as one URL path segment (`claude:work-a` as
+/// `claude%3Awork-a`, the spelling the routes document).
+fn percent_encode_segment(segment: &str) -> String {
+    let mut encoded = String::with_capacity(segment.len());
+    for byte in segment.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
+            encoded.push(char::from(byte));
+        } else {
+            encoded.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    encoded
+}
+
+// ---------------------------------------------------------------------------
+// History (milestone AL18)
+// ---------------------------------------------------------------------------
+
+/// `ah credentials status ACCOUNT --history WINDOW`: the stored history of
+/// one window of the one account ACCOUNT names, from the daemon, or from the
+/// database read-only when no daemon can be reached (with the same note as
+/// the view).
+async fn run_history(
+    credentials: &CredentialsConfig,
+    options: &StatusOptions,
+    history: &HistoryRequest,
+) -> Result<()> {
+    let argument = options
+        .account
+        .as_deref()
+        .ok_or_else(|| anyhow!("--history needs an ACCOUNT"))?;
+    let selection = AccountSelection::resolve(credentials, argument).await?;
+    let account_id = match selection.ids.iter().collect::<Vec<_>>().as_slice() {
+        [one] => (*one).clone(),
+        [] => bail!(
+            "no account matches {argument:?} (name it as <agent>:<name>, a registry name or an \
+             alias)"
+        ),
+        several => bail!(
+            "{argument:?} names {} accounts ({}); name one as <agent>:<name> for --history",
+            several.len(),
+            several.iter().map(|id| id.as_str()).collect::<Vec<_>>().join(", ")
+        ),
+    };
+    let query = history.query();
+    let mut interrupt = Interrupt::install()?;
+    let connection = tokio::select! {
+        connection = DaemonConnection::connect() => connection,
+        () = interrupt.recv() => return Ok(()),
+    };
+    let answer = match connection {
+        Ok(connection) => connection.history(&account_id, &query).await?,
+        Err(ConnectError::Unreachable(reason)) => {
+            tracing::debug!(error = %format!("{reason:#}"), "account limits: no daemon reachable");
+            eprintln!("{OFFLINE_NOTE}");
+            OfflineStore::open(credentials).await?.history(&account_id, &query).await?
+        }
+        Err(ConnectError::Refused(error)) => return Err(error),
+    };
+    let mut out = std::io::stdout();
+    if options.json {
+        let text = serde_json::to_string_pretty(&answer).context("encoding the history")?;
+        writeln!(out, "{text}").context("writing to stdout")?;
+    } else {
+        write!(
+            out,
+            "{}",
+            render_history(&answer, std::io::stdout().is_terminal())
+        )
+        .context("writing to stdout")?;
+    }
+    Ok(())
+}
+
+/// The history as a table, oldest first: when each reading was observed (local
+/// time), the share (or the amount, for a count or a balance), the status, the
+/// reset, the source and the device. Only stored values: a row is a reading
+/// at its time, so no presumed reset is applied.
+pub fn render_history(
+    history: &ah_rest_api_contract::AccountLimitHistory,
+    terminal: bool,
+) -> String {
+    let window = if history.scope.is_empty() {
+        history.window_kind.clone()
+    } else {
+        format!("{} {}", history.window_kind, history.scope)
+    };
+    let mut text = String::new();
+    if history.rows.is_empty() {
+        text.push_str(&format!(
+            "no stored history of {window} for {} in this range\n",
+            history.account_id
+        ));
+        return text;
+    }
+    text.push_str(&format!(
+        "{} · {window} · {} rows\n",
+        history.account_id,
+        history.rows.len()
+    ));
+    let mut table = GridTable::new()
+        .compact(true)
+        .fit_to_terminal(terminal)
+        .headers(["OBSERVED", "USED", "STATUS", "RESET", "SOURCE", "DEVICE"]);
+    if !terminal {
+        table = table.header_style(ratatui::style::Style::default());
+    }
+    for row in &history.rows {
+        table = table.row(vec![
+            history_clock(row.observed_at_ms),
+            history_amount(row),
+            if row.future_skew {
+                format!("{} (future)", row.status)
+            } else {
+                row.status.clone()
+            },
+            row.reset_at_ms.map_or_else(|| "-".to_string(), history_clock),
+            source_name(&row.source).to_string(),
+            row.device_id.clone(),
+        ]);
+    }
+    // As in the view: no trailing blanks.
+    text.extend(table.render().lines().map(|line| format!("{}\n", line.trim_end())));
+    if history.truncated {
+        text.push_str(&format!(
+            "— older rows left out (at most {} rows; raise --limit or narrow --since)\n",
+            history.limit
+        ));
+    }
+    text
+}
+
+/// `at_ms` as local `2026-10-22 18:00`.
+fn history_clock(at_ms: i64) -> String {
+    use chrono::TimeZone as _;
+    chrono::Local.timestamp_millis_opt(at_ms).single().map_or_else(
+        || "?".to_string(),
+        |at| at.format("%Y-%m-%d %H:%M").to_string(),
+    )
+}
+
+/// `41%`, `12/50 messages`, `12.50 usd`, or `-`.
+fn history_amount(row: &ah_rest_api_contract::AccountLimitHistoryRow) -> String {
+    let unit = row.unit.as_deref().map(|unit| format!(" {unit}")).unwrap_or_default();
+    match (row.used_percent, row.used, row.limit_value) {
+        (Some(percent), _, _) => format!("{percent:.0}%"),
+        (None, Some(used), Some(limit)) => format!("{used}/{limit}{unit}"),
+        (None, Some(used), None) => format!("{used}{unit}"),
+        (None, None, Some(limit)) => format!("{limit}{unit} left"),
+        (None, None, None) => "-".to_string(),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Watching
 // ---------------------------------------------------------------------------
@@ -564,6 +873,9 @@ impl WatchOutput {
             writeln!(out).context("writing to stdout")?;
         }
         if let Some(note) = note {
+            writeln!(out, "{note}").context("writing to stdout")?;
+        }
+        if let Some(note) = sync_note(list) {
             writeln!(out, "{note}").context("writing to stdout")?;
         }
         write!(
@@ -745,7 +1057,22 @@ async fn handle_frame(
             let known = state.as_mut().is_some_and(|list| apply_credentials_update(list, &update));
             redraw_after_update(connection, query, output, state, known).await?;
         }
-        // Events later milestones add (refresh_started, sync_status, …):
+        ah_rest_api_contract::ACCOUNT_LIMITS_SYNC_STATUS_EVENT => {
+            let status: ah_rest_api_contract::AccountLimitsSyncStatus =
+                serde_json::from_str(&frame.data).context("decoding a sync_status event")?;
+            if output.json {
+                return output.emit(
+                    ah_rest_api_contract::ACCOUNT_LIMITS_SYNC_STATUS_EVENT,
+                    &status,
+                );
+            }
+            // The note above the table (AL16) follows the state.
+            if let Some(list) = state.as_mut() {
+                list.sync_status = Some(status);
+                output.redraw(list, None)?;
+            }
+        }
+        // Events later milestones add (refresh_started, …):
         // passed through as they are in JSON, and ignored by the table.
         other => {
             if output.json && !other.is_empty() {
@@ -1307,6 +1634,11 @@ fn print_list(
         let text = serde_json::to_string_pretty(list).context("encoding the list")?;
         writeln!(out, "{text}").context("writing to stdout")?;
     } else {
+        // Where the merged state comes from (AL16), on stderr like the
+        // offline note, so the table on stdout stays the table.
+        if let Some(note) = sync_note(list) {
+            eprintln!("{note}");
+        }
         write!(
             out,
             "{}",
@@ -1411,6 +1743,47 @@ pub fn render_view(
     } else {
         render_table_with(list, terminal, held)
     }
+}
+
+/// The line above the view that says where the merged state comes from
+/// (spec § CLI and § WebUI dashboard, "Sync status"; milestone AL16): "Merged
+/// from server hub, last sync 12s ago", "Server hub unreachable since 13:02 —
+/// showing this device's data", or "This device's data only (no sync
+/// server)". `None` when the list carries no `sync_status` (a server, the
+/// offline reading, a daemon that predates AL16).
+pub fn sync_note(list: &AccountLimitsList) -> Option<String> {
+    let status = list.sync_status.as_ref()?;
+    let server = status.server.as_deref().unwrap_or("?");
+    let ago = |at_ms: i64| {
+        let elapsed = list.now_ms.saturating_sub(at_ms).max(0);
+        if elapsed < 60_000 {
+            format!("{}s ago", elapsed / 1000)
+        } else {
+            format!("{} ago", short_duration(elapsed))
+        }
+    };
+    Some(match status.state.as_str() {
+        "local" => "This device's data only (no sync server)".to_string(),
+        "connected" => match status.last_sync_at_ms {
+            Some(at) => format!("Merged from server {server}, last sync {}", ago(at)),
+            None => format!("Merged from server {server}"),
+        },
+        "unreachable" => {
+            let since = status
+                .unreachable_since_ms
+                .map(|at| format!(" since {}", local_clock(at, list.now_ms)))
+                .unwrap_or_default();
+            let reason = match status.reason.as_deref() {
+                Some("device_identity_required") => " (it refused this device's credential)",
+                Some("not_configured") => " (not in the [servers] catalog)",
+                _ => "",
+            };
+            format!(
+                "Server {server} unreachable{since}{reason} \u{2014} showing this device's data"
+            )
+        }
+        _ => format!("Connecting to server {server} \u{2014} showing this device's data"),
+    })
 }
 
 /// The table of spec § CLI. `terminal` fits it to the terminal and bolds the
@@ -2557,6 +2930,7 @@ mod tests {
         let list = AccountLimitsList {
             now_ms: NOW,
             accounts: vec![stale],
+            sync_status: None,
         };
         let view = render_details(&list, &HeldCells::default());
         assert!(
@@ -2932,6 +3306,7 @@ mod tests {
             &AccountLimitsList {
                 now_ms: NOW,
                 accounts: vec![waiting.clone()],
+                sync_status: None,
             },
             false,
         );
@@ -2955,6 +3330,7 @@ mod tests {
             &AccountLimitsList {
                 now_ms: NOW,
                 accounts: vec![sourceless],
+                sync_status: None,
             },
             false,
         );
@@ -3010,6 +3386,7 @@ mod tests {
                 &AccountLimitsList {
                     now_ms: NOW,
                     accounts,
+                    sync_status: None,
                 },
                 false,
             );
@@ -3129,6 +3506,7 @@ mod tests {
         AccountLimitsList {
             now_ms: NOW,
             accounts: vec![work_a, fresh, ci, team, grok, amp],
+            sync_status: None,
         }
     }
 
@@ -3188,6 +3566,7 @@ amp:main                       -     -           -          no limit source  unk
         let list = AccountLimitsList {
             now_ms: NOW,
             accounts: vec![account(vec![window("rolling_5h", "", "fresh")])],
+            sync_status: None,
         };
         let table = render_table(&list, false);
         assert!(
@@ -3213,7 +3592,8 @@ amp:main                       -     -           -          no limit source  unk
             render_table(
                 &AccountLimitsList {
                     now_ms: NOW,
-                    accounts: Vec::new()
+                    accounts: Vec::new(),
+                    sync_status: None,
                 },
                 false
             ),
@@ -3251,6 +3631,7 @@ amp:main                       -     -           -          no limit source  unk
         let list = AccountLimitsList {
             now_ms: NOW,
             accounts: vec![one],
+            sync_status: None,
         };
         let view = render_view(&list, false, &HeldCells::default(), true);
         for line in [
@@ -3272,6 +3653,7 @@ amp:main                       -     -           -          no limit source  unk
         let one = AccountLimitsList {
             now_ms: NOW,
             accounts: vec![list.accounts[0].clone()],
+            sync_status: None,
         };
         let view = render_view(&one, false, &HeldCells::default(), true);
         let expected = "\
@@ -3307,6 +3689,7 @@ claude:work-a
             &AccountLimitsList {
                 now_ms: NOW,
                 accounts: vec![fresh],
+                sync_status: None,
             },
             false,
             &HeldCells::default(),
@@ -3352,6 +3735,7 @@ claude:work-a
         let list = AccountLimitsList {
             now_ms: NOW,
             accounts: vec![account(vec![window("rolling_5h", "", "fresh")])],
+            sync_status: None,
         };
         let id = list.accounts[0].account_id.clone();
         let mut held = HeldCells::default();
@@ -3390,6 +3774,7 @@ claude:work-a
         let mut list = AccountLimitsList {
             now_ms: NOW,
             accounts: vec![account(vec![window("rolling_5h", "", "fresh")])],
+            sync_status: None,
         };
         let mut session = facts(Some("browser-session"));
         session.session_expires_at_ms = Some(NOW + 2 * DAY);
@@ -3455,6 +3840,7 @@ claude:work-a
         let mut list = AccountLimitsList {
             now_ms: NOW,
             accounts: vec![account(vec![window("rolling_5h", "", "fresh")])],
+            sync_status: None,
         };
         let mut changed = window("rolling_5h", "", "fresh");
         changed.used_percent = Some(90.0);

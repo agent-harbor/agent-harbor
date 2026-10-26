@@ -704,7 +704,7 @@ verify-homebrew-formula:
 reinstall-pre-commit-hooks:
     git config --unset-all --local core.hooksPath || true
     git config --unset-all --global core.hooksPath || true
-    {{PRECOMMIT_CMD}} {{PRECOMMIT_CONFIG}} install -f --hook-type pre-commit
+    {{PRECOMMIT_CMD}} {{PRECOMMIT_CONFIG}} install -f --hook-type pre-commit --hook-type pre-push
 
 # Configure the custom merge driver for spell-check dictionaries (.cspell.json, .dic files)
 # This enables automatic merging of dictionary files by unioning words from both branches
@@ -1116,6 +1116,21 @@ test-fleet-connect-e2e *args:
     # for "no tests to run" would fail the recipe for the wrong reason.
     just test-rust-package-focused ah-cli \
       --test fleet_connect_acceptance_walk_m13 --run-ignored ignored-only
+
+# DBISO-M7, exact embedding (specs/Database-Promotion-Gates.md § Rules, rule 4):
+# copy the tree to a scratch directory, build ah-local-db's
+# `embedded_migration_sets` example with a scratch CARGO_TARGET_DIR, then add,
+# edit and delete migration files (both roots) without touching a Rust source,
+# rebuild incrementally each time and check that the head version and set
+# digest the binary reports follow the files on disk. The real tree and the
+# shared target are never written; the scratch copy is removed afterwards.
+# `--falsify` makes the build script watch only itself (the pre-fix
+# behaviour) and passes only if the test then reports a stale embedding.
+# Other flags: `--jobs N`, `--keep`, `--source DIR`.
+[doc('Prove that adding/editing/deleting a migration file changes the embedded set on an incremental rebuild')]
+[positional-arguments]
+test-incremental-migration-embedding *args:
+    python3 "{{root-dir}}/scripts/test-incremental-migration-embedding.py" "$@"
 
 # Run focused tests for a single package without pre-building the global
 # helper-binary set. Use this only for tests that do not spawn repo helper
@@ -4503,6 +4518,22 @@ test-publish-release-workflow-contract:
 # (release_workflow_checks_ancestry_against_release_refs).
 test-release-channel-ancestry-contract:
     @bash "{{root-dir}}/tests/release-channel-ancestry-contract-test"
+
+# DBISO-M5: the migration gates of specs/Database-Promotion-Gates.md in
+# synthetic repositories: the range check of the promotion gate (renumber,
+# edit, deletion, back-dated addition, collisions, recomputed manifest lines,
+# merges, the statement allow-list, flatten registration, the stable check,
+# SKIP ignored), the commit hook, and the release-tag warning of the push hook
+# (also driven through prek). One log per test under
+# .result/test-logs/migration-hooks/.
+test-migration-range-check:
+    cd "{{root-dir}}" && python3 -m unittest -q scripts.test_check_migrations_append_only
+
+# DBISO-M5: validate that migration-promotion-gate.yml runs the range check on
+# pull requests into dev and stable and in the merge queue, directly (no SKIP),
+# with full history; executes the step and rejects its regressions.
+test-migration-promotion-gate-contract:
+    @bash "{{root-dir}}/tests/migration-promotion-gate-contract-test"
 
 # Prove the stray-test-binary reaper cannot shoot a live test run.
 #

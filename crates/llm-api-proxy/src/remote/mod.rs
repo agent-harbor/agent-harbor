@@ -63,4 +63,7 @@ pub use server_verifier::{
     CaChangeSink, DEFAULT_TOKEN_CACHE_TTL, ManualClock, RegistrationPusher, ServerClient,
     ServerIntrospectionVerifier, ServiceToken, SystemClock, VerifierClock,
 };
-pub use state::{CaCustody, CaMetadata, CaStateDir, KeyLocation, ProxyCa};
+pub use state::{
+    CaCustody, CaMetadata, CaStateDir, CredentialEvidence, KeyLocation, KeySource, KeySourceRecord,
+    ProxyCa,
+};

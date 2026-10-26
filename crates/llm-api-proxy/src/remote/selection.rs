@@ -29,11 +29,12 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use ah_account_limits::{
-    ObservedAccount, WindowKind, WindowValues, account_id, limit_provider_for, parse_limit_headers,
+    ObservedAccount, WindowKind, WindowObservation, WindowValues, account_id, limit_provider_for,
+    parse_limit_headers,
 };
 use ah_credentials::config::EffectiveRepoLlmPolicy;
 use ah_credentials::routing::ConfiguredAccount;
@@ -44,6 +45,8 @@ use ah_credentials::{
 };
 use ah_domain_types::AgentSoftware;
 use chrono::{DateTime, Utc};
+
+use crate::account_limits::AccountLimitSink;
 
 /// A capture session counts toward its account's live load while it was
 /// used within this long (`concurrent_sessions` of the scored selection).
@@ -61,8 +64,9 @@ pub const MAX_REPLAYS_PER_REQUEST: u32 = 4;
 /// passed on untouched.
 pub const MAX_INSPECTED_FAULT_BODY_BYTES: usize = 64 * 1024;
 
-/// The device id the limit book attributes its observations to (they are
-/// never reported anywhere yet; Q38).
+/// The device id the limit book attributes its observations to. The server
+/// a reporting book posts them to ignores it and stores them under the
+/// proxy's own device, `proxy:<service token id>` (milestone AL17).
 const LIMIT_BOOK_DEVICE: &str = "remote-proxy";
 
 /// Why a capture session is bound to its account (`selection_reason` of the
@@ -204,10 +208,14 @@ impl SelectionSettings {
     }
 }
 
-/// The proxy's in-memory account telemetry (decision Q38).
+/// The proxy's in-memory account telemetry (decision Q38), and, when the
+/// proxy is linked to a server, the reporter that hands every window it
+/// parses to the server (sink (c), milestone AL17,
+/// [`LimitBook::set_reporter`]).
 #[derive(Debug, Default)]
 pub struct LimitBook {
     inner: Mutex<BookInner>,
+    reporter: std::sync::OnceLock<Arc<dyn AccountLimitSink>>,
 }
 
 #[derive(Debug, Default)]
@@ -250,16 +258,46 @@ impl LimitBook {
             .collect()
     }
 
+    /// Hand every window this book records from now on to `reporter` too
+    /// (sink (c): the server ingest, milestone AL17). Set once; a second
+    /// call is ignored and returns `false`.
+    pub fn set_reporter(&self, reporter: Arc<dyn AccountLimitSink>) -> bool {
+        self.reporter.set(reporter).is_ok()
+    }
+
+    /// Hand `observations` to the reporter, off the response path. A
+    /// reporter failure is logged at debug level and never affects the
+    /// proxied request (spec § Rank 1, "Sink").
+    pub fn report(&self, observations: Vec<WindowObservation>) {
+        let Some(reporter) = self.reporter.get().cloned() else {
+            return;
+        };
+        if observations.is_empty() {
+            return;
+        }
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        runtime.spawn(async move {
+            if let Err(error) = reporter.record(observations).await {
+                tracing::debug!(
+                    error = %format!("{error:#}"),
+                    "remote proxy: the limit observations were not reported to the server"
+                );
+            }
+        });
+    }
+
     /// Record the limit headers of one response presented as `name` of
-    /// `agent` (the AL2 header table). Only numbers, statuses and window
-    /// names are kept.
+    /// `agent` (the AL2 header table), and return the observations recorded.
+    /// Only numbers, statuses and window names are kept.
     pub fn observe_headers<'h>(
         &self,
         agent: AgentSoftware,
         name: &str,
         headers: impl IntoIterator<Item = (&'h str, &'h str)>,
         now_ms: i64,
-    ) {
+    ) -> Vec<WindowObservation> {
         let observed = ObservedAccount {
             account_id: account_id(agent, name),
             agent: agent.cli_arg().to_string(),
@@ -267,14 +305,19 @@ impl LimitBook {
         };
         let windows = parse_limit_headers(observed.limit_provider, headers, now_ms);
         if windows.is_empty() {
-            return;
+            return Vec::new();
         }
+        let observations: Vec<WindowObservation> = windows
+            .into_iter()
+            .map(|window| window.into_observation(&observed, LIMIT_BOOK_DEVICE, now_ms))
+            .collect();
         let mut inner = self.lock();
         let entry = inner.windows.entry(observed.account_id.clone()).or_default();
-        for window in windows {
-            let values = window.into_observation(&observed, LIMIT_BOOK_DEVICE, now_ms).values;
+        for observation in &observations {
+            let values = observation.values.clone();
             entry.insert((values.window_kind, values.scope.clone()), values);
         }
+        observations
     }
 
     /// The latest windows, as the selection's and the switcher's

@@ -195,10 +195,9 @@ const COMMANDS: &[DocumentedCommand] = &[
         heading: "ah agent kill",
         argv: &["agent", "kill"],
     },
-    // Account Limits AL4 and AL11. Pinned so the documented flags (AL11 adds
-    // `--refresh` and `--timeout-seconds`) are the ones the binary accepts,
-    // and the block's NOT IMPLEMENTED `--history` (AL18) stays refused until
-    // that milestone lands.
+    // Account Limits AL4, AL11 and AL18. Pinned so the documented flags (AL11
+    // adds `--refresh` and `--timeout-seconds`, AL18 `--history`, `--since`,
+    // `--scope` and `--limit`) are the ones the binary accepts.
     DocumentedCommand {
         heading: "ah credentials status",
         argv: &["credentials", "status"],

@@ -1276,15 +1276,17 @@ mod tests {
     }
 
     /// The `test-support` counterpart: a loopback override is honoured; any
-    /// other host, including ones that only look local, is ignored.
+    /// other host, including ones that only look local, is ignored, and the
+    /// collector calls the loopback discard port rather than the provider
+    /// (AL25).
     #[cfg(feature = "test-support")]
     #[test]
     fn a_test_support_build_honours_only_loopback_overrides() {
         for (env, _, _) in daemon_collectors() {
-            std::env::set_var(env, "http://127.0.0.1:9/");
+            std::env::set_var(env, "http://127.0.0.1:8123/");
         }
         for (env, _, base_url) in daemon_collectors() {
-            assert_eq!(base_url, "http://127.0.0.1:9", "{env} is honoured");
+            assert_eq!(base_url, "http://127.0.0.1:8123", "{env} is honoured");
         }
         for remote in [
             "https://collector.example.com",
@@ -1295,8 +1297,11 @@ mod tests {
             for (env, _, _) in daemon_collectors() {
                 std::env::set_var(env, remote);
             }
-            for (env, origin, base_url) in daemon_collectors() {
-                assert_eq!(base_url, origin, "{env}={remote} is ignored");
+            for (env, _, base_url) in daemon_collectors() {
+                assert_eq!(
+                    base_url, TEST_SUPPORT_UNREACHABLE_BASE_URL,
+                    "{env}={remote} is ignored: the discard port, never the provider"
+                );
             }
         }
     }

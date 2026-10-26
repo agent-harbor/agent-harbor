@@ -8194,6 +8194,100 @@ export interface AccountLimitsList {
   /** The server time freshness and availability were computed at (Unix ms). */
   now_ms: number;
   accounts: AccountLimits[];
+  /** The device daemon's server synchronization (AL16); omitted by a server and by older daemons. */
+  sync_status?: AccountLimitsSyncStatus;
+}
+
+/** Where a device daemon's merged view comes from (AL16; SSE `sync_status`). */
+export interface AccountLimitsSyncStatus {
+  /** `local`, `connecting`, `connected` or `unreachable`. */
+  state: string;
+  /** The `[servers.<name>]` catalog name; omitted for `local`. */
+  server?: string;
+  /** The last successful exchange (Unix ms). */
+  last_sync_at_ms?: number;
+  /** Since when the server has failed (Unix ms); `unreachable` only. */
+  unreachable_since_ms?: number;
+  /** `unreachable`, `refused`, `device_identity_required`, `not_configured`, `local_store`. */
+  reason?: string;
+}
+
+/** One stored latest-window row for a pulling device (`GET /account-limits/sync/windows`, AL16). */
+export interface AccountLimitSyncWindow {
+  account_id: string;
+  agent: string;
+  limit_provider: string;
+  window_kind: string;
+  scope: string;
+  label: string | null;
+  used_percent: number | null;
+  used: number | null;
+  limit_value: number | null;
+  unit: string | null;
+  status: string;
+  reset_at_ms: number | null;
+  window_seconds: number | null;
+  observed_at_ms: number;
+  source: string;
+  source_detail: string | null;
+  device_id: string;
+  observation_id: string;
+  local_seq: number | null;
+  updated_at_ms: number;
+}
+
+/** `GET /account-limits/sync/windows` (AL16). */
+export interface AccountLimitsSyncWindows {
+  now_ms: number;
+  windows: AccountLimitSyncWindow[];
+}
+
+/** Query of `GET /account-limits/{account_id}/history` (AL18). */
+export interface AccountLimitHistoryQuery {
+  /** The window's period (`rolling_5h`, `weekly`, …). Required. */
+  window_kind: string;
+  /** The window's scope; the account-wide window (`''`) when omitted. */
+  scope?: string;
+  /** Only rows observed at or after this time (Unix ms). */
+  since_ms?: number;
+  /** Only rows observed before this time (Unix ms). */
+  until_ms?: number;
+  /** With `until_ms`: also the rows observed at `until_ms` whose `observation_id` sorts before this one (page with the first row's `observed_at_ms` and `observation_id`). */
+  before_observation_id?: string;
+  /** At most this many rows, the newest of the range, 1-5000 (default 1000). Larger is refused (`400`). */
+  limit?: number;
+}
+
+/** One stored history row of a window (AL18): a reading at its observation time. */
+export interface AccountLimitHistoryRow {
+  observed_at_ms: number;
+  label: string | null;
+  used_percent: number | null;
+  used: number | null;
+  limit_value: number | null;
+  unit: string | null;
+  status: string;
+  reset_at_ms: number | null;
+  window_seconds: number | null;
+  source: string;
+  source_detail: string | null;
+  device_id: string;
+  observation_id: string;
+  /** It lay in the future of the storing database and never became the latest row. */
+  future_skew: boolean;
+}
+
+/** `GET /account-limits/{account_id}/history` (AL18). */
+export interface AccountLimitHistory {
+  now_ms: number;
+  account_id: string;
+  window_kind: string;
+  scope: string;
+  limit: number;
+  /** Older rows of the range were left out; read them with `until_ms` and `before_observation_id` = the first row's `observed_at_ms` and `observation_id`. */
+  truncated: boolean;
+  /** Oldest first. */
+  rows: AccountLimitHistoryRow[];
 }
 
 /** SSE `window_updated`. */
@@ -8283,7 +8377,8 @@ export type AccountLimitsEvent =
   | { type: 'window_updated'; data: AccountLimitWindowUpdated }
   | { type: 'credentials_updated'; data: AccountCredentialsUpdated }
   | { type: 'refresh_started'; data: AccountLimitsRefreshStarted }
-  | { type: 'refresh_finished'; data: AccountLimitsRefreshFinished };
+  | { type: 'refresh_finished'; data: AccountLimitsRefreshFinished }
+  | { type: 'sync_status'; data: AccountLimitsSyncStatus };
 
 /**
  * One window observation of `POST /api/v1/account-limits/observations:batch`
@@ -8316,10 +8411,26 @@ export interface AccountLimitObservationUpload {
 export interface AccountLimitObservationsBatch {
   sent_at_ms: number;
   observations: AccountLimitObservationUpload[];
+  /**
+   * A synchronizing device's own latest rows that a repeated reading
+   * refreshed without a history row, on the server's clock (AL16 review).
+   */
+  refreshed?: AccountLimitObservationUpload[];
 }
 
 /** The acknowledgement, sent after the whole batch is committed. */
 export interface AccountLimitObservationsAck {
   acked_through_seq: number;
   clock_skew_ms: number;
+}
+
+/**
+ * `409` answer to `POST /api/v1/account-limits/observations:batch`: another
+ * observation of the device is stored under one of the batch's `local_seq`
+ * numbers (the device lost or restored its database). The device renumbers
+ * its unacknowledged observations above `resume_after_seq` (AL16 review).
+ */
+export interface AccountLimitObservationsConflict {
+  reason: 'local_seq_conflict';
+  resume_after_seq: number;
 }

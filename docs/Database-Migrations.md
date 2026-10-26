@@ -163,19 +163,28 @@ modified`). Changing a statement, keyword, literal or identifier of a
    rebuilds the crate. `ah health` prints the embedded head and set digest;
    compare it with the tree when a database refuses a build you just made.
 
-The hook `migrations-append-only`
-(`scripts/hooks/check-migrations-append-only.py`) is the only gate on
-`agents`, which has no CI. On commit it makes static checks only and needs no
-network: file naming and up/down pairing, no duplicate version in the tree,
-both backends paired, and no change beyond comments to a file that the
-locally known freeze set has (it normalizes both contents and requires them
-to be identical) unless the change is a registered flatten. It warns when an
-added version is not above the freeze set's maximum. On push to a release ref
-it runs the release-tag check (`--release-tags`) against the remote's tags
-and warns, without blocking, about each rewrite of a migration contained in a
-release tag that the push does not ship with a flatten (rule 6). `SKIP` works
-for it, as for every local hook. It does not affect the `dev` gate, and there
-is no way to reset or renumber a frozen migration other than a flatten.
+The hooks of `scripts/hooks/check-migrations-append-only.py` are the only
+gates on `agents`, which has no CI. `prek install` installs both stages
+(`just reinstall-pre-commit-hooks` does too).
+
+- `migrations-append-only`, on commit, makes static checks only and needs no
+  network: file naming and up/down pairing, no duplicate version in the tree,
+  both backends paired, and no change beyond comments to a file that the
+  locally known freeze set (`origin/dev` as last fetched) has (it normalizes
+  both contents and requires them to be identical) unless the change is a
+  registered flatten. It warns when a migration the commit adds is not above
+  the freeze set's maximum. Without a local `origin/dev` it makes the static
+  checks only.
+- `migrations-release-tags`, on push to a release ref, runs the release-tag
+  check against the remote's tags (fetched into `refs/ah-migration-hooks/`,
+  never over your own tags) and warns, without blocking, about each rewrite
+  of a migration contained in a release tag that the push does not ship with
+  a flatten (rule 6). Run it by hand with
+  `python3 scripts/hooks/check-migrations-append-only.py --release-tags HEAD --remote origin`.
+
+`SKIP` works for both, as for every local hook. Neither affects the `dev`
+gate, and there is no way to reset or renumber a frozen migration other than
+a flatten.
 
 ### The range check
 
@@ -189,9 +198,22 @@ across roots that share a store, and within the statement allow-list. It
 runs in the required CI gate of every pull request into `dev` (target `dev`, beside the fixture upgrade and
 rollback tests) and into `stable` (target `stable`, plus a check that every
 migration file is already on `dev`'s tip: a hotfix that needs a migration
-lands on `dev` first).
+lands on `dev` first), and in the merge queue: the `migration-promotion-gate`
+job of `.github/workflows/migration-promotion-gate.yml`.
 CI invokes the script directly, not
-through `prek`, so `SKIP` cannot disable it. The authoritative description is
+through `prek`, so `SKIP` cannot disable it. Run it locally before opening a
+promotion pull request:
+
+```sh
+git fetch origin
+python3 scripts/hooks/check-migrations-append-only.py \
+    --range origin/dev..HEAD --target origin/dev
+```
+
+The allow-list accepts new tables, nullable or defaulted added columns,
+indexes (unique ones only on new tables), new views, triggers without
+`RAISE`, and seed inserts; objects your migrations create may be changed and
+dropped freely. The exact list is in the spec. The authoritative description is
 [Database-Promotion-Gates.md § The range check](../specs/Database-Promotion-Gates.md#the-range-check).
 
 ### Running a development build

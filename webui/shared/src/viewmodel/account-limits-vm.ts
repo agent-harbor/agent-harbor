@@ -49,6 +49,7 @@ import type {
   AccountLimitsRefreshFinished,
   AccountLimitsRefreshRefused,
   AccountLimitsRefreshStarted,
+  AccountLimitsSyncStatus,
   CredentialLimitsSummary,
 } from '@agent-harbor/rest-client';
 
@@ -86,16 +87,82 @@ export interface AccountLimitsState {
   accounts: AccountLimits[];
   /** `server now_ms - local Date.now()` when the newest list or event arrived. */
   clockOffsetMs: number;
+  /** The device daemon's server synchronization (AL16), when it reports one. */
+  syncStatus?: AccountLimitsSyncStatus;
 }
 
 /** The state of a freshly received list (`GET` or the SSE `snapshot`). */
 export function stateFromList(list: AccountLimitsList, receivedAtMs: number): AccountLimitsState {
-  return { accounts: list.accounts, clockOffsetMs: list.now_ms - receivedAtMs };
+  return {
+    accounts: list.accounts,
+    clockOffsetMs: list.now_ms - receivedAtMs,
+    ...(list.sync_status ? { syncStatus: list.sync_status } : {}),
+  };
 }
 
 /** The server's time now, from this browser's clock and the recorded offset. */
 export function serverNowMs(state: AccountLimitsState, localNowMs: number): number {
   return localNowMs + state.clockOffsetMs;
+}
+
+/** Apply an SSE `sync_status` (AL16): the daemon's synchronization state. */
+export function applySyncStatus(
+  state: AccountLimitsState,
+  status: AccountLimitsSyncStatus,
+): AccountLimitsState {
+  return { ...state, syncStatus: status };
+}
+
+/** The header line saying where the merged state comes from (AL16). */
+export interface SyncLineModel {
+  /** `ok` (merged from the server), `warning` (unreachable), `muted` (local or connecting). */
+  tone: 'ok' | 'warning' | 'muted';
+  text: string;
+}
+
+/**
+ * The dashboard's sync line (spec § WebUI dashboard, "Sync status"): "Merged
+ * from server hub, last sync 12s ago", "Server hub unreachable since 13:02 —
+ * showing this device's data", or "This device's data only (no sync
+ * server)". `null` without a status (a server, an older daemon). The CLI
+ * prints the same sentences (`ah credentials status`).
+ */
+export function toSyncLine(
+  status: AccountLimitsSyncStatus | undefined,
+  nowMs: number,
+  clock: ClockFormat = {},
+): SyncLineModel | null {
+  if (!status) return null;
+  const server = status.server ?? '?';
+  switch (status.state) {
+    case 'local':
+      return { tone: 'muted', text: "This device's data only (no sync server)" };
+    case 'connected': {
+      const last =
+        status.last_sync_at_ms === undefined
+          ? ''
+          : `, last sync ${formatAge(Math.max(0, nowMs - status.last_sync_at_ms))}`;
+      return { tone: 'ok', text: `Merged from server ${server}${last}` };
+    }
+    case 'unreachable': {
+      const since =
+        status.unreachable_since_ms === undefined
+          ? ''
+          : ` since ${formatClockTime(status.unreachable_since_ms, nowMs, clock)}`;
+      const reason =
+        status.reason === 'device_identity_required'
+          ? " (it refused this device's credential)"
+          : status.reason === 'not_configured'
+            ? ' (not in the [servers] catalog)'
+            : '';
+      return {
+        tone: 'warning',
+        text: `Server ${server} unreachable${since}${reason} — showing this device's data`,
+      };
+    }
+    default:
+      return { tone: 'muted', text: `Connecting to server ${server} — showing this device's data` };
+  }
 }
 
 /** What applying an SSE update did. */
@@ -133,7 +200,7 @@ export function applyWindowUpdated(
   const accounts = state.accounts.slice();
   accounts[index] = { ...account, availability: update.availability, windows };
   return {
-    state: { accounts, clockOffsetMs: update.now_ms - receivedAtMs },
+    state: { ...state, accounts, clockOffsetMs: update.now_ms - receivedAtMs },
     applied: true,
   };
 }
@@ -159,7 +226,7 @@ export function applyCredentialsUpdated(
     ...(update.credential_summary ? { credential_summary: update.credential_summary } : {}),
   };
   return {
-    state: { accounts, clockOffsetMs: update.now_ms - receivedAtMs },
+    state: { ...state, accounts, clockOffsetMs: update.now_ms - receivedAtMs },
     applied: true,
   };
 }
@@ -649,6 +716,8 @@ export interface DashboardModel {
   totalAccounts: number;
   shownAccounts: number;
   providers: Array<{ provider: string; label: string }>;
+  /** Where the merged state comes from (AL16); `null` without a sync status. */
+  syncLine: SyncLineModel | null;
 }
 
 /** Options of {@link toAccountCardModel} and {@link toDashboardModel}. */
@@ -656,6 +725,8 @@ export interface RenderOptions {
   clock?: ClockFormat;
   /** Each account's manual refresh, as the page tracks it (AL11b). */
   refreshStates?: RefreshStates;
+  /** The daemon's server synchronization (AL16). */
+  syncStatus?: AccountLimitsSyncStatus;
 }
 
 const WINDOW_KIND_ORDER = [
@@ -1120,6 +1191,7 @@ export function toDashboardModel(
     totalAccounts: accounts.length,
     shownAccounts: shown.length,
     providers: providerOptions(accounts),
+    syncLine: toSyncLine(options.syncStatus, nowMs, options.clock),
   };
 }
 

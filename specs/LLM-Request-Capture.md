@@ -883,7 +883,14 @@ llm-api-proxy serve-remote rotate-ca --state-dir DIR --public-name NAME...
   and the CA fingerprint, and no key file is written. There is no option to
   choose a key file. A Linux host without a Secret Service falls back to
   `ca-key.pem` (`0600`) automatically, with a warning at every start, and
-  `ah health --proxy-state-dir` reports it; macOS never falls back. A
+  `ah health --proxy-state-dir` reports it; macOS never falls back. When
+  the service manager starts it with the encrypted credential
+  `agent-harbor.llm-proxy-ca-key` (`LoadCredentialEncrypted=`, decision
+  Q62, [Remote-LLM-Proxy-Trust.md § A headless Linux proxy host](Remote-LLM-Proxy-Trust.md#a-headless-linux-proxy-host)),
+  it reads the key from `$CREDENTIALS_DIRECTORY` before the store and the
+  file, never writes it, and refuses a credential that others can read. At
+  every start and CA reload it logs where the key came from and records it
+  in `ca-key-source.json` (no secret) for `ah health`. A
   `ca-key.pem` left by an earlier version
   keeps working, with a warning naming `ah health fix-proxy-trust`, the only
   thing that moves it. The CA is name-constrained to the
@@ -1402,8 +1409,9 @@ and would need the CA in the login keychain, which a launch never modifies;
 ☐ served once installation trusts the CA, RLP-AREQ2);
 the ACP client and the browser-automation agents (no local agent process the
 relay could attribute); devcontainer and VM executors (the guest starts the
-agent outside this device's relay; ☐ served by the relay on the host,
-RLP-AREQ5); non-Unix hosts (no credential pipe); and a launch whose
+agent outside this device's relay) other than a host-network devcontainer
+and a local QEMU VM, which a guest relay on the host serves (RLP-AREQ5,
+[Remote-LLM-Proxy-Launch.md § Devcontainer and VM guests](Remote-LLM-Proxy-Launch.md#-devcontainer-and-vm-guests)); non-Unix hosts (no credential pipe); and a launch whose
 configuration cannot say whether `[llm-proxy]` is set because
 the configuration did not load, or a layer was dropped as invalid, while one of
 the sources it could not use mentions `llm-proxy`. When none of them does,

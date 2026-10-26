@@ -639,6 +639,26 @@ export const AccountLimitsDashboard = (props: AccountLimitsDashboardProps) => {
         </span>
       </div>
 
+      {/* AL16: where the merged state comes from. */}
+      <Show when={props.model.syncLine}>
+        {line => (
+          <p
+            class={`text-xs ${
+              line().tone === 'warning'
+                ? 'text-status-warning'
+                : line().tone === 'ok'
+                  ? 'text-secondary'
+                  : 'text-muted'
+            }`}
+            role="status"
+            data-testid="account-limits-sync-status"
+            data-tone={line().tone}
+          >
+            {line().text}
+          </p>
+        )}
+      </Show>
+
       <Show
         when={props.model.totalAccounts > 0}
         fallback={

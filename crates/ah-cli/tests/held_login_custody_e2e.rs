@@ -2075,3 +2075,381 @@ async fn import_goose_takes_custody_of_its_chatgpt_login_and_retires_tokens_json
         "Goose's second tokens.json is untouched",
     );
 }
+
+/// A `grok login` OIDC login (the held grok shape). Every value is fake.
+fn grok_login(refresh: &str) -> Value {
+    json!({
+        "https://auth.x.ai::fake-grok-client": {
+            "key": "fake-grok-access-token-0001",
+            "auth_mode": "oidc",
+            "refresh_token": refresh,
+            "expires_at": "2099-01-01T00:00:00.000Z",
+        }
+    })
+}
+
+/// Store `login` as the `agent` account `name` in `host`'s registry, recorded
+/// as `kind` (as `ah credentials import` would, without custody).
+async fn store_account(
+    host: &Host,
+    name: &str,
+    agent: AgentSoftware,
+    login: &Value,
+    kind: Option<ah_credentials::CredentialKind>,
+) -> ah_credentials::Account {
+    let config = host.config();
+    let mut account = ah_credentials::Account::new(name.to_string(), agent);
+    account.credential_kind = kind;
+    let mut registry = ah_credentials::storage::load_registry(&config).await.expect("registry");
+    registry.accounts.retain(|entry| !(entry.name == name && entry.agent == agent));
+    registry.accounts.push(account.clone());
+    ah_credentials::storage::save_registry(&config, &registry).await.expect("save");
+    ah_credentials::storage::write_account_credentials(&config, &account, login, None, None)
+        .await
+        .expect("write login");
+    account
+}
+
+/// Seal `login` under the vault key in `host`'s vault, for every device, as
+/// `add` and `mint` did before decision Q59 (and as an older release still
+/// does). Returns the object id.
+fn seal_for_every_device(host: &Host, account: &ah_credentials::Account, login: &Value) -> String {
+    let mut vault = Vault::open(host.credentials());
+    vault.unlock(PASSPHRASE).expect("unlock");
+    let copy = RegistryVaultPayload::from_account(account, login.clone(), None);
+    vault
+        .seal_registry_credential(
+            &account.name,
+            account.agent.cli_arg(),
+            &copy.to_bytes().expect("bytes"),
+        )
+        .expect("seal a copy for every device")
+}
+
+/// The registry accounts of `host` as `name/agent` labels, sorted.
+async fn account_labels(host: &Host) -> Vec<String> {
+    let mut labels: Vec<String> = ah_credentials::storage::load_registry(&host.config())
+        .await
+        .expect("registry")
+        .accounts
+        .iter()
+        .map(|account| format!("{}/{}", account.name, account.agent.cli_arg()))
+        .collect();
+    labels.sort();
+    labels
+}
+
+/// FC8, decisions Q59 and Q60, regression: the LLM proxy's own credential
+/// store (the custodian, which is never a handover target) had Codex and grok
+/// logins as ordinary accounts with copies an older `add` sealed for every
+/// device. Its `push` re-sealed and uploaded them, and its `sync` did the
+/// same, so every device of the vault could `pull` a second copy of each
+/// rotating refresh token. Now neither `push` nor `sync` uploads any object
+/// another device can open to those logins (each is refused with
+/// `single_holder_login_not_distributed` and reported under `withheld`), a
+/// second device's `pull` gets no copy, and the store's OpenAI API key, a
+/// shareable login, still syncs to it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn push_and_sync_from_the_proxy_store_never_upload_a_rotating_login() {
+    let mut log = TestLog::new("push_and_sync_from_the_proxy_store_never_upload_a_rotating_login");
+    const CODEX_REFRESH: &str = "fake-refresh-proxy-store-codex-0001";
+    const GROK_REFRESH: &str = "fake-refresh-proxy-store-grok-0001";
+    const API_KEY: &str = "sk-fake-proxy-store-openai-key-0001";
+    let fleet = Fleet::new().await;
+    // The proxy registered its own store and holds nothing yet.
+    fleet.register(&[]);
+    let proxy = &fleet.proxy;
+    let codex = store_account(
+        proxy,
+        "chatgpt",
+        AgentSoftware::Codex,
+        &codex_login(CODEX_REFRESH),
+        Some(ah_credentials::CredentialKind::RotatingToken),
+    )
+    .await;
+    let codex_id = seal_for_every_device(proxy, &codex, &codex_login(CODEX_REFRESH));
+    let grok = store_account(
+        proxy,
+        "supergrok",
+        AgentSoftware::Grok,
+        &grok_login(GROK_REFRESH),
+        Some(ah_credentials::CredentialKind::RotatingToken),
+    )
+    .await;
+    let grok_id = seal_for_every_device(proxy, &grok, &grok_login(GROK_REFRESH));
+    store_account(
+        proxy,
+        "apikey",
+        AgentSoftware::Codex,
+        &json!({ "OPENAI_API_KEY": API_KEY }),
+        None,
+    )
+    .await;
+    let key_id = ah_vault::object_id("apikey", "codex");
+
+    for command in ["push", "sync"] {
+        let (ok, stdout, _) = proxy.ah(
+            &mut log,
+            &[
+                "credentials",
+                "--json",
+                command,
+                "--server",
+                &fleet.relay.base_url,
+            ],
+            &[],
+        );
+        log.check(ok, format!("`{command}` on the proxy store succeeds"));
+        let report: Value = serde_json::from_str(stdout.trim()).expect("JSON report");
+        let objects = fleet.opened_objects();
+        for (id, plaintext) in &objects {
+            let plaintext = plaintext.as_ref().expect("every object opens with the vault key");
+            log.check(
+                !contains(plaintext, CODEX_REFRESH)
+                    && !contains(plaintext, GROK_REFRESH)
+                    && !contains(plaintext, "fake-grok-access-token-0001"),
+                format!("{command}: {id} carries no rotating token"),
+            );
+        }
+        log.check(
+            objects.iter().all(|(id, _)| id != &codex_id && id != &grok_id),
+            format!("{command}: the relay holds no object of either rotating login"),
+        );
+        log.check(
+            objects.iter().any(|(id, plaintext)| {
+                id == &key_id && plaintext.as_deref().is_some_and(|p| contains(p, API_KEY))
+            }),
+            format!("{command}: the API key is uploaded"),
+        );
+        let withheld = report["withheld"].to_string();
+        let refused = report["registry"]["refused"].to_string();
+        for (label, id) in [("chatgpt/codex", &codex_id), ("supergrok/grok", &grok_id)] {
+            log.check(
+                withheld.contains(id.as_str()),
+                format!("{command}: {id} is withheld from the upload: {withheld}"),
+            );
+            log.check(
+                refused.contains(&format!("{label}: single_holder_login_not_distributed")),
+                format!("{command}: {label} is refused: {refused}"),
+            );
+        }
+    }
+
+    // Another device of the vault pulls the key and no rotating login.
+    let device = fleet.device();
+    let (ok, stdout, _) = device.ah(
+        &mut log,
+        &[
+            "credentials",
+            "--json",
+            "pull",
+            "--server",
+            &fleet.relay.base_url,
+        ],
+        &[],
+    );
+    log.check(ok, "the device's pull succeeds");
+    let report: Value = serde_json::from_str(stdout.trim()).expect("pull JSON");
+    log.check(
+        report["registry"]["materialized"] == json!(["apikey/codex"]),
+        format!("only the API key is materialized: {}", report["registry"]),
+    );
+    log.check(
+        account_labels(&device).await == vec!["apikey/codex".to_string()],
+        "the device has no copy of a rotating login",
+    );
+}
+
+/// Decision Q60, regression: a rotating login that an older `add` sealed for
+/// every device and an older `push` uploaded is already on the relay. Every
+/// device that pulled it used to materialize it, becoming a second holder of
+/// the refresh token, and every push re-uploaded it. The object is now inert:
+/// a device's `pull` refuses it (`single_holder_login_not_distributed`) and
+/// writes no account, no device's `push` uploads it again (the relay's copy
+/// keeps its version), and once a proxy host of the vault has registered, a
+/// plain `push` from the device that has the login hands it over, which
+/// replaces the relay's copy with a tombstone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_rotating_login_an_older_release_uploaded_is_never_materialized_or_re_uploaded() {
+    let mut log = TestLog::new("a_rotating_login_an_older_release_uploaded_is_inert");
+    const REFRESH: &str = "fake-refresh-uploaded-by-an-older-release-0001";
+    let fleet = Fleet::new().await;
+    let origin = fleet.device();
+    let account = store_account(
+        &origin,
+        "work",
+        AgentSoftware::Codex,
+        &codex_login(REFRESH),
+        Some(ah_credentials::CredentialKind::RotatingToken),
+    )
+    .await;
+    let id = seal_for_every_device(&origin, &account, &codex_login(REFRESH));
+    // The older release's push: the sealed copy, as the relay stores it.
+    let sealed = Vault::open(origin.credentials())
+        .read_sealed_object(&id)
+        .expect("read")
+        .expect("the sealed copy");
+    fleet.relay.replay_object(
+        &id,
+        ah_vault_sync_client::objectkind::encode(&WireObject::Personal(sealed)).expect("encode"),
+    );
+    let uploaded = fleet.relay.stored_objects().get(&id).cloned().expect("on the relay");
+
+    // A second device pulls it and refuses it.
+    let device = fleet.device();
+    let (ok, stdout, _) = device.ah(
+        &mut log,
+        &[
+            "credentials",
+            "--json",
+            "pull",
+            "--server",
+            &fleet.relay.base_url,
+        ],
+        &[],
+    );
+    log.check(ok, "the device's pull succeeds");
+    let report: Value = serde_json::from_str(stdout.trim()).expect("pull JSON");
+    log.check(
+        report["registry"]["refused"]
+            .to_string()
+            .contains("work/codex: single_holder_login_not_distributed"),
+        format!("the pulled copy is refused: {}", report["registry"]),
+    );
+    log.check(
+        account_labels(&device).await.is_empty() && !device.key_file("work", "codex").exists(),
+        "the device has no copy of the login",
+    );
+
+    // Neither device uploads it again.
+    for (who, host) in [("the device", &device), ("the origin", &origin)] {
+        let (ok, stdout, _) = host.ah(
+            &mut log,
+            &[
+                "credentials",
+                "--json",
+                "push",
+                "--server",
+                &fleet.relay.base_url,
+            ],
+            &[],
+        );
+        log.check(ok, format!("{who}'s push succeeds"));
+        let report: Value = serde_json::from_str(stdout.trim()).expect("push JSON");
+        log.check(
+            report["withheld"].to_string().contains(id.as_str()),
+            format!("{who} withholds the copy: {report}"),
+        );
+        log.check(
+            fleet.relay.stored_objects().get(&id) == Some(&uploaded),
+            format!("{who}'s push left the relay's copy as it was"),
+        );
+    }
+    log.check(
+        origin.entry("work", AgentSoftware::Codex).await.map(|entry| entry.status)
+            == Some(AccountStatus::Active),
+        "the origin keeps its login",
+    );
+
+    // A proxy host of the vault registers: the origin's plain push hands the
+    // login over, and the relay's copy becomes a tombstone without the token.
+    fleet.register(&[]);
+    let (ok, _, _) = origin.ah(
+        &mut log,
+        &["credentials", "push", "--server", &fleet.relay.base_url],
+        &[],
+    );
+    log.check(ok, "the origin's push hands the login over");
+    let objects = fleet.opened_objects();
+    let account_object = objects
+        .iter()
+        .find(|(object, _)| object == &id)
+        .and_then(|(_, plaintext)| plaintext.as_ref())
+        .and_then(|plaintext| RegistryVaultPayload::parse(plaintext))
+        .expect("the account object");
+    log.check(
+        account_object.tombstone && !contains(&account_object.to_bytes().expect("bytes"), REFRESH),
+        "the relay's copy is replaced by a tombstone",
+    );
+    log.check(
+        fleet.relay.stored_objects().contains_key(&ah_vault::handover_object_id(
+            &fleet.proxy_device,
+            "work",
+            "codex",
+        )),
+        "the handover to the proxy host is uploaded",
+    );
+}
+
+/// Decision Q59, regression: `mint --provider codex` on the LLM proxy's own
+/// store kept the ChatGPT login as an ordinary local account (and, before
+/// Q59, sealed it for every device), unlike `add` and `import`, which take
+/// custody there. It now takes custody: the account is held by the proxy
+/// device, the vault object is a holder tombstone without the token, and a
+/// later `push` uploads no copy of the login.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mint_on_the_proxy_store_takes_custody_of_a_codex_login() {
+    let mut log = TestLog::new("mint_on_the_proxy_store_takes_custody_of_a_codex_login");
+    const REFRESH: &str = "fake-refresh-minted-on-the-proxy-store-0001";
+    let fleet = Fleet::new().await;
+    let proxy = &fleet.proxy;
+    // `codex login`'s auth.json, as `--from-file` reads it.
+    let codex_home = proxy.home.join("minted-codex-home");
+    std::fs::create_dir_all(&codex_home).expect("codex home");
+    std::fs::write(
+        codex_home.join("auth.json"),
+        serde_json::to_vec(&codex_login(REFRESH)).expect("json"),
+    )
+    .expect("auth.json");
+
+    let (ok, stdout, stderr) = proxy.ah(
+        &mut log,
+        &[
+            "credentials",
+            "mint",
+            "--provider",
+            "codex",
+            "--account",
+            "minted",
+            "--from-file",
+            codex_home.to_str().expect("utf8"),
+        ],
+        &UNREACHABLE_TOKEN_ENDPOINTS,
+    );
+    log.check(ok, "the mint succeeds");
+    log.check(
+        !stdout.contains(REFRESH) && !stderr.contains(REFRESH),
+        "no token is printed",
+    );
+    let held = proxy.entry("minted", AgentSoftware::Codex).await;
+    log.check(
+        held.as_ref().is_some_and(|account| {
+            ah_credentials::held::is_held_by(account, Some(fleet.proxy_device.as_str()))
+        }),
+        format!("the minted login is held by the proxy device: {held:?}"),
+    );
+    let mut vault = Vault::open(proxy.credentials());
+    vault.unlock(PASSPHRASE).expect("unlock");
+    let id = ah_vault::object_id("minted", "codex");
+    let object = vault.read_sealed_object(&id).expect("read").expect("the account object");
+    let payload = RegistryVaultPayload::parse(&vault.open_sealed_object(&object).expect("open"))
+        .expect("an envelope");
+    log.check(
+        payload.tombstone && !contains(&payload.to_bytes().expect("bytes"), REFRESH),
+        "the vault object is a holder tombstone without the token",
+    );
+    vault.lock();
+
+    let (ok, _, _) = proxy.ah(
+        &mut log,
+        &["credentials", "push", "--server", &fleet.relay.base_url],
+        &[],
+    );
+    log.check(ok, "the proxy store's push succeeds");
+    log.check(
+        fleet.opened_objects().iter().all(|(_, plaintext)| {
+            plaintext.as_deref().is_none_or(|plaintext| !contains(plaintext, REFRESH))
+        }),
+        "no uploaded object carries the minted login",
+    );
+}

@@ -30,6 +30,7 @@ import {
   applyCredentialsUpdated,
   applyRefreshFinished,
   applyRefreshStarted,
+  applySyncStatus,
   applyWindowUpdated,
   availabilityAt,
   collectorNote,
@@ -59,6 +60,7 @@ import {
   toLimitsSummaryModel,
   toRefreshAllModel,
   toRefreshButtonModel,
+  toSyncLine,
   toWindowMeterModel,
   windowFreshnessAt,
 } from '../account-limits-vm';
@@ -1579,5 +1581,73 @@ describe('account-limits view model marks refreshes in flight and the setup-toke
         trigger: 'stale',
       }),
     ).toBe(requested);
+  });
+});
+
+describe('account-limits view model says where the merged state comes from (AL16)', () => {
+  const list = (sync_status?: AccountLimitsList['sync_status']): AccountLimitsList => ({
+    now_ms: NOW,
+    accounts: [],
+    ...(sync_status ? { sync_status } : {}),
+  });
+
+  it('reads the sync status of the list and keeps it across window updates', () => {
+    const state = stateFromList(
+      list({ state: 'connected', server: 'hub', last_sync_at_ms: NOW - 12 * SECOND }),
+      NOW,
+    );
+    expect(state.syncStatus?.state).toBe('connected');
+    const down = applySyncStatus(state, {
+      state: 'unreachable',
+      server: 'hub',
+      unreachable_since_ms: NOW - 5 * MINUTE,
+      reason: 'unreachable',
+    });
+    expect(down.syncStatus?.state).toBe('unreachable');
+    expect(state.syncStatus?.state).toBe('connected');
+    expect(stateFromList(list(), NOW).syncStatus).toBeUndefined();
+  });
+
+  it('words every state as the CLI does', () => {
+    expect(
+      toSyncLine({ state: 'connected', server: 'hub', last_sync_at_ms: NOW - 12 * SECOND }, NOW),
+    ).toEqual({ tone: 'ok', text: 'Merged from server hub, last sync 12s ago' });
+    expect(
+      toSyncLine(
+        { state: 'unreachable', server: 'hub', unreachable_since_ms: NOW - HOUR },
+        NOW,
+        UTC.clock,
+      ),
+    ).toEqual({
+      tone: 'warning',
+      text: "Server hub unreachable since 11:00 — showing this device's data",
+    });
+    expect(
+      toSyncLine(
+        {
+          state: 'unreachable',
+          server: 'hub',
+          unreachable_since_ms: NOW - HOUR,
+          reason: 'device_identity_required',
+        },
+        NOW,
+        UTC.clock,
+      )?.text,
+    ).toContain("it refused this device's credential");
+    expect(toSyncLine({ state: 'local' }, NOW)).toEqual({
+      tone: 'muted',
+      text: "This device's data only (no sync server)",
+    });
+    expect(toSyncLine({ state: 'connecting', server: 'hub' }, NOW)?.tone).toBe('muted');
+    expect(toSyncLine(undefined, NOW)).toBeNull();
+  });
+
+  it('puts the line on the dashboard model', () => {
+    const model = toDashboardModel([], 'provider', DEFAULT_FILTERS, NOW, {
+      ...UTC,
+      syncStatus: { state: 'local' },
+    });
+    expect(model.syncLine?.text).toBe("This device's data only (no sync server)");
+    expect(toDashboardModel([], 'provider', DEFAULT_FILTERS, NOW, UTC).syncLine).toBeNull();
   });
 });

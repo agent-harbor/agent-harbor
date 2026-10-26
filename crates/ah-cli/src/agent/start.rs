@@ -4585,6 +4585,57 @@ impl AgentStartArgs {
         std::process::exit(code);
     }
 
+    /// The scoped credential payload of a devcontainer or VM guest session,
+    /// and what the launch needs next (`next_phase`, the starting-point
+    /// image).
+    ///
+    /// In remote mode (RLP-AREQ5, decisions Q63-Q66) the host's credentials
+    /// are not read at all: a guest relay is started on this host for the
+    /// session, and the payload is the one it builds (the proxy URL with the
+    /// session's guest key, the public CA and placeholders). The relay is
+    /// returned so the caller keeps it serving until the session ends and
+    /// then shuts it down. Otherwise the payload is the host's scoped
+    /// credentials ([`Self::prepare_remote_launch_with`]).
+    async fn prepare_guest_launch<N, NFut, T>(
+        &self,
+        agent_software: AgentSoftware,
+        config: &AgentLaunchConfig,
+        next_phase: N,
+    ) -> anyhow::Result<(
+        (Vec<AgentCredentialFile>, Vec<AgentCredentialEnv>),
+        T,
+        Option<super::remote_llm_proxy::guest::GuestRelay>,
+    )>
+    where
+        N: FnOnce() -> NFut,
+        NFut: Future<Output = anyhow::Result<T>>,
+    {
+        let Some(remote) = &self.remote_llm_proxy else {
+            let (credentials, next) = Self::prepare_remote_launch_with(
+                agent_software,
+                config,
+                |path| async move { ah_agents::claude::refresh_oauth_token_if_expired(&path).await },
+                next_phase,
+            )
+            .await?;
+            return Ok((credentials, next, None));
+        };
+        let network = self.guest_network().context(
+            "remote LLM proxy mode reached a guest launch without a devcontainer or VM target",
+        )?;
+        let next = next_phase().await?;
+        let relay = super::remote_llm_proxy::guest::start_guest_relay(
+            remote,
+            agent_software,
+            &network,
+            self.session_id.as_deref(),
+            self.account.as_deref(),
+        )
+        .await?;
+        let credentials = (relay.credential_files.clone(), relay.credential_env.clone());
+        Ok((credentials, next, Some(relay)))
+    }
+
     /// Prepare the final agent command, wrapping it with transparent request
     /// capture when requested and supported.
     ///
@@ -5364,6 +5415,13 @@ impl AgentStartArgs {
     /// the real dispatch decision without booting anything.
     pub(crate) fn execution_target(&self) -> ExecutionTarget {
         ExecutionTarget::resolve(self.sandbox, &self.sandbox_type)
+    }
+
+    /// How the devcontainer or VM guest this launch runs the agent in
+    /// reaches this host's loopback, where a remote-mode launch's guest relay
+    /// listens (RLP-AREQ5, decision Q63); `None` for an agent on this host.
+    pub(crate) fn guest_network(&self) -> Option<super::remote_llm_proxy::guest::GuestNetwork> {
+        guest_network_for(self.execution_target(), &self.vm_orchestrator)
     }
 
     /// The execution-target-specific selectors carried by this invocation.
@@ -7699,10 +7757,7 @@ impl AgentStartArgs {
             self.cwd.as_deref(),
             self.llm_api_proxy_url.as_deref(),
             self.agent,
-            matches!(
-                self.execution_target(),
-                ExecutionTarget::Devcontainer | ExecutionTarget::Vm
-            ),
+            self.guest_network().as_ref(),
             true,
         )?;
 
@@ -15181,18 +15236,14 @@ impl AgentStartArgs {
         // The DB-backed recipe path owns the base-image choice. The legacy
         // launcher dispatches only a selected or newly materialized project
         // Layer-4 image, never a public devcontainer fallback.
-        let (remote_credentials, starting_point_image) = Self::prepare_remote_launch_with(
-            agent_software,
-            &config,
-            |path| async move { ah_agents::claude::refresh_oauth_token_if_expired(&path).await },
-            || {
+        let (remote_credentials, starting_point_image, guest_relay) = self
+            .prepare_guest_launch(agent_software, &config, || {
                 self.resolve_devcontainer_starting_point_image(
                     &config.working_dir,
                     emit_recorder_lifecycle,
                 )
-            },
-        )
-        .await?;
+            })
+            .await?;
 
         let mut overridden = self.clone();
         overridden.vm_orchestrator = "devcontainer".to_string();
@@ -15208,7 +15259,7 @@ impl AgentStartArgs {
         // reference as the `vm_id` argument so the REST request body's
         // `vm_name` field carries the OCI reference.
         let vm_id: ah_vm::VmId = starting_point_image.image_ref.clone();
-        Self::run_vm_task(
+        let result = Self::run_vm_task(
             &vm_id,
             VmStartingPointLaunch {
                 base_image: None,
@@ -15220,7 +15271,12 @@ impl AgentStartArgs {
             Some(remote_credentials),
             daemon_context.as_ref(),
         )
-        .await
+        .await;
+        // RLP-AREQ5: the guest's session is over, and so is its relay.
+        if let Some(relay) = guest_relay {
+            relay.shutdown().await;
+        }
+        result
     }
 
     async fn resolve_devcontainer_starting_point_image(
@@ -15591,14 +15647,40 @@ impl AgentStartArgs {
     ) -> anyhow::Result<()> {
         let requires_starting_point_image =
             supports_legacy_linux_vm_starting_points(&self.vm_orchestrator, &self.vm_guest_os);
-        let (remote_credentials, starting_point_image) = Self::prepare_remote_launch_with(
-            agent_software,
-            &config,
-            |path| async move { ah_agents::claude::refresh_oauth_token_if_expired(&path).await },
-            || self.resolve_vm_starting_point_image(&config.working_dir, emit_recorder_lifecycle),
-        )
-        .await?;
+        let (remote_credentials, starting_point_image, guest_relay) = self
+            .prepare_guest_launch(agent_software, &config, || {
+                self.resolve_vm_starting_point_image(&config.working_dir, emit_recorder_lifecycle)
+            })
+            .await?;
+        // RLP-AREQ5: a remote-mode guest relay serves the session until every
+        // path of the launch has finished with the VM, then stops.
+        let result = self
+            .run_in_vm_prepared(
+                config,
+                agent_software,
+                daemon_context,
+                requires_starting_point_image,
+                remote_credentials,
+                starting_point_image,
+            )
+            .await;
+        if let Some(relay) = guest_relay {
+            relay.shutdown().await;
+        }
+        result
+    }
 
+    /// [`Self::run_in_vm`] once the session's scoped credential payload and
+    /// its starting-point image are prepared.
+    async fn run_in_vm_prepared(
+        &self,
+        config: AgentLaunchConfig,
+        agent_software: AgentSoftware,
+        daemon_context: Option<VmSessionDaemonContext>,
+        requires_starting_point_image: bool,
+        remote_credentials: (Vec<AgentCredentialFile>, Vec<AgentCredentialEnv>),
+        starting_point_image: Option<RemoteStartingPointImage>,
+    ) -> anyhow::Result<()> {
         // The LR3 daemon endpoint owns bootstrap staging and VM boot. For a
         // daemon-backed temporary VM, pass a stable executor identity plus the
         // base image separately so the guest enrolls under the same id the
@@ -17139,8 +17221,24 @@ fn guest_callback_url_for_vm_session(url: &str, args: &AgentStartArgs) -> anyhow
 }
 
 fn uses_qemu_user_networking(args: &AgentStartArgs) -> bool {
-    matches!(args.vm_orchestrator.as_str(), "qemu")
-        || (cfg!(target_os = "linux") && matches!(args.vm_orchestrator.as_str(), "auto"))
+    super::remote_llm_proxy::guest::qemu_user_networking(&args.vm_orchestrator)
+}
+
+/// [`AgentStartArgs::guest_network`] for `target` and `vm_orchestrator`, for
+/// the launchers that hold no [`AgentStartArgs`]. A devcontainer's network is
+/// `AH_DEVCONTAINER_NETWORK`, as the devcontainer launcher reads it.
+pub(crate) fn guest_network_for(
+    target: ExecutionTarget,
+    vm_orchestrator: &str,
+) -> Option<super::remote_llm_proxy::guest::GuestNetwork> {
+    use super::remote_llm_proxy::guest::GuestNetwork;
+    match target {
+        ExecutionTarget::Devcontainer => Some(GuestNetwork::devcontainer(
+            std::env::var("AH_DEVCONTAINER_NETWORK").ok().as_deref(),
+        )),
+        ExecutionTarget::Vm => Some(GuestNetwork::vm(vm_orchestrator)),
+        _ => None,
+    }
 }
 
 fn rewrite_localhost_url_host(url: &str, replacement_host: &str) -> anyhow::Result<String> {

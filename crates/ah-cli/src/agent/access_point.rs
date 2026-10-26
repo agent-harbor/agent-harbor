@@ -5111,6 +5111,36 @@ pub async fn handle_executor_connection(
                                     );
                                 }
                             }
+                            // Account Limits AL17: the executor reports the
+                            // limit observations of the sessions it runs,
+                            // stored under this connection's SVID-proven
+                            // executor id and organization.
+                            Ok(ControlMessage::ReportAccountLimitObservations(report)) => {
+                                let answer =
+                                    match ah_rest_server::enrollment::account_limits::report_executor_observations(
+                                        database.as_deref(),
+                                        &executor_id,
+                                        &authoritative_tenant_id,
+                                        &report,
+                                    )
+                                    .await
+                                    {
+                                        Ok(reported) => {
+                                            ControlMessage::AccountLimitObservationsReported(reported)
+                                        }
+                                        Err(refused) => {
+                                            ControlMessage::AccountLimitObservationsRefused(refused)
+                                        }
+                                    };
+                                if let Err(err) = send_control_message(&mut bi_send, &answer).await
+                                {
+                                    warn!(
+                                        executor_id = %executor_id,
+                                        error = %err,
+                                        "Failed to answer an account-limit report"
+                                    );
+                                }
+                            }
                             Ok(other) => {
                                 warn!(
                                     executor_id = %executor_id,

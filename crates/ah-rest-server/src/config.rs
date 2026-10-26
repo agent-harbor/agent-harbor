@@ -562,6 +562,13 @@ pub struct ServerConfig {
     /// scheduler, and its refresh routes answer `503`.
     pub account_limits_manual_refresh: crate::account_limits::manual::ManualRefresh,
 
+    /// The device daemon's server synchronization state (milestone AL16):
+    /// the sync worker publishes it, and `GET /api/v1/account-limits` and
+    /// its SSE stream serve it as `sync_status`. A shared handle, like
+    /// [`Self::account_limits_manual_refresh`]. Empty by default: a server
+    /// synchronizes with no one and serves no `sync_status`.
+    pub account_limits_sync: crate::account_limits::sync::SyncStatusHandle,
+
     /// The device daemon's breakage-report outbox (milestone BI5b,
     /// `specs/Breakage-Ingestion-API.md` § Architecture): the routes
     /// `POST /api/v1/breakage-reports/outbox` and
@@ -1167,6 +1174,7 @@ impl Default for ServerConfig {
             credential_registry: None,
             account_limits_device_id: None,
             account_limits_manual_refresh: Default::default(),
+            account_limits_sync: Default::default(),
             breakage_reports: None,
             rendezvous_url: None,
             workspace_root: None,

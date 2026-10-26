@@ -283,6 +283,24 @@ fn send_request(options: &Options, files_read: &mut Vec<PathBuf>) -> Outcome {
     outcome
 }
 
+/// Split `user:password@host:port` (the authority of an `http://` proxy URL)
+/// into `host:port` and the `Proxy-Authorization` header line the user info
+/// becomes, as real clients (curl, reqwest, undici) send it (RFC 7617); empty
+/// without user info. A guest relay requires it (decision Q64).
+fn split_proxy_userinfo(authority: &str) -> (&str, String) {
+    use base64::Engine as _;
+    match authority.rsplit_once('@') {
+        Some((userinfo, host)) => (
+            host,
+            format!(
+                "Proxy-Authorization: Basic {}\r\n",
+                base64::engine::general_purpose::STANDARD.encode(userinfo)
+            ),
+        ),
+        None => (authority, String::new()),
+    }
+}
+
 /// `CONNECT host:443` through an `http://` proxy; the open tunnel.
 fn connect_through_proxy(proxy: &str, host: &str) -> Result<TcpStream, String> {
     let authority = proxy
@@ -290,8 +308,7 @@ fn connect_through_proxy(proxy: &str, host: &str) -> Result<TcpStream, String> {
         .strip_prefix("http://")
         .ok_or_else(|| format!("HTTPS_PROXY {proxy} is not an http:// proxy"))?
         .trim_end_matches('/');
-    // Like real clients, accept (and ignore) user info in the proxy URL.
-    let authority = authority.rsplit_once('@').map_or(authority, |(_, host)| host);
+    let (authority, proxy_auth) = split_proxy_userinfo(authority);
     let addr: SocketAddr =
         authority.parse().map_err(|error| format!("HTTPS_PROXY {proxy}: {error}"))?;
     let mut tcp = TcpStream::connect_timeout(&addr, IO_TIMEOUT)
@@ -299,7 +316,7 @@ fn connect_through_proxy(proxy: &str, host: &str) -> Result<TcpStream, String> {
     tcp.set_read_timeout(Some(IO_TIMEOUT)).map_err(|error| error.to_string())?;
     write!(
         tcp,
-        "CONNECT {host}:443 HTTP/1.1\r\nHost: {host}:443\r\n\r\n"
+        "CONNECT {host}:443 HTTP/1.1\r\nHost: {host}:443\r\n{proxy_auth}\r\n"
     )
     .map_err(|error| format!("proxy write: {error}"))?;
     let mut head = Vec::new();
@@ -340,13 +357,16 @@ fn open_tunnel(target: &str) -> serde_json::Value {
             .strip_prefix("http://")
             .ok_or_else(|| format!("HTTPS_PROXY {proxy} is not an http:// proxy"))?
             .trim_end_matches('/');
-        let authority = authority.rsplit_once('@').map_or(authority, |(_, host)| host);
+        let (authority, proxy_auth) = split_proxy_userinfo(authority);
         let addr: SocketAddr = authority.parse().map_err(|error| format!("{error}"))?;
         let mut tcp = TcpStream::connect_timeout(&addr, IO_TIMEOUT)
             .map_err(|error| format!("proxy connect: {error}"))?;
         tcp.set_read_timeout(Some(IO_TIMEOUT)).map_err(|error| error.to_string())?;
-        write!(tcp, "CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n\r\n")
-            .map_err(|error| format!("proxy write: {error}"))?;
+        write!(
+            tcp,
+            "CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n{proxy_auth}\r\n"
+        )
+        .map_err(|error| format!("proxy write: {error}"))?;
         let mut head = Vec::new();
         let mut byte = [0_u8; 1];
         while !head.ends_with(b"\r\n\r\n") && head.len() < 16 * 1024 {
