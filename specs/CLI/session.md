@@ -702,6 +702,8 @@ DESCRIPTION
 
 ```text
 ah session resume <SESSION_ID> [OPTIONS] [-- <AGENT_ARGS>...]
+ah session resume --native <AGENT:NATIVE_ID> --executor <EXECUTOR>
+                  --non-interactive --message <TEXT> [OPTIONS]
 
 DESCRIPTION
   Without --agent: ask the server to resume a paused or dormant session
@@ -756,8 +758,41 @@ DESCRIPTION
   code. Only a single-user server with enrolled (BYO) executors places a
   continuation; another answers 503.
 
+  With --native <AGENT:NATIVE_ID> (claude-code:<session-id> or
+  codex:<thread-id>; no SESSION_ID): resume, in place, an agent-native
+  session that Agent Harbor never recorded, on the enrolled executor
+  --executor names, whose store holds it (Fleet-Session-Archive.md §5,
+  "Native session in place"). The server places a continuation on that
+  executor (POST /api/v1/native-sessions/resume). The executor finds the
+  session in the agent's own store ($CLAUDE_CONFIG_DIR/projects, or
+  $CODEX_HOME/sessions) and refuses it when a live process owns it. Otherwise
+  it runs one non-interactive turn of the agent's own resume
+  (claude -p --resume <id>, codex exec resume <id>) in the working
+  directory the session recorded, under `ah agent record`, which follows the transcript
+  from its current length. The transcript grows in place, nothing is
+  installed, and the continuation's recording holds the new turns only. The
+  continuation continues no session of the server (no continuesFrom); its
+  label agentHarbor.continuation.nativeSource names the native session, and
+  it belongs to the caller's selected team. The command follows it as
+  --executor does above and prints the same fields. The native id must be a
+  lower-case hyphenated UUID. --executor must name an enrolled executor:
+  resuming a native session of this machine is not built (Federated Session
+  Search M5).
+  --non-interactive and --message are required, and --cwd,
+  --allow-missing-cwd, --target-version, --no-launch and agent arguments are
+  refused, each with why. An executor that does not advertise
+  sessions.resume with native in its sources (one built before it) is
+  refused naming it (409), and nothing is created. On the executor, a session
+  that its store does not hold ends the continuation failed with
+  resume_source_not_found, naming the id. A session that a live process owns
+  ends it failed with resume_source_in_use, naming the evidence: Claude Code's
+  live-session registry entry and its process, Codex's thread writer lock, a
+  process holding the transcript open, or a write less than 60 seconds ago.
+  The executor's other refusals are as above. The command fails naming the
+  executor and the code.
+
 ARGS
-  SESSION_ID   The session on the server
+  SESSION_ID   The session on the server (not with --native)
 
 OPTIONS
   --server <NAME|URL>          The server (see ah login --server)
@@ -768,6 +803,8 @@ OPTIONS
   --message <TEXT>             The next turn; with --agent, the first turn
                                the resumed agent takes
   --agent <claude-code|codex>  Resume the archived recording in this agent
+  --native <AGENT:NATIVE_ID>   Resume this agent-native session in place on
+                               the enrolled executor whose store holds it
   --executor <EXECUTOR>        The executor that resumes the session:
                                `local` (this machine, the default) or an
                                enrolled executor's id, which the server asks
@@ -1220,7 +1257,7 @@ resume endpoint has no message body. Resume first, then use `ah session prompt`.
 **Resuming Agent-Native Sessions:**
 When `<SESSION_ID>` corresponds to an external agent-native session discovered via federated search (e.g. Claude Code or Codex), `ah session resume` routes the execution request to the target executor where the session file resides. It invokes the native agent with the existing session directory or attaches Agent Harbor's supervisor (`ah agent record`) to capture subsequent turns into AHR.
 
-That in-place form is planned as `--native <agent>:<native-id>` (FSA7b of the Fleet Session Archive plan). A session the server holds a recording of, imported or recorded, resumes on this machine with `--agent` ([`ah session resume`](#ah-session-resume)).
+The in-place form is built as `--native <agent>:<native-id> --executor <e>` (FSA7b of the Fleet Session Archive plan; [`ah session resume`](#ah-session-resume)): it names the native session and the executor that holds it, since routing a search hit to its executor is not built yet. A session the server holds a recording of, imported or recorded, resumes with `--agent`, on this machine or an enrolled executor.
 
 ### ah session search
 

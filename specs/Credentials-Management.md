@@ -584,23 +584,35 @@ proxy. OpenCode and Amp keep the caller's HOME and configuration; only the
 credential is the account's.
 
 agy reads its login only under `$HOME/.gemini` (its CLI stack's
-`antigravity-cli/antigravity-oauth-token` and its login and language-server
+`<data root>/antigravity-oauth-token` and its login and language-server
 stack's `jetski-standalone-oauth-token`; neither follows `GEMINI_DIR`, and
-agy 1.3.5 has no other variable or flag for them, checked by running it) and
-from the OS keyring (service `gemini`, account `antigravity`), which it
-prefers to both files. So a host-home agy launch with a stored account runs
+agy 1.3.5 has no other variable for them, checked by running it) and from
+the OS keyring (service `gemini`, account `antigravity`), which it prefers to
+both files. The CLI stack's data root is `antigravity-cli` unless agy's
+`--app_data_dir` names another: wrappers pass `--app_data_dir=antigravity`
+to share the Antigravity app's conversations (the dotfiles `ai` does), and
+agy 1.3.5 then reads its login from `~/.gemini/antigravity/` and asks for a
+browser sign-in when only `antigravity-cli` holds it (measured with a real
+stored account, HL13). So a host-home agy launch with a stored account runs
 with a `HOME` of its own, `home/` inside the account's projection directory,
 that mirrors the caller's: every entry of the caller's HOME is a symbolic
 link to it, except `.gemini`, which is a real directory linking every entry
-of the caller's `~/.gemini` (and of its `cache`, `antigravity-cli` and
-`antigravity-cli/cache`) except the two token files, which hold the account
-(0600), and agy's two keyring-unavailable markers, which are fresh, so agy
-neither reads nor writes the keyring. The launcher refreshes the markers
+of the caller's `~/.gemini` (and of its `cache` and of each data root
+`antigravity-cli`, `antigravity` and `antigravity-ide` and its `cache`)
+except the token files, which hold the account (0600: the login stack's and
+the CLI stack's in each of those data roots), the keyring-unavailable
+markers (the login stack's and each data root's), which are fresh, so agy
+neither reads nor writes the keyring. Another `--app_data_dir` is refused
+for a one-shot launch
+([direct-launchers.md § One-shot launches fail fast](CLI/direct-launchers.md#one-shot-launches-fail-fast)).
+A host-home agy launch, with or without an account, gets no settings or
+onboarding state from Agent Harbor: agy runs with the caller's own
+([3rd-Party-Agents/AntiGravity.md](3rd-Party-Agents/AntiGravity.md)). The launcher refreshes the markers
 every ten minutes while it waits for agy. agy and the commands it runs see
 the caller's files through the links. Nothing is written to the caller's agy
 login: its token files and its keyring entry. When the last launch using the
 directory ends, what agy created in the mirror's real directories (new
-entries of HOME, of `~/.gemini` and of `~/.gemini/antigravity-cli`, such as
+entries of HOME, of `~/.gemini` and of its data roots, such as
 conversation state; not caches) is moved into the caller's HOME, where an
 agy without an account would have written it, and an entry the caller's
 HOME has gained meanwhile is kept as the caller's. A token agy rotated is

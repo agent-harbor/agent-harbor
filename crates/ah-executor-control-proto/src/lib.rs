@@ -478,8 +478,9 @@ pub enum PullRpcRequest {
 
     /// Resume a session on this executor in an agent's own resume, under
     /// `ah agent record` ([`ResumeAgentRequest`]): Fleet-Session-Archive.md
-    /// §5. Its [`ResumeSource`] says what is resumed; FSA7 sends
-    /// [`ResumeSource::Archived`].
+    /// §5. Its [`ResumeSource`] says what is resumed: an archived recording
+    /// ([`ResumeSource::Archived`], FSA7) or a native session in this
+    /// executor's store, in place ([`ResumeSource::Native`], FSA7b).
     ///
     /// Like [`PullRpcRequest::ExecuteAgent`] it launches an agent, so it is
     /// non-idempotent: the executor journals it before anything runs, and a
@@ -511,7 +512,8 @@ pub struct ResumeAgentRequest {
     pub prompt: String,
     /// The working directory, when the caller named one; otherwise the one
     /// the source names. Checked like an `ExecuteAgent` `cwd` (the roots this
-    /// executor serves).
+    /// executor serves). A [`ResumeSource::Native`] resume runs in the
+    /// session's own recorded directory, so it names none (`bad_request`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cwd: Option<String>,
 }
@@ -527,8 +529,15 @@ pub enum ResumeSource {
     /// from it through the agent's `AgentSessionWriter`, and resumes that
     /// (`ah session resume-ahr`'s steps).
     Archived { session_id: String },
-    // FSA7b adds `Native { native_session_id }`: the agent's own resume of a
-    // native session already in this executor's store, in place.
+    /// The agent-native session `native_session_id` (a Claude Code session
+    /// id, a Codex thread id) already in this executor's own store for the
+    /// request's agent, resumed in place (FSA7b): the agent's own resume runs
+    /// in the session's recorded working directory, the transcript grows where
+    /// it is, and nothing is downloaded or installed. The continuation
+    /// continues no session of the hub. The executor refuses a session a live
+    /// process owns ([`RESUME_SOURCE_IN_USE_CODE`]) and one its store does not
+    /// hold ([`RESUME_SOURCE_NOT_FOUND_CODE`]).
+    Native { native_session_id: String },
 }
 
 impl ResumeSource {
@@ -537,6 +546,7 @@ impl ResumeSource {
     pub fn kind(&self) -> &'static str {
         match self {
             ResumeSource::Archived { .. } => RESUME_SOURCE_ARCHIVED,
+            ResumeSource::Native { .. } => RESUME_SOURCE_NATIVE,
         }
     }
 }
@@ -572,12 +582,17 @@ pub const SESSION_RESUME_FEATURE: &str = "sessions.resume";
 pub const SESSION_RESUME_FEATURE_VERSION: &str = "1.0.0";
 
 /// The [`SESSION_RESUME_FEATURE`] attribute listing the [`ResumeSource`]
-/// kinds the executor resumes (`"archived"`; FSA7b adds `"native"`), which
+/// kinds the executor resumes (`"archived"`, `"native"`), which
 /// placement matches with a `contains` constraint.
 pub const SESSION_RESUME_SOURCES_ATTRIBUTE: &str = "sources";
 
 /// The [`SESSION_RESUME_SOURCES_ATTRIBUTE`] entry of [`ResumeSource::Archived`].
 pub const RESUME_SOURCE_ARCHIVED: &str = "archived";
+
+/// The [`SESSION_RESUME_SOURCES_ATTRIBUTE`] entry of [`ResumeSource::Native`]
+/// (FSA7b). An executor built before it advertises `["archived"]` only, so the
+/// hub refuses to place a native resume on it.
+pub const RESUME_SOURCE_NATIVE: &str = "native";
 
 /// The error code of a [`PullRpcRequest::ResumeAgent`] whose agent this
 /// executor cannot run: the agent is not one that resumes natively here, or
@@ -598,6 +613,20 @@ pub const RESUME_UNSUPPORTED_CODE: &str = "resume_unsupported";
 /// nothing this executor can resume (no conversation, no working directory,
 /// a working directory that does not exist here).
 pub const RESUME_SOURCE_UNUSABLE_CODE: &str = "resume_source_unusable";
+
+/// The error code of a native [`PullRpcRequest::ResumeAgent`]
+/// ([`ResumeSource::Native`]) whose session the agent's store on this executor
+/// does not hold. The message names the session id, the agent, the executor
+/// and the store. Nothing was launched.
+pub const RESUME_SOURCE_NOT_FOUND_CODE: &str = "resume_source_not_found";
+
+/// The error code of a native [`PullRpcRequest::ResumeAgent`] whose session a
+/// live process owns (Fleet-Session-Archive.md §5, "Owned by a live process"):
+/// the agent still runs it, or another resume of it runs on this executor.
+/// The message names the evidence (the process, the lock, the recent write).
+/// Nothing was launched. Terminal for the gateway: a redelivery is answered
+/// from the journal, and the caller retries once the owner has ended.
+pub const RESUME_SOURCE_IN_USE_CODE: &str = "resume_source_in_use";
 
 // =============================================================================
 // Operation executions (Graph-Workflows: hosted operation executions)
@@ -1556,6 +1585,31 @@ mod tests {
         );
         assert!(json.get("cwd").is_none(), "{json}");
         assert!(!json.to_string().contains("credential"), "{json}");
+
+        // FSA7b's in-place source: tagged `native`, its advertised kind.
+        let native = PullRpcRequest::ResumeAgent(ResumeAgentRequest {
+            session_id: "continuation-2".into(),
+            agent: "codex".into(),
+            source: ResumeSource::Native {
+                native_session_id: "019a0000-0000-7000-8000-000000000001".into(),
+            },
+            prompt: "go on".into(),
+            cwd: None,
+        });
+        write_message(&mut a, &native).await.expect("write");
+        let decoded: PullRpcRequest = read_message(&mut b).await.expect("read");
+        assert_eq!(decoded, native);
+        assert!(decoded.is_launch() && !decoded.is_idempotent());
+        let json = serde_json::to_value(&native).expect("serialize");
+        assert_eq!(json["source"]["kind"], RESUME_SOURCE_NATIVE);
+        assert_eq!(
+            json["source"]["native_session_id"],
+            "019a0000-0000-7000-8000-000000000001"
+        );
+        let PullRpcRequest::ResumeAgent(resume) = &native else {
+            unreachable!("built as a resume")
+        };
+        assert_eq!(resume.source.kind(), RESUME_SOURCE_NATIVE);
 
         let answer = PullRpcResponse::AgentResumed(ResumeAgentPayload {
             exit_code: 0,

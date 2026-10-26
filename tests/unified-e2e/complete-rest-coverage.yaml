@@ -388,6 +388,8 @@ endpoints:
     scenarios: [continuation_links_its_source_and_takes_its_recording]
   - endpoint: POST /api/v1/sessions/{id}/continuations/launch
     scenarios: [an_enrolled_executor_resumes_an_archived_session]
+  - endpoint: POST /api/v1/native-sessions/resume
+    scenarios: [an_enrolled_executor_resumes_a_native_session_in_place]
   - endpoint: POST /api/v1/sessions/{id}/recording/append
     scenarios: [complete-rest-m4-binary-recording-append]
   - endpoint: POST /api/v1/sessions/{id}/recording/finalize

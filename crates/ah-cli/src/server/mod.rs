@@ -54,6 +54,9 @@ pub mod recording_credentials;
 // Fleet-Session-Archive FSA7 — the executor's half of resuming an archived
 // session on an enrolled executor (`ResumeAgent`).
 pub mod archived_resume_executor;
+// Fleet-Session-Archive FSA7b — the executor's half of resuming a native
+// session in its own store, in place (`ResumeAgent` with a native source).
+pub mod native_resume_executor;
 // Graph-Workflows — the executor's half of a hosted operation execution
 // (`ExecuteOperation`): runs an operation's pinned program contained.
 pub mod operation_runner;

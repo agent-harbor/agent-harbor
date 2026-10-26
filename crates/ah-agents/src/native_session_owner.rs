@@ -1,0 +1,620 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Whether a live process owns an agent-native session
+//! (`specs/Fleet-Session-Archive.md` §5, "Owned by a live process";
+//! milestone FSA7b).
+//!
+//! Resuming a native session in place (`ah session resume --native`) runs the
+//! agent's own resume against the transcript the session already has. If the
+//! agent that wrote it is still running it, two processes would then append
+//! to one transcript and each would continue a conversation the other is
+//! changing, so the executor refuses such a session. Nothing an agent writes
+//! says "this session is finished", so ownership is decided from evidence, in
+//! this order, the first that holds deciding:
+//!
+//! 1. **Claude Code's live-session registry.** Each running Claude Code
+//!    process keeps `<config dir>/sessions/<pid>.json`, naming its `pid`, the
+//!    `sessionId` it runs, its process start time (`procStart`) and the PID
+//!    domain it ran in (`pidDomain`), and removes it when it exits (observed
+//!    in Claude Code 2.1.272 and 2.1.300, for interactive and `-p` runs alike, the
+//!    `sessionId` of a `--resume` run being the resumed session). An entry
+//!    naming the session counts when its process is live: a process with that
+//!    pid exists and, where the platform tells start times (Linux:
+//!    `/proc/<pid>/stat` field 22), started when `procStart` says, so a pid
+//!    reused by another process after the agent exited is not mistaken for it.
+//!    An entry from another PID domain (another machine sharing the home,
+//!    another PID namespace) cannot be checked here and counts as live
+//!    ([`NativeSessionOwner::UnverifiableRegistration`]).
+//! 2. **Codex's thread writer lock.** Codex (observed in 0.154 and 0.162) holds an
+//!    exclusive `flock` on `<codex home>/thread-writer-locks/<thread>.lock`
+//!    while it writes the thread. The probe opens the lock file read-only
+//!    (never creating it), asks for a shared lock without waiting, and
+//!    releases it at once: a refusal means a writer holds it.
+//! 3. **An open descriptor** (Linux): a process the caller may inspect holds
+//!    the transcript open (`/proc/<pid>/fd`, matched by link target and then
+//!    device and inode). Codex keeps its rollout open while it runs.
+//! 4. **A recent write.** The transcript was modified less than
+//!    [`NATIVE_SESSION_QUIET_PERIOD`] ago, the import's own quiet period
+//!    (Fleet-Session-Archive.md §3, "Exclusions"). This catches a writer the
+//!    other rules cannot see: another host sharing the home, a process in a
+//!    PID namespace whose descriptors are hidden, a platform without `/proc`.
+//!
+//! Evidence that cannot be read (an unreadable registry entry, `/proc`
+//! entries of another account) is not proof and is skipped; each rule is
+//! read-only on the agent's store. The check is a snapshot: a process that
+//! starts the session after it is not seen. The caller narrows that window by
+//! holding its own lease across the check and the launch (the executor's
+//! `native_resume_executor` in `ah-cli`), which keeps out a second Agent
+//! Harbor resume, though not an agent started by hand meanwhile.
+
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
+
+/// How recently a transcript may have been written and still be resumed: the
+/// import's quiet period (Fleet-Session-Archive.md §3, "Exclusions").
+pub const NATIVE_SESSION_QUIET_PERIOD: Duration = Duration::from_secs(60);
+
+/// The largest Claude Code registry entry read; real ones are well under a
+/// kilobyte, so anything larger is not one.
+const MAX_REGISTRY_ENTRY_BYTES: u64 = 64 * 1024;
+
+/// The agents whose native sessions this module knows how to judge.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NativeSessionStore {
+    /// Claude Code: the store root is its config directory
+    /// (`$CLAUDE_CONFIG_DIR`, else `~/.claude`).
+    ClaudeCode,
+    /// Codex: the store root is its home (`$CODEX_HOME`, else `~/.codex`).
+    Codex,
+}
+
+/// The evidence that a live process owns a native session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NativeSessionOwner {
+    /// Claude Code's registry names the session for a live process.
+    RegisteredProcess { pid: u32, entry: PathBuf },
+    /// Claude Code's registry names the session for a process in another PID
+    /// domain, whose liveness cannot be checked from here.
+    UnverifiableRegistration {
+        pid: u32,
+        entry: PathBuf,
+        domain: String,
+    },
+    /// Codex's writer lock of the thread is held.
+    WriterLock { lock: PathBuf },
+    /// A process holds the transcript open.
+    OpenDescriptor { pid: u32 },
+    /// The transcript was written `age` ago, within the quiet period.
+    RecentWrite { age: Duration },
+}
+
+impl std::fmt::Display for NativeSessionOwner {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::RegisteredProcess { pid, entry } => write!(
+                f,
+                "process {pid} runs it (Claude Code's live-session registry, {})",
+                entry.display()
+            ),
+            Self::UnverifiableRegistration { pid, entry, domain } => write!(
+                f,
+                "Claude Code's live-session registry says process {pid} of another PID domain \
+                 ({domain}) runs it, which cannot be checked from here ({}; remove the entry if \
+                 that process is gone)",
+                entry.display()
+            ),
+            Self::WriterLock { lock } => write!(
+                f,
+                "a Codex process holds the thread's writer lock ({})",
+                lock.display()
+            ),
+            Self::OpenDescriptor { pid } => {
+                write!(f, "process {pid} has its transcript open")
+            }
+            Self::RecentWrite { age } => write!(
+                f,
+                "its transcript was written {}s ago, less than the {}s quiet period; resume it \
+                 once it has been quiet that long",
+                age.as_secs(),
+                NATIVE_SESSION_QUIET_PERIOD.as_secs()
+            ),
+        }
+    }
+}
+
+/// What [`live_owner`] judges.
+#[derive(Debug, Clone)]
+pub struct NativeSessionProbe<'a> {
+    pub store: NativeSessionStore,
+    /// The agent's store root (Claude Code's config directory, Codex's home).
+    pub store_root: &'a Path,
+    /// The native session id (a Claude Code session id, a Codex thread id).
+    pub session_id: &'a str,
+    /// The session's main transcript.
+    pub transcript: &'a Path,
+    /// [`NATIVE_SESSION_QUIET_PERIOD`], or another period for a test.
+    pub quiet_period: Duration,
+    /// The current time, for the recent-write rule.
+    pub now: SystemTime,
+}
+
+/// The first evidence, in the module's order, that a live process owns the
+/// session; `None` when there is none.
+pub fn live_owner(probe: &NativeSessionProbe<'_>) -> Option<NativeSessionOwner> {
+    if probe.store == NativeSessionStore::ClaudeCode {
+        if let Some(owner) = claude_registry_owner(probe.store_root, probe.session_id) {
+            return Some(owner);
+        }
+    }
+    if probe.store == NativeSessionStore::Codex {
+        if let Some(owner) = codex_writer_lock_owner(probe.store_root, probe.session_id) {
+            return Some(owner);
+        }
+    }
+    if let Some(pid) = open_descriptor_owner(probe.transcript) {
+        return Some(NativeSessionOwner::OpenDescriptor { pid });
+    }
+    recent_write(probe.transcript, probe.quiet_period, probe.now)
+        .map(|age| NativeSessionOwner::RecentWrite { age })
+}
+
+/// Rule 1: a `<config dir>/sessions/<pid>.json` entry that names `session_id`
+/// for a live process.
+fn claude_registry_owner(config_dir: &Path, session_id: &str) -> Option<NativeSessionOwner> {
+    let registry = config_dir.join("sessions");
+    let entries = std::fs::read_dir(&registry).ok()?;
+    let ours = this_pid_domain();
+    let mut found = Vec::new();
+    for entry in entries.map_while(Result::ok) {
+        let path = entry.path();
+        let Some(file_pid) = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .and_then(|name| name.strip_suffix(".json"))
+            .and_then(|stem| stem.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        // Never follow a link out of the store, and never read something
+        // that is not a plausible entry.
+        let Ok(metadata) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !metadata.is_file() || metadata.len() > MAX_REGISTRY_ENTRY_BYTES {
+            continue;
+        }
+        let Some(entry_json) = std::fs::read(&path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+        else {
+            continue;
+        };
+        if entry_json["sessionId"].as_str() != Some(session_id) {
+            continue;
+        }
+        let pid = entry_json["pid"]
+            .as_u64()
+            .and_then(|pid| u32::try_from(pid).ok())
+            .unwrap_or(file_pid);
+        if let (Some(domain), Some(ours)) = (entry_json["pidDomain"].as_str(), ours.as_deref()) {
+            if domain != ours {
+                found.push(NativeSessionOwner::UnverifiableRegistration {
+                    pid,
+                    entry: path,
+                    domain: domain.to_string(),
+                });
+                continue;
+            }
+        }
+        if process_is_live(pid, entry_json["procStart"].as_str()) {
+            // A live owner is the strongest evidence; report it first.
+            return Some(NativeSessionOwner::RegisteredProcess { pid, entry: path });
+        }
+    }
+    found.into_iter().next()
+}
+
+/// This host's PID domain as Claude Code spells it
+/// (`linux:<machine-id>:pid:[<pid namespace inode>]`); `None` where it is not
+/// known, and then entries are judged by their pid alone.
+fn this_pid_domain() -> Option<String> {
+    #[cfg(target_os = "linux")]
+    {
+        let machine_id = ["/etc/machine-id", "/var/lib/dbus/machine-id"]
+            .iter()
+            .find_map(|path| std::fs::read_to_string(path).ok())
+            .map(|id| id.trim().to_string())
+            .filter(|id| !id.is_empty())?;
+        let namespace = std::fs::read_link("/proc/self/ns/pid").ok()?;
+        Some(format!(
+            "linux:{machine_id}:{}",
+            namespace.to_string_lossy()
+        ))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
+/// Whether process `pid` is live and, when `proc_start` is given and the
+/// platform tells start times, started then.
+fn process_is_live(pid: u32, proc_start: Option<&str>) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+            Ok(stat) => match proc_start {
+                Some(expected) => linux_start_time(&stat).is_some_and(|start| start == expected),
+                None => true,
+            },
+            // `/proc` mounted with `hidepid`, or no `/proc` at all: the start
+            // time cannot be compared, so whether the pid exists decides, and
+            // an existing process counts as the owner (the check errs toward
+            // refusing).
+            Err(_) => unix_pid_exists(pid),
+        }
+    }
+    #[cfg(all(unix, not(target_os = "linux")))]
+    {
+        let _ = proc_start;
+        unix_pid_exists(pid)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = proc_start;
+        let mut system = sysinfo::System::new();
+        let pid = sysinfo::Pid::from_u32(pid);
+        system.refresh_processes_specifics(
+            sysinfo::ProcessesToUpdate::Some(&[pid]),
+            true,
+            sysinfo::ProcessRefreshKind::new(),
+        );
+        system.process(pid).is_some()
+    }
+}
+
+/// Whether a process `pid` exists, by `kill(pid, 0)`, which delivers nothing
+/// and only checks the pid: `EPERM` means it exists under another account
+/// (kill(2)).
+#[cfg(unix)]
+fn unix_pid_exists(pid: u32) -> bool {
+    let Ok(pid) = libc::pid_t::try_from(pid) else {
+        return false;
+    };
+    if pid <= 0 {
+        return false;
+    }
+    // SAFETY: signal 0 performs only the existence and permission check.
+    let answer = unsafe { libc::kill(pid, 0) };
+    answer == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+}
+
+/// Field 22 (`starttime`) of a `/proc/<pid>/stat` line, counted after the
+/// parenthesised command name, which may itself hold spaces and parentheses
+/// (proc(5)).
+#[cfg(target_os = "linux")]
+fn linux_start_time(stat: &str) -> Option<&str> {
+    let after_command = &stat[stat.rfind(')')? + 1..];
+    // Fields 3 onwards follow the command; starttime is field 22.
+    after_command.split_whitespace().nth(22 - 3)
+}
+
+/// Rule 2: Codex's `thread-writer-locks/<thread>.lock` is held.
+fn codex_writer_lock_owner(codex_home: &Path, thread_id: &str) -> Option<NativeSessionOwner> {
+    let lock = codex_home.join("thread-writer-locks").join(format!("{thread_id}.lock"));
+    let metadata = std::fs::symlink_metadata(&lock).ok()?;
+    if !metadata.is_file() {
+        return None;
+    }
+    // Read-only: the probe never creates or changes the lock file.
+    let file = std::fs::File::open(&lock).ok()?;
+    match file.try_lock_shared() {
+        Ok(()) => {
+            let _ = file.unlock();
+            None
+        }
+        Err(std::fs::TryLockError::WouldBlock) => Some(NativeSessionOwner::WriterLock { lock }),
+        // A lock the filesystem cannot take tells nothing.
+        Err(_) => None,
+    }
+}
+
+/// Rule 3: a process holding `transcript` open (Linux only).
+fn open_descriptor_owner(transcript: &Path) -> Option<u32> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let target = std::fs::canonicalize(transcript).ok()?;
+        let identity = std::fs::metadata(&target).ok()?;
+        for process in std::fs::read_dir("/proc").ok()?.map_while(Result::ok) {
+            let Some(pid) = process.file_name().to_str().and_then(|name| name.parse::<u32>().ok())
+            else {
+                continue;
+            };
+            // Another account's descriptors are not readable; skipped.
+            let Ok(descriptors) = std::fs::read_dir(process.path().join("fd")) else {
+                continue;
+            };
+            for descriptor in descriptors.map_while(Result::ok) {
+                // Compare the link first, so that no unrelated descriptor (a
+                // socket, a file on a stalled mount) is ever stat-ed.
+                if std::fs::read_link(descriptor.path()).ok().as_deref() != Some(&target) {
+                    continue;
+                }
+                if std::fs::metadata(descriptor.path())
+                    .is_ok_and(|open| open.dev() == identity.dev() && open.ino() == identity.ino())
+                {
+                    return Some(pid);
+                }
+            }
+        }
+        None
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = transcript;
+        None
+    }
+}
+
+/// Rule 4: how long ago `transcript` was written, when that is less than
+/// `quiet_period` (a modification time in the future counts as now).
+fn recent_write(transcript: &Path, quiet_period: Duration, now: SystemTime) -> Option<Duration> {
+    let modified = std::fs::metadata(transcript).ok()?.modified().ok()?;
+    let age = now.duration_since(modified).unwrap_or(Duration::ZERO);
+    (age < quiet_period).then_some(age)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SESSION: &str = "11111111-2222-4333-8444-555555555555";
+
+    fn probe<'a>(
+        store: NativeSessionStore,
+        root: &'a Path,
+        transcript: &'a Path,
+    ) -> NativeSessionProbe<'a> {
+        NativeSessionProbe {
+            store,
+            store_root: root,
+            session_id: SESSION,
+            transcript,
+            quiet_period: NATIVE_SESSION_QUIET_PERIOD,
+            now: SystemTime::now(),
+        }
+    }
+
+    /// A transcript last written `age` ago.
+    fn transcript_aged(dir: &Path, age: Duration) -> PathBuf {
+        let path = dir.join(format!("{SESSION}.jsonl"));
+        std::fs::write(&path, "{}\n").expect("write transcript");
+        let file = std::fs::File::options().write(true).open(&path).expect("open");
+        file.set_modified(SystemTime::now() - age).expect("set mtime");
+        path
+    }
+
+    fn quiet_transcript(dir: &Path) -> PathBuf {
+        transcript_aged(dir, Duration::from_secs(3600))
+    }
+
+    /// A child that lives until the guard drops.
+    #[cfg(unix)]
+    struct Sleeper(std::process::Child);
+
+    #[cfg(unix)]
+    impl Sleeper {
+        fn spawn(stdin: Option<&Path>) -> Self {
+            let mut command = std::process::Command::new("sleep");
+            command.arg("300");
+            if let Some(path) = stdin {
+                command.stdin(std::fs::File::open(path).expect("open stdin"));
+            }
+            Self(command.spawn().expect("spawn sleep"))
+        }
+
+        fn pid(&self) -> u32 {
+            self.0.id()
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for Sleeper {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    #[cfg(unix)]
+    fn write_entry(root: &Path, file_pid: u32, entry: serde_json::Value) -> PathBuf {
+        let dir = root.join("sessions");
+        std::fs::create_dir_all(&dir).expect("registry dir");
+        let path = dir.join(format!("{file_pid}.json"));
+        std::fs::write(&path, entry.to_string()).expect("write entry");
+        path
+    }
+
+    #[cfg(target_os = "linux")]
+    fn start_time_of(pid: u32) -> String {
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).expect("stat");
+        linux_start_time(&stat).expect("starttime").to_string()
+    }
+
+    /// Claude Code's registry: a live process naming the session owns it; a
+    /// gone process, a reused pid, another session and an unreadable entry do
+    /// not.
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::parallel(env)]
+    fn the_claude_registry_names_a_live_owner_only() {
+        let root = tempfile::tempdir().expect("root");
+        let transcript = quiet_transcript(root.path());
+        let probe = probe(NativeSessionStore::ClaudeCode, root.path(), &transcript);
+        assert_eq!(live_owner(&probe), None, "no registry, no owner");
+
+        let live = Sleeper::spawn(None);
+        let mut entry = serde_json::json!({"pid": live.pid(), "sessionId": SESSION});
+        #[cfg(target_os = "linux")]
+        {
+            entry["procStart"] = start_time_of(live.pid()).into();
+            entry["pidDomain"] = this_pid_domain().expect("this host's domain").into();
+        }
+        let path = write_entry(root.path(), live.pid(), entry.clone());
+        assert_eq!(
+            live_owner(&probe),
+            Some(NativeSessionOwner::RegisteredProcess {
+                pid: live.pid(),
+                entry: path.clone()
+            })
+        );
+
+        // Another session's entry says nothing about this one.
+        let mut other = entry.clone();
+        other["sessionId"] = "99999999-2222-4333-8444-555555555555".into();
+        std::fs::write(&path, other.to_string()).expect("rewrite");
+        assert_eq!(live_owner(&probe), None, "another session's entry");
+
+        // An entry that is not JSON is skipped.
+        std::fs::write(&path, "not json").expect("rewrite");
+        assert_eq!(live_owner(&probe), None, "unreadable entry");
+
+        // The pid now names another process (or the same pid started at
+        // another time): the agent that wrote the entry is gone.
+        #[cfg(target_os = "linux")]
+        {
+            let mut reused = entry.clone();
+            reused["procStart"] = "1".into();
+            std::fs::write(&path, reused.to_string()).expect("rewrite");
+            assert_eq!(live_owner(&probe), None, "a reused pid");
+        }
+
+        // The process exited and left its entry behind.
+        let mut gone = std::process::Command::new("true").spawn().expect("spawn true");
+        let gone_pid = gone.id();
+        gone.wait().expect("wait");
+        std::fs::remove_file(&path).expect("remove");
+        write_entry(
+            root.path(),
+            gone_pid,
+            serde_json::json!({"pid": gone_pid, "sessionId": SESSION}),
+        );
+        assert_eq!(live_owner(&probe), None, "an exited process");
+    }
+
+    /// An entry from another PID domain cannot be checked here, so it counts.
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[serial_test::parallel(env)]
+    fn a_registration_from_another_pid_domain_counts() {
+        let root = tempfile::tempdir().expect("root");
+        let transcript = quiet_transcript(root.path());
+        let entry = write_entry(
+            root.path(),
+            4242,
+            serde_json::json!({
+                "pid": 4242, "sessionId": SESSION,
+                "pidDomain": "linux:0000000000000000000000000000ffff:pid:[1]",
+            }),
+        );
+        let owner = live_owner(&probe(
+            NativeSessionStore::ClaudeCode,
+            root.path(),
+            &transcript,
+        ));
+        assert_eq!(
+            owner,
+            Some(NativeSessionOwner::UnverifiableRegistration {
+                pid: 4242,
+                entry,
+                domain: "linux:0000000000000000000000000000ffff:pid:[1]".to_string(),
+            })
+        );
+    }
+
+    /// Codex's writer lock: held means owned; free, or absent, means not, and
+    /// the probe creates nothing.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn a_held_codex_writer_lock_owns_the_thread() {
+        let root = tempfile::tempdir().expect("root");
+        let transcript = quiet_transcript(root.path());
+        let probe = probe(NativeSessionStore::Codex, root.path(), &transcript);
+        let locks = root.path().join("thread-writer-locks");
+        assert_eq!(live_owner(&probe), None);
+        assert!(!locks.exists(), "the probe created nothing");
+
+        std::fs::create_dir_all(&locks).expect("locks dir");
+        let lock = locks.join(format!("{SESSION}.lock"));
+        let writer = std::fs::File::create(&lock).expect("create lock");
+        writer.lock().expect("lock");
+        assert_eq!(
+            live_owner(&probe),
+            Some(NativeSessionOwner::WriterLock { lock: lock.clone() })
+        );
+        writer.unlock().expect("unlock");
+        assert_eq!(live_owner(&probe), None, "a released lock");
+        assert_eq!(
+            std::fs::metadata(&lock).expect("lock").len(),
+            0,
+            "the probe did not write the lock file"
+        );
+    }
+
+    /// A process holding the transcript open owns it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[serial_test::parallel(env)]
+    fn a_process_with_the_transcript_open_owns_it() {
+        let root = tempfile::tempdir().expect("root");
+        let transcript = quiet_transcript(root.path());
+        let probe = probe(NativeSessionStore::Codex, root.path(), &transcript);
+        let holder = Sleeper::spawn(Some(&transcript));
+        assert_eq!(
+            live_owner(&probe),
+            Some(NativeSessionOwner::OpenDescriptor { pid: holder.pid() })
+        );
+        drop(holder);
+        assert_eq!(live_owner(&probe), None, "closed with its process");
+    }
+
+    /// A transcript written within the quiet period is owned; an older one is
+    /// not.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn a_recent_write_owns_the_session() {
+        let root = tempfile::tempdir().expect("root");
+        let transcript = transcript_aged(root.path(), Duration::from_secs(5));
+        let owner = live_owner(&probe(
+            NativeSessionStore::ClaudeCode,
+            root.path(),
+            &transcript,
+        ));
+        assert!(
+            matches!(owner, Some(NativeSessionOwner::RecentWrite { age }) if age < NATIVE_SESSION_QUIET_PERIOD),
+            "{owner:?}"
+        );
+        let transcript = transcript_aged(root.path(), NATIVE_SESSION_QUIET_PERIOD * 2);
+        assert_eq!(
+            live_owner(&probe(
+                NativeSessionStore::ClaudeCode,
+                root.path(),
+                &transcript
+            )),
+            None
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[serial_test::parallel(env)]
+    fn start_time_is_read_past_a_command_with_parentheses() {
+        let stat = "42 (a (b) c) S 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 777 19 20";
+        assert_eq!(linux_start_time(stat), Some("777"));
+    }
+}
