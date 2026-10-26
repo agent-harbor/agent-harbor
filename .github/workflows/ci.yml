@@ -184,6 +184,9 @@ jobs:
       - name: Verify release builds check release-ref ancestry
         run: just test-release-channel-ancestry-contract
 
+      - name: Verify the migration promotion gate
+        run: just test-migration-promotion-gate-contract
+
       - name: Verify executable Nix flake outputs
         id: flake_output_contract
         env:

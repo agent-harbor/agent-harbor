@@ -17,4 +17,4 @@ fail() {
 
 python3 "${root}/tests/release_channel_ancestry_contract.py" >"$log_file" 2>&1 || fail
 
-printf 'ok: release.yml builds the release channel only after checking ancestry against release-refs.toml and a clean checkout\n'
+printf 'ok: release.yml builds the release channel only after checking ancestry against release-refs.toml and a clean checkout, and runs no migration range check\n'

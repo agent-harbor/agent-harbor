@@ -704,7 +704,7 @@ verify-homebrew-formula:
 reinstall-pre-commit-hooks:
     git config --unset-all --local core.hooksPath || true
     git config --unset-all --global core.hooksPath || true
-    {{PRECOMMIT_CMD}} {{PRECOMMIT_CONFIG}} install -f --hook-type pre-commit
+    {{PRECOMMIT_CMD}} {{PRECOMMIT_CONFIG}} install -f --hook-type pre-commit --hook-type pre-push
 
 # Configure the custom merge driver for spell-check dictionaries (.cspell.json, .dic files)
 # This enables automatic merging of dictionary files by unioning words from both branches
@@ -4518,6 +4518,22 @@ test-publish-release-workflow-contract:
 # (release_workflow_checks_ancestry_against_release_refs).
 test-release-channel-ancestry-contract:
     @bash "{{root-dir}}/tests/release-channel-ancestry-contract-test"
+
+# DBISO-M5: the migration gates of specs/Database-Promotion-Gates.md in
+# synthetic repositories: the range check of the promotion gate (renumber,
+# edit, deletion, back-dated addition, collisions, recomputed manifest lines,
+# merges, the statement allow-list, flatten registration, the stable check,
+# SKIP ignored), the commit hook, and the release-tag warning of the push hook
+# (also driven through prek). One log per test under
+# .result/test-logs/migration-hooks/.
+test-migration-range-check:
+    cd "{{root-dir}}" && python3 -m unittest -q scripts.test_check_migrations_append_only
+
+# DBISO-M5: validate that migration-promotion-gate.yml runs the range check on
+# pull requests into dev and stable and in the merge queue, directly (no SKIP),
+# with full history; executes the step and rejects its regressions.
+test-migration-promotion-gate-contract:
+    @bash "{{root-dir}}/tests/migration-promotion-gate-contract-test"
 
 # Prove the stray-test-binary reaper cannot shoot a live test run.
 #

@@ -27,6 +27,14 @@ checkout is clean:
   `AH_BUILD_CHANNEL: release` in their job-level `env:`, and nothing else in
   the workflow sets or mentions the variable.
 
+DBISO-M5 adds `release_workflow_has_no_migration_range_step`: release.yml
+runs the ancestry and clean-checkout check and no migration range check (the
+range check gates promotion into `dev` and `stable`; a release cut from
+`agents` during the interim is protected by the flatten instead,
+specs/Database-Promotion-Gates.md § Release refs outside the dev gates), and
+no workflow triggers on pushes to `agents`, evaluated with the branch-filter
+semantics of tests/agents_branch_ci_contract.py.
+
 `mutation_suite` applies regressions to the real workflow and script and
 requires the contract to reject each one.
 """
@@ -34,6 +42,7 @@ requires the contract to reject each one.
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+import importlib.util
 import os
 from pathlib import Path
 import shutil
@@ -379,6 +388,90 @@ def check_refs_file(script: Path) -> None:
 
 
 # --------------------------------------------------------------------------
+# No migration range check in the release workflow (DBISO-M5)
+# --------------------------------------------------------------------------
+
+MIGRATION_RANGE_MARKERS = ("check-migrations-append-only", "--range", "--release-tags", "migration-promotion-gate")
+
+
+def load_agents_branch_contract():
+    """tests/agents_branch_ci_contract.py, for its GitHub branch-filter
+    evaluation (`triggers_on_branch`)."""
+    path = ROOT / "tests" / "agents_branch_ci_contract.py"
+    spec = importlib.util.spec_from_file_location("agents_branch_ci_contract", path)
+    require(spec is not None and spec.loader is not None, f"cannot load {path}")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules.setdefault(spec.name, module)
+    spec.loader.exec_module(module)
+    return module
+
+
+def release_workflow_has_no_migration_range_step(
+    workflow_text: str, workflows: dict[str, str]
+) -> None:
+    """release.yml checks ancestry and a clean checkout, and runs no migration
+    range check; no workflow in `workflows` (name -> text) triggers on a push
+    to `agents`."""
+    workflow = load(workflow_text)
+    ancestry_step_script(workflow)
+    for name, job in (workflow.get("jobs") or {}).items():
+        for index, step in enumerate(job.get("steps") or []):
+            text = f"{step.get('run', '')}\n{step.get('uses', '')}\n{step.get('with', '')}"
+            for marker in MIGRATION_RANGE_MARKERS:
+                require(
+                    marker not in text,
+                    f"release.yml job `{name}` step {step.get('name') or index} runs a migration "
+                    f"range check (`{marker}`); releases are gated by release-ref ancestry only",
+                )
+    agents_contract = load_agents_branch_contract()
+    for name, text in sorted(workflows.items()):
+        parsed = load(text)
+        on = parsed.get("on", parsed.get(True))
+        require(on is not None, f"{name} has no `on:`")
+        require(
+            not agents_contract.triggers_on_branch(on, "push", "agents"),
+            f"{name} triggers on pushes to `agents`; `agents` has no CI",
+        )
+
+
+def workflow_texts() -> dict[str, str]:
+    directory = ROOT / ".github" / "workflows"
+    files = sorted([*directory.glob("*.yml"), *directory.glob("*.yaml")])
+    require(files, f"no workflows under {directory}")
+    return {path.name: path.read_text(encoding="utf-8") for path in files}
+
+
+def no_range_step_mutations(workflow_text: str, workflows: dict[str, str]) -> int:
+    """Each regression `release_workflow_has_no_migration_range_step` exists
+    to catch must be rejected."""
+    anchor = '        run: scripts/check-release-ref-ancestry.sh --require-clean "${GITHUB_SHA}"\n'
+    require(anchor in workflow_text, "mutation source missing: the ancestry step")
+    range_step = (
+        anchor
+        + "\n      - name: Migration range check\n"
+        + "        run: python3 scripts/hooks/check-migrations-append-only.py --range origin/dev..HEAD --target origin/dev\n"
+    )
+    with_range = workflow_text.replace(anchor, range_step, 1)
+    pushes_agents = dict(workflows)
+    pushes_agents["migration-promotion-gate.yml"] = workflows["migration-promotion-gate.yml"].replace(
+        "  merge_group:\n", "  merge_group:\n  push:\n    branches:\n      - agents\n", 1
+    )
+    require(pushes_agents != workflows, "mutation source missing: the gate's merge_group trigger")
+    survivors = []
+    for name, case in (
+        ("range-step-in-release", lambda: release_workflow_has_no_migration_range_step(with_range, workflows)),
+        ("gate-on-agents-push", lambda: release_workflow_has_no_migration_range_step(workflow_text, pushes_agents)),
+    ):
+        try:
+            case()
+        except ContractError:
+            continue
+        survivors.append(name)
+    require(not survivors, f"negative mutation(s) were accepted: {survivors}")
+    return 2
+
+
+# --------------------------------------------------------------------------
 # Entry points
 # --------------------------------------------------------------------------
 
@@ -480,6 +573,13 @@ def main() -> int:
     rejected = mutation_suite(workflow_text, script_text)
     print(
         "release_workflow_checks_ancestry_against_release_refs: passed; "
+        f"{rejected} negative mutations rejected"
+    )
+    workflows = workflow_texts()
+    release_workflow_has_no_migration_range_step(workflow_text, workflows)
+    rejected = no_range_step_mutations(workflow_text, workflows)
+    print(
+        "release_workflow_has_no_migration_range_step: passed; "
         f"{rejected} negative mutations rejected"
     )
     return 0

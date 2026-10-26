@@ -21,8 +21,11 @@
 //!    runner records and validates). Adding a migration
 //!    appends one line and bumps the manifest's own pinned hash; a comment-only
 //!    edit to an existing file passes, while changing a statement, literal or
-//!    identifier, or deleting the file, fails here (and in the
-//!    `migrations-append-only` pre-commit hook). Versions must strictly
+//!    identifier, or deleting the file, fails here (and, for a file in the
+//!    freeze set, in the `migrations-append-only` pre-commit hook and the
+//!    promotion gate's range check, `specs/Database-Promotion-Gates.md`).
+//!    This test checks one tree for self-consistency, on every branch; the
+//!    range check compares trees and assumes it. Versions must strictly
 //!    increase in file order, so a new migration can never be numbered below an
 //!    existing one — the runner refuses to apply such a file at runtime, and
 //!    this test refuses to let it into the tree at all.

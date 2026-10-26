@@ -1,0 +1,111 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# The migration promotion gate (DBISO-M5): the range check of
+# specs/Database-Promotion-Gates.md § The range check, a required status check
+# of `dev` and `stable`.
+#
+# * Pull requests into `dev`, and the merge queue: the tree of the merge
+#   commit against `dev`'s tip (the frozen tree). Files in the freeze set and
+#   their manifest lines unchanged; added migrations above the frozen maximum,
+#   unique across the roots of a store, pinned, and inside the statement
+#   allow-list; deletions only as a registered flatten.
+# * Pull requests into `stable`: the same against `stable`'s tip, and every
+#   migration file of the head on `dev`'s tip, identical in normalized SQL
+#   (rule 1: a hotfix that needs a migration lands on `dev` first).
+#
+# The job calls the script directly, NOT through prek, so `SKIP` cannot
+# disable it, and checks out with full history so the target tips resolve. It
+# is not part of ci.yml, whose pull_request trigger covers only `dev`. Like
+# every workflow here it has no trigger on pushes to `agents`
+# (tests/agents_branch_ci_contract.py). Pinned by
+# tests/migration_promotion_gate_contract.py.
+#
+# Making it required is a branch-protection setting of `dev` and `stable`
+# (status check `migration-promotion-gate`), outside this repository.
+
+name: Migration promotion gate
+
+on:
+  pull_request:
+    branches:
+      - dev
+      - stable
+  merge_group:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  migration-promotion-gate:
+    name: migration-promotion-gate
+    # Runner-mode switch, inline form (metacraft-dev-guidelines
+    # ci-workflow-standards.md, "The CI_RUNNER_MODE runner-mode switch"):
+    # only CI_RUNNER_MODE == 'github-hosted' selects a hosted runner; unset or
+    # any other value resolves to the self-hosted labels (fail-safe). A plain
+    # `ubuntu-latest` would be an undocumented GitHub-hosted exception, which
+    # that policy forbids.
+    runs-on: ${{ vars.CI_RUNNER_MODE == 'github-hosted' && 'ubuntu-latest' || fromJSON('["self-hosted","linux","x64"]') }}
+    timeout-minutes: 30
+    steps:
+      # Full history and every branch: the frozen tree is the tip of
+      # refs/remotes/origin/<target>, and `stable`'s gate also reads
+      # origin/dev. No submodules: the check reads only this repository.
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      # The dev shell provides python3 (>= 3.11, for tomllib), as it does for
+      # every other Nix job here; a self-hosted NixOS runner has no system
+      # Python, and a second Python from actions/setup-python would bypass the
+      # shared dev environment. The script imports only the standard library.
+      - name: Setup Nix
+        uses: metacraft-labs/devops-modules/.github/setup-nix@dev
+        with:
+          attic-token: ${{ secrets.ATTIC_PULL_TOKEN }}
+          trusted-public-keys: ${{ vars.ATTIC_TRUSTED_PUBLIC_KEY }}
+          substituters: ${{ vars.ATTIC_SUBSTITUTER }}
+          devshell: default
+
+      # Event values reach the script through env, never spliced into it.
+      - name: Range check against the target tip
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_REF: ${{ github.base_ref }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          MQ_BASE_REF: ${{ github.event.merge_group.base_ref }}
+          MQ_BASE_SHA: ${{ github.event.merge_group.base_sha }}
+        run: |
+          set -euo pipefail
+          case "${EVENT_NAME}" in
+            pull_request)
+              target="${PR_BASE_REF}"
+              base="${PR_BASE_SHA}"
+              ;;
+            merge_group)
+              target="${MQ_BASE_REF#refs/heads/}"
+              base="${MQ_BASE_SHA}"
+              ;;
+            *)
+              echo "::error::migration-promotion-gate does not handle ${EVENT_NAME}"
+              exit 1
+              ;;
+          esac
+          require_in=()
+          case "${target}" in
+            dev) ;;
+            stable) require_in=(--require-in origin/dev) ;;
+            *)
+              echo "::error::migration-promotion-gate covers dev and stable, not ${target}"
+              exit 1
+              ;;
+          esac
+          python3 scripts/hooks/check-migrations-append-only.py \
+            --range "${base}..${GITHUB_SHA}" \
+            --target "origin/${target}" \
+            "${require_in[@]}"
