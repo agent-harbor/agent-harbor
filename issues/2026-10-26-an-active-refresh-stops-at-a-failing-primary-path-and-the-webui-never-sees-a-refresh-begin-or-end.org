@@ -1,0 +1,102 @@
+#+TITLE: An active refresh stops at a failing primary path, and the WebUI never sees a refresh begin or end
+
+* Issue
+  :PROPERTIES:
+  :status: in-progress (milestone AL26 "AL-FALLBACK-TELEMETRY" of milestones/2026-10-21-Account-Limits-Dashboard.milestones.org)
+  :recorded: 2026-10-26
+  :observed_in: agent-harbor @ 09b11c83b2 (account-limits, = origin/agents), by reading the code; the operator's request of 2026-10-26 (WebUI live auto-refresh, the fallback chain and breakage telemetry on fallback)
+  :area: crates/ah-rest-server/src/account_limits/scheduler.rs (record, stale_turn, active_paths, run_refresh, refresh_collectors), crates/ah-rest-server/src/account_limits/manual.rs (forward_activity), webui/shared/src/viewmodel/account-limits-vm.ts (applyRefreshStarted, applyRefreshFinished, toAccountCardModel), webui/app/src/routes/portal/account-limits.tsx (onEvent), crates/llm-api-proxy/src/proxy.rs (configure_session_rate_limits)
+  :END:
+
+* Observed
+
+  The operator asked (2026-10-26) that the WebUI account limits page
+  refresh itself with the same staleness check as AL25 and show
+  "refreshing…" live, that an active refresh walk the fallback chain
+  =provider_api= → =browser_page= → =agent_output= when its primary path
+  fails, and that a fallback taken report breakage, opt-in. Much of this
+  exists (AL13, AL19, AL19b, AL22, AL23, AL24, AL25). What does not, in the
+  code at the commit above:
+
+  1. *A failure ends the turn.* =AccountLimitsScheduler::record= returns
+     =can_fall_back = false= for =Throttled=, =Transport= (a 5xx, a
+     timeout, another status) and =Drift=, and =true= only for a sign-out,
+     =Invalid=, =Unsupported=/=NoUsageScope= and an expired access token.
+     So:
+     - a manual refresh (=--refresh=, the WebUI button, the refresh POSTs)
+       whose usage API answers 5xx or drifts ends =error= / =drift=, though
+       the browser page or the agent screen is enabled and supports the
+       account (=run_refresh= returns on =!can_fall_back=);
+     - a stale turn (=stale_turn=) ends there too; the next tick, 30 s
+       later, passes over the backing-off primary and reaches the fallback,
+       so a stale account is served one tick late;
+     - the probe is never on a manual refresh's chain when any other
+       collector supports the account (=refresh_collectors= calls
+       =manual_probe= only when no collector remains), so a setup-token
+       account whose browser page fails is not probed by =--refresh=.
+  2. *The order is the reverse of the agreed design.* =active_paths= (the
+     AL25 hook) walks the collectors in rank order, =agent_screen= (rank 3)
+     before =browser_page= (rank 4); the operator's design and the AL25
+     hook text name =browser_page= then =agent_output=.
+  3. *Nothing records which path served a refresh or why it fell back.*
+     =collectors[]= holds each collector's own =last_outcome=, but no
+     surface says which path the last refresh of an account used, what the
+     primary answered when a fallback was taken, or whether the fallback
+     served. =RefreshActivity::Finished= has a =fell_back= flag that only
+     the in-memory stream sees.
+  4. *No breakage report is attached to a fallback taken.* The primary's
+     failure and the fallback's own failure each reach AL22's
+     =SchedulerBreakage::observe= when they are reportable, but nothing
+     marks that a fallback was taken; report contract v1 has no class for
+     it.
+  5. *The WebUI's "Refreshing…" line is snapshot-only.* The card's
+     =refreshing= line (=toAccountCardModel=) reads =account.refreshing=,
+     which only the list and the SSE =snapshot= carry. The route's
+     =refresh_started= / =refresh_finished= handlers update the buttons'
+     =RefreshStates= alone, so a stale refresh that starts while the page is
+     open never shows the line, and a line the snapshot showed stays
+     ("Refreshing… (started 7m ago)") until the stream reconnects or a poll
+     re-reads the list.
+  6. *Prepared proxy sessions report no breakage* (AL22 deviation 4): the
+     long-running proxy's =/prepare-session= recorder
+     (=AccountLimitRecorder::for_session=) is never given the outbox
+     coordinates, so drift the base-URL path sees is not reported.
+
+* Expected
+
+  - specs/Account-Limits-Dashboard.md § "Staleness-triggered refresh and
+    the setup-token probe", "The hook a later milestone extends": "extend
+    the chain on an active failure to =provider_api= → =browser_page= →
+    =agent_output= and attach a breakage report to every fallback taken
+    (through =SchedulerBreakage=), with no change to the trigger, the
+    bounds or the surfaces specified here". Its "In-flight refreshes" says
+    the WebUI card shows "Refreshing… (started 12s ago)" for every refresh
+    in flight, scheduled and stale ones included.
+  - § WebUI dashboard: the page updates live from the SSE stream.
+  - § Collector health, "Breakage telemetry", "How it is wired": "The
+    long-running proxy's prepared sessions (=/prepare-session=) are not
+    handed the coordinates yet, so they report nothing" (a stated gap).
+  - The recording of the last refresh's path and fallback outcome is not
+    specified. Proposed (the operator's request): REST, SSE and the view
+    model carry it, for AL-WEBUI-DENSE's expandable rows.
+
+* Evidence
+
+  - =record=: the =Throttled=, =Transport= and =Drift= arms end in
+    =(…, 0, false)=; =stale_turn= returns on =!can_fall_back=;
+    =run_refresh= returns =ManualRefreshOutcome::Called= on =!can_fall_back=.
+  - =active_paths=: =collectors.iter().chain(probe)=, =collectors= sorted
+    by =(rank, id)= in =allowed_collectors=.
+  - =webui/app/src/routes/portal/account-limits.tsx= =onEvent=: the two
+    refresh events call =setRefreshStates= only; =setData= is not called.
+  - =crates/llm-api-proxy/src/proxy.rs= =configure_session_rate_limits=:
+    =install_account_limit_recorder(api_key, recorder)= with no
+    =with_breakage=.
+
+* Resolution
+
+  Milestone AL26 (AL-FALLBACK-TELEMETRY). Report contract v1 has no class
+  for "a fallback was taken"; that part stays behind a constant that is off
+  and is recorded in
+  issues/2026-10-24-the-breakage-ingestion-account-limits-handoff-describes-the-collectors-before-al22.org
+  for the Breakage Ingestion API's owner.
