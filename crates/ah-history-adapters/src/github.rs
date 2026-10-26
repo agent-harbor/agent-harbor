@@ -41,7 +41,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::error::AdapterError;
-use crate::http::{ApiClient, HttpResponse, Secret, Sleeper};
+use crate::http::{ApiClient, HttpResponse, MAX_THREAD_PAGES, Secret, Sleeper};
 use crate::model::{
     ConversationHead, DraftMessage, assemble, bounded, decode_position, encode_position,
 };
@@ -365,16 +365,25 @@ impl RealGithubApi {
     ) -> Result<Vec<T>, AdapterError> {
         let mut out = Vec::new();
         let mut response = self.client.get(path, &[("per_page", "100")]).await?;
-        loop {
+        for page in 1.. {
             let mut items: Vec<T> = response.json(PLATFORM)?;
             out.append(&mut items);
             let Some(next) = next_link(&response) else {
-                return Ok(out);
+                break;
             };
+            if page >= MAX_THREAD_PAGES {
+                tracing::warn!(
+                    platform = PLATFORM,
+                    pages = page,
+                    "history adapter cut a thread at its page bound"
+                );
+                break;
+            }
             let url =
                 url::Url::parse(&next).map_err(|error| AdapterError::malformed(PLATFORM, error))?;
             response = self.client.get_url(&url).await?;
         }
+        Ok(out)
     }
 }
 

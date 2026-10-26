@@ -34,7 +34,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::AdapterError;
 use crate::github::next_link;
-use crate::http::{ApiClient, Secret, Sleeper};
+use crate::http::{ApiClient, MAX_THREAD_PAGES, Secret, Sleeper};
 use crate::model::{
     ConversationHead, DraftMessage, assemble, bounded, decode_position, encode_position,
 };
@@ -288,16 +288,25 @@ impl GitlabApi for RealGitlabApi {
         )?;
         let mut response = self.client.get_url(&url).await?;
         let mut out = Vec::new();
-        loop {
+        for pages in 1.. {
             let mut page: Vec<GitlabDiscussion> = response.json(PLATFORM)?;
             out.append(&mut page);
             let Some(next) = next_link(&response) else {
-                return Ok(out);
+                break;
             };
+            if pages >= MAX_THREAD_PAGES {
+                tracing::warn!(
+                    platform = PLATFORM,
+                    pages,
+                    "history adapter cut a thread at its page bound"
+                );
+                break;
+            }
             let url =
                 url::Url::parse(&next).map_err(|error| AdapterError::malformed(PLATFORM, error))?;
             response = self.client.get_url(&url).await?;
         }
+        Ok(out)
     }
 }
 

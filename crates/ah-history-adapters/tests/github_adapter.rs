@@ -465,3 +465,47 @@ async fn the_real_github_client_follows_link_pages() {
     let third = adapter.page(second.next_position.as_deref()).await.expect("discussions");
     assert!(third.complete);
 }
+
+/// A thread whose `Link: rel="next"` never ends (a broken or hostile server
+/// pointing a page at itself) is cut at the page bound with what was read,
+/// rather than followed forever: the sync and the daemon's memory are
+/// bounded whatever the server answers.
+#[tokio::test]
+async fn a_thread_whose_pages_never_end_is_cut_at_the_bound() {
+    use ah_history_adapters::github::GithubApi as _;
+    use ah_history_adapters::http::MAX_THREAD_PAGES;
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/repos/fixture/repo/issues/7/comments"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header(
+                    "link",
+                    format!(
+                        "<{}/repos/fixture/repo/issues/7/comments?page=2>; rel=\"next\"",
+                        server.uri()
+                    )
+                    .as_str(),
+                )
+                .set_body_json(serde_json::json!([{
+                    "id": 1, "body": "again", "user": {"id": 7, "login": "fixture-ada"},
+                    "created_at": "2026-10-20T08:00:00Z"
+                }])),
+        )
+        .mount(&server)
+        .await;
+    let api = RealGithubApi::new(
+        &server.uri(),
+        Secret::new("ghp_fixture"),
+        Arc::new(RecordingSleeper::default()),
+    )
+    .expect("client");
+    let comments = tokio::time::timeout(
+        std::time::Duration::from_secs(60),
+        api.comments("fixture/repo", 7),
+    )
+    .await
+    .expect("the pages are bounded, not followed forever")
+    .expect("comments");
+    assert_eq!(comments.len(), MAX_THREAD_PAGES);
+}

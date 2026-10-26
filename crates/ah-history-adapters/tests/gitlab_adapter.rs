@@ -270,3 +270,45 @@ async fn the_real_gitlab_client_speaks_rest() {
         .expect_err("401");
     assert!(matches!(error, AdapterError::Auth { .. }), "{error}");
 }
+
+/// A discussion listing whose `Link: rel="next"` never ends is cut at the
+/// page bound with what was read, rather than followed forever.
+#[tokio::test]
+async fn discussion_pages_that_never_end_are_cut_at_the_bound() {
+    use ah_history_adapters::gitlab::GitlabApi as _;
+    use ah_history_adapters::http::MAX_THREAD_PAGES;
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path(
+            "/api/v4/projects/fixture-group%2Fheron/issues/3/discussions",
+        ))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header(
+                    "link",
+                    format!(
+                        "<{}/api/v4/projects/fixture-group%2Fheron/issues/3/discussions?page=2>; \
+                         rel=\"next\"",
+                        server.uri()
+                    )
+                    .as_str(),
+                )
+                .set_body_json(serde_json::json!([{"id": "d1", "notes": []}])),
+        )
+        .mount(&server)
+        .await;
+    let api = RealGitlabApi::new(
+        &format!("{}/api/v4", server.uri()),
+        Secret::new("glpat-fixture-token"),
+        Arc::new(RecordingSleeper::default()),
+    )
+    .expect("client");
+    let discussions = tokio::time::timeout(
+        std::time::Duration::from_secs(60),
+        api.discussions("fixture-group/heron", GitlabKind::Issues, 3),
+    )
+    .await
+    .expect("the pages are bounded, not followed forever")
+    .expect("discussions");
+    assert_eq!(discussions.len(), MAX_THREAD_PAGES);
+}

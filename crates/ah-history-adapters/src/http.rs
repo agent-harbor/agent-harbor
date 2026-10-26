@@ -41,6 +41,14 @@ use crate::error::{AdapterError, scrub};
 /// The largest response body an adapter reads (32 MiB).
 pub const DEFAULT_MAX_BODY: usize = 32 * 1024 * 1024;
 
+/// The most pages of one thread's comments, reviews or discussions an
+/// adapter follows (`Link: rel="next"`), at 100 items a page as many items as
+/// a conversation keeps (`ah_local_db::history::MAX_MESSAGES_PER_CONVERSATION`).
+/// A thread longer than that is cut, with a warning, rather than followed
+/// without end: a server answering with a next page forever must not hold a
+/// sync (and the daemon's memory) for good.
+pub const MAX_THREAD_PAGES: usize = 50;
+
 /// A credential, zeroized on drop and never printed.
 #[derive(Clone)]
 pub struct Secret(Zeroizing<String>);
@@ -300,16 +308,22 @@ impl ApiClient {
     }
 
     /// Whether the credential may be sent to `url`: its host is the API's or
-    /// one the adapter named, and its scheme is the base's (or https).
+    /// one the adapter named. On the API's own host the scheme is the base's
+    /// (or https) and the port the base's: a loopback base may be plain http.
+    /// Any other host the adapter named gets the credential over https only,
+    /// so a plain-http base on loopback never sends it in the clear off the
+    /// host.
     pub fn may_carry_credential(&self, url: &Url) -> bool {
-        let host_ok = url
-            .host_str()
-            .is_some_and(|host| self.credential_hosts.contains(&host.to_ascii_lowercase()));
-        let scheme_ok = url.scheme() == "https" || url.scheme() == self.base.scheme();
-        let port_ok = url.host_str().map(str::to_ascii_lowercase)
-            != self.base.host_str().map(str::to_ascii_lowercase)
-            || url.port_or_known_default() == self.base.port_or_known_default();
-        host_ok && scheme_ok && port_ok
+        let host = url.host_str().map(str::to_ascii_lowercase);
+        let host_ok = host.as_ref().is_some_and(|host| self.credential_hosts.contains(host));
+        let on_base = host == self.base.host_str().map(str::to_ascii_lowercase);
+        let transport_ok = if on_base {
+            (url.scheme() == "https" || url.scheme() == self.base.scheme())
+                && url.port_or_known_default() == self.base.port_or_known_default()
+        } else {
+            url.scheme() == "https"
+        };
+        host_ok && transport_ok
     }
 
     /// `GET path?query`.
@@ -760,5 +774,26 @@ mod tests {
             Err(AdapterError::Malformed { .. })
         ));
         assert!(!format!("{api:?}").contains("fixture-token"));
+    }
+
+    /// A plain-http base is accepted only on loopback; a further host the
+    /// adapter names (Slack's file host) still gets the credential over https
+    /// only, never in the clear because the base happened to be http.
+    #[test]
+    fn a_named_host_gets_the_credential_over_https_only() {
+        let api = ApiClient::new(
+            "fixture",
+            "http://127.0.0.1:8080/api",
+            Some(Secret::new("fixture-token")),
+            Arc::new(RecordingSleeper::default()),
+        )
+        .expect("client")
+        .with_credential_host("files.fixture.example");
+        let url = |raw: &str| Url::parse(raw).expect("url");
+        assert!(api.may_carry_credential(&url("http://127.0.0.1:8080/api/next")));
+        assert!(!api.may_carry_credential(&url("http://127.0.0.1:9090/api/next")));
+        assert!(api.may_carry_credential(&url("https://files.fixture.example/f/1")));
+        assert!(!api.may_carry_credential(&url("http://files.fixture.example/f/1")));
+        assert!(!api.may_carry_credential(&url("https://other.fixture.example/f/1")));
     }
 }
