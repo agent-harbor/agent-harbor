@@ -90,6 +90,18 @@ pub const MAX_PENDING_CANDIDATES: usize = 256;
 const EVENT_TIME_TOLERANCE_PAST_MS: i64 = 24 * 60 * 60 * 1000;
 const EVENT_TIME_TOLERANCE_FUTURE_MS: i64 = 60 * 1000;
 
+/// The device id a server records agent output under, or `None` when
+/// `DefaultServerDependencies` registers no observer: a server without a
+/// device id (`ah server start`, which is no device and records no
+/// observation of its own) and the hosted plane (`real_hosted`), whose
+/// logins hold no grant on the account-limit tables.
+pub fn observer_device_id(device_id: Option<&str>, real_hosted: bool) -> Option<String> {
+    if real_hosted {
+        return None;
+    }
+    device_id.map(str::trim).filter(|id| !id.is_empty()).map(str::to_string)
+}
+
 /// What the observer needs to know of a session.
 #[derive(Debug, Clone, PartialEq)]
 pub struct LedgerSession {
@@ -651,6 +663,20 @@ mod tests {
             None
         );
         assert_eq!(ledger_account_id(AgentSoftware::Codex, " "), None);
+    }
+
+    /// Only a device daemon registers the observer: one with a device id,
+    /// never the hosted plane, even when a hosted configuration carries one.
+    #[test]
+    fn only_a_device_daemon_registers_the_observer() {
+        assert_eq!(
+            observer_device_id(Some("dev-al19b"), false).as_deref(),
+            Some("dev-al19b")
+        );
+        assert_eq!(observer_device_id(None, false), None, "ah server start");
+        assert_eq!(observer_device_id(Some("  "), false), None);
+        assert_eq!(observer_device_id(Some("dev-al19b"), true), None, "hosted");
+        assert_eq!(observer_device_id(None, true), None);
     }
 
     #[test]
