@@ -261,9 +261,94 @@ pub struct SessionContinuationResponse {
     pub continues_from: String,
 }
 
+/// Request of `POST /api/v1/sessions/{id}/continuations/launch`: resume the
+/// session's archived recording on one of the caller's enrolled executors
+/// (Fleet-Session-Archive.md §5, "Executor targeting").
+///
+/// The server places a new session, the continuation, on `executor` and asks
+/// it over the enrollment control channel to download `{id}`'s recording,
+/// install a native session for `agent` and run one non-interactive turn of
+/// the agent's resume with `prompt` under `ah agent record`. The executor
+/// uploads the continuation's recording itself.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct SessionContinuationLaunchRequest {
+    /// The enrolled executor that resumes the session (its executor id).
+    pub executor: String,
+    /// The agent to resume in: `claude-code` or `codex`.
+    pub agent: String,
+    /// The turn the resumed agent takes.
+    pub prompt: String,
+    /// The working directory on the executor; the recording's by default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    /// A UUID the client chose for the continuation. A request repeated with
+    /// the same id (a retry after a lost answer) returns that continuation
+    /// instead of starting another; one naming another source is refused.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub continuation_id: Option<String>,
+}
+
+/// Response of `POST /api/v1/sessions/{id}/continuations/launch` (`202`):
+/// the continuation, placed on its executor. Follow it with
+/// `GET /api/v1/sessions/{session_id}` until its status is terminal; its
+/// labels then carry the outcome ([`CONTINUATION_EXIT_CODE_LABEL`],
+/// [`CONTINUATION_ERROR_CODE_LABEL`], …).
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct SessionContinuationLaunchResponse {
+    /// The continuation's session id.
+    pub session_id: String,
+    /// The session it continues.
+    pub continues_from: String,
+    /// The executor it was placed on.
+    pub executor: String,
+    /// Its status when answered (`queued` for a new continuation; a repeated
+    /// request answers the current one).
+    pub status: String,
+}
+
+/// The session label with the exit code of a launched continuation's
+/// `ah agent record` (a decimal integer).
+pub const CONTINUATION_EXIT_CODE_LABEL: &str = "agentHarbor.continuation.exitCode";
+/// The session label with the agent-native session id a launched
+/// continuation resumed on its executor.
+pub const CONTINUATION_NATIVE_SESSION_LABEL: &str = "agentHarbor.continuation.nativeSessionId";
+/// The session label with the number of recording frames a launched
+/// continuation's executor uploaded.
+pub const CONTINUATION_UPLOADED_FRAMES_LABEL: &str = "agentHarbor.continuation.uploadedFrames";
+/// The session label with the stable code of a launched continuation's
+/// refusal or failure (the executor's `PullRpcError.code`, or `transport`).
+pub const CONTINUATION_ERROR_CODE_LABEL: &str = "agentHarbor.continuation.errorCode";
+/// The session label with the human-readable detail of that refusal.
+pub const CONTINUATION_ERROR_MESSAGE_LABEL: &str = "agentHarbor.continuation.errorMessage";
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The launch request needs an executor, an agent and a prompt, and
+    /// round-trips with its optional fields left out.
+    #[test]
+    fn continuation_launch_request_roundtrips() {
+        let request: SessionContinuationLaunchRequest = serde_json::from_value(
+            serde_json::json!({"executor": "e1", "agent": "codex", "prompt": "go"}),
+        )
+        .expect("minimal");
+        assert_eq!(request.cwd, None);
+        assert_eq!(request.continuation_id, None);
+        let json = serde_json::to_value(&request).expect("serialize");
+        assert!(json.get("cwd").is_none(), "{json}");
+        let back: SessionContinuationLaunchRequest = serde_json::from_value(json).expect("back");
+        assert_eq!(back, request);
+        assert!(
+            serde_json::from_value::<SessionContinuationLaunchRequest>(
+                serde_json::json!({"agent": "codex", "prompt": "go"})
+            )
+            .is_err(),
+            "the executor is required"
+        );
+    }
 
     /// The continuation's outcome defaults to `completed` and is spelled in
     /// snake case, and the request round-trips.

@@ -56,7 +56,7 @@ use uuid::Uuid;
 use super::{
     DEFAULT_POLL_INTERVAL, EntryParseFailures, IgnoredRecordReason, IncrementalJsonlParser,
     SessionEntryType, SessionFileEvent, SessionFileWatcher, SessionWatcherError,
-    SessionWatcherResult, reopen_session_file_if_size_changed,
+    SessionWatcherResult, WatchStart, reopen_session_file_if_size_changed,
 };
 
 // Re-export Codex session entry types for parsing
@@ -589,7 +589,7 @@ impl InjectedFragment {
 /// pause before each read ([`CodexSessionWatcher::read_pause`]).
 #[derive(Debug, Clone, Copy)]
 struct WatchMode {
-    start_from_end: bool,
+    start: WatchStart,
     read_chunk_bytes: usize,
     read_pause: Duration,
 }
@@ -1780,7 +1780,7 @@ impl CodexSessionWatcher {
         mode: WatchMode,
     ) {
         let WatchMode {
-            start_from_end,
+            start,
             read_chunk_bytes,
             read_pause,
         } = mode;
@@ -1820,12 +1820,35 @@ impl CodexSessionWatcher {
             }
         };
 
-        // Seek to end if requested
-        if start_from_end {
-            if let Ok(pos) = file.seek(SeekFrom::End(0)).await {
-                offset.store(pos, Ordering::Relaxed);
-                parser.reset(pos);
-                debug!("CodexSessionWatcher: Starting from end at offset {}", pos);
+        match start {
+            WatchStart::Beginning => {}
+            WatchStart::End => {
+                if let Ok(pos) = file.seek(SeekFrom::End(0)).await {
+                    offset.store(pos, Ordering::Relaxed);
+                    parser.reset(pos);
+                    debug!("CodexSessionWatcher: Starting from end at offset {}", pos);
+                }
+            }
+            // Every byte before the offset is left unread; a failed seek ends
+            // the watch rather than reading from anywhere else.
+            WatchStart::Offset(start_offset) => {
+                match file.seek(SeekFrom::Start(start_offset)).await {
+                    Ok(pos) => {
+                        offset.store(pos, Ordering::Relaxed);
+                        parser.reset(pos);
+                        debug!("CodexSessionWatcher: Starting at offset {}", pos);
+                    }
+                    Err(e) => {
+                        warn!(
+                            "CodexSessionWatcher: Error seeking to offset {} in {}: {}",
+                            start_offset,
+                            session_path.display(),
+                            e
+                        );
+                        running.store(false, Ordering::Relaxed);
+                        return;
+                    }
+                }
             }
         }
 
@@ -1956,6 +1979,18 @@ impl SessionFileWatcher for CodexSessionWatcher {
         &mut self,
         start_from_end: bool,
     ) -> SessionWatcherResult<mpsc::Receiver<SessionFileEvent>> {
+        self.start_at(if start_from_end {
+            WatchStart::End
+        } else {
+            WatchStart::Beginning
+        })
+        .await
+    }
+
+    async fn start_at(
+        &mut self,
+        start: WatchStart,
+    ) -> SessionWatcherResult<mpsc::Receiver<SessionFileEvent>> {
         if self.running.load(Ordering::Relaxed) {
             return Err(SessionWatcherError::Io(std::io::Error::new(
                 std::io::ErrorKind::AlreadyExists,
@@ -1968,6 +2003,11 @@ impl SessionFileWatcher for CodexSessionWatcher {
 
         self.running.store(true, Ordering::Relaxed);
         self.shutdown_tx = Some(shutdown_tx);
+        if let WatchStart::Offset(start_offset) = start {
+            // Progress is measured from the offset at once, before the task
+            // has seeked: nothing before it is this watch's to read.
+            self.offset.store(start_offset, Ordering::Relaxed);
+        }
 
         let session_path = self.session_path.clone();
         let running = self.running.clone();
@@ -1985,7 +2025,7 @@ impl SessionFileWatcher for CodexSessionWatcher {
                 event_tx,
                 shutdown_rx,
                 WatchMode {
-                    start_from_end,
+                    start,
                     read_chunk_bytes,
                     read_pause,
                 },

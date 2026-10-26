@@ -243,3 +243,29 @@
 
   Also note the recipe takes =shard total=. Invoked with neither, it runs nothing and prints
   no summary, which greps as "no failures".
+
+** =default_model_ids_have_one_source_of_truth= also fails on Linux now (2026-10-26)
+
+  Seen by the Fleet-Session-Archive FSA7 Round 2 review on Linux x86_64
+  (nixos-ci-bare-002), in the dev shell, on a clean origin/agents 9900ab73d
+  worktree (=just test-rust-package-focused ah-domain-types --lib
+  default_model_ids_have_one_source_of_truth=), so it is not part of the
+  darwin layer any more. The test now names literals that recent work added
+  outside =crates/ah-domain-types/src/model_defaults.rs=, among them:
+
+  #+begin_example
+  crates/mock-agent/src/bin/mock-agent-usage.rs: claude-fixture, gpt-fixture, gemini-fixture
+  crates/ah-account-limits/src/bodies.rs: opus, sonnet
+  crates/ah-account-limits/src/browser_pages.rs: opus, sonnet
+  crates/ah-account-limits/src/probe.rs: claude-haiku-4-5
+  crates/ah-account-limits/src/screens/claude.rs: sonnet
+  crates/ah-credentials/src/held_placeholder.rs: gemini-google, qwen-key
+  crates/ah-credentials/src/cdp_mint.rs: claude-haiku-4-5
+  crates/ah-cli/src/agent/remote_llm_proxy/held_placeholder.rs: claude-login-
+  crates/ah-rest-server/src/cache_warmth_tests.rs: claude-sonnet-4-5
+  #+end_example
+
+  Some are fixtures or prefixes that name no model (the case 2f2d897fb
+  allowed for five others); the rest are model defaults that belong in
+  =model_defaults.rs=. Either way the test fails until each is moved or
+  listed as a non-model literal.

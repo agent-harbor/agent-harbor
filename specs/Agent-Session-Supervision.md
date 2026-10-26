@@ -591,11 +591,17 @@ compacts, and no limit is checked.
 The consumer is `ah session resume <id> --agent claude-code|codex` and its
 local form `ah session resume-ahr`
 ([Fleet Session Archive](Fleet-Session-Archive.md) §5). They run on the
-executor that is to resume the session. They are not yet steps of the durable
-`SessionContinuationOperation`: there is no checkpoint, fencing or approval
-gate, and a resumed session is a new session linked by `continues_from`. A
-native session imported into the server is an ordinary recorded session with
-an AHR, so it resumes through this capability like any recorded one.
+executor that is to resume the session: the machine running the command, or
+an enrolled executor that the server asks over the enrollment control channel
+(`PullRpcRequest::ResumeAgent`), where the same code runs. Either way the
+launch names the installed transcript to `ah agent record`, which follows it
+from its length at launch, so the resumed turns are recorded as conversation
+events and the imported history is not recorded again. They are not yet steps
+of the durable `SessionContinuationOperation`: there is no checkpoint, fencing
+or approval gate, and a resumed session is a new session linked by
+`continues_from`. A native session imported into the server is an ordinary
+recorded session with an AHR, so it resumes through this capability like any
+recorded one.
 
 ### 7.4 AHR continuation checkpoint
 

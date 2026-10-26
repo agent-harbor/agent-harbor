@@ -19,6 +19,8 @@
 //! - `redelivered_execute_operation_never_runs_twice` (Graph-Workflows hosted
 //!   executions; real `InVmLocalServices` and `OperationRunner`, real
 //!   programs — no stub)
+//! - `redelivered_resume_agent_never_runs_twice` (Fleet-Session-Archive FSA7:
+//!   `ResumeAgent` behind the same journal; concurrent duplicate deliveries)
 //! - `internal_rpc_requires_signed_principal_and_rechecks_membership`
 //! - `command_dead_letters_after_exhausted_attempts`
 //! - `sse_resumes_from_durable_cursor_on_any_replica`
@@ -1548,6 +1550,234 @@ async fn redelivered_execute_operation_never_runs_twice() {
     );
 }
 
+// ===========================================================================
+// 8d. redelivered_resume_agent_never_runs_twice
+//     (Fleet-Session-Archive FSA7: `ResumeAgent` is a launch, journaled like
+//     `ExecuteAgent`)
+// ===========================================================================
+
+/// A `LocalServices` whose `resume_agent` counts every entry (the resumed
+/// agent's run, the irreversible effect), then either holds the run open for
+/// `hold` and answers, or, with `hang`, never answers (a crash mid-run). It
+/// stands in for `InVmLocalServices::resume_agent` because the journal gate in
+/// front of it is what is under test; the resume itself is driven end to end
+/// by `archived_resume_on_executor`.
+struct CountingResumeService {
+    runs: Arc<AtomicU32>,
+    hold: std::time::Duration,
+    hang: bool,
+    started: Arc<tokio::sync::Notify>,
+}
+
+#[async_trait]
+impl ah_cli::server::pull_rpc_dispatcher::LocalServices for CountingResumeService {
+    async fn get_session_diff(
+        &self,
+        _session_id: &str,
+    ) -> Result<SessionDiffPayload, PullRpcError> {
+        Err(PullRpcError::not_implemented("unused"))
+    }
+
+    async fn read_branch_file(
+        &self,
+        _b: &str,
+        _p: &str,
+    ) -> Result<BranchFilePayload, PullRpcError> {
+        Err(PullRpcError::not_implemented("unused"))
+    }
+
+    async fn write_branch_file(
+        &self,
+        _b: &str,
+        _p: &str,
+        _bytes: Vec<u8>,
+    ) -> Result<BranchFileWrittenPayload, PullRpcError> {
+        Err(PullRpcError::not_implemented("unused"))
+    }
+
+    async fn resume_agent(
+        &self,
+        request: ah_executor_control_proto::ResumeAgentRequest,
+    ) -> Result<ah_executor_control_proto::ResumeAgentPayload, PullRpcError> {
+        let run = self.runs.fetch_add(1, Ordering::SeqCst) + 1;
+        self.started.notify_one();
+        if self.hang {
+            std::future::pending::<()>().await;
+        }
+        tokio::time::sleep(self.hold).await;
+        Ok(ah_executor_control_proto::ResumeAgentPayload {
+            exit_code: 0,
+            native_session_id: format!("{}-run-{run}", request.session_id),
+            uploaded_frames: 3,
+            result_json: None,
+            output_tail: String::new(),
+        })
+    }
+}
+
+fn fenced_resume_agent(command_id: &str, shard: &str) -> FencedPullRpcRequest {
+    FencedPullRpcRequest {
+        fencing: RpcFencing {
+            cell_id: CELL.to_string(),
+            org_id: "org".to_string(),
+            shard_id: shard.to_string(),
+            shard_epoch: 1,
+            operation_id: command_id.to_string(),
+        },
+        request: PullRpcRequest::ResumeAgent(ah_executor_control_proto::ResumeAgentRequest {
+            session_id: format!("continuation-{command_id}"),
+            agent: "claude-code".to_string(),
+            source: ah_executor_control_proto::ResumeSource::Archived {
+                session_id: "source-1".to_string(),
+            },
+            prompt: "go on".to_string(),
+            cwd: None,
+        }),
+    }
+}
+
+/// A `ResumeAgent` runs the resumed agent at most once per command, through
+/// the REAL fenced dispatch path and the REAL executor journal: two
+/// deliveries of one command at the same time (a gateway that reclaimed an
+/// expired claim while the first was still being delivered) run it once; a
+/// redelivery after it completed answers the journaled result without running
+/// it; one whose run was cut short by a crash answers `OutcomeUnknown` after
+/// the boot recovery and runs nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn redelivered_resume_agent_never_runs_twice() {
+    let log = m5_test_log("redelivered-resume-agent-never-runs-twice");
+    let (_db, pool) = fresh_pool().await;
+    let shard = shard_id_for("org", "session", "0");
+    let runs = Arc::new(AtomicU32::new(0));
+    let services: Arc<dyn ah_cli::server::pull_rpc_dispatcher::LocalServices> =
+        Arc::new(CountingResumeService {
+            runs: runs.clone(),
+            hold: std::time::Duration::from_millis(300),
+            hang: false,
+            started: Arc::new(tokio::sync::Notify::new()),
+        });
+
+    // ---- Concurrent duplicate deliveries of one command: one run.
+    let deliveries: Vec<_> = (0..4)
+        .map(|_| {
+            let services = Arc::clone(&services);
+            let fence = ah_cli::server::pull_rpc_dispatcher::ExecutorEpochFence::new(pool.clone());
+            let request = fenced_resume_agent("resume-dup", &shard);
+            tokio::spawn(async move {
+                ah_cli::server::pull_rpc_dispatcher::dispatch_fenced(
+                    services.as_ref(),
+                    &fence,
+                    request,
+                )
+                .await
+            })
+        })
+        .collect();
+    let mut answers = Vec::new();
+    for delivery in deliveries {
+        answers.push(delivery.await.expect("a delivery completes"));
+    }
+    assert_eq!(
+        runs.load(Ordering::SeqCst),
+        1,
+        "concurrent deliveries of one resume run the agent once: {answers:?}; log: {}",
+        log.display()
+    );
+    let resumed: Vec<_> = answers
+        .iter()
+        .filter(|answer| {
+            matches!(
+                answer,
+                ah_executor_control_proto::PullRpcResponse::AgentResumed(_)
+            )
+        })
+        .collect();
+    assert!(
+        !resumed.is_empty()
+            && answers.iter().all(|answer| matches!(
+                answer,
+                ah_executor_control_proto::PullRpcResponse::AgentResumed(_)
+                    | ah_executor_control_proto::PullRpcResponse::OutcomeUnknown { .. }
+            )),
+        "the run's answer, and for a delivery that met it mid-run OutcomeUnknown: \
+         {answers:?}; log: {}",
+        log.display()
+    );
+
+    // ---- A redelivery after it completed: the journaled answer, no run.
+    let fence = ah_cli::server::pull_rpc_dispatcher::ExecutorEpochFence::new(pool.clone());
+    let redelivered = ah_cli::server::pull_rpc_dispatcher::dispatch_fenced(
+        services.as_ref(),
+        &fence,
+        fenced_resume_agent("resume-dup", &shard),
+    )
+    .await;
+    assert_eq!(
+        serde_json::to_value(&redelivered).expect("encode"),
+        serde_json::to_value(resumed[0]).expect("encode"),
+        "a redelivered completed resume answers the journaled result; log: {}",
+        log.display()
+    );
+    assert_eq!(
+        runs.load(Ordering::SeqCst),
+        1,
+        "a redelivered completed resume never runs the agent again; log: {}",
+        log.display()
+    );
+
+    // ---- A run cut short by a crash: OutcomeUnknown after recovery, no run.
+    let started = Arc::new(tokio::sync::Notify::new());
+    let crash_runs = Arc::new(AtomicU32::new(0));
+    let hanging: Arc<dyn ah_cli::server::pull_rpc_dispatcher::LocalServices> =
+        Arc::new(CountingResumeService {
+            runs: crash_runs.clone(),
+            hold: std::time::Duration::ZERO,
+            hang: true,
+            started: started.clone(),
+        });
+    let task = {
+        let hanging = Arc::clone(&hanging);
+        let fence = ah_cli::server::pull_rpc_dispatcher::ExecutorEpochFence::new(pool.clone());
+        let request = fenced_resume_agent("resume-crash", &shard);
+        tokio::spawn(async move {
+            ah_cli::server::pull_rpc_dispatcher::dispatch_fenced(hanging.as_ref(), &fence, request)
+                .await
+        })
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(5), started.notified())
+        .await
+        .unwrap_or_else(|_| panic!("the resume never started; log: {}", log.display()));
+    task.abort();
+    let _ = task.await;
+    let restarted = ah_cli::server::pull_rpc_dispatcher::ExecutorEpochFence::new(pool.clone());
+    assert_eq!(
+        restarted.recover_on_restart().await.unwrap(),
+        1,
+        "the boot recovery sweeps the interrupted resume; log: {}",
+        log.display()
+    );
+    match ah_cli::server::pull_rpc_dispatcher::dispatch_fenced(
+        hanging.as_ref(),
+        &restarted,
+        fenced_resume_agent("resume-crash", &shard),
+    )
+    .await
+    {
+        ah_executor_control_proto::PullRpcResponse::OutcomeUnknown { command_id, .. } => {
+            assert_eq!(command_id, "resume-crash");
+        }
+        other => panic!(
+            "a redelivered interrupted resume answers OutcomeUnknown, got {other:?}; log: {}",
+            log.display()
+        ),
+    }
+    assert_eq!(
+        crash_runs.load(Ordering::SeqCst),
+        1,
+        "a redelivered interrupted resume never runs the agent again; log: {}",
+        log.display()
+    );
+}
 // ===========================================================================
 // 9. internal_rpc_requires_signed_principal_and_rechecks_membership
 // ===========================================================================

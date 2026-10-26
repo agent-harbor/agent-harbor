@@ -295,7 +295,29 @@ For a local launch, native discovery is fail-closed and requires all of:
    A shared SQLite store is the sole path-level exception: the same database
    object may become eligible only for a newly created, non-baseline session row
    under the rules below. Files first observed after launch are subject to the
-   same cwd, timestamp, session-ID, and lease checks. Discovery evaluates a
+   same cwd, timestamp, session-ID, and lease checks. The one exception is
+   a transcript the launcher itself installed and names as the session the
+   child resumes (`ah agent record --follow-native-session <path>`, which
+   `ah session resume --agent` and `ah session resume-ahr` pass;
+   Fleet-Session-Archive.md §5). It is followed from its length when the
+   launch was prepared, so only what the child appends is forwarded and the
+   history it was installed with is not. Naming it reaches that one file and
+   no other: it must be a regular file with one link (never a symlink or a hard
+   link) that the baseline
+   scan of the launch's own native roots found, a main transcript (not a
+   sub-agent's) of Claude Code or Codex whose watcher can start at a byte
+   offset, declaring a session ID and the launch's canonical workspace, and
+   empty or ending at a record boundary (`\n`), so the offset is the first
+   byte of the next record; otherwise the launch with native ingestion is
+   refused. It pins the session for the watcher's lifetime, as a discovered
+   one does, so a sub-agent transcript it spawns joins it by lineage and a
+   second root session fails closed. Each forwarded event is revalidated:
+   the same filesystem object with one link, never shorter than the start
+   offset, the
+   same declared session and workspace (the launch time boundary does not
+   apply: the session predates the launch by construction), and an event
+   whose offset is before the start fails the source closed. Every other
+   baseline file stays ineligible. Discovery evaluates a
    poll's candidates as a set: more than one launch-valid session ID is
    ambiguous and emits nothing. One discovered session ID is pinned for the
    lifetime of the watcher; if another launch-valid ID appears later, all

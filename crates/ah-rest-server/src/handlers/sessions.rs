@@ -6276,7 +6276,28 @@ pub async fn download_session_recording(
     State(state): State<AppState>,
     Path(session_id): Path<String>,
     Query(query): Query<SessionRecordingQuery>,
+    upload_auth: Option<Extension<crate::recording_upload_auth::RecordingUploadAuthorization>>,
 ) -> ServerResult<Response> {
+    // An executor's recording credential reaches one download: the AHR of the
+    // session its continuation continues (Fleet-Session-Archive.md §5,
+    // "Executor targeting"). The tenant middleware admitted the route; the
+    // continuation's link and placement are checked here, at use time.
+    if let Some(Extension(authorization)) = upload_auth.as_ref() {
+        if query.format.as_deref() != Some(ah_rest_api_contract::SESSION_RECORDING_FORMAT_AHR) {
+            return Err(ServerError::Forbidden(
+                "an executor's recording credential downloads only the AHR of the session its \
+                 continuation continues"
+                    .to_string(),
+            ));
+        }
+        crate::recording_upload_auth::authorize_continuation_source_download(
+            state.db.as_ref(),
+            &tenant_ctx,
+            authorization,
+            &session_id,
+        )
+        .await?;
+    }
     match query.format.as_deref() {
         None => {}
         Some(ah_rest_api_contract::SESSION_RECORDING_FORMAT_AHR) => {

@@ -2083,7 +2083,16 @@ async fn advertised_features(
             FeatureManifest::default()
         }
     };
-    let merged = merge_with_manifest(probed.features, &manifest);
+    // This executor answers `ResumeAgent` (Fleet-Session-Archive.md §5,
+    // "Executor targeting"), and says so (`sessions.resume`, §6.8), so the hub
+    // never places a continuation on an executor built before it. It joins the
+    // discovered set before the manifest merge, so an operator's manifest
+    // override can force-disable it like any probed feature.
+    let mut probed_features = probed.features;
+    let resume_feature = crate::server::archived_resume_executor::session_resume_feature();
+    probed_features.retain(|feature| feature.name != resume_feature.name);
+    probed_features.push(resume_feature);
+    let merged = merge_with_manifest(probed_features, &manifest);
     if !merged.unmatched_overrides.is_empty() {
         warn!(
             component = "ah-enrollment-pool",

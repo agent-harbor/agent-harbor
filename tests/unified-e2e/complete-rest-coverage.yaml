@@ -386,6 +386,8 @@ endpoints:
     scenarios: [single_user_register_reregister_append_and_grow]
   - endpoint: POST /api/v1/sessions/{id}/continuations
     scenarios: [continuation_links_its_source_and_takes_its_recording]
+  - endpoint: POST /api/v1/sessions/{id}/continuations/launch
+    scenarios: [an_enrolled_executor_resumes_an_archived_session]
   - endpoint: POST /api/v1/sessions/{id}/recording/append
     scenarios: [complete-rest-m4-binary-recording-append]
   - endpoint: POST /api/v1/sessions/{id}/recording/finalize

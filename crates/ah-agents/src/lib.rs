@@ -404,7 +404,7 @@ pub use message_detector_integration::{
 pub use session_watchers::{
     ClaudeCodeSessionWatcher, CodexSessionWatcher, CopilotSessionWatcher, GooseSessionWatcher,
     IncrementalJsonlParser, SessionEntryType, SessionFileEvent, SessionFileWatcher,
-    SessionWatcherError, SessionWatcherResult, content_hash, create_watcher_for_path,
+    SessionWatcherError, SessionWatcherResult, WatchStart, content_hash, create_watcher_for_path,
     infer_agent_type_from_path,
 };
 
@@ -414,7 +414,7 @@ pub use session_watchers::recorder_ingest::{
     NativeSessionWatchPlan, agent_has_recorder_session_watcher,
     native_session_file_event_to_api_event, native_session_file_matches_launch_filters,
     native_session_file_matching_metadata, prepare_recorder_session_watcher,
-    spawn_recorder_session_watcher,
+    prepare_recorder_session_watcher_resuming, spawn_recorder_session_watcher,
 };
 
 // Convenience constructors for each agent
