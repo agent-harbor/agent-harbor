@@ -203,6 +203,11 @@ fn collectors(
         Arc::new(ah_account_limits::GoogleCodeAssistQuotaCollector::for_daemon()),
         Arc::new(ah_account_limits::GithubCopilotUserCollector::for_daemon()),
         Arc::new(ah_account_limits::OpenRouterKeyCollector::for_daemon()),
+        // DeepSeek's and the Kimi platform's balances and Z.ai's Coding
+        // Plan quota (milestone AL20): OpenCode's provider keys.
+        Arc::new(ah_account_limits::DeepSeekBalanceCollector::for_daemon()),
+        Arc::new(ah_account_limits::MoonshotBalanceCollector::for_daemon()),
+        Arc::new(ah_account_limits::ZaiQuotaLimitCollector::for_daemon()),
         // The setup-token probe (milestone AL25): its own rank, run only
         // within `[credentials.account-limits.probe]`'s bounds.
         Arc::new(ah_account_limits::AnthropicUnifiedProbeCollector::for_daemon()),

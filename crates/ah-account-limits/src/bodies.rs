@@ -59,6 +59,33 @@
 //!   the older subset `{label, usage, is_free_tier, is_provisioning_key,
 //!   rate_limit, limit}` with `Authorization: Bearer <key>`
 //!   (`third-party/cline/apps/vscode/webview-ui/src/components/ui/hooks/useOpenRouterKeyInfo.ts`).
+//! * **DeepSeek** `GET https://api.deepseek.com/user/balance`
+//!   ([`parse_deepseek_balance`]; milestone AL20): `{is_available,
+//!   balance_infos: [{currency, total_balance, granted_balance,
+//!   topped_up_balance}]}` with `currency` one of `CNY`, `USD` and the
+//!   amounts decimal **strings**, as DeepSeek documents it
+//!   (<https://api-docs.deepseek.com/api/get-user-balance>; `is_available`
+//!   says whether the balance suffices for API calls).
+//! * **Kimi (Moonshot)** `GET https://api.moonshot.ai/v1/users/me/balance`
+//!   ([`parse_moonshot_balance`]; milestone AL20): `{code, data:
+//!   {available_balance, voucher_balance, cash_balance}, scode, status}`,
+//!   numbers in USD, as the Kimi platform documents it
+//!   (<https://platform.kimi.ai/docs/api/balance>: `available_balance` is
+//!   cash plus vouchers, and at or below 0 inference calls are refused;
+//!   `cash_balance` may be negative).
+//! * **Z.ai** `GET https://api.z.ai/api/monitor/usage/quota/limit`
+//!   ([`parse_zai_quota_limit`]; milestone AL20): `{code, msg, success,
+//!   data: {limits: [{type, unit, number, usage, currentValue, remaining,
+//!   percentage, nextResetTime, usageDetails}], planName | level, …}}`.
+//!   **Unconfirmed on the wire**: Z.ai documents neither the endpoint nor
+//!   the body; the layout and the `unit` codes (1 day, 3 hour, 5 minute, 6
+//!   week; a window is `number` × `unit`) are the community CodexBar
+//!   plugin's reading (`Sources/CodexBarCore/Resources/Plugins/zai.js` and
+//!   `docs/zai.md` in <https://github.com/steipete/CodexBar>, revision
+//!   `aa029218d82e`), which a write-up of the same endpoint agrees with
+//!   (five-hour `unit` 3, weekly `unit` 6, resets in epoch milliseconds).
+//!   That the Coding Plan has five-hour and weekly windows is documented
+//!   (docs.z.ai). AL20's live step confirms the shape.
 //!
 //! A body is parsed in memory and only the derived window fields leave this
 //! module: no identifier, email or other text of the body is kept (the label
@@ -116,6 +143,15 @@ pub enum UsageEndpoint {
     /// `GET https://openrouter.ai/api/v1/key` (the key's credit limit, usage
     /// and free-model requests; milestone AL14).
     OpenRouterKey,
+    /// `GET https://api.deepseek.com/user/balance` (the account's prepaid
+    /// balance per currency; milestone AL20).
+    DeepSeekBalance,
+    /// `GET https://api.moonshot.ai/v1/users/me/balance` (the Kimi platform
+    /// account's balance; milestone AL20).
+    MoonshotBalance,
+    /// `GET https://api.z.ai/api/monitor/usage/quota/limit` (the GLM Coding
+    /// Plan's quota windows; milestone AL20, unconfirmed on the wire).
+    ZaiQuotaLimit,
 }
 
 impl UsageEndpoint {
@@ -126,6 +162,9 @@ impl UsageEndpoint {
         UsageEndpoint::GeminiRetrieveUserQuota,
         UsageEndpoint::CopilotInternalUser,
         UsageEndpoint::OpenRouterKey,
+        UsageEndpoint::DeepSeekBalance,
+        UsageEndpoint::MoonshotBalance,
+        UsageEndpoint::ZaiQuotaLimit,
     ];
 
     /// The request path, without a query string. It is the window's
@@ -137,6 +176,9 @@ impl UsageEndpoint {
             UsageEndpoint::GeminiRetrieveUserQuota => "/v1internal:retrieveUserQuota",
             UsageEndpoint::CopilotInternalUser => "/copilot_internal/user",
             UsageEndpoint::OpenRouterKey => "/api/v1/key",
+            UsageEndpoint::DeepSeekBalance => "/user/balance",
+            UsageEndpoint::MoonshotBalance => "/v1/users/me/balance",
+            UsageEndpoint::ZaiQuotaLimit => "/api/monitor/usage/quota/limit",
         }
     }
 
@@ -146,7 +188,10 @@ impl UsageEndpoint {
             UsageEndpoint::AnthropicOauthUsage
             | UsageEndpoint::ChatgptWhamUsage
             | UsageEndpoint::CopilotInternalUser
-            | UsageEndpoint::OpenRouterKey => "GET",
+            | UsageEndpoint::OpenRouterKey
+            | UsageEndpoint::DeepSeekBalance
+            | UsageEndpoint::MoonshotBalance
+            | UsageEndpoint::ZaiQuotaLimit => "GET",
             UsageEndpoint::GeminiRetrieveUserQuota => "POST",
         }
     }
@@ -171,6 +216,16 @@ impl UsageEndpoint {
             // matched: nothing here is known to call the endpoint there.
             UsageEndpoint::CopilotInternalUser => &["api.github.com"],
             UsageEndpoint::OpenRouterKey => &["openrouter.ai"],
+            UsageEndpoint::DeepSeekBalance => &["api.deepseek.com"],
+            // The Kimi platform's international origin only: a key of the
+            // China platform (`api.moonshot.cn`, balances in CNY) belongs to
+            // a separate account, which this origin refuses (the balance
+            // documentation, module docs).
+            UsageEndpoint::MoonshotBalance => &["api.moonshot.ai"],
+            // The international origin only: BigModel's China origin
+            // (`open.bigmodel.cn`) serves the same path for its own accounts
+            // and is not matched.
+            UsageEndpoint::ZaiQuotaLimit => &["api.z.ai"],
         }
     }
 
@@ -182,6 +237,9 @@ impl UsageEndpoint {
             UsageEndpoint::GeminiRetrieveUserQuota => LimitProvider::GoogleCodeAssist,
             UsageEndpoint::CopilotInternalUser => LimitProvider::GithubCopilot,
             UsageEndpoint::OpenRouterKey => LimitProvider::OpenRouter,
+            UsageEndpoint::DeepSeekBalance => LimitProvider::DeepSeek,
+            UsageEndpoint::MoonshotBalance => LimitProvider::Moonshot,
+            UsageEndpoint::ZaiQuotaLimit => LimitProvider::Zai,
         }
     }
 
@@ -194,6 +252,9 @@ impl UsageEndpoint {
             UsageEndpoint::GeminiRetrieveUserQuota => "google_code_assist.retrieve_user_quota",
             UsageEndpoint::CopilotInternalUser => "github_copilot.copilot_internal_user",
             UsageEndpoint::OpenRouterKey => "openrouter.key",
+            UsageEndpoint::DeepSeekBalance => "deepseek.balance",
+            UsageEndpoint::MoonshotBalance => "moonshot.balance",
+            UsageEndpoint::ZaiQuotaLimit => "zai.quota_limit",
         }
     }
 
@@ -235,6 +296,9 @@ impl UsageEndpoint {
             UsageEndpoint::GeminiRetrieveUserQuota => GEMINI_VARIANTS,
             UsageEndpoint::CopilotInternalUser => COPILOT_VARIANTS,
             UsageEndpoint::OpenRouterKey => OPENROUTER_VARIANTS,
+            UsageEndpoint::DeepSeekBalance => DEEPSEEK_VARIANTS,
+            UsageEndpoint::MoonshotBalance => MOONSHOT_VARIANTS,
+            UsageEndpoint::ZaiQuotaLimit => ZAI_VARIANTS,
         }
     }
 
@@ -1699,6 +1763,416 @@ fn openrouter_v1_parse(body: &UsageBody) -> Field<Vec<BodyWindow>> {
         });
     }
     Ok(windows)
+}
+
+// ---------------------------------------------------------------------------
+// Prepaid balances (DeepSeek /user/balance, Kimi /v1/users/me/balance)
+// ---------------------------------------------------------------------------
+
+/// A prepaid balance as a `credits` window: `limit_value` is the balance in
+/// `currency` (lowercase), labelled `label`. Unlike a Codex credits balance
+/// (which the plan windows back), a prepaid API balance is the account's
+/// only limit: once it is exhausted the provider refuses inference, so an
+/// `exhausted` balance is `limited` and any other is `ok`. A balance has no
+/// share, period or reset.
+fn balance_window(
+    endpoint: UsageEndpoint,
+    scope: String,
+    label: &'static str,
+    balance: f64,
+    currency: &str,
+    exhausted: bool,
+) -> BodyWindow {
+    BodyWindow {
+        endpoint,
+        window_kind: WindowKind::Credits,
+        scope,
+        label: Some(label.to_string()),
+        used_percent: None,
+        used: None,
+        limit_value: Some(balance),
+        unit: Some(currency.to_string()),
+        status: if exhausted {
+            WindowStatus::Limited
+        } else {
+            WindowStatus::Ok
+        },
+        reset_at_ms: None,
+        reset_basis: ResetBasis::Absolute,
+        window_seconds: None,
+    }
+}
+
+/// The currencies DeepSeek documents for `balance_infos[].currency`.
+pub const DEEPSEEK_CURRENCIES: &[&str] = &["CNY", "USD"];
+
+/// The DeepSeek body's variants.
+const DEEPSEEK_VARIANTS: &[BodyVariant] = &[Variant {
+    id: BODY_VARIANT_V1,
+    recognise: deepseek_v1_recognise,
+    parse: deepseek_v1_parse,
+}];
+
+/// `v1`: an object whose `balance_infos` is an array.
+fn deepseek_v1_recognise(body: &UsageBody) -> bool {
+    body.members()
+        .and_then(|members| members.get("balance_infos"))
+        .is_some_and(Value::is_array)
+}
+
+/// Parse a `GET /user/balance` body. The body must be an object with a
+/// `balance_infos` array.
+///
+/// Each entry is a `credits` window scoped by its currency (`cny` or `usd`,
+/// so an account holding both keeps both), labelled `total_balance`, with
+/// `total_balance` (the granted plus the topped-up balance) as the balance
+/// in that currency. The account is `limited` when `is_available` is
+/// `false` (the documented "balance sufficient for API calls" flag) or the
+/// balance is not above zero; `ok` otherwise. A missing or non-decimal
+/// `total_balance`, a negative amount, a currency DeepSeek does not document
+/// ([`DEEPSEEK_CURRENCIES`]) or two entries of one currency is drift.
+pub fn parse_deepseek_balance(body: &[u8]) -> Result<Vec<BodyWindow>, UsageBodyError> {
+    parse_usage_body(UsageEndpoint::DeepSeekBalance, body, 0)
+}
+
+/// A decimal amount at `key`: a string holding a finite decimal number (the
+/// form DeepSeek documents) or a JSON number; never negative.
+fn decimal_amount(object: &Object<'_>, key: &'static str) -> Field<Option<f64>> {
+    let amount = match object.value(key) {
+        None => return Ok(None),
+        Some(Value::String(text)) => text
+            .trim()
+            .parse::<f64>()
+            .ok()
+            .filter(|amount| amount.is_finite())
+            .ok_or_else(|| object.unparseable(key, Expected::String))?,
+        Some(Value::Number(_)) => object.number(key)?.unwrap_or_default(),
+        Some(_) => return Err(object.mismatch(key, Expected::String)),
+    };
+    if amount < 0.0 {
+        return Err(object.out_of_range(key));
+    }
+    Ok(Some(amount))
+}
+
+fn deepseek_v1_parse(body: &UsageBody) -> Field<Vec<BodyWindow>> {
+    const ENDPOINT: UsageEndpoint = UsageEndpoint::DeepSeekBalance;
+    let root = root(body)?;
+    let available = root.bool("is_available")?;
+    let infos = root.required(
+        "balance_infos",
+        Expected::Array,
+        root.array("balance_infos")?,
+    )?;
+    let mut windows: Vec<BodyWindow> = Vec::new();
+    for item in infos.iter() {
+        let info = infos.object(item)?;
+        let currency = info.required("currency", Expected::Enum, info.string("currency")?)?;
+        let currency = currency.trim();
+        if !DEEPSEEK_CURRENCIES.contains(&currency) {
+            return Err(failure(
+                FieldClass::TypeMismatch,
+                info.at("currency"),
+                Expected::Enum,
+                Observed::UnknownValue,
+            ));
+        }
+        let total = info.required(
+            "total_balance",
+            Expected::String,
+            decimal_amount(&info, "total_balance")?,
+        )?;
+        // Read for their type only: the total is the balance that counts.
+        decimal_amount(&info, "granted_balance")?;
+        decimal_amount(&info, "topped_up_balance")?;
+        let scope = currency.to_ascii_lowercase();
+        if windows.iter().any(|window| window.scope == scope) {
+            // Two balances of one currency: not a shape DeepSeek documents,
+            // and which one counts is unknown.
+            return Err(info.out_of_range("currency"));
+        }
+        let exhausted = available == Some(false) || total <= 0.0;
+        windows.push(balance_window(
+            ENDPOINT,
+            scope.clone(),
+            "total_balance",
+            total,
+            &scope,
+            exhausted,
+        ));
+    }
+    Ok(windows)
+}
+
+/// The unit of a Kimi platform balance (`api.moonshot.ai`): the
+/// documentation states every balance in USD.
+pub const MOONSHOT_BALANCE_UNIT: &str = "usd";
+
+/// The Kimi body's variants.
+const MOONSHOT_VARIANTS: &[BodyVariant] = &[Variant {
+    id: BODY_VARIANT_V1,
+    recognise: moonshot_v1_recognise,
+    parse: moonshot_v1_parse,
+}];
+
+/// `v1`: an object whose `data` object has an `available_balance` member.
+fn moonshot_v1_recognise(body: &UsageBody) -> bool {
+    body.members()
+        .and_then(|members| members.get("data"))
+        .and_then(Value::as_object)
+        .is_some_and(|data| data.contains_key("available_balance"))
+}
+
+/// Parse a `GET /v1/users/me/balance` body. The body must be an object whose
+/// `data` object has `available_balance`.
+///
+/// One account-wide `credits` window labelled `available_balance` (cash plus
+/// vouchers) in [`MOONSHOT_BALANCE_UNIT`]: `limited` at or below 0, where
+/// the platform refuses inference, `ok` above. A `code` other than 0 or a
+/// `status` of `false` (an error envelope answered with HTTP 200), a
+/// missing or non-numeric `available_balance`, a negative `voucher_balance`
+/// (documented as never negative) or a non-numeric `cash_balance` (which
+/// may be negative: money owed) is drift.
+pub fn parse_moonshot_balance(body: &[u8]) -> Result<Vec<BodyWindow>, UsageBodyError> {
+    parse_usage_body(UsageEndpoint::MoonshotBalance, body, 0)
+}
+
+fn moonshot_v1_parse(body: &UsageBody) -> Field<Vec<BodyWindow>> {
+    const ENDPOINT: UsageEndpoint = UsageEndpoint::MoonshotBalance;
+    let root = root(body)?;
+    if root.number("code")?.is_some_and(|code| code != 0.0) {
+        return Err(root.out_of_range("code"));
+    }
+    if root.bool("status")? == Some(false) {
+        return Err(failure(
+            FieldClass::OutOfRange,
+            root.at("status"),
+            Expected::Bool,
+            Observed::OutOfRange,
+        ));
+    }
+    let data = root.required("data", Expected::Object, root.object("data")?)?;
+    let available = data.required(
+        "available_balance",
+        Expected::Number,
+        data.number("available_balance")?,
+    )?;
+    non_negative(&data, "voucher_balance")?;
+    data.number("cash_balance")?;
+    Ok(vec![balance_window(
+        ENDPOINT,
+        String::new(),
+        "available_balance",
+        available,
+        MOONSHOT_BALANCE_UNIT,
+        available <= 0.0,
+    )])
+}
+
+// ---------------------------------------------------------------------------
+// Z.ai /api/monitor/usage/quota/limit
+// ---------------------------------------------------------------------------
+
+/// The limit types the Z.ai parser reads: the Coding Plan's prompt or token
+/// quota (`TOKENS_LIMIT`), its points-based successor (`CREDIT_LIMIT`), and
+/// the MCP tool-call quota (`TIME_LIMIT`). Any other type is skipped, as
+/// CodexBar skips it (module docs).
+pub const ZAI_LIMIT_TYPES: &[&str] = &["TOKENS_LIMIT", "CREDIT_LIMIT", "TIME_LIMIT"];
+
+/// The `code`s of a successful Z.ai answer: CodexBar requires 200, a
+/// write-up of the same endpoint shows 0 (module docs).
+const ZAI_SUCCESS_CODES: &[f64] = &[0.0, 200.0];
+
+/// Minutes per Z.ai `unit` code (CodexBar's `multipliers`: 1 day, 3 hour,
+/// 5 minute, 6 week).
+fn zai_unit_minutes(unit: i64) -> Option<i64> {
+    match unit {
+        1 => Some(1_440),
+        3 => Some(60),
+        5 => Some(1),
+        6 => Some(10_080),
+        _ => None,
+    }
+}
+
+/// How far after the observing clock a five-hour reset may lie: five hours
+/// and one minute of clock skew. A later one cannot be this window's (CodexBar
+/// omits it rather than guess a time-zone correction), so it is not stored.
+const ZAI_FIVE_HOUR_RESET_SLACK_MS: i64 = (FIVE_HOURS_SECONDS + 60) * 1_000;
+
+/// The Z.ai body's variants.
+const ZAI_VARIANTS: &[BodyVariant] = &[Variant {
+    id: BODY_VARIANT_V1,
+    recognise: zai_v1_recognise,
+    parse: zai_v1_parse,
+}];
+
+/// `v1`: an object whose `data` object has a `limits` array.
+fn zai_v1_recognise(body: &UsageBody) -> bool {
+    body.members()
+        .and_then(|members| members.get("data"))
+        .and_then(Value::as_object)
+        .and_then(|data| data.get("limits"))
+        .is_some_and(Value::is_array)
+}
+
+/// An integer at `key` (a JSON number with no fraction).
+fn integer(object: &Object<'_>, key: &'static str) -> Field<Option<i64>> {
+    match object.number(key)? {
+        None => Ok(None),
+        Some(number) if number.fract() == 0.0 && number.abs() < 9.0e15 => Ok(Some(number as i64)),
+        Some(_) => Err(object.unparseable(key, Expected::Number)),
+    }
+}
+
+/// Parse a `GET /api/monitor/usage/quota/limit` body observed at `now_ms`.
+/// The body must be an object whose `data` object has a `limits` array; a
+/// `success` of `false` or a `code` other than 0 or 200 is an error envelope
+/// and drift.
+///
+/// Each `limits[]` entry of a type in [`ZAI_LIMIT_TYPES`] needs `type`,
+/// integer `unit` and `number` (the window is `number` × `unit`,
+/// [`zai_unit_minutes`]) and a `percentage`:
+///
+/// * a `TOKENS_LIMIT` or `CREDIT_LIMIT` of five hours is `rolling_5h`, of one
+///   week (or seven days) `weekly`, of one day `daily`, each account-wide;
+///   any other length is `other`, scoped `<minutes>m`;
+/// * a `TIME_LIMIT` (the MCP tool-call quota, whose period CodexBar reads
+///   from an ad-hoc marker) is `other`, scoped `mcp`, in `requests`, with no length.
+///
+/// The used share is `currentValue` (or `usage - remaining`) of `usage` when
+/// `usage` is positive, else `percentage`; the status follows it. The reset
+/// is `nextResetTime` (epoch milliseconds), except a five-hour reset more
+/// than five hours and a minute ahead, which is dropped. Two entries giving
+/// one window, an unknown `unit`, a non-positive `number`, a share outside
+/// `[0, 150]` % or a negative count is drift.
+pub fn parse_zai_quota_limit(body: &[u8], now_ms: i64) -> Result<Vec<BodyWindow>, UsageBodyError> {
+    parse_usage_body(UsageEndpoint::ZaiQuotaLimit, body, now_ms)
+}
+
+fn zai_v1_parse(body: &UsageBody) -> Field<Vec<BodyWindow>> {
+    const ENDPOINT: UsageEndpoint = UsageEndpoint::ZaiQuotaLimit;
+    let now_ms = body.now_ms;
+    let root = root(body)?;
+    if root.bool("success")? == Some(false) {
+        return Err(failure(
+            FieldClass::OutOfRange,
+            root.at("success"),
+            Expected::Bool,
+            Observed::OutOfRange,
+        ));
+    }
+    if root.number("code")?.is_some_and(|code| !ZAI_SUCCESS_CODES.contains(&code)) {
+        return Err(root.out_of_range("code"));
+    }
+    let data = root.required("data", Expected::Object, root.object("data")?)?;
+    let limits = data.required("limits", Expected::Array, data.array("limits")?)?;
+    let mut windows: Vec<BodyWindow> = Vec::new();
+    for item in limits.iter() {
+        let limit = limits.object(item)?;
+        let kind_name = limit.required("type", Expected::String, limit.string("type")?)?;
+        if !ZAI_LIMIT_TYPES.contains(&kind_name) {
+            continue;
+        }
+        let unit = limit.required("unit", Expected::Number, integer(&limit, "unit")?)?;
+        let number = limit.required("number", Expected::Number, integer(&limit, "number")?)?;
+        let unit_minutes = zai_unit_minutes(unit).ok_or_else(|| limit.out_of_range("unit"))?;
+        if number <= 0 {
+            return Err(limit.out_of_range("number"));
+        }
+        let minutes =
+            number.checked_mul(unit_minutes).ok_or_else(|| limit.out_of_range("number"))?;
+        let percentage = limit.required(
+            "percentage",
+            Expected::Number,
+            limit.used_percent("percentage")?,
+        )?;
+        let total = non_negative(&limit, "usage")?;
+        let current = non_negative(&limit, "currentValue")?;
+        let remaining = non_negative(&limit, "remaining")?;
+        let reset = limit.reset_time("nextResetTime")?;
+        // `usageDetails` (per-model MCP use) is read for its type only.
+        limit.array("usageDetails")?;
+
+        let used = match (total, current, remaining) {
+            (Some(total), Some(current), _) if total > 0.0 => Some(current),
+            (Some(total), None, Some(remaining)) if total > 0.0 => {
+                Some((total - remaining).max(0.0))
+            }
+            _ => None,
+        };
+        let used_percent = match (used, total) {
+            (Some(used), Some(total)) => {
+                let share = used / total * 100.0;
+                if share > BODY_USED_PERCENT_MAX {
+                    return Err(limit.out_of_range("currentValue"));
+                }
+                share
+            }
+            _ => percentage,
+        };
+
+        let (window_kind, scope, unit_name) = if kind_name == "TIME_LIMIT" {
+            (WindowKind::Other, "mcp".to_string(), "requests")
+        } else {
+            let unit_name = if kind_name == "CREDIT_LIMIT" {
+                "credits"
+            } else {
+                "tokens"
+            };
+            match minutes {
+                300 => (WindowKind::Rolling5h, String::new(), unit_name),
+                10_080 => (WindowKind::Weekly, String::new(), unit_name),
+                1_440 => (WindowKind::Daily, String::new(), unit_name),
+                other => (WindowKind::Other, format!("{other}m"), unit_name),
+            }
+        };
+        if windows
+            .iter()
+            .any(|window| window.window_kind == window_kind && window.scope == scope)
+        {
+            // Two entries for one window: which one counts is unknown.
+            return Err(limit.out_of_range("unit"));
+        }
+        let reset_at_ms = reset.filter(|reset| {
+            window_kind != WindowKind::Rolling5h || *reset <= now_ms + ZAI_FIVE_HOUR_RESET_SLACK_MS
+        });
+        let is_mcp = kind_name == "TIME_LIMIT";
+        windows.push(BodyWindow {
+            endpoint: ENDPOINT,
+            window_kind,
+            scope,
+            label: Some(kind_name.to_ascii_lowercase()),
+            used_percent: Some(used_percent),
+            used,
+            limit_value: total.filter(|total| *total > 0.0),
+            unit: Some(unit_name.to_string()),
+            status: status_from_used_percent(Some(used_percent)),
+            reset_at_ms,
+            reset_basis: ResetBasis::Absolute,
+            // The MCP quota's `unit` and `number` are a marker, not its period
+            // (CodexBar reads `unit` 5, `number` 1 as monthly), so it states none.
+            window_seconds: (!is_mcp).then(|| minutes.checked_mul(60)).flatten(),
+        });
+    }
+    Ok(windows)
+}
+
+/// The members a Z.ai body may name its plan in, in CodexBar's order.
+const ZAI_PLAN_MEMBERS: &[&str] = &["planName", "plan", "plan_type", "packageName", "level"];
+
+/// The plan a `GET /api/monitor/usage/quota/limit` body names (the first of
+/// `data.planName`, `plan`, `plan_type`, `packageName`, `level` that is a
+/// non-empty string), trimmed and lowercased; `None` when the body is not
+/// JSON or names none. The caller decides whether it is a plausible plan
+/// name (`crate::api_collectors::plan_tier_name`).
+pub fn parse_zai_plan(body: &[u8]) -> Option<String> {
+    let value: Value = serde_json::from_slice(body).ok()?;
+    let data = value.get("data")?;
+    ZAI_PLAN_MEMBERS.iter().find_map(|member| {
+        let plan = data.get(*member)?.as_str()?.trim();
+        (!plan.is_empty()).then(|| plan.to_ascii_lowercase())
+    })
 }
 
 #[cfg(test)]

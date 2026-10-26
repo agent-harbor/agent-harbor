@@ -86,7 +86,7 @@ pub enum SourceState {
     Built,
     /// Not implemented yet; the milestone that brings it.
     Planned {
-        /// The milestone id (`AL20`).
+        /// The milestone id (`AL20` was the last one with planned sources).
         milestone: &'static str,
     },
 }
@@ -316,10 +316,8 @@ const fn for_kinds(mut decision: SourceDecision, kinds: KindRule) -> SourceDecis
     decision
 }
 
-const fn planned(mut decision: SourceDecision, milestone: &'static str) -> SourceDecision {
-    decision.state = SourceState::Planned { milestone };
-    decision
-}
+// No source is planned since AL20 built the last planned collectors; a
+// future one sets `state: SourceState::Planned { milestone }` on its entry.
 
 /// The requirements of every agent-output source (AL19b).
 const AGENT_OUTPUT: &[Requirement] = &[Requirement::DaemonSession];
@@ -537,26 +535,33 @@ pub const PROVIDERS: &[ProviderCoverage] = &[
             source(ProviderApi, "openrouter.key", C, &[]),
         ],
     },
+    // Milestone AL20. Each provider's accounts are OpenCode's (its
+    // `deepseek`, `moonshotai` and `zai-coding-plan` keys). No agent here is
+    // known to call these endpoints itself, and the proxy attributes no
+    // OpenCode body to a provider (`SourceDecision::serves`), so each
+    // `proxy_body` source serves no account today (as OpenRouter's). The
+    // balance endpoints are documented; Z.ai's quota endpoint is the
+    // community's reading until AL20's live step.
     ProviderCoverage {
         provider: LimitProvider::DeepSeek,
-        sources: &[planned(
+        sources: &[
+            source(ProxyBody, "deepseek.balance", U, &[AgentOwnUsageCall]),
             source(ProviderApi, "deepseek.balance", C, &[]),
-            "AL20",
-        )],
+        ],
     },
     ProviderCoverage {
         provider: LimitProvider::Moonshot,
-        sources: &[planned(
+        sources: &[
+            source(ProxyBody, "moonshot.balance", U, &[AgentOwnUsageCall]),
             source(ProviderApi, "moonshot.balance", C, &[]),
-            "AL20",
-        )],
+        ],
     },
     ProviderCoverage {
         provider: LimitProvider::Zai,
-        sources: &[planned(
+        sources: &[
+            source(ProxyBody, "zai.quota_limit", U, &[AgentOwnUsageCall]),
             source(ProviderApi, "zai.quota_limit", U, &[]),
-            "AL20",
-        )],
+        ],
     },
     ProviderCoverage {
         provider: LimitProvider::Qwen,
@@ -595,6 +600,10 @@ pub const AGENTS: &[AgentCoverage] = &[
         providers: &[
             LimitProvider::OpenRouter,
             LimitProvider::GithubCopilot,
+            // Milestone AL20: its DeepSeek, Kimi and Z.ai provider keys.
+            LimitProvider::DeepSeek,
+            LimitProvider::Moonshot,
+            LimitProvider::Zai,
             LimitProvider::AnthropicApi,
             LimitProvider::OpenAiApi,
             LimitProvider::GoogleApi,
@@ -713,8 +722,9 @@ mod tests {
 
     use super::*;
     use crate::api_collectors::{
-        AnthropicOauthUsageCollector, ChatgptWhamUsageCollector, GithubCopilotUserCollector,
-        GoogleCodeAssistQuotaCollector, OpenRouterKeyCollector,
+        AnthropicOauthUsageCollector, ChatgptWhamUsageCollector, DeepSeekBalanceCollector,
+        GithubCopilotUserCollector, GoogleCodeAssistQuotaCollector, MoonshotBalanceCollector,
+        OpenRouterKeyCollector, ZaiQuotaLimitCollector,
     };
     use crate::bodies::UsageEndpoint;
     use crate::browser_pages::BrowserService;
@@ -825,7 +835,8 @@ mod tests {
 
     /// The decisions the operator reads in the spec's coverage table,
     /// pinned: the Claude setup-token gap, Grok's browser candidate, the
-    /// AL20 providers as planned, Copilot and OpenRouter as built.
+    /// AL20 providers as built through OpenCode (none left planned),
+    /// Copilot and OpenRouter as built.
     #[test]
     fn the_coverage_table_states_the_known_gaps() {
         let sources = |agent, shape, kind| -> Vec<(CoverageSource, &'static str, SourceState)> {
@@ -936,21 +947,56 @@ mod tests {
             reason(AgentSoftware::AntiGravity, None, None),
             LimitSourceDecision::NoLimitSource(NoSourceReason::NoSourceForThisAccount)
         );
-        for provider in [
-            LimitProvider::DeepSeek,
-            LimitProvider::Moonshot,
-            LimitProvider::Zai,
+        // Milestone AL20: DeepSeek, Kimi and Z.ai are built, not planned, and
+        // reach the registry through OpenCode's provider keys: the provider
+        // API only (the proxy attributes no OpenCode body). No source of any
+        // provider is still planned.
+        for (family, provider, surface) in [
+            (
+                CredentialFamily::DeepSeek,
+                LimitProvider::DeepSeek,
+                "deepseek.balance",
+            ),
+            (
+                CredentialFamily::Moonshot,
+                LimitProvider::Moonshot,
+                "moonshot.balance",
+            ),
+            (CredentialFamily::Zai, LimitProvider::Zai, "zai.quota_limit"),
         ] {
             let entry = provider_coverage(provider).expect("listed");
             assert!(!entry.sources.is_empty());
             assert!(
-                entry
-                    .sources
-                    .iter()
-                    .all(|source| source.state == SourceState::Planned { milestone: "AL20" }),
+                entry.sources.iter().all(SourceDecision::is_built),
+                "{provider}"
+            );
+            let key = Some(CredentialShape {
+                family,
+                auth: CredentialAuth::ApiKey,
+            });
+            assert_eq!(
+                sources(
+                    AgentSoftware::Opencode,
+                    key,
+                    Some(CredentialKindFact::StaticKey)
+                ),
+                vec![(ProviderApi, surface, BUILT)],
+                "{provider}"
+            );
+            // Another agent's credential of the family names no provider.
+            assert_eq!(
+                reason(AgentSoftware::Goose, key, None),
+                LimitSourceDecision::NoLimitSource(NoSourceReason::ProviderReportsNone),
                 "{provider}"
             );
         }
+        assert!(
+            PROVIDERS
+                .iter()
+                .flat_map(|entry| entry.sources.iter())
+                .all(SourceDecision::is_built),
+            "no planned source is left"
+        );
         // Antigravity, a Gemini API key, Qwen and the cloud agents have none.
         for (agent, shape) in [
             (AgentSoftware::AntiGravity, None),
@@ -1019,6 +1065,9 @@ mod tests {
             Box::new(GoogleCodeAssistQuotaCollector::new()),
             Box::new(GithubCopilotUserCollector::new()),
             Box::new(OpenRouterKeyCollector::new()),
+            Box::new(DeepSeekBalanceCollector::new()),
+            Box::new(MoonshotBalanceCollector::new()),
+            Box::new(ZaiQuotaLimitCollector::new()),
         ];
         // The setup-token probe (AL25) is its own rank.
         let probe = crate::probe::AnthropicUnifiedProbeCollector::new();

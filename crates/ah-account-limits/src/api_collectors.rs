@@ -38,6 +38,22 @@
 //! `openrouter` (OpenCode or Goose with an OpenRouter key). A static key has
 //! no refresh at all.
 //!
+//! * [`DeepSeekBalanceCollector`], `deepseek.balance` (`GET
+//!   https://api.deepseek.com/user/balance`), [`MoonshotBalanceCollector`],
+//!   `moonshot.balance` (`GET https://api.moonshot.ai/v1/users/me/balance`)
+//!   and [`ZaiQuotaLimitCollector`], `zai.quota_limit` (`GET
+//!   https://api.z.ai/api/monitor/usage/quota/limit`, unconfirmed on the
+//!   wire): milestone AL20.
+//!
+//! **Which DeepSeek, Kimi and Z.ai credentials.** An account of limit
+//! provider `deepseek`, `moonshot` or `zai` whose stored credential presents
+//! the provider's static API key as a bearer: an OpenCode account's
+//! `deepseek`, `moonshotai` or `zai-coding-plan` (or `zai`) key
+//! (`account_ref_for` in `ah-credentials`). Each call reads a balance or a
+//! quota, never a model, so no collection spends quota (AL-AREQ11). A key of
+//! the providers' China platforms (`api.moonshot.cn`, `open.bigmodel.cn`)
+//! is not read: those are separate accounts on other origins.
+//!
 //! Each reuses the body parser the proxy's passive recorder uses for the
 //! same endpoint ([`crate::bodies`], milestone AL8).
 //!
@@ -134,7 +150,7 @@ use serde_json::{Map, Value, json};
 
 use crate::bodies::{
     BodyWindow, UsageBodyError, UsageEndpoint, parse_chatgpt_wham_plan_type, parse_copilot_plan,
-    read_load_code_assist,
+    parse_zai_plan, read_load_code_assist,
 };
 use ah_breakage_report::ErrorClass;
 
@@ -197,6 +213,9 @@ pub const BASE_URL_OVERRIDE_ENVS: &[&str] = &[
     CODE_ASSIST_BASE_URL_OVERRIDE_ENV,
     GITHUB_BASE_URL_OVERRIDE_ENV,
     OPENROUTER_BASE_URL_OVERRIDE_ENV,
+    DEEPSEEK_BASE_URL_OVERRIDE_ENV,
+    MOONSHOT_BASE_URL_OVERRIDE_ENV,
+    ZAI_BASE_URL_OVERRIDE_ENV,
 ];
 
 /// The `github_copilot.copilot_internal_user` collector id.
@@ -1208,6 +1227,330 @@ impl AccountLimitCollector for OpenRouterKeyCollector {
     }
 }
 
+// ---------------------------------------------------------------------------
+// deepseek.balance, moonshot.balance and zai.quota_limit (milestone AL20)
+// ---------------------------------------------------------------------------
+
+/// What one static-key `GET` collection read: the recognised variant, the
+/// windows and the body (for a plan the body names), with the provider's
+/// throttling hint.
+struct KeyedGet {
+    variant: &'static str,
+    windows: Vec<BodyWindow>,
+    body: Vec<u8>,
+    retry_after: Option<Duration>,
+}
+
+/// The collection the three AL20 collectors share: refuse an account of
+/// another provider or without a bearer (`Unsupported`, no request), make no
+/// request with an expired credential, then `GET endpoint` with
+/// `client_headers` and the account's own headers, and read the body
+/// through the endpoint's variants. A static key has nothing to refresh, so
+/// nothing here could mint or refresh a credential.
+async fn keyed_get(
+    http: &CollectorHttp,
+    endpoint: UsageEndpoint,
+    client_headers: &[(&str, &str)],
+    account: &AccountRef,
+    ctx: &CollectContext,
+) -> Result<KeyedGet, CollectError> {
+    if !serves_bearer_of(endpoint.limit_provider(), account) {
+        return Err(CollectError::Unsupported);
+    }
+    if account.access_expired(ctx.now_ms) {
+        return Err(CollectError::CredentialExpiredAwaitingAgentRefresh);
+    }
+    let request = http.request(
+        reqwest::Method::GET,
+        endpoint.path(),
+        client_headers,
+        account,
+    );
+    let answer = send(request, endpoint.surface(), ctx.now_ms).await?;
+    let (variant, windows) =
+        endpoint.read(&answer.body, ctx.now_ms).map_err(|error| body_drift(&error))?;
+    Ok(KeyedGet {
+        variant,
+        windows,
+        body: answer.body,
+        retry_after: answer.retry_after,
+    })
+}
+
+/// Whether `account` is of `provider` and presents a bearer.
+fn serves_bearer_of(provider: LimitProvider, account: &AccountRef) -> bool {
+    account.limit_provider == provider && account.headers.get("authorization").is_some()
+}
+
+/// The `deepseek.balance` collector id.
+pub const DEEPSEEK_BALANCE: CollectorId = CollectorId("deepseek.balance");
+
+/// The `moonshot.balance` collector id.
+pub const MOONSHOT_BALANCE: CollectorId = CollectorId("moonshot.balance");
+
+/// The `zai.quota_limit` collector id.
+pub const ZAI_QUOTA_LIMIT: CollectorId = CollectorId("zai.quota_limit");
+
+/// The DeepSeek API origin (<https://api-docs.deepseek.com/>: base URL
+/// `https://api.deepseek.com`, which also serves `/user/balance`).
+pub const DEEPSEEK_BASE_URL: &str = "https://api.deepseek.com";
+
+/// The Kimi platform's international API origin
+/// (<https://platform.kimi.ai/docs/api/balance>).
+pub const MOONSHOT_BASE_URL: &str = "https://api.moonshot.ai";
+
+/// The Z.ai API origin (its OpenAI-compatible API is under
+/// `/api/paas/v4`, the Coding Plan's under `/api/coding/paas/v4`; the quota
+/// endpoint is `/api/monitor/usage/quota/limit` on the same origin,
+/// unconfirmed: [`crate::bodies`]).
+pub const ZAI_BASE_URL: &str = "https://api.z.ai";
+
+/// [`ANTHROPIC_BASE_URL_OVERRIDE_ENV`]'s counterpart for the DeepSeek
+/// collector ([`DeepSeekBalanceCollector::for_daemon`]), with the same
+/// `test-support` and loopback restrictions.
+pub const DEEPSEEK_BASE_URL_OVERRIDE_ENV: &str = "AH_ACCOUNT_LIMITS_TEST_DEEPSEEK_BASE_URL";
+
+/// [`ANTHROPIC_BASE_URL_OVERRIDE_ENV`]'s counterpart for the Kimi collector
+/// ([`MoonshotBalanceCollector::for_daemon`]), with the same `test-support`
+/// and loopback restrictions.
+pub const MOONSHOT_BASE_URL_OVERRIDE_ENV: &str = "AH_ACCOUNT_LIMITS_TEST_MOONSHOT_BASE_URL";
+
+/// [`ANTHROPIC_BASE_URL_OVERRIDE_ENV`]'s counterpart for the Z.ai collector
+/// ([`ZaiQuotaLimitCollector::for_daemon`]), with the same `test-support`
+/// and loopback restrictions.
+pub const ZAI_BASE_URL_OVERRIDE_ENV: &str = "AH_ACCOUNT_LIMITS_TEST_ZAI_BASE_URL";
+
+/// The fixed, non-secret headers of `GET /user/balance`: DeepSeek's
+/// documented request sends `Accept: application/json` and the key as
+/// `Authorization: Bearer` (<https://api-docs.deepseek.com/api/get-user-balance>).
+pub const DEEPSEEK_BALANCE_CLIENT_HEADERS: &[(&str, &str)] = &[("accept", "application/json")];
+
+/// The fixed, non-secret headers of `GET /v1/users/me/balance`: the Kimi
+/// platform's documented request sends the key as `Authorization: Bearer`
+/// alone (<https://platform.kimi.ai/docs/api/balance>); `accept` names the
+/// only body the parser reads.
+pub const MOONSHOT_BALANCE_CLIENT_HEADERS: &[(&str, &str)] = &[("accept", "application/json")];
+
+/// The fixed, non-secret headers of `GET /api/monitor/usage/quota/limit`, as
+/// CodexBar sends them (`accept: application/json` and the key as
+/// `authorization: Bearer`; `docs/zai.md` in
+/// <https://github.com/steipete/CodexBar>). Another community plugin sends
+/// the bare key as `Authorization`; the bearer form is CodexBar's, which
+/// says it was checked against the live service, and is **unconfirmed**
+/// here until AL20's live step.
+pub const ZAI_QUOTA_LIMIT_CLIENT_HEADERS: &[(&str, &str)] = &[("accept", "application/json")];
+
+/// `GET /user/balance` with the account's DeepSeek API key (the documented
+/// balance call), parsed by [`crate::bodies::parse_deepseek_balance`]: one
+/// `credits` window per currency, in that currency (`cny` or `usd`).
+#[derive(Debug, Clone)]
+pub struct DeepSeekBalanceCollector {
+    http: CollectorHttp,
+}
+
+/// `GET /v1/users/me/balance` with the account's Kimi platform API key (the
+/// documented balance call), parsed by
+/// [`crate::bodies::parse_moonshot_balance`]: one `credits` window in `usd`.
+#[derive(Debug, Clone)]
+pub struct MoonshotBalanceCollector {
+    http: CollectorHttp,
+}
+
+/// `GET /api/monitor/usage/quota/limit` with the account's Z.ai Coding Plan
+/// key (the call the community CodexBar makes, and the one BigModel's usage
+/// page makes on its China origin; unconfirmed on the wire), parsed by
+/// [`crate::bodies::parse_zai_quota_limit`]: the plan's `rolling_5h` and
+/// `weekly` windows and its MCP quota; the plan the body names is the plan
+/// tier.
+#[derive(Debug, Clone)]
+pub struct ZaiQuotaLimitCollector {
+    http: CollectorHttp,
+}
+
+/// The constructors every AL20 collector has: against the provider's
+/// origin, against a fixture, and the daemon's (an override only in a
+/// `test-support` build, and only for a loopback URL; [`daemon_base_url`]).
+macro_rules! keyed_collector_constructors {
+    ($collector:ident, $origin:expr, $override_env:expr) => {
+        impl $collector {
+            /// The collector against the provider's origin.
+            pub fn new() -> Self {
+                Self::with_base_url($origin)
+            }
+
+            /// The collector against `base_url` (a test fixture).
+            pub fn with_base_url(base_url: &str) -> Self {
+                Self {
+                    http: CollectorHttp::new(base_url),
+                }
+            }
+
+            /// The collector the daemon runs: against the provider's origin.
+            /// Only a `test-support` build honours its base-URL override, and
+            /// only for a loopback URL ([`daemon_base_url`]).
+            pub fn for_daemon() -> Self {
+                Self::with_base_url(&daemon_base_url($override_env, $origin))
+            }
+        }
+
+        impl Default for $collector {
+            fn default() -> Self {
+                Self::new()
+            }
+        }
+    };
+}
+
+keyed_collector_constructors!(
+    DeepSeekBalanceCollector,
+    DEEPSEEK_BASE_URL,
+    DEEPSEEK_BASE_URL_OVERRIDE_ENV
+);
+keyed_collector_constructors!(
+    MoonshotBalanceCollector,
+    MOONSHOT_BASE_URL,
+    MOONSHOT_BASE_URL_OVERRIDE_ENV
+);
+keyed_collector_constructors!(
+    ZaiQuotaLimitCollector,
+    ZAI_BASE_URL,
+    ZAI_BASE_URL_OVERRIDE_ENV
+);
+
+#[async_trait]
+impl AccountLimitCollector for DeepSeekBalanceCollector {
+    fn id(&self) -> CollectorId {
+        DEEPSEEK_BALANCE
+    }
+
+    fn rank(&self) -> CollectorRank {
+        CollectorRank::ProviderApi
+    }
+
+    /// An account whose stored credential is a DeepSeek API key (limit
+    /// provider `deepseek`: an OpenCode `deepseek` key) presented as a
+    /// bearer.
+    fn supports(&self, account: &AccountRef) -> bool {
+        serves_bearer_of(LimitProvider::DeepSeek, account)
+    }
+
+    fn host(&self, _account: &AccountRef) -> String {
+        self.http.host()
+    }
+
+    // DeepSeek sends no limit headers the proxy records, so
+    // `expected_windows` stays empty.
+
+    async fn collect(
+        &self,
+        account: &AccountRef,
+        ctx: &CollectContext,
+    ) -> Result<CollectedLimits, CollectError> {
+        let read = keyed_get(
+            &self.http,
+            UsageEndpoint::DeepSeekBalance,
+            DEEPSEEK_BALANCE_CLIENT_HEADERS,
+            account,
+            ctx,
+        )
+        .await?;
+        Ok(CollectedLimits {
+            windows: observations(read.windows, account, ctx),
+            // A balance names no plan.
+            facts: None,
+            retry_after: read.retry_after,
+            variant: Some(read.variant),
+        })
+    }
+}
+
+#[async_trait]
+impl AccountLimitCollector for MoonshotBalanceCollector {
+    fn id(&self) -> CollectorId {
+        MOONSHOT_BALANCE
+    }
+
+    fn rank(&self) -> CollectorRank {
+        CollectorRank::ProviderApi
+    }
+
+    /// An account whose stored credential is a Kimi platform API key (limit
+    /// provider `moonshot`: an OpenCode `moonshotai` key) presented as a
+    /// bearer.
+    fn supports(&self, account: &AccountRef) -> bool {
+        serves_bearer_of(LimitProvider::Moonshot, account)
+    }
+
+    fn host(&self, _account: &AccountRef) -> String {
+        self.http.host()
+    }
+
+    async fn collect(
+        &self,
+        account: &AccountRef,
+        ctx: &CollectContext,
+    ) -> Result<CollectedLimits, CollectError> {
+        let read = keyed_get(
+            &self.http,
+            UsageEndpoint::MoonshotBalance,
+            MOONSHOT_BALANCE_CLIENT_HEADERS,
+            account,
+            ctx,
+        )
+        .await?;
+        Ok(CollectedLimits {
+            windows: observations(read.windows, account, ctx),
+            facts: None,
+            retry_after: read.retry_after,
+            variant: Some(read.variant),
+        })
+    }
+}
+
+#[async_trait]
+impl AccountLimitCollector for ZaiQuotaLimitCollector {
+    fn id(&self) -> CollectorId {
+        ZAI_QUOTA_LIMIT
+    }
+
+    fn rank(&self) -> CollectorRank {
+        CollectorRank::ProviderApi
+    }
+
+    /// An account whose stored credential is a Z.ai key (limit provider
+    /// `zai`: an OpenCode `zai-coding-plan` or `zai` key) presented as a
+    /// bearer.
+    fn supports(&self, account: &AccountRef) -> bool {
+        serves_bearer_of(LimitProvider::Zai, account)
+    }
+
+    fn host(&self, _account: &AccountRef) -> String {
+        self.http.host()
+    }
+
+    async fn collect(
+        &self,
+        account: &AccountRef,
+        ctx: &CollectContext,
+    ) -> Result<CollectedLimits, CollectError> {
+        let read = keyed_get(
+            &self.http,
+            UsageEndpoint::ZaiQuotaLimit,
+            ZAI_QUOTA_LIMIT_CLIENT_HEADERS,
+            account,
+            ctx,
+        )
+        .await?;
+        let plan = parse_zai_plan(&read.body).and_then(|plan| plan_tier_name(&plan));
+        Ok(CollectedLimits {
+            windows: observations(read.windows, account, ctx),
+            facts: plan.map(|plan| plan_facts(account, ctx, plan)),
+            retry_after: read.retry_after,
+            variant: Some(read.variant),
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1228,7 +1571,7 @@ mod tests {
     }
 
     /// Each collector's base-URL override, with the origin it replaces.
-    fn daemon_collectors() -> [(&'static str, &'static str, String); 5] {
+    fn daemon_collectors() -> [(&'static str, &'static str, String); 8] {
         [
             (
                 ANTHROPIC_BASE_URL_OVERRIDE_ENV,
@@ -1254,6 +1597,21 @@ mod tests {
                 OPENROUTER_BASE_URL_OVERRIDE_ENV,
                 OPENROUTER_BASE_URL,
                 OpenRouterKeyCollector::for_daemon().http.base_url,
+            ),
+            (
+                DEEPSEEK_BASE_URL_OVERRIDE_ENV,
+                DEEPSEEK_BASE_URL,
+                DeepSeekBalanceCollector::for_daemon().http.base_url,
+            ),
+            (
+                MOONSHOT_BASE_URL_OVERRIDE_ENV,
+                MOONSHOT_BASE_URL,
+                MoonshotBalanceCollector::for_daemon().http.base_url,
+            ),
+            (
+                ZAI_BASE_URL_OVERRIDE_ENV,
+                ZAI_BASE_URL,
+                ZaiQuotaLimitCollector::for_daemon().http.base_url,
             ),
         ]
     }

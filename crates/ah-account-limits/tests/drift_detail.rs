@@ -54,6 +54,15 @@ fn fixture(endpoint: UsageEndpoint) -> Value {
         UsageEndpoint::OpenRouterKey => {
             include_str!("fixtures/usage_bodies/openrouter.key/v1.json")
         }
+        UsageEndpoint::DeepSeekBalance => {
+            include_str!("fixtures/usage_bodies/deepseek.balance/v1.json")
+        }
+        UsageEndpoint::MoonshotBalance => {
+            include_str!("fixtures/usage_bodies/moonshot.balance/v1.json")
+        }
+        UsageEndpoint::ZaiQuotaLimit => {
+            include_str!("fixtures/usage_bodies/zai.quota_limit/v1.json")
+        }
     };
     let mut body: Value = serde_json::from_str(text).expect("fixture JSON");
     // The markers: an unexpected member with identifying values, beside the
@@ -217,6 +226,65 @@ fn test_al22_body_parsers_report_drift_detail() {
             |body| set(body, "/buckets/1/remainingFraction", json!(1.5)),
             ErrorClass::ValueOutOfRange,
             "buckets[].remainingFraction",
+            Expected::Number,
+            Observed::OutOfRange,
+        ),
+        // DeepSeek (milestone AL20): a balance that is no decimal, and a
+        // currency DeepSeek does not document.
+        (
+            UsageEndpoint::DeepSeekBalance,
+            |body| {
+                set(
+                    body,
+                    "/balance_infos/0/total_balance",
+                    json!("Acme Marker Org"),
+                )
+            },
+            ErrorClass::TypeMismatch,
+            "balance_infos[].total_balance",
+            Expected::String,
+            Observed::Unparseable,
+        ),
+        (
+            UsageEndpoint::DeepSeekBalance,
+            |body| set(body, "/balance_infos/1/currency", json!("EUR")),
+            ErrorClass::TypeMismatch,
+            "balance_infos[].currency",
+            Expected::Enum,
+            Observed::UnknownValue,
+        ),
+        // Kimi.
+        (
+            UsageEndpoint::MoonshotBalance,
+            |body| set(body, "/data/available_balance", json!("49.5 USD")),
+            ErrorClass::TypeMismatch,
+            "data.available_balance",
+            Expected::Number,
+            Observed::String,
+        ),
+        (
+            UsageEndpoint::MoonshotBalance,
+            |body| set(body, "/code", json!(401)),
+            ErrorClass::ValueOutOfRange,
+            "code",
+            Expected::Number,
+            Observed::OutOfRange,
+        ),
+        // Z.ai: a camel-case member, and a window length code it does not
+        // know.
+        (
+            UsageEndpoint::ZaiQuotaLimit,
+            |body| set(body, "/data/limits/1/currentValue", json!("73.456789")),
+            ErrorClass::TypeMismatch,
+            "data.limits[].currentValue",
+            Expected::Number,
+            Observed::String,
+        ),
+        (
+            UsageEndpoint::ZaiQuotaLimit,
+            |body| set(body, "/data/limits/0/unit", json!(9)),
+            ErrorClass::ValueOutOfRange,
+            "data.limits[].unit",
             Expected::Number,
             Observed::OutOfRange,
         ),

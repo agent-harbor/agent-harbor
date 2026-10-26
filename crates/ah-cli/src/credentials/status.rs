@@ -1442,6 +1442,16 @@ fn no_refresh_source(account: Option<&AccountLimits>) -> &'static str {
         ("openrouter", _) => {
             "no refresh source: this account's stored credential presents no OpenRouter key"
         }
+        // Milestone AL20: the same for the DeepSeek, Kimi and Z.ai
+        // collectors (OpenCode's provider keys).
+        ("deepseek", _) => {
+            "no refresh source: this account's stored credential presents no DeepSeek key"
+        }
+        ("moonshot", _) => {
+            "no refresh source: this account's stored credential presents no Kimi (Moonshot) \
+             key"
+        }
+        ("zai", _) => "no refresh source: this account's stored credential presents no Z.ai key",
         _ => "no refresh source yet for this account",
     }
 }
@@ -2782,6 +2792,9 @@ mod tests {
         assert!(phrase("claude", "anthropic").contains("user:profile"));
         assert!(phrase("copilot", "github-copilot").contains("presents no GitHub token"));
         assert!(phrase("opencode", "openrouter").contains("presents no OpenRouter key"));
+        assert!(phrase("opencode", "deepseek").contains("presents no DeepSeek key"));
+        assert!(phrase("opencode", "moonshot").contains("presents no Kimi (Moonshot) key"));
+        assert!(phrase("opencode", "zai").contains("presents no Z.ai key"));
         assert_eq!(
             phrase("cursor", "cursor"),
             "no refresh source yet for this account"
