@@ -1065,15 +1065,21 @@ impl LimitServer {
     }
 }
 
-/// A provider simulator answering every request with the unified headers of
-/// the 5-hour window at the utilization `utilization` holds (a fraction).
-async fn unified_provider(dir: &Path, utilization: Arc<std::sync::Mutex<String>>) -> ProviderSim {
+/// A provider simulator answering every request with the status `status`
+/// holds and the unified headers of the 5-hour window at the utilization
+/// `utilization` holds (a fraction).
+async fn unified_provider(
+    dir: &Path,
+    utilization: Arc<std::sync::Mutex<String>>,
+    status: Arc<std::sync::atomic::AtomicU16>,
+) -> ProviderSim {
     ProviderSim::start_with(
         dir,
         Arc::new(move |_: &ObservedRequest| {
             let used = utilization.lock().unwrap_or_else(|poison| poison.into_inner()).clone();
             let reset = (chrono::Utc::now().timestamp() + 3_600).to_string();
             let mut response = SimResponse::ok();
+            response.status = status.load(std::sync::atomic::Ordering::SeqCst);
             response.headers.extend([
                 (
                     "anthropic-ratelimit-unified-5h-utilization".to_string(),
@@ -1124,8 +1130,20 @@ async fn linked_proxy(
     (setup, proxy)
 }
 
-/// One proxied request of a fresh Claude capture session through `proxy`.
+/// One proxied request of a fresh Claude capture session through `proxy`,
+/// answered `200`.
 async fn proxied_request(proxy: &ProxyProcess, ca_pem: &str, device_token: &str) {
+    let (status, body) = proxied_request_status(proxy, ca_pem, device_token).await;
+    assert_eq!(status, 200, "proxied: {body}");
+}
+
+/// One proxied request of a fresh Claude capture session through `proxy`:
+/// the status and body the client got.
+async fn proxied_request_status(
+    proxy: &ProxyProcess,
+    ca_pem: &str,
+    device_token: &str,
+) -> (u16, String) {
     let session = open_capture_session(
         proxy.addr(),
         ca_pem,
@@ -1151,7 +1169,7 @@ async fn proxied_request(proxy: &ProxyProcess, ca_pem: &str, device_token: &str)
         ),
     )
     .await;
-    assert_eq!(response.status, 200, "proxied: {}", response.body_text());
+    (response.status, response.body_text().to_string())
 }
 
 async fn wait_until<F, Fut>(log: &mut TestLog, what: &str, mut done: F)
@@ -1187,7 +1205,8 @@ async fn e2e_remote_proxy_reports_limit_headers_to_server() {
     let device_token = server.device_token().await;
     let work = tempfile::tempdir().expect("tempdir");
     let utilization = Arc::new(std::sync::Mutex::new("0.42".to_string()));
-    let provider = unified_provider(work.path(), utilization.clone()).await;
+    let status = Arc::new(std::sync::atomic::AtomicU16::new(200));
+    let provider = unified_provider(work.path(), utilization.clone(), status.clone()).await;
     let reporting_device = format!("proxy:{scoped_id}");
 
     // A proxied request: its unified headers become the server's window.
@@ -1251,6 +1270,50 @@ async fn e2e_remote_proxy_reports_limit_headers_to_server() {
             && used.is_some_and(|used| (used - 61.0).abs() < 1e-6)),
         "the newer reading is the latest row"
     );
+
+    // AL17 review: the windows of a response that refused the credential
+    // (401, 403) are not reported (AL-INVALID-FIX), as on every other sink.
+    // The next accepted response's reading is: once it is stored, a refused
+    // reading posted before it would be stored too (one buffer, in order).
+    for refusing in [401, 403] {
+        status.store(refusing, std::sync::atomic::Ordering::SeqCst);
+        *utilization.lock().unwrap_or_else(|poison| poison.into_inner()) =
+            format!("0.9{}", refusing % 10);
+        let (answered, body) =
+            proxied_request_status(&restarted, &restarted_ca, &device_token).await;
+        log.line(format!(
+            "a refusing provider ({refusing}): {answered} {body}"
+        ));
+        assert!(
+            answered >= 400,
+            "the client sees the provider's refusal: {answered}"
+        );
+    }
+    status.store(200, std::sync::atomic::Ordering::SeqCst);
+    *utilization.lock().unwrap_or_else(|poison| poison.into_inner()) = "0.65".to_string();
+    proxied_request(&restarted, &restarted_ca, &device_token).await;
+    wait_until(
+        &mut log,
+        "for the accepted reading after the refusals",
+        || async {
+            server
+                .history_of(&reporting_device)
+                .await
+                .iter()
+                .any(|(_, used)| used.is_some_and(|used| (used - 65.0).abs() < 1e-6))
+        },
+    )
+    .await;
+    let after_refusals = server.history_of(&reporting_device).await;
+    log.line(format!("history after the refusals: {after_refusals:?}"));
+    for refused in [91.0, 93.0] {
+        assert!(
+            after_refusals
+                .iter()
+                .all(|(_, used)| !used.is_some_and(|used| (used - refused).abs() < 1e-6)),
+            "a refused response's reading ({refused}%) was reported: {after_refusals:?}"
+        );
+    }
     let restarted_output = restarted.output();
     drop(restarted);
 
