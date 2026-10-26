@@ -162,6 +162,116 @@ pub fn rotating_login_without_custodian_reason() -> String {
     )
 }
 
+/// The code of a single-holder login's sealed vault copy that `push`, `sync`
+/// and `pull` never move between devices: a copy sealed for every device by
+/// an `add` / `mint` before decision Q59 (or by an older release), which is
+/// neither uploaded nor materialized (decision Q60).
+pub const SINGLE_HOLDER_LOGIN_NOT_DISTRIBUTED: &str = "single_holder_login_not_distributed";
+
+/// The reason a pulled sealed copy of a single-holder login is not
+/// materialized ([`SINGLE_HOLDER_LOGIN_NOT_DISTRIBUTED`]).
+pub fn single_holder_not_materialized_reason() -> String {
+    format!(
+        "{SINGLE_HOLDER_LOGIN_NOT_DISTRIBUTED}: the vault holds a copy of a rotating login sealed \
+         for every device (by an older `add`, `mint` or `push`); it is never materialized, \
+         because a second holder of one rotating refresh token invalidates the first at its \
+         next refresh. Sign in on this device (`ah credentials add`) if it needs its own login"
+    )
+}
+
+/// The reason `push` keeps a single-holder login that has a sealed copy from
+/// before decision Q59 ([`SINGLE_HOLDER_LOGIN_NOT_DISTRIBUTED`]).
+pub fn single_holder_not_resealed_reason() -> String {
+    format!(
+        "{SINGLE_HOLDER_LOGIN_NOT_DISTRIBUTED}: a rotating login is never sealed or uploaded for \
+         every device of the vault, even when an older `add` or `mint` sealed it; it stays on \
+         this device unless the server's proxy registration names an LLM proxy host of this \
+         vault that can hold it, to which `push` hands it over"
+    )
+}
+
+/// The objects of the local vault that a push must not upload: every sealed
+/// (non-tombstone) copy of a single-holder login
+/// ([`RegistryVaultPayload::is_rotating`], decision Q59), whoever sealed it,
+/// and every team-shared copy of one (`ah credentials share` refuses such a
+/// login; a copy shared before that is withheld the same way). The holder
+/// and deletion tombstones, the handover objects, the shareable logins, the
+/// service secrets, the browser profiles and the factors are uploaded as
+/// before.
+///
+/// Whether an agent login rotates is known only once its object is opened,
+/// so with a locked vault every object that may be an agent login
+/// ([`may_be_agent_login`]) is withheld (the next unlocked push uploads the
+/// ones that may travel), while the browser profiles and the factors, which
+/// the object id names, still travel; returns the ids and whether the vault
+/// was locked.
+pub fn withheld_from_upload(vault: &mut Vault) -> Result<(Vec<String>, bool)> {
+    let ids: Vec<String> = vault
+        .read_sync_state()?
+        .objects
+        .keys()
+        .filter(|id| may_be_agent_login(id))
+        .cloned()
+        .collect();
+    if !vault.is_unlocked() {
+        return Ok((ids, true));
+    }
+    let mut withheld = Vec::new();
+    for id in ids {
+        // An object that does not open as a registry envelope (a browser
+        // profile, a factor) is not a login and travels as before; one that
+        // cannot be opened at all is withheld, as on a locked vault.
+        let single_holder = match vault.read_object(&id) {
+            Ok(Some(LocalObject::Shared(_))) => shared_single_holder_login(vault, &id),
+            Ok(_) => match open_payload(vault, &id) {
+                Ok(Some(payload)) => !payload.tombstone && payload.is_rotating(),
+                Ok(None) => false,
+                Err(_) => true,
+            },
+            Err(_) => true,
+        };
+        if single_holder {
+            withheld.push(id);
+        }
+    }
+    Ok((withheld, false))
+}
+
+/// Whether the vault object `id` may hold an agent login: an `acct_` id that
+/// ends in `_<agent>` for an agent Agent Harbor knows
+/// ([`registry_object_id`]). A browser profile (`…_browser-profile`) or a
+/// factor (`…_2fa-<label>`) id does not, unless a factor's label itself ends
+/// in `_<agent>`, which then errs on the side of withholding it.
+fn may_be_agent_login(id: &str) -> bool {
+    id.starts_with("acct_")
+        && AgentSoftware::all()
+            .iter()
+            .any(|agent| id.strip_suffix(agent.cli_arg()).is_some_and(|rest| rest.ends_with('_')))
+}
+
+/// Whether the team-shared object `id` holds a single-holder login. A shared
+/// object holds the raw credential (`ah credentials share`), so its agent is
+/// read from the id and no kind was recorded. One this device cannot open
+/// under its team's key counts as one, as an unopenable personal object does.
+fn shared_single_holder_login(vault: &mut Vault, id: &str) -> bool {
+    let Some(agent) = AgentSoftware::all()
+        .iter()
+        .copied()
+        .find(|agent| id.strip_suffix(agent.cli_arg()).is_some_and(|rest| rest.ends_with('_')))
+    else {
+        return false;
+    };
+    let opened = vault.read_shared_object(id).ok().flatten().and_then(|object| {
+        let team_key = vault.unwrap_team_key_as_identity(&object.team_id).ok()?;
+        object.open(&team_key).ok()
+    });
+    match opened.and_then(|plaintext| serde_json::from_slice::<serde_json::Value>(&plaintext).ok())
+    {
+        Some(credential) => ah_credentials::held::is_single_holder_login(agent, None, &credential),
+        None => true,
+    }
+}
+
 /// Read a registry entry and build its envelope. `Err` carries a user-facing
 /// skip reason (missing/undecryptable file), never secret material.
 async fn registry_payload(
@@ -211,7 +321,8 @@ fn open_payload(vault: &mut Vault, id: &str) -> Result<Option<RegistryVaultPaylo
 }
 
 /// Whether `(name, agent)` has a sealed copy in the vault that is not a
-/// holder tombstone (the account was opted into sync).
+/// holder tombstone (a copy sealed for every device, which for a rotating
+/// login is one from before decision Q59).
 pub fn has_sealed_copy(vault: &mut Vault, name: &str, agent: &AgentSoftware) -> bool {
     matches!(open_payload(vault, &registry_object_id(name, agent)), Ok(Some(p)) if !p.tombstone)
 }
@@ -223,7 +334,19 @@ pub fn is_tombstone_object(vault: &mut Vault, id: &str) -> bool {
 
 /// Seal `payload` under its object id unless the existing object already holds
 /// the same content. Requires an unlocked vault.
+///
+/// A single-holder login ([`RegistryVaultPayload::is_rotating`]) is refused:
+/// an object sealed under the UMK can be opened by every device of the vault,
+/// and no caller may give a rotating refresh token a second holder (decision
+/// Q59). Its one way between devices is the handover sealed to the custodian
+/// (`custody::execute_handovers`), which does not come through here.
 fn seal_payload(vault: &mut Vault, payload: &RegistryVaultPayload) -> Result<SealOutcome> {
+    if !payload.tombstone && payload.is_rotating() {
+        anyhow::bail!(
+            "{}: a rotating login is never sealed for every device of the vault",
+            account_label(&payload.account.name, &payload.account.agent)
+        );
+    }
     let id = registry_object_id(&payload.account.name, &payload.account.agent);
     if let Some(existing) = open_payload(vault, &id)? {
         if existing.same_content(payload) {
@@ -257,14 +380,15 @@ pub async fn seal_account(
 
 /// Seal every registry entry that has no up-to-date object, before a push.
 ///
-/// Rotating OAuth credentials (see [`RegistryVaultPayload::is_rotating`]) are
-/// only re-sealed when an object for them **already exists** — i.e. the user
-/// opted that account into sync by minting/adding it with a vault. One with
-/// no object is never sealed here: without `include_rotating` it is skipped,
-/// and with it (the caller has already handed every login the LLM proxy can
-/// hold over to it and lists those in `skip`) it is refused with
-/// [`ROTATING_LOGIN_HAS_NO_CUSTODIAN`] (decision Q50). Fanning a rotating
-/// token out to every device breaks it the first time two devices refresh.
+/// Single-holder (rotating) logins (see [`RegistryVaultPayload::is_rotating`])
+/// are never sealed here (decisions Q50, Q59): the caller has already handed
+/// every login the LLM proxy can hold over to it and lists those in `skip`.
+/// Of the rest, one with a sealed copy from an earlier `add` / `mint` is
+/// refused with [`SINGLE_HOLDER_LOGIN_NOT_DISTRIBUTED`], one that
+/// `include_rotating` asked to move is refused with
+/// [`ROTATING_LOGIN_HAS_NO_CUSTODIAN`], and any other is skipped. Fanning a
+/// rotating token out to every device breaks it the first time two devices
+/// refresh.
 pub async fn reconcile_registry_into_vault(
     vault: &mut Vault,
     config: &CredentialsConfig,
@@ -391,17 +515,28 @@ pub async fn reconcile_registry_into_vault_except(
                 break 'item;
             }
             let id = registry_object_id(&account.name, &account.agent);
-            // A rotating login with no vault object yet is never sealed here:
-            // sealing it under the UMK would give every device of the vault a
-            // copy, and the first two holders that refresh it invalidate each
-            // other (decision Q50). `--include-rotating` hands such a login
-            // over to the LLM proxy host before this reconcile runs (it is in
-            // `skip` then); what is left has no single custodian and is
-            // refused. A tombstone (a removed or handed-over account) is not
-            // an opt-in: the login stored under its name since is new.
-            let opted_in = open_payload(vault, &id)?.is_some_and(|existing| !existing.tombstone);
-            if payload.is_rotating() && !opted_in {
-                if include_rotating {
+            // A single-holder (rotating) login is never sealed here, whatever
+            // the store and whether or not an earlier `add` / `mint` sealed it
+            // (decisions Q50, Q59): an object sealed under the UMK gives every
+            // device of the vault a copy, and the first two holders that
+            // refresh it invalidate each other. The one way it leaves this
+            // device is the handover to the LLM proxy host, which runs before
+            // this reconcile (the login is in `skip` then). What is left has
+            // no custodian: a login `--include-rotating` asked to move, or one
+            // an earlier release sealed for the fleet, is refused; any other
+            // stays on this device. A sealed copy already in the vault is not
+            // uploaded either (`withheld_from_upload`, decision Q60).
+            if payload.is_rotating() {
+                let sealed_before =
+                    open_payload(vault, &id)?.is_some_and(|existing| !existing.tombstone);
+                if sealed_before {
+                    one.refuse(
+                        label.clone(),
+                        tier.clone(),
+                        single_holder_not_resealed_reason(),
+                        Vec::new(),
+                    );
+                } else if include_rotating {
                     one.refuse(
                         label.clone(),
                         tier.clone(),
@@ -410,23 +545,14 @@ pub async fn reconcile_registry_into_vault_except(
                     );
                 } else {
                     one.skipped.push(format!(
-                        "{label}: rotating OAuth credential not yet opted into sync \
-                         (`--include-rotating` hands it over to the LLM proxy host)"
+                        "{label}: rotating login kept on this device (it is never sealed for \
+                         every device; `--include-rotating` hands it over to the LLM proxy host)"
                     ));
                 }
                 break 'item;
             }
             match seal_payload(vault, &payload)? {
-                SealOutcome::Sealed(_) => {
-                    if payload.is_rotating() {
-                        one.warnings.push(rotating_credential_warning(&label));
-                    }
-                    one.sealed.push(label);
-                }
-                // Already sealed at mint/add (which printed the warning) or by an
-                // earlier push: no second warning
-                // (specs/Credential-Minting-and-Sync.md "Minting or adding a rotating
-                // login").
+                SealOutcome::Sealed(_) => one.sealed.push(label),
                 SealOutcome::Unchanged(_) => one.unchanged.push(label),
             }
         }
@@ -631,6 +757,20 @@ async fn materialize_one(
         report.warnings.extend(warnings);
         return Ok(report);
     }
+    // A sealed copy of a single-holder (rotating) login, which an older `add`,
+    // `mint` or `push` sealed for every device, is never materialized
+    // (decision Q60): this device would become a second holder of the
+    // refresh token. A local entry of the same account is left as it is.
+    if remote.is_rotating() {
+        let tier = pulled_tier(vault, id);
+        report.refuse(
+            label,
+            tier,
+            single_holder_not_materialized_reason(),
+            Vec::new(),
+        );
+        return Ok(report);
+    }
     if let Some(local) = &local {
         if local.status == ah_credentials::AccountStatus::Retired || local.holder.is_some() {
             report.skipped.push(format!(
@@ -664,9 +804,6 @@ async fn materialize_one(
             return Ok(report);
         }
         write_registry_entry(config, account, &remote, passphrase).await?;
-        if remote.is_rotating() {
-            report.warnings.push(rotating_credential_warning(&label));
-        }
         report.materialized.push(label);
         return Ok(report);
     };
@@ -728,9 +865,6 @@ async fn materialize_one(
         }
     }
     write_registry_entry(config, account, &remote, passphrase).await?;
-    if remote.is_rotating() {
-        report.warnings.push(rotating_credential_warning(&label));
-    }
     report.materialized.push(label);
     Ok(report)
 }
@@ -1092,12 +1226,21 @@ pub enum SealAfterStore {
     NoVault,
     /// A vault exists but could not be unlocked / sealed; the reason says why.
     NotSealed(String),
+    /// The credential is a single-holder (rotating) login, which is never
+    /// sealed for every device (decision Q59): it stays on this device.
+    KeptLocal,
 }
 
 /// Seal a registry entry that `mint`/`add`/`import` just stored, if this device
 /// has a vault. Never fails the store itself: the credential is already safely
 /// in the registry, and the next `ah credentials push` reconciles anything that
 /// could not be sealed here.
+///
+/// A single-holder (rotating) login is never sealed: it is
+/// [`SealAfterStore::KeptLocal`] on every store, with or without a vault
+/// (decision Q59). The vault is not opened for it, so no passphrase prompt
+/// is shown. When the registry entry cannot be read here, the seal is
+/// attempted and [`seal_account`] refuses a rotating login itself.
 ///
 /// `vault_passphrase` unlocks the vault; `registry_passphrase` decrypts the
 /// entry when it is encrypted at rest (defaults to the vault passphrase).
@@ -1112,6 +1255,17 @@ pub async fn seal_after_store(
         Ok(dir) => dir,
         Err(e) => return SealAfterStore::NotSealed(format!("resolve credentials dir: {e}")),
     };
+    if let Ok(registry) = load_registry(config).await {
+        if let Some(account) = registry.find_account_by_name_and_agent(account_name, agent) {
+            let registry_pass = registry_passphrase.or(vault_passphrase.as_deref());
+            if registry_payload(config, account, registry_pass)
+                .await
+                .is_ok_and(|payload| payload.is_rotating())
+            {
+                return SealAfterStore::KeptLocal;
+            }
+        }
+    }
     let mut vault = Vault::open(&credentials_dir);
     if !vault.is_initialized() {
         return SealAfterStore::NoVault;
@@ -1168,6 +1322,11 @@ pub fn seal_after_store_note(outcome: &SealAfterStore) -> String {
         SealAfterStore::NotSealed(reason) => format!(
             "Stored, but not sealed into the vault ({reason}). `ah credentials push` seals it later."
         ),
+        SealAfterStore::KeptLocal => "Stored on this device only: a rotating login is never \
+             sealed for every device of the vault (two holders of one refresh token invalidate \
+             each other). `ah credentials push --include-rotating` hands it over to the LLM proxy \
+             host of this vault, when there is one."
+            .to_string(),
     }
 }
 
@@ -1815,9 +1974,13 @@ mod tests {
         );
     }
 
-    fn codex_credential(token: &str, last_refresh: &str) -> Value {
+    /// An agy (Google) login: its refresh token does not rotate, so it is
+    /// shareable and syncs (a rotating login is never sealed or
+    /// materialized, decisions Q59 and Q60). Every value is a fake fixture.
+    fn google_credential(token: &str, last_refresh: &str) -> Value {
         json!({
-            "tokens": {"access_token": token, "refresh_token": format!("rt-{token}")},
+            "auth_method": "consumer",
+            "token": {"access_token": token, "refresh_token": format!("rt-{token}")},
             "last_refresh": last_refresh,
         })
     }
@@ -1827,17 +1990,21 @@ mod tests {
     async fn a_newer_local_entry_is_not_clobbered_by_an_older_pull() {
         let log = TestLog::new("vault_bridge_conflict");
         let (a, b) = two_devices();
-        let account = Account::new("dev".to_string(), AgentSoftware::Codex);
-        let id = registry_object_id("dev", &AgentSoftware::Codex);
+        let account = Account::new("dev".to_string(), AgentSoftware::AntiGravity);
+        let id = registry_object_id("dev", &AgentSoftware::AntiGravity);
 
         // Origin's copy was refreshed on Oct 1; device B refreshed its own copy
         // on Oct 5, independently.
         a.store(
             &account,
-            &codex_credential("origin", "2026-10-01T00:00:00Z"),
+            &google_credential("origin", "2026-10-01T00:00:00Z"),
         )
         .await;
-        b.store(&account, &codex_credential("local", "2026-10-05T00:00:00Z")).await;
+        b.store(
+            &account,
+            &google_credential("local", "2026-10-05T00:00:00Z"),
+        )
+        .await;
         let mut vault_a = a.vault();
         seal_account(&mut vault_a, &a.config, &account, None).await.unwrap();
         transfer(&a, &b, &id);
@@ -1853,16 +2020,16 @@ mod tests {
         .await
         .unwrap();
         log.append(format!("older pull: {report:?}"));
-        assert_eq!(report.kept_local, vec!["dev/codex"]);
+        assert_eq!(report.kept_local, vec!["dev/agy"]);
         assert_eq!(
-            b.credential("dev", AgentSoftware::Codex).await["tokens"]["access_token"],
+            b.credential("dev", AgentSoftware::AntiGravity).await["token"]["access_token"],
             "local"
         );
 
         // The origin refreshes again (Oct 9): now the pulled copy is fresher.
         a.store(
             &account,
-            &codex_credential("origin2", "2026-10-09T00:00:00Z"),
+            &google_credential("origin2", "2026-10-09T00:00:00Z"),
         )
         .await;
         seal_account(&mut vault_a, &a.config, &account, None).await.unwrap();
@@ -1877,14 +2044,10 @@ mod tests {
         .await
         .unwrap();
         log.append(format!("newer pull: {report:?}"));
-        assert_eq!(report.materialized, vec!["dev/codex"]);
+        assert_eq!(report.materialized, vec!["dev/agy"]);
         assert_eq!(
-            b.credential("dev", AgentSoftware::Codex).await["tokens"]["access_token"],
+            b.credential("dev", AgentSoftware::AntiGravity).await["token"]["access_token"],
             "origin2"
-        );
-        assert!(
-            report.warnings.iter().any(|w| w.contains("rotating")),
-            "a rotating credential sync is flagged"
         );
     }
 
@@ -1992,17 +2155,147 @@ mod tests {
             "the rotating login was not sealed"
         );
 
-        // A login `add` / `mint` sealed on this device is opted in; a later
-        // refresh is re-sealed without the flag.
-        seal_account(&mut vault, &a.config, &imported, None).await.unwrap();
+        // Decision Q59, regression: a copy an older `add` / `mint` sealed for
+        // every device used to opt the login in, so a later refresh was
+        // re-sealed by every plain push. It is refused instead, the old
+        // object is left unchanged (and never uploaded, `withheld_from_upload`),
+        // and `seal_account` itself refuses to seal the login.
+        let old_copy = RegistryVaultPayload::from_account(
+            &imported,
+            json!({"claudeAiOauth": {"accessToken": "a", "refreshToken": "r"}}),
+            None,
+        );
+        let id = registry_object_id("personal", &AgentSoftware::Claude);
+        vault
+            .seal_registry_credential("personal", "claude", &old_copy.to_bytes().unwrap())
+            .unwrap();
         a.store(
             &imported,
             &json!({"claudeAiOauth": {"accessToken": "a2", "refreshToken": "r2"}}),
         )
         .await;
+        for include_rotating in [false, true] {
+            let report =
+                reconcile_registry_into_vault(&mut vault, &a.config, None, include_rotating)
+                    .await
+                    .unwrap();
+            log.append(format!("{report:?}"));
+            assert!(report.sealed.is_empty(), "{report:?}");
+            assert!(
+                report.refused.iter().any(|r| r.starts_with("personal/claude: ")
+                    && r.contains(SINGLE_HOLDER_LOGIN_NOT_DISTRIBUTED)),
+                "{report:?}"
+            );
+            let sealed = open_payload(&mut vault, &id).unwrap().expect("the old copy");
+            assert_eq!(
+                sealed.credential["claudeAiOauth"]["refreshToken"], "r",
+                "the refreshed login was not sealed over the old copy"
+            );
+        }
+        assert!(
+            seal_account(&mut vault, &a.config, &imported, None).await.is_err(),
+            "seal_account refuses a rotating login"
+        );
+        let (withheld, locked) = withheld_from_upload(&mut vault).unwrap();
+        assert!(!locked);
+        assert_eq!(
+            withheld,
+            vec![id],
+            "the old copy is withheld; the setup token is not"
+        );
+    }
+
+    /// Decisions Q59 and Q60, regression: a sealed copy of a rotating login
+    /// (sealed for every device by an older `add`, `mint` or `push`) used to
+    /// materialize on every device that pulled it, making each a second
+    /// holder of the refresh token. It is refused and no registry entry or
+    /// key file is written; a shareable login in the same pull still
+    /// materializes. The OpenCode ChatGPT family member (refresh token under
+    /// `refresh`, decision Q39) is covered as well.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn a_pulled_rotating_login_is_never_materialized() {
+        let log = TestLog::new("vault_bridge_rotating_pull_refused");
+        let (a, b) = two_devices();
+        let mut vault_a = a.vault();
+        let codex = Account::new("chatgpt".to_string(), AgentSoftware::Codex);
+        let opencode = Account::new("oc".to_string(), AgentSoftware::Opencode);
+        let mut ids = Vec::new();
+        for (account, credential) in [
+            (
+                &codex,
+                json!({"tokens": {"access_token": "a", "refresh_token": "r"}}),
+            ),
+            (
+                &opencode,
+                json!({"openai": {"type": "oauth", "refresh": "r", "access": "a", "expires": 1}}),
+            ),
+        ] {
+            let old = RegistryVaultPayload::from_account(account, credential, None);
+            ids.push(
+                vault_a
+                    .seal_registry_credential(
+                        &account.name,
+                        account.agent.cli_arg(),
+                        &old.to_bytes().unwrap(),
+                    )
+                    .unwrap(),
+            );
+        }
+        let (static_account, static_credential) = setup_token_account();
+        a.store(&static_account, &static_credential).await;
+        let SealOutcome::Sealed(static_id) =
+            seal_account(&mut vault_a, &a.config, &static_account, None).await.unwrap()
+        else {
+            panic!("the setup token is sealed");
+        };
+        ids.push(static_id.clone());
+        for id in &ids {
+            transfer(&a, &b, id);
+        }
+
+        let mut vault_b = b.vault();
         let report =
-            reconcile_registry_into_vault(&mut vault, &a.config, None, false).await.unwrap();
-        assert_eq!(report.sealed, vec!["personal/claude"]);
+            materialize_into_registry(&mut vault_b, &b.config, &ids, &BTreeMap::new(), None)
+                .await
+                .unwrap();
+        log.append(format!("{report:?}"));
+        assert_eq!(report.materialized, vec!["work/claude"], "{report:?}");
+        for label in ["chatgpt/codex", "oc/opencode"] {
+            assert!(
+                report.refused.iter().any(|r| r.starts_with(&format!("{label}: "))
+                    && r.contains(SINGLE_HOLDER_LOGIN_NOT_DISTRIBUTED)),
+                "{label} refused: {report:?}"
+            );
+            let outcome = report.outcomes.iter().find(|o| o.label == label).expect("an outcome");
+            assert_eq!(outcome.status, OutcomeStatus::Refused);
+        }
+        let registry = b.registry().await;
+        assert!(
+            registry
+                .find_account_by_name_and_agent("chatgpt", &AgentSoftware::Codex)
+                .is_none()
+                && registry
+                    .find_account_by_name_and_agent("oc", &AgentSoftware::Opencode)
+                    .is_none(),
+            "no rotating login was added to B's registry"
+        );
+        assert!(
+            !credential_file_path(&b.config, "chatgpt", &AgentSoftware::Codex, false)
+                .unwrap()
+                .exists()
+        );
+        // Device B's push withholds the installed copies too.
+        let (mut withheld, _) = withheld_from_upload(&mut vault_b).unwrap();
+        withheld.sort();
+        let mut expected = ids[..2].to_vec();
+        expected.sort();
+        assert_eq!(withheld, expected);
+        // A locked vault withholds every agent login (their kind is unknown).
+        vault_b.lock();
+        let (withheld, locked) = withheld_from_upload(&mut vault_b).unwrap();
+        assert!(locked);
+        assert_eq!(withheld.len(), 3);
     }
 
     /// Decision Q50, regression: a tombstone is not an opt-in. A rotating
@@ -2176,5 +2469,72 @@ mod tests {
             check.iter().any(|(svc, status)| svc == "Claude" && status.is_authenticated()),
             "materialized profile must verify as authenticated for Claude: {check:?}"
         );
+    }
+
+    /// Only an object id that may hold an agent login is withheld by a push
+    /// from a locked vault (decision Q60): a browser profile and a factor are
+    /// named by their id and still travel.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn only_ids_that_may_hold_an_agent_login_are_withheld_when_locked() {
+        for agent in AgentSoftware::all() {
+            assert!(
+                may_be_agent_login(&registry_object_id("work", agent)),
+                "{agent:?}"
+            );
+        }
+        assert!(!may_be_agent_login(&browser_profile_object_id("work-web")));
+        assert!(!may_be_agent_login(
+            &crate::credentials::sync_policy::factor_object_id("work", "totp")
+        ));
+        assert!(!may_be_agent_login("svc_openai_default"));
+        assert!(!may_be_agent_login(&ah_vault::handover_object_id(
+            "dev", "work", "codex"
+        )));
+        // `cloud-codex` and `cursor-cli` are not mistaken for `codex` / `cursor`.
+        assert!(may_be_agent_login(&registry_object_id(
+            "x",
+            &AgentSoftware::CloudCodex
+        )));
+        assert!(!may_be_agent_login("acct_work_browser-codex"));
+    }
+
+    /// Decision Q61, regression: a team-shared copy of a rotating login (shared
+    /// before `share` refused one) was uploaded by every push, so every member
+    /// of the team got the refresh token. It is withheld now; a shared API key
+    /// still travels.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn a_shared_rotating_login_is_withheld_from_the_upload() {
+        let device = Device::new();
+        let mut vault = Vault::open(device.dir());
+        vault.create_first_device(PASS, "device-a").expect("create vault");
+        let x25519 = vault.identity_x25519_public().expect("x25519");
+        vault.create_team("eng", &[("alice".to_string(), x25519)]).expect("team");
+        let team_key = vault.unwrap_team_key_as_identity("eng").expect("team key");
+        // Fake test values only.
+        let rotating = json!({"tokens": {"access_token": "a", "refresh_token": "r"}});
+        let key = json!({"OPENAI_API_KEY": "sk-fake-shared-key"});
+        let rotating_id = vault
+            .seal_shared_credential(
+                "eng",
+                &team_key,
+                "chatgpt",
+                "codex",
+                &serde_json::to_vec(&rotating).unwrap(),
+            )
+            .expect("seal the rotating copy");
+        let key_id = vault
+            .seal_shared_credential(
+                "eng",
+                &team_key,
+                "key",
+                "codex",
+                &serde_json::to_vec(&key).unwrap(),
+            )
+            .expect("seal the key");
+        let (withheld, locked) = withheld_from_upload(&mut vault).unwrap();
+        assert!(!locked);
+        assert_eq!(withheld, vec![rotating_id], "the key {key_id} travels");
     }
 }

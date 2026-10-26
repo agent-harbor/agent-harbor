@@ -243,7 +243,10 @@ const INTERACTIVE_LOGIN_TIMEOUT: std::time::Duration = std::time::Duration::from
 /// (`accounts.toml` + `keys/{account}/{agent}.{json,enc}`, so `ah credentials
 /// list` and `ah agent start --account` see it) and, when this device has a
 /// vault, is sealed into it so `ah credentials push` carries it to other
-/// machines. Re-minting into an existing account replaces its credential — that
+/// machines, unless it is a rotating login (`codex login`), which stays on
+/// this device only, or, on the LLM proxy's own store, is taken into its
+/// custody (decision Q59 of `specs/Remote-LLM-Proxy.md`). Re-minting into an
+/// existing account replaces its credential — that
 /// is the recovery action for an expired or revoked token.
 pub async fn run_mint(config: &CredentialsConfig, args: MintArgs) -> Result<()> {
     let provider = MintProvider::parse(&args.provider)?;
@@ -285,6 +288,27 @@ pub async fn run_mint(config: &CredentialsConfig, args: MintArgs) -> Result<()> 
     let (account, key_path) =
         store_minted_account(config, provider, &args.account, &credential, None).await?;
 
+    // On the LLM proxy's own credential store a holdable login (a `codex
+    // login` ChatGPT login) is taken into custody, as `add` and `import` take
+    // it there (decision Q59): the proxy is its single holder, and its vault
+    // object becomes a holder tombstone.
+    if let Some(device) =
+        crate::credentials::commands::proxy_store_device_for(config, account.agent)
+    {
+        if crate::credentials::custody::holdable_login(account.agent, &credential) {
+            return crate::credentials::commands::finish_with_custody(
+                config,
+                account,
+                credential,
+                &device,
+                vault_passphrase,
+                "minted",
+                false,
+            )
+            .await;
+        }
+    }
+
     let seal = vault_bridge::seal_after_store(
         config,
         &account.name,
@@ -313,6 +337,8 @@ pub async fn run_mint(config: &CredentialsConfig, args: MintArgs) -> Result<()> 
             key_path.display()
         )?;
     }
+    // A rotating login is kept on this device (`SealAfterStore::KeptLocal`,
+    // decision Q59); the warning says why it must stay with one holder.
     let envelope = ah_credentials::RegistryVaultPayload::from_account(&account, credential, None);
     if envelope.is_rotating() {
         writeln!(

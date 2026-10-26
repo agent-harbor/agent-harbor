@@ -109,6 +109,17 @@ enum Protocols {
     Http1Only,
 }
 
+/// How long the upstream keeps each connection it accepts.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Lifetime {
+    /// Until the client closes it or the upstream stops.
+    Persistent,
+    /// Closed by the upstream this long after it was accepted: long enough to
+    /// serve the stream's response head (so the pool counts the server as
+    /// online), far shorter than the pool's stability window.
+    DropAfter(Duration),
+}
+
 #[derive(Default)]
 struct Counters {
     accepted: AtomicUsize,
@@ -193,6 +204,11 @@ fn router(counters: Arc<Counters>) -> Router {
 impl Upstream {
     /// Serve on `addr` (port 0 for a fresh one), counting accepted connections.
     async fn start(addr: SocketAddr, protocols: Protocols) -> Self {
+        Self::start_with(addr, protocols, Lifetime::Persistent).await
+    }
+
+    /// [`Self::start`], closing each accepted connection per `lifetime`.
+    async fn start_with(addr: SocketAddr, protocols: Protocols, lifetime: Lifetime) -> Self {
         let socket = tokio::net::TcpSocket::new_v4().expect("socket");
         // Rebinding the port of a stopped upstream must not fail on the
         // TIME_WAIT connections it closed.
@@ -222,9 +238,19 @@ impl Upstream {
                         if protocols == Protocols::Http1Only {
                             builder = builder.http1_only();
                         }
-                        let _ = builder
-                            .serve_connection(hyper_util::rt::TokioIo::new(stream), service)
-                            .await;
+                        let serve =
+                            builder.serve_connection(hyper_util::rt::TokioIo::new(stream), service);
+                        match lifetime {
+                            Lifetime::Persistent => {
+                                let _ = serve.await;
+                            }
+                            // Dropping the connection future closes the
+                            // socket mid-stream, as a server that crashes on
+                            // every connect does.
+                            Lifetime::DropAfter(after) => {
+                                let _ = tokio::time::timeout(after, serve).await;
+                            }
+                        }
                         // The client closed the connection (or it broke).
                         open.open.fetch_sub(1, Ordering::SeqCst);
                     });
@@ -304,6 +330,8 @@ fn test_config(backoff: BackoffPolicy) -> ServerPoolConfig {
         probe_interval: Duration::from_millis(200),
         probe_timeout: Duration::from_secs(2),
         stream_idle_timeout: Duration::from_secs(2),
+        // Three stream frames (one per 100 ms) or two probe intervals.
+        stability_window: Duration::from_millis(300),
         catalog_poll_interval: Duration::from_millis(100),
         ..ServerPoolConfig::default()
     }
@@ -581,11 +609,25 @@ async fn test_server_connection_pool_reconnects_with_backoff() {
     let online = pool.status_of("hub").expect("hub is pooled");
     assert_eq!(online.state, ConnectionState::Online);
     assert_eq!(online.connects, 2);
-    assert_eq!(
-        online.consecutive_failures, 0,
-        "a connection resets the backoff"
+    assert!(
+        online.consecutive_failures >= 4,
+        "connecting alone does not reset the backoff: {online:?}"
     );
     assert_eq!(online.next_retry_ms, None);
+    // Staying up for the stability window does.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let status = pool.status_of("hub").expect("hub is pooled");
+        if status.consecutive_failures == 0 {
+            assert_eq!(status.state, ConnectionState::Online, "{status:?}");
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "a stable connection resets the backoff: {status:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
     echo(&pool, 1).await;
     echo(&pool, 2).await;
     assert_eq!(
@@ -596,6 +638,144 @@ async fn test_server_connection_pool_reconnects_with_backoff() {
 
     pool.shutdown();
     restarted.stop().await;
+    assert!(!log.contents().contains(API_KEY));
+}
+
+/// A server that accepts every connection, serves the stream's response head
+/// and then drops the connection at once never stays up for the stability
+/// window, so connecting to it does not reset the backoff: the retry number
+/// keeps counting up and the delays keep doubling to the cap, instead of
+/// every retry waiting the initial delay (a reconnect about once per initial
+/// delay, forever).
+#[tokio::test(flavor = "current_thread")]
+async fn server_connection_pool_keeps_backing_off_from_a_server_that_drops_every_connection() {
+    let log = TestLog::new("drop-every-connection");
+    let upstream = Upstream::start_with(
+        "127.0.0.1:0".parse().unwrap(),
+        Protocols::Auto,
+        Lifetime::DropAfter(Duration::from_millis(100)),
+    )
+    .await;
+    let policy = BackoffPolicy {
+        initial: Duration::from_millis(100),
+        max: Duration::from_millis(800),
+        jitter: 0.2,
+    };
+    let config = test_config(policy.clone());
+    // Each connection lives 100 ms; the window must be longer for the test to
+    // mean anything.
+    assert!(config.stability_window >= Duration::from_millis(300));
+    let pool = ServerConnectionPool::new(config, Arc::new(CatalogOnlyResolver));
+    let mut events = pool.subscribe();
+    pool.reconcile(&catalog("hub", entry(&upstream.url(), API_KEY)));
+
+    // Record the schedule: retries, the attempts they scheduled, and every
+    // time the server came online in between.
+    let window = Duration::from_millis(4500);
+    let deadline = Instant::now() + window;
+    let mut onlines = 0usize;
+    let mut scheduled: Vec<(u32, Duration, Instant)> = Vec::new();
+    let mut gaps: Vec<(u32, Duration, Duration)> = Vec::new();
+    while let Ok(Ok(event)) = tokio::time::timeout(
+        deadline.saturating_duration_since(Instant::now()),
+        events.recv(),
+    )
+    .await
+    {
+        let now = Instant::now();
+        match event {
+            PoolEvent::Presence { online: true, .. } => onlines += 1,
+            PoolEvent::RetryScheduled { attempt, delay, .. } => {
+                scheduled.push((attempt, delay, now))
+            }
+            PoolEvent::Attempt { attempt, .. } => {
+                if let Some((scheduled_attempt, delay, at)) = scheduled.last().copied() {
+                    if attempt == scheduled_attempt + 1 {
+                        gaps.push((scheduled_attempt, delay, now - at));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let status = pool.status_of("hub").expect("hub is pooled");
+    log.note(format!("onlines: {onlines}; status: {status:?}"));
+    log.note(format!("retry schedule: {scheduled:?}"));
+    log.note(format!("measured gaps: {gaps:?}"));
+
+    // Non-vacuity: the server really came online again and again (over new
+    // TCP connections), so these are drops of live connections, not failed
+    // connects.
+    assert!(onlines >= 4, "came online {onlines} times: {status:?}");
+    assert!(status.connects >= 4, "{status:?}");
+    assert!(upstream.accepted() >= 4, "{} accepted", upstream.accepted());
+    assert!(
+        scheduled.len() >= 5,
+        "five retries in {window:?}: {scheduled:?}"
+    );
+
+    // The retry number counts every drop since the pool started: a connect
+    // that did not last the stability window resets nothing.
+    for (index, (attempt, delay, _)) in scheduled.iter().enumerate() {
+        assert_eq!(
+            *attempt,
+            index as u32 + 1,
+            "a short-lived connection reset the backoff: {scheduled:?}"
+        );
+        let (low, high) = policy.bounds(*attempt);
+        assert!(
+            *delay >= low && *delay <= high,
+            "retry {attempt}: {delay:?} outside {low:?}..={high:?}"
+        );
+    }
+    // The delays grow until they reach the cap, then stay there.
+    for pair in scheduled.windows(2) {
+        let (earlier, later) = (pair[0], pair[1]);
+        if policy.base_delay(earlier.0) < policy.max {
+            assert!(
+                later.1 > earlier.1,
+                "retry {} ({:?}) not longer than retry {} ({:?})",
+                later.0,
+                later.1,
+                earlier.0,
+                earlier.1
+            );
+        }
+    }
+    let capped_low = policy.max.mul_f64(1.0 - policy.jitter);
+    let last = scheduled.last().unwrap();
+    assert_eq!(
+        policy.base_delay(last.0),
+        policy.max,
+        "the schedule reached the cap: {scheduled:?}"
+    );
+    assert!(last.1 >= capped_low, "{scheduled:?}");
+    // And the pool really waited that long between connects.
+    assert!(gaps.len() >= 4, "{gaps:?}");
+    for (attempt, delay, gap) in &gaps {
+        assert!(
+            *gap + Duration::from_millis(5) >= *delay,
+            "retry {attempt} ran after {gap:?}, before its {delay:?} delay"
+        );
+    }
+    let capped_gaps: Vec<_> = gaps
+        .iter()
+        .filter(|(attempt, _, _)| policy.base_delay(*attempt) == policy.max)
+        .collect();
+    assert!(!capped_gaps.is_empty(), "a retry at the cap ran: {gaps:?}");
+    for (attempt, _, gap) in capped_gaps {
+        assert!(
+            *gap >= capped_low,
+            "retry {attempt} at the cap ran after only {gap:?}"
+        );
+    }
+    assert!(
+        status.consecutive_failures as usize >= scheduled.len(),
+        "{status:?}"
+    );
+
+    pool.shutdown();
+    upstream.stop().await;
     assert!(!log.contents().contains(API_KEY));
 }
 

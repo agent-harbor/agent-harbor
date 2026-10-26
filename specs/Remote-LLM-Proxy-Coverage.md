@@ -496,8 +496,9 @@ rotate-ca`.
   browser-profile management.
 - **G15. A rotating login `add` or `mint` sealed still fans out without a
   custodian (every agent with a rotating login: `codex`, `grok`, `claude`,
-  `amp`).** Open. Q50 closes `push --include-rotating`, but `add` and `mint`
-  on a vault-enrolled device seal a rotating login under the UMK at once
+  `amp`).** Closed (Q59-Q61, 2026-10-26; see the end of this item). Q50
+  closes `push --include-rotating`, but `add` and `mint` on a vault-enrolled
+  device seal a rotating login under the UMK at once
   (the opt-in rule of
   [Credential-Minting-and-Sync.md](Credential-Minting-and-Sync.md) § Minting
   or adding a rotating login). When the server names a proxy host of this
@@ -513,6 +514,26 @@ rotate-ca`.
   handover to the custodian (then `add` / `mint` on a device seal nothing
   and the M15 gate needs another seeding path), or the opt-in stays and the
   single-holder rule is documented as the operator's responsibility for it.
+  _Closed:_ the first direction (Q59). A rotating (single-holder) login is
+  never sealed for every device, on any store: `add` and `mint` keep it on
+  the device, and `push`, `sync` and the background sync never seal, re-seal
+  or upload one, the proxy's own store included (the FC8 report: a `push` or
+  `sync` there uploaded its sealed Codex logins). Copies sealed before are
+  inert (Q60): never uploaded again, never materialized; the handover
+  replaces them. The M15 gate now mints its rotating lineage on the target
+  executor, its single holder, and asserts that none reaches the relay
+  ([Remote-LLM-Proxy-Held-Login-Custody.md § Decisions](Remote-LLM-Proxy-Held-Login-Custody.md#decisions)).
+  The same review closed three neighbouring routes: `ah credentials share`
+  refuses a rotating login and a team-shared copy of one is withheld (Q61);
+  `mint` on the proxy's store takes custody, as `add` and `import` do; and
+  OpenCode OAuth logins Agent Harbor does not serve (`anthropic`, `gitlab`)
+  count as rotating. Still open, recorded in that § Decisions: the planned
+  `.ahc` `export --include-rotating` (H4, unimplemented) must move rather
+  than copy a rotating login; a push from a locked vault withholds every
+  agent login, shareable ones included (no plaintext metadata classifies
+  them; browser profiles and factors still travel); and a device on a
+  release from before Q60 still materializes a rotating copy already on the
+  relay.
 
 ## Evidence
 

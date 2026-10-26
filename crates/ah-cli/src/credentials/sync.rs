@@ -53,8 +53,8 @@ pub struct SyncArgs {
     pub passphrase: Option<String>,
     /// Emit JSON.
     pub json: bool,
-    /// Hand rotating OAuth credentials that were never opted into sync over
-    /// to the LLM proxy host; without one they are refused (decision Q50).
+    /// Hand rotating OAuth credentials over to the LLM proxy host; without
+    /// one they are refused (decisions Q50, Q59).
     pub include_rotating: bool,
 }
 
@@ -94,14 +94,16 @@ pub async fn run_sync_command(
 
     // --status: read-only report against the current local/remote versions.
     if args.status {
-        let report = client.dry_run(&vault, SyncDirection::Both).await?;
-        return print_report(&report, None, &server, args.json, "status");
+        let mut report = client.dry_run(&vault, SyncDirection::Both).await?;
+        let withheld = preview_withheld(&mut vault, args.passphrase.clone(), &mut report);
+        return print_report(&report, None, &withheld, &server, args.json, "status");
     }
 
     // --dry-run: preview the actions in the requested direction.
     if args.dry_run {
-        let report = client.dry_run(&vault, args.direction()).await?;
-        return print_report(&report, None, &server, args.json, "dry-run");
+        let mut report = client.dry_run(&vault, args.direction()).await?;
+        let withheld = preview_withheld(&mut vault, args.passphrase.clone(), &mut report);
+        return print_report(&report, None, &withheld, &server, args.json, "dry-run");
     }
 
     // A real sync needs an unlocked vault on both sides of the registry bridge:
@@ -212,7 +214,16 @@ pub async fn run_sync_command(
         Default::default()
     };
 
-    let report = client.sync_once(&mut vault, direction).await?;
+    let (report, withheld) = sync_pass(&client, &mut vault, direction).await?;
+    if withheld.locked && !withheld.ids.is_empty() {
+        bridge.warnings.push(
+            "vault is locked, so no agent login was uploaded (whether one is a rotating login, \
+             which is never uploaded, is known only once its object is opened); pass \
+             --passphrase or set AH_VAULT_PASSPHRASE to upload the others"
+                .to_string(),
+        );
+    }
+    let withheld = withheld.ids;
 
     // Service credentials (static keys) are sealed when they are added and are
     // read from the vault at launch, so the registry bridge never sees them;
@@ -247,7 +258,14 @@ pub async fn run_sync_command(
         bridge.merge(applied.bridge);
         if let Some(error) = applied.failure {
             vault.lock();
-            print_report(&report, Some(&bridge), &server, args.json, "sync")?;
+            print_report(
+                &report,
+                Some(&bridge),
+                &withheld,
+                &server,
+                args.json,
+                "sync",
+            )?;
             return Err(error);
         }
         // On the proxy's store, a Google login pulled without its OAuth
@@ -261,7 +279,14 @@ pub async fn run_sync_command(
     }
     vault.lock();
 
-    print_report(&report, Some(&bridge), &server, args.json, "sync")?;
+    print_report(
+        &report,
+        Some(&bridge),
+        &withheld,
+        &server,
+        args.json,
+        "sync",
+    )?;
     ensure_no_skipped_profiles(&skipped_profiles)?;
     if !skipped_factors.is_empty() {
         anyhow::bail!(
@@ -381,6 +406,72 @@ async fn hand_over_held_logins(
     Ok((skip, handed_over))
 }
 
+/// The local objects a [`sync_pass`] did not upload
+/// ([`vault_bridge::withheld_from_upload`]).
+pub struct Withheld {
+    /// Their ids.
+    pub ids: Vec<String>,
+    /// Whether the vault was locked, so every agent login was withheld.
+    pub locked: bool,
+}
+
+/// One sync pass in `direction`, as [`VaultSyncClient::sync_once`], except
+/// that the push never uploads a sealed copy of a single-holder (rotating)
+/// login, whoever sealed it and whatever the store, the LLM proxy's own
+/// included (`specs/Remote-LLM-Proxy-Held-Login-Custody.md` § Sync of held
+/// logins, decisions Q59 and Q60). Such a login moves only as a handover
+/// object sealed to the custodian, which is uploaded like any other object.
+/// The pull is unchanged: what it installs is materialized (or refused) by
+/// [`vault_bridge::materialize_into_registry`].
+pub async fn sync_pass(
+    client: &VaultSyncClient,
+    vault: &mut Vault,
+    direction: SyncDirection,
+) -> Result<(SyncReport, Withheld)> {
+    let mut report = SyncReport::default();
+    let mut withheld = Withheld {
+        ids: Vec::new(),
+        locked: false,
+    };
+    if matches!(direction, SyncDirection::Push | SyncDirection::Both) {
+        let (ids, locked) = vault_bridge::withheld_from_upload(vault)?;
+        let to_push: Vec<String> = vault
+            .read_sync_state()?
+            .objects
+            .keys()
+            .filter(|id| !ids.contains(id))
+            .cloned()
+            .collect();
+        client.push_objects(vault, &to_push, &mut report).await?;
+        withheld = Withheld { ids, locked };
+    }
+    if matches!(direction, SyncDirection::Pull | SyncDirection::Both) {
+        client.pull(vault, &mut report).await?;
+    }
+    Ok((report, withheld))
+}
+
+/// Remove from a `--dry-run` / `--status` preview the objects a real push
+/// would not upload, and return them. The vault is unlocked for it only
+/// without a prompt (an explicit passphrase, `AH_VAULT_PASSPHRASE`, the
+/// passphrase file or the OS keystore); a locked vault withholds every agent
+/// login, as the real push does.
+fn preview_withheld(
+    vault: &mut Vault,
+    passphrase: Option<String>,
+    report: &mut SyncReport,
+) -> Vec<String> {
+    let _ = vault_unlock::try_unlock_vault(vault, passphrase, vault_unlock::PromptPolicy::Never);
+    let withheld = vault_bridge::withheld_from_upload(vault)
+        .map(|(ids, _)| ids)
+        .unwrap_or_default();
+    vault.lock();
+    report.pushed.retain(|id| !withheld.contains(id));
+    report.unchanged.retain(|id| !withheld.contains(id));
+    report.conflicts.retain(|id| !withheld.contains(id));
+    withheld
+}
+
 /// What the pull side of custody did.
 #[derive(Default)]
 struct HandoverReport {
@@ -437,7 +528,9 @@ pub async fn run_background_pass(
     } else {
         SyncDirection::Pull
     };
-    let sync = client.sync_once(vault, direction).await?;
+    // The daemon never uploads a single-holder login's sealed copy either
+    // (decisions Q59, Q60): the same pass as `ah credentials sync`.
+    let (sync, _withheld) = sync_pass(client, vault, direction).await?;
     let mut bridge = vault_bridge::BridgeReport::default();
     if unlocked {
         // Re-apply EVERY registry envelope the vault holds, not only the objects
@@ -709,10 +802,12 @@ pub(crate) fn resolve_sync_target(
 }
 
 /// Print a [`SyncReport`] (plus the registry-bridge summary, when a real sync
-/// ran) as human text or JSON.
+/// ran) as human text or JSON. `withheld` lists the local objects the push
+/// did not upload (single-holder logins, decision Q59).
 fn print_report(
     report: &SyncReport,
     bridge: Option<&vault_bridge::BridgeReport>,
+    withheld: &[String],
     server: &str,
     json: bool,
     action: &str,
@@ -725,6 +820,7 @@ fn print_report(
             "pulled": report.pulled,
             "conflicts": report.conflicts,
             "unchanged": report.unchanged,
+            "withheld": withheld,
         });
         if let Some(bridge) = bridge {
             value["registry"] = serde_json::to_value(bridge)?;
@@ -743,6 +839,12 @@ fn print_report(
             println!(
                 "  conflicts resolved (last-writer-wins): {}",
                 report.conflicts.join(", ")
+            );
+        }
+        if !withheld.is_empty() {
+            println!(
+                "  not uploaded (rotating logins are never uploaded for every device): {}",
+                withheld.join(", ")
             );
         }
         if let Some(bridge) = bridge {
