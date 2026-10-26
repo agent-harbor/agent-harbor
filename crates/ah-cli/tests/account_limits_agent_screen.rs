@@ -124,6 +124,28 @@ fn sibling_binary(name: &str) -> PathBuf {
     path
 }
 
+/// The fixture agent binary the fronts in `agents_dir` start.
+///
+/// On macOS the collected agent runs under collection mode's Seatbelt
+/// profile (milestone AL19c), which lets it execute only from the system
+/// directories and from its own program's directory: the front's. So the
+/// fixture binary is linked (or copied) beside the fronts there, as a real
+/// agent's executables sit beside its launcher. Elsewhere the built binary
+/// is started where it is.
+fn fixture_agent_binary(agents_dir: &Path) -> PathBuf {
+    let built = sibling_binary("mock-agent-usage");
+    if !cfg!(target_os = "macos") {
+        return built;
+    }
+    let placed = agents_dir.join("mock-agent-usage");
+    if !placed.is_file() {
+        std::fs::hard_link(&built, &placed)
+            .or_else(|_| std::fs::copy(&built, &placed).map(drop))
+            .expect("place the fixture agent beside its fronts");
+    }
+    placed
+}
+
 /// The fixture provider and the readings it serves.
 struct Provider {
     url: String,
@@ -381,7 +403,7 @@ impl World {
         let front = self.agents_dir.join(agent);
         let text = format!(
             "#!/bin/sh\nexec {} --flavor {agent} --script {} -- \"$@\"\n",
-            sibling_binary("mock-agent-usage").display(),
+            fixture_agent_binary(&self.agents_dir).display(),
             script_path.display()
         );
         std::fs::write(&front, text).expect("write the agent front");

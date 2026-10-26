@@ -86,7 +86,7 @@ wait-out, which today read the merged snapshot.
 | Server sync (workstation daemons)                       | ⚠     | AL16 implemented: the device daemon's sync worker (`ah_rest_server::account_limits::sync`, started by `ah-cli`'s `daemon::account_limits_sync`) pushes in `local_seq` order, applies each acknowledged skew to its own rows and re-merges them, and pulls `GET /api/v1/account-limits/sync/windows`; a named per-client API key binds the device id it names (migration `20261025000300`); `sync_status` in the list, the SSE stream, the CLI note and the WebUI line. The review added the `local_seq_conflict` answer and renumbering, one device per named key (migration `20261025000400`) and the refreshed rows. The live step on the operator's server and workstation is pending                                                              |
 | Executor and remote-proxy reporting                     | ⚠     | AL17 implemented: an enrolled executor reports its observations as `ReportAccountLimitObservations` control messages over its SVID-authenticated QUIC connection (`ah_executor_control_proto::account_limits`; the push-only sync worker of `ah server enrollment-agent`; the gateway answers through `ah_rest_server::enrollment::account_limits`), stored under `executor:<executor id>`; `serve-remote` reports every proxied response's windows as sink (c) with its service token (`account-limits:write`, `ah servers proxy service-token mint --scope`), stored under `proxy:<service token id>`, and renumbers after a `409 local_seq_conflict`. The `just` recipe leg and the live steps have not run yet.                                   |
 | History retention tiers, history route, `--history`     | ⚠     | AL18 implemented: `AccountLimitStore::prune_history` (48 h full, the last row of each UTC hour to 30 d, of each UTC day to 180 d; never a row a latest row was set from, a device's highest `local_seq` or an own row no sync server has acknowledged) on an hourly timer of every open server (`ah_rest_server::account_limits::retention`), `GET /api/v1/account-limits/{account_id}/history`, `getAccountLimitHistory` and `ah credentials status <account> --history <WINDOW> --since <dur>`. The just-recipe legs wait on the snapshot daemon                                                                                                                                                                                                    |
-| Agent screens (the agents' own usage screens)           | ⚠     | AL19 implemented: `ah_account_limits::{variants, screens}` (the variant framework, the pure parsers and the collection-mode allow-lists), `raw-tls-mitm-launch --collection-mode`, the `agent_screen` collector in the daemon (off by default: `agent-screen-enabled`), `refused_requests` in the collector state, the fixture agent `mock-agent-usage`. The `just` recipe legs and the live step have not run yet                                                                                                                                                                                                                                                                                                                                    |
+| Agent screens (the agents' own usage screens)           | ⚠     | AL19 implemented: `ah_account_limits::{variants, screens}` (the variant framework, the pure parsers and the collection-mode allow-lists), `raw-tls-mitm-launch --collection-mode`, the `agent_screen` collector in the daemon (off by default: `agent-screen-enabled`), `refused_requests` in the collector state, the fixture agent `mock-agent-usage`. The `just` recipe legs and the live step have not run yet. AL19c confines collection mode on macOS with a Seatbelt profile; its macOS-only tests and the macOS build check have not run yet                                                                                                                                                                                                  |
 | Agent limit messages (passive agent output)             | ☐      | AL19b (deferrable)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
 | Variant recognition in the fallback and body parsers    | ⚠     | AL24 implemented: every usage body (five, and the Code Assist collector's `loadCodeAssist` answer), agent screen and browser page reads through `ah_account_limits::variants`; `last_variant` in the collector state, REST `collectors[]` and `ah credentials status <account>`; the browser runtime answers `unknown_variant` for a JSON lookup of an unknown shape; the page surfaces registered. The `just` recipe leg and the live step have not run yet                                                                                                                                                                                                                                                                                          |
 | Opt-in breakage telemetry (client wiring)               | ⚠     | AL22 implemented against the client of [Breakage-Ingestion-API.md](Breakage-Ingestion-API.md) (BI5, BI5b): drift detail in every parser, the scheduler into the daemon outbox, the host capture wrapper over the outbox route; the live step is pending                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
@@ -1347,15 +1347,43 @@ only). What differs from, or settles, the design above:
   library that ignores `HTTPS_PROXY`, a provider address the redirector was
   not given, a static binary the preload never loads into). So in
   collection mode the launcher confines the agent, and every process it
-  starts, with a Landlock ruleset (ABI 4, `LANDLOCK_ACCESS_NET_CONNECT_TCP`)
-  that allows a TCP connect to the listener's port only; any other connect
-  fails with `EACCES` and the listener is the agent's only TCP egress. A
-  host that cannot enforce it (macOS, a Linux kernel before 6.7) refuses
-  collection mode, and the collector then supports no account there:
-  agent-screen collection is Linux-only until macOS has an equivalent
-  confinement (a Seatbelt profile that allows outbound connections to the
-  listener only). Landlock governs TCP only; UDP is not confined, which
-  matters only for an agent that speaks HTTP/3, and none of the three does.
+  starts, so that the listener is its only egress:
+  - _Linux_ (AL19): a Landlock ruleset (ABI 4,
+    `LANDLOCK_ACCESS_NET_CONNECT_TCP`) that allows a TCP connect to the
+    listener's port only; any other connect fails with `EACCES`. Landlock
+    governs TCP only; UDP is not confined, which matters only for an agent
+    that speaks HTTP/3, and none of the three does.
+  - _macOS_ (AL19c): the agent runs under `/usr/bin/sandbox-exec` with a
+    Seatbelt profile (`llm_api_proxy::collection_mode::SeatbeltConfinement`)
+    whose only network allowance is
+    `(allow network-outbound (remote ip "localhost:<listener port>"))`, after
+    `(deny network*)` (Seatbelt applies the last matching rule). Any other
+    connection, TCP or UDP, to another loopback port or to any non-loopback address, fails with `EPERM`, and so
+    does name resolution (no Mach service, the resolver's included, is
+    reachable). The profile's file and process rules are those of Agent
+    Harbor's macOS agent profile or narrower: deny by default; read
+    everywhere except the operator's secrets (`~/.ssh`, `~/Library/Keychains`,
+    `~/.gnupg`, `~/.aws`, `~/.config/gcloud`, `~/.azure`, `~/.kube`,
+    `~/.npmrc`, `~/.docker`, under the real home from the password database),
+    Agent Harbor's state and the system's account databases; write only the
+    shared temporary directories, `/dev`, the launch's artifact directory,
+    its working directory and its `HOME` when that is not the real home;
+    execute only from the system directories, `/nix/store` and the agent
+    program's directory (as written and resolved); process information
+    limited to the agent itself. `sandbox-exec` is protected by System
+    Integrity Protection, so dyld drops the `DYLD_*` variables when it starts
+    and the native connect redirector does not reach the agent there: the
+    agent reaches the listener through `HTTPS_PROXY`, which the three agents
+    honour, or the Node preload, and an agent that honours neither fails to
+    connect rather than reaching a provider. An agent whose executables lie
+    outside its program's directory (an npm-installed Codex starts a native
+    binary from its package's `vendor/` directory) cannot start under the
+    profile and its run fails, as it would under the agent profile.
+
+  A host that cannot enforce either (another operating system, a Linux
+  kernel before 6.7, a macOS without `sandbox-exec`) refuses collection
+  mode, and the collector then supports no account there.
+
 - _Cleanup._ The run's process group is killed on every way out of a run,
   the collector's own future being dropped included, so no process the
   agent started outlives it; the throwaway home is removed with it, and one
@@ -1597,10 +1625,11 @@ dropped, so OpenCode's Copilot login and OpenRouter key have no
 `proxy_body` source (the matcher still recognises both endpoints, for the
 Copilot CLI's traffic); `agent_screen` needs
 `agent-screen-enabled`, the agent's binary and a host that can confine the
-agent's egress, which is **Linux 6.7 or later only** (Landlock): on macOS it
-needs a Seatbelt profile (milestone AL19c, not built), so a macOS daemon has
-no agent-screen source; `browser_page` needs `browser-enabled` and an Agent
-Harbor browser profile the registry names for the account.
+agent's egress (requirement `egress_confinement`): Linux 6.7 or later
+(Landlock, AL19) or macOS with `/usr/bin/sandbox-exec` (a Seatbelt profile,
+AL19c); elsewhere a daemon has no agent-screen source; `browser_page` needs
+`browser-enabled` and an Agent Harbor browser profile the registry names for
+the account.
 
 The **setup-token gap**: a Claude account that holds only a setup token has
 no quota-free scheduled source unless it has a browser profile. Its windows

@@ -19,7 +19,7 @@
 //!   a header family or a page surface), whether it is built or planned (and
 //!   by which milestone), whether its wire shape is confirmed, which agents
 //!   and credential kinds it serves, and what else it needs (traffic through
-//!   the proxy, a browser profile, an opt-in, Linux egress confinement).
+//!   the proxy, a browser profile, an opt-in, egress confinement).
 //!
 //! [`decide`] combines them. An agent whose accounts the registry cannot
 //! hold (`AgentSoftware::supports_credentials` false) has no source whatever
@@ -136,10 +136,11 @@ pub enum Requirement {
     AgentScreenOptIn,
     /// The agent's binary is installed on the device.
     AgentBinary,
-    /// The agent's TCP egress can be confined to the collection proxy:
-    /// Linux 6.7 or later (Landlock ABI 4). macOS needs a Seatbelt profile
-    /// (milestone AL19c, not built), so agent screens are Linux-only.
-    LinuxEgressConfinement,
+    /// The agent's egress can be confined to the collection proxy: Linux 6.7
+    /// or later (Landlock ABI 4, milestone AL19), or macOS with
+    /// `/usr/bin/sandbox-exec` (a Seatbelt profile, milestone AL19c). Elsewhere
+    /// collection mode is refused, so agent screens serve no account there.
+    EgressConfinement,
     /// The registry names an Agent Harbor browser profile for the account,
     /// signed in by Agent Harbor itself.
     BrowserProfile,
@@ -270,7 +271,7 @@ const BUILT: SourceState = SourceState::Built;
 const AGENT_SCREEN: &[Requirement] = &[
     Requirement::AgentScreenOptIn,
     Requirement::AgentBinary,
-    Requirement::LinuxEgressConfinement,
+    Requirement::EgressConfinement,
 ];
 /// The requirements of every browser-page source (AL13).
 const BROWSER: &[Requirement] = &[Requirement::BrowserProfile, Requirement::BrowserOptIn];
@@ -350,7 +351,7 @@ pub const PROVIDERS: &[ProviderCoverage] = &[
                             Requirement::UsageScope,
                             Requirement::AgentScreenOptIn,
                             Requirement::AgentBinary,
-                            Requirement::LinuxEgressConfinement,
+                            Requirement::EgressConfinement,
                         ],
                     ),
                     &[AgentSoftware::Claude],
@@ -921,10 +922,10 @@ mod tests {
         ] {
             assert_eq!(sources(agent, shape, None), Vec::new(), "{agent:?}");
         }
-        // Every agent-screen source needs Linux egress confinement.
+        // Every agent-screen source needs egress confinement.
         for entry in PROVIDERS {
             for source in entry.sources.iter().filter(|source| source.source == AgentScreen) {
-                assert!(source.requires.contains(&Requirement::LinuxEgressConfinement));
+                assert!(source.requires.contains(&Requirement::EgressConfinement));
             }
         }
     }

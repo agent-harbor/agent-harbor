@@ -319,31 +319,50 @@ async fn without_collection_mode_the_same_session_reaches_inference() {
 /// The stand-in agent of the egress test: it ignores the proxy variables and
 /// dials `direct` itself, as a client library that does not honour
 /// `HTTPS_PROXY` (or a provider address the redirector does not know) would,
-/// then dials the collection listener named in `HTTPS_PROXY`, and writes what
-/// each dial did.
+/// then a non-loopback address (`far`), then the collection listener named
+/// in `HTTPS_PROXY`, and writes what each dial did.
 ///
-/// Linux-only, as the egress test that runs it is.
-#[cfg(target_os = "linux")]
+/// Linux and macOS only, as the egress test that runs it is.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 const DIRECT_DIAL_AGENT_PY: &str = r#"
 import os, socket, sys
 direct_host, direct_port = sys.argv[2].rsplit(":", 1)
-def dial(host, port):
+far_host, far_port = sys.argv[3].rsplit(":", 1)
+def dial(host, port, timeout):
     try:
-        socket.create_connection((host, int(port)), timeout=5).close()
+        socket.create_connection((host, int(port)), timeout=timeout).close()
         return "connected"
     except OSError as error:
         return "refused:%d" % (error.errno or 0)
 proxy = os.environ.get("HTTPS_PROXY", "").split("://", 1)[-1]
 proxy_host, proxy_port = proxy.rsplit(":", 1)
-result = "direct=%s listener=%s" % (dial(direct_host, direct_port), dial(proxy_host, proxy_port))
+result = "direct=%s far=%s listener=%s" % (
+    dial(direct_host, direct_port, 5),
+    dial(far_host, far_port, 2),
+    dial(proxy_host, proxy_port, 5),
+)
 with open(sys.argv[1] + ".tmp", "w") as f:
     f.write(result)
 os.rename(sys.argv[1] + ".tmp", sys.argv[1])
 "#;
 
+/// A non-loopback address nothing answers on (TEST-NET-2, RFC 5737; not the
+/// redirector's origin, which the redirector would send to the listener):
+/// a dial to it under the confinement is refused at once; unconfined it
+/// times out or is unreachable.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+const FAR_ADDRESS: &str = "198.51.100.1:443";
+
+/// The errno a confined dial fails with: Landlock refuses a connect with
+/// `EACCES`, a Seatbelt profile with `EPERM` (milestone AL19c).
+#[cfg(target_os = "linux")]
+const CONFINED_ERRNO: i32 = libc::EACCES;
+#[cfg(target_os = "macos")]
+const CONFINED_ERRNO: i32 = libc::EPERM;
+
 /// Run the real `raw-tls-mitm-launch` with the direct-dial stand-in, in
 /// collection mode or not, and return what its dials did.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 async fn direct_dial_through_the_launcher(
     dir: &Path,
     collection: bool,
@@ -375,6 +394,7 @@ async fn direct_dial_through_the_launcher(
         .arg(&script)
         .arg(&marker)
         .arg(direct.to_string())
+        .arg(FAR_ADDRESS)
         .stdout(std::fs::File::create(dir.join("proxy.stdout")).expect("stdout file"))
         .stderr(std::fs::File::create(dir.join("proxy.stderr")).expect("stderr file"))
         .kill_on_drop(true);
@@ -391,19 +411,22 @@ async fn direct_dial_through_the_launcher(
 }
 
 /// Collection mode confines the agent's TCP egress to the listener (AL19
-/// review): an agent that ignores `HTTPS_PROXY` and dials a host directly is
-/// refused by the kernel and the host sees no connection, while the agent
-/// still reaches the listener. The falsifying control is the same launch
-/// without collection mode, whose direct dial connects.
-#[cfg(target_os = "linux")]
+/// review on Linux, AL19c on macOS): an agent that ignores `HTTPS_PROXY` and
+/// dials a loopback host directly, or a non-loopback address, is refused by
+/// the kernel (Landlock's `EACCES`, Seatbelt's `EPERM`) and the loopback
+/// host sees no connection, while the agent still reaches the listener. The
+/// falsifying control is the same launch without collection mode, whose
+/// direct dial connects and whose non-loopback dial fails some other way.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn collection_mode_confines_the_agents_direct_egress_to_the_listener() {
     if !llm_api_proxy::collection_mode::egress_confinement_available() {
-        // The launcher refuses collection mode on such a kernel, so there is
+        // The launcher refuses collection mode on such a host, so there is
         // no confinement to observe; recorded as a skip, never a pass.
         ci_skip_tracker::record_skipped_test(
             "collection_mode_confines_the_agents_direct_egress_to_the_listener",
-            "the kernel has no Landlock network rights (ABI 4)",
+            "the host cannot confine egress (no Landlock network rights, ABI 4, or no \
+             /usr/bin/sandbox-exec)",
         );
         return;
     }
@@ -411,10 +434,22 @@ async fn collection_mode_confines_the_agents_direct_egress_to_the_listener() {
         .await
         .expect("bind the direct-dial target");
     let direct_addr = direct.local_addr().expect("direct-dial address");
+    let confined_refusal = format!("refused:{CONFINED_ERRNO}");
 
     let control = tempfile::tempdir().expect("tempdir");
     let dialled = direct_dial_through_the_launcher(control.path(), false, direct_addr).await;
-    assert_eq!(dialled, "direct=connected listener=connected", "control");
+    let far = |dialled: &str| {
+        dialled
+            .split(' ')
+            .find_map(|part| part.strip_prefix("far="))
+            .unwrap_or_default()
+            .to_string()
+    };
+    assert!(
+        dialled.starts_with("direct=connected far=") && dialled.ends_with(" listener=connected"),
+        "control: {dialled}"
+    );
+    assert_ne!(far(&dialled), confined_refusal, "control: {dialled}");
     tokio::time::timeout(std::time::Duration::from_secs(5), direct.accept())
         .await
         .expect("the control's direct dial arrived")
@@ -424,7 +459,7 @@ async fn collection_mode_confines_the_agents_direct_egress_to_the_listener() {
     let dialled = direct_dial_through_the_launcher(confined.path(), true, direct_addr).await;
     assert_eq!(
         dialled,
-        format!("direct=refused:{} listener=connected", libc::EACCES),
+        format!("direct={confined_refusal} far={confined_refusal} listener=connected"),
         "only the listener is reachable"
     );
     assert!(

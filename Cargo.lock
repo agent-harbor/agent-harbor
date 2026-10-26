@@ -12071,6 +12071,7 @@ dependencies = [
  "ah-proxy-ca-custody",
  "ah-rest-api-contract",
  "ah-rest-server",
+ "ah-sandbox-macos",
  "ah-scenario-format",
  "ah-static-inject",
  "ah-test-paths",

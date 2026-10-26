@@ -45,6 +45,11 @@ ah-notification-routing = { workspace = true }
 # RLP-AREQ3: the OS secret store that holds the proxy CA private keys.
 ah-proxy-ca-custody = { workspace = true }
 ah-rest-api-contract = { workspace = true }
+# Account Limits AL19c: on macOS, collection mode confines the collected
+# agent's egress to the collection listener with a Seatbelt profile. The
+# builder is pure text on every platform, so the profile is unit-tested on
+# Linux too; only `sandbox-exec` runs it, on macOS.
+ah-sandbox-macos = { workspace = true }
 ah-scenario-format = { workspace = true }
 # SBI-M4b: LD_PRELOAD-immunity ELF sniff to gate the ptrace execve-supervisor
 # for static-pie agents (grok) launched under this wrapper.

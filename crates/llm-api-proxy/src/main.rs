@@ -3124,6 +3124,24 @@ async fn run_raw_tls_mitm_launch(
     // count must describe the REAL agent binary, not `ah`.
     let original_agent_program = command[0].clone();
     let effective_command = maybe_wrap_static_supervise(command, allowlist_service.is_some());
+    // Collection mode on macOS (Account Limits AL19c): the agent runs under
+    // `sandbox-exec` with a Seatbelt profile whose only network allowance is
+    // the listener's loopback port
+    // (`collection_mode::seatbelt_confined_command`); `confine_agent_egress`
+    // below refuses a command without it.
+    #[cfg(target_os = "macos")]
+    let effective_command = if collection_confined {
+        llm_api_proxy::collection_mode::seatbelt_confined_command(
+            effective_command,
+            mitm_addr.port(),
+            &out_dir,
+        )
+        .map_err(|e| -> Box<dyn std::error::Error> {
+            Box::new(std::io::Error::other(e.to_string()))
+        })?
+    } else {
+        effective_command
+    };
     let mut child = tokio::process::Command::new(&effective_command[0]);
     let command = &effective_command;
     let stdout = if inherit_child_stdio {
