@@ -1740,6 +1740,9 @@ async fn run_serve_remote(args: ServeRemoteArgs) -> Result<(), Box<dyn std::erro
         listen_addr: args.listen,
         state_dir,
         ca_key_store: serve_remote_key_store(),
+        // A unit that loads the CA key credential (decision Q62) names its
+        // credentials directory here; the key is read from it, never written.
+        ca_key_credential: ah_proxy_ca_custody::SystemdCredential::from_env(),
         public_names: args.public_names,
         route_overrides: routes,
         upstream_ca_cert_path: args.upstream_ca_cert,

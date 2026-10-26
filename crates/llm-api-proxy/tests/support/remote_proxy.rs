@@ -468,6 +468,11 @@ pub struct ProxySetup {
     /// Further configuration-file text after `[credentials.default-accounts]`
     /// (for example `[credentials.selection]`).
     pub config_extra: String,
+    /// `$CREDENTIALS_DIRECTORY` of the proxy, as a systemd unit that loads
+    /// credentials would set it (decision Q62); `None` removes the variable,
+    /// so a test never sees the credentials of a unit the test runner itself
+    /// may run in.
+    pub credentials_directory: Option<PathBuf>,
 }
 
 impl ProxySetup {
@@ -519,6 +524,7 @@ impl ProxySetup {
             extra_args: Vec::new(),
             token_verifier_args: None,
             config_extra: String::new(),
+            credentials_directory: None,
         };
         setup.write_config();
         setup
@@ -642,6 +648,14 @@ impl ProxySetup {
             command.arg("--upstream-ca-cert").arg(ca);
         }
         command.args(&self.extra_args);
+        match &self.credentials_directory {
+            Some(dir) => {
+                command.env(ah_proxy_ca_custody::CREDENTIALS_DIRECTORY_ENV, dir);
+            }
+            None => {
+                command.env_remove(ah_proxy_ca_custody::CREDENTIALS_DIRECTORY_ENV);
+            }
+        }
         // Maximum verbosity, so the key-material scan covers every log line.
         command
             .env("RUST_LOG", "trace")

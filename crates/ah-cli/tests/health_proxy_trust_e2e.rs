@@ -72,6 +72,8 @@ impl Device {
             .env("XDG_STATE_HOME", home.join(".local/state"))
             .env("XDG_RUNTIME_DIR", self.root.path().join("run"))
             .env_remove("DBUS_SESSION_BUS_ADDRESS")
+            // Only serve-remote's record tells this `ah` about a credential.
+            .env_remove(ah_proxy_ca_custody::CREDENTIALS_DIRECTORY_ENV)
             .env("NO_COLOR", "1")
             .env_remove("AH_REMOTE_SERVER")
             .env_remove("AH_REST_BASE_URL")
@@ -189,5 +191,94 @@ fn health_reports_a_proxy_ca_key_in_a_file_and_names_the_repair() {
     assert!(
         text.contains("ah health fix-proxy-trust"),
         "see the test log"
+    );
+}
+
+/// Decision Q62: `serve-remote` loaded its key from the systemd credential
+/// (recorded in `ca-key-source.json`). The real `ah` reports the key in the
+/// credential and, while the key file the credential was made from remains,
+/// names the deletion and the command that reads the credential before it
+/// (the record alone deletes nothing); once the file is gone the entry
+/// passes.
+#[cfg(unix)]
+#[test]
+fn health_reports_a_serve_remote_key_in_a_systemd_credential() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let mut log = FailureLog::new(
+        SUITE,
+        "health_reports_a_serve_remote_key_in_a_systemd_credential",
+    );
+    let device = Device::new();
+    let dir = device.legacy_serve_remote();
+    let dir_arg = dir.to_string_lossy().into_owned();
+
+    // What serve-remote does in a unit loading the credential: a stand-in
+    // for the unit's credentials directory (0700, the key at 0400).
+    let credentials = device.root.path().join("credentials");
+    std::fs::create_dir_all(&credentials).expect("mkdir");
+    std::fs::set_permissions(&credentials, std::fs::Permissions::from_mode(0o700)).expect("chmod");
+    let credential = ah_proxy_ca_custody::SystemdCredential::in_dir(&credentials);
+    std::fs::copy(dir.join("ca-key.pem"), credential.path()).expect("copy key");
+    std::fs::set_permissions(credential.path(), std::fs::Permissions::from_mode(0o400))
+        .expect("chmod");
+    let state = CaStateDir::new(&dir).with_systemd_credential(Some(credential));
+    let ca = state.load(&["localhost".parse().expect("public name")]).expect("load");
+    state.record_key_source(&ca).expect("record");
+
+    let args = [
+        "health",
+        "fix-proxy-trust",
+        "--json",
+        "--dry-run",
+        "--proxy-state-dir",
+        dir_arg.as_str(),
+    ];
+    let output = device.run(&mut log, "fix-proxy-trust with the file left", &args);
+    assert_eq!(output.status.code(), Some(1), "see the test log");
+    let report: Value = serde_json::from_slice(&output.stdout).expect("JSON on stdout");
+    let entry = serve_remote_entry(&report["checks"]);
+    assert_eq!(entry["key_storage"], "file", "{entry}");
+    let changes = report["changes"].as_array().expect("changes");
+    assert_eq!(changes.len(), 1, "{changes:?}");
+    assert_eq!(changes[0]["action"], "delete-key-file", "{changes:?}");
+    // The record alone is not proof that the credential still holds the
+    // key: the deletion is named, with the command that reads the credential.
+    assert_eq!(changes[0]["outcome"], "skipped", "{changes:?}");
+    assert!(
+        changes[0]["detail"]
+            .as_str()
+            .is_some_and(|detail| detail.contains("systemd-run --pty")),
+        "{changes:?}"
+    );
+    assert!(
+        dir.join("ca-key.pem").is_file(),
+        "a dry run deletes nothing"
+    );
+
+    std::fs::remove_file(dir.join("ca-key.pem")).expect("remove the file");
+    let output = device.run(
+        &mut log,
+        "health --json",
+        &[
+            "health",
+            "--json",
+            "--proxy-state-dir",
+            dir_arg.as_str(),
+            "--skip-fs",
+            "--skip-browser-profiles",
+            "--supported-agents",
+            "none",
+            "--check-agent-credentials",
+            "skip",
+        ],
+    );
+    assert!(output.status.success(), "see the test log");
+    let report: Value = serde_json::from_slice(&output.stdout).expect("JSON on stdout");
+    let entry = serve_remote_entry(&report["proxy_trust"]);
+    assert_eq!(entry["key_storage"], "systemd-credential", "{entry}");
+    assert_eq!(entry["problems"], serde_json::json!([]), "{entry}");
+    assert!(
+        !String::from_utf8_lossy(&output.stdout).contains("PRIVATE KEY"),
+        "no key material is printed"
     );
 }

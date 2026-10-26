@@ -3168,6 +3168,7 @@ dependencies = [
  "ah-macos-keychain",
  "ah-vault",
  "keyring-core",
+ "libc",
  "tempfile",
  "thiserror 1.0.69",
  "tracing",
