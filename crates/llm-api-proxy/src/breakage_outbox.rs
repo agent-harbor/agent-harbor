@@ -162,23 +162,36 @@ impl fmt::Debug for DaemonOutboxHttp {
     }
 }
 
+/// Whether `url` is plain `http://` to a loopback address (`localhost`,
+/// `127.0.0.0/8`, `::1`) with no query: the only kind of URL the outbox's
+/// GUI token may travel to. Used for the daemon's URL here, and by the
+/// launcher for the long-running proxy's URL before it hands that proxy the
+/// token in `/prepare-session` (milestone AL26): the request is plain HTTP,
+/// so a proxy elsewhere on the network would receive the token in clear.
+pub fn is_loopback_http_url(url: &str) -> bool {
+    let Ok(url) = reqwest::Url::parse(url.trim()) else {
+        return false;
+    };
+    let loopback = url.host_str().is_some_and(|host| {
+        host.eq_ignore_ascii_case("localhost")
+            || host
+                .trim_start_matches('[')
+                .trim_end_matches(']')
+                .parse::<std::net::IpAddr>()
+                .is_ok_and(|address| address.is_loopback())
+    });
+    url.scheme() == "http" && loopback && url.query().is_none()
+}
+
 impl DaemonOutboxHttp {
     /// A client of the daemon at `base_url` (its REST root) presenting
     /// `token`. Refuses anything but `http://` to a loopback address: the
     /// token is a GUI token and goes to the local daemon only.
     pub fn new(base_url: &str, token: String) -> anyhow::Result<Self> {
-        let url = reqwest::Url::parse(base_url.trim())?;
-        let loopback = url.host_str().is_some_and(|host| {
-            host.eq_ignore_ascii_case("localhost")
-                || host
-                    .trim_start_matches('[')
-                    .trim_end_matches(']')
-                    .parse::<std::net::IpAddr>()
-                    .is_ok_and(|address| address.is_loopback())
-        });
-        if url.scheme() != "http" || !loopback || url.query().is_some() {
+        if !is_loopback_http_url(base_url) {
             anyhow::bail!("the breakage outbox URL must be http:// to a loopback address");
         }
+        let url = reqwest::Url::parse(base_url.trim())?;
         if token.trim().is_empty() {
             anyhow::bail!("the breakage outbox token is empty");
         }

@@ -2795,8 +2795,11 @@ pub struct LaunchAffinityState {
     /// The breakage outbox coordinates of a launch whose capture wrapper runs
     /// on the host (Account Limits Dashboard AL22): set only while reporting
     /// is on and a daemon runs, and held with the launch, so the daemon
-    /// revokes the token when the launch ends. A sandboxed launch never has
-    /// one.
+    /// revokes the token when the launch ends. A sandboxed capture wrapper
+    /// is never handed it. From AL26 a launch through a long-running proxy
+    /// on this host holds one too, for its prepared session
+    /// (`proxy_session_account_binding_for`); the token stays in this
+    /// process and that proxy's memory, never in the agent's environment.
     pub breakage_outbox_lease: Option<crate::breakage_reports_cmd::BreakageOutboxLease>,
 }
 
@@ -8489,9 +8492,13 @@ impl AgentStartArgs {
             // recorder reports breakage over the daemon's outbox route while
             // reporting is on, with this launch's connection-bound GUI token
             // (the lease a capture wrapper on the host uses, AL22). Only a
-            // launch that records limits (a registry account) asks for one.
+            // launch that records limits (a registry account) asks for one,
+            // and only for a proxy on this host (the token travels over plain
+            // HTTP; `proxy_may_report_breakage`), so no token is minted for a
+            // proxy that may not receive it.
             if self.launch_affinity.breakage_outbox_lease.is_none()
                 && self.launch_affinity.registry.is_some()
+                && Self::proxy_may_report_breakage(proxy_url)
             {
                 self.launch_affinity.breakage_outbox_lease =
                     crate::breakage_reports_cmd::breakage_outbox_lease_for_launch().await;
@@ -10183,7 +10190,8 @@ impl AgentStartArgs {
             wait_out_session_limit_up_to_secs: Some(wait_out.threshold.as_secs()),
             agent: Some(agent_software),
         };
-        let session_account_binding = self.proxy_session_account_binding(
+        let session_account_binding = self.proxy_session_account_binding_for(
+            proxy_url,
             &credential_materials,
             resolved_credentials,
             repo_llm_policy,
@@ -10286,6 +10294,37 @@ impl AgentStartArgs {
             "Resolved wait-out-session-limit-up-to for the session's credential switcher"
         );
         Ok(resolved)
+    }
+
+    /// Whether the proxy at `proxy_url` may be handed the launch's breakage
+    /// outbox coordinates (Account Limits Dashboard AL26): only a proxy on
+    /// this host, over loopback. `/prepare-session` is plain HTTP, so a
+    /// proxy elsewhere (`--llm-api-proxy-url` naming another machine) would
+    /// receive the daemon's GUI token in clear, and its own daemon is not
+    /// the one the token belongs to anyway.
+    fn proxy_may_report_breakage(proxy_url: &str) -> bool {
+        llm_api_proxy::breakage_outbox::is_loopback_http_url(proxy_url)
+    }
+
+    /// [`Self::proxy_session_account_binding`] for the proxy at `proxy_url`:
+    /// without the breakage outbox coordinates unless that proxy is on this
+    /// host ([`Self::proxy_may_report_breakage`]).
+    fn proxy_session_account_binding_for(
+        &self,
+        proxy_url: &str,
+        credential_materials: &ProxyCredentialSessionMaterials,
+        resolved_credentials: &ResolvedCredentials,
+        repo_llm_policy: Option<&ah_credentials::config::EffectiveRepoLlmPolicy>,
+    ) -> Option<llm_api_proxy::rate_limit_wait::SessionAccountBinding> {
+        let mut binding = self.proxy_session_account_binding(
+            credential_materials,
+            resolved_credentials,
+            repo_llm_policy,
+        )?;
+        if !Self::proxy_may_report_breakage(proxy_url) {
+            binding.breakage_outbox = None;
+        }
+        Some(binding)
     }
 
     /// The `/prepare-session` `session_account_binding`: the session row the

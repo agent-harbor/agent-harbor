@@ -15116,7 +15116,48 @@ async fn test_al26_the_prepared_session_binding_carries_the_breakage_outbox_only
     let wire = serde_json::to_value(&binding).expect("the binding serializes");
     let decoded: llm_api_proxy::rate_limit_wait::SessionAccountBinding =
         serde_json::from_value(wire).expect("the proxy decodes the binding");
-    assert_eq!(decoded.breakage_outbox, Some(coordinates));
+    assert_eq!(decoded.breakage_outbox, Some(coordinates.clone()));
+
+    // The review's security finding: `/prepare-session` is plain HTTP, so
+    // the coordinates go only to a proxy on this host. A proxy URL naming
+    // another machine (documentation addresses and an invented name), or not
+    // plain loopback http, gets the binding without them; a loopback proxy
+    // gets them.
+    for remote in [
+        "http://192.0.2.10:18080",
+        "http://proxy.example.invalid:18080",
+        "https://127.0.0.1:18080",
+        "http://[2001:db8::1]:18080",
+        "not a url",
+    ] {
+        assert!(
+            !AgentStartArgs::proxy_may_report_breakage(remote),
+            "{remote}"
+        );
+        let binding = args
+            .proxy_session_account_binding_for(remote, &materials, &resolved, None)
+            .expect("a stored-account launch has a binding");
+        assert_eq!(binding.breakage_outbox, None, "{remote}");
+        assert!(
+            binding.device_id.is_some(),
+            "{remote}: the rest of the binding stays"
+        );
+    }
+    for local in [
+        "http://127.0.0.1:18080",
+        "http://localhost:18080/",
+        "http://[::1]:18080",
+    ] {
+        assert!(AgentStartArgs::proxy_may_report_breakage(local), "{local}");
+        let binding = args
+            .proxy_session_account_binding_for(local, &materials, &resolved, None)
+            .expect("a stored-account launch has a binding");
+        assert_eq!(
+            binding.breakage_outbox.as_ref(),
+            Some(&coordinates),
+            "{local}"
+        );
+    }
 
     // Negative control: no lease (the gate is off), no coordinates.
     args.launch_affinity.breakage_outbox_lease = None;
