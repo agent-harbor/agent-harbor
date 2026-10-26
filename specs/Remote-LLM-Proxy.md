@@ -408,6 +408,7 @@ in the file named.
 | Q90 | ☐ Proposed: `list` and `status` show each account with its credentials (revises Q79)                                                      | [Operations § Decisions](Vault-Account-Credentials-Operations.md#decisions)                      |
 | Q91 | ☐ Proposed: migration makes every current login a credential of the account of its identity, without a sign-in                            | [Migration](Vault-Account-Credentials-Migration.md#migration-of-the-current-deployment-q91)      |
 | Q92 | ☐ Proposed: claim, handover, adoption and holder tombstones act on credentials                                                            | [Vault accounts and credentials § Decisions](Vault-Account-Credentials.md#decisions)             |
+| Q93 | A sandboxed relay dials the proxy at the address this host resolves its name to; the allowlist admits that address (FC8)                  | [Launch § Decisions](Remote-LLM-Proxy-Launch.md#decisions)                                       |
 
 ## Open Questions
 

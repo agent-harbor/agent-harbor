@@ -1399,7 +1399,15 @@ host's `127.0.0.1` at its gateway `10.0.2.2`, the mechanism every
 host-loopback LLM endpoint uses, and `ah` passes the relay
 `--remote-proxy-dial 10.0.2.2:PORT`: the relay dials there while its TLS
 handshake still verifies the URL's own host against the verified CA, so
-only the route changes. The FIFO and the CA copy live in the launch's output
+only the route changes. A proxy named by a host name is resolved by `ah` on
+this host, with this host's name service, before the sandbox starts, and the
+relay is passed `--remote-proxy-dial ADDRESS:PORT` for the address it
+resolved to (a loopback one becomes the gateway route above); the allowlist
+admits that address, for the proxy's port only, with the name. The sandbox's own resolver does not see
+what this host's name service resolves by other means (mDNS `.local` names,
+`/etc/hosts` through `nscd`), so a relay left to resolve the name itself
+could not reach the proxy (decision Q93,
+[Remote-LLM-Proxy-Launch.md § The default Linux sandbox](Remote-LLM-Proxy-Launch.md#the-default-linux-sandbox-decision-q93)). The FIFO and the CA copy live in the launch's output
 directory, which the sandbox mounts for the wrapper as it does for local
 capture.
 

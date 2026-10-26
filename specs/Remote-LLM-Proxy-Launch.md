@@ -32,8 +32,9 @@ When `[llm-proxy] url` is set (or `--llm-api-proxy-url` is given), `ah <agent>`:
    agent's environment and the placeholder is set instead (Q12). Under the
    default Linux namespace sandbox the relay runs inside the sandbox with the
    agent, as the local capture wrapper does, and the sandbox's egress
-   allowlist admits the proxy as the agent's LLM endpoint
-   ([LLM-Request-Capture.md § Remote-mode launch](LLM-Request-Capture.md#remote-mode-launch-device-relay)).
+   allowlist admits the proxy as the agent's LLM endpoint, at the address
+   `ah` resolved its host to on this host, which the relay dials (Q93,
+   [§ The default Linux sandbox](#the-default-linux-sandbox-decision-q93)).
    `--account` names an account of the proxy host's registry; it travels in
    the capture-session request and is never resolved against the device's
    registry (Q2).
@@ -108,6 +109,114 @@ agents have an active account there), so devices need no list that must be
 kept in step with it. The fallback keys on the proxy's answer about the
 **agent**, not about an account or the connection, because only that answer
 says the operator did not ask for this agent to be proxied.
+
+## The default Linux sandbox (decision Q93)
+
+`ah <agent>` runs the agent in the Linux namespace sandbox unless
+`--no-sandbox` is given, and in remote mode the relay runs inside it with the
+agent. The sandbox has a network namespace of its own: its loopback is not
+this host's, its uplink is slirp4netns behind a deny-by-default egress
+firewall, and it resolves names only through its filtering resolver and
+slirp's DNS forwarder. The agent's connection to the relay stays on the
+sandbox's own loopback; the relay's connection to the proxy is the one the
+sandbox must admit.
+
+**Rule.** `ah` resolves the proxy's host on this host, with this host's name
+service, before the sandbox starts, and the relay dials the address it
+resolved to (`--remote-proxy-dial`), while its TLS handshake still verifies
+the proxy for the URL's own host against the verified CA:
+
+- a proxy on this host's loopback (`localhost`, a loopback address, or a name
+  resolving to one) is dialled at the sandbox's gateway `10.0.2.2` for its
+  one port, which the sandbox opens as it opens any host-loopback LLM
+  endpoint;
+- a proxy named by an address is dialled at that address;
+- a proxy named by a host name is dialled at the first IPv4 address the
+  name resolved to; one address only, however many the name has.
+
+The egress allowlist admits that address as the agent's LLM endpoint, and,
+for a host name, the name too, which keeps the sandbox on its filtering
+resolver rather than opening its DNS. The allowlist admits an address whole,
+so the sandbox narrows this one to the proxy's port
+(`Sandbox::with_egress_port_restrictions`, an nftables chain that drops every
+other packet to the address): the proxy host's other services stay out of
+reach. Nothing else changes: no other host loopback port, no other
+destination, and no direct route to a provider host is opened. A host name
+that does not resolve on this host fails the launch, as it fails a
+`--no-sandbox` launch.
+
+**Limits.**
+
+- The slirp uplink carries IPv4 only. A proxy at an IPv6 address, or named by
+  a host name that resolves on this host to IPv6 addresses only, has no
+  route from the sandbox: the launch fails saying so and naming
+  `--no-sandbox`, instead of the relay answering `502`.
+- The name is resolved once, when the launch starts. If the proxy host's
+  address changes during the session (a DHCP renewal), the relay keeps
+  dialling the old address and its requests fail until the agent is
+  launched again. A proxy host on a reserved or static address avoids it.
+- A name that also resolves through DNS inside the sandbox (a name of the
+  public DNS rather than a `.local` one) has the addresses it resolves to
+  there admitted by the filtering resolver, as any allowlisted name's are,
+  without the port restriction. The relay never dials them; the name is
+  kept on the allowlist only so the sandbox's DNS stays filtered.
+
+Before Q93 the allowlist admitted the proxy by name and left the relay to
+resolve it inside the sandbox. A name this host resolves by other means than
+DNS through slirp (an mDNS `.local` name, an `/etc/hosts` entry, an answer of
+the host's `nscd`) did not resolve there, or resolved without passing the
+filtering resolver, so the firewall never admitted it: the relay answered
+every agent request `502 Bad Gateway` (agy's `loadCodeAssist: Bad Gateway`,
+Claude Code's `ERR_PROXY_TUNNEL`) on every enrolled device whose
+`[llm-proxy] url` named its proxy host by a `.local` name, while
+`--no-sandbox` worked (the FC8 report).
+
+**Tests.** `crates/ah-cli/tests/remote_llm_proxy_e2e.rs`
+`e2e_remote_proxy_named_by_this_hosts_name_service_works_under_default_linux_sandbox`
+runs the real `ah claude` with its default sandbox, the real relay, proxy and
+server, and the stand-in agent, with the proxy known by a name only `ah`'s
+name service resolves (a private `/etc/hosts`, `nsswitch.conf` and an empty
+`/run/nscd` in a user and mount namespace of `ah`'s own,
+`tests/common/host_names.rs`). The agent's request reaches the provider
+through the relay, the relay dials the address `ah` resolved, and from inside
+the sandbox the agent can open a connection to the proxy's port only, not to
+the simulated provider or the server on this host's loopback. Before Q93 the
+request was answered `502` and the launch failed.
+`e2e_remote_proxy_named_by_this_hosts_name_service_at_a_non_loopback_address_works_under_default_linux_sandbox`
+does the same with the name resolving to a non-loopback address of this
+host, as a fleet device's resolves to the proxy host's LAN address: the
+relay dials that address, and a second service listening on it is out of the
+agent's reach. `crates/sandbox-core/src/tests.rs`
+`test_egress_port_restrictions_narrow_an_admitted_address_to_its_ports`
+proves the narrowing in the sandbox alone, against the control of the
+allowlist without it.
+`crates/ah-cli/tests/held_login_remote_launch_e2e.rs`
+`e2e_real_claude_code_runs_in_the_default_sandbox_on_a_proxy_named_by_this_hosts_name_service`
+and
+`e2e_real_agy_runs_in_the_default_sandbox_on_a_proxy_named_by_this_hosts_name_service`
+run the real Claude Code and agy the same way (`AH_TEST_REQUIRE_REAL_AGENTS=1`
+turns a missing binary into a failure). Unit tests of the route:
+`linux_sandbox_route_admits_only_the_proxy` and
+`linux_sandbox_route_dials_the_address_this_host_resolved`.
+
+**macOS.** 🚧 Refused, not served. The Seatbelt sandbox has no egress
+allowlist: without `--allow-network` its profile denies all network
+(`(deny network*)`), the loopback included, for every agent in every mode,
+and with it allows all. A default sandboxed remote launch on a Mac therefore
+cannot work: the relay, which runs in the sandbox with the agent, can neither
+listen on the loopback for the agent nor reach the proxy. Seatbelt's
+`network-outbound` filter names a remote host only as `localhost` or `*`, so
+it cannot admit the proxy's address alone; admitting `*:PORT` would admit
+that port of every host. `ah` therefore refuses such a launch before the
+relay is prepared, naming `--allow-network` (the sandbox then allows all
+network) and `--no-sandbox`, instead of the agent failing with the relay's
+`502` or a tunnel error (`macos_seatbelt_refusal`, unit test
+`macos_seatbelt_refuses_only_a_sandboxed_launch_without_network`; not yet run on
+a Mac: `ah claude -p hi` on an enrolled Mac must print the refusal). Serving
+it needs the relay outside the Seatbelt sandbox, with the agent admitted to
+the relay's loopback port alone (`(allow network-outbound (remote ip
+"localhost:PORT"))`); that is gap G16 of
+[Remote-LLM-Proxy-Coverage.md](Remote-LLM-Proxy-Coverage.md#gaps).
 
 ## Failure behaviour
 
@@ -289,7 +398,7 @@ into a failure instead of a recorded skip.
 ## Decisions
 
 Resolved open questions of this part. The index of every decision
-(Q1-Q66) is in [Remote-LLM-Proxy.md § Decisions](Remote-LLM-Proxy.md#decisions).
+(Q1-Q93) is in [Remote-LLM-Proxy.md § Decisions](Remote-LLM-Proxy.md#decisions).
 
 - **Agents the proxy cannot serve.** With `[llm-proxy] url` set fleet-wide,
   every agent the proxy has no account for failed its launch, so remote mode
@@ -357,3 +466,23 @@ ah-guest:<key>`, required on every request (`407`
   session's relay, or widen its scope (account, policy and session-scoped
   hosts are fixed by the capture session the host opened; a new one needs
   the token) ([§ Devcontainer and VM guests](#-devcontainer-and-vm-guests)).
+
+- **How the sandboxed relay reaches the proxy.** Under the default Linux
+  namespace sandbox the relay, inside it, resolved the proxy's name itself,
+  and a name this host resolves other than by DNS (a `.local` mDNS name)
+  never reached the egress allowlist: every sandboxed launch on an enrolled
+  device failed with `502 Bad Gateway` from the relay, and `--no-sandbox`
+  worked (the FC8 report).
+
+  _Resolved (Q93, 2026-10-26):_ `ah` resolves the proxy's host on this host
+  before the sandbox starts; the relay dials that address
+  (`--remote-proxy-dial`, the TLS handshake still verifying the URL's host),
+  and the allowlist admits that address, with the name. A proxy on this
+  host's loopback keeps the gateway route for its one port. No other
+  destination, loopback port or provider host is opened, the proxy's address
+  is admitted for its port only, and an unresolvable or IPv6-only name fails
+  the launch
+  ([§ The default Linux sandbox](#the-default-linux-sandbox-decision-q93)).
+  Giving the sandbox this host's name service (its `nscd` socket, mDNS) was
+  rejected: it would let every process in the sandbox resolve any name
+  around the filtering resolver.

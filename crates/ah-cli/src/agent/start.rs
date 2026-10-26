@@ -8951,6 +8951,19 @@ impl AgentStartArgs {
             {
                 use ah_macos_launcher::{MmapExecPolicy, launch_in_sandbox};
 
+                // Remote mode: the relay runs in here with the agent, and a
+                // Seatbelt profile without the network has no room for it
+                // (decision Q93, macOS). Refuse before the relay command is
+                // prepared.
+                if self.remote_llm_proxy.is_some() {
+                    if let Some(refusal) = super::remote_llm_proxy::macos_seatbelt_refusal(
+                        true,
+                        extras_effective_allow_network,
+                    ) {
+                        anyhow::bail!(refusal);
+                    }
+                }
+
                 // Prepare command to get env vars and args
                 let (cmd, capture_wrapped) = self
                     .prepare_agent_command_with_optional_request_capture(
@@ -9573,11 +9586,14 @@ impl AgentStartArgs {
                     egress_agent_software(agent_software, self.acp_agent_cmd.as_deref());
                 // Remote LLM proxy: the relay runs in here with the agent, and
                 // the proxy is where every LLM request goes, so it — not the
-                // provider — is the LLM endpoint the allowlist admits.
+                // provider — is the LLM endpoint the allowlist admits: the
+                // address the relay was told to dial when the relay command
+                // was prepared above (decision Q93).
                 let remote_route = self
                     .remote_llm_proxy
                     .as_ref()
-                    .map(super::remote_llm_proxy::RemoteLlmProxyLaunch::linux_sandbox_route);
+                    .map(super::remote_llm_proxy::RemoteLlmProxyLaunch::linux_sandbox_route)
+                    .transpose()?;
                 let llm_egress_hosts = match &remote_route {
                     Some(route) => route.egress_hosts.clone(),
                     None => llm_endpoint_egress_hosts(
@@ -9599,6 +9615,15 @@ impl AgentStartArgs {
                          determined; the sandboxed agent may be unable to reach its model"
                     );
                 }
+                // The proxy's address is admitted for the proxy's port only,
+                // not every service of its host (Q93); an unrestricted
+                // launch (`--allow-network`, no firewall) is not narrowed.
+                let egress_port_restrictions = match &remote_route {
+                    Some(route) if egress_firewall_requested => {
+                        route.egress_port_restrictions.clone()
+                    }
+                    _ => Vec::new(),
+                };
                 let mut host_loopback_ports = match remote_route {
                     Some(route) => route.host_loopback_ports,
                     None => {
@@ -9737,7 +9762,8 @@ impl AgentStartArgs {
                 sandbox = sandbox
                     .with_process_config(process_config)
                     .with_process_environment_policy(ProcessEnvironmentPolicy::Clear)
-                    .with_host_loopback_ports(host_loopback_ports);
+                    .with_host_loopback_ports(host_loopback_ports)
+                    .with_egress_port_restrictions(egress_port_restrictions);
 
                 tracing::info!(
                     "Linux sandbox: starting sandboxed process execution (network_isolated={}, working_dir={:?})",

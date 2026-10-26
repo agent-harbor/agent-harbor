@@ -91,7 +91,8 @@ which have not been run on a Mac yet.
 | VM executors                                       | Served for a local QEMU guest (user-mode networking, `10.0.2.2`), as the devcontainer executor; Tart, remote and cloud VMs refused (no channel to the host's loopback)                                                                     | E14      |
 | Sessions under a repository LLM policy             | Served: the capture session carries the portable policy and the proxy host selects, switches and waits out within it; refused only when no proxy-host account satisfies it (RLP-AREQ6, Q35-Q36)                                            | E15      |
 | Native Windows devices                             | **Refused** for every agent: the device token reaches the relay on a Unix FIFO; no test                                                                                                                                                    | E16      |
-| Linux namespace sandbox (the default `ah <agent>`) | Served: the relay runs inside the sandbox, its egress allowlist admits the proxy                                                                                                                                                           | E6       |
+| Linux namespace sandbox (the default `ah <agent>`) | Served: the relay runs inside the sandbox, its egress allowlist admits the proxy at the address `ah` resolved the proxy's host to on this host, for the proxy's port only (Q93); IPv4 only                                                 | E6, E34  |
+| macOS Seatbelt sandbox (the default `ah <agent>`)  | **Refused** without `--allow-network`, naming it and `--no-sandbox` (G16); not yet run on a Mac                                                                                                                                            | E34      |
 | Recorded launches                                  | Served: the recorder and the launch it records share one capture session (Q15)                                                                                                                                                             | E6       |
 
 ## `direct-agents` and `unserved-agents` are a stopgap
@@ -555,6 +556,18 @@ rotate-ca`.
   them; browser profiles and factors still travel); and a device on a
   release from before Q60 still materializes a rotating copy already on the
   relay.
+- **G16. The default macOS sandbox (every agent).** 🚧 Refused, not
+  served. Without `--allow-network` the Seatbelt profile denies all network,
+  the loopback included, so the relay (in the sandbox with the agent) can
+  neither listen for the agent nor reach the proxy, and Seatbelt has no
+  per-destination egress allowlist (`network-outbound` names a remote host
+  only as `localhost` or `*`). Before Q93 the launch ran and the agent
+  failed on the relay (the FC8 report's `ERR_PROXY_TUNNEL`, `Bad Gateway`);
+  now `ah` refuses it before the relay is prepared, naming
+  `--allow-network` and `--no-sandbox` (E34; not yet run on a Mac).
+  _Fix direction:_ run the relay outside the Seatbelt sandbox and admit the
+  agent to the relay's loopback port alone (`(allow network-outbound (remote
+ip "localhost:PORT"))`), as the Linux sandbox admits its gateway port.
 
 ## Evidence
 
@@ -932,3 +945,25 @@ rotate-ca`.
   ([AntiGravity.md § Where the app data directory is](3rd-Party-Agents/AntiGravity.md#where-the-app-data-directory-is)),
   and what agy creates in a rebuilt directory stays in the session home
   ([Remote-LLM-Proxy-Google-Logins.md § What the device's agy sees](Remote-LLM-Proxy-Google-Logins.md#what-the-devices-agy-sees)).
+- **E34** Q93 (the sandboxed relay's route to the proxy, the FC8 report): `ah-cli`
+  `agent::remote_llm_proxy::RemoteLlmProxyLaunch::resolve_linux_sandbox_route` (the proxy's
+  host resolved on this host, once per launch, for both the relay's `--remote-proxy-dial`
+  and the egress allowlist `agent::start` builds). Tests:
+  `crates/ah-cli/tests/remote_llm_proxy_e2e.rs`
+  (`e2e_remote_proxy_named_by_this_hosts_name_service_works_under_default_linux_sandbox`:
+  the real `ah claude` with its default sandbox and the stand-in agent, the proxy known by
+  a name only `ah`'s private name service resolves, `tests/common/host_names.rs`; the
+  request reaches the provider, the relay dials the resolved address, and the sandboxed
+  agent connects to the proxy's port only, not to the provider or the server on the host's
+  loopback) and `crates/ah-cli/tests/held_login_remote_launch_e2e.rs`
+  (`e2e_real_claude_code_runs_in_the_default_sandbox_on_a_proxy_named_by_this_hosts_name_service`,
+  `e2e_real_agy_runs_in_the_default_sandbox_on_a_proxy_named_by_this_hosts_name_service`,
+  the real Claude Code and agy); unit tests `linux_sandbox_route_admits_only_the_proxy` and
+  `linux_sandbox_route_dials_the_address_this_host_resolved`. Each end-to-end test fails
+  without Q93: the relay answers `502 Bad Gateway`.
+  `e2e_remote_proxy_named_by_this_hosts_name_service_at_a_non_loopback_address_works_under_default_linux_sandbox`
+  resolves the name to a non-loopback address of this host, as on a fleet device, and
+  proves another service on that address unreachable from the sandbox; `sandbox-core`
+  `test_egress_port_restrictions_narrow_an_admitted_address_to_its_ports` and
+  `egress_port_restriction_tests` prove the port restriction itself. macOS (G16):
+  `macos_seatbelt_refusal`, unit test `macos_seatbelt_refuses_only_a_sandboxed_launch_without_network`.

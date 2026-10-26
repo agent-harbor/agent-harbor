@@ -954,9 +954,10 @@ enum Commands {
         /// (`IP:PORT`) instead of the `--remote-proxy` URL's host and port.
         /// The TLS handshake still verifies the URL's host against
         /// `--remote-proxy-ca`, so only the route changes. `ah` sets it when
-        /// the relay runs in a Linux namespace sandbox and the proxy listens
-        /// on the host's loopback, which the sandbox reaches only at its
-        /// gateway address.
+        /// the relay runs in a Linux namespace sandbox: to the sandbox's
+        /// gateway address for a proxy on the host's loopback, and to the
+        /// address the host resolved the proxy's name to otherwise, which the
+        /// sandbox's own resolver may not see (decision Q93).
         #[arg(
             long = "remote-proxy-dial",
             value_name = "ADDR",
