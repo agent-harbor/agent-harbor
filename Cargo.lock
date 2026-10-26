@@ -2338,6 +2338,7 @@ dependencies = [
  "ah-local-db",
  "ah-logging",
  "ah-notification-routing",
+ "ah-proc-contain",
  "ah-repo",
  "anyhow",
  "async-trait",
@@ -2867,6 +2868,7 @@ name = "ah-mutagen-sync"
 version = "0.6.16"
 dependencies = [
  "ah-domain-types",
+ "ah-proc-contain",
  "anyhow",
  "chrono",
  "clap",
