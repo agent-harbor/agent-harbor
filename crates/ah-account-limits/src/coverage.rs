@@ -29,10 +29,13 @@
 //! code that implements it by this module's tests: every built `provider_api`
 //! source against the collector's own `supports`, every `proxy_body` source
 //! against [`UsageEndpoint`], every `browser_page` source against
-//! [`BrowserService`], every `agent_screen` source against [`ScreenSurface`]
+//! [`BrowserService`], every `agent_screen` source against [`ScreenSurface`],
+//! every `agent_output` source against [`MessageSurface`] (AL19b)
 //! and every `proxy_header` source against [`HeaderFamily::for_provider`], so
 //! the table cannot claim a source the code does not have, nor omit one it
 //! has.
+//!
+//! [`MessageSurface`]: crate::text::MessageSurface
 
 use ah_domain_types::AgentSoftware;
 
@@ -149,6 +152,11 @@ pub enum Requirement {
     /// and, for an unattended probe, `probe.enabled` resolves true; every
     /// probe within its bounds (AL25).
     ProbeAllowed,
+    /// The agent runs in a session of the device daemon, whose ledger binds
+    /// the account (`ah <agent>` through the daemon; a direct launch that
+    /// registers only its recording has no ledger), and prints its limit
+    /// message when it is refused (AL19b).
+    DaemonSession,
 }
 
 /// One source of one limit provider's windows.
@@ -313,7 +321,12 @@ const fn planned(mut decision: SourceDecision, milestone: &'static str) -> Sourc
     decision
 }
 
-use CoverageSource::{AgentScreen, BrowserPage, ProviderApi, ProxyBody, ProxyHeader, QuotaProbe};
+/// The requirements of every agent-output source (AL19b).
+const AGENT_OUTPUT: &[Requirement] = &[Requirement::DaemonSession];
+
+use CoverageSource::{
+    AgentOutput, AgentScreen, BrowserPage, ProviderApi, ProxyBody, ProxyHeader, QuotaProbe,
+};
 use Requirement::{AccountTraffic, AgentOwnUsageCall};
 
 /// Every limit provider's sources (spec § Provider sources).
@@ -339,6 +352,18 @@ pub const PROVIDERS: &[ProviderCoverage] = &[
                     &[Requirement::UsageScope],
                 ),
                 KindRule::Only(&[CredentialKindFact::RotatingToken]),
+            ),
+            // Claude Code prints its limit message for every subscription
+            // credential, a setup token included; the wording is **U** on
+            // the wire until AL19b's live step.
+            for_agents(
+                source(
+                    AgentOutput,
+                    "anthropic.claude_code_limit_message",
+                    U,
+                    AGENT_OUTPUT,
+                ),
+                &[AgentSoftware::Claude],
             ),
             for_kinds(
                 for_agents(
@@ -398,6 +423,15 @@ pub const PROVIDERS: &[ProviderCoverage] = &[
                 &[Requirement::ChatgptAccountId],
             ),
             for_agents(
+                source(
+                    AgentOutput,
+                    "openai_chatgpt.codex_limit_message",
+                    C,
+                    AGENT_OUTPUT,
+                ),
+                &[AgentSoftware::Codex],
+            ),
+            for_agents(
                 source(AgentScreen, "openai_chatgpt.codex_status", C, AGENT_SCREEN),
                 &[AgentSoftware::Codex],
             ),
@@ -429,6 +463,15 @@ pub const PROVIDERS: &[ProviderCoverage] = &[
                     "google_code_assist.retrieve_user_quota",
                     C,
                     &[Requirement::CodeAssistSetup],
+                ),
+                &[AgentSoftware::Gemini],
+            ),
+            for_agents(
+                source(
+                    AgentOutput,
+                    "google_code_assist.gemini_cli_limit_message",
+                    C,
+                    AGENT_OUTPUT,
                 ),
                 &[AgentSoftware::Gemini],
             ),
@@ -679,6 +722,7 @@ mod tests {
     use crate::headers::HeaderFamily;
     use crate::model::{CredentialAuth, CredentialFamily};
     use crate::screens::ScreenSurface;
+    use crate::text::MessageSurface;
 
     /// Forces a decision for a new agent variant at compile time: adding a
     /// variant to `AgentSoftware` breaks this match until someone reads this
@@ -793,8 +837,9 @@ mod tests {
                 LimitSourceDecision::NoLimitSource(_) => Vec::new(),
             }
         };
-        // A Claude setup token: the proxy's headers, the browser page and,
-        // since AL25, the bounded probe; never the free usage API.
+        // A Claude setup token: the proxy's headers, the agent's own limit
+        // messages (AL19b), the browser page and, since AL25, the bounded
+        // probe; never the free usage API.
         assert_eq!(
             sources(
                 AgentSoftware::Claude,
@@ -803,6 +848,7 @@ mod tests {
             ),
             vec![
                 (ProxyHeader, "anthropic-ratelimit-unified", BUILT),
+                (AgentOutput, "anthropic.claude_code_limit_message", BUILT),
                 (BrowserPage, "anthropic.claude_ai_usage_page", BUILT),
                 (QuotaProbe, "anthropic.unified_probe", BUILT),
             ]
@@ -1032,6 +1078,15 @@ mod tests {
                         .into_iter()
                         .collect();
                     assert_eq!(listed(AgentScreen), screen, "agent_screen: {what}");
+
+                    // The agent-output observer records a message surface's
+                    // windows for its provider (AL19b).
+                    let messages: BTreeSet<&'static str> = MessageSurface::for_agent(entry.agent)
+                        .filter(|surface| surface.limit_provider() == *provider)
+                        .map(MessageSurface::id)
+                        .into_iter()
+                        .collect();
+                    assert_eq!(listed(AgentOutput), messages, "agent_output: {what}");
 
                     let families: BTreeSet<&'static str> = HeaderFamily::for_provider(*provider)
                         .iter()
