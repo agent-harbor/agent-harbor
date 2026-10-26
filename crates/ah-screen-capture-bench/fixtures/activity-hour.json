@@ -1,0 +1,21 @@
+{
+  "format": "ah-screen-capture-bench/activity/1",
+  "name": "agent-desktop-hour",
+  "seed": 1414,
+  "duration_s": 3600,
+  "display": { "width": 1280, "height": 800 },
+  "phases": [
+    { "kind": "editing", "duration_s": 480, "words_per_minute": 40 },
+    { "kind": "reading", "duration_s": 360, "scroll_every_s": [4, 12] },
+    { "kind": "chat", "duration_s": 420, "message_every_s": [6, 25] },
+    { "kind": "idle", "duration_s": 240 },
+    { "kind": "switching", "duration_s": 180, "switch_every_s": [3, 10] },
+    { "kind": "media", "duration_s": 300 },
+    { "kind": "editing", "duration_s": 420, "words_per_minute": 40 },
+    { "kind": "dialogs", "duration_s": 180, "dialog_every_s": [10, 30], "dialog_open_s": 4 },
+    { "kind": "reading", "duration_s": 300, "scroll_every_s": [4, 12] },
+    { "kind": "chat", "duration_s": 300, "message_every_s": [6, 25] },
+    { "kind": "idle", "duration_s": 240 },
+    { "kind": "editing", "duration_s": 180, "words_per_minute": 40 }
+  ]
+}

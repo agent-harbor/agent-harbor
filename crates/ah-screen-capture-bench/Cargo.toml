@@ -1,0 +1,48 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+[package]
+name = "ah-screen-capture-bench"
+description = "SDS14 benchmark: CPU, GPU, memory, battery and bytes per hour of accessibility snapshots, SSIM-gated keyframes plus diffs, and continuous video over a scripted fixture desktop session"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+publish = false
+
+[[bin]]
+name = "ah-screen-capture-bench"
+path = "src/main.rs"
+
+[dependencies]
+# Every desktop mechanism (sessions, app launch, screenshots, accessibility
+# trees, SSIM) is a GuiAssert verb run through the binding; the SSIM gate is
+# the archive's own ChangeDetector, so the benchmark measures the code SDS15
+# builds on rather than a copy of it.
+ah-desktop-guiassert = { workspace = true }
+ah-screen-activity = { workspace = true }
+chrono = { workspace = true }
+clap = { workspace = true }
+hex = { workspace = true }
+# Diff encoding of keyframes decodes and re-encodes PNG (the format GuiAssert
+# captures in); the same major the CLI already links.
+png = "0.18"
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+thiserror = { workspace = true }
+zstd = { workspace = true }
+
+[dev-dependencies]
+# The smoke test needs the real GuiAssert, Xvfb, ffmpeg and python3 with GTK 4
+# from the dev shell, and records a skip when they are absent (and fails
+# instead under AH_REQUIRE_GUIASSERT_FIXTURE=1, as `just
+# test-guiassert-binding` sets).
+ci-skip-tracker = { workspace = true }
+tempfile = { workspace = true }
+
+[target.'cfg(unix)'.dependencies]
+# getrusage(RUSAGE_CHILDREN) for the exact CPU time of a reaped worker, and
+# the clock tick for /proc/<pid>/stat.
+nix = { workspace = true, features = ["resource", "feature", "signal"] }

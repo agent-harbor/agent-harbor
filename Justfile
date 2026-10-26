@@ -1205,6 +1205,23 @@ bench-sqlite-engines *args:
     cargo run --release --locked -p ah-sqlite-engine-bench -- "$@"
     cargo run --release --locked -p ah-sqlite-engine-bench --features sqlcipher -- "$@"
 
+# Sensitive Data Sources SDS14: CPU, GPU, memory, battery and bytes per hour of
+# the three screen-activity capture pipelines (accessibility snapshots on
+# change, SSIM-gated keyframes plus diffs, continuous video in software and
+# hardware), each replaying the same scripted hour of desktop activity in a
+# fresh private GuiAssert headless session, plus a GuiAssert CLI-versus-serve
+# transport probe. Writes `report-<os>-<arch>.json` and `.md` under
+# `$CARGO_TARGET_DIR/screen-capture-bench` (`--out-dir` to change it) and
+# removes its scratch (videos, archives) unless `--keep-artifacts`. The full
+# hour per pipeline is the default; `--duration 5m` runs a shortened replay
+# with the same mix, extrapolated linearly in the report. Linux is measured;
+# other platforms report every pipeline as pending. Needs no AgentHarborFS,
+# snapshot or database; never touches the operator's display. Results are
+# recorded in specs/Screen-Activity-Archive.md.
+[positional-arguments]
+bench-screen-capture *args:
+    cargo run --release --locked -p ah-screen-capture-bench -- "$@"
+
 # The ah-cli integration suites that need only the `ah` binary nextest builds,
 # python3 and the ephemeral Postgres the wrapper provides -- no namespaces, no
 # cgroup delegation, no ZFS -- so they run on the generic Linux shard (ci.yml
@@ -1262,7 +1279,10 @@ test-gosti-binding *args: clean-ci-skipped-tests
 # contract tests against the Nix-pinned `guiassert-fixture` (CLI and
 # `guiassert serve`; on Linux also the X11 scroll test against the real
 # `guiassert` on a private Xvfb), the `ah-screen-activity` building blocks over
-# the vision verbs, then `ah-cli`'s substrate-selection test
+# the vision verbs, the SDS14 `ah-screen-capture-bench` (its unit tests and a
+# 6-second `bench-screen-capture` smoke run in private GuiAssert headless
+# sessions on Linux; the pending-platform report elsewhere), then `ah-cli`'s
+# substrate-selection test
 # (`e2e_linux_desktop_substrate_default_is_guiassert`). AH_REQUIRE_GUIASSERT_FIXTURE=1
 # turns a missing `guiassert-fixture` (or, on Linux, `guiassert` / `Xvfb`) into a
 # failure instead of a recorded skip.
@@ -1277,7 +1297,7 @@ test-gosti-binding *args: clean-ci-skipped-tests
 # renamed test cannot turn the gate into a run of nothing.
 [positional-arguments]
 test-guiassert-binding *args: clean-ci-skipped-tests
-    AH_REQUIRE_GUIASSERT_FIXTURE=1 "{{root-dir}}/scripts/run-test-suite.sh" bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run {{NEXTEST_BUILD_JOBS}} -p ah-desktop-guiassert -p ah-screen-activity --profile single --no-tests=fail "$@" && CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run {{NEXTEST_BUILD_JOBS}} -p ah-cli --profile single --no-tests=fail --test desktop_substrate_selection "$@"' bash "$@"
+    AH_REQUIRE_GUIASSERT_FIXTURE=1 "{{root-dir}}/scripts/run-test-suite.sh" bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run {{NEXTEST_BUILD_JOBS}} -p ah-desktop-guiassert -p ah-screen-activity -p ah-screen-capture-bench --profile single --no-tests=fail "$@" && CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run {{NEXTEST_BUILD_JOBS}} -p ah-cli --profile single --no-tests=fail --test desktop_substrate_selection "$@"' bash "$@"
 
 # Active Proxy M0 mutation gate. Run every generated semantic mutant in the
 # M0 architecture contract, cost harness, fixture, and report CLI. The
