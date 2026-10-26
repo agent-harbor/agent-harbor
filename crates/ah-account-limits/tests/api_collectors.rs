@@ -1617,6 +1617,77 @@ async fn test_zai_reset_beyond_its_window_is_drift() {
     assert_no_quota_spent(&fixture);
 }
 
+/// Review of milestone AL20: a Z.ai answer that names no plan window (no
+/// entry at all, only limit types the parser does not know, or the MCP
+/// quota alone) is drift of `data.limits[]` and records nothing, so a
+/// renamed limit type is reported instead of reading as an account with no
+/// windows. A body with one known plan entry beside an unknown type still
+/// collects (control).
+#[tokio::test]
+async fn test_zai_body_without_a_plan_window_is_drift() {
+    use ah_account_limits::ZaiQuotaLimitCollector;
+
+    let fixture = Fixture::start().await;
+    let collector = ZaiQuotaLimitCollector::with_base_url(&fixture.url);
+    let key = zai_account();
+    let plan = serde_json::json!({"type": "TOKENS_LIMIT", "unit": 3, "number": 5,
+                                  "percentage": 10, "nextResetTime": NOW_MS + 3_600_000});
+    let renamed = serde_json::json!({"type": "PROMPTS_LIMIT", "unit": 3, "number": 5,
+                                     "percentage": 10, "nextResetTime": NOW_MS + 3_600_000});
+    let mcp = serde_json::json!({"type": "TIME_LIMIT", "unit": 5, "number": 1, "percentage": 4});
+    for (what, limits, collects) in [
+        ("no entry", serde_json::json!([]), false),
+        (
+            "a renamed type only",
+            serde_json::json!([renamed.clone()]),
+            false,
+        ),
+        (
+            "the MCP quota alone",
+            serde_json::json!([mcp.clone()]),
+            false,
+        ),
+        (
+            "a renamed type and the MCP quota",
+            serde_json::json!([renamed.clone(), mcp.clone()]),
+            false,
+        ),
+        (
+            "a plan entry beside a renamed type",
+            serde_json::json!([renamed, plan, mcp]),
+            true,
+        ),
+    ] {
+        fixture.state.set_usage_script(UsageScript::default().with(
+            UsageFixture::Zai,
+            UsageReply::json(
+                serde_json::json!({"code": 200, "success": true, "data": {"limits": limits}}),
+            ),
+        ));
+        let collected = collector.collect(&key, &ctx()).await;
+        if collects {
+            let collected = collected.unwrap_or_else(|error| panic!("{what}: {error:?}"));
+            assert_eq!(collected.windows.len(), 2, "{what}");
+            continue;
+        }
+        match collected {
+            Err(CollectError::Drift { surface, detail }) => {
+                assert_eq!(surface, "zai.quota_limit", "{what}");
+                assert_eq!(
+                    detail.error_class,
+                    ah_breakage_report::ErrorClass::MissingField,
+                    "{what}"
+                );
+                let paths: Vec<String> =
+                    detail.changed_fields.iter().map(|field| field.path().to_string()).collect();
+                assert_eq!(paths, vec!["data.limits[]"], "{what}");
+            }
+            other => panic!("{what}: drift, nothing recorded: {other:?}"),
+        }
+    }
+    assert_no_quota_spent(&fixture);
+}
+
 /// No error of the AL20 legs carries a key or body text.
 fn assert_no_al20_leak(error: &CollectError) {
     let text = format!("{error} {error:?}");

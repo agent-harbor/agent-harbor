@@ -2048,7 +2048,9 @@ fn integer(object: &Object<'_>, key: &'static str) -> Field<Option<i64>> {
 /// is `nextResetTime` (epoch milliseconds). Two entries giving one window,
 /// an unknown `unit`, a non-positive `number`, a share outside `[0, 150]` %,
 /// a negative count or a reset more than one window length (and a minute)
-/// after the observing clock is drift.
+/// after the observing clock is drift, and so is a body with no
+/// `TOKENS_LIMIT` or `CREDIT_LIMIT` window (only unknown types, the MCP
+/// quota alone, or no entry at all).
 pub fn parse_zai_quota_limit(body: &[u8], now_ms: i64) -> Result<Vec<BodyWindow>, UsageBodyError> {
     parse_usage_body(UsageEndpoint::ZaiQuotaLimit, body, now_ms)
 }
@@ -2163,6 +2165,19 @@ fn zai_v1_parse(body: &UsageBody) -> Field<Vec<BodyWindow>> {
             // (CodexBar reads `unit` 5, `number` 1 as monthly), so it states none.
             window_seconds: (!is_mcp).then(|| minutes.checked_mul(60)).flatten(),
         });
+    }
+    // The endpoint exists to read the plan's windows. An answer naming none
+    // (no entries, only types the parser does not know, or the MCP quota
+    // alone) is not the layout the parser was built from, so it is drift:
+    // a renamed limit type is reported rather than recorded as an account
+    // with no windows.
+    if !windows.iter().any(|window| window.scope != "mcp") {
+        return Err(failure(
+            FieldClass::MissingField,
+            limits.path.clone(),
+            Expected::Object,
+            Observed::Missing,
+        ));
     }
     Ok(windows)
 }
