@@ -1262,7 +1262,7 @@ impl CodexAgent {
         }
         cmd.arg("--help");
 
-        match cmd.output().await {
+        match crate::installed_version::bounded_probe_output(cmd, CODEX_HELP_PROBE_TIMEOUT).await {
             Ok(output) => {
                 let stdout = String::from_utf8_lossy(&output.stdout);
                 let stderr = String::from_utf8_lossy(&output.stderr);
@@ -1296,31 +1296,36 @@ impl CodexAgent {
         }
 
         let mut cmd = crate::binary_resolver::agent_command(&self.binary_path);
-        cmd.arg("--help").stdin(Stdio::null()).kill_on_drop(true);
+        cmd.arg("--help");
         // Ask for plain text: clap honours `NO_COLOR`, and `CLICOLOR_FORCE`
         // would otherwise wrap option names in escape sequences.
         // `codex_help_lists_flag` strips those as well, in case a future
         // release colours regardless.
         cmd.env_remove("CLICOLOR_FORCE").env("NO_COLOR", "1");
-        let output = match tokio::time::timeout(CODEX_HELP_PROBE_TIMEOUT, cmd.output()).await {
-            Ok(Ok(output)) => output,
-            Ok(Err(error)) => {
-                warn!(
-                    error = %error,
-                    binary = %self.binary_path,
-                    "Failed to probe Codex CLI help; launching without --no-daemon"
-                );
-                return false;
-            }
-            Err(_) => {
-                warn!(
-                    binary = %self.binary_path,
-                    timeout_secs = CODEX_HELP_PROBE_TIMEOUT.as_secs(),
-                    "Codex CLI help probe timed out; launching without --no-daemon"
-                );
-                return false;
-            }
-        };
+        // Bounded, and on a timeout the probe's whole process group is killed
+        // (an npm shim's payload too).
+        let output =
+            match crate::installed_version::bounded_probe_output(cmd, CODEX_HELP_PROBE_TIMEOUT)
+                .await
+            {
+                Ok(output) => output,
+                Err(ah_proc_contain::bounded_output::BoundedOutputError::TimedOut(_)) => {
+                    warn!(
+                        binary = %self.binary_path,
+                        timeout_secs = CODEX_HELP_PROBE_TIMEOUT.as_secs(),
+                        "Codex CLI help probe timed out; launching without --no-daemon"
+                    );
+                    return false;
+                }
+                Err(error) => {
+                    warn!(
+                        error = %error,
+                        binary = %self.binary_path,
+                        "Failed to probe Codex CLI help; launching without --no-daemon"
+                    );
+                    return false;
+                }
+            };
 
         let supported = codex_help_lists_flag(
             &String::from_utf8_lossy(&output.stdout),

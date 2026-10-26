@@ -197,6 +197,7 @@ tracing-subscriber = { workspace = true }
 # recorded command (the agent) from the commands it runs.
 [dependencies.ah-proc-contain]
 workspace = true
+features = ["tokio"]
 
 [dependencies.ah-proc-inspect]
 workspace = true
