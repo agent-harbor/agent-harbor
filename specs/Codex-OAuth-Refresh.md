@@ -1,7 +1,9 @@
 # Codex OAuth Refresh, Entitlement Sync and Unattended Re-Login Interface
 
-**Status:** Draft, awaiting operator approval. No milestone or code is authorised by this
-document until the operator approves it.
+**Status:** Approved by the operator on 2026-10-26 with the recommendations for O1–O7
+(§ Open Questions). Lives on the `codex-refresh` feature branch; not yet landed on `agents`.
+Milestone progress is tracked in § Proposed Milestones. M1 is implemented in
+`crates/ah-credentials/src/codex_account.rs`.
 
 ## Summary
 
@@ -52,21 +54,21 @@ the Boundary. It is not changed by this document.
 
 ## Mechanism (grounded in `third-party/codex/codex-rs/login`)
 
-| Item | Value | Source |
-| --- | --- | --- |
-| Refresh endpoint | `https://auth.openai.com/oauth/token` | `auth/manager.rs:213` (`REFRESH_TOKEN_URL`) |
-| Refresh endpoint override | env `CODEX_REFRESH_TOKEN_URL_OVERRIDE` | `auth/manager.rs:215` |
-| Client id | `app_EMoamEEZ73f0CkXaXp7hrann` (public client, `client_auth=none`) | `auth/manager.rs:1721` (`CLIENT_ID`) |
-| Client id override | env `CODEX_APP_SERVER_LOGIN_CLIENT_ID` | `auth/manager.rs:217` |
-| Refresh body | JSON: `grant_type=refresh_token`, `client_id`, `refresh_token`, optional `refresh_reason` | `oauth/client.rs:95-110`, `auth/manager.rs:1640` (`TokenEncoding::Json`) |
-| Refresh response | `access_token`, optional `id_token`, optional rotated `refresh_token`, `expires_in` | `auth/manager.rs:1714` (`RefreshResponse`) |
-| Proactive trigger A | access token `exp` within 5 min | `auth/manager.rs:205`, `:3030-3047` |
-| Proactive trigger B | `last_refresh` older than 8 days | `auth/manager.rs:204`, `:3046` |
-| Persist | `id_token` parsed to claims when present; `refresh_token` replaced when present; `last_refresh` set to now | `auth/manager.rs:1601-1625` |
-| Rejection classes | `refresh_token_expired` → Expired, `refresh_token_reused` → Exhausted, `refresh_token_invalidated` → Revoked, `invalid_grant` 400 or HTTP 401 → permanent; other → transient | `auth/manager.rs:1660-1710` |
-| Claims | `chatgpt_plan_type`, `chatgpt_account_id`, `exp`, `email` from the id_token | `token_data.rs:31-40`, `:86-120` |
-| Device code | `POST {issuer}/api/accounts/deviceauth/usercode`; verification URL `{issuer}/codex/device`; poll `POST {issuer}/api/accounts/deviceauth/token` (15-minute cap) | `device_code_auth.rs:68`, `:103-110`, `:166-206` |
-| Device code exchange | `{issuer}/oauth/token`, `authorization_code` with PKCE and `redirect_uri={issuer}/deviceauth/callback` | `device_code_auth.rs:221-229`, `server.rs:711-719` |
+| Item                      | Value                                                                                                                                                                        | Source                                                                   |
+| ------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------ |
+| Refresh endpoint          | `https://auth.openai.com/oauth/token`                                                                                                                                        | `auth/manager.rs:213` (`REFRESH_TOKEN_URL`)                              |
+| Refresh endpoint override | env `CODEX_REFRESH_TOKEN_URL_OVERRIDE`                                                                                                                                       | `auth/manager.rs:215`                                                    |
+| Client id                 | `app_EMoamEEZ73f0CkXaXp7hrann` (public client, `client_auth=none`)                                                                                                           | `auth/manager.rs:1721` (`CLIENT_ID`)                                     |
+| Client id override        | env `CODEX_APP_SERVER_LOGIN_CLIENT_ID`                                                                                                                                       | `auth/manager.rs:217`                                                    |
+| Refresh body              | JSON: `grant_type=refresh_token`, `client_id`, `refresh_token`, optional `refresh_reason`                                                                                    | `oauth/client.rs:95-110`, `auth/manager.rs:1640` (`TokenEncoding::Json`) |
+| Refresh response          | `access_token`, optional `id_token`, optional rotated `refresh_token`, `expires_in`                                                                                          | `auth/manager.rs:1714` (`RefreshResponse`)                               |
+| Proactive trigger A       | access token `exp` within 5 min                                                                                                                                              | `auth/manager.rs:205`, `:3030-3047`                                      |
+| Proactive trigger B       | `last_refresh` older than 8 days                                                                                                                                             | `auth/manager.rs:204`, `:3046`                                           |
+| Persist                   | `id_token` parsed to claims when present; `refresh_token` replaced when present; `last_refresh` set to now                                                                   | `auth/manager.rs:1601-1625`                                              |
+| Rejection classes         | `refresh_token_expired` → Expired, `refresh_token_reused` → Exhausted, `refresh_token_invalidated` → Revoked, `invalid_grant` 400 or HTTP 401 → permanent; other → transient | `auth/manager.rs:1660-1710`                                              |
+| Claims                    | `chatgpt_plan_type`, `chatgpt_account_id`, `exp`, `email` from the id_token                                                                                                  | `token_data.rs:31-40`, `:86-120`                                         |
+| Device code               | `POST {issuer}/api/accounts/deviceauth/usercode`; verification URL `{issuer}/codex/device`; poll `POST {issuer}/api/accounts/deviceauth/token` (15-minute cap)               | `device_code_auth.rs:68`, `:103-110`, `:166-206`                         |
+| Device code exchange      | `{issuer}/oauth/token`, `authorization_code` with PKCE and `redirect_uri={issuer}/deviceauth/callback`                                                                       | `device_code_auth.rs:221-229`, `server.rs:711-719`                       |
 
 The rotated refresh token is the security-critical part. Using an old refresh token after
 rotation is treated as reuse, and reuse revokes the token family (CRED-AREQ6). Every design
@@ -200,7 +202,7 @@ is the always-on high-mem server.
    (default 30 min, see O4), or if `last_refresh` is older than 8 days. Otherwise return
    `Fresh` (CXR-AREQ2).
 4. POST `{refresh_endpoint}` with JSON `{grant_type: "refresh_token", client_id,
-   refresh_token}`. Do not send `refresh_reason` unless the refresh is forced by the operator.
+refresh_token}`. Do not send `refresh_reason` unless the refresh is forced by the operator.
    Use a bounded timeout. Never retry a request that the server might have processed.
 5. On HTTP success, validate: `access_token` non-empty; if `token_type` is present it must be
    `bearer`; if `id_token` is present it must parse, and its `chatgpt_account_id` must equal
@@ -214,13 +216,13 @@ is the always-on high-mem server.
 
 ### Error Handling
 
-| Upstream outcome | Action | State |
-| --- | --- | --- |
-| HTTP 200 | Commit (step 5 to 7) | `Healthy` |
-| `refresh_token_expired`, `refresh_token_invalidated`, `invalid_grant` (400) or HTTP 401 | Stop. Do not retry. | `NeedsReauth`, durable notification |
-| `refresh_token_reused` | Stop. Do not retry. Mark the family suspect. A replica may have spent the token. | `Suspect`, durable notification |
-| Transport error or HTTP 5xx | Retry with backoff, bounded. The token is unchanged. | `Expiring` |
-| Unparseable 200 or invalid claims | Stop. Do not commit. | `Suspect` |
+| Upstream outcome                                                                        | Action                                                                           | State                               |
+| --------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------- | ----------------------------------- |
+| HTTP 200                                                                                | Commit (step 5 to 7)                                                             | `Healthy`                           |
+| `refresh_token_expired`, `refresh_token_invalidated`, `invalid_grant` (400) or HTTP 401 | Stop. Do not retry.                                                              | `NeedsReauth`, durable notification |
+| `refresh_token_reused`                                                                  | Stop. Do not retry. Mark the family suspect. A replica may have spent the token. | `Suspect`, durable notification     |
+| Transport error or HTTP 5xx                                                             | Retry with backoff, bounded. The token is unchanged.                             | `Expiring`                          |
+| Unparseable 200 or invalid claims                                                       | Stop. Do not commit.                                                             | `Suspect`                           |
 
 A rejected refresh token is never replayed. Replay can revoke the whole family on reuse
 detection.
@@ -341,9 +343,7 @@ re-login plugs in. AH does not contain a driver, and no driver is built in this 
   "scopes": "<as the Codex login uses>",
   "state": "<random, single-use, generated by AH>",
   "deadline": "<RFC 3339>",
-  "factors": [
-    { "label": "totp-phone", "kind": "totp", "handle": "<single-use capability>" }
-  ]
+  "factors": [{ "label": "totp-phone", "kind": "totp", "handle": "<single-use capability>" }]
 }
 ```
 
@@ -370,14 +370,14 @@ re-login plugs in. AH does not contain a driver, and no driver is built in this 
 }
 ```
 
-| Exit code | Meaning | AH action |
-| --- | --- | --- |
-| 0 with `status: ok` | Tokens returned | Validate, then write-ahead commit |
-| 10 | Human step needed (for example, a factor the driver does not hold) | Raise a `LoginRequest`; account to `NeedsReauth` |
-| 11 | Factor rejected by the provider | Account to `NeedsReauth`; no retry; notify |
-| 12 | Transient | Back off as § Scheduling |
-| 13 | Unsupported request or protocol version | Error; no retry |
-| other, or timeout | Failure | Treat as 12; kill on deadline |
+| Exit code           | Meaning                                                            | AH action                                        |
+| ------------------- | ------------------------------------------------------------------ | ------------------------------------------------ |
+| 0 with `status: ok` | Tokens returned                                                    | Validate, then write-ahead commit                |
+| 10                  | Human step needed (for example, a factor the driver does not hold) | Raise a `LoginRequest`; account to `NeedsReauth` |
+| 11                  | Factor rejected by the provider                                    | Account to `NeedsReauth`; no retry; notify       |
+| 12                  | Transient                                                          | Back off as § Scheduling                         |
+| 13                  | Unsupported request or protocol version                            | Error; no retry                                  |
+| other, or timeout   | Failure                                                            | Treat as 12; kill on deadline                    |
 
 ### AH validation before commit
 
@@ -444,16 +444,16 @@ decision.
 
 ## Proposed Milestones (after approval only)
 
-| Milestone | Scope | Requirements |
-| --- | --- | --- |
-| M1 | `codex-account/v1` record, generation CAS, write-ahead pending record, authorised-refresher check. No network. | CXR-AREQ2, CXR-AREQ3 |
-| M2 | Refresh grant (JSON), error taxonomy, validation, `ah credentials refresh` for Codex, hermetic tests against the mock token server. | CXR-AREQ1, CXR-AREQ2 |
-| M3 | Entitlement propagation, plan-changed event, selection invalidation. | CXR-AREQ5 |
-| M4 | Scheduler urgency input, backoff, `NeedsAttention`, durable notification. | CXR-AREQ4 |
-| M5 | Device-code fallback, `reauth --method codex-device`, operator-approved. | CXR-AREQ6 |
-| M6 | TOTP sealing: stdin input, deprecation of `--secret`, audit checks. Passkey stays deferred. | CXR-AREQ7 |
-| M7 | Driver protocol `ah.codex-relogin.v1`, validation, fence, conformance suite with a fake driver. No driver shipped. | CXR-AREQ8 |
-| M8 | Runbook for a user machine (`ah credentials refresh <codex-account>`, factor sealing, device-code fallback). Live check on the operator's machine. | Deliverable 6 |
+| Milestone | Scope                                                                                                                                              | Requirements         |
+| --------- | -------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------- |
+| M1        | `codex-account/v1` record, generation CAS, write-ahead pending record, authorised-refresher check. No network.                                     | CXR-AREQ2, CXR-AREQ3 |
+| M2        | Refresh grant (JSON), error taxonomy, validation, `ah credentials refresh` for Codex, hermetic tests against the mock token server.                | CXR-AREQ1, CXR-AREQ2 |
+| M3        | Entitlement propagation, plan-changed event, selection invalidation.                                                                               | CXR-AREQ5            |
+| M4        | Scheduler urgency input, backoff, `NeedsAttention`, durable notification.                                                                          | CXR-AREQ4            |
+| M5        | Device-code fallback, `reauth --method codex-device`, operator-approved.                                                                           | CXR-AREQ6            |
+| M6        | TOTP sealing: stdin input, deprecation of `--secret`, audit checks. Passkey stays deferred.                                                        | CXR-AREQ7            |
+| M7        | Driver protocol `ah.codex-relogin.v1`, validation, fence, conformance suite with a fake driver. No driver shipped.                                 | CXR-AREQ8            |
+| M8        | Runbook for a user machine (`ah credentials refresh <codex-account>`, factor sealing, device-code fallback). Live check on the operator's machine. | Deliverable 6        |
 
 M0, the O2 disablement for Codex, is a precondition for M2. It needs approval first.
 
