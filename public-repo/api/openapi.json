@@ -387,7 +387,7 @@
           },
           "truncated": {
             "type": "boolean",
-            "description": "Whether older rows of the range were left out by `limit`; read them\nwith `until_ms` set to the first row's `observed_at_ms`."
+            "description": "Whether older rows of the range were left out by `limit`; read them\nwith `until_ms` and `before_observation_id` set to the first row's\n`observed_at_ms` and `observation_id`."
           },
           "window_kind": {
             "type": "string",
@@ -399,6 +399,13 @@
         "type": "object",
         "description": "Query of `GET /account-limits/{account_id}/history` (milestone AL18).",
         "properties": {
+          "before_observation_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "With `until_ms`: also the rows observed at `until_ms` whose\n`observation_id` sorts before this one. An older page is read with\n`until_ms` and `before_observation_id` set to the first row's\n`observed_at_ms` and `observation_id`, so rows that share that\nmillisecond are neither skipped nor served twice. Refused (`400`)\nwithout `until_ms`."
+          },
           "limit": {
             "type": [
               "integer",

@@ -1244,6 +1244,7 @@ describe('ApiClient account limits', () => {
         scope: 'opus',
         since_ms: 1,
         until_ms: 9,
+        before_observation_id: '01JAAAAAAAAAAAAAAAAAAAAAAA',
         limit: 2,
       }),
     ).toEqual(history);
@@ -1252,7 +1253,7 @@ describe('ApiClient account limits', () => {
     const urls = fetchMock.mock.calls.map(([url]) => url);
     const log = writeTestLog('account-limit-history-urls', urls.join('\n'));
     expect(urls, testLogHint(log)).toEqual([
-      'http://example.test/api/v1/account-limits/claude%3Awork-a/history?window_kind=weekly&scope=opus&since_ms=1&until_ms=9&limit=2',
+      'http://example.test/api/v1/account-limits/claude%3Awork-a/history?window_kind=weekly&scope=opus&since_ms=1&until_ms=9&before_observation_id=01JAAAAAAAAAAAAAAAAAAAAAAA&limit=2',
       'http://example.test/api/v1/account-limits/claude%3Awork-a/history?window_kind=rolling_5h',
     ]);
   });

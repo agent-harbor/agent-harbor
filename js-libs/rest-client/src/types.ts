@@ -8252,6 +8252,8 @@ export interface AccountLimitHistoryQuery {
   since_ms?: number;
   /** Only rows observed before this time (Unix ms). */
   until_ms?: number;
+  /** With `until_ms`: also the rows observed at `until_ms` whose `observation_id` sorts before this one (page with the first row's `observed_at_ms` and `observation_id`). */
+  before_observation_id?: string;
   /** At most this many rows, the newest of the range, 1-5000 (default 1000). Larger is refused (`400`). */
   limit?: number;
 }
@@ -8282,7 +8284,7 @@ export interface AccountLimitHistory {
   window_kind: string;
   scope: string;
   limit: number;
-  /** Older rows of the range were left out; read them with `until_ms` = the first row's `observed_at_ms`. */
+  /** Older rows of the range were left out; read them with `until_ms` and `before_observation_id` = the first row's `observed_at_ms` and `observation_id`. */
   truncated: boolean;
   /** Oldest first. */
   rows: AccountLimitHistoryRow[];

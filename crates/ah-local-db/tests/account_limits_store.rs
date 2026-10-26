@@ -2856,3 +2856,93 @@ async fn test_a_null_number_before_a_number_is_stored_on_both_backends() {
         log.record(format!("{:?}: stored", db.backend()));
     }
 }
+
+/// The AL18 review: paging a window's history backwards through
+/// `(observed_at_ms, observation_id)` serves every row exactly once when
+/// rows share a millisecond across a page boundary, on SQLite and
+/// PostgreSQL. A bound of the millisecond alone (the route's `until_ms`
+/// without `before_observation_id`) excludes that whole millisecond, as
+/// before.
+#[tokio::test]
+async fn test_history_pages_never_skip_rows_sharing_a_millisecond_on_both_backends() {
+    let mut log = TestLog::new("account-limits-history-paging-ties");
+    let dir = tempfile::tempdir().expect("tempdir");
+    let sqlite = open_sqlite(&dir.path().join("daemon.sqlite")).await;
+    let postgres = open_postgres().await;
+    for db in [&sqlite, &postgres] {
+        let store = AccountLimitStore::new(db.pool());
+        let org = fresh("org-al18-paging");
+        let account = "claude:work-a";
+        let tie = NOW - 3 * HOUR_MS;
+        // Four rows in one millisecond between an older and a newer row.
+        let times = [tie - MINUTE_MS, tie, tie, tie, tie, tie + MINUTE_MS];
+        bulk_insert_history(db, &org, account, WindowKind::Weekly, &times, 1).await;
+        let all = window_history(db, &org, account, WindowKind::Weekly).await;
+        let all_ids: Vec<String> = all.iter().map(|row| row.1.clone()).collect();
+
+        let mut served: Vec<String> = Vec::new();
+        let mut until: Option<(i64, String)> = None;
+        for _ in 0..times.len() {
+            let page = store
+                .history_page(
+                    &org,
+                    window_key(account, WindowKind::Weekly),
+                    None,
+                    until.as_ref().map(|(at, id)| ah_local_db::HistoryUntil {
+                        observed_at_ms: *at,
+                        before_observation_id: Some(id.as_str()),
+                    }),
+                    2,
+                )
+                .await
+                .expect("a page");
+            let ids: Vec<String> = page
+                .rows
+                .iter()
+                .map(|row| row.observation.values.observation_id.as_str().to_string())
+                .collect();
+            served.splice(0..0, ids);
+            let Some(first) = page.rows.first() else {
+                break;
+            };
+            until = Some((
+                first.observation.values.observed_at_ms,
+                first.observation.values.observation_id.as_str().to_string(),
+            ));
+            if !page.truncated {
+                break;
+            }
+        }
+        assert_eq!(
+            served,
+            all_ids,
+            "{:?}: every row once, oldest first, across pages of two",
+            db.backend()
+        );
+
+        let millisecond_only = store
+            .history_page(
+                &org,
+                window_key(account, WindowKind::Weekly),
+                None,
+                Some(ah_local_db::HistoryUntil {
+                    observed_at_ms: tie,
+                    before_observation_id: None,
+                }),
+                10,
+            )
+            .await
+            .expect("a page");
+        assert_eq!(
+            millisecond_only
+                .rows
+                .iter()
+                .map(|row| row.observation.values.observed_at_ms)
+                .collect::<Vec<_>>(),
+            [tie - MINUTE_MS],
+            "{:?}: a bound without an id excludes its millisecond",
+            db.backend()
+        );
+        log.record(format!("{:?}: {} rows paged", db.backend(), served.len()));
+    }
+}

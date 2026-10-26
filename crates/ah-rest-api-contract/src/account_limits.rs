@@ -674,6 +674,14 @@ pub struct AccountLimitHistoryQuery {
     /// Only rows observed before this time (Unix milliseconds).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub until_ms: Option<i64>,
+    /// With `until_ms`: also the rows observed at `until_ms` whose
+    /// `observation_id` sorts before this one. An older page is read with
+    /// `until_ms` and `before_observation_id` set to the first row's
+    /// `observed_at_ms` and `observation_id`, so rows that share that
+    /// millisecond are neither skipped nor served twice. Refused (`400`)
+    /// without `until_ms`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub before_observation_id: Option<String>,
     /// At most this many rows, 1-5000 (default 1000): the newest of the
     /// range. A larger value is refused (`400`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -732,7 +740,8 @@ pub struct AccountLimitHistory {
     /// The limit the rows were read with.
     pub limit: i64,
     /// Whether older rows of the range were left out by `limit`; read them
-    /// with `until_ms` set to the first row's `observed_at_ms`.
+    /// with `until_ms` and `before_observation_id` set to the first row's
+    /// `observed_at_ms` and `observation_id`.
     pub truncated: bool,
     /// Oldest first.
     pub rows: Vec<AccountLimitHistoryRow>,

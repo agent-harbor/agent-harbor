@@ -364,6 +364,17 @@ pub struct PruneReport {
     pub deleted: u64,
 }
 
+/// The newer end of a history page ([`AccountLimitStore::history_page`]):
+/// the rows ordered before `(observed_at_ms, before_observation_id)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HistoryUntil<'a> {
+    /// Only rows observed at or before this time (Unix milliseconds).
+    pub observed_at_ms: i64,
+    /// Of the rows observed at `observed_at_ms`, only those whose
+    /// `observation_id` sorts before this one; `None`, none of them.
+    pub before_observation_id: Option<&'a str>,
+}
+
 /// One page of a window's history ([`AccountLimitStore::history_page`]).
 #[derive(Debug, Clone, PartialEq)]
 pub struct HistoryPage {
@@ -1417,18 +1428,25 @@ impl<'a> AccountLimitStore<'a> {
     /// first, and whether older rows of the range were left out. `limit` is
     /// clamped to `1..=`[`HISTORY_READ_LIMIT`]; the route refuses a larger
     /// one before it gets here. The newest rows, because a reader of a
-    /// bounded history wants the recent end; an older page is read with
-    /// `until_ms` set to the first row's time. `future_skew` rows are
-    /// included and flagged.
+    /// bounded history wants the recent end. An older page is read with
+    /// `until` set to the first row's `(observed_at_ms, observation_id)`:
+    /// the rows ordered before it, so a row that shares the first row's
+    /// millisecond is neither skipped nor served twice. A bound without an
+    /// id ([`HistoryUntil::before_observation_id`] `None`) excludes its whole
+    /// millisecond. `future_skew` rows are included and flagged.
     pub async fn history_page(
         &self,
         org_id: &str,
         window: WindowKey<'_>,
         since_ms: Option<i64>,
-        until_ms: Option<i64>,
+        until: Option<HistoryUntil<'_>>,
         limit: i64,
     ) -> Result<HistoryPage> {
         let limit = limit.clamp(1, HISTORY_READ_LIMIT);
+        let until_ms = until.map_or(i64::MAX, |until| until.observed_at_ms);
+        // Every ULID sorts after "", so without an id no row of the bound's
+        // own millisecond is included.
+        let before_id = until.and_then(|until| until.before_observation_id).unwrap_or("");
         let sql = portable(
             self.pool,
             &format!(
@@ -1436,7 +1454,8 @@ impl<'a> AccountLimitStore<'a> {
                    received_at_ms, future_skew \
                  FROM account_limit_observations \
                  WHERE org_id = ? AND account_id = ? AND window_kind = ? AND scope = ? \
-                   AND observed_at_ms >= ? AND observed_at_ms < ? \
+                   AND observed_at_ms >= ? \
+                   AND (observed_at_ms < ? OR (observed_at_ms = ? AND observation_id < ?)) \
                  ORDER BY observed_at_ms DESC, observation_id DESC \
                  LIMIT ?"
             ),
@@ -1448,7 +1467,9 @@ impl<'a> AccountLimitStore<'a> {
             .bind(window.window_kind.as_str())
             .bind(window.scope)
             .bind(since_ms.unwrap_or(i64::MIN))
-            .bind(until_ms.unwrap_or(i64::MAX))
+            .bind(until_ms)
+            .bind(until_ms)
+            .bind(before_id)
             // One more than asked for tells whether the page is truncated.
             .bind(limit + 1)
             .fetch_all(self.pool)

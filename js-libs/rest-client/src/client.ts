@@ -1746,6 +1746,9 @@ export class ApiClient {
     if (query.scope !== undefined) params.set('scope', query.scope);
     if (query.since_ms !== undefined) params.set('since_ms', String(query.since_ms));
     if (query.until_ms !== undefined) params.set('until_ms', String(query.until_ms));
+    if (query.before_observation_id !== undefined) {
+      params.set('before_observation_id', query.before_observation_id);
+    }
     if (query.limit !== undefined) params.set('limit', String(query.limit));
     return this.request(`/account-limits/${encodeURIComponent(accountId)}/history?${params}`);
   }

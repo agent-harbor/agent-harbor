@@ -3536,11 +3536,14 @@ async fn e2e_account_limit_history_route_bounds_validates_and_authorizes() {
         "the newest two, oldest first"
     );
     assert_eq!(newest["truncated"], true, "older rows were left out");
+    // The older page from the first row's time and id (the AL18 review: a
+    // bound of the millisecond alone would skip a row sharing it).
     let older = get_json(
         &http,
         &history(&format!(
-            "window_kind=weekly&limit=5000&until_ms={}",
-            expected[4]
+            "window_kind=weekly&limit=5000&until_ms={}&before_observation_id={}",
+            expected[4],
+            newest["rows"][0]["observation_id"].as_str().expect("observation_id"),
         )),
         &gui,
     )
@@ -3578,6 +3581,14 @@ async fn e2e_account_limit_history_route_bounds_validates_and_authorizes() {
         (
             "window_kind=weekly&since_ms=10&until_ms=10",
             "an empty range",
+        ),
+        (
+            "window_kind=weekly&before_observation_id=01JAAAAAAAAAAAAAAAAAAAAAAA",
+            "an observation id without until_ms",
+        ),
+        (
+            "window_kind=weekly&until_ms=10&before_observation_id=not-an-id",
+            "a malformed observation id",
         ),
     ] {
         let (status, body, _) = get_with(&http, &history(query), Some(&gui)).await;

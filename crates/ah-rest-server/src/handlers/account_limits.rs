@@ -796,7 +796,7 @@ pub async fn sync_account_limit_windows(
     ),
     responses(
         (status = 200, description = "The window's stored history rows, oldest first; never a secret", body = ah_rest_api_contract::AccountLimitHistory),
-        (status = 400, description = "No or an unknown `window_kind`, `limit` outside 1-5000, or `until_ms` not after `since_ms`"),
+        (status = 400, description = "No or an unknown `window_kind`, `limit` outside 1-5000, `until_ms` not after `since_ms`, or `before_observation_id` without `until_ms` or not an observation id"),
         (status = 401, description = "No data credential (`data-auth-required`)"),
         (status = 403, description = "A session token not granted `account-limits`"),
         (status = 404, description = "Neither the registry nor the store knows the account"),
@@ -871,6 +871,25 @@ pub async fn read_account_limit_history(
             "until_ms must be after since_ms".to_string(),
         ));
     }
+    // The id refines `until_ms` (its millisecond's rows before it), so it
+    // means nothing alone; it is a ULID, as every stored id is.
+    let until = match (query.until_ms, query.before_observation_id.as_deref()) {
+        (None, Some(_)) => {
+            return Err(ServerError::BadRequest(
+                "before_observation_id requires until_ms".to_string(),
+            ));
+        }
+        (_, Some(id)) if ah_account_limits::ObservationId::parse(id).is_err() => {
+            return Err(ServerError::BadRequest(
+                "before_observation_id must be an observation id".to_string(),
+            ));
+        }
+        (Some(observed_at_ms), before_observation_id) => Some(ah_local_db::HistoryUntil {
+            observed_at_ms,
+            before_observation_id,
+        }),
+        (None, None) => None,
+    };
     let scope = query.scope.clone().unwrap_or_default();
     let accounts = read_accounts_from(pool, registry, org_id).await?;
     if !accounts.contains_key(account_id) {
@@ -885,7 +904,7 @@ pub async fn read_account_limit_history(
                 scope: &scope,
             },
             query.since_ms,
-            query.until_ms,
+            until,
             limit,
         )
         .await?;

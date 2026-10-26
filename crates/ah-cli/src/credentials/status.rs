@@ -178,6 +178,7 @@ impl HistoryRequest {
             scope: self.scope.clone(),
             since_ms: self.since_ms,
             until_ms: None,
+            before_observation_id: None,
             limit: Some(self.limit),
         }
     }
@@ -524,6 +525,9 @@ impl DaemonConnection {
             }
             if let Some(until) = query.until_ms {
                 pairs.append_pair("until_ms", &until.to_string());
+            }
+            if let Some(before) = &query.before_observation_id {
+                pairs.append_pair("before_observation_id", before);
             }
             if let Some(limit) = query.limit {
                 pairs.append_pair("limit", &limit.to_string());
