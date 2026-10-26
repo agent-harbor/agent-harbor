@@ -448,6 +448,7 @@ mod tests {
     /// The unified-hierarchy line is the one with no controller list, and
     /// its path is joined under the mount point rather than replacing it.
     #[test]
+    #[serial_test::parallel(process_state)]
     fn the_unified_hierarchy_line_names_the_directory_under_the_mount_point() {
         let scratch = tempfile::tempdir().expect("scratch");
         let root = scratch.path().join("sys/fs/cgroup");
@@ -483,6 +484,7 @@ mod tests {
     /// the host has none there is nothing to test and the skip is recorded
     /// with its reason rather than passing silently.
     #[test]
+    #[serial_test::parallel(process_state)]
     fn a_running_tree_is_adopted_killed_and_removed() {
         let Some(parent) = delegated_parent() else {
             ci_skip_tracker::skip_void!(
@@ -650,6 +652,7 @@ mod tests {
     /// end them. An empty leftover directory is a different thing and is
     /// reused.
     #[test]
+    #[serial_test::parallel(process_state)]
     fn a_cgroup_that_already_holds_somebody_elses_processes_is_never_adopted() {
         let Some(parent) = delegated_parent() else {
             ci_skip_tracker::skip_void!(
@@ -716,6 +719,7 @@ mod tests {
     /// `release` is the "we did not take it over after all" exit: the tree
     /// goes back to the parent cgroup **alive**, and the directory goes.
     #[test]
+    #[serial_test::parallel(process_state)]
     fn a_released_cgroup_gives_its_processes_back_instead_of_killing_them() {
         let Some(parent) = delegated_parent() else {
             ci_skip_tracker::skip_void!(
@@ -764,6 +768,7 @@ mod tests {
     /// A parent that cannot be given children is reported as such, rather
     /// than leaving the caller with a handle to nothing.
     #[test]
+    #[serial_test::parallel(process_state)]
     fn an_undelegated_parent_is_reported() {
         let error = AdoptedCgroup::adopt_under(
             Path::new("/proc/self/nonexistent-cgroup-parent"),
