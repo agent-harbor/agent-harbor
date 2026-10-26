@@ -587,8 +587,10 @@ impl WezTermMultiplexer {
 
     /// Check if WezTerm is installed and available
     fn check_version() -> Result<String, MuxError> {
-        let version_output = wezterm_command().arg("--version").output().map_err(|e| {
-            debug!("Failed to run wezterm --version: {}", e);
+        let mut probe = wezterm_command();
+        probe.arg("--version");
+        let version_output = crate::utils::probe_output(probe).ok_or_else(|| {
+            debug!("wezterm --version did not answer");
             MuxError::NotAvailable("wezterm")
         })?;
 
@@ -995,7 +997,9 @@ impl TestMultiplexer for WezTermMultiplexer {
         use std::time::Duration;
 
         // Check if wezterm is available
-        let version_check = wezterm_command().arg("--version").output().ok()?;
+        let mut probe = wezterm_command();
+        probe.arg("--version");
+        let version_check = crate::utils::probe_output(probe)?;
         if !version_check.status.success() {
             return None;
         }

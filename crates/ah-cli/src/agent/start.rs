@@ -4949,15 +4949,10 @@ impl AgentStartArgs {
         }
 
         for candidate in ["python", "python3"] {
-            let ok = Command::new(candidate)
-                .arg("--version")
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
-            if let Ok(status) = ok {
-                if status.success() {
-                    return Ok(candidate.to_string());
-                }
+            let mut probe = std::process::Command::new(candidate);
+            probe.arg("--version");
+            if crate::tool_probe::probe_tool_succeeds(probe) {
+                return Ok(candidate.to_string());
             }
         }
 

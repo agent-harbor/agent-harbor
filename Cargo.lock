@@ -2889,6 +2889,7 @@ version = "0.6.16"
 dependencies = [
  "ah-mux-ah",
  "ah-mux-core",
+ "ah-proc-contain",
  "anyhow",
  "async-trait",
  "ci-skip-tracker",
