@@ -338,13 +338,24 @@ pub struct UnsyncedHold<'a> {
     /// This database's own device id: the rows the sync worker pushes are
     /// the history rows of this device.
     pub own_device_id: &'a str,
-    /// Whether this device pushes to a server that has not acknowledged
-    /// anything yet (no `account_limit_sync_cursors` row: a `sync-server` is
-    /// configured, but the first exchange has not succeeded). Then every
-    /// own row is unacknowledged and none is pruned. Once a cursor exists,
-    /// the rows after its `last_acked_local_seq` are kept whatever this says.
-    pub sync_without_cursor: bool,
+    /// The `sync-server` this device pushes to (its cursor's `server_id`),
+    /// when one is configured. While that server has no
+    /// `account_limit_sync_cursors` row (its first exchange has not
+    /// succeeded), every own row is unacknowledged and held, whatever other
+    /// cursors (an enrollment's gateway) say; once it has one, the rows after
+    /// the lowest `last_acked_local_seq` of all the device's cursors are.
+    pub sync_server_id: Option<&'a str>,
 }
+
+/// How many prunable rows [`AccountLimitStore::prune_history`] selects at a
+/// time: the memory one selection holds is bounded, and a selection that
+/// came back full is followed by another.
+const PRUNE_SELECT_LIMIT: usize = 20_000;
+
+/// How many rows one pruning `DELETE` removes: each is a short write
+/// statement of its own, so the proxy's writers on a SQLite daemon database
+/// wait for one chunk at most, not for the whole pass.
+const PRUNE_DELETE_CHUNK: usize = 500;
 
 /// What one [`AccountLimitStore::prune_history`] pass did.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -1477,11 +1488,17 @@ impl<'a> AccountLimitStore<'a> {
     ///   hand out a number again;
     /// * with `hold`, this device's rows no server has acknowledged yet
     ///   (after the lowest `last_acked_local_seq` of its sync cursors, or
-    ///   all of them while [`UnsyncedHold::sync_without_cursor`]): the sync
-    ///   worker pushes exactly those ([`AccountLimitStore::pending_uploads`]).
+    ///   all of them while the configured [`UnsyncedHold::sync_server_id`]
+    ///   has no cursor), while younger than [`HISTORY_DAILY_RETENTION_MS`]:
+    ///   the sync worker pushes exactly those
+    ///   ([`AccountLimitStore::pending_uploads`]), and a server prunes an
+    ///   older row on arrival, so a cursor that never advances again (a
+    ///   removed enrollment or `sync-server`) holds 180 days of rows at most.
     ///
-    /// One statement per organization, so a concurrent writer sees either
-    /// the rows before or after it. Returns how many rows were deleted.
+    /// The prunable rows are selected by a read (under SQLite's WAL it blocks
+    /// no writer), then deleted in chunks of [`PRUNE_DELETE_CHUNK`], each a
+    /// short statement of its own that re-checks the latest-row protection.
+    /// Returns how many rows were deleted.
     pub async fn prune_history(
         &self,
         now_ms: i64,
@@ -1508,97 +1525,168 @@ impl<'a> AccountLimitStore<'a> {
         now_ms: i64,
         hold: Option<UnsyncedHold<'_>>,
     ) -> Result<PruneReport> {
-        let floor = match hold {
-            Some(hold) => self.unacknowledged_floor(org_id, hold).await?,
+        let held = match hold {
+            Some(hold) => self
+                .unacknowledged_floor(org_id, hold)
+                .await?
+                .map(|floor| (hold.own_device_id, floor)),
             None => None,
         };
         // Nothing is announced: no latest row changes, and the dashboard's
         // stream serves latest rows only.
-        Ok(PruneReport {
-            deleted: self.prune_org(org_id, now_ms, hold, floor).await?,
-        })
+        let mut report = PruneReport::default();
+        loop {
+            let doomed = self.prunable_rows(org_id, now_ms, held).await?;
+            let mut deleted = 0;
+            for chunk in doomed.chunks(PRUNE_DELETE_CHUNK) {
+                deleted += self.delete_history_rows(org_id, chunk).await?;
+                // Between two short write transactions, so a proxy writer
+                // waiting on SQLite's lock goes first.
+                tokio::task::yield_now().await;
+            }
+            report.deleted += deleted;
+            // A full selection may have left more behind; one that deleted
+            // nothing (every row was re-protected meanwhile) would only
+            // select the same rows again.
+            if doomed.len() < PRUNE_SELECT_LIMIT || deleted == 0 {
+                return Ok(report);
+            }
+        }
     }
 
     /// The `local_seq` after which `hold`'s own rows of `org_id` are
-    /// unacknowledged: the lowest `last_acked_local_seq` of the device's sync
-    /// cursors (each server it pushes to, the executor's gateway included),
-    /// `0` (every row) for a device that synchronizes without a cursor yet,
-    /// or `None` when nothing is pending.
+    /// unacknowledged: `0` (every row) while the configured `sync-server`
+    /// ([`UnsyncedHold::sync_server_id`]) has no cursor yet, else the lowest
+    /// `last_acked_local_seq` of the device's sync cursors (each server it
+    /// pushes to, an enrollment's gateway included), or `None` when nothing
+    /// is pending.
     async fn unacknowledged_floor(
         &self,
         org_id: &str,
         hold: UnsyncedHold<'_>,
     ) -> Result<Option<i64>> {
+        if let Some(server_id) = hold.sync_server_id {
+            if self.sync_cursor(org_id, server_id).await?.is_none() {
+                return Ok(Some(0));
+            }
+        }
         let sql = portable(
             self.pool,
             "SELECT MIN(last_acked_local_seq) AS floor FROM account_limit_sync_cursors \
              WHERE org_id = ?",
         )
         .await?;
-        let floor: Option<i64> =
-            sqlx::query(&sql).bind(org_id).fetch_one(self.pool).await?.try_get("floor")?;
-        Ok(match floor {
-            Some(floor) => Some(floor),
-            None if hold.sync_without_cursor => Some(0),
-            None => None,
-        })
+        Ok(sqlx::query(&sql).bind(org_id).fetch_one(self.pool).await?.try_get("floor")?)
     }
 
-    async fn prune_org(
+    /// At most [`PRUNE_SELECT_LIMIT`] ids of `org_id`'s history rows the
+    /// tiers and the protections of [`AccountLimitStore::prune_history`] let
+    /// go at `now_ms`; `held` is `(own device, floor)` of the unacknowledged
+    /// rows. A read: under SQLite's WAL it blocks no writer.
+    async fn prunable_rows(
         &self,
         org_id: &str,
         now_ms: i64,
-        hold: Option<UnsyncedHold<'_>>,
-        floor: Option<i64>,
-    ) -> Result<u64> {
+        held: Option<(&str, i64)>,
+    ) -> Result<Vec<String>> {
+        let full_cutoff = now_ms.saturating_sub(HISTORY_FULL_RETENTION_MS);
+        let hourly_cutoff = now_ms.saturating_sub(HISTORY_HOURLY_RETENTION_MS);
+        let daily_cutoff = now_ms.saturating_sub(HISTORY_DAILY_RETENTION_MS);
+        // Only rows before the end of the UTC hour that holds the full
+        // tier's cutoff are ranked: no younger row is ever pruned, and each
+        // hour or day a pruned row's rank is taken in is then complete (an
+        // hour up to that end is; a day that is not ends in that hour, and
+        // its last ranked row is the last of that hour, kept anyway while it
+        // is younger than 30 d). The full tier, most of a busy table, is
+        // never sorted.
+        let ranked_before = full_cutoff
+            .div_euclid(HOUR_BUCKET_MS)
+            .saturating_add(1)
+            .saturating_mul(HOUR_BUCKET_MS);
         // The window functions rank each row within its window's hour and
         // day (integer division of a non-negative BIGINT is the floor on
-        // both backends) and within its device's numbering. The boundaries
-        // are strict ages: a row exactly 48 h old is past the full tier.
-        let hold_clause = match (hold, floor) {
-            (Some(_), Some(_)) => " AND NOT (device_id = ? AND local_seq > ?)",
-            _ => "",
+        // both backends). The boundaries are strict ages: a row exactly
+        // 48 h old is past the full tier. A device's highest number is read
+        // from the `(org_id, device_id, local_seq)` unique index. Unacknowledged
+        // own rows are held while younger than the daily tier's end: a
+        // server that receives an older row prunes it on arrival, so a
+        // cursor that never advances (a removed enrollment, a server that
+        // went away) holds 180 days of rows, not all of them forever.
+        let hold_clause = if held.is_some() {
+            " AND NOT (device_id = ? AND local_seq > ? AND observed_at_ms > ?)"
+        } else {
+            ""
         };
         let sql = portable(
             self.pool,
             &format!(
-                "DELETE FROM account_limit_observations \
-                 WHERE org_id = ? AND observation_id IN ( \
-                   SELECT observation_id FROM ( \
-                     SELECT observation_id, observed_at_ms, device_id, local_seq, \
-                       ROW_NUMBER() OVER ( \
-                         PARTITION BY account_id, window_kind, scope, \
-                           observed_at_ms / {HOUR_BUCKET_MS} \
-                         ORDER BY observed_at_ms DESC, observation_id DESC) AS hour_rank, \
-                       ROW_NUMBER() OVER ( \
-                         PARTITION BY account_id, window_kind, scope, \
-                           observed_at_ms / {DAY_BUCKET_MS} \
-                         ORDER BY observed_at_ms DESC, observation_id DESC) AS day_rank, \
-                       ROW_NUMBER() OVER ( \
-                         PARTITION BY device_id ORDER BY local_seq DESC) AS seq_rank \
-                     FROM account_limit_observations WHERE org_id = ? \
-                   ) ranked \
-                   WHERE observed_at_ms <= ? \
-                     AND seq_rank > 1 \
-                     AND NOT (observed_at_ms > ? AND hour_rank = 1) \
-                     AND NOT (observed_at_ms > ? AND day_rank = 1) \
-                     AND observation_id NOT IN ( \
-                       SELECT observation_id FROM account_limit_windows WHERE org_id = ?){hold_clause} \
-                 )"
+                "SELECT observation_id FROM ( \
+                   SELECT observation_id, observed_at_ms, device_id, local_seq, \
+                     ROW_NUMBER() OVER ( \
+                       PARTITION BY account_id, window_kind, scope, \
+                         observed_at_ms / {HOUR_BUCKET_MS} \
+                       ORDER BY observed_at_ms DESC, observation_id DESC) AS hour_rank, \
+                     ROW_NUMBER() OVER ( \
+                       PARTITION BY account_id, window_kind, scope, \
+                         observed_at_ms / {DAY_BUCKET_MS} \
+                       ORDER BY observed_at_ms DESC, observation_id DESC) AS day_rank \
+                   FROM account_limit_observations \
+                   WHERE org_id = ? AND observed_at_ms < ? \
+                 ) ranked \
+                 WHERE observed_at_ms <= ? \
+                   AND NOT (observed_at_ms > ? AND hour_rank = 1) \
+                   AND NOT (observed_at_ms > ? AND day_rank = 1) \
+                   AND local_seq < ( \
+                     SELECT MAX(same_device.local_seq) FROM account_limit_observations same_device \
+                     WHERE same_device.org_id = ? AND same_device.device_id = ranked.device_id) \
+                   AND observation_id NOT IN ( \
+                     SELECT observation_id FROM account_limit_windows WHERE org_id = ?)\
+                   {hold_clause} \
+                 LIMIT {PRUNE_SELECT_LIMIT}"
             ),
         )
         .await?;
         let mut query = sqlx::query(&sql)
             .bind(org_id)
+            .bind(ranked_before)
+            .bind(full_cutoff)
+            .bind(hourly_cutoff)
+            .bind(daily_cutoff)
             .bind(org_id)
-            .bind(now_ms.saturating_sub(HISTORY_FULL_RETENTION_MS))
-            .bind(now_ms.saturating_sub(HISTORY_HOURLY_RETENTION_MS))
-            .bind(now_ms.saturating_sub(HISTORY_DAILY_RETENTION_MS))
             .bind(org_id);
-        if let (Some(hold), Some(floor)) = (hold, floor) {
-            query = query.bind(hold.own_device_id).bind(floor);
+        if let Some((own_device_id, floor)) = held {
+            query = query.bind(own_device_id).bind(floor).bind(daily_cutoff);
         }
-        Ok(query.execute(self.pool).await?.rows_affected())
+        query
+            .fetch_all(self.pool)
+            .await?
+            .iter()
+            .map(|row| Ok(row.try_get::<String, _>("observation_id")?))
+            .collect()
+    }
+
+    /// Delete the history rows `ids` of `org_id` in one short statement,
+    /// except one a window's latest row was set from since they were
+    /// selected (a re-merge after a skew change may move a latest row onto
+    /// an older row). The other protections cannot change meanwhile: an
+    /// acknowledgement only grows, and a new row only adds a higher number.
+    async fn delete_history_rows(&self, org_id: &str, ids: &[String]) -> Result<u64> {
+        let placeholders = vec!["?"; ids.len()].join(", ");
+        let sql = portable(
+            self.pool,
+            &format!(
+                "DELETE FROM account_limit_observations \
+                 WHERE org_id = ? AND observation_id IN ({placeholders}) \
+                   AND observation_id NOT IN ( \
+                     SELECT observation_id FROM account_limit_windows WHERE org_id = ?)"
+            ),
+        )
+        .await?;
+        let mut query = sqlx::query(&sql).bind(org_id);
+        for id in ids {
+            query = query.bind(id.as_str());
+        }
+        Ok(query.bind(org_id).execute(self.pool).await?.rows_affected())
     }
 
     /// The next `local_seq` of `device_id` in `org_id`: one above the highest

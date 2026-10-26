@@ -2503,8 +2503,9 @@ async fn exercise_prune_holds(log: &mut TestLog, db: &Database) {
         )
     };
     // Six own rows of one day 100 days ago (seq 1..6; only the sixth is the
-    // last of its day), and a recent own row (seq 7) that takes the latest
-    // row.
+    // last of its day), an own row 190 days old no server has acknowledged
+    // (seq 7: past the daily tier, so no hold keeps it), and a recent own
+    // row (seq 8) that takes the latest row.
     let day = (NOW - 100 * DAY_MS).div_euclid(DAY_MS) * DAY_MS;
     let mut own_rows: Vec<WindowObservation> = (0..6)
         .map(|i| {
@@ -2514,6 +2515,9 @@ async fn exercise_prune_holds(log: &mut TestLog, db: &Database) {
             )
         })
         .collect();
+    let own_ancient = at_device(weekly(40.0, NOW - 190 * DAY_MS), own);
+    let own_ancient_id = own_ancient.values.observation_id.as_str().to_string();
+    own_rows.push(own_ancient);
     own_rows.push(at_device(weekly(50.0, NOW - HOUR_MS), own));
     record_all(&store, &org, own_rows).await;
     // Another device: the only row of a credits window (no share), 200 days
@@ -2563,9 +2567,24 @@ async fn exercise_prune_holds(log: &mut TestLog, db: &Database) {
     let quiet_id = quiet_row.values.observation_id.as_str().to_string();
     record_all(&store, &org, vec![quiet_row]).await;
 
+    let cursor = |server: &str, acked: i64| ah_local_db::SyncCursorRow {
+        server_id: server.into(),
+        last_acked_local_seq: acked,
+        last_pulled_cursor: None,
+        clock_skew_ms: 0,
+        last_contact_at_ms: Some(NOW),
+    };
+    // An enrollment's gateway has acknowledged everything but the newest
+    // row, but the configured `sync-server` has no cursor yet: it is owed
+    // every own row (the AL18 review: the lowest existing cursor alone
+    // would have let rows 1-5 go).
+    store
+        .write_sync_cursor(&org, &cursor("executor:enroll-a", 7), NOW)
+        .await
+        .expect("write the gateway's cursor");
     let syncing = ah_local_db::UnsyncedHold {
         own_device_id: own,
-        sync_without_cursor: true,
+        sync_server_id: Some("server-a"),
     };
     let deleted = store.prune_history_of(&org, NOW, Some(syncing)).await.expect("prune");
     let weekly_rows = window_history(db, &org, "claude:work-a", WindowKind::Weekly).await;
@@ -2577,34 +2596,27 @@ async fn exercise_prune_holds(log: &mut TestLog, db: &Database) {
     assert_eq!(
         own_old,
         [1, 2, 3, 4, 5, 6],
-        "no own row is pruned before the first acknowledgement"
+        "no own row is pruned before the sync-server's first acknowledgement"
+    );
+    assert!(
+        weekly_rows.iter().all(|row| row.1 != own_ancient_id),
+        "an unacknowledged own row past the daily tier is not held"
     );
     log.record(format!(
         "syncing without a cursor: deleted {}",
         deleted.deleted
     ));
 
-    // Two servers: the lower acknowledgement decides.
+    // Two servers besides the gateway: the lowest acknowledgement decides.
     for (server, acked) in [("server-a", 5), ("server-b", 3)] {
         store
-            .write_sync_cursor(
-                &org,
-                &ah_local_db::SyncCursorRow {
-                    server_id: server.into(),
-                    last_acked_local_seq: acked,
-                    last_pulled_cursor: None,
-                    clock_skew_ms: 0,
-                    last_contact_at_ms: Some(NOW),
-                },
-                NOW,
-            )
+            .write_sync_cursor(&org, &cursor(server, acked), NOW)
             .await
             .expect("write a cursor");
     }
-    // Whatever `sync_without_cursor` says, a cursor's acknowledgement rules.
     let hold = ah_local_db::UnsyncedHold {
         own_device_id: own,
-        sync_without_cursor: false,
+        sync_server_id: Some("server-a"),
     };
     store.prune_history_of(&org, NOW, Some(hold)).await.expect("prune");
     let weekly_rows = window_history(db, &org, "claude:work-a", WindowKind::Weekly).await;
@@ -2617,6 +2629,23 @@ async fn exercise_prune_holds(log: &mut TestLog, db: &Database) {
         own_old,
         [4, 5, 6],
         "rows after the lowest acknowledgement (3) are held"
+    );
+    // With no `sync-server` configured (an executor that only reports to its
+    // enrollments), the cursors still rule.
+    let enrolled_only = ah_local_db::UnsyncedHold {
+        own_device_id: own,
+        sync_server_id: None,
+    };
+    store.prune_history_of(&org, NOW, Some(enrolled_only)).await.expect("prune");
+    let weekly_rows = window_history(db, &org, "claude:work-a", WindowKind::Weekly).await;
+    assert_eq!(
+        weekly_rows
+            .iter()
+            .filter(|row| row.0 >= day && row.0 < day + DAY_MS)
+            .map(|row| row.2)
+            .collect::<Vec<_>>(),
+        [4, 5, 6],
+        "the cursors hold without a sync-server too"
     );
 
     store

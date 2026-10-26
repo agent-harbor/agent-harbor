@@ -24,8 +24,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use ah_local_db::{AccountLimitStore, Database, PruneReport, UnsyncedHold};
+use ah_rest_api_contract::AccountLimitsSyncStatus;
 
-use crate::account_limits::sync::SyncStatusHandle;
+use crate::account_limits::sync::{SyncStatusHandle, state};
 
 /// How often the history is pruned. The tiers are hours and days wide, so an
 /// hour's delay keeps at most one hour's extra rows.
@@ -37,17 +38,21 @@ pub const PRUNE_PERIOD: Duration = Duration::from_secs(60 * 60);
 pub const FIRST_PRUNE_DELAY: Duration = Duration::from_secs(5 * 60);
 
 /// What this server must hold back from pruning: with its own device id, its
-/// own observations no server has acknowledged. A device whose sync worker
-/// reports `connecting` or `unreachable` synchronizes but may have no cursor
-/// yet; with a cursor, the store holds the rows after its acknowledgement
-/// whatever the state. `None` (no device id: nothing is pushed from here).
+/// own observations no server has acknowledged. The sync worker's published
+/// state names the configured `sync-server` whenever it is not `local`
+/// (`connecting`, `connected`, `unreachable`); while that server has no
+/// cursor the store holds every own row, and with one, the rows after the
+/// lowest acknowledgement of the device's cursors (an enrollment's gateway's
+/// included). `None` (no device id: nothing is pushed from here).
 pub fn hold_for<'a>(
     own_device_id: Option<&'a str>,
-    sync_state: Option<&str>,
+    sync: Option<&'a AccountLimitsSyncStatus>,
 ) -> Option<UnsyncedHold<'a>> {
     own_device_id.map(|own_device_id| UnsyncedHold {
         own_device_id,
-        sync_without_cursor: matches!(sync_state, Some("connecting" | "unreachable")),
+        sync_server_id: sync
+            .filter(|status| status.state != state::LOCAL)
+            .and_then(|status| status.server.as_deref()),
     })
 }
 
@@ -58,9 +63,9 @@ pub async fn prune_once(
     sync: &SyncStatusHandle,
     now_ms: i64,
 ) -> ah_local_db::Result<PruneReport> {
-    let state = sync.status().map(|status| status.state);
+    let status = sync.status();
     AccountLimitStore::new(database.pool())
-        .prune_history(now_ms, hold_for(own_device_id, state.as_deref()))
+        .prune_history(now_ms, hold_for(own_device_id, status.as_ref()))
         .await
 }
 
@@ -98,25 +103,45 @@ pub fn spawn_history_retention(
 mod tests {
     use super::*;
 
-    /// Only a device id holds anything back, and only a sync worker that
-    /// synchronizes without an acknowledgement yet holds every own row.
+    fn status(state: &str, server: Option<&str>) -> AccountLimitsSyncStatus {
+        AccountLimitsSyncStatus {
+            state: state.to_string(),
+            server: server.map(str::to_string),
+            last_sync_at_ms: None,
+            unreachable_since_ms: None,
+            reason: None,
+        }
+    }
+
+    /// Only a device id holds anything back, and every state but `local`
+    /// names the configured server whose missing cursor holds every own row.
     #[test]
     fn the_hold_follows_the_device_id_and_the_sync_state() {
-        assert_eq!(hold_for(None, Some("connecting")), None);
-        for (state, without_cursor) in [
-            (None, false),
-            (Some("local"), false),
-            (Some("connected"), false),
-            (Some("connecting"), true),
-            (Some("unreachable"), true),
-        ] {
+        let connecting = status(state::CONNECTING, Some("hub-a"));
+        assert_eq!(hold_for(None, Some(&connecting)), None);
+        let cases = [
+            (None, None),
+            (Some(status(state::LOCAL, None)), None),
+            // A stale name on a `local` status is not a configured server.
+            (Some(status(state::LOCAL, Some("hub-a"))), None),
+            (
+                Some(status(state::CONNECTING, Some("hub-a"))),
+                Some("hub-a"),
+            ),
+            (Some(status(state::CONNECTED, Some("hub-a"))), Some("hub-a")),
+            (
+                Some(status(state::UNREACHABLE, Some("hub-a"))),
+                Some("hub-a"),
+            ),
+        ];
+        for (sync, server) in &cases {
             assert_eq!(
-                hold_for(Some("dev-a"), state),
+                hold_for(Some("dev-a"), sync.as_ref()),
                 Some(UnsyncedHold {
                     own_device_id: "dev-a",
-                    sync_without_cursor: without_cursor,
+                    sync_server_id: *server,
                 }),
-                "{state:?}"
+                "{sync:?}"
             );
         }
     }
